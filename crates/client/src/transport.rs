@@ -19,10 +19,10 @@ use protocol::{
     SessionReadParams, SessionReadResult, SessionRemoveResult, SessionRemoveTreeParams,
     SessionRemoveTreeResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
     SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionScreenResult,
-    SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult, SessionWaitParams,
-    SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
-    ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID, ENV_SESSION_ID, MAX_CONTROL_LINE_BYTES,
-    PROTOCOL_VERSION,
+    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
+    SessionStopResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
+    SessionWaitTurnResult, ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID, ENV_SESSION_ID,
+    MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -95,6 +95,12 @@ pub const SESSION_REMOVE_REQUEST_BUDGET_MS: u32 =
 #[allow(clippy::cast_possible_truncation, reason = "the tree cap fits u32")]
 pub const SESSION_REMOVE_TREE_REQUEST_BUDGET_MS: u32 =
     protocol::MAX_SESSION_REMOVE_TREE_SESSIONS as u32 * SESSION_REMOVE_REQUEST_BUDGET_MS;
+/// Transport headroom added to a `session.search`'s validated deadline.
+///
+/// One second covers capability probing, request framing, fan-out scheduling,
+/// response serialization and local mesh latency beyond the daemon's own
+/// bounded scan deadline.
+pub const SESSION_SEARCH_RESPONSE_HEADROOM_MS: u64 = 1_000;
 /// Transport processing budget added after a validated daemon-side deadline.
 ///
 /// One second leaves room for request framing, waiter teardown, scheduling,
@@ -958,6 +964,12 @@ impl Client {
             let result = self.session_output(params).await?;
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
+        if name == protocol::method::SESSION_SEARCH {
+            let params =
+                serde_json::from_value::<SessionSearchParams>(serde_json::to_value(params)?)?;
+            let result = self.session_search(params).await?;
+            return Ok(CallGate::Routed(serde_json::to_value(result)?));
+        }
         if name == protocol::method::PROJECT_LIST {
             let params = serde_json::from_value::<protocol::ProjectListParams>(
                 serde_json::to_value(params)?,
@@ -1187,6 +1199,51 @@ impl Client {
             self.call_direct::<protocol::method::SessionOutput>(params)
                 .await
         }
+    }
+
+    /// Search the retained output rings of the selected sessions.
+    ///
+    /// The daemon must advertise `session_search_supported`: an older daemon
+    /// answers `method_not_found` before it touches anything, so the client
+    /// refuses to send without the flag. The call runs on a dedicated
+    /// connection whose response budget is the requested or default deadline
+    /// plus headroom, so the search cannot outlive its own wire timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the transport fails, the daemon lacks the
+    /// method, or the daemon reports an error such as
+    /// `session_search_pattern_invalid`.
+    pub async fn session_search(
+        &mut self,
+        params: SessionSearchParams,
+    ) -> Result<SessionSearchResult, ClientError> {
+        let mut probe = self
+            .connect_dedicated(
+                self.options
+                    .with_request_timeout(self.options.request_timeout),
+            )
+            .await?;
+        let capabilities = probe
+            .host_inspect_with(protocol::HostInspectParams {
+                skip_runtime_probes: Some(true),
+            })
+            .await?;
+        if !capabilities.session_search_supported {
+            return Err(ClientError::Protocol(
+                protocol::ProtocolError::session_search_unsupported(self.remote_host()),
+            ));
+        }
+        let budget = u64::from(
+            params
+                .timeout_ms()
+                .unwrap_or(protocol::DEFAULT_SESSION_SEARCH_TIMEOUT_MS),
+        ) + SESSION_SEARCH_RESPONSE_HEADROOM_MS;
+        self.call_dedicated::<protocol::method::SessionSearch>(
+            params,
+            u32::try_from(budget).unwrap_or(u32::MAX),
+        )
+        .await
     }
 
     /// List projects. An explicit `limit` is one request, in id order; without

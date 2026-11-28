@@ -39,7 +39,7 @@ use protocol::{
     SubagentSnapshot, TerminalLink as WireTerminalLink,
     TerminalLinkSource as WireTerminalLinkSource, TerminalSnapshot as WireTerminalSnapshot,
     TransactionId, Version, WorkerId, WorkerInstanceId, WriteAck, WriteId, ATTACH_SNAPSHOT_VERSION,
-    BACKGROUND_MAX_ITEMS, SUPPORTED_RANGE,
+    BACKGROUND_MAX_ITEMS, OUTPUT_SEARCH_PATTERN_BYTES, SUPPORTED_RANGE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,7 +65,7 @@ use crate::journal::{
 };
 use crate::launch::{self, LaunchClaimStatus};
 use crate::notification;
-use crate::output::OutputCompletion;
+use crate::output::{OutputCompletion, RingSearch};
 use crate::{
     Command, ControllerLease, Exit, InputFragment, InputPlan, Journal, LeaseError, LeaseOwner,
     OutputEvent, OutputSubscriber, ProcessIdentity, PtyError, PtyOwner, WorkerConfig, WorkerError,
@@ -1179,6 +1179,10 @@ where
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat dispatch over the private control requests keeps every handler one hop away"
+)]
 async fn handle_request(
     shared: &Arc<Shared>,
     connection: &mut Connection,
@@ -1252,6 +1256,14 @@ async fn handle_request(
         }
         RequestKind::WritePlan { scope, plan } => {
             write_request(shared, connection, &scope, plan).await
+        }
+        RequestKind::SearchOutput {
+            scope,
+            pattern,
+            max_hits,
+            deadline_ms,
+        } => {
+            search_output_request(shared, connection, &scope, pattern, max_hits, deadline_ms).await
         }
         RequestKind::Resize { scope, resize } => {
             resize_request(shared, connection, &scope, resize).await
@@ -1906,6 +1918,127 @@ async fn read_output_request(
     Ok(ResponseKind::OutputReadOpened {
         token,
         expires_at_ms,
+    })
+}
+
+/// Hard ceiling on one search's hit cap.
+///
+/// Matches the daemon-side ceiling so one target can never ask the worker for
+/// more hits than the public result can carry.
+const MAX_SEARCH_HITS: u32 = 256;
+
+/// Hard ceiling on one search's deadline, in milliseconds.
+///
+/// Bounds a scan abandoned by its requester: the scan task keeps running to
+/// its own deadline, so an abandoned search occupies one blocking thread for
+/// at most this long.
+const MAX_SEARCH_DEADLINE_MS: u64 = 60_000;
+
+/// Serialized bytes of a control response reserved for the envelope.
+///
+/// Keeps the trimmed search response strictly below the configured control
+/// line even with the request id and framing overhead.
+const SEARCH_RESPONSE_HEADROOM_BYTES: usize = 4 * 1024;
+
+/// Runs one bounded regex search over the retained ring.
+///
+/// The scan runs on a blocking thread, so the control loop stays responsive
+/// while it works; the scan's own deadline ends an abandoned search.
+async fn search_output_request(
+    shared: &Shared,
+    connection: &Connection,
+    scope: &RuntimeScope,
+    pattern: String,
+    max_hits: u32,
+    deadline_ms: u64,
+) -> Result<ResponseKind, ControlError> {
+    if !connection.capabilities.contains(&Capability::OutputSearch) {
+        return Err(control_error_message(
+            ControlCode::WorkerFeatureUnavailable,
+            "output search was not negotiated",
+            false,
+        ));
+    }
+    validate_scope(shared, connection, scope).await?;
+    if pattern.len() > OUTPUT_SEARCH_PATTERN_BYTES || pattern.is_empty() {
+        return Err(control_error_message(
+            ControlCode::InvalidRequest,
+            "search pattern length is invalid",
+            false,
+        ));
+    }
+    if max_hits == 0 || max_hits > MAX_SEARCH_HITS {
+        return Err(control_error_message(
+            ControlCode::ObservationLimitExceeded,
+            "search hit cap exceeds the worker limit",
+            false,
+        ));
+    }
+    if deadline_ms == 0 || deadline_ms > MAX_SEARCH_DEADLINE_MS {
+        return Err(control_error_message(
+            ControlCode::ObservationLimitExceeded,
+            "search deadline exceeds the worker limit",
+            false,
+        ));
+    }
+    let pty = {
+        let state = shared.state.lock().await;
+        state.pty.as_ref().ok_or_else(identity_mismatch)?.clone()
+    };
+    let hub = pty.output().clone();
+    let deadline = Instant::now()
+        + Duration::from_millis(deadline_ms).min(Duration::from_millis(MAX_SEARCH_DEADLINE_MS));
+    let scan = tokio::task::spawn_blocking(move || {
+        hub.search(&pattern, usize::try_from(max_hits).unwrap_or(0), deadline)
+    })
+    .await
+    .map_err(|error| {
+        control_error(
+            ControlCode::RuntimeFault,
+            WorkerError::Protocol(format!("search task failed: {error}")),
+            true,
+        )
+    })?;
+    let search = scan.map_err(|error| {
+        control_error_message(ControlCode::InvalidRequest, &error.to_string(), false)
+    })?;
+    let RingSearch {
+        mut hits,
+        history_start_offset,
+        end_offset,
+        mut complete,
+        deadline_hit,
+    } = search;
+    let response_budget = shared
+        .config
+        .control_line_bytes
+        .saturating_sub(SEARCH_RESPONSE_HEADROOM_BYTES);
+    while serde_json::to_vec(&ResponseKind::OutputSearched {
+        hits: hits.clone(),
+        history_start_offset,
+        end_offset,
+        complete,
+        deadline_hit,
+    })
+    .map_or(true, |serialized| serialized.len() > response_budget)
+    {
+        let Some(_) = hits.pop() else {
+            // Even an empty result must fit; an over-limit control line
+            // configuration is a configuration fault.
+            return Err(control_error_message(
+                ControlCode::RuntimeFault,
+                "serialized search response exceeds the worker limit",
+                false,
+            ));
+        };
+        complete = false;
+    }
+    Ok(ResponseKind::OutputSearched {
+        hits,
+        history_start_offset,
+        end_offset,
+        complete,
+        deadline_hit,
     })
 }
 
@@ -7857,6 +7990,9 @@ fn capabilities(version: Version) -> Vec<Capability> {
     }
     if version >= protocol::SUBAGENT_OBSERVATION_VERSION {
         capabilities.push(Capability::SubagentObservation);
+    }
+    if version >= protocol::OUTPUT_SEARCH_VERSION {
+        capabilities.push(Capability::OutputSearch);
     }
     capabilities
 }

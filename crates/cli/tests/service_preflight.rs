@@ -251,7 +251,8 @@ impl Host {
             own.pid,
             own.start_identity.to_string(),
             "boot".to_owned(),
-            (7, 8),
+            // The previous release's worker protocol window.
+            (8, 9),
             "2026-09-24T00:00:00Z".to_owned(),
         );
         journal.phase = pohunek_session_worker::RuntimePhase::Live;

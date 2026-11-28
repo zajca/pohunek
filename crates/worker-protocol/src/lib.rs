@@ -61,15 +61,16 @@ pub use control::{
     ControlEvent, ControlMessage, ControlRequest, ControlResponse, ControlTypeError, Dimensions,
     EscapedProcess, EventKind, ExitStatus, ForwardedActiveRelease, ForwardedActiveReport,
     IdentityRejectReason, Initialize, InitializeLimits, InputFragment, InputPlan, InputPolicy,
-    InspectSnapshot, LaunchIdentity, OutputGap, PlacementOutcome, PlacementReport, ProcessIdentity,
-    ProcessPatterns, ReleasedIdentityClaim, ReportedLaunchIdentity, ReportedNativeReference,
-    ReportedSession, ReportedSessionKind, RequestKind, ResizeRequest, ResponseKind, RuntimePhase,
-    RuntimeScope, StopPolicy, StopRequest, StreamMode, SubagentPhase, SubagentSnapshot, WriteAck,
-    BACKGROUND_AGENT_TYPE_MAX_BYTES, BACKGROUND_LABEL_MAX_BYTES, BACKGROUND_MAX_ITEMS,
-    BACKGROUND_PROGRAM_MAX_BYTES, BACKGROUND_TASK_ID_MAX_BYTES, BACKGROUND_TASK_STATUS_MAX_BYTES,
-    BACKGROUND_TASK_TYPE_MAX_BYTES, MAX_PROBE_FOREGROUND_JSON_BYTES, MAX_PROBE_FOREGROUND_PROGRAMS,
-    MAX_PROCESS_PATTERNS, MAX_PROCESS_PATTERN_BYTES, MAX_PROCESS_PATTERN_TOTAL_BYTES,
-    TERMINAL_COMMIT_PENDING,
+    InspectSnapshot, LaunchIdentity, OutputGap, OutputSearchHit, PlacementOutcome, PlacementReport,
+    ProcessIdentity, ProcessPatterns, ReleasedIdentityClaim, ReportedLaunchIdentity,
+    ReportedNativeReference, ReportedSession, ReportedSessionKind, RequestKind, ResizeRequest,
+    ResponseKind, RuntimePhase, RuntimeScope, StopPolicy, StopRequest, StreamMode, SubagentPhase,
+    SubagentSnapshot, WriteAck, BACKGROUND_AGENT_TYPE_MAX_BYTES, BACKGROUND_LABEL_MAX_BYTES,
+    BACKGROUND_MAX_ITEMS, BACKGROUND_PROGRAM_MAX_BYTES, BACKGROUND_TASK_ID_MAX_BYTES,
+    BACKGROUND_TASK_STATUS_MAX_BYTES, BACKGROUND_TASK_TYPE_MAX_BYTES,
+    MAX_PROBE_FOREGROUND_JSON_BYTES, MAX_PROBE_FOREGROUND_PROGRAMS, MAX_PROCESS_PATTERNS,
+    MAX_PROCESS_PATTERN_BYTES, MAX_PROCESS_PATTERN_TOTAL_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES,
+    OUTPUT_SEARCH_PATTERN_BYTES, TERMINAL_COMMIT_PENDING,
 };
 #[doc(inline)]
 pub use data::{
@@ -102,6 +103,6 @@ pub use token::{TokenClaims, TokenError, TokenVault};
 #[doc(inline)]
 pub use version::{
     negotiate, Version, VersionError, VersionRange, ATTACH_SNAPSHOT_VERSION,
-    CONTROL_PLANE_OBSERVATION_VERSION, CURRENT_VERSION, PREVIOUS_VERSION,
+    CONTROL_PLANE_OBSERVATION_VERSION, CURRENT_VERSION, OUTPUT_SEARCH_VERSION, PREVIOUS_VERSION,
     SUBAGENT_OBSERVATION_VERSION, SUPPORTED_RANGE,
 };

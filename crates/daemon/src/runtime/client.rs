@@ -10,8 +10,8 @@ use pohunek_worker_protocol::{
     ControlMessage, ControlReader, ControlRequest, ControlResponse, ControlWriter, DaemonId,
     DataFrame, Dimensions, ExitStatus, ForwardedActiveRelease, ForwardedActiveReport, FrameHeader,
     FrameKind, Initialize, InputFragment, InputPlan, InspectSnapshot, LeaseId, OutputGap,
-    RequestId, RequestKind, ResizeRequest, ResponseKind, RuntimeScope, SessionId, StopRequest,
-    StreamId, StreamMode, TransactionId, Version, WorkerId, WorkerInstanceId, WriteId,
+    OutputSearchHit, RequestId, RequestKind, ResizeRequest, ResponseKind, RuntimeScope, SessionId,
+    StopRequest, StreamId, StreamMode, TransactionId, Version, WorkerId, WorkerInstanceId, WriteId,
     ATTACH_SNAPSHOT_VERSION, SUPPORTED_RANGE,
 };
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -144,6 +144,12 @@ pub enum WorkerError {
     /// The negotiated worker protocol cannot serve terminal observation.
     #[error("worker protocol {selected_version} does not support control-plane observation")]
     ObservationUnsupported {
+        /// Protocol version selected for this daemon-worker connection.
+        selected_version: Version,
+    },
+    /// The worker does not serve retained-output search.
+    #[error("worker protocol {selected_version} does not support output search")]
+    SearchUnsupported {
         /// Protocol version selected for this daemon-worker connection.
         selected_version: Version,
     },
@@ -1069,6 +1075,57 @@ impl Worker {
         }
     }
 
+    /// Runs one bounded retained-output search on the worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError::SearchUnsupported`] for a previous worker and
+    /// [`WorkerError`] when the worker rejects the pattern, caps or deadline.
+    pub async fn search_output(
+        &self,
+        pattern: &str,
+        max_hits: u32,
+        deadline_ms: u64,
+    ) -> Result<SearchedOutput, WorkerError> {
+        let mut inner = self.inner.lock().await;
+        ensure_search(&inner)?;
+        let scope = scope(&inner)?;
+        let response = request_locked(
+            &mut inner,
+            self.next_request_id("search-output")?,
+            RequestKind::SearchOutput {
+                scope: scope.clone(),
+                pattern: pattern.to_owned(),
+                max_hits,
+                deadline_ms,
+            },
+        )
+        .await?;
+        match response {
+            ResponseKind::OutputSearched {
+                hits,
+                history_start_offset,
+                end_offset,
+                complete,
+                deadline_hit,
+            } if inner
+                .worker_instance_id
+                .as_ref()
+                .is_some_and(|id| scope.worker_instance_id == *id) =>
+            {
+                Ok(SearchedOutput {
+                    hits,
+                    history_start_offset,
+                    end_offset,
+                    complete,
+                    deadline_hit,
+                })
+            }
+            ResponseKind::OutputSearched { .. } => Err(WorkerError::ResponseMismatch),
+            other => response_error(other),
+        }
+    }
+
     /// Executes one lease-scoped deduplicated input plan.
     ///
     /// The sequence is allocated while the control mutex is held, so one daemon
@@ -1819,6 +1876,7 @@ fn requested_capabilities(selected_version: Version, advertised: &[Capability]) 
         Capability::AttachSnapshot,
         Capability::ControlPlaneObservation,
         Capability::SubagentObservation,
+        Capability::OutputSearch,
     ]
     .into_iter()
     .filter(|capability| {
@@ -1827,6 +1885,8 @@ fn requested_capabilities(selected_version: Version, advertised: &[Capability]) 
                 || selected_version >= pohunek_worker_protocol::CONTROL_PLANE_OBSERVATION_VERSION)
             && (*capability != Capability::SubagentObservation
                 || selected_version >= pohunek_worker_protocol::SUBAGENT_OBSERVATION_VERSION)
+            && (*capability != Capability::OutputSearch
+                || selected_version >= pohunek_worker_protocol::OUTPUT_SEARCH_VERSION)
             && advertised.contains(capability)
     })
     .collect()
@@ -1843,6 +1903,31 @@ fn ensure_observation(inner: &Inner) -> Result<(), WorkerError> {
             selected_version: inner.selected_version,
         })
     }
+}
+
+fn ensure_search(inner: &Inner) -> Result<(), WorkerError> {
+    if inner.capabilities.contains(&Capability::OutputSearch) {
+        Ok(())
+    } else {
+        Err(WorkerError::SearchUnsupported {
+            selected_version: inner.selected_version,
+        })
+    }
+}
+
+/// The outcome of one worker-side retained-output search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchedOutput {
+    /// Matches in offset order, at most the requested per-session cap.
+    pub hits: Vec<OutputSearchHit>,
+    /// First retained byte offset the scan covered.
+    pub history_start_offset: u64,
+    /// Offset immediately after the scanned retained bytes.
+    pub end_offset: u64,
+    /// Whether the worker scanned every retained byte and kept every match.
+    pub complete: bool,
+    /// Whether the scan stopped at its deadline.
+    pub deadline_hit: bool,
 }
 
 fn supports_attach_snapshot(selected_version: Version, granted: &[Capability]) -> bool {

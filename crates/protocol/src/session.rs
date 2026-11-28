@@ -15,7 +15,9 @@ use crate::{
     envelope::StateSource, ActivityRevision, BackgroundRevision, OutputOffset, PackageDigest,
     ProcessStartIdentity, ProtocolError, ReportSequence, RuntimeGeneration, RuntimeRef,
     SessionSecretEnv, SubagentRevision, TerminalWatermark, MAX_SESSION_ID_BYTES,
-    MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES, MAX_SESSION_WAIT_MS,
+    MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES, MAX_SESSION_SEARCH_HITS,
+    MAX_SESSION_SEARCH_HITS_PER_SESSION, MAX_SESSION_SEARCH_PATTERN_BYTES,
+    MAX_SESSION_SEARCH_TARGETS, MAX_SESSION_SEARCH_TIMEOUT_MS, MAX_SESSION_WAIT_MS,
     MAX_WORKER_INSTANCE_ID_BYTES,
 };
 
@@ -2200,6 +2202,354 @@ impl<'de> Deserialize<'de> for SessionOutputResult {
             wire.timed_out,
         )
         .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Parameters for `session.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionSearchParams.ts"))]
+pub struct SessionSearchParams {
+    /// Regex pattern applied to every target session's retained output.
+    pattern: String,
+    /// Sessions to search, in target order. An empty list searches every live
+    /// managed session of the daemon in session-id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<SessionId>>"))]
+    session_ids: Vec<SessionId>,
+    /// Per-session hit cap. Omission takes the daemon default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    max_hits_per_session: Option<u32>,
+    /// Overall hit cap across all targets. Omission takes the daemon default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    max_hits: Option<u32>,
+    /// Deadline for the whole call, including every session scan. Omission
+    /// takes the daemon default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    timeout_ms: Option<u32>,
+}
+
+/// Search parameter validation failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SearchParamsError {
+    /// The pattern is empty or beyond [`crate::MAX_SESSION_SEARCH_PATTERN_BYTES`].
+    #[error("{field} must be between 1 and {maximum} bytes, got {actual}")]
+    PatternBytes {
+        /// Offending field name.
+        field: &'static str,
+        /// Accepted inclusive maximum.
+        maximum: usize,
+        /// Rejected byte count.
+        actual: usize,
+    },
+    /// A cap is zero or above its ceiling.
+    #[error("{field} must be between 1 and {maximum}, got {actual}")]
+    HitCap {
+        /// Offending field name.
+        field: &'static str,
+        /// Accepted inclusive maximum.
+        maximum: u32,
+        /// Rejected value.
+        actual: u32,
+    },
+    /// The deadline is zero or above its ceiling.
+    #[error("{field} must be between 1 and {maximum}, got {actual}")]
+    Timeout {
+        /// Offending field name.
+        field: &'static str,
+        /// Accepted inclusive maximum.
+        maximum: u32,
+        /// Rejected value.
+        actual: u32,
+    },
+    /// Too many explicit session targets, or a list with duplicates.
+    #[error("{field} accepts at most {maximum} distinct sessions")]
+    Targets {
+        /// Offending field name.
+        field: &'static str,
+        /// Accepted inclusive maximum.
+        maximum: usize,
+    },
+}
+
+impl SessionSearchParams {
+    /// Creates a bounded search request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchParamsError`] for a mis-sized pattern, a zero or
+    /// over-ceiling cap or deadline, or a duplicated or over-count target list.
+    pub fn new(
+        pattern: String,
+        session_ids: Vec<SessionId>,
+        max_hits_per_session: Option<u32>,
+        max_hits: Option<u32>,
+        timeout_ms: Option<u32>,
+    ) -> Result<Self, SearchParamsError> {
+        let length = pattern.len();
+        if length == 0 || length > MAX_SESSION_SEARCH_PATTERN_BYTES {
+            return Err(SearchParamsError::PatternBytes {
+                field: "pattern",
+                maximum: MAX_SESSION_SEARCH_PATTERN_BYTES,
+                actual: length,
+            });
+        }
+        if session_ids.len() > MAX_SESSION_SEARCH_TARGETS {
+            return Err(SearchParamsError::Targets {
+                field: "session_ids",
+                maximum: MAX_SESSION_SEARCH_TARGETS,
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !session_ids.iter().all(|id| seen.insert(id.clone())) {
+            return Err(SearchParamsError::Targets {
+                field: "session_ids",
+                maximum: MAX_SESSION_SEARCH_TARGETS,
+            });
+        }
+        for (field, value, ceiling) in [
+            (
+                "max_hits_per_session",
+                max_hits_per_session,
+                MAX_SESSION_SEARCH_HITS_PER_SESSION,
+            ),
+            ("max_hits", max_hits, MAX_SESSION_SEARCH_HITS),
+        ] {
+            let Some(value) = value else {
+                continue;
+            };
+            if value == 0 || value > ceiling {
+                return Err(SearchParamsError::HitCap {
+                    field,
+                    maximum: ceiling,
+                    actual: value,
+                });
+            }
+        }
+        if let Some(timeout) = timeout_ms {
+            if timeout == 0 || timeout > MAX_SESSION_SEARCH_TIMEOUT_MS {
+                return Err(SearchParamsError::Timeout {
+                    field: "timeout_ms",
+                    maximum: MAX_SESSION_SEARCH_TIMEOUT_MS,
+                    actual: timeout,
+                });
+            }
+        }
+        Ok(Self {
+            pattern,
+            session_ids,
+            max_hits_per_session,
+            max_hits,
+            timeout_ms,
+        })
+    }
+
+    /// Returns the regex pattern.
+    #[must_use]
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// Returns the explicit targets; empty means every live managed session.
+    #[must_use]
+    pub fn session_ids(&self) -> &[SessionId] {
+        &self.session_ids
+    }
+
+    /// Returns the per-session hit cap.
+    #[must_use]
+    pub const fn max_hits_per_session(&self) -> Option<u32> {
+        self.max_hits_per_session
+    }
+
+    /// Returns the overall hit cap.
+    #[must_use]
+    pub const fn max_hits(&self) -> Option<u32> {
+        self.max_hits
+    }
+
+    /// Returns the requested deadline in milliseconds.
+    #[must_use]
+    pub const fn timeout_ms(&self) -> Option<u32> {
+        self.timeout_ms
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionSearchParams {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireParams {
+            pattern: String,
+            #[serde(default)]
+            session_ids: Vec<SessionId>,
+            #[serde(default)]
+            max_hits_per_session: Option<u32>,
+            #[serde(default)]
+            max_hits: Option<u32>,
+            #[serde(default)]
+            timeout_ms: Option<u32>,
+        }
+
+        let wire = WireParams::deserialize(deserializer)?;
+        Self::new(
+            wire.pattern,
+            wire.session_ids,
+            wire.max_hits_per_session,
+            wire.max_hits,
+            wire.timeout_ms,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One match in a session's retained output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionSearchHit.ts"))]
+pub struct SessionSearchHit {
+    /// Logical session whose ring matched.
+    pub session_id: SessionId,
+    /// Absolute runtime offset of the first matched byte; the cursor a client
+    /// jumps to with `session output`.
+    pub offset: OutputOffset,
+    /// Absolute offset of the first byte of the line containing the match.
+    pub line_start: OutputOffset,
+    /// Exclusive offset after the line's terminator, or after the retained
+    /// end when the line is still open.
+    pub line_end: OutputOffset,
+    /// Bounded excerpt of the containing line, lossy UTF-8, at most
+    /// [`crate::MAX_SESSION_SEARCH_EXCERPT_BYTES`] bytes.
+    pub excerpt: String,
+}
+
+/// Why one target session contributed no hits to a `session.search` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionSearchSkipReason.ts"))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSearchSkipReason {
+    /// The session's worker predates output search and does not serve it.
+    SearchUnsupported,
+    /// The session's runtime was replaced or ended while it was searched; its
+    /// partial hits were dropped.
+    RuntimeChanged,
+    /// The session's worker refused or failed the scan; it is skipped so one
+    /// broken runtime never fails a fleet-wide search.
+    ScanFailed,
+}
+
+/// One target session a `session.search` could not report hits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionSearchSkip.ts"))]
+pub struct SessionSearchSkip {
+    /// Logical session that was skipped.
+    pub session_id: SessionId,
+    /// Why it contributed nothing.
+    pub reason: SessionSearchSkipReason,
+}
+
+/// Result of `session.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionSearchResult.ts"))]
+pub struct SessionSearchResult {
+    /// Matches in session-id order, then offset order. Empty when nothing
+    /// matched or every target was skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<SessionSearchHit>>"))]
+    pub hits: Vec<SessionSearchHit>,
+    /// Number of target sessions actually scanned.
+    pub sessions_searched: u32,
+    /// Targets that contributed no hits for a stated reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<SessionSearchSkip>>"))]
+    pub skipped: Vec<SessionSearchSkip>,
+    /// Sessions whose ring may hold more matches than reported: the scan hit
+    /// its per-session cap, the overall cap filled the result, the deadline
+    /// or the response budget truncated the scan, or the worker's response
+    /// was trimmed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<SessionId>>"))]
+    pub sessions_with_more: Vec<SessionId>,
+    /// Whether the overall hit cap stopped the scan; more matches may exist.
+    pub total_cap_hit: bool,
+    /// Whether the deadline ended some session's scan; its hits cover only the
+    /// scanned prefix.
+    pub deadline_hit: bool,
+}
+
+impl SessionSearchResult {
+    /// Assembles a validated result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObservationParamsError::InvalidOutputOffsetOrder`] when a
+    /// hit's offsets are not ordered `line_start <= offset < line_end`.
+    pub fn new(
+        hits: Vec<SessionSearchHit>,
+        sessions_searched: u32,
+        skipped: Vec<SessionSearchSkip>,
+        sessions_with_more: Vec<SessionId>,
+        total_cap_hit: bool,
+        deadline_hit: bool,
+    ) -> Result<Self, ObservationParamsError> {
+        for hit in &hits {
+            if hit.line_start.get() > hit.offset.get() || hit.offset.get() >= hit.line_end.get() {
+                return Err(ObservationParamsError::InvalidOutputOffsetOrder);
+            }
+        }
+        Ok(Self {
+            hits,
+            sessions_searched,
+            skipped,
+            sessions_with_more,
+            total_cap_hit,
+            deadline_hit,
+        })
+    }
+
+    /// Returns the matches.
+    #[must_use]
+    pub fn hits(&self) -> &[SessionSearchHit] {
+        &self.hits
+    }
+
+    /// Returns how many sessions were scanned.
+    #[must_use]
+    pub const fn sessions_searched(&self) -> u32 {
+        self.sessions_searched
+    }
+
+    /// Returns the skipped targets.
+    #[must_use]
+    pub fn skipped(&self) -> &[SessionSearchSkip] {
+        &self.skipped
+    }
+
+    /// Returns the sessions that may hold more matches than reported.
+    #[must_use]
+    pub fn sessions_with_more(&self) -> &[SessionId] {
+        &self.sessions_with_more
+    }
+
+    /// Returns whether the overall cap stopped the scan.
+    #[must_use]
+    pub const fn total_cap_hit(&self) -> bool {
+        self.total_cap_hit
+    }
+
+    /// Returns whether the deadline ended some session's scan.
+    #[must_use]
+    pub const fn deadline_hit(&self) -> bool {
+        self.deadline_hit
     }
 }
 

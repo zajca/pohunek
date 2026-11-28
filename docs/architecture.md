@@ -579,7 +579,7 @@ screen state, and the daemon forwards both to `session.screen` as
 `screen_model`/`format_version` (issue #2538). The fields are optional on the
 wire: an older peer omits them and a newer peer ignores them, because no
 receiving type in either protocol window denies unknown fields, so they are
-additive without a version bump (worker protocol stays 9, window 8..=9; public
+additive without a version bump (worker protocol is 10, window 9..=10; public
 protocol stays 5). Absent means `vt100` / `1`, i.e. an N-1 worker or the vt100
 fallback build. The tracker stamps both from `TerminalTracker::model()` and
 `CURRENT_FORMAT_VERSION`, which a pin or repaint change bumps; the committed
@@ -888,7 +888,7 @@ states the contract and then the current state.
 
 - **Live workers.** The private worker protocol negotiates the range
   `PREVIOUS_VERSION..=CURRENT_VERSION` (`crates/worker-protocol/src/version.rs`,
-  currently 8 and 9), so a worker started by N-1 keeps serving through a daemon
+  currently 9 and 10), so a worker started by N-1 keeps serving through a daemon
   update. A worker below the window is not adopted, and the upgrade preflight
   reports its session as `would_not_be_adopted`.
 - **Worker journal.** The daemon reads the previous journal schema. The

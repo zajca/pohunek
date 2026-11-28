@@ -5,11 +5,15 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
+use pohunek_worker_protocol::OutputSearchHit;
 use tokio::sync::Notify;
 
 use pohunek_terminal::{ProbeGuard, ScreenLink, TerminalSnapshot, TerminalTracker};
-use pohunek_worker_protocol::MAX_DATA_PAYLOAD_BYTES;
+use pohunek_worker_protocol::{
+    MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES, OUTPUT_SEARCH_PATTERN_BYTES,
+};
 
 use crate::probe::ProbeReplies;
 
@@ -22,6 +26,9 @@ pub enum RingError {
         /// Invalid field name.
         field: &'static str,
     },
+    /// A search pattern does not compile within the size limit.
+    #[error("search pattern failed to compile: {0}")]
+    BadPattern(String),
     /// The runtime's byte offset would overflow.
     #[error("runtime output offset overflowed")]
     OffsetOverflow,
@@ -92,6 +99,69 @@ pub struct ObservationPage {
     pub has_more: bool,
     /// Whether the output source has reached EOF.
     pub exited: bool,
+}
+
+/// Outcome of one bounded retained-output search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingSearch {
+    /// Matches in offset order, at most the requested hit cap.
+    pub hits: Vec<OutputSearchHit>,
+    /// First retained byte offset the scan covered.
+    pub history_start_offset: u64,
+    /// Offset immediately after the scanned retained bytes.
+    pub end_offset: u64,
+    /// Whether every retained byte was scanned and every found match kept.
+    pub complete: bool,
+    /// Whether the deadline ended the scan before the retained end.
+    pub deadline_hit: bool,
+}
+
+/// Maximum compiled size of one search regex, in bytes.
+///
+/// The `regex` crate's own default compile limit is 10 MiB; the tighter 1 MiB
+/// bound keeps a pathological pattern from occupying worker memory while still
+/// admitting every ordinary expression.
+const SEARCH_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+
+/// Bytes before the match kept in a search excerpt when the line is longer.
+///
+/// Keeps the match visible with a little left-hand context; the full line is
+/// recoverable through `line_start`.
+const SEARCH_EXCERPT_BEFORE_BYTES: usize = 64;
+
+/// Builds one hit: absolute offsets of the match and its containing line, and
+/// a bounded lossy UTF-8 excerpt of that line around the match.
+fn build_search_hit(bytes: &[u8], base: u64, match_start: u64) -> OutputSearchHit {
+    let relative_start =
+        usize::try_from(match_start - base).expect("match position within the snapshot buffer");
+    let line_start = bytes[..relative_start]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |position| position + 1);
+    let line_end = bytes[relative_start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |position| relative_start + position + 1);
+    // Window starts at the line when it begins near the match, else shortly
+    // before the match, and never exceeds the line or the excerpt cap.
+    let excerpt_start = line_start.max(relative_start.saturating_sub(SEARCH_EXCERPT_BEFORE_BYTES));
+    let excerpt_end = line_end
+        .min(excerpt_start + OUTPUT_SEARCH_EXCERPT_BYTES)
+        .max(excerpt_start);
+    let mut excerpt_bytes = &bytes[excerpt_start..excerpt_end];
+    while let Some(last) = excerpt_bytes.last() {
+        if *last == b'\n' || *last == b'\r' {
+            excerpt_bytes = &excerpt_bytes[..excerpt_bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    OutputSearchHit {
+        offset: match_start,
+        line_start: base + line_start as u64,
+        line_end: base + line_end as u64,
+        excerpt: String::from_utf8_lossy(excerpt_bytes).into_owned(),
+    }
 }
 
 /// Event delivered to one bounded subscriber.
@@ -388,6 +458,125 @@ impl OutputHub {
             () = cancellation.cancelled() => {}
         }
     }
+
+    /// Runs one bounded regex search over a snapshot of the retained ring.
+    ///
+    /// The snapshot copies the retained bytes under the ring lock (one
+    /// transient allocation bounded by the ring's own history budget); the
+    /// scan and excerpt building then run
+    /// without the lock, so a concurrent PTY push is never blocked by the
+    /// scan. Matches are reported in offset order, capped at `max_hits`; a
+    /// window past [`Self::SEARCH_WINDOW_BYTES`] or the `deadline` ends the
+    /// scan with [`RingSearch::complete`] false. Retained bytes are opaque PTY
+    /// bytes, so the pattern is compiled as a byte regex and excerpts decode
+    /// lossily.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RingError::BadPattern`] when `pattern` does not compile, and
+    /// [`RingError::InvalidLimit`] for a zero hit cap.
+    pub fn search(
+        &self,
+        pattern: &str,
+        max_hits: usize,
+        deadline: Instant,
+    ) -> Result<RingSearch, RingError> {
+        if pattern.len() > OUTPUT_SEARCH_PATTERN_BYTES {
+            return Err(RingError::InvalidLimit { field: "pattern" });
+        }
+        if max_hits == 0 {
+            return Err(RingError::InvalidLimit { field: "max_hits" });
+        }
+        let regex = regex::bytes::RegexBuilder::new(pattern)
+            .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|error| RingError::BadPattern(error.to_string()))?;
+        // One memcpy at most as large as the ring's history budget. Held only
+        // for the copy, never for the scan.
+        let (start, end, bytes) = {
+            let state = lock(&self.inner);
+            (
+                state.ring.start_offset,
+                state.ring.next_offset,
+                state.ring.bytes.iter().copied().collect::<Vec<u8>>(),
+            )
+        };
+        let mut hits = Vec::new();
+        let mut complete = true;
+        let mut deadline_hit = false;
+        if !bytes.is_empty() {
+            let mut window_start = 0usize;
+            let mut overlap_starts: Vec<usize> = Vec::new();
+            while window_start < bytes.len() {
+                if Instant::now() >= deadline {
+                    complete = false;
+                    deadline_hit = true;
+                    break;
+                }
+                let window_end = bytes.len().min(window_start + Self::SEARCH_WINDOW_BYTES);
+                let window = &bytes[window_start..window_end];
+                for matched in regex.find_iter(window) {
+                    if matched.start() == matched.end() {
+                        // A zero-length match carries no cursor to jump to.
+                        continue;
+                    }
+                    let relative = window_start + matched.start();
+                    if window_start > 0
+                        && matched.start() < Self::SEARCH_WINDOW_OVERLAP_BYTES
+                        && overlap_starts.contains(&relative)
+                    {
+                        // Already reported from the previous window.
+                        continue;
+                    }
+                    let hit =
+                        build_search_hit(&bytes, start, (relative as u64).saturating_add(start));
+                    hits.push(hit);
+                    if hits.len() >= max_hits {
+                        complete = false;
+                        break;
+                    }
+                }
+                if hits.len() >= max_hits {
+                    break;
+                }
+                // Carry the overlap tail into the next window for deduplication.
+                overlap_starts = hits
+                    .iter()
+                    .map(|hit| {
+                        usize::try_from(hit.offset - start)
+                            .expect("hit position within the snapshot buffer")
+                    })
+                    .filter(|offset| {
+                        *offset >= window_end.saturating_sub(Self::SEARCH_WINDOW_OVERLAP_BYTES)
+                    })
+                    .collect();
+                if window_end == bytes.len() {
+                    break;
+                }
+                window_start = window_end.saturating_sub(Self::SEARCH_WINDOW_OVERLAP_BYTES);
+            }
+        }
+        Ok(RingSearch {
+            hits,
+            history_start_offset: start,
+            end_offset: end,
+            complete,
+            deadline_hit,
+        })
+    }
+
+    /// Longest scan window of one search, in bytes.
+    ///
+    /// Scanning the snapshot in windows lets the deadline between windows end
+    /// a pathological scan while keeping the scratch buffer bounded
+    /// ([`Self::SEARCH_WINDOW_BYTES`] plus the overlap) instead of matching
+    /// over the whole ring copy at once.
+    pub(crate) const SEARCH_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+    /// Overlap between consecutive scan windows, in bytes.
+    ///
+    /// Longer than the largest legal match of a bounded pattern window; a
+    /// match starting inside it is reported by exactly one window.
+    pub(crate) const SEARCH_WINDOW_OVERLAP_BYTES: usize = 64 * 1024;
 
     /// Resizes the terminal model after a successful PTY resize.
     pub fn resize(&self, rows: u16, cols: u16) {
@@ -905,10 +1094,136 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputCompletion, OutputEvent, OutputHub, OutputSnapshot, RingError};
+    use super::{
+        build_search_hit, OutputCompletion, OutputEvent, OutputHub, OutputSnapshot, RingError,
+    };
     use pohunek_terminal::TerminalSnapshot;
-    use pohunek_worker_protocol::MAX_DATA_PAYLOAD_BYTES;
+    use pohunek_worker_protocol::{MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn past_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn search_finds_a_match_with_its_line_and_cursor() {
+        let hub = OutputHub::new(4096, 4096, 2, 10).expect("hub");
+        hub.push(b"first line\nneedle in second\nthird")
+            .expect("push");
+        let search = hub.search("needle", 8, past_deadline()).expect("search");
+        assert_eq!(search.hits.len(), 1);
+        let hit = &search.hits[0];
+        assert_eq!(hit.line_start, 11);
+        assert_eq!(hit.line_end, 28);
+        assert_eq!(hit.excerpt, "needle in second");
+        assert_eq!(hit.offset, 11);
+        assert!(search.complete);
+        assert!(!search.deadline_hit);
+        assert_eq!(search.history_start_offset, 0);
+        assert_eq!(search.end_offset, 33);
+    }
+
+    #[test]
+    fn search_over_an_empty_ring_reports_nothing_and_completes() {
+        let hub = OutputHub::new(4096, 4096, 2, 10).expect("hub");
+        let search = hub.search("needle", 8, past_deadline()).expect("search");
+        assert!(search.hits.is_empty());
+        assert!(search.complete);
+        assert!(!search.deadline_hit);
+        assert_eq!(search.end_offset, 0);
+    }
+
+    #[test]
+    fn search_reports_every_repeat_and_respects_the_hit_cap() {
+        let hub = OutputHub::new(4096, 4096, 2, 10).expect("hub");
+        hub.push(b"hit hit hit hit").expect("push");
+        let all = hub.search("hit", 8, past_deadline()).expect("search");
+        assert_eq!(
+            all.hits.iter().map(|hit| hit.offset).collect::<Vec<_>>(),
+            [0, 4, 8, 12]
+        );
+        let capped = hub
+            .search("hit", 2, past_deadline())
+            .expect("capped search");
+        assert_eq!(capped.hits.len(), 2);
+        assert!(!capped.complete, "the cap truncates the result");
+    }
+
+    #[test]
+    fn search_finds_a_match_spanning_a_reader_push_boundary() {
+        // The ring stores a byte deque fed by separate pushes; a match that
+        // straddles a push boundary must still be found over the snapshot.
+        let hub = OutputHub::new(4096, 4096, 2, 10).expect("hub");
+        hub.push(b"first-").expect("push");
+        hub.push(b"second").expect("push");
+        let search = hub
+            .search("first-second", 8, past_deadline())
+            .expect("search");
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.hits[0].offset, 0);
+        assert_eq!(search.hits[0].line_start, 0);
+        assert_eq!(search.hits[0].line_end, 12);
+    }
+
+    #[test]
+    fn search_excerpts_a_long_line_around_the_match() {
+        let hub = OutputHub::new(8192, 8192, 2, 10).expect("hub");
+        let filler = "x".repeat(200);
+        hub.push(format!("{filler}needle{filler}\n").as_bytes())
+            .expect("push");
+        let search = hub.search("needle", 8, past_deadline()).expect("search");
+        assert_eq!(search.hits.len(), 1);
+        assert!(search.hits[0].excerpt.len() <= OUTPUT_SEARCH_EXCERPT_BYTES);
+        assert!(search.hits[0].excerpt.contains("needle"));
+        // The full line stays reachable through the offsets.
+        assert_eq!(search.hits[0].line_start, 0);
+        assert_eq!(search.hits[0].line_end, 407);
+    }
+
+    #[test]
+    fn search_decodes_invalid_utf8_lossily() {
+        let hub = OutputHub::new(4096, 4096, 2, 10).expect("hub");
+        hub.push(&[b'\n', 0xff, b'a', b'r', b'g', b'\n'])
+            .expect("push");
+        let search = hub.search("arg", 8, past_deadline()).expect("search");
+        assert_eq!(search.hits.len(), 1);
+        assert!(search.hits[0].excerpt.contains("arg"));
+        assert!(
+            search.hits[0].excerpt.contains('\u{fffd}'),
+            "the invalid byte decodes lossily"
+        );
+    }
+
+    #[test]
+    fn search_refuses_an_uncompilable_pattern() {
+        let hub = OutputHub::new(4096, 4096, 2, 10).expect("hub");
+        let error = hub
+            .search("(unclosed", 8, past_deadline())
+            .expect_err("pattern must not compile");
+        assert!(matches!(error, RingError::BadPattern(_)));
+    }
+
+    #[test]
+    fn search_ignores_bytes_evicted_from_the_ring() {
+        // A 16-byte ring retains only the tail; the evicted prefix never matches.
+        let hub = OutputHub::new(16, 16, 2, 10).expect("hub");
+        hub.push(b"needle-first\nneedle-second").expect("push");
+        let search = hub.search("needle", 8, past_deadline()).expect("search");
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.history_start_offset, 10);
+        assert_eq!(search.hits[0].offset, 13);
+        assert_eq!(search.hits[0].line_start, 13);
+    }
+
+    #[test]
+    fn excerpt_builder_line_bounds_survive_a_trailing_open_line() {
+        let bytes = b"open line tail";
+        let hit = build_search_hit(bytes, 5, 9);
+        assert_eq!(hit.line_start, 5);
+        assert_eq!(hit.line_end, 5 + bytes.len() as u64);
+        assert_eq!(hit.excerpt, "open line tail");
+    }
 
     #[tokio::test]
     async fn one_push_shares_a_single_buffer_between_live_subscribers() {

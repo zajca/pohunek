@@ -455,6 +455,13 @@ fn dynamic_command(context: CompletionContext) -> Command {
                         with_target_completer(subcommand, &context)
                     } else if subcommand
                         .get_arguments()
+                        .any(|arg| arg.get_id() == "sessions")
+                    {
+                        // `session search --session` takes the same target
+                        // spelling, one target per flag occurrence.
+                        with_target_completer(subcommand, &context)
+                    } else if subcommand
+                        .get_arguments()
                         .any(|arg| arg.get_id() == SPAWNED_BY_ARG)
                     {
                         with_spawner_completer(subcommand, &context)

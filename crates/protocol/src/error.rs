@@ -59,6 +59,8 @@ pub const SESSION_RETENTION_SELECTOR_UNSUPPORTED_CODE: &str =
     "session_retention_selector_unsupported";
 /// Error code a client raises when the daemon cannot honor `session.remove_tree`.
 pub const SESSION_REMOVE_TREE_UNSUPPORTED_CODE: &str = "session_remove_tree_unsupported";
+/// Error code a client raises when the daemon does not serve `session.search`.
+pub const SESSION_SEARCH_UNSUPPORTED_CODE: &str = "session_search_unsupported";
 /// Error code a client raises when the daemon does not serve `subscribe`
 /// heartbeats.
 pub const SUBSCRIBE_HEARTBEAT_UNSUPPORTED_CODE: &str = "subscribe_heartbeat_unsupported";
@@ -445,6 +447,21 @@ impl ProtocolError {
     #[must_use]
     pub fn observation(code: &'static str, msg: &'static str) -> Self {
         Self::new(ErrorClass::Runtime, code, msg, None)
+    }
+
+    /// The canonical rejection for a `session.search` pattern that does not
+    /// compile.
+    ///
+    /// The message names the regex compile failure; it echoes the caller's own
+    /// pattern error, never any session output.
+    #[must_use]
+    pub fn session_search_pattern_invalid(detail: impl Into<String>) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_search_pattern_invalid",
+            detail,
+            Some("use a smaller regular expression that compiles".to_owned()),
+        )
     }
 
     /// The canonical rejection for input outside an agent's safe-text contract.
@@ -1922,6 +1939,22 @@ impl ProtocolError {
             ErrorClass::Daemon,
             SESSION_REMOVE_TREE_UNSUPPORTED_CODE,
             format!("{target} predates session.remove_tree; nothing was sent"),
+            Some("upgrade the daemon, then retry".to_owned()),
+        )
+    }
+
+    /// The `daemon/session_search_unsupported` error a client raises before it
+    /// sends `session.search` to a daemon that does not serve the method.
+    #[must_use]
+    pub fn session_search_unsupported(host: Option<&str>) -> Self {
+        let target = host.map_or_else(
+            || "the local daemon".to_owned(),
+            |route| format!("host '{route}'"),
+        );
+        Self::new(
+            ErrorClass::Daemon,
+            SESSION_SEARCH_UNSUPPORTED_CODE,
+            format!("{target} predates session.search; nothing was sent"),
             Some("upgrade the daemon, then retry".to_owned()),
         )
     }

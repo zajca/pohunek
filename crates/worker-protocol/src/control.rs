@@ -35,6 +35,8 @@ pub enum Capability {
     ControlPlaneObservation,
     /// Durable provider-managed subagent lifecycle observation.
     SubagentObservation,
+    /// Bounded regex search over the retained output ring.
+    OutputSearch,
 }
 
 /// Describes the worker runtime lifecycle.
@@ -1380,6 +1382,21 @@ pub enum RequestKind {
         /// Optional bounded wait when the cursor is at the current end.
         wait_ms: u64,
     },
+    /// Executes one bounded regex search over the retained output ring.
+    ///
+    /// Sent only to a worker that granted [`Capability::OutputSearch`]; the
+    /// scan runs off the control path inside the worker.
+    SearchOutput {
+        /// Exact leased runtime scope.
+        scope: RuntimeScope,
+        /// Validated regex pattern. The worker compiles it again with the
+        /// agreed size limit; an uncompilable pattern is an error.
+        pattern: String,
+        /// Maximum hits returned for this runtime.
+        max_hits: u32,
+        /// Wall-clock bound on the scan, in milliseconds.
+        deadline_ms: u64,
+    },
     /// Executes one deduplicated input plan.
     WritePlan {
         /// Exact leased runtime scope.
@@ -1440,6 +1457,7 @@ impl RequestKind {
             Self::OpenDataStream { .. } => "open_data_stream",
             Self::TerminalSnapshot { .. } => "terminal_snapshot",
             Self::ReadOutput { .. } => "read_output",
+            Self::SearchOutput { .. } => "search_output",
             Self::WritePlan { .. } => "write_plan",
             Self::Resize { .. } => "resize",
             Self::Stop { .. } => "stop",
@@ -1529,6 +1547,20 @@ pub enum ResponseKind {
         /// Worker monotonic millisecond expiry.
         expires_at_ms: u64,
     },
+    /// Reports the outcome of one bounded retained-output search.
+    OutputSearched {
+        /// Matches in offset order. An excerpt is bounded lossy UTF-8 of the
+        /// line around the match.
+        hits: Vec<OutputSearchHit>,
+        /// First retained byte offset the scan covered.
+        history_start_offset: u64,
+        /// Offset immediately after the scanned retained bytes.
+        end_offset: u64,
+        /// Whether every retained byte was scanned and every match kept.
+        complete: bool,
+        /// Whether the scan stopped at its deadline before the ring end.
+        deadline_hit: bool,
+    },
     /// Reports successful input completion.
     WriteCompleted {
         /// Deduplicated write acknowledgement.
@@ -1603,6 +1635,33 @@ pub struct OutputGap {
     /// Offset immediately after the missing range.
     pub missing_end: u64,
 }
+
+/// One regex match in a worker's retained output ring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSearchHit {
+    /// Absolute runtime offset of the first matched byte.
+    pub offset: u64,
+    /// Absolute offset of the first byte of the containing line.
+    pub line_start: u64,
+    /// Exclusive offset after the line terminator, or after the retained end
+    /// when the line is still open.
+    pub line_end: u64,
+    /// Bounded lossy UTF-8 excerpt of the containing line.
+    pub excerpt: String,
+}
+
+/// Maximum bytes of one [`OutputSearchHit::excerpt`].
+///
+/// Excerpts are line-clipped windows around a match; 128 bytes is enough to
+/// identify the line and keeps a full hit response inside the worker's default
+/// control line even under worst-case JSON escaping.
+pub const OUTPUT_SEARCH_EXCERPT_BYTES: usize = 128;
+
+/// Maximum UTF-8 bytes of one `SearchOutput` pattern.
+///
+/// Keeps the request line small and bounds the regex compile; the compile
+/// itself is additionally size-limited by the worker.
+pub const OUTPUT_SEARCH_PATTERN_BYTES: usize = 1024;
 
 /// Message of the retryable [`ControlCode::RuntimeFault`] that answers a stop
 /// whose wait for the runtime's terminal journal commit elapsed.

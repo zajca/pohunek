@@ -148,6 +148,80 @@ pub const MAX_COMMAND_TIMEOUT_MS: u32 = 60_000;
 /// amortizing automation round trips.
 pub const MAX_SESSION_WAIT_MS: u32 = 8_000;
 
+/// Maximum UTF-8 bytes in one `session.search` regex pattern.
+///
+/// A pattern beyond this length cannot express a useful bounded search and
+/// keeps request parsing and the regex compile bounded. The compile itself is
+/// additionally capped by [`SESSION_SEARCH_REGEX_SIZE_LIMIT`].
+pub const MAX_SESSION_SEARCH_PATTERN_BYTES: usize = 1024;
+
+/// Maximum compiled size of one `session.search` regex, in bytes.
+///
+/// The `regex` crate's own default compile limit is 10 MiB; the tighter 1 MiB
+/// bound keeps a pathological pattern from occupying worker or daemon memory
+/// while still admitting every ordinary expression.
+pub const SESSION_SEARCH_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+
+/// Maximum number of sessions one `session.search` request may target.
+///
+/// 128 covers the issue's acceptance scale (50 full rings) with headroom and
+/// bounds the fan-out's aggregate scan work and the result's skip lists.
+pub const MAX_SESSION_SEARCH_TARGETS: usize = 128;
+
+/// Default overall hit cap of one `session.search`, across its targets.
+///
+/// With [`MAX_SESSION_SEARCH_EXCERPT_BYTES`] excerpts, worst-case JSON
+/// escaping of every hit stays far below [`MAX_SESSION_SEARCH_RESULT_BYTES`].
+pub const DEFAULT_SESSION_SEARCH_MAX_HITS: u32 = 128;
+
+/// Absolute ceiling on the `session.search` overall hit cap.
+///
+/// Bound on the daemon's aggregation work and the serialized result: at
+/// worst-case escaping an excerpt can occupy roughly six times its byte
+/// length, and 256 such hits plus metadata stay inside
+/// [`MAX_SESSION_SEARCH_RESULT_BYTES`].
+pub const MAX_SESSION_SEARCH_HITS: u32 = 256;
+
+/// Default per-session hit cap of one `session.search`.
+///
+/// Keeps one noisy ring from consuming the overall cap before its peers are
+/// searched.
+pub const DEFAULT_SESSION_SEARCH_MAX_HITS_PER_SESSION: u32 = 64;
+
+/// Absolute ceiling on the `session.search` per-session hit cap.
+///
+/// Equals [`MAX_SESSION_SEARCH_HITS`], so one target can at most consume the
+/// whole overall budget and never force the daemon to drop a peer's hits
+/// because of the ceiling alone.
+pub const MAX_SESSION_SEARCH_HITS_PER_SESSION: u32 = 256;
+
+/// Default `session.search` deadline, in milliseconds.
+///
+/// A linear scan over the default fleet (50 full 10 MiB rings) finishes well
+/// inside it; the deadline only bounds pathological rings or patterns.
+pub const DEFAULT_SESSION_SEARCH_TIMEOUT_MS: u32 = 10_000;
+
+/// Absolute ceiling on a requested `session.search` deadline, in milliseconds.
+///
+/// Bounds the lifetime of one abandoned search task under any operator or
+/// client setting while admitting the largest configured rings (256 MiB each)
+/// on slower hosts.
+pub const MAX_SESSION_SEARCH_TIMEOUT_MS: u32 = 30_000;
+
+/// Maximum UTF-8 bytes of one `session.search` excerpt.
+///
+/// Excerpts are line-clipped windows around a match; 128 bytes is enough to
+/// identify the line and keeps the whole hit list inside the response budget
+/// under worst-case JSON escaping.
+pub const MAX_SESSION_SEARCH_EXCERPT_BYTES: usize = 128;
+
+/// Maximum serialized `session.search` result bytes.
+///
+/// Chosen as half of [`MAX_CONTROL_LINE_BYTES`] like [`MAX_SESSION_DIFF_BYTES`]
+/// so the full response envelope is guaranteed to fit one control line even in
+/// the worst case, because excerpts can require six-fold JSON escaping.
+pub const MAX_SESSION_SEARCH_RESULT_BYTES: usize = 512 * 1024;
+
 /// Absolute ceiling on a `session.wait_turn` duration, in milliseconds.
 ///
 /// A daemon's configured turn-wait ceiling must not exceed it, so it bounds

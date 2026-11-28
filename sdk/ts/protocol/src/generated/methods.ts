@@ -105,6 +105,8 @@ import type {
   SessionRetentionResult,
   SessionScreenParams,
   SessionScreenResult,
+  SessionSearchParams,
+  SessionSearchResult,
   SessionSetMetadataParams,
   SessionSetMetadataResult,
   SessionStopResult,
@@ -178,6 +180,7 @@ export interface Methods {
   "session.resume": { params: SessionResumeParams; output: SessionResumeResult };
   "session.retention.sweep": { params: SessionRetentionParams; output: SessionRetentionResult };
   "session.screen": { params: SessionScreenParams; output: SessionScreenResult };
+  "session.search": { params: SessionSearchParams; output: SessionSearchResult };
   "session.set_metadata": { params: SessionSetMetadataParams; output: SessionSetMetadataResult };
   "session.stop": { params: SessionId; output: SessionStopResult };
   "session.wait": { params: SessionWaitParams; output: SessionWaitResult };
@@ -247,6 +250,7 @@ export const METHOD_NAMES = [
   "session.resume",
   "session.retention.sweep",
   "session.screen",
+  "session.search",
   "session.set_metadata",
   "session.stop",
   "session.wait",

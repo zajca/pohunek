@@ -311,6 +311,7 @@ fn host_inspect_adds_only_the_two_optional_keys() {
             "runtime_api",
             "runtime_features",
             "session_screen_links_supported",
+            "session_search_supported",
             "subscribe_heartbeat",
         ]
     );

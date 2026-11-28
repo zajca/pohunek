@@ -7409,6 +7409,7 @@ fn classify_connect_error(error: &WorkerError) -> (RuntimeState, &'static str) {
         WorkerError::ObservationUnsupported { .. } => {
             (RuntimeState::Incompatible, "observation_unsupported")
         }
+        WorkerError::SearchUnsupported { .. } => (RuntimeState::Incompatible, "search_unsupported"),
         WorkerError::Socket { .. }
         | WorkerError::Protocol(_)
         | WorkerError::Rejected { .. }

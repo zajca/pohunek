@@ -32340,3 +32340,113 @@ async fn a_fast_turn_nobody_asked_for_edges_activity_but_opens_no_turn() {
     );
     registry.stop(&id).await.expect("stop the session");
 }
+
+#[tokio::test]
+async fn managed_search_scans_the_ring_and_the_hit_cursor_jumps_through_session_output() {
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
+
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            ["-c", "printf 'first line\\nneedle here\\n'; sleep 30"],
+        ),
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    wait_until("the ring to hold the needle", || async {
+        let output = read_session_output_after_rejection(&registry, &created.id).await;
+        output.contains("needle here").then_some(())
+    })
+    .await;
+
+    let invalid = protocol::SessionSearchParams::new(
+        "(unclosed".to_owned(),
+        vec![created.id.clone()],
+        None,
+        None,
+        None,
+    )
+    .expect("valid params");
+    let error = registry
+        .search(&invalid)
+        .await
+        .expect_err("an uncompilable pattern is a typed error");
+    assert_eq!(error.code, "session_search_pattern_invalid");
+
+    let unknown = protocol::SessionSearchParams::new(
+        "needle".to_owned(),
+        vec![SessionId("s-missing".to_owned())],
+        None,
+        None,
+        None,
+    )
+    .expect("valid params");
+    let error = registry
+        .search(&unknown)
+        .await
+        .expect_err("an unknown explicit target fails the call");
+    assert_eq!(error.code, "session_not_found");
+
+    // An empty target list searches every live managed session.
+    let params =
+        protocol::SessionSearchParams::new("needle".to_owned(), Vec::new(), None, None, None)
+            .expect("valid params");
+    let result = registry.search(&params).await.expect("search succeeds");
+    assert_eq!(result.sessions_searched(), 1);
+    assert!(result.skipped().is_empty());
+    assert!(!result.deadline_hit);
+    assert!(!result.total_cap_hit);
+    assert_eq!(result.hits().len(), 1);
+    let hit = &result.hits()[0];
+    assert_eq!(hit.session_id, created.id);
+    assert_eq!(hit.excerpt, "needle here");
+
+    // The hit cursor jumps into the matching line through `session output`.
+    let screen = registry.screen(&created.id).await.expect("screen snapshot");
+    let output = registry
+        .output(
+            &SessionOutputParams::new(
+                created.id.clone(),
+                Some(screen.runtime.clone()),
+                Some(OutputOffset::new(hit.line_start.get())),
+                64,
+                None,
+            )
+            .expect("output params"),
+        )
+        .await
+        .expect("output page");
+    let decoded = BASE64_STANDARD
+        .decode(output.data_base64())
+        .expect("valid output base64");
+    assert!(
+        String::from_utf8_lossy(&decoded).starts_with("needle here"),
+        "the cursor lands on the matching line: {decoded:?}"
+    );
+
+    registry.stop(&created.id).await.expect("stop the session");
+}
+
+#[tokio::test]
+async fn managed_search_reports_an_empty_ring_without_matches() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let params = protocol::SessionSearchParams::new(
+        "anything".to_owned(),
+        vec![created.id.clone()],
+        None,
+        None,
+        None,
+    )
+    .expect("valid params");
+    let result = registry.search(&params).await.expect("search succeeds");
+    assert_eq!(result.sessions_searched(), 1);
+    assert!(result.hits().is_empty());
+    assert!(result.sessions_with_more().is_empty());
+    registry.stop(&created.id).await.expect("stop the session");
+}

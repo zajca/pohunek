@@ -555,6 +555,7 @@ async fn handle_negotiated(
             session::handle_session_detection(request, &state.sessions).await
         }
         method::SESSION_OUTPUT => session::handle_session_output(request, &state.sessions).await,
+        method::SESSION_SEARCH => session::handle_session_search(request, &state.sessions).await,
         method::SESSION_READ => session::handle_session_read(request, &state.sessions).await,
         method::SESSION_WAIT => session::handle_session_wait(request, &state.sessions).await,
         method::SESSION_WAIT_TURN => {

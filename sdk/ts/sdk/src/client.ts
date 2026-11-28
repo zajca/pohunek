@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SESSION_SEARCH_TIMEOUT_MS,
   MAX_SESSION_WAIT_MS,
   MAX_SESSION_WAIT_TURN_MS,
   MAX_WORKER_INSTANCE_ID_BYTES,
@@ -23,6 +24,8 @@ import {
   type SessionNewParams,
   type SessionScreenParams,
   type SessionScreenResult,
+  type SessionSearchParams,
+  type SessionSearchResult,
   type StateSource,
   type SessionWaitParams,
   type SessionWaitResult,
@@ -312,6 +315,19 @@ export class Client {
 
   public async sessionScreen(params: SessionScreenParams): Promise<SessionScreenResult> {
     return this.call("session.screen", params);
+  }
+
+  /**
+   * Searches the retained output rings of the selected sessions with a bounded
+   * regex. Each hit carries the session target, the match cursor and the
+   * containing line's offsets, so a caller can jump to the cursor with
+   * `session.output`. A dedicated connection carries the call with a budget of
+   * the requested or default deadline plus headroom.
+   */
+  public async sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult> {
+    const budget =
+      (params.timeout_ms ?? DEFAULT_SESSION_SEARCH_TIMEOUT_MS) + DEDICATED_REQUEST_HEADROOM_MS;
+    return this.callDedicated("session.search", params, budget);
   }
 
   public async sessionOutput(params: SessionOutputParams): Promise<SessionOutputResult> {
@@ -812,6 +828,7 @@ export class Client {
       | "session.remove_tree"
       | "session.input"
       | "session.output"
+      | "session.search"
       | "session.wait"
       | "session.wait_turn",
   >(

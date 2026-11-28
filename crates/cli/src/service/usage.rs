@@ -638,7 +638,9 @@ pub(crate) mod tests {
             pid,
             start_identity.to_owned(),
             "boot".to_owned(),
-            (7, 8),
+            // The previous release's worker protocol window; the daemon must
+            // still adopt it after an upgrade.
+            (8, 9),
             "2026-09-24T00:00:00Z".to_owned(),
         );
         // A live worker owns a PTY child, which its journal records.

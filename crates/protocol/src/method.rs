@@ -36,9 +36,10 @@ use crate::{
     SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
     SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
     SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
-    SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult, SessionWaitParams,
-    SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams,
-    SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
+    SessionStopResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
+    SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams,
+    WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -296,6 +297,15 @@ method_table!(
     SessionOutputResult,
     "SessionOutputParams",
     "SessionOutputResult";
+
+    /// Search the retained output rings of one or more sessions.
+    SessionSearch,
+    SESSION_SEARCH,
+    "session.search",
+    SessionSearchParams,
+    SessionSearchResult,
+    "SessionSearchParams",
+    "SessionSearchResult";
 
     /// Read a bounded point-in-time terminal text capture.
     SessionRead,

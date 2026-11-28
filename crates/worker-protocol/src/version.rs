@@ -13,12 +13,12 @@ use thiserror::Error;
 
 /// Current worker protocol version.
 ///
-/// Version nine opens the window for the framed, offset-based reattach; it
-/// adds no wire change of its own.
-pub const CURRENT_VERSION: Version = Version(9);
+/// Version ten adds bounded retained-output search (`SearchOutput`), gated by
+/// the [`OUTPUT_SEARCH_VERSION`] capability grant.
+pub const CURRENT_VERSION: Version = Version(10);
 
 /// Immediately preceding worker protocol version.
-pub const PREVIOUS_VERSION: Version = Version(8);
+pub const PREVIOUS_VERSION: Version = Version(9);
 
 /// First version with atomic attach snapshots.
 ///
@@ -32,6 +32,12 @@ pub const CONTROL_PLANE_OBSERVATION_VERSION: Version = Version(4);
 
 /// First version with durable provider-managed subagent observation.
 pub const SUBAGENT_OBSERVATION_VERSION: Version = Version(5);
+
+/// First version with bounded retained-output search.
+///
+/// A worker selected at this version grants `Capability::OutputSearch`, so a
+/// daemon only sends `SearchOutput` to workers that serve it.
+pub const OUTPUT_SEARCH_VERSION: Version = Version(10);
 
 /// Versions supported by this crate release.
 pub const SUPPORTED_RANGE: VersionRange = VersionRange {
