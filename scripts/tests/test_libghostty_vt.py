@@ -325,6 +325,12 @@ class WorkflowWiringTests(unittest.TestCase):
         ):
             self.assertEqual(producer.count(f"      - {path}\n"), 2, path)
         spike = (WORKFLOWS / "libghostty-spike.yml").read_text()
+        # The macOS action is a build input of the macOS jobs: a pull request
+        # that touches only it must start the workflow (issue #2578). The
+        # gate regex above checks the job bodies; this checks the trigger.
+        paths = re.search(r"(?ms)^  pull_request:\n    paths:\n((?:      (?:- \S+|#).*\n)+)", spike)
+        self.assertIsNotNone(paths, spike)
+        self.assertIn("- .github/actions/libghostty-vt-macos/**\n", paths.group(1))
         gate = re.search(r"grep -Eq '(.*)'; then", spike).group(1)
         for path in (
             "scripts/libghostty-vt.pin.toml",
