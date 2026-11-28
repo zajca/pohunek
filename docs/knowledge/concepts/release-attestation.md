@@ -46,7 +46,9 @@ symbolic link or non-regular file in its place, is refused. The catalog's
 `compat/matrix.json` is `{"schema": 1, "suite_version": N, "rows": [{"runtime",
 "target"}, ...]}` with rows in strictly ascending `(runtime, target)` order. It
 holds one row for every directory under `runtime-packages/` and every declared
-target (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`). Bump
+target (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`,
+`aarch64-apple-darwin`). Bump
 `suite_version` whenever the semantics of the consumer suite change (what it
 asserts or how it drives a runtime), so older attestations stop matching.
 Adding a package directory or a target requires the matching rows in the same

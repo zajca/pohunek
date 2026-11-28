@@ -26,8 +26,9 @@ source of the expected inventory:
 - `catalog_validity_days`: days from the commit time until the catalog
   expires (365).
 - `archives`: every `{component, target}` a release contains. `cli` and
-  `daemon` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and
-  `x86_64-unknown-linux-musl`.
+  `daemon` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+  `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-musl`.
   The archive name is `pohunek-<component>-<version>-<target>.tar.gz`, the
   names `packaging/stage-archive` produces.
 - `sdk_packages`: `protocol`, `sdk` and `testkit`, shipped as

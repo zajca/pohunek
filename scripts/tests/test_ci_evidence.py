@@ -656,9 +656,10 @@ class CiEvidenceCliTests(unittest.TestCase):
         )
         rehearsal = [name for name in config["required_jobs"]["nightly"] if name.startswith("release rehearsal ")]
         self.assertTrue(rehearsal)
-        # A rehearsal runs at most 13 runner jobs (#1208; #1259 split the macOS
-        # archive smoke into the parallel scenario job).
-        self.assertLessEqual(len(rehearsal), 13)
+        # A rehearsal runs at most 18 runner jobs (#1208; #1259 split the macOS
+        # archive smoke into the parallel scenario job; #2557 added the Arm64
+        # Linux archives and their rows and smoke legs).
+        self.assertLessEqual(len(rehearsal), 18)
         self.assertEqual(
             [name for name in config["required_jobs"]["main"] if name.startswith("release rehearsal ")],
             [],

@@ -157,8 +157,9 @@ Read these first and follow them, they are the source of truth:
 - on macOS also https://raw.githubusercontent.com/zajca/pohunek/main/docs/knowledge/runbooks/install-on-macos.md
 
 Rules:
-1. Detect the OS and CPU. Linux x86_64 uses the latest release's
-   pohunek-daemon-<version>-x86_64-unknown-linux-gnu.tar.gz (or -musl).
+1. Detect the OS and CPU. Linux x86_64 or Arm64 uses the latest release's
+   pohunek-daemon-<version>-<cpu>-unknown-linux-gnu.tar.gz (or -musl),
+   where <cpu> is x86_64 or aarch64.
    macOS 14 or newer on Apple Silicon (tested on macOS 15) uses
    `brew install zajca/pohunek/pohunek`. For anything else, stop and tell me.
 2. Verify every download with its .sha256 file and, when `gh` is available,

@@ -8,6 +8,14 @@
     },
     {
       "runtime": "claude",
+      "target": "aarch64-unknown-linux-gnu"
+    },
+    {
+      "runtime": "claude",
+      "target": "aarch64-unknown-linux-musl"
+    },
+    {
+      "runtime": "claude",
       "target": "x86_64-unknown-linux-gnu"
     },
     {
@@ -20,6 +28,14 @@
     },
     {
       "runtime": "codex",
+      "target": "aarch64-unknown-linux-gnu"
+    },
+    {
+      "runtime": "codex",
+      "target": "aarch64-unknown-linux-musl"
+    },
+    {
+      "runtime": "codex",
       "target": "x86_64-unknown-linux-gnu"
     },
     {
@@ -32,6 +48,14 @@
     },
     {
       "runtime": "hermes",
+      "target": "aarch64-unknown-linux-gnu"
+    },
+    {
+      "runtime": "hermes",
+      "target": "aarch64-unknown-linux-musl"
+    },
+    {
+      "runtime": "hermes",
       "target": "x86_64-unknown-linux-gnu"
     },
     {
@@ -41,6 +65,14 @@
     {
       "runtime": "pi",
       "target": "aarch64-apple-darwin"
+    },
+    {
+      "runtime": "pi",
+      "target": "aarch64-unknown-linux-gnu"
+    },
+    {
+      "runtime": "pi",
+      "target": "aarch64-unknown-linux-musl"
     },
     {
       "runtime": "pi",

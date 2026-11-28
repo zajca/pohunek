@@ -29,6 +29,8 @@ const OTHER_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const COMMIT_TIME: u64 = 1_800_000_000;
 const GNU: &str = "x86_64-unknown-linux-gnu";
 const MUSL: &str = "x86_64-unknown-linux-musl";
+const ARM_GNU: &str = "aarch64-unknown-linux-gnu";
+const ARM_MUSL: &str = "aarch64-unknown-linux-musl";
 const MAC: &str = "aarch64-apple-darwin";
 const SIGNER_SEED: u8 = 21;
 const STRANGER_SEED: u8 = 22;
@@ -181,7 +183,7 @@ impl Fixture {
         for runtime in runtimes() {
             self.build_package(&runtime, &root().join("runtime-packages").join(&runtime));
         }
-        for target in [GNU, MUSL, MAC] {
+        for target in [MAC, ARM_GNU, ARM_MUSL, GNU, MUSL] {
             self.write_bins(target, "ci");
             self.write_daemon(&Daemon {
                 target,
@@ -190,7 +192,13 @@ impl Fixture {
                 tag: "ci",
             });
         }
-        for (component, target) in [("cli", MAC), ("cli", GNU), ("cli", MUSL)] {
+        for (component, target) in [
+            ("cli", MAC),
+            ("cli", ARM_GNU),
+            ("cli", ARM_MUSL),
+            ("cli", GNU),
+            ("cli", MUSL),
+        ] {
             self.write_plain_archive(component, target);
         }
         for name in ["protocol", "sdk", "testkit"] {
@@ -202,7 +210,7 @@ impl Fixture {
             );
             self.write_checksum(&tarball);
         }
-        for target in [GNU, MUSL, MAC] {
+        for target in [MAC, ARM_GNU, ARM_MUSL, GNU, MUSL] {
             for runtime in runtimes() {
                 self.attest(&runtime, target, commit);
             }
@@ -515,9 +523,13 @@ fn a_complete_set_assembles_a_verifiable_reproducible_bundle() {
     let mut expected: Vec<String> = Vec::new();
     for archive in [
         format!("pohunek-cli-{VERSION}-{MAC}.tar.gz"),
+        format!("pohunek-cli-{VERSION}-{ARM_GNU}.tar.gz"),
+        format!("pohunek-cli-{VERSION}-{ARM_MUSL}.tar.gz"),
         format!("pohunek-cli-{VERSION}-{GNU}.tar.gz"),
         format!("pohunek-cli-{VERSION}-{MUSL}.tar.gz"),
         format!("pohunek-daemon-{VERSION}-{MAC}.tar.gz"),
+        format!("pohunek-daemon-{VERSION}-{ARM_GNU}.tar.gz"),
+        format!("pohunek-daemon-{VERSION}-{ARM_MUSL}.tar.gz"),
         format!("pohunek-daemon-{VERSION}-{GNU}.tar.gz"),
         format!("pohunek-daemon-{VERSION}-{MUSL}.tar.gz"),
         format!("pohunek-ts-protocol-{VERSION}.tgz"),
@@ -529,7 +541,7 @@ fn a_complete_set_assembles_a_verifiable_reproducible_bundle() {
     }
     for runtime in runtimes() {
         expected.push(format!("pohunek-runtime-{runtime}-{VERSION}.tar.zst"));
-        for target in [MAC, GNU, MUSL] {
+        for target in [MAC, ARM_GNU, ARM_MUSL, GNU, MUSL] {
             expected.push(format!("attestation-{runtime}-{target}.json"));
         }
     }
@@ -583,7 +595,7 @@ fn a_complete_set_assembles_a_verifiable_reproducible_bundle() {
     assert_eq!(verified.entries.len(), runtimes().len());
     for entry in &verified.entries {
         assert!(
-            entry.contains(&format!("[{MAC}, {GNU}, {MUSL}]"))
+            entry.contains(&format!("[{MAC}, {ARM_GNU}, {ARM_MUSL}, {GNU}, {MUSL}]"))
                 && entry.ends_with(&format!(" ={VERSION}")),
             "unexpected entry {entry}"
         );
@@ -598,7 +610,7 @@ fn a_daemon_bundle_holds_exactly_the_packages_its_target_attests() {
     let scratch = fixture.path("unpacked");
     let catalog = fs::read(bundle.join("runtime-catalog.json")).expect("catalog");
 
-    for target in [GNU, MUSL, MAC] {
+    for target in [MAC, ARM_GNU, ARM_MUSL, GNU, MUSL] {
         let top = extract(
             &bundle.join(archive_name("daemon", target)),
             &scratch.join(target),
@@ -1140,7 +1152,7 @@ fn forge_bundle(fixture: &Fixture, bundle: &Path, payload: &[u8]) {
     )
     .expect("write payload");
 
-    for target in [GNU, MUSL, MAC] {
+    for target in [MAC, ARM_GNU, ARM_MUSL, GNU, MUSL] {
         let name = format!("pohunek-daemon-{VERSION}-{target}");
         let scratch = fixture.path("forged").join(target);
         let top = extract(&bundle.join(format!("{name}.tar.gz")), &scratch);
@@ -1206,8 +1218,8 @@ fn the_checked_in_policy_lists_every_archive_the_release_workflow_builds() {
             .or_default()
             .push(slot.target.clone());
     }
-    assert_eq!(slots.len(), 6);
-    assert_eq!(policy.daemon_targets(), [MAC, GNU, MUSL]);
+    assert_eq!(slots.len(), 10);
+    assert_eq!(policy.daemon_targets(), [MAC, ARM_GNU, ARM_MUSL, GNU, MUSL]);
     assert_eq!(policy.catalog_validity_days, 365);
     assert_eq!(policy.sdk_packages, ["protocol", "sdk", "testkit"]);
 }

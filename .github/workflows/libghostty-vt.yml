@@ -84,6 +84,8 @@ jobs:
         target:
           - x86_64-unknown-linux-gnu
           - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-gnu
+          - aarch64-unknown-linux-musl
           - aarch64-apple-darwin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -107,7 +109,7 @@ jobs:
           cat "$LIBRARY_DIR/BUILD_INFO"
           ls -l "$LIBRARY_DIR/lib/libghostty-vt.a"
           case "$TARGET" in
-            *-linux-*)
+            x86_64-unknown-linux-*)
               # The archive must pull in no C++ runtime: the musl binary is
               # fully static and the glibc one has no libstdc++ to find.
               if nm -u "$LIBRARY_DIR/lib/libghostty-vt.a" 2>/dev/null | grep -E '_ZSt|__cxa_|__gxx_'; then
@@ -116,6 +118,17 @@ jobs:
               fi
               # The ABI probe ran on this host and recorded real layouts.
               grep -q '=' "$LIBRARY_DIR/abi-layout.txt"
+              ;;
+            *-linux-*)
+              # The archive must pull in no C++ runtime: the musl binary is
+              # fully static and the glibc one has no libstdc++ to find.
+              if nm -u "$LIBRARY_DIR/lib/libghostty-vt.a" 2>/dev/null | grep -E '_ZSt|__cxa_|__gxx_'; then
+                echo "::error::the $TARGET archive references the C++ runtime" >&2
+                exit 1
+              fi
+              # A cross-built probe cannot run here; the arm64 job records
+              # the layout (issue #2557).
+              grep -q 'probe not runnable' "$LIBRARY_DIR/abi-layout.txt"
               ;;
             *)
               # A cross-built probe cannot run here; the macOS job records the layout.

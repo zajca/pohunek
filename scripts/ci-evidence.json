@@ -7,6 +7,7 @@
   "required_jobs": {
     "main": [
       "platform contracts (arm64)",
+      "worker + platform contracts (aarch64-linux)",
       "macOS tier packages (arm64)",
       "macOS release daemon build (macos-15)",
       "macOS package install and upgrade (macos-15)",
@@ -44,6 +45,7 @@
     ],
     "nightly": [
       "platform contracts (arm64)",
+      "worker + platform contracts (aarch64-linux)",
       "macOS tier packages (arm64)",
       "macOS release daemon build (macos-15)",
       "macOS package install and upgrade (macos-15)",
@@ -92,7 +94,12 @@
       "release rehearsal (evidence, assembly, archive smoke) / Archive smoke (network-isolated, ubuntu-24.04)",
       "release rehearsal (evidence, assembly, archive smoke) / Archive smoke (network-isolated, macos-15)",
       "release rehearsal (evidence, assembly, archive smoke) / Evidence verdict",
-      "release gate (full test set) / fmt + clippy + test"
+      "release gate (full test set) / fmt + clippy + test",
+      "release rehearsal (build) / libghostty-vt for the cross-built targets",
+      "release rehearsal (build) / Build aarch64-unknown-linux-gnu (cli daemon, arm64)",
+      "release rehearsal (build) / Build aarch64-unknown-linux-musl (cli daemon, arm64)",
+      "release rehearsal (evidence, assembly, archive smoke) / Rows on ubuntu-24.04-arm",
+      "release rehearsal (evidence, assembly, archive smoke) / Archive smoke (network-isolated, ubuntu-24.04-arm)"
     ]
   },
   "required_steps": {

@@ -46,9 +46,11 @@ const BINARY_SET: [&str; 3] = BINARIES;
 
 /// Targets every official package is attested on; `compat/matrix.json` holds
 /// one row per official package and target.
-const DECLARED_TARGETS: [&str; 3] = [
+const DECLARED_TARGETS: [&str; 5] = [
     "x86_64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
     "aarch64-apple-darwin",
 ];
 
@@ -867,6 +869,8 @@ mod tests {
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const GNU: &str = "x86_64-unknown-linux-gnu";
     const MUSL: &str = "x86_64-unknown-linux-musl";
+    const ARM_GNU: &str = "aarch64-unknown-linux-gnu";
+    const ARM_MUSL: &str = "aarch64-unknown-linux-musl";
     const MAC: &str = "aarch64-apple-darwin";
 
     fn sha(bytes: &[u8]) -> String {
@@ -1346,9 +1350,13 @@ mod tests {
             &["codex", "pi"],
             &[
                 ("codex", MAC),
+                ("codex", ARM_GNU),
+                ("codex", ARM_MUSL),
                 ("codex", GNU),
                 ("codex", MUSL),
                 ("pi", MAC),
+                ("pi", ARM_GNU),
+                ("pi", ARM_MUSL),
                 ("pi", GNU),
                 ("pi", MUSL),
             ],
@@ -1360,7 +1368,13 @@ mod tests {
     fn matrix_check_refuses_a_package_without_rows_and_a_row_without_a_package() {
         let root = matrix_root(
             &["codex", "pi"],
-            &[("codex", MAC), ("codex", GNU), ("codex", MUSL)],
+            &[
+                ("codex", MAC),
+                ("codex", ARM_GNU),
+                ("codex", ARM_MUSL),
+                ("codex", GNU),
+                ("codex", MUSL),
+            ],
         );
         expect_refusal(
             run_matrix_check(root.path()),
@@ -1372,6 +1386,8 @@ mod tests {
             &["codex"],
             &[
                 ("codex", MAC),
+                ("codex", ARM_GNU),
+                ("codex", ARM_MUSL),
                 ("codex", GNU),
                 ("codex", MUSL),
                 ("ghost", GNU),
@@ -1387,6 +1403,8 @@ mod tests {
             &["codex"],
             &[
                 ("codex", MAC),
+                ("codex", ARM_GNU),
+                ("codex", ARM_MUSL),
                 ("codex", GNU),
                 ("codex", MUSL),
                 ("codex", "z-target"),
