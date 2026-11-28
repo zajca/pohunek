@@ -20,6 +20,9 @@ on:
       - scripts/build-libghostty-vt
       - scripts/libghostty-vt*
       - .github/actions/libghostty-vt/**
+      # The macOS jobs link the library through the macOS action; a PR that
+      # touches only that action must start the spike too (issue #2578).
+      - .github/actions/libghostty-vt-macos/**
       - .github/workflows/libghostty-spike.yml
 
 permissions: {}
