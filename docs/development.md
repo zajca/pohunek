@@ -1061,7 +1061,9 @@ a multi-surface repository. `scripts/changelog check` validates the fragments,
 `fold VERSION [--surface S] [--date YYYY-MM-DD]` writes the version section into
 the committed `CHANGELOG.md` and deletes the released fragments, and
 `notes VERSION [--surface S]` prints the marked release-notes block for a folded
-version. `notes VERSION --post` prints the same block with a release-post skeleton
+version. A folded entry carries its own issue link exactly once: the fold
+appends `([#N](..))` only when the entry text does not already contain it, so
+a fragment that ends with its own link is not printed with the link twice. `notes VERSION --post` prints the same block with a release-post skeleton
 above the section (intro, `What's new`, `Upgrading`, then `Full changelog` with
 the kind headings one level down); every part still to be written carries
 `TODO(release-post)`, and the `release` skill ("Release post") turns it into the
