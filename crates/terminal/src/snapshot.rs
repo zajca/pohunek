@@ -454,12 +454,13 @@ impl TerminalTracker {
     /// attach on it still wipes the client screen (issue #2538 M13). The
     /// caller must not cache it — the next read retries the backend.
     ///
-    /// Not reachable through the safe API today: every read `state()` makes
-    /// is in bounds, so only an allocation- or I/O-class failure takes the
-    /// error path. Proving the degradation needs a fault-injection hook in
-    /// the sys crate (a test-only handle whose reads fail), which would drive
-    /// `try_snapshot` to `Err` and assert the clear, the fresh size and the
-    /// absent cache (issue #2593 finding 8; the row stays open until then).
+    /// The clear and the post-resize size are pinned by the tracker-boundary
+    /// scenario `tests/degraded_snapshot.rs`. What still needs fault
+    /// injection is the worker's cache skip on `Err` (`session-worker`'s
+    /// `output.rs`): no safe-API scenario can make `state()` fail, because
+    /// every read it makes is in bounds and only an allocation- or I/O-class
+    /// failure takes the error path — proving the cache behaviour needs a
+    /// test-only failing handle in the sys crate (issue #2593 finding 8).
     #[must_use]
     pub fn degraded_snapshot(&self, watermark: u64) -> TerminalSnapshot {
         let (rows, cols) = self.size.get();
