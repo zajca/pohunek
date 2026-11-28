@@ -356,6 +356,11 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         "scan of every crate's Rust sources against the deadline baseline",
     ),
     (
+        "crates/xtask/tests/production_deadline_ratchet.rs",
+        &["crates"],
+        "scan of every crate's Rust sources against the production-deadline baseline",
+    ),
+    (
         "crates/xtask/tests/sdk_timing_ratchet.rs",
         &["sdk/ts"],
         "scan of the SDK workspace's TypeScript tests against the SDK timing baseline",

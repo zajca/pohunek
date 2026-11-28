@@ -627,12 +627,30 @@ each per file against its own baseline that may only go down:
   `jest.useFakeTimers()` to the next `jest.useRealTimers()` (or the end of the
   callback) is exempt; a budget given before the call or after the restore is
   counted.
+- `crates/xtask/tests/production_deadline_ratchet.rs` (Rust,
+  `production_deadline_baseline.txt`) counts a *named production deadline* a
+  test arms on the real clock: the registry holds the budget-named
+  `Duration`/`_ms` constants of `crates/*/src` below `HANG_GUARD` (harvested,
+  not listed) plus every item a `// production-deadline: #<issue> <reason>`
+  comment marks — a `const`/`static` the harvest cannot see, or a carrier
+  `fn` that takes a marked deadline to the ambient clock (a test that calls
+  the carrier runs it). A finding is a registered constant in the first
+  argument of `tokio::time::timeout`, in the argument of a
+  `sleep(..)`/`sleep_until(..)` (`thread::sleep` too, never exempted by
+  `start_paused`), or on the right-hand side of a budget-named field,
+  assignment, `const`/`static` or `let` binding — or a registered carrier in
+  call position — in test code, outside a `start_paused = true` test item.
+  A test that only reads a constant is not a finding.
+  `crates/test-support` constants are test infrastructure and never
+  registered.
 
-Both accept `// timing-allowed: #<issue> <reason>` on or directly above the
-line, and a malformed marker is a failure (reported by `timing_ratchet` for
-Rust). Lowering a count means removing
-the budget, then rewriting the baseline with the ignored
-`regenerate_timing_deadline_baseline` or `regenerate_sdk_timing_baseline` test
+All three accept `// timing-allowed: #<issue> <reason>` on or directly above
+the line, and a malformed marker is a failure (reported by `timing_ratchet`
+for Rust, except the `production-deadline` markers, which
+`production_deadline_ratchet` reports itself). Lowering a count means
+removing the budget, then rewriting the baseline with the ignored
+`regenerate_timing_deadline_baseline`, `regenerate_production_deadline_baseline`
+or `regenerate_sdk_timing_baseline` test
 (`cargo nextest run -p xtask --run-ignored only -E 'test(<name>)'`); neither
 raises a count. Remove a budget instead of widening it: virtual time (add
 `pohunek_test_support::time::AutoAdvanceInhibitor` when the test also awaits

@@ -1,0 +1,1054 @@
+//! Ratchet on production deadlines that test code runs on the real clock.
+//!
+//! The other timing ratchets count literals and sleeps. They miss two shapes
+//! that cost review rounds (#2169, #2111, #2139): a named budget constant in
+//! a timer position — `tokio::time::timeout(RECORD_WINDOW, ..)` — is not a
+//! literal, and a test that reaches a production deadline constant through
+//! the code it calls (`Rig::start_with` defaults, `validate_definition_launch`)
+//! names no budget at all. When such a test runs with neither
+//! `start_paused` nor an injected clock, the production deadline races the
+//! host's scheduler and the test is slow or flaky.
+//!
+//! The ratchet keeps a **registry** of production deadline names and flags
+//! test code that *arms* one on the ambient clock:
+//!
+//! - **Harvested constants:** every `const`/`static` of `crates/*/src`
+//!   outside test code whose name contains a budget word (`timeout`,
+//!   `deadline`, `grace`, `budget`, `wait`, `bound`, `stall`, `limit`, any
+//!   case) and whose value is a literal `Duration::from_*(..)` below
+//!   `HANG_GUARD`, or an integer below `HANG_GUARD` in milliseconds for a
+//!   name ending in `_ms`/`_MS`. Constants of `crates/test-support` are
+//!   excluded: that crate is test infrastructure, and its budgets
+//!   (`HANG_GUARD`, `POLL_INTERVAL`, ..) are the sanctioned bounds.
+//! - **Marked items:** a line comment `// production-deadline: #<issue>
+//!   <reason>` on the line of, or directly above, a production `const`,
+//!   `static` or `fn` registers that item by name. The marker extends the
+//!   registry to constants the harvest cannot see (an alias, a computed
+//!   value, a name without a budget word) and to *carriers*: production
+//!   functions that take a marked deadline to the ambient clock, so a test
+//!   that calls one runs it (#2169 reached `DEFAULT_DEADLINE` through
+//!   `Rig::start_with`, #2111 reached `VERSION_PROBE_TIMEOUT` through
+//!   `validate_definition_launch`). A malformed marker is itself a failure.
+//! - **Findings:** in test code (as classified by `xtask::test_code`), an
+//!   occurrence of a registered constant name that is
+//!   (a) inside the first argument of a `timeout(..)` call,
+//!   (b) inside the argument of a `sleep(..)`/`sleep_until(..)` call
+//!   (`tokio::time` or `std::thread`, any path prefix, also
+//!   `sleep(POLL.min(deadline - now))`),
+//!   (c) on the right-hand side of a budget-named struct field, assignment,
+//!   `const`/`static` or `let` binding, or
+//!   an occurrence of a registered carrier name in call position (the name
+//!   followed by `(`, not a definition).
+//!
+//! Not counted: a test item declared `#[tokio::test(.. start_paused =
+//! true ..)]` — tokio timers run on the paused clock there, while
+//! `thread::sleep` stays real and stays counted — and an occurrence on a line
+//! that carries, or follows a line that carries, a line comment starting
+//! `// timing-allowed: #<issue> <reason>`. A marker inside a `///` doc
+//! comment exempts nothing (#2603). A production caller of a marked carrier
+//! is never a finding: only test code is scanned. A test that only reads a
+//! constant (`assert_eq!(config.deadline, DEFAULT_DEADLINE)`) is not a
+//! finding.
+//!
+//! Counts are compared with `production_deadline_baseline.txt` next to this
+//! file (one `path count` pair per line). A file whose count rises above its
+//! baseline fails, and so does a file whose count fell below it: the baseline
+//! only goes down. A test that legitimately arms a production deadline on the
+//! real clock takes the `timing-allowed` escape.
+//!
+//! After lowering counts, rewrite the baseline with
+//! `cargo nextest run -p xtask --run-ignored only -E
+//! 'test(regenerate_production_deadline_baseline)'`. The regeneration test
+//! refuses to raise any file above the committed baseline; it only creates a
+//! baseline from scratch when none exists.
+
+// Rust guideline compliant 2026-11-29
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+
+use pohunek_test_support::wait::HANG_GUARD;
+use xtask::ratchet::{
+    contains_word, end_of_ident, format_baseline, ident_before, is_allowed, markers,
+    matching_close, on_virtual_time, parse_baseline, starts_word, top_level_arguments,
+};
+use xtask::test_code::{classify, is_ident, read_sources, skip_whitespace, SourceFile};
+
+/// Workspace-relative path of the committed baseline.
+const BASELINE_PATH: &str = "crates/xtask/tests/production_deadline_baseline.txt";
+
+/// Comment keyword that registers a production deadline item (after `// `).
+const DEADLINE_MARKER: &str = "production-deadline";
+
+/// Comment keyword that exempts an occurrence (after `// `).
+const ALLOWED_MARKER: &str = "timing-allowed";
+
+/// Name fragments that make a constant or binding a budget (lower case).
+const BUDGET_WORDS: [&str; 8] = [
+    "timeout", "deadline", "grace", "budget", "wait", "bound", "stall", "limit",
+];
+
+/// `Duration::from_*` constructors and their length in nanoseconds.
+const DURATION_UNITS: [(&str, u128); 4] = [
+    ("from_nanos", 1),
+    ("from_micros", 1_000),
+    ("from_millis", 1_000_000),
+    ("from_secs", 1_000_000_000),
+];
+
+/// Integer types a millisecond constant may have.
+const INT_TYPES: [&str; 12] = [
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+];
+
+/// Crate whose constants are test infrastructure, never production deadlines.
+const TEST_SUPPORT_PREFIX: &str = "crates/test-support/";
+
+/// Header written at the top of the baseline file.
+const BASELINE_HEADER: &str =
+    "# Ratchet baseline for tests/production_deadline_ratchet.rs: production\n\
+# deadline constants and marked carriers that test code arms on the real\n\
+# clock, per file.\n\
+# Format: `<workspace-relative path> <count>`. Counts may only go down;\n\
+# regenerate with the ignored `regenerate_production_deadline_baseline` test.\n";
+
+/// What a registered name is.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Registration {
+    /// A production deadline constant; timer and budget positions count.
+    Constant,
+    /// A production function marked as taking a deadline to the ambient
+    /// clock; call positions count.
+    Carrier,
+}
+
+/// The production deadline names of the workspace.
+#[derive(Debug, Default)]
+struct Registry {
+    names: BTreeMap<String, BTreeSet<Registration>>,
+}
+
+impl Registry {
+    fn registers(&self, name: &str, registration: Registration) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|kinds| kinds.contains(&registration))
+    }
+
+    fn insert(&mut self, name: &str, registration: Registration) {
+        if name.is_empty() {
+            return;
+        }
+        self.names
+            .entry(name.to_owned())
+            .or_default()
+            .insert(registration);
+    }
+}
+
+/// Which construct arms the deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    TimeoutArgument,
+    SleepArgument,
+    BudgetField,
+    DeadlineCarrier,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TimeoutArgument => "timeout() argument",
+            Self::SleepArgument => "sleep() argument",
+            Self::BudgetField => "budget binding",
+            Self::DeadlineCarrier => "marked deadline carrier call",
+        }
+    }
+}
+
+/// One counted occurrence.
+#[derive(Debug, PartialEq, Eq)]
+struct Occurrence {
+    path: String,
+    line: usize,
+    kind: Kind,
+}
+
+/// A `production-deadline` comment that does not name an issue and a reason.
+#[derive(Debug, PartialEq, Eq)]
+struct MalformedMarker {
+    path: String,
+    line: usize,
+}
+
+/// Result of scanning a set of files.
+#[derive(Debug, Default)]
+struct Scan {
+    counted: Vec<Occurrence>,
+    malformed: Vec<MalformedMarker>,
+}
+
+/// Whether `name` contains a budget word (any case).
+fn is_budget_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    BUDGET_WORDS.iter().any(|word| lower.contains(word))
+}
+
+/// Whether `name` carries a millisecond count.
+fn is_millisecond_name(name: &str) -> bool {
+    name.ends_with("_ms") || name.ends_with("_MS")
+}
+
+/// Value of an integer literal with `_` separators and an optional type
+/// suffix such as `u64` or `usize`.
+fn int_literal(text: &str) -> Option<u128> {
+    let text = text.trim();
+    let taken = text
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit() || *byte == b'_')
+        .count();
+    let (digits, suffix) = text.split_at(taken);
+    let digits: String = digits.chars().filter(|c| *c != '_').collect();
+    let suffix_ok = suffix.is_empty()
+        || (suffix.starts_with(['u', 'i'])
+            && suffix[1..].bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !suffix_ok
+        || !digits
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Value of a product of integer literals (`5 * 60`), or `None` when any
+/// factor is not a literal.
+fn int_product(text: &str) -> Option<u128> {
+    text.split('*').try_fold(1_u128, |product, factor| {
+        product.checked_mul(int_literal(factor)?)
+    })
+}
+
+/// Nanoseconds of a `Duration::from_*(<integer product>)` call spanning the
+/// whole `value`, or `None`.
+fn duration_nanos(value: &str) -> Option<u128> {
+    let value = value.trim();
+    let open = value.find('(')?;
+    let constructor = &value[..open];
+    let unit = DURATION_UNITS
+        .iter()
+        .find(|(name, _)| constructor.ends_with(name))
+        .map(|(_, unit)| *unit)?;
+    let close = matching_close(value.as_bytes(), open);
+    int_product(&value[open + 1..close])
+        .and_then(|count| count.checked_mul(unit))
+        .filter(|_| close == value.len() - 1 && open < close)
+}
+
+/// Nanoseconds of a constant value, or `None` when the value is not a literal
+/// the registry accepts: a `Duration::from_*(..)` call, or an integer in
+/// milliseconds when the name ends in `_ms`/`_MS`.
+fn harvested_nanos(name: &str, value: &str) -> Option<u128> {
+    let nanos = duration_nanos(value).or_else(|| {
+        is_millisecond_name(name)
+            .then_some(value)
+            .and_then(int_product)
+            .and_then(|ms| ms.checked_mul(1_000_000))
+    })?;
+    (0 < nanos && nanos < HANG_GUARD.as_nanos()).then_some(nanos)
+}
+
+/// Byte offsets of the start of every line (index 0 holds line 1).
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (i, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+/// The identifier a `const`, `static` or `fn` definition on `line` declares,
+/// skipping a `mut` after `static`.
+fn defined_name<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let bytes = line.as_bytes();
+    let at = line.find(keyword)?;
+    if !starts_word(bytes, at) {
+        return None;
+    }
+    let mut cursor = skip_whitespace(bytes, at + keyword.len());
+    if line[cursor..].starts_with("mut ") {
+        cursor = skip_whitespace(bytes, cursor + "mut ".len());
+    }
+    let end = end_of_ident(bytes, cursor);
+    let name = &line[cursor..end];
+    (name
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name != "fn")
+        .then_some(name)
+}
+
+/// Registers the item a valid `production-deadline` marker names: the
+/// definition on the marker's own line (a trailing comment) or on the next
+/// non-blank line. A marker inside test code registers nothing.
+fn harvest_marked(
+    file: &SourceFile,
+    skeleton: &str,
+    line: usize,
+    starts: &[usize],
+    registry: &mut Registry,
+) {
+    for target in [line, line + 1] {
+        let Some(&offset) = starts.get(target - 1) else {
+            continue;
+        };
+        let end = skeleton[offset..]
+            .find('\n')
+            .map_or(skeleton.len(), |n| offset + n);
+        let line_text = skeleton[offset..end].trim();
+        if line_text.is_empty() {
+            continue;
+        }
+        for (keyword, registration) in [
+            ("const", Registration::Constant),
+            ("static", Registration::Constant),
+            ("fn", Registration::Carrier),
+        ] {
+            if let Some(name) = defined_name(line_text, keyword) {
+                if !file.in_test_code(offset) {
+                    registry.insert(name, registration);
+                }
+                return;
+            }
+        }
+        return;
+    }
+}
+
+/// Harvests the registry from production code: marked items and budget-shaped
+/// constants with literal values below the hang guard. `malformed` collects
+/// the malformed `production-deadline` markers of every scanned file,
+/// including the files whose constants the registry never holds.
+fn harvest(
+    text_files: &BTreeMap<String, String>,
+    classified: &BTreeMap<String, SourceFile>,
+    malformed: &mut Vec<MalformedMarker>,
+) -> Registry {
+    let mut registry = Registry::default();
+    for (path, file) in classified {
+        let text = &text_files[path];
+        let (valid, bad) = markers(file, text, DEADLINE_MARKER);
+        malformed.extend(bad.into_iter().map(|line| MalformedMarker {
+            path: path.clone(),
+            line,
+        }));
+        if path.starts_with(TEST_SUPPORT_PREFIX) {
+            continue;
+        }
+        let skeleton = &file.views().skeleton;
+        let starts = line_starts(skeleton);
+        for line in valid {
+            harvest_marked(file, skeleton, line, &starts, &mut registry);
+        }
+        harvest_constants(file, &mut registry);
+    }
+    registry
+}
+
+/// Registers every production `const`/`static` whose name contains a budget
+/// word and whose value is a literal below the hang guard.
+fn harvest_constants(file: &SourceFile, registry: &mut Registry) {
+    let skeleton = &file.views().skeleton;
+    let bytes = skeleton.as_bytes();
+    for keyword in ["const", "static"] {
+        for (offset, _) in skeleton.match_indices(keyword) {
+            let end = offset + keyword.len();
+            if !starts_word(bytes, offset) || bytes.get(end).copied().is_some_and(is_ident) {
+                continue;
+            }
+            if file.in_test_code(offset) {
+                continue;
+            }
+            let mut name_start = skip_whitespace(bytes, end);
+            if skeleton[name_start..].starts_with("mut ") {
+                name_start = skip_whitespace(bytes, name_start + "mut".len());
+            }
+            let name_end = end_of_ident(bytes, name_start);
+            let name = &skeleton[name_start..name_end];
+            if name.is_empty() || name == "fn" || !is_budget_name(name) {
+                continue;
+            }
+            let Some(colon) = bytes[name_end..]
+                .iter()
+                .position(|byte| *byte == b':')
+                .map(|n| name_end + n)
+            else {
+                continue;
+            };
+            let type_start = skip_whitespace(bytes, colon + 1);
+            let Some(equals) = bytes[type_start..]
+                .iter()
+                .position(|byte| matches!(byte, b'=' | b';' | b'{' | b'}'))
+                .map(|n| type_start + n)
+                .filter(|&at| bytes[at] == b'=')
+            else {
+                continue;
+            };
+            let start = equals + 1;
+            let end = value_end(bytes, start);
+            let type_text = skeleton[type_start..equals].trim();
+            let value = skeleton[start..end].trim();
+            let type_name = type_text.rsplit("::").next().unwrap_or("").trim();
+            let is_duration = type_name == "Duration";
+            let is_int = INT_TYPES.contains(&type_name);
+            if (is_duration && harvested_nanos(name, value).is_some())
+                || (is_int && is_millisecond_name(name))
+                    && int_product(value).is_some_and(|ms| 0 < ms && ms < HANG_GUARD.as_millis())
+            {
+                registry.insert(name, Registration::Constant);
+            }
+        }
+    }
+}
+
+/// End of the value expression that starts at `start`: the first top-level
+/// `,`, `;` or closing bracket.
+fn value_end(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 0_usize;
+    for (i, &byte) in bytes.iter().enumerate().skip(start) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            b',' | b';' if depth == 0 => return i,
+            _ => {}
+        }
+    }
+    bytes.len()
+}
+
+/// Every word-boundary occurrence of a registered name in `skeleton`, sorted
+/// by offset. The names borrow from `registry`.
+fn registered_occurrences<'a>(skeleton: &'a str, registry: &'a Registry) -> Vec<(usize, &'a str)> {
+    let bytes = skeleton.as_bytes();
+    let mut found: Vec<(usize, &str)> = Vec::new();
+    for name in registry.names.keys() {
+        let name: &str = name;
+        for (offset, _) in skeleton.match_indices(name) {
+            let end = offset + name.len();
+            if !starts_word(bytes, offset) || bytes.get(end).copied().is_some_and(is_ident) {
+                continue;
+            }
+            found.push((offset, name));
+        }
+    }
+    found.sort_by_key(|&(offset, _)| offset);
+    found.dedup_by_key(|entry| entry.0);
+    found
+}
+
+/// Whether `time::timeout` is imported by a bare `use .. timeout ..` statement.
+fn imports_bare_timeout(skeleton: &str) -> bool {
+    let bytes = skeleton.as_bytes();
+    skeleton.match_indices("use ").any(|(at, _)| {
+        if !starts_word(bytes, at) {
+            return false;
+        }
+        let end = skeleton[at..].find(';').map_or(skeleton.len(), |n| at + n);
+        let statement = &skeleton[at..end];
+        contains_word(statement, "time") && contains_word(statement, "timeout")
+    })
+}
+
+/// Offsets of registered constant names in the first argument of a
+/// `timeout(..)` call.
+fn timeout_candidates(
+    skeleton: &str,
+    occurrences: &[(usize, &str)],
+    registry: &Registry,
+) -> Vec<usize> {
+    let bytes = skeleton.as_bytes();
+    let bare = imports_bare_timeout(skeleton);
+    let mut found = Vec::new();
+    for (offset, _) in skeleton.match_indices("timeout") {
+        let end = end_of_ident(bytes, offset);
+        if !starts_word(bytes, offset) || end != offset + "timeout".len() {
+            continue;
+        }
+        let open = skip_whitespace(bytes, end);
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let mut before = offset;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        let qualified = before >= 2
+            && &bytes[before - 2..before] == b"::"
+            && ident_before(bytes, before - 2) == "time";
+        let method = before > 0 && bytes[before - 1] == b'.';
+        let definition = ident_before(bytes, before) == "fn";
+        let bare_call = bare && !(before >= 2 && &bytes[before - 2..before] == b"::");
+        if method || definition || !(qualified || bare_call) {
+            continue;
+        }
+        let close = matching_close(bytes, open);
+        let body = &skeleton[open + 1..close];
+        let first_end = open + 1 + top_level_arguments(body)[0].len();
+        found.extend(
+            occurrences
+                .iter()
+                .filter(|&&(at, name)| {
+                    open < at && at < first_end && registry.registers(name, Registration::Constant)
+                })
+                .map(|&(at, _)| at),
+        );
+    }
+    found
+}
+
+/// Sleep calls: `thread::sleep(`, `time::sleep(`, `time::sleep_until(` and
+/// bare calls imported from a `thread` or `time` module. The boolean says
+/// whether the call is a tokio timer, which a paused clock virtualizes.
+fn sleep_candidates(skeleton: &str) -> Vec<(usize, bool)> {
+    let bytes = skeleton.as_bytes();
+    let mut imported = BTreeMap::new();
+    for (at, _) in skeleton.match_indices("use ") {
+        if !starts_word(bytes, at) {
+            continue;
+        }
+        let end = skeleton[at..].find(';').map_or(skeleton.len(), |n| at + n);
+        let statement = &skeleton[at..end];
+        let from_thread = contains_word(statement, "thread");
+        if !(from_thread || contains_word(statement, "time")) {
+            continue;
+        }
+        for name in ["sleep", "sleep_until"] {
+            if contains_word(statement, name) {
+                imported.insert(name, !from_thread);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (offset, _) in skeleton.match_indices("sleep") {
+        if !starts_word(bytes, offset) {
+            continue;
+        }
+        let end = end_of_ident(bytes, offset);
+        let name = &skeleton[offset..end];
+        if name != "sleep" && name != "sleep_until" {
+            continue;
+        }
+        if bytes.get(skip_whitespace(bytes, end)) != Some(&b'(') {
+            continue;
+        }
+        let mut before = offset;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before > 0 && bytes[before - 1] == b'.' {
+            continue;
+        }
+        let tokio_timer = if before >= 2 && &bytes[before - 2..before] == b"::" {
+            match ident_before(bytes, before - 2) {
+                "thread" => false,
+                "time" => true,
+                _ => continue,
+            }
+        } else if ident_before(bytes, before) == "fn" {
+            continue;
+        } else if let Some(&tokio_timer) = imported.get(name) {
+            tokio_timer
+        } else {
+            continue;
+        };
+        found.push((offset, tokio_timer));
+    }
+    found
+}
+
+/// Offsets of registered constant names inside the arguments of a
+/// `sleep(..)`/`sleep_until(..)` call, with the call's timer kind.
+fn sleep_argument_candidates(
+    skeleton: &str,
+    occurrences: &[(usize, &str)],
+    registry: &Registry,
+) -> Vec<(usize, bool)> {
+    let bytes = skeleton.as_bytes();
+    let mut found = Vec::new();
+    for (offset, tokio_timer) in sleep_candidates(skeleton) {
+        let open = skip_whitespace(bytes, end_of_ident(bytes, offset));
+        let close = matching_close(bytes, open);
+        found.extend(
+            occurrences
+                .iter()
+                .filter(|&&(at, name)| {
+                    open < at && at < close && registry.registers(name, Registration::Constant)
+                })
+                .map(|&(at, _)| (at, tokio_timer)),
+        );
+    }
+    found
+}
+
+/// Offsets of registered constant names on the right-hand side of a
+/// budget-named struct field, assignment, `const`/`static` or `let` binding.
+fn budget_rhs_candidates(
+    skeleton: &str,
+    occurrences: &[(usize, &str)],
+    registry: &Registry,
+) -> Vec<usize> {
+    let bytes = skeleton.as_bytes();
+    let mut found = Vec::new();
+    for (punct, &byte) in bytes.iter().enumerate() {
+        if byte == b':'
+            && (bytes.get(punct + 1) == Some(&b':') || (punct > 0 && bytes[punct - 1] == b':'))
+        {
+            continue;
+        }
+        let is_assignment = byte == b'=';
+        if byte != b':' && !is_assignment {
+            continue;
+        }
+        if is_assignment {
+            let preceded = punct > 0 && b"=!<>+-*/%&|^".contains(&bytes[punct - 1]);
+            let followed = matches!(bytes.get(punct + 1), Some(b'=' | b'>'));
+            if preceded || followed {
+                continue;
+            }
+        }
+        let name = ident_before(bytes, punct);
+        if name.is_empty() || !is_budget_name(name) {
+            continue;
+        }
+        let name_start = skeleton[..punct].trim_end().len() - name.len();
+        if is_assignment {
+            let field_access = skeleton[..name_start].trim_end().ends_with('.');
+            let let_binding = matches!(ident_before(bytes, name_start), "let" | "mut");
+            if !field_access && !let_binding {
+                continue;
+            }
+        }
+        let start = skip_whitespace(bytes, punct + 1);
+        let end = value_end(bytes, start);
+        found.extend(
+            occurrences
+                .iter()
+                .filter(|&&(at, occ)| {
+                    start <= at && at < end && registry.registers(occ, Registration::Constant)
+                })
+                .map(|&(at, _)| at),
+        );
+    }
+    found
+}
+
+/// Offsets of registered carrier names in call position: the name followed by
+/// `(`, not a definition (`fn name(`).
+fn carrier_candidates(skeleton: &str, registry: &Registry) -> Vec<usize> {
+    let bytes = skeleton.as_bytes();
+    let mut found = Vec::new();
+    for (open, &byte) in bytes.iter().enumerate() {
+        if byte != b'(' {
+            continue;
+        }
+        let mut name_end = open;
+        while name_end > 0 && bytes[name_end - 1].is_ascii_whitespace() {
+            name_end -= 1;
+        }
+        let mut name_start = name_end;
+        while name_start > 0 && is_ident(bytes[name_start - 1]) {
+            name_start -= 1;
+        }
+        if name_start == name_end {
+            continue;
+        }
+        let name = &skeleton[name_start..name_end];
+        if !registry.registers(name, Registration::Carrier) {
+            continue;
+        }
+        let mut word_start = name_start;
+        while word_start > 0 && bytes[word_start - 1].is_ascii_whitespace() {
+            word_start -= 1;
+        }
+        if word_start >= 3 && &bytes[word_start - 3..word_start] == b"fn " {
+            continue;
+        }
+        found.push(name_start);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Scans `files` (workspace-relative path to text).
+fn scan_files(files: &BTreeMap<String, String>) -> Scan {
+    let classified = classify(files);
+    let mut malformed = Vec::new();
+    let registry = harvest(files, &classified, &mut malformed);
+    let mut scan = Scan {
+        malformed,
+        ..Scan::default()
+    };
+    for (path, file) in &classified {
+        let text = &files[path];
+        let (valid_allowed, _) = markers(file, text, ALLOWED_MARKER);
+        let skeleton = &file.views().skeleton;
+        let occurrences = registered_occurrences(skeleton, &registry);
+        let mut candidates: Vec<(usize, Kind, bool)> =
+            timeout_candidates(skeleton, &occurrences, &registry)
+                .into_iter()
+                .map(|at| (at, Kind::TimeoutArgument, true))
+                .collect();
+        candidates.extend(
+            sleep_argument_candidates(skeleton, &occurrences, &registry)
+                .into_iter()
+                .map(|(at, tokio_timer)| (at, Kind::SleepArgument, tokio_timer)),
+        );
+        candidates.extend(
+            budget_rhs_candidates(skeleton, &occurrences, &registry)
+                .into_iter()
+                .map(|at| (at, Kind::BudgetField, true)),
+        );
+        candidates.extend(
+            carrier_candidates(skeleton, &registry)
+                .into_iter()
+                .map(|at| (at, Kind::DeadlineCarrier, true)),
+        );
+        candidates.sort_by_key(|entry| entry.0);
+        candidates.dedup_by_key(|entry| entry.0);
+        for (offset, kind, tokio_timer) in candidates {
+            let line = file.line_of(offset);
+            let virtual_time = tokio_timer && on_virtual_time(file, offset);
+            if file.in_test_code(offset) && !virtual_time && !is_allowed(&valid_allowed, line) {
+                scan.counted.push(Occurrence {
+                    path: path.clone(),
+                    line,
+                    kind,
+                });
+            }
+        }
+    }
+    scan
+}
+
+/// Counted occurrences per file.
+fn counts(scan: &Scan) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for occurrence in &scan.counted {
+        *counts.entry(occurrence.path.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Failure messages for `scan` measured against `baseline`; empty when the
+/// ratchet holds.
+fn evaluate(scan: &Scan, baseline: &BTreeMap<String, usize>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for marker in &scan.malformed {
+        failures.push(format!(
+            "{}:{}: malformed production-deadline marker; write `// {DEADLINE_MARKER}: \
+             #<issue> <reason>` with an issue number and a non-empty reason",
+            marker.path, marker.line
+        ));
+    }
+    let current = counts(scan);
+    for (path, &count) in &current {
+        let allowed = baseline.get(path).copied().unwrap_or(0);
+        if count > allowed {
+            let mut message = format!(
+                "{path}: {count} production deadline(s) armed on the real clock in test code, \
+                 baseline allows {allowed}:\n"
+            );
+            for occurrence in scan.counted.iter().filter(|o| &o.path == path) {
+                let _ = writeln!(
+                    message,
+                    "  {}:{}: {}",
+                    occurrence.path,
+                    occurrence.line,
+                    occurrence.kind.label()
+                );
+            }
+            message.push_str(
+                "  Fix: run the test on virtual time (`#[tokio::test(start_paused = true)]`) or \
+                 inject a clock or budget through the code under test. Never lengthen the \
+                 deadline. A test that legitimately arms a production deadline on the real \
+                 clock takes a `// timing-allowed: #<issue> <reason>` comment on or above the \
+                 line.",
+            );
+            failures.push(message);
+        }
+    }
+    for (path, &allowed) in baseline {
+        let count = current.get(path).copied().unwrap_or(0);
+        if count < allowed {
+            failures.push(format!(
+                "{path}: {count} deadline(s) found but the baseline allows {allowed}; lower the \
+                 baseline to {count} (the ratchet only goes down). Rewrite it with `cargo \
+                 nextest run -p xtask --run-ignored only -E \
+                 'test(regenerate_production_deadline_baseline)'`."
+            ));
+        }
+    }
+    failures
+}
+
+fn baseline_file() -> std::path::PathBuf {
+    pohunek_test_support::workspace_root().join(BASELINE_PATH)
+}
+
+fn scan_workspace() -> Scan {
+    let files = read_sources(&pohunek_test_support::workspace_root())
+        .unwrap_or_else(|e| panic!("read workspace sources: {e}"));
+    scan_files(&files)
+}
+
+#[test]
+fn test_code_stays_within_the_production_deadline_baseline() {
+    let text =
+        fs::read_to_string(baseline_file()).unwrap_or_else(|e| panic!("read {BASELINE_PATH}: {e}"));
+    let failures = evaluate(&scan_workspace(), &parse_baseline(&text));
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "rewrites the committed baseline; run it after removing deadline reaches"]
+fn regenerate_production_deadline_baseline() {
+    let current = counts(&scan_workspace());
+    if let Ok(text) = fs::read_to_string(baseline_file()) {
+        let committed = parse_baseline(&text);
+        let raised: Vec<_> = current
+            .iter()
+            .filter(|&(path, &count)| count > committed.get(path).copied().unwrap_or(0))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert!(
+            raised.is_empty(),
+            "the baseline only goes down; remove the new deadline reaches in {raised:?}"
+        );
+    }
+    fs::write(baseline_file(), format_baseline(BASELINE_HEADER, &current))
+        .unwrap_or_else(|e| panic!("write {BASELINE_PATH}: {e}"));
+}
+
+/// Scan of one file at `path`.
+fn scan_one(path: &str, text: &str) -> Scan {
+    scan_files(&BTreeMap::from([(path.to_owned(), text.to_owned())]))
+}
+
+const DEMO: &str = "crates/demo/src/lib.rs";
+
+/// The production header of a fixture: a marked carrier, a marked and
+/// harvested constant, an unmarked injected-clock variant, a production
+/// caller and a harvested constant.
+const PRODUCTION: &str = "\
+// production-deadline: #2169 the scan default that Rig::start_with applies
+fn start_with_defaults(config: Config) -> Scan { todo!() }
+
+// production-deadline: #2111 the probe deadline the launch validation arms
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// An unmarked variant that takes the deadline, the injected-clock shape.
+fn validate_with_clock(config: Config, clock: fn() -> Instant) -> Scan { todo!() }
+
+fn production_caller(config: Config) -> Scan {
+    start_with_defaults(config)
+}
+
+const READ_TIMEOUT: Duration = Duration::from_millis(250);
+";
+
+/// The first statement of a fixture test body: the production header holds 14
+/// lines, `fixture` adds one blank line, the attribute and the `fn` line
+/// follow, then the statement.
+fn statement_line() -> usize {
+    PRODUCTION.lines().count() + 4
+}
+
+fn lines(scan: &Scan) -> Vec<(usize, Kind)> {
+    scan.counted.iter().map(|o| (o.line, o.kind)).collect()
+}
+
+/// A `#[test]` function whose body is `statements`.
+fn in_test(statements: &str) -> String {
+    format!("#[test]\nfn f() {{\n{statements}\n}}\n")
+}
+
+/// A `#[tokio::test(start_paused = true)]` function.
+fn in_paused_test(statements: &str) -> String {
+    format!("#[tokio::test(start_paused = true)]\nasync fn f() {{\n{statements}\n}}\n")
+}
+
+fn fixture(test: &str) -> String {
+    format!("{PRODUCTION}\n{test}")
+}
+
+#[test]
+fn a_marked_carrier_called_from_a_real_clock_test_fails() {
+    let text = fixture(&in_test("    start_with_defaults(Config::default());"));
+    let scan = scan_one(DEMO, &text);
+    let line = statement_line();
+    assert_eq!(lines(&scan), [(line, Kind::DeadlineCarrier)], "{scan:?}");
+    let failures = evaluate(&scan, &BTreeMap::new());
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains(&format!(
+            "crates/demo/src/lib.rs:{line}: marked deadline carrier call"
+        )),
+        "{}",
+        failures[0]
+    );
+    assert!(failures[0].contains("start_paused"));
+    assert!(failures[0].contains("timing-allowed"));
+}
+
+#[test]
+fn the_fixed_shape_runs_on_virtual_time_or_injects_a_clock() {
+    let paused = fixture(&in_paused_test(
+        "    start_with_defaults(Config::default()).await;",
+    ));
+    assert!(scan_one(DEMO, &paused).counted.is_empty());
+    let injected = fixture(&in_test(
+        "    validate_with_clock(Config::default(), Instant::now);",
+    ));
+    assert!(scan_one(DEMO, &injected).counted.is_empty());
+}
+
+#[test]
+fn a_production_caller_and_an_unmarked_carrier_are_not_findings() {
+    let text = fixture(&in_test(
+        "    let probe = validate_probe(Config::default());",
+    ));
+    assert!(scan_one(DEMO, &text).counted.is_empty());
+}
+
+#[test]
+fn a_harvested_constant_in_a_timer_argument_fails() {
+    let line = statement_line();
+    let timeout = fixture(&in_test(
+        "    tokio::time::timeout(VERSION_PROBE_TIMEOUT, fut).await;",
+    ));
+    assert_eq!(
+        lines(&scan_one(DEMO, &timeout)),
+        [(line, Kind::TimeoutArgument)]
+    );
+    let sleep = fixture(&in_test(
+        "    tokio::time::sleep(READ_TIMEOUT.min(deadline - now)).await;",
+    ));
+    assert_eq!(
+        lines(&scan_one(DEMO, &sleep)),
+        [(line, Kind::SleepArgument)]
+    );
+    let thread = fixture(&in_test("    std::thread::sleep(READ_TIMEOUT);"));
+    assert_eq!(
+        lines(&scan_one(DEMO, &thread)),
+        [(line, Kind::SleepArgument)]
+    );
+}
+
+#[test]
+fn the_claude_package_shape_is_exempt_only_by_a_marker_on_or_above_the_line() {
+    let allowed = fixture(&in_test(
+        "    // timing-allowed: #495 record-only window for a Stop that may never come\n    \
+         tokio::time::timeout(VERSION_PROBE_TIMEOUT, fut).await;",
+    ));
+    assert!(scan_one(DEMO, &allowed).counted.is_empty());
+    // The #2603 lesson: a marker inside a `///` doc comment exempts nothing.
+    let doc_comment = fixture(&in_test(
+        "    /// timing-allowed: #495 record-only window for a Stop that may never come\n    \
+         tokio::time::timeout(VERSION_PROBE_TIMEOUT, fut).await;",
+    ));
+    assert_eq!(
+        lines(&scan_one(DEMO, &doc_comment)),
+        [(statement_line() + 1, Kind::TimeoutArgument)]
+    );
+}
+
+#[test]
+fn a_budget_binding_that_receives_the_production_constant_fails_and_a_read_does_not() {
+    let line = statement_line();
+    let field = fixture(&in_test(
+        "    let config = Config { stop_grace: VERSION_PROBE_TIMEOUT, ..Default::default() };",
+    ));
+    assert_eq!(lines(&scan_one(DEMO, &field)), [(line, Kind::BudgetField)]);
+    let aliased = fixture(&in_test(
+        "    const WAIT: Duration = VERSION_PROBE_TIMEOUT;",
+    ));
+    assert_eq!(
+        lines(&scan_one(DEMO, &aliased)),
+        [(line, Kind::BudgetField)]
+    );
+    let read = fixture(&in_test(
+        "    assert_eq!(config.stop_grace, VERSION_PROBE_TIMEOUT);",
+    ));
+    assert!(scan_one(DEMO, &read).counted.is_empty());
+}
+
+#[test]
+fn thread_sleep_of_a_marked_deadline_stays_counted_on_a_paused_clock() {
+    let line = statement_line();
+    let text = fixture(&in_paused_test("    std::thread::sleep(READ_TIMEOUT);"));
+    assert_eq!(lines(&scan_one(DEMO, &text)), [(line, Kind::SleepArgument)]);
+    let tokio = fixture(&in_paused_test(
+        "    tokio::time::sleep(READ_TIMEOUT).await;",
+    ));
+    assert!(scan_one(DEMO, &tokio).counted.is_empty());
+}
+
+#[test]
+fn a_malformed_production_deadline_marker_fails() {
+    let text = "// production-deadline the default budget\n\
+                const LOOSE: Duration = Duration::from_secs(1);\n\
+                \n\
+                #[test]\n\
+                fn f() {\n\
+                    assert_eq!(LOOSE, LOOSE);\n\
+                }\n";
+    let scan = scan_one(DEMO, text);
+    assert!(scan.counted.is_empty(), "{scan:?}");
+    let failures = evaluate(&scan, &BTreeMap::new());
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("malformed production-deadline marker"));
+    assert!(failures[0].contains("crates/demo/src/lib.rs:1"));
+}
+
+#[test]
+fn a_marked_alias_without_a_budget_name_is_registered() {
+    let text = "// production-deadline: #2139 the stop grace the session default applies\n\
+                const SESSION_DEFAULT: Duration = pohunek_service_config::DEFAULT_STOP_GRACE;\n\
+                \n\
+                #[test]\n\
+                fn f() {\n\
+                    let config = Config { stop_grace: SESSION_DEFAULT };\n\
+                }\n";
+    assert_eq!(lines(&scan_one(DEMO, text)), [(6, Kind::BudgetField)]);
+}
+
+#[test]
+fn occurrences_above_the_baseline_fail_and_lowered_counts_must_lower_it() {
+    let text = fixture(&in_test("    start_with_defaults(Config::default());"));
+    let scan = scan_one(DEMO, &text);
+    let raised = evaluate(&scan, &BTreeMap::from([(DEMO.to_owned(), 0)]));
+    assert_eq!(raised.len(), 1);
+    let lowered = evaluate(&scan, &BTreeMap::from([(DEMO.to_owned(), 2)]));
+    assert!(
+        lowered[0].contains("lower the baseline to 1"),
+        "{}",
+        lowered[0]
+    );
+    assert!(
+        lowered[0].contains("regenerate_production_deadline_baseline"),
+        "{}",
+        lowered[0]
+    );
+}
