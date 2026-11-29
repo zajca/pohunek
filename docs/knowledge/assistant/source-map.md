@@ -389,8 +389,8 @@ Release packaging and contributor verification:
   final install or upgrade makes, then runs `pohunek service install|upgrade`:
   `install` while `pohunek service status --json` reports a pending install
   transaction or no `service.toml` exists, `upgrade` otherwise. Before any of
-  that, and before running any archive binary, it supports only Linux x86_64
-  and native macOS arm64 hosts and verifies the archive `MANIFEST`: daemon
+  that, and before running any archive binary, it supports only Linux x86_64,
+  Linux aarch64 and native macOS arm64 hosts and verifies the archive `MANIFEST`: daemon
   component, target matching the host, macOS minimum version, every member
   present, a regular file, unmodified, and not writable by another account.
 - `docs/knowledge/runbooks/install-on-macos.md` — macOS install (Homebrew and archive),
