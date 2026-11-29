@@ -717,14 +717,16 @@ async fn an_installed_listed_version_is_held_after_a_rollback() {
 }
 
 /// A package the owner disabled stays as set: nothing is asked of the index
-/// and nothing changes.
+/// and nothing changes. The upgrade holds before the index is read, and the
+/// plan `pohunek setup` makes takes the same hold once the index is read
+/// (#2558), naming the runnable `plugin enable` command and no placeholder.
 #[tokio::test]
 async fn a_package_the_owner_disabled_is_left_as_set() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
     }
     let rig = Rig::start().await;
-    rig.install_by_digest(OLDER_VERSION).await;
+    let old_digest = rig.install_by_digest(OLDER_VERSION).await;
     rig.publish(VERSION);
 
     let (code, disabled) = rig
@@ -753,6 +755,29 @@ async fn a_package_the_owner_disabled_is_left_as_set() {
     );
     let text = upgrade_assistant::render_report(&report);
     assert!(text.contains("plugin enable"), "{text}");
+
+    // Setup takes the same hold: the plan the launch recovery makes (the one
+    // `pohunek setup` runs) leaves the disabled selection as it is, names the
+    // runnable `plugin enable` command and installs nothing (#2558). The
+    // manual fallback is a runnable command without a placeholder (#2511).
+    let before = rig.listed().await;
+    let (code, setup, stderr) = rig.setup();
+    assert_ne!(code, 0, "{setup} / {stderr}");
+    assert_eq!(
+        setup["err"]["code"], "assistant_package_missing",
+        "{setup} / {stderr}"
+    );
+    let recover = setup["err"]["recover"]
+        .as_str()
+        .expect("the plan outcome is the recover text");
+    assert!(recover.contains("leaves as it is"), "{recover}");
+    assert!(recover.contains("pohunek plugin enable"), "{recover}");
+    assert!(
+        recover.contains(&format!("--digest {old_digest}")),
+        "the command names the installed digest, not a placeholder: {recover}"
+    );
+    assert!(!recover.contains('<'), "no placeholder remains: {recover}");
+    assert_eq!(rig.listed().await, before, "setup changes nothing");
 }
 
 /// With no explicit index URL the step asks the official index, which a test

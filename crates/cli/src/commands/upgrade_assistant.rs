@@ -130,6 +130,8 @@ async fn install(
         Ok(listed) => listed,
         Err(error) => return failed(error.to_string()),
     };
+    // The same hold `decide` takes after the index is read, checked before
+    // it so a held package asks no index at all.
     if let Some(hold) = setup_assistant::owner_hold(&listed.packages, PACKAGE_ID) {
         return outcome(
             AssistantInstallResult::Held,

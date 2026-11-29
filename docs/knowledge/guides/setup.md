@@ -273,7 +273,11 @@ matches this release from the signed plugin index, under the same consent: the
 daemon verifies the index and the archive digest, and every outcome without that
 verification (index unreachable or without the package, a document the daemon
 refuses, a daemon without the index channel) is a gap that ends the run with
-`setup_incomplete` and the manual command of `docs/install.md`. `pohunek service
+`setup_incomplete` and the manual command of `docs/install.md`. A package whose
+selected version you disabled, or an installed one with no selected version, is
+a gap too: the run leaves your choice as it is and names the `plugin enable`
+and `plugin select` steps, the same hold `pohunek service upgrade` reports.
+`pohunek service
 upgrade` installs the package itself after a committed upgrade to a newer version
 (`--no-assistant-package` skips it) and reports the outcome as `assistant.install`,
 with `not_published` and `pohunek setup` while the index does not list it yet;

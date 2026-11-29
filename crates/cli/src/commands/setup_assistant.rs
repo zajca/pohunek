@@ -210,16 +210,22 @@ pub(crate) enum Decision<'a> {
 /// The one decision about the assistant package for the version the index
 /// `resolved`, read from the daemon's `packages`.
 ///
-/// A serving selection that is not older than the listing is read first, so a
-/// digest the owner does not run never replaces a selection that serves. An
-/// installed listed digest is never switched by the caller: the owner's choice
-/// holds, a revoked one is refused and a faulted one is installed again.
+/// The owner's hold is read first (#2558): a version they selected and
+/// disabled, or an installed package with no selection, is left as it is by
+/// `pohunek setup` and by `service upgrade` alike. A serving selection that is
+/// not older than the listing is read next, so a digest the owner does not run
+/// never replaces a selection that serves. An installed listed digest is never
+/// switched by the caller: the owner's choice holds, a revoked one is refused
+/// and a faulted one is installed again.
 pub(crate) fn decide<'a>(
     packages: &'a [protocol::PackageInfo],
     resolved: &plugin_index::Resolved,
 ) -> Decision<'a> {
     let package_id = resolved.id.to_string();
     let version = resolved.version.to_string();
+    if let Some(hold) = owner_hold(packages, &package_id) {
+        return Decision::Held(hold);
+    }
     let selected = selected_package(packages, &package_id, &version);
     if let Some(selected) = &selected {
         if serves(selected.info) && !selected.older {
@@ -288,7 +294,8 @@ pub(crate) fn selected_package<'a>(
     Some(SelectedPackage { info, older })
 }
 
-/// An owner's choice that a service upgrade leaves as it is.
+/// An owner's choice that `pohunek setup` and the service upgrade leave as
+/// they are.
 pub(crate) struct OwnerHold {
     /// What the owner set, as a clause.
     pub(crate) detail: String,
@@ -299,7 +306,9 @@ pub(crate) struct OwnerHold {
 /// The owner's hold on `package_id` among `packages`: it is installed and
 /// either no version is selected or the selected version is disabled. A
 /// package that is not installed, or whose selected version is enabled, has
-/// no hold, so an upgrade may install a newer version of it.
+/// no hold, so an install may put a newer version of it in place. Both
+/// callers share this rule through [`decide`]; the service upgrade also calls
+/// it before the index is read, so a held package asks no index at all.
 pub(crate) fn owner_hold(
     packages: &[protocol::PackageInfo],
     package_id: &str,

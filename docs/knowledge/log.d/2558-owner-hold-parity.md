@@ -1,0 +1,13 @@
+## Unreleased (2026-11-28, owner holds in one assistant decision, #2558)
+
+- `pohunek setup` and `pohunek service upgrade` take one decision about the
+  assistant package that also honours your hold: a version you selected and
+  disabled, or an installed package with no selected version, is left as it is
+  by both, with a gap naming the `plugin enable` (and, where a selection must
+  move, `plugin select`) steps. Setup used to replace such a selection with the
+  version the index lists; it no longer does, so the promise of
+  [the install guide](../guides/setup.md) holds and a launch that finds the
+  package held names the same steps instead of installing. Whether the upgrade
+  step asks the index at all is still decided by the package's status against
+  the core (a current package asks no index); the hold itself lives in the one
+  shared decision.
