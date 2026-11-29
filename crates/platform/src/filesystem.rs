@@ -3783,8 +3783,11 @@ fn stat_mode(stat: &Stat) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(
+    clippy::useless_conversion,
+    reason = "nlink_t is u64 on x86_64 but u32 on aarch64 glibc; one portable conversion"
+)]
 fn stat_links(stat: &Stat) -> u64 {
-    // nlink_t is u64 on x86_64 but u32 on aarch64 glibc; convert portably.
     stat.st_nlink.into()
 }
 
