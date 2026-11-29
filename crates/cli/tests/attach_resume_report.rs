@@ -198,6 +198,11 @@ async fn the_attach_reports_itself_and_clears_on_a_purposeful_detach() {
     attached
         .read_until("the report to arrive", REPORT_OPEN)
         .await;
+    // The report is sent before the repaint is streamed, so the screen
+    // marker can still be in flight when the report has arrived.
+    attached
+        .read_until("the repaint to show the screen", READY_MARKER)
+        .await;
     let snapshot = attached.snapshot();
     let (body, report_end) = report(&snapshot, 0);
 
@@ -251,10 +256,6 @@ async fn the_attach_reports_itself_and_clears_on_a_purposeful_detach() {
         "{body:?}"
     );
     assert_mac(&snapshot, 0, &body, report_end);
-    assert!(
-        find(&snapshot, READY_MARKER).is_some(),
-        "the attach paints the session too"
-    );
     assert!(
         report_end < find(&snapshot, READY_MARKER).expect("the marker"),
         "the report is sent before the first session byte"
