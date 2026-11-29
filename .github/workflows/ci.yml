@@ -322,7 +322,9 @@ jobs:
       actions: write
     timeout-minutes: 45
     env:
-      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+      # mold ships x86_64 binaries only (see release-build.yml's Arm64 jobs):
+      # keep the default linker on the Arm64 Linux runner.
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
         id: infra-1
