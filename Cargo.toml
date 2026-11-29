@@ -126,6 +126,11 @@ unicode-width = "0.2"
 portable-pty = "0.9"
 tempfile = "3"
 proptest = "1"
+# Criterion drives the `benches/` harness of the hot paths (M-HOTPATH, issue
+# #2247); dev-dependency only. `default-features = false` keeps the plotters
+# and rayon chains out of the lockfile; `async_tokio` lets a bench drain
+# async subscribers on a pinned runtime.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 # launchd job definitions are XML property lists built from `plist::Value`;
 # serde support is not needed.
 plist = { version = "1.10", default-features = false }
