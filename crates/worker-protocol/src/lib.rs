@@ -103,7 +103,7 @@ pub use text::is_hidden_or_separator;
 pub use token::{TokenClaims, TokenError, TokenVault};
 #[doc(inline)]
 pub use version::{
-    negotiate, Version, VersionError, VersionRange, ATTACH_SNAPSHOT_VERSION,
+    negotiate, Version, VersionError, VersionRange, ATTACH_RESUME_VERSION, ATTACH_SNAPSHOT_VERSION,
     CONTROL_PLANE_OBSERVATION_VERSION, CURRENT_VERSION, OUTPUT_SEARCH_VERSION, PREVIOUS_VERSION,
     SUBAGENT_OBSERVATION_VERSION, SUPPORTED_RANGE,
 };

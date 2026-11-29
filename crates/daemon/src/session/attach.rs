@@ -28,6 +28,13 @@ pub(super) struct PendingAttach {
     /// Resolved ownership for this token, decided at mint so the attach result
     /// can report it before the client connects.
     pub(super) is_owner: bool,
+    /// Whether the client asked for the framed stream; the daemon echoes the
+    /// format at mint and the bridge frames the stream at redeem.
+    pub(super) framed: bool,
+    /// Validated resume point for a framed attach. `None` means the client
+    /// offered none, or its coordinate named another worker life (the stale
+    /// offset is dropped, never replayed).
+    pub(super) resume: Option<protocol::AttachResumePoint>,
     pub(super) expires_at: tokio::time::Instant,
 }
 
@@ -79,6 +86,11 @@ pub struct RedeemedAttach {
     pub session_id: SessionId,
     /// Whether this attach owns the session's PTY geometry and input.
     pub is_owner: bool,
+    /// Whether the bridge frames this stream with ring offsets.
+    pub framed: bool,
+    /// Runtime identity the framed offsets belong to. Absent only when the
+    /// session carries no live runtime identity yet.
+    pub runtime_identity: Option<protocol::SessionRuntimeIdentity>,
     /// Runtime stream backing the public bridge.
     pub runtime: RedeemedRuntime,
     /// Cancellation signal fired by detach or explicit lifecycle revocation.
@@ -143,6 +155,35 @@ impl SessionRegistry {
                 .as_ref()
                 .and_then(|runtime| runtime.worker_id.clone())
         };
+        let framed = params.stream_format == Some(protocol::AttachStreamFormat::Framed);
+        // A resume point names one worker life: a different worker instance or
+        // a different logical-session generation is a stale coordinate. The
+        // daemon drops it and replays the snapshot instead, never the offset.
+        let resume = if framed {
+            match params.resume.as_ref() {
+                None => None,
+                Some(point) => {
+                    let sessions = self.inner.sessions.lock().await;
+                    let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
+                    let live = super::live_runtime_identity(entry);
+                    let matches = live.as_ref().is_some_and(|runtime| {
+                        runtime.worker_instance_id() == point.worker_instance_id()
+                            && runtime.runtime_generation() == point.runtime_generation()
+                    });
+                    if matches {
+                        Some(point.clone())
+                    } else {
+                        tracing::debug!(
+                            session_id = %id.0,
+                            "attach resume point named another worker life; replaying the snapshot"
+                        );
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
 
         // The session exists and is running; only now is a self-feed possible.
         let same_origin_session = params.origin_session_id.as_ref() == Some(id);
@@ -163,6 +204,8 @@ impl SessionRegistry {
             session_id: id.clone(),
             initial_dimensions: params.initial_dimensions,
             is_owner,
+            framed,
+            resume,
             expires_at: tokio::time::Instant::now() + self.inner.config.attach_token_ttl,
         };
         let mut pending_attaches = self.inner.pending_attaches.lock().await;
@@ -170,7 +213,7 @@ impl SessionRegistry {
         Ok(protocol::SessionAttachResult {
             stream_id,
             is_owner: Some(is_owner),
-            stream_format: None,
+            stream_format: framed.then_some(protocol::AttachStreamFormat::Framed),
         })
     }
 
@@ -203,7 +246,7 @@ impl SessionRegistry {
         stream_id: &str,
         pending: PendingAttach,
     ) -> Result<RedeemedAttach, ProtocolError> {
-        let (runtime, loss_reason) = {
+        let (runtime, loss_reason, runtime_identity) = {
             let sessions = self.inner.sessions.lock().await;
             let entry = sessions
                 .get(&pending.session_id)
@@ -211,7 +254,11 @@ impl SessionRegistry {
             if entry.info.state != SessionState::Running {
                 return Err(super::not_running_refusal(&pending.session_id, entry));
             }
-            (entry.runtime.clone(), super::runtime_loss_reason(entry))
+            (
+                entry.runtime.clone(),
+                super::runtime_loss_reason(entry),
+                super::live_runtime_identity(entry),
+            )
         };
         let runtime = match runtime {
             RuntimeHandle::Worker(worker) => {
@@ -231,7 +278,14 @@ impl SessionRegistry {
                     super::runtime_error("worker_attach_invalid", error.to_string())
                 })?;
                 let mut data = worker
-                    .open_attach(private_stream_id, AttachStart { dimensions })
+                    .open_attach_with_resume(
+                        private_stream_id,
+                        AttachStart { dimensions },
+                        pending
+                            .resume
+                            .as_ref()
+                            .map(|resume| resume.after_offset().get()),
+                    )
                     .await
                     .map_err(super::worker_error_to_protocol)?;
                 if let Some(update) = data.dimension_update.take() {
@@ -271,6 +325,8 @@ impl SessionRegistry {
             stream_id: stream_id.to_owned(),
             session_id: pending.session_id,
             is_owner: pending.is_owner,
+            framed: pending.framed,
+            runtime_identity,
             runtime,
             cancel,
         })
@@ -410,7 +466,14 @@ impl SessionRegistry {
         let wants_owner = match requested {
             protocol::AttachOwnership::Viewer => false,
             protocol::AttachOwnership::Take => true,
-            protocol::AttachOwnership::Auto => state.owner.is_none(),
+            // A disconnected owner reserves its role only while other clients
+            // stay attached: their next attach must not steal it during the
+            // grace window. When the owner was the only attached client, the
+            // session is free at once, so today's single-client reconnect —
+            // which carries no ownership data — re-claims immediately.
+            protocol::AttachOwnership::Auto => {
+                state.owner.is_none() || (state.owner_gone_at.is_some() && state.clients.is_empty())
+            }
         };
         if wants_owner {
             if let Some(previous) = state.owner.take() {
@@ -603,8 +666,9 @@ fn expire_lapsed_owner(
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Raised when the attaching client's session and worker IDs match the target.

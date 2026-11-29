@@ -943,8 +943,14 @@ impl PtyOwner {
         Ok(true)
     }
 
-    /// Applies the attach's initial dimensions and atomically registers a
-    /// snapshot-first output subscriber.
+    /// Applies the attach's initial dimensions and atomically registers an
+    /// output subscriber.
+    ///
+    /// Without `resume_after`, the subscriber replays the atomic terminal
+    /// snapshot first and live output from the snapshot watermark. With
+    /// `resume_after`, the subscriber replays the retained ring from that
+    /// offset instead; an offset left behind the ring arrives as an explicit
+    /// gap plus snapshot, and an offset ahead fails the attach.
     ///
     /// Output parsing, terminal-model resize, snapshot capture, and subscriber
     /// registration share one ordering gate. Bytes already readable when the
@@ -954,10 +960,12 @@ impl PtyOwner {
     /// # Errors
     ///
     /// Returns [`PtyError`] when dimensions are invalid, the PTY resize fails,
-    /// or the blocking operation cannot complete.
+    /// the resume offset is ahead of the produced output, or the blocking
+    /// operation cannot complete.
     pub async fn attach_snapshot(
         &self,
         dimensions: Option<(u16, u16)>,
+        resume_after: Option<u64>,
     ) -> Result<(OutputSubscriber, (u16, u16)), PtyError> {
         if let Some((cols, rows)) = dimensions {
             if cols == 0 || rows == 0 {
@@ -1005,7 +1013,13 @@ impl PtyOwner {
                     .map_err(|source| PtyError::Io(io::Error::other(source)))?;
                 output.resize(rows, cols);
             }
-            let subscriber = output.subscribe_terminal_snapshot();
+            // A resume attach replays the retained ring; the offset the
+            // worker already validated sits behind or at the next offset, so
+            // a seed is always available.
+            let subscriber = match resume_after {
+                Some(after_offset) => output.subscribe(Some(after_offset))?,
+                None => output.subscribe_terminal_snapshot(),
+            };
             Ok::<(OutputPause, OutputSubscriber), PtyError>((output_pause, subscriber))
         })
         .await
@@ -2396,6 +2410,177 @@ mod tests {
     /// A complete line, so the terminal reports it readable once accepted.
     const PAUSED_INPUT: &[u8] = b"echo-during-pause\n";
 
+    /// Waits until the PTY output ring contains `marker`, returning the
+    /// subscriber that observed it.
+    async fn await_ring_marker(pty: &PtyOwner, marker: &[u8]) -> OutputSubscriber {
+        let mut subscriber = pty.subscribe_output(None).expect("subscribe");
+        let mut observed = Vec::new();
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            while !observed
+                .windows(marker.len())
+                .any(|window| window == marker)
+            {
+                match subscriber.recv().await {
+                    Some(OutputEvent::Replay(chunk) | OutputEvent::Output(chunk)) => {
+                        observed.extend_from_slice(&chunk.bytes);
+                    }
+                    Some(OutputEvent::Gap { .. } | OutputEvent::TerminalSnapshot(_)) => {}
+                    other => panic!("output ended before {marker:?}: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("marker within the deadline");
+        subscriber
+    }
+
+    /// Applies one attach and returns its subscriber and committed dimensions.
+    async fn attach_pty(
+        pty: &PtyOwner,
+        dimensions: Option<(u16, u16)>,
+        resume_after: Option<u64>,
+    ) -> (OutputSubscriber, (u16, u16)) {
+        pohunek_test_support::wait::guard(
+            "the attach to complete",
+            pty.attach_snapshot(dimensions, resume_after),
+        )
+        .await
+        .expect("attach")
+    }
+
+    /// A resume attach replays only the bytes the client has not applied and
+    /// no snapshot; a resume point the ring lost replays a gap plus snapshot.
+    /// (#2536)
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario covers the resume replay, the live continuation and the gap fallback inline"
+    )]
+    async fn attach_resume_replays_the_ring_and_falls_back_behind_it() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        // A tiny history evicts the ring start quickly, which exercises the
+        // gap fallback with the child's own output.
+        let pty = PtyOwner::spawn(
+            shell(
+                "while read line; do printf 'ack-%s-line-end' \"$line\"; done",
+                cwd.path(),
+            ),
+            32,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+
+        let (mut first, dimensions) = attach_pty(&pty, None, None).await;
+        assert_eq!(dimensions, (80, 24));
+        // A snapshot attach replays a repaint, never retained ring bytes.
+        let mut repaint = Vec::new();
+        let mut watermark = None;
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match first.recv().await {
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        watermark = Some(chunk.terminal().watermark);
+                        repaint.extend_from_slice(&chunk.bytes);
+                        if repaint.len() == chunk.total_bytes {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Replay(_)) => {
+                        panic!("a snapshot attach must not replay ring bytes")
+                    }
+                    Some(OutputEvent::Output(_) | OutputEvent::Gap { .. }) => {}
+                    other => panic!("snapshot attach ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("snapshot within the deadline");
+        let watermark = watermark.expect("snapshot watermark");
+        drop(first);
+
+        // Produce output the first client has not seen, then reconnect with
+        // the resume point: only the missing bytes replay, without a repaint.
+        tokio::time::timeout(
+            HELD_ECHO_DEADLINE,
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"ping-1\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input deadline")
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"ack-ping-1").await;
+
+        let (mut resumed, _dimensions) = attach_pty(&pty, None, Some(watermark)).await;
+        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, resumed.recv())
+            .await
+            .expect("replay within the deadline")
+            .expect("replay event");
+        let OutputEvent::Replay(chunk) = event else {
+            panic!("a resume attach replays ring bytes, got {event:?}");
+        };
+        assert_eq!(chunk.offset, watermark);
+        // The replay carries the line discipline's own echo of the typed line
+        // and then the child's ack: exactly the bytes after the watermark.
+        let replayed = String::from_utf8_lossy(chunk.bytes.as_ref()).into_owned();
+        assert!(
+            replayed.contains("ping-1\r\n") && replayed.contains("ack-ping-1-line-end"),
+            "the replay replays the missing bytes: {replayed:?}"
+        );
+
+        // Live output after the replay continues at the ring end.
+        tokio::time::timeout(
+            HELD_ECHO_DEADLINE,
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"ping-2\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input deadline")
+        .expect("input");
+        await_marker(&mut resumed, b"ack-ping-2", "live output").await;
+        drop(resumed);
+
+        // A resume point the ring has evicted replays an explicit gap plus a
+        // complete snapshot instead of the lost bytes.
+        let (mut stale, _dimensions) = attach_pty(&pty, None, Some(0)).await;
+        let mut gap = None;
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match stale.recv().await {
+                    Some(OutputEvent::Gap {
+                        missing,
+                        watermark: end,
+                    }) => {
+                        gap = Some((missing, end));
+                        break;
+                    }
+                    Some(OutputEvent::Replay(_)) => {
+                        panic!("an evicted resume point must not replay lost bytes")
+                    }
+                    Some(OutputEvent::Output(_) | OutputEvent::TerminalSnapshot(_)) => {}
+                    other => panic!("stale resume ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("gap within the deadline");
+        let (missing, _gap_watermark) = gap.expect("the stale resume point replays a gap");
+        assert_eq!(missing.start, 0, "the requested offset is missing");
+
+        let _ = pty
+            .stop("cleanup-resume", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
     #[test]
     fn non_reaping_wait_retries_interrupts_without_falling_back_to_reap() {
         let pid = rustix::process::Pid::from_raw(1).expect("positive pid");
@@ -3695,11 +3880,11 @@ mod tests {
             Err(PtyError::OutputForcedClosed)
         ));
         assert!(matches!(
-            pty.attach_snapshot(Some((100, 40))).await,
+            pty.attach_snapshot(Some((100, 40)), None).await,
             Err(PtyError::OutputForcedClosed)
         ));
         assert!(matches!(
-            pty.attach_snapshot(None).await,
+            pty.attach_snapshot(None, None).await,
             Err(PtyError::OutputForcedClosed)
         ));
         assert_eq!(
@@ -3790,7 +3975,7 @@ mod tests {
         .expect("resize");
         let (subscriber, dimensions) = pohunek_test_support::wait::guard(
             "snapshot to complete during continuous output",
-            pty.attach_snapshot(Some((90, 28))),
+            pty.attach_snapshot(Some((90, 28)), None),
         )
         .await
         .expect("snapshot");

@@ -1192,6 +1192,30 @@ async fn attach_session(
     attach_session_with_dimensions(framed, id, None).await
 }
 
+async fn attach_session_with_ownership(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    id: &SessionId,
+    ownership: protocol::AttachOwnership,
+) -> SessionAttachResult {
+    let req = Request::make(
+        "session-attach-owned",
+        method::SESSION_ATTACH,
+        serde_json::to_value(SessionAttachParams {
+            session_id: id.clone(),
+            initial_dimensions: None,
+            origin_session_id: None,
+            origin_daemon_id: None,
+            origin_worker_id: None,
+            ownership: Some(ownership),
+            client_label: None,
+            stream_format: None,
+            resume: None,
+        })
+        .expect("serialize attach params"),
+    );
+    serde_json::from_value(ok_payload(exchange(framed, &req).await)).expect("attach result")
+}
+
 async fn attach_session_with_dimensions(
     framed: &mut Framed<UnixStream, LinesCodec>,
     id: &SessionId,
@@ -7619,13 +7643,21 @@ async fn multiple_attach_clients_receive_output_and_disconnect_independently() {
         .windows(b"m4-multi".len())
         .any(|window| window == b"m4-multi"));
 
+    // Dropping the owner leaves the viewer unable to drive the session: the
+    // disconnected owner's role is reserved while the viewer stays attached,
+    // so the viewer's input is dropped. (#2533)
     drop(raw_one);
-    raw_two
+    let taken =
+        attach_session_with_ownership(&mut control, &created.id, protocol::AttachOwnership::Take)
+            .await;
+    assert_eq!(taken.is_owner, Some(true));
+    let mut raw_taken = open_attach_stream(&socket, &taken.stream_id).await;
+    raw_taken
         .write_all(b"printf 'm4-still-attached\n'\n")
         .await
-        .expect("send marker after dropping first attach");
-    let two_output = read_until_marker(&mut raw_two, b"m4-still-attached").await;
-    assert!(two_output
+        .expect("send marker after the ownership handover");
+    let taken_output = read_until_marker(&mut raw_taken, b"m4-still-attached").await;
+    assert!(taken_output
         .windows(b"m4-still-attached".len())
         .any(|window| window == b"m4-still-attached"));
 

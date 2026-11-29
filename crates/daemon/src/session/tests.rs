@@ -7302,7 +7302,6 @@ async fn attach_tokens_are_one_shot_and_expired_tokens_are_pruned() {
 async fn attach_ownership_first_auto_wins_and_take_reassigns() {
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        stop_grace: Duration::from_millis(500),
         ..SessionRegistryConfig::default()
     });
     let created = registry.create(params()).await.expect("create session");
@@ -7374,13 +7373,105 @@ async fn attach_ownership_first_auto_wins_and_take_reassigns() {
     assert!(stopped.stopped);
 }
 
+/// A resume point naming another worker life is dropped at mint: the attach
+/// still succeeds and replays the snapshot instead of the stale offset, and a
+/// resume point for the live worker life reaches the worker. (#2536)
+#[tokio::test]
+async fn attach_resume_scopes_to_the_live_worker_life() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    // An offset no ring can retain: the worker refuses it when it arrives.
+    let impossible = protocol::OutputOffset::new(u64::MAX - 1);
+
+    let stale = {
+        let mut params = attach_params(&created.id);
+        params.stream_format = Some(protocol::AttachStreamFormat::Framed);
+        params.resume = Some(
+            protocol::AttachResumePoint::new(
+                "worker-not-this-one",
+                protocol::RuntimeGeneration::new(1),
+                impossible,
+            )
+            .expect("stale resume point"),
+        );
+        registry.attach(&params).await.expect("stale token")
+    };
+    assert_eq!(
+        stale.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "the daemon frames the stream regardless of the resume point"
+    );
+    assert!(
+        {
+            let pending = registry.inner.pending_attaches.lock().await;
+            pending
+                .get(&stale.stream_id)
+                .expect("pending token")
+                .resume
+                .is_none()
+        },
+        "a resume point for another worker life is dropped at mint"
+    );
+    registry
+        .redeem_attach(&stale.stream_id)
+        .await
+        .expect("the dropped resume point never reaches the worker");
+
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let runtime = info
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.worker_instance_id.clone())
+        .expect("live worker instance id");
+    let generation = info
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.runtime_generation)
+        .expect("live runtime generation");
+    let live = {
+        let mut params = attach_params(&created.id);
+        params.stream_format = Some(protocol::AttachStreamFormat::Framed);
+        params.resume = Some(
+            protocol::AttachResumePoint::new(runtime.as_str(), generation, impossible)
+                .expect("live resume point"),
+        );
+        registry.attach(&params).await.expect("live token")
+    };
+    assert!(
+        {
+            let pending = registry.inner.pending_attaches.lock().await;
+            pending
+                .get(&live.stream_id)
+                .expect("pending token")
+                .resume
+                .is_some()
+        },
+        "a resume point for the live worker life is kept"
+    );
+    registry
+        .redeem_attach(&live.stream_id)
+        .await
+        .expect_err("an impossible offset for the live worker is refused");
+
+    registry.stop(&created.id).await.expect("stop session");
+}
+
 /// A disconnected owner keeps its role while its reconnect grace lasts, then
 /// lapses to the next `auto` attach. (#2533)
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test pins the grace reservation, the take reclaim, the single-client reclaim and the zero-grace lapse"
+)]
 async fn attach_owner_grace_reserves_then_lapses() {
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        stop_grace: Duration::from_millis(500),
+        // The grace under test must outlast the test's real waits; it is the
+        // policy under test, not an incidental bound.
+        // timing-allowed: #2533 the reservation window is the behaviour being proven
         attach_owner_grace: Duration::from_secs(60),
         ..SessionRegistryConfig::default()
     });
@@ -7390,12 +7481,26 @@ async fn attach_owner_grace_reserves_then_lapses() {
         .await
         .expect("owner attach token");
     assert_eq!(owner.is_owner, Some(true));
-    let redeemed = registry
+    let redeemed_owner = registry
         .redeem_attach(&owner.stream_id)
         .await
         .expect("redeem owner");
-    registry.finish_attach(&redeemed.stream_id, None).await;
+    let viewer = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("viewer attach token");
+    assert_eq!(viewer.is_owner, Some(false));
+    registry
+        .redeem_attach(&viewer.stream_id)
+        .await
+        .expect("redeem viewer");
 
+    // With a client still attached, a disconnected owner reserves its role
+    // for the grace window: the next auto attach is a viewer, and the gone
+    // owner stays listed, disconnected. (#2533 D3)
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
     let reconnect = registry
         .attach(&attach_params(&created.id))
         .await
@@ -7403,22 +7508,72 @@ async fn attach_owner_grace_reserves_then_lapses() {
     assert_eq!(
         reconnect.is_owner,
         Some(false),
-        "ownership is reserved for the grace period"
+        "a disconnected owner is reserved while a viewer stays attached"
     );
     let info = registry.inspect(&created.id).await.expect("inspect");
     let ownership = info.attach_ownership.expect("ownership view");
     assert!(
-        !ownership
+        ownership
             .owner
-            .expect("owner retained during grace")
-            .connected,
-        "a gone owner is listed as disconnected"
+            .as_ref()
+            .is_some_and(|owner| !owner.connected),
+        "the gone owner is listed as disconnected"
+    );
+    assert_eq!(
+        ownership.clients.len(),
+        2,
+        "the connected viewer and the reconnect are listed"
     );
 
-    // A zero grace lapses the disconnected owner immediately.
+    // The returning owner can reclaim at once instead of waiting out the
+    // grace window.
+    let reclaim = {
+        let mut reclaim_params = attach_params(&created.id);
+        reclaim_params.ownership = Some(protocol::AttachOwnership::Take);
+        registry.attach(&reclaim_params).await.expect("take token")
+    };
+    assert_eq!(reclaim.is_owner, Some(true));
+    assert!(
+        registry.is_attach_owner(&created.id, &reclaim.stream_id),
+        "take reclaims during the grace window"
+    );
+    registry.finish_attach(&reclaim.stream_id, None).await;
+
+    // Without another attached client, a disconnected owner frees the
+    // session at once, so a same-client reconnect without ownership data
+    // re-claims it. (#2533 D4)
+    let solo = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        // timing-allowed: #2533 the reservation window is the behaviour being proven
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created_solo = solo.create(params()).await.expect("create session");
+    let solo_owner = solo
+        .attach(&attach_params(&created_solo.id))
+        .await
+        .expect("solo owner token");
+    assert_eq!(solo_owner.is_owner, Some(true));
+    let redeemed_solo = solo
+        .redeem_attach(&solo_owner.stream_id)
+        .await
+        .expect("redeem solo owner");
+    solo.finish_attach(&redeemed_solo.stream_id, None).await;
+    let reconnect_solo = solo
+        .attach(&attach_params(&created_solo.id))
+        .await
+        .expect("solo reconnect token");
+    assert_eq!(
+        reconnect_solo.is_owner,
+        Some(true),
+        "the next attach claims a session whose owner was its only client"
+    );
+    solo.stop(&created_solo.id).await.expect("stop session");
+
+    // A zero grace lapses a disconnected owner immediately, even with a
+    // viewer attached.
     let prompt = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        stop_grace: Duration::from_millis(500),
         attach_owner_grace: Duration::ZERO,
         ..SessionRegistryConfig::default()
     });
@@ -7432,6 +7587,14 @@ async fn attach_owner_grace_reserves_then_lapses() {
         .redeem_attach(&first.stream_id)
         .await
         .expect("redeem first");
+    let attached_viewer = prompt
+        .attach(&attach_params(&created_prompt.id))
+        .await
+        .expect("attached viewer token");
+    let redeemed_viewer = prompt
+        .redeem_attach(&attached_viewer.stream_id)
+        .await
+        .expect("redeem viewer");
     prompt.finish_attach(&redeemed_first.stream_id, None).await;
     let second = prompt
         .attach(&attach_params(&created_prompt.id))
@@ -7443,7 +7606,11 @@ async fn attach_owner_grace_reserves_then_lapses() {
         "a lapsed owner frees the session for the next auto attach"
     );
 
+    registry
+        .finish_attach(&redeemed_viewer.stream_id, None)
+        .await;
     registry.stop(&created.id).await.expect("stop session");
+    prompt.finish_attach(&redeemed_viewer.stream_id, None).await;
     prompt.stop(&created_prompt.id).await.expect("stop session");
 }
 
@@ -7454,7 +7621,6 @@ async fn attach_owner_grace_reserves_then_lapses() {
 async fn viewer_resize_is_refused() {
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        stop_grace: Duration::from_millis(500),
         ..SessionRegistryConfig::default()
     });
     let created = registry.create(params()).await.expect("create session");

@@ -5,6 +5,7 @@ import type { AgentActivity } from "./AgentActivity";
 import type { BlockedKind } from "./BlockedKind";
 import type { CwdSource } from "./CwdSource";
 import type { RuntimeRef } from "./RuntimeRef";
+import type { SessionAttachOwnership } from "./SessionAttachOwnership";
 import type { SessionBackground } from "./SessionBackground";
 import type { SessionCapabilities } from "./SessionCapabilities";
 import type { SessionCapabilityRefusals } from "./SessionCapabilityRefusals";
@@ -113,6 +114,14 @@ export type SessionInfo = {
    * Current terminal height in rows.
    */
   rows: number;
+  /**
+   * Attach ownership and the attached-client list.
+   *
+   * Set only on `session.inspect` responses; stored records, list entries and
+   * events never carry it. Absent means the peer predates ownership-aware
+   * attaches.
+   */
+  attach_ownership?: SessionAttachOwnership;
   /**
    * Current lifecycle state.
    */

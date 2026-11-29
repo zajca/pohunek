@@ -23,6 +23,7 @@
 
 mod agent_options;
 mod assistant;
+mod attach_stream;
 mod capabilities;
 mod command;
 pub mod compat;
@@ -56,6 +57,11 @@ pub use agent_options::{AgentOption, AgentOptionChoice, AgentOptionUnavailable};
 pub use assistant::{
     AssistantMaterializeParams, AssistantMaterializeResult, ConceptDeprecation, ConceptIntent,
     ConceptMeta, ConceptType, ASSISTANT_CONTEXT_PACKAGE_ID,
+};
+#[doc(inline)]
+pub use attach_stream::{
+    AttachFrameError, AttachSnapshot, AttachStreamFrame, AttachStreamFrameKind,
+    MAX_ATTACH_FRAME_BYTES, MAX_ATTACH_FRAME_PAYLOAD_BYTES,
 };
 #[doc(inline)]
 pub use capabilities::{

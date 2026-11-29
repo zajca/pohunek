@@ -17,6 +17,13 @@ inspect with `pohunek session inspect`, list with `pohunek session list`, send
 input with `pohunek session input`, stop with `pohunek session stop`, and attach
 with `pohunek attach`.
 
+Exactly one attached client owns a session's PTY size and input; other attached
+clients are viewers whose input is dropped and whose resize is refused. The
+owner and the attached clients are visible on `pohunek session inspect`
+(`attach_ownership`). A viewer attach prints a notice in the CLI. A reattach
+after a short outage replays only the missing output instead of repainting the
+whole screen.
+
 Automation can observe a managed terminal without attaching. Use
 `pohunek session screen <target> --json` for one rendered snapshot (its optional
 `links` array lists the `http(s)` URLs in the text and the OSC 8 hyperlinks with

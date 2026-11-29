@@ -35,6 +35,8 @@ pub enum Capability {
     ControlPlaneObservation,
     /// Durable provider-managed subagent lifecycle observation.
     SubagentObservation,
+    /// Offset-based attach resume from the retained output ring.
+    AttachResume,
     /// Bounded regex search over the retained output ring.
     OutputSearch,
 }
