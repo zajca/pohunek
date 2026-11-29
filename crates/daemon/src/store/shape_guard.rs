@@ -520,6 +520,7 @@ fn assert_every_field_is_reviewed(
         updated_at: _,
         ended_at: _,
         exit_code: _,
+        attach_ownership: _,
     } = info;
     let _: &Option<CwdSource> = cwd_source;
     let _: &SessionState = state;

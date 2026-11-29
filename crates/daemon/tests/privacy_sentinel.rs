@@ -943,6 +943,10 @@ async fn worker_backed_session_never_persists_secrets_or_terminal_bytes() {
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .expect("serialize attach params"),
     );

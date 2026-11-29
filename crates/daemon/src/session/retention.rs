@@ -779,6 +779,7 @@ mod tests {
             exit_code: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            attach_ownership: None,
         }
     }
 

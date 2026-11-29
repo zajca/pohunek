@@ -784,6 +784,7 @@ fn session_minimal() -> SessionInfo {
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         initial_input: None,
+        attach_ownership: None,
     }
 }
 
@@ -907,6 +908,7 @@ fn session_full() -> SessionInfo {
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: true,
         initial_input: None,
+        attach_ownership: None,
     }
 }
 

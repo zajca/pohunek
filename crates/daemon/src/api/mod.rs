@@ -995,9 +995,13 @@ where
     let parts = framed.into_parts();
     let mut stream = parts.io;
     let submitted = attach.session_id.clone();
+    let owner_session = attach.session_id.clone();
+    let owner_stream = attach.stream_id.clone();
+    let is_owner = || registry.is_attach_owner(&owner_session, &owner_stream);
     let bridge_result = run_attach_bridge(
         &mut stream,
         &mut attach,
+        &is_owner,
         (parts.read_buf.to_vec(), hangup, stopping),
         &|| {
             registry.note_input(&submitted);
@@ -1015,6 +1019,7 @@ where
 async fn run_attach_bridge<S>(
     stream: &mut S,
     attach: &mut RedeemedAttach,
+    is_owner: &(dyn Fn() -> bool + Sync),
     (initial_input, hangup, stopping): (Vec<u8>, Option<HangupWatch>, &CancellationToken),
     on_submit: &(dyn Fn() + Sync),
 ) -> Result<(), AttachBridgeError>
@@ -1030,6 +1035,7 @@ where
                 stream,
                 &attach_stream_id,
                 &session_id,
+                is_owner,
                 AttachControl {
                     cancel: &cancel,
                     stopping,
@@ -1048,6 +1054,7 @@ async fn run_worker_attach_bridge<S>(
     stream: &mut S,
     attach_stream_id: &str,
     session_id: &protocol::SessionId,
+    is_owner: &(dyn Fn() -> bool + Sync),
     control: AttachControl<'_>,
     data: &mut crate::runtime::DataStream,
     initial_input: Vec<u8>,
@@ -1066,6 +1073,7 @@ where
         &identity,
         attach_stream_id,
         session_id,
+        is_owner,
         control,
         initial_input,
     )
@@ -1114,6 +1122,7 @@ async fn bridge_worker_frames<S, W>(
     identity: &WorkerFrameIdentity,
     attach_stream_id: &str,
     session_id: &protocol::SessionId,
+    is_owner: &(dyn Fn() -> bool + Sync),
     mut control: AttachControl<'_>,
     initial_input: Vec<u8>,
 ) -> Result<(), AttachBridgeError>
@@ -1133,7 +1142,10 @@ where
     let mut last_input_id: Option<WriteId> = None;
     let mut last_input_acked = false;
     let mut input_ended = false;
-    if !initial_input.is_empty() {
+    // Only the owner's input reaches the PTY. Ownership is re-read on every
+    // read, so a viewer that takes ownership midstream starts forwarding, and
+    // an owner that loses it (a `take` from another client) stops.
+    if !initial_input.is_empty() && is_owner() {
         last_input_id = Some(
             attach_write_id(identity, write_sequence).map_err(AttachBridgeError::worker_stream)?,
         );
@@ -1243,6 +1255,11 @@ where
                     // The client finished its input: output keeps flowing
                     // until the worker acknowledged the last frame.
                     input_ended = true;
+                    continue;
+                }
+                if !is_owner() {
+                    // A viewer's input is acknowledged by dropping it: it never
+                    // reaches the PTY, and it does not extend the input stream.
                     continue;
                 }
                 last_input_id = Some(
@@ -1833,6 +1850,7 @@ mod tests {
             &mut public_stream,
             "a-typed-error",
             &protocol::SessionId("s-typed-error".to_owned()),
+            &|| true,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),
@@ -1870,6 +1888,7 @@ mod tests {
             &mut public_stream,
             "a-frame-error",
             &protocol::SessionId("s-frame-error".to_owned()),
+            &|| true,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),
@@ -1967,6 +1986,7 @@ mod tests {
                 &identity,
                 "a-partial",
                 &protocol::SessionId("s-partial".to_owned()),
+                &|| true,
                 AttachControl {
                     cancel: &CancellationToken::new(),
                     stopping: &CancellationToken::new(),
@@ -2049,6 +2069,7 @@ mod tests {
                     &identity,
                     "a-submit",
                     &protocol::SessionId("s-submit".to_owned()),
+                    &|| true,
                     AttachControl {
                         cancel: &CancellationToken::new(),
                         stopping: &CancellationToken::new(),
@@ -2131,6 +2152,7 @@ mod tests {
             &mut public_stream,
             "a-replay",
             &protocol::SessionId("s-replay".to_owned()),
+            &|| true,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),

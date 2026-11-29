@@ -9807,6 +9807,7 @@ while os.getppid() == parent:
             },
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            attach_ownership: None,
         };
         let store_path = root.join("data/metadata.jsonl");
         let store = Store::new(store_path.clone());
@@ -10018,6 +10019,10 @@ while os.getppid() == parent:
                 origin_session_id: Some(SessionId(session_id.to_owned())),
                 origin_daemon_id: Some("daemon-old".to_owned()),
                 origin_worker_id: Some(worker_id.to_owned()),
+                ownership: None,
+                client_label: None,
+                stream_format: None,
+                resume: None,
             })
             .await
             .expect_err("stable worker origin must reject self-attach after daemon replacement");
@@ -10029,6 +10034,10 @@ while os.getppid() == parent:
                 origin_session_id: Some(SessionId(session_id.to_owned())),
                 origin_daemon_id: Some("daemon-old".to_owned()),
                 origin_worker_id: Some("different-worker".to_owned()),
+                ownership: None,
+                client_label: None,
+                stream_format: None,
+                resume: None,
             })
             .await
             .expect("stale daemon id alone must not reject a worker-backed attach");
@@ -11400,6 +11409,7 @@ while os.getppid() == parent:
                 },
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                attach_ownership: None,
             },
             recovery: Some(ResumeBinding {
                 spawned_by: None,

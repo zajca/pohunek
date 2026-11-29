@@ -803,6 +803,10 @@ async fn an_attached_clients_probe_reply_never_reaches_pi() {
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .await
         .expect("open an attach stream");

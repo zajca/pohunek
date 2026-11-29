@@ -982,6 +982,10 @@ async fn external_observer_reports_fake_agent_and_pidfd_removes_it() {
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .await
         .expect_err("external sessions cannot be attached");

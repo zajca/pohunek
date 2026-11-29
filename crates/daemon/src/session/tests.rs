@@ -382,6 +382,10 @@ fn attach_params(id: &SessionId) -> SessionAttachParams {
         origin_session_id: None,
         origin_daemon_id: None,
         origin_worker_id: None,
+        ownership: None,
+        client_label: None,
+        stream_format: None,
+        resume: None,
     }
 }
 
@@ -7291,6 +7295,210 @@ async fn attach_tokens_are_one_shot_and_expired_tokens_are_pruned() {
     assert!(stopped.stopped);
 }
 
+/// An explicit owner drives the session: the first `auto` attach owns it, a
+/// later `auto` attach is a viewer, and `take` reassigns ownership. The inspect
+/// view lists the owner and every attached client. (#2533)
+#[tokio::test]
+async fn attach_ownership_first_auto_wins_and_take_reassigns() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        stop_grace: Duration::from_millis(500),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner attach token");
+    assert_eq!(owner.is_owner, Some(true), "the first auto attach owns");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    assert!(redeemed_owner.is_owner);
+
+    let viewer = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("viewer token");
+    assert_eq!(
+        viewer.is_owner,
+        Some(false),
+        "a later auto attach is a viewer"
+    );
+    let explicit_viewer = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Viewer);
+        registry
+            .attach(&params)
+            .await
+            .expect("explicit viewer token")
+    };
+    assert_eq!(explicit_viewer.is_owner, Some(false));
+
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        ownership.owner.is_some(),
+        "the inspect view names the current owner"
+    );
+    assert_eq!(ownership.clients.len(), 3, "every client is listed");
+    assert_eq!(
+        ownership
+            .clients
+            .iter()
+            .filter(|client| client.owner)
+            .count(),
+        1,
+        "exactly one client is the owner"
+    );
+
+    let take = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        registry.attach(&params).await.expect("take token")
+    };
+    assert_eq!(take.is_owner, Some(true), "take always claims");
+    assert!(
+        !registry.is_attach_owner(&created.id, &owner.stream_id),
+        "the replaced owner loses ownership"
+    );
+    assert!(registry.is_attach_owner(&created.id, &take.stream_id));
+
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    registry.finish_attach(&take.stream_id, None).await;
+    let stopped = registry.stop(&created.id).await.expect("stop session");
+    assert!(stopped.stopped);
+}
+
+/// A disconnected owner keeps its role while its reconnect grace lasts, then
+/// lapses to the next `auto` attach. (#2533)
+#[tokio::test]
+async fn attach_owner_grace_reserves_then_lapses() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        stop_grace: Duration::from_millis(500),
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner attach token");
+    assert_eq!(owner.is_owner, Some(true));
+    let redeemed = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    registry.finish_attach(&redeemed.stream_id, None).await;
+
+    let reconnect = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("reconnect token");
+    assert_eq!(
+        reconnect.is_owner,
+        Some(false),
+        "ownership is reserved for the grace period"
+    );
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        !ownership
+            .owner
+            .expect("owner retained during grace")
+            .connected,
+        "a gone owner is listed as disconnected"
+    );
+
+    // A zero grace lapses the disconnected owner immediately.
+    let prompt = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        stop_grace: Duration::from_millis(500),
+        attach_owner_grace: Duration::ZERO,
+        ..SessionRegistryConfig::default()
+    });
+    let created_prompt = prompt.create(params()).await.expect("create session");
+    let first = prompt
+        .attach(&attach_params(&created_prompt.id))
+        .await
+        .expect("first token");
+    assert_eq!(first.is_owner, Some(true));
+    let redeemed_first = prompt
+        .redeem_attach(&first.stream_id)
+        .await
+        .expect("redeem first");
+    prompt.finish_attach(&redeemed_first.stream_id, None).await;
+    let second = prompt
+        .attach(&attach_params(&created_prompt.id))
+        .await
+        .expect("second token");
+    assert_eq!(
+        second.is_owner,
+        Some(true),
+        "a lapsed owner frees the session for the next auto attach"
+    );
+
+    registry.stop(&created.id).await.expect("stop session");
+    prompt.stop(&created_prompt.id).await.expect("stop session");
+}
+
+/// Only the owner's resize reaches the PTY; a viewer's resize is refused with
+/// the stable `not_attach_owner` code, and the control-plane resize path is
+/// unaffected. (#2533)
+#[tokio::test]
+async fn viewer_resize_is_refused() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        stop_grace: Duration::from_millis(500),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner attach token");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let viewer = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("viewer attach token");
+    let redeemed_viewer = registry
+        .redeem_attach(&viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+
+    registry
+        .resize_from_attach(&created.id, 101, 31, &owner.stream_id)
+        .await
+        .expect("the owner may resize");
+    let refused = registry
+        .resize_from_attach(&created.id, 102, 32, &viewer.stream_id)
+        .await
+        .expect_err("a viewer may not resize");
+    assert_eq!(refused.code, "not_attach_owner");
+    let direct = registry
+        .resize(&created.id, 103, 33)
+        .await
+        .expect("control-plane resize is unaffected");
+    assert_eq!(direct.session.cols, 103);
+
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    registry
+        .finish_attach(&redeemed_viewer.stream_id, None)
+        .await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
 #[tokio::test]
 async fn failed_attach_results_are_bounded_and_consumed_once() {
     let registry = SessionRegistry::new(SessionRegistryConfig {
@@ -7389,6 +7597,10 @@ async fn attach_from_inside_the_same_session_is_rejected() {
         origin_session_id: Some(session.clone()),
         origin_daemon_id: Some(daemon_id.clone()),
         origin_worker_id: worker.map(str::to_owned),
+        ownership: None,
+        client_label: None,
+        stream_format: None,
+        resume: None,
     };
 
     // Origin id AND worker id both match this session's own worker: the
@@ -7421,6 +7633,10 @@ async fn attach_from_inside_the_same_session_is_rejected() {
             origin_session_id: Some(created.id.clone()),
             origin_daemon_id: Some("some-other-daemon".to_owned()),
             origin_worker_id: Some(worker_id.clone()),
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .await
         .expect_err("a stale daemon id must not weaken the worker-id-based guard");
@@ -7446,6 +7662,10 @@ async fn attach_from_inside_the_same_session_is_rejected() {
             origin_session_id: Some(SessionId("s-other".to_owned())),
             origin_daemon_id: Some(daemon_id.clone()),
             origin_worker_id: Some(worker_id.clone()),
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .await
         .expect("attach from a different session's terminal is allowed");

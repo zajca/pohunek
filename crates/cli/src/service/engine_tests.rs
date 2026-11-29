@@ -904,6 +904,7 @@ fn session(id: &str, name: Option<&str>) -> SessionInfo {
         }),
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        attach_ownership: None,
     }
 }
 

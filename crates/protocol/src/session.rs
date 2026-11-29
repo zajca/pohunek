@@ -864,6 +864,127 @@ pub enum TerminalDimensionsError {
     },
 }
 
+/// Ownership role a client requests for an attach.
+///
+/// The daemon resolves the role into an actual owner (see
+/// [`SessionAttachResult::is_owner`](crate::SessionAttachResult)). The default,
+/// [`AttachOwnership::Auto`], makes an attach the owner when the session has no
+/// live owner (or the previous owner's grace period lapsed) and a viewer
+/// otherwise, so today's clients keep working unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AttachOwnership.ts"))]
+#[serde(rename_all = "snake_case")]
+pub enum AttachOwnership {
+    /// Become the owner when the session has none; otherwise a viewer.
+    #[default]
+    Auto,
+    /// Take ownership even when another client is the owner.
+    Take,
+    /// Never become the owner; always a viewer.
+    Viewer,
+}
+
+/// Output format a client requests for the attach stream.
+///
+/// Absent on the wire means [`AttachStreamFormat::Raw`], exactly today's opaque
+/// byte stream. A daemon that understands framing confirms the choice by echoing
+/// the same value in the attach result; a daemon that does not ignores the
+/// request and the client must fall back to raw bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AttachStreamFormat.ts"))]
+#[serde(rename_all = "snake_case")]
+pub enum AttachStreamFormat {
+    /// Opaque PTY bytes after the prelude.
+    Raw,
+    /// Length-prefixed frames carrying ring offsets.
+    Framed,
+}
+
+/// Position in the output ring a framed attach resumes from.
+///
+/// The identity scopes the offset to one worker life, exactly as
+/// [`SessionRuntimeIdentity`] scopes `session.output` offsets. The daemon decodes
+/// this strictly: an unknown key is refused rather than silently ignored, so a
+/// typo cannot turn into an unintended full replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AttachResumePoint.ts"))]
+pub struct AttachResumePoint {
+    worker_instance_id: String,
+    runtime_generation: RuntimeGeneration,
+    after_offset: OutputOffset,
+}
+
+impl<'de> Deserialize<'de> for AttachResumePoint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireResumePoint {
+            worker_instance_id: String,
+            runtime_generation: RuntimeGeneration,
+            after_offset: OutputOffset,
+        }
+        let wire = WireResumePoint::deserialize(deserializer)?;
+        Self::new(
+            wire.worker_instance_id,
+            wire.runtime_generation,
+            wire.after_offset,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl AttachResumePoint {
+    /// Creates a validated resume point.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObservationParamsError::InvalidIdentifier`] for an empty or
+    /// control-bearing worker identifier, or
+    /// [`ObservationParamsError::IdentifierTooLong`] when it exceeds the
+    /// protocol bound.
+    pub fn new(
+        worker_instance_id: impl Into<String>,
+        runtime_generation: RuntimeGeneration,
+        after_offset: OutputOffset,
+    ) -> Result<Self, ObservationParamsError> {
+        let worker_instance_id = worker_instance_id.into();
+        validate_bounded_identifier(
+            &worker_instance_id,
+            "worker_instance_id",
+            MAX_WORKER_INSTANCE_ID_BYTES,
+        )?;
+        Ok(Self {
+            worker_instance_id,
+            runtime_generation,
+            after_offset,
+        })
+    }
+
+    /// Returns the worker instance identifier the offset belongs to.
+    #[must_use]
+    pub fn worker_instance_id(&self) -> &str {
+        &self.worker_instance_id
+    }
+
+    /// Returns the logical-session runtime generation.
+    #[must_use]
+    pub const fn runtime_generation(&self) -> RuntimeGeneration {
+        self.runtime_generation
+    }
+
+    /// Returns the offset where the resumed stream continues.
+    #[must_use]
+    pub const fn after_offset(&self) -> OutputOffset {
+        self.after_offset
+    }
+}
+
 /// Parameters for `session.attach`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -911,6 +1032,28 @@ pub struct SessionAttachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub origin_worker_id: Option<String>,
+    /// Requested ownership role for this attach. Absent means [`AttachOwnership::Auto`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub ownership: Option<AttachOwnership>,
+    /// Non-secret display label for this client, shown in `session.inspect`.
+    ///
+    /// It is metadata only and never part of the ownership decision. Absent
+    /// entries are shown without a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub client_label: Option<String>,
+    /// Requested attach output format. Absent means [`AttachStreamFormat::Raw`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub stream_format: Option<AttachStreamFormat>,
+    /// Resume point for an opt-in framed stream.
+    ///
+    /// Only meaningful together with [`Self::stream_format`] set to
+    /// [`AttachStreamFormat::Framed`]; the daemon refuses the pair otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub resume: Option<AttachResumePoint>,
 }
 
 /// Result returned by `session.attach`.
@@ -920,6 +1063,19 @@ pub struct SessionAttachParams {
 pub struct SessionAttachResult {
     /// One-shot stream identifier used by the attach connection header.
     pub stream_id: String,
+    /// Whether this attach owns the session's PTY geometry and input.
+    ///
+    /// Absent means the daemon predates ownership-aware attaches; such a client
+    /// keeps today's last-attach-wins behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub is_owner: Option<bool>,
+    /// Confirmed attach output format, echoed only when the daemon will frame
+    /// this stream and only when the session's worker negotiated the framed
+    /// attach protocol. Absent means the stream is raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub stream_format: Option<AttachStreamFormat>,
 }
 
 /// Parameters for `session.input`.
@@ -3214,6 +3370,14 @@ pub struct SessionResizeParams {
     pub cols: u16,
     /// Updated terminal height in rows.
     pub rows: u16,
+    /// Attach stream issuing the resize, when it comes from an attached client.
+    ///
+    /// A resize carrying a viewer's stream id is refused with
+    /// `not_attach_owner` and leaves the PTY untouched. Absent keeps today's
+    /// control-plane behaviour, which is not attributed to any attach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub attach: Option<String>,
 }
 
 /// Header sent as the first line on a raw attach connection.
@@ -3744,6 +3908,38 @@ pub struct SpawnedBy {
     pub daemon_id: String,
 }
 
+/// Attach ownership view attached to a `session.inspect` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionAttachOwnership.ts"))]
+pub struct SessionAttachOwnership {
+    /// Current owner, when the session has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub owner: Option<SessionAttachClient>,
+    /// Every client currently attached, owner included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<SessionAttachClient>,
+}
+
+/// One client attached to a session, as reported by `session.inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionAttachClient.ts"))]
+pub struct SessionAttachClient {
+    /// Self-declared label from `session.attach`, when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub client_label: Option<String>,
+    /// Wall-clock milliseconds since the Unix epoch when the client attached.
+    pub since_ms: u64,
+    /// Whether this client is the session's current owner.
+    pub owner: bool,
+    /// Whether the client's stream is still connected. The owner stays listed,
+    /// with `connected = false`, for the grace period after it disconnects.
+    pub connected: bool,
+}
+
 /// Summary returned by session lifecycle methods and published by events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -3825,6 +4021,14 @@ pub struct SessionInfo {
     pub cols: u16,
     /// Current terminal height in rows.
     pub rows: u16,
+    /// Attach ownership and the attached-client list.
+    ///
+    /// Set only on `session.inspect` responses; stored records, list entries and
+    /// events never carry it. Absent means the peer predates ownership-aware
+    /// attaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub attach_ownership: Option<SessionAttachOwnership>,
     /// Current lifecycle state.
     pub state: SessionState,
     /// Source of the current state signal.
@@ -4963,6 +5167,7 @@ mod tests {
             runtime: None,
             cols: 80,
             rows: 24,
+            attach_ownership: None,
             state: SessionState::Running,
             state_source: StateSource::Process,
             activity: Some(AgentActivity::Working),
@@ -5085,6 +5290,10 @@ mod tests {
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         };
         let value = serde_json::to_value(&bare).expect("serialize");
         assert_eq!(value, serde_json::json!({ "session_id": "s-1" }));
@@ -5102,6 +5311,10 @@ mod tests {
             origin_session_id: Some(SessionId("s-1".to_owned())),
             origin_daemon_id: Some("daemon-abc".to_owned()),
             origin_worker_id: Some("worker-abc".to_owned()),
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         };
         let value = serde_json::to_value(&with_origin).expect("serialize");
         assert_eq!(

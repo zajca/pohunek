@@ -714,10 +714,17 @@ async fn run_attach_once(
         origin_session_id,
         origin_daemon_id,
         origin_worker_id,
+        None,
+        Some(attach_client_label()),
     )?;
     let mut client = Client::connect_pinned(host, paths).await?;
     let result = client.request(&attach_request).await?;
     let attach: SessionAttachResult = protocol::tolerant::from_value(result)?;
+    if attach.is_owner == Some(false) {
+        eprintln!(
+            "pohunek: attached as a viewer; another client owns this session's size and input"
+        );
+    }
 
     // Open the raw second connection over the same transport as the control
     // connection. The SDK writes the daemon attach prelude before returning, so
@@ -850,6 +857,8 @@ fn build_attach_request(
     origin_session_id: Option<SessionId>,
     origin_daemon_id: Option<String>,
     origin_worker_id: Option<String>,
+    ownership: Option<protocol::AttachOwnership>,
+    client_label: Option<String>,
 ) -> Result<Request, CliError> {
     request_with_params(
         method::SESSION_ATTACH,
@@ -859,8 +868,20 @@ fn build_attach_request(
             origin_session_id,
             origin_daemon_id,
             origin_worker_id,
+            ownership,
+            client_label,
+            stream_format: None,
+            resume: None,
         },
     )
+}
+
+/// Non-secret label `session.inspect` shows for this attach client.
+///
+/// The process id disambiguates concurrent attaches from the same host without
+/// exposing a path or identity. Bounded well under the daemon's 64-byte limit.
+fn attach_client_label() -> String {
+    format!("cli-{}", std::process::id())
 }
 
 /// The (session, daemon instance) this attach is being launched from, when
@@ -910,13 +931,19 @@ fn build_inspect_request(target: &Target) -> Result<Request, CliError> {
     )
 }
 
-fn build_resize_request(target: &Target, cols: u16, rows: u16) -> Result<Request, CliError> {
+fn build_resize_request(
+    target: &Target,
+    cols: u16,
+    rows: u16,
+    attach: Option<&str>,
+) -> Result<Request, CliError> {
     request_with_params(
         method::SESSION_RESIZE,
         &SessionResizeParams {
             session_id: SessionId(target.session_id.clone()),
             cols,
             rows,
+            attach: attach.map(str::to_owned),
         },
     )
 }
@@ -1772,6 +1799,7 @@ fn config_error(message: String) -> CliError {
 async fn apply_terminal_resize<W>(
     client: &mut Client,
     target: &Target,
+    stream_id: &str,
     modal: &mut Option<ModalState>,
     menu: &mut MenuRuntime,
     stdout: &mut W,
@@ -1782,7 +1810,7 @@ where
     let Some(dimensions) = current_terminal_dimensions() else {
         return Ok(());
     };
-    apply_terminal_dimensions(client, target, modal, menu, stdout, dimensions).await
+    apply_terminal_dimensions(client, target, stream_id, modal, menu, stdout, dimensions).await
 }
 
 /// Applies known dimensions to the shadow grid and daemon PTY.
@@ -1791,6 +1819,7 @@ where
 async fn apply_terminal_dimensions<W>(
     client: &mut Client,
     target: &Target,
+    stream_id: &str,
     modal: &mut Option<ModalState>,
     menu: &mut MenuRuntime,
     stdout: &mut W,
@@ -1808,7 +1837,9 @@ where
     if let Some(modal) = modal.as_mut() {
         modal.compositor.resize(cols, rows);
     }
-    if let Ok(request) = build_resize_request(target, cols, rows) {
+    // The resize is attributed to this attach stream, so the daemon applies it
+    // only when this client owns the session and refuses it otherwise.
+    if let Ok(request) = build_resize_request(target, cols, rows, Some(stream_id)) {
         let _ = client.request(&request).await;
     }
     Ok(())
@@ -1829,6 +1860,7 @@ fn resize_after_signal_registration(
 async fn apply_resize_after_signal_registration<W>(
     client: &mut Client,
     target: &Target,
+    stream_id: &str,
     ui: (&mut Option<ModalState>, &mut MenuRuntime, &mut W),
     initial_dimensions: Option<TerminalDimensions>,
 ) -> Result<(), CliError>
@@ -1841,7 +1873,7 @@ where
     else {
         return Ok(());
     };
-    apply_terminal_dimensions(client, target, modal, menu, stdout, dimensions).await
+    apply_terminal_dimensions(client, target, stream_id, modal, menu, stdout, dimensions).await
 }
 
 async fn handle_stdin_input<O>(
@@ -2037,6 +2069,7 @@ where
     apply_resize_after_signal_registration(
         &mut client,
         &control.target,
+        &stream_id,
         (&mut modal, &mut menu, &mut stdout),
         initial_dimensions,
     )
@@ -2138,6 +2171,7 @@ where
                     apply_terminal_resize(
                         &mut client,
                         &control.target,
+                        &stream_id,
                         &mut modal,
                         &mut menu,
                         &mut stdout,
@@ -3847,6 +3881,8 @@ mod tests {
             Some(SessionId("s-42".to_owned())),
             Some("daemon-xyz".to_owned()),
             Some("worker-xyz".to_owned()),
+            None,
+            None,
         )
         .expect("request");
 
@@ -3904,7 +3940,8 @@ mod tests {
         // The attach request carries only the session id; the host selects
         // the transport and never enters the request body.
         let remote: Target = "host-b/s-42".parse().expect("target");
-        let request = build_attach_request(&remote, None, None, None, None).expect("request");
+        let request =
+            build_attach_request(&remote, None, None, None, None, None, None).expect("request");
 
         assert_request(
             &request,
@@ -3918,7 +3955,7 @@ mod tests {
     #[test]
     fn resize_request_extracts_session_id_regardless_of_host() {
         let remote: Target = "host-b/s-42".parse().expect("target");
-        let request = build_resize_request(&remote, 120, 40).expect("request");
+        let request = build_resize_request(&remote, 120, 40, None).expect("request");
 
         assert_request(
             &request,

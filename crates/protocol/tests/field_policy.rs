@@ -573,6 +573,15 @@ const ROWS: &[Row] = &[
     row!(SessionAdoptResult, Lenient, LENIENT_RESULT),
     row!(SessionAttachParams, Lenient, LENIENT_PARAMS),
     row!(SessionAttachResult, Lenient, LENIENT_RESULT),
+    // Strict: a replay coordinate (worker instance, runtime generation, offset);
+    // a new field changes which bytes the client replays.
+    row!(
+        AttachResumePoint,
+        Strict,
+        ["WireResumePoint"],
+        Probe::Key(empty_document),
+        IDENTITY
+    ),
     row!(SessionDetachParams, Lenient, LENIENT_PARAMS),
     row!(SessionDetachResult, Lenient, LENIENT_RESULT),
     row!(SessionDiffParams, Lenient, LENIENT_PARAMS),

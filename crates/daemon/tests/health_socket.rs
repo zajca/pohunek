@@ -1206,6 +1206,10 @@ async fn attach_session_with_dimensions(
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .expect("serialize attach params"),
     );
@@ -1240,6 +1244,7 @@ async fn resize_session(
             session_id: id.clone(),
             cols,
             rows,
+            attach: None,
         })
         .expect("serialize resize params"),
     );

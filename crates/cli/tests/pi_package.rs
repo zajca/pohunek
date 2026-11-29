@@ -3105,6 +3105,10 @@ impl AnsweringClient {
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         };
         let request = protocol::Request::new(
             "pi-attach",
