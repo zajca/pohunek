@@ -4307,7 +4307,6 @@ pub async fn write_output_event<W>(
 where
     W: AsyncWrite + Unpin + Send,
 {
-    eprintln!("DEBUG-WORKER-EVENT: {:?}", std::mem::discriminant(&output));
     match output {
         OutputEvent::Replay(chunk) if chunk.bytes.is_empty() => Ok(()),
         OutputEvent::Replay(chunk) => {
