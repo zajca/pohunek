@@ -612,7 +612,7 @@ impl PtyOwner {
         // The basic queries are answered for every session, whatever its
         // runtime answers itself: the 7501 probe and the basic queries are
         // independent capabilities.
-        let query_replies = probe_runtime
+        let query_replies = runtime
             .as_ref()
             .map(|_| output.answer_queries(Arc::clone(&attached)));
         let output_order = Arc::new(Mutex::new(()));
