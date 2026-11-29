@@ -96,6 +96,15 @@ impl GhosttyScreen {
             .expect("libghostty read the screen size")
     }
 
+    /// The cursor position of the active screen, zero based.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`GhosttyError`] when the read fails.
+    pub(crate) fn cursor(&self) -> Result<(u16, u16), GhosttyError> {
+        self.terminal.cursor()
+    }
+
     /// The state [`TerminalTracker::snapshot`](crate::TerminalTracker::snapshot)
     /// fills a snapshot from.
     ///

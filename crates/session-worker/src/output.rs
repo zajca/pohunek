@@ -8,10 +8,14 @@ use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::Notify;
 
-use pohunek_terminal::{ProbeGuard, ScreenLink, TerminalSnapshot, TerminalTracker};
+use pohunek_terminal::{
+    cursor_reply, ProbeGuard, Query, ScreenLink, TerminalSnapshot, TerminalTracker,
+    ATTRIBUTES_REPLY, STATUS_REPLY,
+};
 use pohunek_worker_protocol::MAX_DATA_PAYLOAD_BYTES;
 
 use crate::probe::ProbeReplies;
+use crate::query::{AttachedStreams, QueryReplies};
 
 /// Output-ring failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -213,6 +217,7 @@ impl OutputHub {
                 subscribers: Vec::new(),
                 completion: None,
                 probe: None,
+                queries: None,
             })),
             subscriber_limit,
             observation: Arc::new(Notify::new()),
@@ -233,9 +238,25 @@ impl OutputHub {
         if bytes.is_empty() {
             return Ok(());
         }
-        guard.terminal.feed(bytes);
         guard.terminal_snapshot = None;
+        let completed_queries = guard.terminal.feed_queries(bytes);
         let probes = guard.terminal.take_probes();
+        let queries = guard.queries.clone();
+        if let Some(responder) = queries {
+            for query in completed_queries {
+                // A failed cursor read answers nothing: a wrong cursor is
+                // worse than no answer, and the program falls back on its
+                // timeout.
+                let reply = match query.query {
+                    Query::Attributes => Some(ATTRIBUTES_REPLY.to_vec()),
+                    Query::Status => Some(STATUS_REPLY.to_vec()),
+                    Query::Cursor => query.cursor.map(cursor_reply),
+                };
+                if let Some(reply) = reply {
+                    responder.queue(reply);
+                }
+            }
+        }
         if let Some(responder) = guard.probe.as_mut() {
             for span in probes {
                 if responder.guard.admit(span) {
@@ -306,6 +327,24 @@ impl OutputHub {
             conditional,
         });
         replies
+    }
+
+    /// Arms the basic-query responder, which answers every DA1, DSR 5 and CPR
+    /// query of the PTY while `attached` counts no attach stream.
+    ///
+    /// Call it before the first output is pushed, so no query is missed.
+    pub(crate) fn answer_queries(&self, attached: AttachedStreams) -> Arc<QueryReplies> {
+        let replies = QueryReplies::new(attached);
+        lock(&self.inner).queries = Some(Arc::clone(&replies));
+        replies
+    }
+
+    /// How many query replies were dropped while no writer could take them.
+    pub(crate) fn withheld_query_replies(&self) -> u64 {
+        lock(&self.inner)
+            .queries
+            .as_ref()
+            .map_or(0, |replies| replies.withheld())
     }
 
     /// Whether [`Self::answer_probes`] armed a responder that answers every
@@ -442,6 +481,9 @@ impl OutputHub {
         if let Some(responder) = &state.probe {
             responder.replies.close();
         }
+        if let Some(replies) = &state.queries {
+            replies.close();
+        }
         for weak in state.subscribers.drain(..) {
             if let Some(queue) = weak.upgrade() {
                 queue.push_terminal(next_offset);
@@ -501,6 +543,8 @@ struct HubState {
     subscribers: Vec<Weak<SubscriberQueue>>,
     completion: Option<OutputCompletion>,
     probe: Option<ProbeResponder>,
+    /// The basic-query responder, armed while no client is attached.
+    queries: Option<Arc<QueryReplies>>,
 }
 
 /// Decides and queues the replies to OSC 7501 probes found in the output.

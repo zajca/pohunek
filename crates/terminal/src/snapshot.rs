@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::ghostty_screen::GhosttyScreen;
 use crate::links::{screen_links, AnchorLog, Hyperlink, ScreenLink};
 use crate::program_status::{ProbeSpan, PROGRAM_STATUS_COMMAND};
+use crate::query::{CompletedQuery, Query};
 
 // Rust guideline compliant 2026-07-23
 
@@ -231,6 +232,19 @@ impl ScreenBackend {
         not(feature = "libghostty"),
         allow(clippy::unnecessary_wraps, reason = "the vt100-only build cannot fail")
     )]
+    fn cursor(&self) -> Result<(u16, u16), SnapshotError> {
+        match self {
+            Self::Vt100(parser) => Ok(parser.screen().cursor_position()),
+            #[cfg(feature = "libghostty")]
+            Self::Ghostty(screen) => screen.cursor().map_err(SnapshotError::libghostty),
+        }
+    }
+
+    // Fallible only with the libghostty backend; the vt100 arm always succeeds.
+    #[cfg_attr(
+        not(feature = "libghostty"),
+        allow(clippy::unnecessary_wraps, reason = "the vt100-only build cannot fail")
+    )]
     fn state(&self) -> Result<ScreenState, SnapshotError> {
         match self {
             Self::Vt100(parser) => {
@@ -331,28 +345,72 @@ impl TerminalTracker {
         }
     }
 
-    /// Applies the next ordered PTY output bytes.
+    /// Feeds `bytes` to the screen model and returns the terminal queries it
+    /// completed, in order.
     ///
-    /// The screen backend is advanced up to the end of each OSC 8 sequence and
-    /// of each buffer-switch sequence before it is applied, so an anchor
-    /// records the cursor cell the hyperlink takes effect at, and a buffer
-    /// switch drops the anchors wherever the output is split into chunks. The
-    /// anchor record is shared and byte-driven on both backends, like the OSC
-    /// metadata.
-    pub fn feed(&mut self, bytes: &[u8]) {
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (used, event) = self.osc.feed_until_event(rest);
-            self.backend.feed(&rest[..used]);
-            rest = &rest[used..];
-            match event {
-                Some(TrackerEvent::Hyperlink(hyperlink)) => {
+    /// The backend is advanced up to the end of each OSC 8 sequence and of
+    /// each buffer-switch sequence before it is applied, so an anchor records
+    /// the cursor cell the hyperlink takes effect at, and a buffer switch
+    /// drops the anchors wherever the output is split into chunks. The
+    /// backend is stopped at every terminal query the same way, so a cursor
+    /// query carries the cursor at the query: a program that prints after its
+    /// query still gets the position the query saw, which is what a real
+    /// terminal answers from.
+    pub fn feed_queries(&mut self, bytes: &[u8]) -> Vec<CompletedQuery> {
+        // The byte-level tracker runs over the whole chunk first, recording
+        // where each event and each query completes; the backend may lag
+        // behind it without changing anything it renders.
+        let base = self.osc.consumed;
+        for &byte in bytes {
+            self.osc.advance(byte);
+            self.osc.consumed += 1;
+        }
+        let mut boundaries: Vec<FeedBoundary> = self
+            .osc
+            .events
+            .drain(..)
+            .map(|(end, event)| FeedBoundary::Event(end, event))
+            .chain(self.osc.queries.drain(..).map(FeedBoundary::Query))
+            .collect();
+        boundaries.sort_by_key(|boundary| *boundary.end());
+        let mut fed = 0;
+        let mut completed = Vec::new();
+        for boundary in boundaries {
+            let at = usize::try_from(boundary.end() - base).unwrap_or(bytes.len());
+            self.backend.feed(&bytes[fed..at]);
+            fed = at;
+            match boundary {
+                FeedBoundary::Event(_, TrackerEvent::Hyperlink(hyperlink)) => {
                     self.backend.apply_hyperlink(&mut self.anchors, hyperlink);
                 }
-                Some(TrackerEvent::BufferSwitch) => self.anchors.clear(),
-                None => {}
+                FeedBoundary::Event(_, TrackerEvent::BufferSwitch) => self.anchors.clear(),
+                FeedBoundary::Query(completed_at) => {
+                    let cursor = if completed_at.query == Query::Cursor {
+                        self.backend.cursor().ok()
+                    } else {
+                        None
+                    };
+                    completed.push(CompletedQuery {
+                        query: completed_at.query,
+                        cursor,
+                    });
+                }
             }
         }
+        self.backend.feed(&bytes[fed..]);
+        completed
+    }
+
+    /// Takes the OSC 7501 probes completed since the previous call.
+    ///
+    /// Spans are offsets in the stream fed to this tracker, in order.
+    pub fn take_probes(&mut self) -> Vec<ProbeSpan> {
+        std::mem::take(&mut self.osc.probes)
+    }
+
+    /// Feeds `bytes` to the screen model.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let _completed = self.feed_queries(bytes);
     }
 
     /// Returns the links on the visible screen, in reading order, none with a
@@ -374,11 +432,14 @@ impl TerminalTracker {
         }
     }
 
-    /// Takes the OSC 7501 probes completed since the previous call.
+    /// The tracked cursor position, zero based, on the active screen.
     ///
-    /// Spans are offsets in the stream fed to this tracker, in order.
-    pub fn take_probes(&mut self) -> Vec<ProbeSpan> {
-        std::mem::take(&mut self.osc.probes)
+    /// # Errors
+    ///
+    /// Returns the backend read failure. The caller answers no cursor query
+    /// from a failed read: a wrong cursor is worse than no answer.
+    pub fn cursor(&self) -> Result<(u16, u16), SnapshotError> {
+        self.backend.cursor()
     }
 
     /// Updates the modeled terminal dimensions.
@@ -503,8 +564,12 @@ struct OscTracker {
     /// Index of the `ESC` that introduced the current OSC.
     osc_start: u64,
     probes: Vec<ProbeSpan>,
-    /// Event completed by the byte just advanced, not yet taken.
-    event: Option<TrackerEvent>,
+    /// Terminal queries completed and not yet taken, with their end offsets.
+    queries: Vec<QueryEnd>,
+    /// Completed events and their end offsets, drained by every feed.
+    events: Vec<(u64, TrackerEvent)>,
+    /// Parameter bytes of the plain CSI being read, for the query finals.
+    query_params: Vec<u8>,
     /// Value of the private-mode CSI parameter being read.
     csi_param: u32,
     /// Whether an earlier parameter of that CSI names an alternate screen.
@@ -529,6 +594,13 @@ fn is_alternate_screen_mode(mode: u32) -> bool {
     matches!(mode, 47 | 1047 | 1049)
 }
 
+/// The longest parameter list a recognized query may carry.
+///
+/// The three queries carry at most two one-digit parameters; eight bytes hold
+/// every well-formed one with room for padding. A longer list is some other
+/// sequence and is not tracked.
+const MAX_QUERY_PARAM_BYTES: usize = 8;
+
 impl OscTracker {
     fn new() -> Self {
         Self {
@@ -541,27 +613,14 @@ impl OscTracker {
             escape_at: 0,
             osc_start: 0,
             probes: Vec::new(),
-            event: None,
+            queries: Vec::new(),
+            query_params: Vec::new(),
+            events: Vec::new(),
             csi_param: 0,
             csi_selects: false,
             csi_sync: false,
             synchronized_output: false,
         }
-    }
-
-    /// Advances over `bytes` up to and including the byte that completes an
-    /// OSC 8 sequence or a buffer switch, or over all of them when none does.
-    ///
-    /// Returns the number of bytes consumed and the completed event.
-    fn feed_until_event(&mut self, bytes: &[u8]) -> (usize, Option<TrackerEvent>) {
-        for (index, &byte) in bytes.iter().enumerate() {
-            self.advance(byte);
-            self.consumed += 1;
-            if let Some(event) = self.event.take() {
-                return (index + 1, Some(event));
-            }
-        }
-        (bytes.len(), None)
     }
 
     /// Reads one byte of a private-mode CSI the way the VT parser does: a
@@ -582,7 +641,8 @@ impl OscTracker {
             }
             b'h' | b'l' => {
                 if self.csi_selects || is_alternate_screen_mode(self.csi_param) {
-                    self.event = Some(TrackerEvent::BufferSwitch);
+                    self.events
+                        .push((self.consumed + 1, TrackerEvent::BufferSwitch));
                 }
                 if self.csi_sync || self.csi_param == SYNCHRONIZED_OUTPUT_MODE {
                     self.synchronized_output = byte == b'h';
@@ -599,6 +659,57 @@ impl OscTracker {
             0x00..=0x1f | 0x7f => {}
             _ => self.state = OscState::Ground,
         }
+    }
+
+    /// Reads one byte of a plain (non-private) CSI the way the VT parser
+    /// does, and completes the two queries whose final byte carries them.
+    fn advance_plain_csi(&mut self, byte: u8) {
+        self.state = match byte {
+            b'0'..=b'9' | b';' => {
+                // A parameter list longer than any query uses is not a query
+                // the worker answers; it is some other sequence, tracked no
+                // further.
+                if self.query_params.len() < MAX_QUERY_PARAM_BYTES {
+                    self.query_params.push(byte);
+                    OscState::CsiParams
+                } else {
+                    OscState::Ground
+                }
+            }
+            b'n' => {
+                let query = match self.query_params.as_slice() {
+                    b"5" => Some(Query::Status),
+                    b"6" => Some(Query::Cursor),
+                    _ => None,
+                };
+                if let Some(query) = query {
+                    self.queries.push(QueryEnd {
+                        end: self.consumed + 1,
+                        query,
+                    });
+                }
+                OscState::Ground
+            }
+            b'c' if self.query_params.as_slice() == b"0" => {
+                // `CSI 0 c` is DA1 with the default parameter, as xterm and
+                // the DEC parser both accept.
+                self.queries.push(QueryEnd {
+                    end: self.consumed + 1,
+                    query: Query::Attributes,
+                });
+                OscState::Ground
+            }
+            0x1b => {
+                self.escape_at = self.consumed;
+                OscState::Escape
+            }
+            0x18 | 0x1a => OscState::Ground,
+            // C0 controls inside the sequence do not end it, as in CSI entry.
+            0x00..=0x1f | 0x7f => OscState::CsiParams,
+            // Every other final byte and every intermediate ends the tracked
+            // read without a query; the sequence still ends in the parser.
+            _ => OscState::Ground,
+        };
     }
 
     fn advance(&mut self, byte: u8) {
@@ -638,6 +749,20 @@ impl OscTracker {
                         self.csi_sync = false;
                         OscState::CsiPrivate
                     }
+                    b'0'..=b'9' | b';' => {
+                        self.query_params.clear();
+                        self.query_params.push(byte);
+                        OscState::CsiParams
+                    }
+                    b'c' => {
+                        // DA1 is the one query whose final can follow `ESC [`
+                        // directly, with no parameter.
+                        self.queries.push(QueryEnd {
+                            end: self.consumed + 1,
+                            query: Query::Attributes,
+                        });
+                        OscState::Ground
+                    }
                     0x1b => {
                         self.escape_at = self.consumed;
                         OscState::Escape
@@ -649,6 +774,7 @@ impl OscTracker {
                     _ => OscState::Ground,
                 };
             }
+            OscState::CsiParams => self.advance_plain_csi(byte),
             OscState::CsiPrivate => self.advance_private_mode(byte),
             OscState::Command => match byte {
                 b';' => self.state = OscState::Payload,
@@ -700,7 +826,10 @@ impl OscTracker {
             Some("0" | "2") => self.title = Some(payload),
             Some("9") => self.progress = Some(payload),
             Some("8") => {
-                self.event = Hyperlink::parse(&self.payload).map(TrackerEvent::Hyperlink);
+                if let Some(hyperlink) = Hyperlink::parse(&self.payload) {
+                    self.events
+                        .push((self.consumed + 1, TrackerEvent::Hyperlink(hyperlink)));
+                }
             }
             Some(number)
                 if number.as_bytes() == PROGRAM_STATUS_COMMAND
@@ -719,6 +848,30 @@ impl OscTracker {
     }
 }
 
+/// A completed terminal query and where it ended in the tracker's stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueryEnd {
+    /// Index of the byte after the query's final byte.
+    end: u64,
+    query: Query,
+}
+
+/// One point inside a feed where the backend must pause: an applied event or
+/// a completed terminal query.
+#[derive(Debug)]
+enum FeedBoundary {
+    Event(u64, TrackerEvent),
+    Query(QueryEnd),
+}
+
+impl FeedBoundary {
+    fn end(&self) -> &u64 {
+        match self {
+            Self::Event(end, _) | Self::Query(QueryEnd { end, .. }) => end,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OscState {
     Ground,
@@ -727,6 +880,8 @@ enum OscState {
     Csi,
     /// After `ESC [ ?`, reading private-mode parameters.
     CsiPrivate,
+    /// After `ESC [` and one plain parameter byte, reading the rest.
+    CsiParams,
     Command,
     Payload,
     PayloadEscape,

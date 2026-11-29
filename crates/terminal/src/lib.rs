@@ -22,6 +22,7 @@ mod ghostty_screen;
 mod links;
 mod menu;
 mod program_status;
+mod query;
 mod screen;
 mod snapshot;
 
@@ -36,6 +37,7 @@ pub use program_status::{
     strip_probe_replies, BlockedKind, ProbeGuard, ProbeSpan, ProgramState, ProgramStatusRecord,
     ProgramStatusReport, PROBE_REPLY, PROGRAM_STATUS_COMMAND,
 };
+pub use query::{cursor_reply, CompletedQuery, Query, ATTRIBUTES_REPLY, STATUS_REPLY};
 #[doc(inline)]
 pub use screen::{ScreenObservation, ScreenRegion, ScreenTracker};
 pub use snapshot::{

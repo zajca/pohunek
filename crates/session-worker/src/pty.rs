@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -28,6 +29,7 @@ use crate::child_spawn;
 use crate::input::InputWriter;
 use crate::output::OutputCompletion;
 use crate::probe::ForegroundProbeFilter;
+use crate::query::{AttachStreamGuard, AttachedStreams};
 use crate::{OutputEvent, OutputHub, OutputSubscriber, RingError, WriteCoordinator};
 
 /// Blocking PTY read size.
@@ -327,6 +329,8 @@ struct PtyShared {
     tty_name: Arc<Path>,
     held_echo: Arc<HeldEchoRelease>,
     input: WriteCoordinator,
+    /// The live attach streams; zero while the worker may answer queries.
+    attached: AttachedStreams,
     resize: AsyncMutex<ResizeState>,
     cleanup: AsyncMutex<CleanupState>,
     reap_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -521,15 +525,18 @@ impl PtyOwner {
         answers_program_status_probe: bool,
         probe_foreground_programs: &[ProcessPatterns],
     ) -> Result<Self, PtyError> {
+        // The 7501 probe and the basic queries each write replies from a task
+        // of the worker's runtime; a spawn outside a runtime arms neither.
+        let runtime = tokio::runtime::Handle::try_current().ok();
         let probe_runtime = if answers_program_status_probe || !probe_foreground_programs.is_empty()
         {
-            Some(tokio::runtime::Handle::try_current().map_err(|source| {
-                PtyError::Io(io::Error::other(format!(
-                    "answering the program status probe needs a tokio runtime: {source}"
-                )))
+            Some(runtime.ok_or_else(|| {
+                PtyError::Io(io::Error::other(
+                    "answering the program status probe needs a tokio runtime",
+                ))
             })?)
         } else {
-            None
+            runtime
         };
         if command.cols == 0 || command.rows == 0 {
             return Err(PtyError::InvalidDimensions {
@@ -579,6 +586,11 @@ impl PtyOwner {
         };
         let input = WriteCoordinator::new(writer, input_dedup_entries, input_stall)
             .map_err(|source| PtyError::Io(io::Error::other(source)))?;
+        // Armed before the hub sees output, so no query is missed. The server
+        // raises the count for every attach stream; the answers are written
+        // between plans and attach frames, so a reply queued in the window
+        // before the first attach still lands, exactly once.
+        let attached: AttachedStreams = Arc::new(AtomicUsize::new(0));
         let output = OutputHub::new(history_bytes, subscriber_bytes, command.rows, command.cols)?;
         let probe_filter = if answers_program_status_probe || probe_foreground_programs.is_empty() {
             None
@@ -595,6 +607,12 @@ impl PtyOwner {
         let probe_replies = probe_runtime
             .as_ref()
             .map(|_| output.answer_probes(!answers_program_status_probe));
+        // The basic queries are answered for every session, whatever its
+        // runtime answers itself: the 7501 probe and the basic queries are
+        // independent capabilities.
+        let query_replies = probe_runtime
+            .as_ref()
+            .map(|_| output.answer_queries(Arc::clone(&attached)));
         let output_order = Arc::new(Mutex::new(()));
 
         let child = child_spawn::spawn_pty_child(&command, &tty_name)
@@ -721,12 +739,15 @@ impl PtyOwner {
                 return Err(PtyError::Io(source));
             }
         };
-        if let (Some(runtime), Some(replies)) = (probe_runtime, probe_replies) {
+        if let (Some(runtime), Some(replies)) = (&probe_runtime, probe_replies) {
             runtime.spawn(crate::probe::answer_probes(
                 replies,
                 input.clone(),
                 probe_filter.map(|filter| Arc::new(filter.bound_to(pid))),
             ));
+        }
+        if let (Some(runtime), Some(replies)) = (probe_runtime.as_ref(), query_replies) {
+            runtime.spawn(crate::query::answer_queries(replies, input.clone()));
         }
         startup.commit();
         // The worker's slave descriptor closes only after the reader is released.
@@ -749,6 +770,7 @@ impl PtyOwner {
                 tty_name,
                 held_echo: Arc::new(HeldEchoRelease::default()),
                 input,
+                attached,
                 resize: AsyncMutex::new(ResizeState {
                     cols: command.cols,
                     rows: command.rows,
@@ -774,6 +796,28 @@ impl PtyOwner {
     #[must_use]
     pub fn withheld_probe_replies(&self) -> u64 {
         self.inner.output.withheld_probe_replies()
+    }
+
+    /// How many query replies were dropped while no writer could take them.
+    #[must_use]
+    pub fn withheld_query_replies(&self) -> u64 {
+        self.inner.output.withheld_query_replies()
+    }
+
+    /// Raises the live-attach count until the returned guard drops.
+    ///
+    /// The server holds one guard per attach stream, so the basic-query
+    /// responder stops queueing replies for exactly the lifetime of the
+    /// attached client.
+    #[must_use]
+    pub fn attach_stream_guard(&self) -> AttachStreamGuard {
+        AttachStreamGuard::raise(self.attached_streams())
+    }
+
+    /// The live-attach counter the basic-query responder gates on.
+    #[must_use]
+    pub fn attached_streams(&self) -> AttachedStreams {
+        Arc::clone(&self.inner.attached)
     }
 
     /// Returns the retained root and process-group identity.

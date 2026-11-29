@@ -35,6 +35,7 @@ mod output;
 mod placement;
 mod probe;
 mod pty;
+mod query;
 mod server;
 mod service;
 #[cfg(test)]
@@ -67,6 +68,7 @@ pub use output::{
 pub use pohunek_terminal::TerminalSnapshot;
 #[doc(inline)]
 pub use pty::{Command, Exit, ProcessIdentity, PtyError, PtyOwner};
+pub use query::{AttachStreamGuard, AttachedStreams};
 #[cfg(feature = "test-util")]
 pub use server::TerminalCommitHold;
 #[doc(inline)]
