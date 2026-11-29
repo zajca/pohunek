@@ -32450,3 +32450,127 @@ async fn managed_search_reports_an_empty_ring_without_matches() {
     assert!(result.sessions_with_more().is_empty());
     registry.stop(&created.id).await.expect("stop the session");
 }
+
+#[tokio::test]
+async fn managed_search_orders_hits_by_session_then_offset() {
+    // Two sessions with matches; the session with the smaller id is given a
+    // ring that scans much slower, so a completion-order assembly reports the
+    // larger id's hits first. The result must still be ordered by session id
+    // then offset.
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            [
+                "-c",
+                "while IFS= read -r line; do case \"$line\" in \
+                 big) head -c 12000000 /dev/zero | tr '\\0' x; \
+                 printf 'needle-heavy-a\\nneedle-heavy-b\\n';; \
+                 light) printf 'needle-light\\n';; esac; done; sleep 30",
+            ],
+        ),
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let first = registry.create(params()).await.expect("create session");
+    let second = registry.create(params()).await.expect("create session");
+    let (heavy, light) = if first.id.0 < second.id.0 {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    type_into(&registry, &heavy.id, "big").await;
+    type_into(&registry, &light.id, "light").await;
+    wait_for_session_output(&registry, &heavy.id, &["needle-heavy-b"]).await;
+    wait_for_session_output(&registry, &light.id, &["needle-light"]).await;
+
+    // Explicit targets in caller order, not id order: only the sort may
+    // restore the documented session-id order.
+    let search_params = protocol::SessionSearchParams::new(
+        "needle".to_owned(),
+        vec![light.id.clone(), heavy.id.clone()],
+        None,
+        None,
+        None,
+    )
+    .expect("valid params");
+    let result = registry
+        .search(&search_params)
+        .await
+        .expect("search succeeds");
+    assert_eq!(result.sessions_searched(), 2);
+    let hits = result.hits();
+    assert_eq!(hits.len(), 3, "both sessions reported their hits: {hits:?}");
+    assert_eq!(
+        hits.first().expect("hits").session_id.0,
+        heavy.id.0,
+        "the smaller id sorts first although its slow scan finished last"
+    );
+    assert_eq!(
+        hits.last().expect("hits").session_id.0,
+        light.id.0,
+        "the fast scan of the larger id must not precede the smaller id"
+    );
+    let mut ordered = hits.to_vec();
+    ordered.sort_by(|left, right| {
+        left.session_id
+            .0
+            .cmp(&right.session_id.0)
+            .then_with(|| left.offset.get().cmp(&right.offset.get()))
+    });
+    assert_eq!(hits, ordered, "hits are ordered by session id then offset");
+}
+
+#[tokio::test]
+async fn managed_search_records_a_session_truncated_by_the_overall_cap() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            ["-c", "printf 'hit\\nhit\\nhit\\nhit\\nhit\\n'; sleep 30"],
+        ),
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    wait_for_session_output(&registry, &created.id, &["hit"]).await;
+    let params = protocol::SessionSearchParams::new(
+        "hit".to_owned(),
+        vec![created.id.clone()],
+        None,
+        Some(2),
+        None,
+    )
+    .expect("valid params");
+    let result = registry.search(&params).await.expect("search succeeds");
+    assert_eq!(result.hits().len(), 2);
+    assert!(result.total_cap_hit(), "the overall cap filled the result");
+    assert_eq!(
+        result.sessions_with_more(),
+        std::slice::from_ref(&created.id),
+        "the session truncated by the overall cap is recorded"
+    );
+    registry.stop(&created.id).await.expect("stop the session");
+}
+
+#[tokio::test]
+async fn managed_search_answers_daemon_shutting_down_after_shutdown_started() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    registry.begin_daemon_shutdown();
+    let params = protocol::SessionSearchParams::new(
+        "needle".to_owned(),
+        vec![created.id.clone()],
+        None,
+        None,
+        None,
+    )
+    .expect("valid params");
+    let error = registry
+        .search(&params)
+        .await
+        .expect_err("a shutdown during the call answers the documented error");
+    assert_eq!(error.code, "daemon_shutting_down");
+}

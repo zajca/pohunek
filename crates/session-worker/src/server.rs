@@ -1929,9 +1929,9 @@ const MAX_SEARCH_HITS: u32 = 256;
 
 /// Hard ceiling on one search's deadline, in milliseconds.
 ///
-/// Bounds a scan abandoned by its requester: the scan task keeps running to
-/// its own deadline, so an abandoned search occupies one blocking thread for
-/// at most this long.
+/// Bounds a scan abandoned by its requester: the scan checks its deadline
+/// between matches, so an abandoned search occupies one blocking thread for
+/// at most this deadline plus one linear pass over the snapshot.
 const MAX_SEARCH_DEADLINE_MS: u64 = 60_000;
 
 /// Serialized bytes of a control response reserved for the envelope.

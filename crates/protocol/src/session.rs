@@ -2473,9 +2473,9 @@ pub struct SessionSearchResult {
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<SessionSearchSkip>>"))]
     pub skipped: Vec<SessionSearchSkip>,
     /// Sessions whose ring may hold more matches than reported: the scan hit
-    /// its per-session cap, the overall cap filled the result, the deadline
-    /// or the response budget truncated the scan, or the worker's response
-    /// was trimmed.
+    /// its per-session cap, the overall cap cut the session's hit list
+    /// short, the deadline or the response budget truncated the scan, or the
+    /// worker's response was trimmed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<SessionId>>"))]
     pub sessions_with_more: Vec<SessionId>,

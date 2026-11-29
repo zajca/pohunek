@@ -33,8 +33,10 @@ impl SessionRegistry {
     /// typed error before any session is scanned. Each scan runs on the
     /// session's own worker with the remaining call deadline; a scan that
     /// fails, belongs to a replaced runtime, or belongs to a worker that does
-    /// not serve search is skipped, never fatal to the call. Once the overall
-    /// hit cap is full, no further scan is started.
+    /// not serve search is skipped, never fatal to the call. A daemon
+    /// shutdown that starts during the call fails it with
+    /// `daemon_shutting_down`. Once the overall hit cap is full, no further
+    /// scan is started.
     ///
     /// # Errors
     ///
@@ -67,6 +69,7 @@ impl SessionRegistry {
         let mut sessions_with_more = Vec::new();
         let mut deadline_hit = false;
         let mut total_cap_hit = false;
+        let mut cap_truncated = false;
 
         let mut scans = futures::stream::iter(targets)
             .map(|target| {
@@ -78,15 +81,11 @@ impl SessionRegistry {
         while let Some(outcome) = scans.next().await {
             let outcome = match outcome {
                 Ok(outcome) => outcome,
-                Err(error) => {
-                    // The one failure scan_one reports is daemon shutdown;
-                    // keep the partial result the finished scans produced.
-                    tracing::warn!(
-                        error = %error,
-                        "daemon shutdown cancelled a session search"
-                    );
-                    break;
-                }
+                // The one failure scan_one reports is daemon shutdown; the
+                // documented answer for a shutdown during the call is the
+                // `daemon_shutting_down` error, so the call fails instead of
+                // returning a partial result.
+                Err(error) => return Err(error),
             };
             if let Some(skip) = outcome.skip {
                 skipped.push(skip);
@@ -94,7 +93,7 @@ impl SessionRegistry {
                 sessions_searched += 1;
             }
             if outcome.may_have_more {
-                sessions_with_more.push(outcome.session_id);
+                sessions_with_more.push(outcome.session_id.clone());
             }
             if outcome.deadline_hit {
                 deadline_hit = true;
@@ -102,15 +101,33 @@ impl SessionRegistry {
             for hit in outcome.hits {
                 if hits.len() >= usize::try_from(total_cap).unwrap_or(usize::MAX) {
                     total_cap_hit = true;
+                    // This hit and everything after it belongs to this
+                    // session but no longer fits the result.
+                    cap_truncated = true;
                     break;
                 }
                 hits.push(hit);
             }
             if total_cap_hit {
+                if cap_truncated && !sessions_with_more.contains(&outcome.session_id) {
+                    // The session's hit list was cut short by the overall
+                    // cap; record it so the caller knows its ring may hold
+                    // more matches than reported.
+                    sessions_with_more.push(outcome.session_id);
+                }
                 // Bounded work: stop starting scans once the result is full.
                 break;
             }
         }
+
+        // `buffer_unordered` yields scans in completion order; the result is
+        // promised in session-id order, then offset order.
+        hits.sort_by(|left, right| {
+            left.session_id
+                .0
+                .cmp(&right.session_id.0)
+                .then_with(|| left.offset.cmp(&right.offset))
+        });
 
         SessionSearchResult::new(
             hits,
