@@ -528,15 +528,17 @@ impl PtyOwner {
         // The 7501 probe and the basic queries each write replies from a task
         // of the worker's runtime; a spawn outside a runtime arms neither.
         let runtime = tokio::runtime::Handle::try_current().ok();
+        // The 7501 probe is armed only for a session that opted in or lists
+        // foreground programs, exactly as before the basic queries existed.
         let probe_runtime = if answers_program_status_probe || !probe_foreground_programs.is_empty()
         {
-            Some(runtime.ok_or_else(|| {
+            Some(runtime.clone().ok_or_else(|| {
                 PtyError::Io(io::Error::other(
                     "answering the program status probe needs a tokio runtime",
                 ))
             })?)
         } else {
-            runtime
+            None
         };
         if command.cols == 0 || command.rows == 0 {
             return Err(PtyError::InvalidDimensions {
@@ -746,7 +748,7 @@ impl PtyOwner {
                 probe_filter.map(|filter| Arc::new(filter.bound_to(pid))),
             ));
         }
-        if let (Some(runtime), Some(replies)) = (probe_runtime.as_ref(), query_replies) {
+        if let (Some(runtime), Some(replies)) = (runtime.as_ref(), query_replies) {
             runtime.spawn(crate::query::answer_queries(replies, input.clone()));
         }
         startup.commit();
