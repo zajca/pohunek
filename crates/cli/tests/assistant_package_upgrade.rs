@@ -777,6 +777,13 @@ async fn a_package_the_owner_disabled_is_left_as_set() {
         "the command names the installed digest, not a placeholder: {recover}"
     );
     assert!(!recover.contains('<'), "no placeholder remains: {recover}");
+    // A hold is no install obstruction: the sentence names the undo step and
+    // never frames it as an install.
+    assert!(recover.contains("to change it"), "{recover}");
+    assert!(
+        !recover.contains("install it by hand"),
+        "the hold is not framed as an install: {recover}"
+    );
     assert_eq!(rig.listed().await, before, "setup changes nothing");
 }
 

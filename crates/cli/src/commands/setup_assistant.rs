@@ -59,6 +59,16 @@ pub enum AssistantStep {
         /// The command that installs the package by hand.
         command: String,
     },
+    /// The package is installed and the owner's choice stands: nothing
+    /// installs and nothing changes. Unlike `Gap`, the step is not an install
+    /// obstruction, so every renderer prints `detail` as it is instead of
+    /// framing `command` as an install step.
+    Hold {
+        /// Why the run stops, as a complete sentence that names `command`.
+        detail: String,
+        /// The commands that undo the owner's choice.
+        command: String,
+    },
 }
 
 /// The text of a gap: why the package is missing and the manual command.
@@ -161,8 +171,11 @@ pub(crate) async fn plan_with_cause(
             }
             Decision::Held(hold) => {
                 return (
-                    AssistantStep::Gap {
-                        detail: format!("{}, which setup leaves as it is", hold.detail),
+                    AssistantStep::Hold {
+                        detail: format!(
+                            "{}, which setup leaves as it is; run `{}` to change it",
+                            hold.detail, hold.command
+                        ),
                         command: hold.command,
                     },
                     Some(GapCause::Other),
@@ -398,6 +411,9 @@ pub(crate) async fn apply(
 ) -> AssistantOutcome {
     match step {
         AssistantStep::Present { .. } => AssistantOutcome::Present,
+        // A hold is not an install obstruction: its detail is the complete
+        // sentence, the owner's choice stands and nothing installs.
+        AssistantStep::Hold { detail, .. } => AssistantOutcome::Gap(detail.clone()),
         AssistantStep::Gap { detail, command } => AssistantOutcome::Gap(describe(detail, command)),
         AssistantStep::Install {
             package_id,

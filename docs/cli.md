@@ -358,7 +358,11 @@ resolver of `plugin install`, and the preview and `--dry-run --json` carry it in
 `assistant`: `{"status":"install","package_id":...,"version":...,"digest":...}`
 for a package the run installs (with `replaces` naming the selected version it replaces, when there is one), `present` for one already installed, enabled and
 selected (at the listed digest, or a serving selected version that is not older than the listed one, which setup keeps and reports with its own version and digest), and `gap` with a `detail` and the manual
-`command` when it cannot be installed. A dry run reads only the index; the
+`command` when it cannot be installed. When your own choice on the installed
+package stands (a version you selected and disabled, or an installed package
+with no selected version), the step is `hold` with a `detail` that names the
+`plugin enable` (and, where a selection must move, `plugin select`) commands
+and nothing installs or changes. A dry run reads only the index; the
 digest it shows is the index's claim, and the daemon verifies the index
 signature, revocations, freshness and archive digest when the package installs.
 The apply resolves the archive again at the previewed version and refuses a
