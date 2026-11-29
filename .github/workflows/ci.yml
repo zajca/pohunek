@@ -2686,7 +2686,7 @@ jobs:
       commit: ${{ github.sha }}
       mode: rehearsal
       nightly: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'nightly')) && 'true' || 'false' }}
-      targets: x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-apple-darwin
+      targets: x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin
       # The scenarios ran in this run, not in the called workflow (which runs
       # them in a release only). The verdict refuses a rehearsal whose external
       # scenario result is not `success`.
