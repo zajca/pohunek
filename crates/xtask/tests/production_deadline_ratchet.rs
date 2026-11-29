@@ -775,11 +775,7 @@ struct FnDef<'a> {
 fn param_name(param: &str) -> &str {
     let bytes = param.as_bytes();
     for (i, &byte) in bytes.iter().enumerate() {
-        if byte == b':'
-            && bytes.get(i + 1) != Some(&b':')
-            && i > 0
-            && bytes[i - 1] != b':'
-        {
+        if byte == b':' && bytes.get(i + 1) != Some(&b':') && i > 0 && bytes[i - 1] != b':' {
             return ident_before(bytes, i);
         }
     }
@@ -840,8 +836,8 @@ fn fn_definitions(skeleton: &str) -> Vec<FnDef<'_>> {
         let mut i = params_close + 1;
         let body = loop {
             match bytes.get(i) {
-                Some(b'(') | Some(b'[') => depth += 1,
-                Some(b')') | Some(b']') => depth = depth.saturating_sub(1),
+                Some(b'(' | b'[') => depth += 1,
+                Some(b')' | b']') => depth = depth.saturating_sub(1),
                 Some(b'{') if depth == 0 => break (i, matching_close(bytes, i)),
                 Some(b';') if depth == 0 => break (0, 0),
                 None => break (0, 0),
@@ -849,11 +845,7 @@ fn fn_definitions(skeleton: &str) -> Vec<FnDef<'_>> {
             }
             i += 1;
         };
-        found.push(FnDef {
-            name,
-            params,
-            body,
-        });
+        found.push(FnDef { name, params, body });
     }
     found
 }
@@ -1302,9 +1294,7 @@ fn a_carrier_is_never_exempted_by_start_paused() {
 
 #[test]
 fn the_fixed_carrier_shape_injects_a_clock_or_takes_the_escape() {
-    let injected = fixture(&in_test(
-        "    validate_with_clock(&config, &Instant::now);",
-    ));
+    let injected = fixture(&in_test("    validate_with_clock(&config, &Instant::now);"));
     assert!(scan_one(DEMO, &injected).counted.is_empty());
     let escaped = fixture(&in_test(
         "    // timing-allowed: #2111 the probe budget only bounds a hung fake agent\n    \
@@ -1382,7 +1372,10 @@ mod tests {
 fn the_2169_helper_shape_makes_its_callers_findings() {
     let text = format!("{PRODUCTION}\n{RIG}");
     let scan = scan_one(DEMO, &text);
-    let binding = line_of(&text, "let mut config = Config { deadline: DEFAULT_DEADLINE };");
+    let binding = line_of(
+        &text,
+        "let mut config = Config { deadline: DEFAULT_DEADLINE };",
+    );
     let chain = line_of(&text, "Self::start_with(tag, |_| {}).await");
     let scenario = line_of(&text, "let rig = Rig::start(\"pcand\");");
     assert!(
@@ -1489,9 +1482,7 @@ fn the_fixed_probe_call_takes_the_escape_or_the_sanctioned_bound() {
 
 #[test]
 fn a_production_caller_and_an_unmarked_carrier_are_not_findings() {
-    let text = fixture(&in_test(
-        "    validate_with_clock(&config, &Instant::now);",
-    ));
+    let text = fixture(&in_test("    validate_with_clock(&config, &Instant::now);"));
     let scan = scan_one(DEMO, &text);
     assert!(scan.counted.is_empty(), "{scan:?}");
     // The production caller's own carrier call is not scanned: production
