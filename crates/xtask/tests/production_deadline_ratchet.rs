@@ -1,13 +1,12 @@
 //! Ratchet on production deadlines that test code runs on the real clock.
 //!
-//! The other timing ratchets count literals and sleeps. They miss two shapes
+//! The other timing ratchets count literals and sleeps. They miss the shapes
 //! that cost review rounds (#2169, #2111, #2139): a named budget constant in
 //! a timer position — `tokio::time::timeout(RECORD_WINDOW, ..)` — is not a
-//! literal, and a test that reaches a production deadline constant through
-//! the code it calls (`Rig::start_with` defaults, `validate_definition_launch`)
-//! names no budget at all. When such a test runs with neither
-//! `start_paused` nor an injected clock, the production deadline races the
-//! host's scheduler and the test is slow or flaky.
+//! literal, and a test that reaches a production deadline through the code it
+//! calls names no budget at all. When such a test runs with neither an
+//! injected clock nor the `timing-allowed` escape, the production deadline
+//! races the host's scheduler and the test is slow or flaky.
 //!
 //! The ratchet keeps a **registry** of production deadline names and flags
 //! test code that *arms* one on the ambient clock:
@@ -22,19 +21,20 @@
 //!   (`HANG_GUARD`, `POLL_INTERVAL`, ..) are the sanctioned bounds.
 //! - **Marked items:** a line comment `// production-deadline: #<issue>
 //!   <reason>` on the line of, or directly above, a `const`, `static` or `fn`
-//!   registers that item by name. The marker extends the registry to constants
-//!   the harvest cannot see (an alias, a computed value, a name without a
-//!   budget word) and to *carriers*: production functions that take a marked
-//!   deadline to the ambient clock, so a test that calls one runs it (#2111
-//!   reached `VERSION_PROBE_TIMEOUT` through the marked real carrier
-//!   `validate_definition_launch`). Inside test code the marker still
-//!   registers the `const`/`static` it names — that is how the named-constant
-//!   timer shape enters the registry, because a test-defined budget such as
-//!   the record-only `RECORD_WINDOW` of `crates/cli/tests/claude_package.rs`
-//!   is invisible to a production-only harvest — but it never registers an
-//!   `fn`: the #2169 reach ran through the test-local `Rig::start_with`
-//!   helper, and a carrier must be production code. A malformed marker is
-//!   itself a failure.
+//!   registers that item by name, and a valid marker that names no item at
+//!   all (a doc comment or an attribute line in between) is itself a
+//!   failure. The marker extends the registry to constants the harvest
+//!   cannot see (an alias, a computed value, a name without a budget word)
+//!   and to *carriers*: production functions that take a marked deadline to
+//!   the ambient clock, so a test that calls one runs it (#2111's unit tests
+//!   call the marked real carrier `validate_definition_launch`). Inside test
+//!   code the marker still registers the `const`/`static` it names — that is
+//!   how the named-constant timer shape enters the registry, because a
+//!   test-defined budget such as the record-only `RECORD_WINDOW` of
+//!   `crates/cli/tests/claude_package.rs` is invisible to a production-only
+//!   harvest — but it never registers an `fn`: the #2169 reach ran through
+//!   the test-local `Rig::start_with` helper, and a carrier must be
+//!   production code.
 //! - **Findings:** in test code (as classified by `xtask::test_code`), an
 //!   occurrence of a registered constant name that is
 //!   (a) inside the first argument of a `timeout(..)` call,
@@ -42,21 +42,47 @@
 //!   (`tokio::time` or `std::thread`, any path prefix, also
 //!   `sleep(POLL.min(deadline - now))`),
 //!   (c) on the right-hand side of a budget-named struct field, assignment,
-//!   `const`/`static` or `let` binding, or
-//!   an occurrence of a registered carrier name in call position (the name
-//!   followed by `(`, not a definition).
+//!   `const`/`static` or `let` binding,
+//!   (d) in the argument position of a budget-named parameter of a call to a
+//!   function defined in the same file — the `capabilities.rs:1576` shape
+//!   `run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, .., &Instant::now)` —
+//!   unless the call hands that function's clock parameter an injected clock
+//!   instead of the ambient `Instant::now`, in which case nothing is armed on
+//!   the ambient clock,
+//!   or an occurrence of a registered carrier name in call position (the
+//!   name followed by `(`, not a definition).
+//! - **Test-local helpers:** a `fn` whose body already holds a finding arms a
+//!   real-clock deadline, so every call of that helper in test code of the
+//!   same file is a finding too, chains included — the #2169 fixture mirrors
+//!   `Rig::start` -> `Rig::start_with` -> the armed deadline. The call inherits
+//!   the helper's clock: only when every finding in the helper's body is a
+//!   tokio timer may a paused clock in the caller virtualize it.
 //!
-//! Not counted: a test item declared `#[tokio::test(.. start_paused =
-//! true ..)]` — tokio timers run on the paused clock there, while
-//! `thread::sleep` stays real and stays counted — and an occurrence on a line
-//! that carries, or follows a line that carries, a line comment starting
-//! `// timing-allowed: #<issue> <reason>`. A marker inside a `///` doc
-//! comment exempts nothing (#2603). A production caller of a marked carrier
-//! is never a finding: only test code is scanned. A test that only reads a
-//! constant (`assert_eq!(config.deadline, DEFAULT_DEADLINE)`) is not a
-//! finding. A test-defined budget constant that carries no marker stays
-//! outside the registry: the test chose that budget, and marking it is the
-//! deliberate step that puts its timer and budget uses under the ratchet.
+//! Not counted: a tokio timer (a `timeout(..)` first argument or a
+//! `tokio::time::sleep(..)` argument) is exempted by a test item declared
+//! `#[tokio::test(.. start_paused = true ..)]`, and so is a deadline handed to
+//! a budget-named parameter when the call does not also hand the callee's clock
+//! parameter the ambient `Instant::now`. A deadline **carrier** is never
+//! exempted by `start_paused` — the one real carrier runs on
+//! `std::time::Instant` with the blocking `bounded_run::run`, which a paused
+//! tokio clock does not virtualize — and `thread::sleep` stays counted on a
+//! paused clock as well. An occurrence on a line that carries, or follows a
+//! line that carries, a line comment starting `// timing-allowed: #<issue>
+//! <reason>` is exempt. A marker inside a `///` doc comment exempts nothing
+//! (#2603). A production caller of a marked carrier is never a finding: only
+//! test code is scanned. A test that only reads a constant
+//! (`assert_eq!(config.deadline, DEFAULT_DEADLINE)`) is not a finding. A
+//! test-defined budget constant that carries no marker stays outside the
+//! registry: the test chose that budget, and marking it is the deliberate
+//! step that puts its timer and budget uses under the ratchet.
+//!
+//! Not flagged, on purpose: the indirect RPC reach of #2111, where a test
+//! sends `session.new` over a real socket and the daemon's handler reaches
+//! the carrier — the test file names neither the carrier nor the constant,
+//! and flagging that shape needs cross-RPC reachability analysis (wire method
+//! constant -> handler -> carrier), which a lexical scan does not have. It is
+//! filed as a design question on #2181; the direct carrier calls a test makes
+//! are flagged.
 //!
 //! Counts are compared with `production_deadline_baseline.txt` next to this
 //! file (one `path count` pair per line). A file whose count rises above its
@@ -162,6 +188,8 @@ enum Kind {
     SleepArgument,
     BudgetField,
     DeadlineCarrier,
+    DeadlineHelper,
+    DeadlineArgument,
 }
 
 impl Kind {
@@ -171,6 +199,8 @@ impl Kind {
             Self::SleepArgument => "sleep() argument",
             Self::BudgetField => "budget binding",
             Self::DeadlineCarrier => "marked deadline carrier call",
+            Self::DeadlineHelper => "test-local deadline helper call",
+            Self::DeadlineArgument => "deadline argument to a budget-named parameter",
         }
     }
 }
@@ -181,6 +211,10 @@ struct Occurrence {
     path: String,
     line: usize,
     kind: Kind,
+    /// Byte offset of the occurrence in the file.
+    offset: usize,
+    /// Whether a paused tokio clock virtualizes the construct.
+    virtual_time: bool,
 }
 
 /// A `production-deadline` comment that does not name an issue and a reason.
@@ -190,11 +224,20 @@ struct MalformedMarker {
     line: usize,
 }
 
+/// A valid `production-deadline` marker whose line and the next line name no
+/// `const`/`static`/`fn` item.
+#[derive(Debug, PartialEq, Eq)]
+struct UnregisteredMarker {
+    path: String,
+    line: usize,
+}
+
 /// Result of scanning a set of files.
 #[derive(Debug, Default)]
 struct Scan {
     counted: Vec<Occurrence>,
     malformed: Vec<MalformedMarker>,
+    unregistered: Vec<UnregisteredMarker>,
 }
 
 /// Whether `name` contains a budget word (any case).
@@ -312,13 +355,17 @@ fn defined_name<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
 /// that takes a deadline to the ambient clock, and the #2169 reach through the
 /// test-local `Rig::start_with` helper is exactly what a marker must not
 /// resurrect inside test code.
+///
+/// Returns whether the marker names an item at all; a valid marker that names
+/// none (a doc comment or an attribute line in between) is reported as a
+/// failure by the caller.
 fn harvest_marked(
     file: &SourceFile,
     skeleton: &str,
     line: usize,
     starts: &[usize],
     registry: &mut Registry,
-) {
+) -> bool {
     for target in [line, line + 1] {
         let Some(&offset) = starts.get(target - 1) else {
             continue;
@@ -339,21 +386,24 @@ fn harvest_marked(
                 if !file.in_test_code(offset) || registration == Registration::Constant {
                     registry.insert(name, registration);
                 }
-                return;
+                return true;
             }
         }
-        return;
+        return false;
     }
+    false
 }
 
 /// Harvests the registry from production code: marked items and budget-shaped
 /// constants with literal values below the hang guard. `malformed` collects
-/// the malformed `production-deadline` markers of every scanned file,
-/// including the files whose constants the registry never holds.
+/// the malformed `production-deadline` markers and `unregistered` the valid
+/// markers that name no item, of every scanned file, including the files whose
+/// constants the registry never holds.
 fn harvest(
     text_files: &BTreeMap<String, String>,
     classified: &BTreeMap<String, SourceFile>,
     malformed: &mut Vec<MalformedMarker>,
+    unregistered: &mut Vec<UnregisteredMarker>,
 ) -> Registry {
     let mut registry = Registry::default();
     for (path, file) in classified {
@@ -369,7 +419,12 @@ fn harvest(
         let skeleton = &file.views().skeleton;
         let starts = line_starts(skeleton);
         for line in valid {
-            harvest_marked(file, skeleton, line, &starts, &mut registry);
+            if !harvest_marked(file, skeleton, line, &starts, &mut registry) {
+                unregistered.push(UnregisteredMarker {
+                    path: path.clone(),
+                    line,
+                });
+            }
         }
         harvest_constants(file, &mut registry);
     }
@@ -696,7 +751,7 @@ fn carrier_candidates(skeleton: &str, registry: &Registry) -> Vec<usize> {
         while word_start > 0 && bytes[word_start - 1].is_ascii_whitespace() {
             word_start -= 1;
         }
-        if word_start >= 3 && &bytes[word_start - 3..word_start] == b"fn " {
+        if ident_before(bytes, word_start) == "fn" {
             continue;
         }
         found.push(name_start);
@@ -704,6 +759,234 @@ fn carrier_candidates(skeleton: &str, registry: &Registry) -> Vec<usize> {
     found.sort_unstable();
     found.dedup();
     found
+}
+
+/// A `fn` definition of a file: its name, its parameter names and the byte
+/// span of its body.
+struct FnDef<'a> {
+    name: &'a str,
+    params: Vec<&'a str>,
+    /// Span of the body braces; `(0, 0)` when the item declares no body.
+    body: (usize, usize),
+}
+
+/// The name a parameter declares (`timeout: Duration` -> `timeout`), empty
+/// when it declares none (`&self`).
+fn param_name(param: &str) -> &str {
+    let bytes = param.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b':'
+            && bytes.get(i + 1) != Some(&b':')
+            && i > 0
+            && bytes[i - 1] != b':'
+        {
+            return ident_before(bytes, i);
+        }
+    }
+    ""
+}
+
+/// Every `fn` definition in `skeleton` — functions and methods of any
+/// visibility — with parameter names and the byte span of the body.
+fn fn_definitions(skeleton: &str) -> Vec<FnDef<'_>> {
+    let bytes = skeleton.as_bytes();
+    let mut found = Vec::new();
+    for (at, _) in skeleton.match_indices("fn") {
+        if !starts_word(bytes, at) || bytes.get(at + 2).copied().is_some_and(is_ident) {
+            continue;
+        }
+        let name_start = skip_whitespace(bytes, at + 2);
+        let name_end = end_of_ident(bytes, name_start);
+        let name = &skeleton[name_start..name_end];
+        if name.is_empty() || name == "fn" {
+            continue; // a fn-pointer type `fn(..)`, not a definition
+        }
+        let mut cursor = skip_whitespace(bytes, name_end);
+        if bytes.get(cursor) == Some(&b'<') {
+            // Skip the generic parameter list `<..>`.
+            let mut depth = 0_usize;
+            let mut i = cursor;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            cursor = skip_whitespace(bytes, i);
+        }
+        if bytes.get(cursor) != Some(&b'(') {
+            continue;
+        }
+        let params_close = matching_close(bytes, cursor);
+        let mut params = Vec::new();
+        for argument in top_level_arguments(&skeleton[cursor + 1..params_close]) {
+            let argument = argument.trim();
+            if matches!(argument, "self" | "&self" | "&mut self" | "mut self") {
+                continue;
+            }
+            params.push(param_name(argument));
+        }
+        // The body is the first `{` outside parentheses and brackets after the
+        // parameter list; a `;` first means a declaration without a body.
+        let mut depth = 0_usize;
+        let mut i = params_close + 1;
+        let body = loop {
+            match bytes.get(i) {
+                Some(b'(') | Some(b'[') => depth += 1,
+                Some(b')') | Some(b']') => depth = depth.saturating_sub(1),
+                Some(b'{') if depth == 0 => break (i, matching_close(bytes, i)),
+                Some(b';') if depth == 0 => break (0, 0),
+                None => break (0, 0),
+                _ => {}
+            }
+            i += 1;
+        };
+        found.push(FnDef {
+            name,
+            params,
+            body,
+        });
+    }
+    found
+}
+
+/// A call of a plain or associated function in `skeleton`: the callee name,
+/// the offset of the name and the offset of the opening parenthesis.
+/// Definitions (`fn name(`) and method calls (`x.name(`) are not included.
+struct Call<'a> {
+    name: &'a str,
+    name_start: usize,
+    open: usize,
+}
+
+/// Every such call site of `skeleton`.
+fn calls(skeleton: &str) -> Vec<Call<'_>> {
+    let bytes = skeleton.as_bytes();
+    let mut found = Vec::new();
+    for (open, &byte) in bytes.iter().enumerate() {
+        if byte != b'(' {
+            continue;
+        }
+        let mut name_end = open;
+        while name_end > 0 && bytes[name_end - 1].is_ascii_whitespace() {
+            name_end -= 1;
+        }
+        let mut name_start = name_end;
+        while name_start > 0 && is_ident(bytes[name_start - 1]) {
+            name_start -= 1;
+        }
+        if name_start == name_end {
+            continue;
+        }
+        let mut before = name_start;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if ident_before(bytes, before) == "fn" {
+            continue; // a definition
+        }
+        if before > 0 && bytes[before - 1] == b'.' {
+            continue; // a method call
+        }
+        found.push(Call {
+            name: &skeleton[name_start..name_end],
+            name_start,
+            open,
+        });
+    }
+    found
+}
+
+/// The candidates that do not depend on the flagged helpers: timer, sleep,
+/// budget, carrier and deadline-argument positions.
+fn base_candidates(
+    skeleton: &str,
+    occurrences: &[(usize, &str)],
+    registry: &Registry,
+    fns: &[FnDef<'_>],
+    call_list: &[Call<'_>],
+) -> Vec<(usize, Kind, bool)> {
+    let bytes = skeleton.as_bytes();
+    let mut candidates: Vec<(usize, Kind, bool)> =
+        timeout_candidates(skeleton, occurrences, registry)
+            .into_iter()
+            .map(|at| (at, Kind::TimeoutArgument, true))
+            .collect();
+    candidates.extend(
+        sleep_argument_candidates(skeleton, occurrences, registry)
+            .into_iter()
+            .map(|(at, tokio_timer)| (at, Kind::SleepArgument, tokio_timer)),
+    );
+    candidates.extend(
+        budget_rhs_candidates(skeleton, occurrences, registry)
+            .into_iter()
+            .map(|at| (at, Kind::BudgetField, true)),
+    );
+    // A carrier runs on the std clock with a blocking run, which a paused
+    // tokio clock does not virtualize, so it is never exempted by
+    // `start_paused` — treated like `thread::sleep`.
+    candidates.extend(
+        carrier_candidates(skeleton, registry)
+            .into_iter()
+            .map(|at| (at, Kind::DeadlineCarrier, false)),
+    );
+    // A registered constant in the argument position of a budget-named
+    // parameter of a call to a function defined in the same file: the
+    // `capabilities.rs:1576` shape. Virtualized like a tokio timer unless the
+    // call also hands the callee's clock parameter the ambient `Instant::now`
+    // — then the deadline runs on the real clock and is never virtualized.
+    for call in call_list {
+        let Some(def) = fns.iter().find(|def| def.name == call.name) else {
+            continue;
+        };
+        let close = matching_close(bytes, call.open);
+        let body = &skeleton[call.open + 1..close];
+        let arguments = top_level_arguments(body);
+        let clock_parameter = def.params.iter().position(|param| {
+            let lower = param.to_ascii_lowercase();
+            lower == "now" || lower == "clock" || lower.ends_with("_now") || lower.contains("clock")
+        });
+        let ambient_clock = clock_parameter.and_then(|clock_index| {
+            arguments
+                .get(clock_index)
+                .filter(|argument| contains_word(argument, "Instant"))
+        });
+        if clock_parameter.is_some() && ambient_clock.is_none() {
+            // The call hands the callee's clock parameter an injected clock
+            // instead of the ambient `Instant::now`: nothing is armed on the
+            // ambient clock, so the call is not a finding at all.
+            continue;
+        }
+        for (index, param) in def.params.iter().enumerate() {
+            if !is_budget_name(param) {
+                continue;
+            }
+            let Some(argument) = arguments.get(index) else {
+                continue;
+            };
+            let argument_start = argument.as_ptr() as usize - skeleton.as_ptr() as usize;
+            let argument_end = argument_start + argument.len();
+            candidates.extend(
+                occurrences
+                    .iter()
+                    .filter(|&&(at, name)| {
+                        argument_start <= at
+                            && at < argument_end
+                            && registry.registers(name, Registration::Constant)
+                    })
+                    .map(|&(at, _)| (at, Kind::DeadlineArgument, ambient_clock.is_none())),
+            );
+        }
+    }
+    candidates
 }
 
 /// Scans `files` (workspace-relative path to text).
@@ -715,9 +998,11 @@ fn scan_files(files: &BTreeMap<String, String>) -> Scan {
 fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
     let classified = classify(files);
     let mut malformed = Vec::new();
-    let registry = harvest(files, &classified, &mut malformed);
+    let mut unregistered = Vec::new();
+    let registry = harvest(files, &classified, &mut malformed, &mut unregistered);
     let mut scan = Scan {
         malformed,
+        unregistered,
         ..Scan::default()
     };
     for (path, file) in &classified {
@@ -725,39 +1010,60 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
         let (valid_allowed, _) = markers(file, text, ALLOWED_MARKER);
         let skeleton = &file.views().skeleton;
         let occurrences = registered_occurrences(skeleton, &registry);
-        let mut candidates: Vec<(usize, Kind, bool)> =
-            timeout_candidates(skeleton, &occurrences, &registry)
-                .into_iter()
-                .map(|at| (at, Kind::TimeoutArgument, true))
-                .collect();
-        candidates.extend(
-            sleep_argument_candidates(skeleton, &occurrences, &registry)
-                .into_iter()
-                .map(|(at, tokio_timer)| (at, Kind::SleepArgument, tokio_timer)),
-        );
-        candidates.extend(
-            budget_rhs_candidates(skeleton, &occurrences, &registry)
-                .into_iter()
-                .map(|at| (at, Kind::BudgetField, true)),
-        );
-        candidates.extend(
-            carrier_candidates(skeleton, &registry)
-                .into_iter()
-                .map(|at| (at, Kind::DeadlineCarrier, true)),
-        );
-        candidates.sort_by_key(|entry| entry.0);
-        candidates.dedup_by_key(|entry| entry.0);
-        for (offset, kind, tokio_timer) in candidates {
-            let line = file.line_of(offset);
-            let virtual_time = tokio_timer && on_virtual_time(file, offset);
-            if file.in_test_code(offset) && !virtual_time && !is_allowed(&valid_allowed, line) {
-                scan.counted.push(Occurrence {
-                    path: path.clone(),
-                    line,
-                    kind,
-                });
+        let fns = fn_definitions(skeleton);
+        let call_list = calls(skeleton);
+        let base = base_candidates(skeleton, &occurrences, &registry, &fns, &call_list);
+        // A `fn` whose body already holds a finding arms a real-clock
+        // deadline, so its calls in test code are findings too. Iterate to a
+        // fixed point so chains (`Rig::start` -> `Rig::start_with`) propagate.
+        // The call inherits the helper's clock: only when every finding in
+        // the helper's body is a tokio timer (virtualizable by `start_paused`)
+        // may the caller's paused clock virtualize the call; a carrier, a
+        // deadline argument or a `thread::sleep` inside the helper runs on
+        // the std clock and is never virtualized.
+        let mut flagged: BTreeMap<&str, bool> = BTreeMap::new();
+        let counted = loop {
+            let mut candidates = base.clone();
+            for call in &call_list {
+                if let Some(&virtual_time) = flagged.get(call.name) {
+                    candidates.push((call.name_start, Kind::DeadlineHelper, virtual_time));
+                }
             }
-        }
+            candidates.sort_by_key(|entry| entry.0);
+            candidates.dedup_by_key(|entry| entry.0);
+            let mut counted = Vec::new();
+            for (offset, kind, virtual_time) in candidates {
+                let line = file.line_of(offset);
+                let exempt = virtual_time && on_virtual_time(file, offset);
+                if file.in_test_code(offset) && !exempt && !is_allowed(&valid_allowed, line) {
+                    counted.push(Occurrence {
+                        path: path.clone(),
+                        line,
+                        kind,
+                        offset,
+                        virtual_time,
+                    });
+                }
+            }
+            let mut next: BTreeMap<&str, bool> = BTreeMap::new();
+            for def in &fns {
+                if def.body.0 >= def.body.1 {
+                    continue;
+                }
+                let inside: Vec<&Occurrence> = counted
+                    .iter()
+                    .filter(|o| def.body.0 <= o.offset && o.offset < def.body.1)
+                    .collect();
+                if !inside.is_empty() {
+                    next.insert(def.name, inside.iter().all(|o| o.virtual_time));
+                }
+            }
+            if next == flagged {
+                break counted;
+            }
+            flagged = next;
+        };
+        scan.counted.extend(counted);
     }
     (scan, registry)
 }
@@ -782,6 +1088,14 @@ fn evaluate(scan: &Scan, baseline: &BTreeMap<String, usize>) -> Vec<String> {
             marker.path, marker.line
         ));
     }
+    for marker in &scan.unregistered {
+        failures.push(format!(
+            "{}:{}: a valid production-deadline marker names no item; put it on the \
+             const/static/fn line itself or directly above it — a doc comment or an \
+             attribute line in between registers nothing",
+            marker.path, marker.line
+        ));
+    }
     let current = counts(scan);
     for (path, &count) in &current {
         let allowed = baseline.get(path).copied().unwrap_or(0);
@@ -790,6 +1104,7 @@ fn evaluate(scan: &Scan, baseline: &BTreeMap<String, usize>) -> Vec<String> {
                 "{path}: {count} production deadline(s) armed on the real clock in test code, \
                  baseline allows {allowed}:\n"
             );
+            let mut std_clock = false;
             for occurrence in scan.counted.iter().filter(|o| &o.path == path) {
                 let _ = writeln!(
                     message,
@@ -798,13 +1113,25 @@ fn evaluate(scan: &Scan, baseline: &BTreeMap<String, usize>) -> Vec<String> {
                     occurrence.line,
                     occurrence.kind.label()
                 );
+                std_clock |= !occurrence.virtual_time;
             }
             message.push_str(
-                "  Fix: run the test on virtual time (`#[tokio::test(start_paused = true)]`) or \
-                 inject a clock or budget through the code under test. Never lengthen the \
-                 deadline. A test that legitimately arms a production deadline on the real \
-                 clock takes a `// timing-allowed: #<issue> <reason>` comment on or above the \
-                 line.",
+                "  Fix: run the test on virtual time (`#[tokio::test(start_paused = true)]`) for \
+                 a tokio timer, or inject a clock or budget through the code under test. Never \
+                 lengthen the deadline. ",
+            );
+            if std_clock {
+                message.push_str(
+                    "A carrier — and a deadline handed to a budget-named parameter together \
+                     with the ambient `Instant::now` — runs on the std clock (`Instant` with a \
+                     blocking run), which `start_paused` does not virtualize; inject a clock \
+                     through the carrier's signature instead. A test-local helper call \
+                     inherits the clock of the findings in the helper's body. ",
+                );
+            }
+            message.push_str(
+                "A test that legitimately arms a production deadline on the real clock takes a \
+                 `// timing-allowed: #<issue> <reason>` comment on or above the line.",
             );
             failures.push(message);
         }
@@ -832,7 +1159,6 @@ fn scan_workspace() -> (Scan, Registry) {
         .unwrap_or_else(|e| panic!("read workspace sources: {e}"));
     scan_with_registry(&files)
 }
-
 #[test]
 fn test_code_stays_within_the_production_deadline_baseline() {
     let text =
@@ -840,7 +1166,7 @@ fn test_code_stays_within_the_production_deadline_baseline() {
     let (scan, registry) = scan_workspace();
     // The carrier rule must be exercised on the real tree, not only on the
     // fixtures below: the workspace registry holds the marked production
-    // carrier that #2111 reached `VERSION_PROBE_TIMEOUT` through.
+    // carrier that #2111's unit tests call directly.
     assert!(
         registry.registers("validate_definition_launch", Registration::Carrier),
         "the workspace registry holds no marked real carrier"
@@ -876,27 +1202,32 @@ fn scan_one(path: &str, text: &str) -> Scan {
 
 const DEMO: &str = "crates/demo/src/lib.rs";
 
-/// The production header of a fixture: a marked carrier, a marked and
-/// harvested constant, an unmarked injected-clock variant, a production
-/// caller and a harvested constant.
+/// The production header of a fixture: the marked #2111 carrier, the
+/// harvested probe deadline, read timeout and #2169 default deadline, an
+/// unmarked injected-clock variant and a production caller.
 const PRODUCTION: &str = "\
-// production-deadline: #2169 the scan default that Rig::start_with applies
-fn start_with_defaults(config: Config) -> Scan { todo!() }
+// production-deadline: #2111 the probe deadline the launch validation arms on the ambient clock
+fn validate_definition_launch(definition: &Definition, spawn: Spawn, environment: &Env) -> Scan {
+    validate_definition_launch_with_clock(definition, spawn, environment, VERSION_PROBE_TIMEOUT, &Instant::now)
+}
 
-// production-deadline: #2111 the probe deadline the launch validation arms
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// An unmarked variant that takes the deadline, the injected-clock shape.
-fn validate_with_clock(config: Config, clock: fn() -> Instant) -> Scan { todo!() }
+fn validate_definition_launch_with_clock(definition: &Definition, spawn: Spawn, environment: &Env, timeout: Duration, now: &impl Fn() -> Instant) -> Scan { todo!() }
 
-fn production_caller(config: Config) -> Scan {
-    start_with_defaults(config)
+/// The unmarked injected-clock variant a test calls instead of the carrier.
+fn validate_with_clock(config: &Config, clock: &impl Fn() -> Instant) -> Scan { todo!() }
+
+fn production_caller(config: &Config) -> Scan {
+    validate_definition_launch(&config.definition, config.spawn, &config.env)
 }
 
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
+
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(15);
 ";
 
-/// The first statement of a fixture test body: the production header holds 14
+/// The first statement of a fixture test body: the production header holds its
 /// lines, `fixture` adds one blank line, the attribute and the `fn` line
 /// follow, then the statement.
 fn statement_line() -> usize {
@@ -905,6 +1236,14 @@ fn statement_line() -> usize {
 
 fn lines(scan: &Scan) -> Vec<(usize, Kind)> {
     scan.counted.iter().map(|o| (o.line, o.kind)).collect()
+}
+
+/// One-based line of the first line whose trimmed text equals `needle`.
+fn line_of(text: &str, needle: &str) -> usize {
+    text.lines()
+        .enumerate()
+        .find(|(_, line)| line.trim() == needle)
+        .map_or(0, |(index, _)| index + 1)
 }
 
 /// A `#[test]` function whose body is `statements`.
@@ -923,7 +1262,9 @@ fn fixture(test: &str) -> String {
 
 #[test]
 fn a_marked_carrier_called_from_a_real_clock_test_fails() {
-    let text = fixture(&in_test("    start_with_defaults(Config::default());"));
+    let text = fixture(&in_test(
+        "    validate_definition_launch(&definition, spawn, &env);",
+    ));
     let scan = scan_one(DEMO, &text);
     let line = statement_line();
     assert_eq!(lines(&scan), [(line, Kind::DeadlineCarrier)], "{scan:?}");
@@ -936,28 +1277,234 @@ fn a_marked_carrier_called_from_a_real_clock_test_fails() {
         "{}",
         failures[0]
     );
-    assert!(failures[0].contains("start_paused"));
-    assert!(failures[0].contains("timing-allowed"));
+    // The fix hint names the std-clock rule: a carrier is not exempted by
+    // `start_paused`.
+    assert!(
+        failures[0].contains("start_paused")
+            && failures[0].contains("does not virtualize")
+            && failures[0].contains("timing-allowed"),
+        "{}",
+        failures[0]
+    );
 }
 
 #[test]
-fn the_fixed_shape_runs_on_virtual_time_or_injects_a_clock() {
-    let paused = fixture(&in_paused_test(
-        "    start_with_defaults(Config::default()).await;",
+fn a_carrier_is_never_exempted_by_start_paused() {
+    let text = fixture(&in_paused_test(
+        "    validate_definition_launch(&definition, spawn, &env).await;",
     ));
-    assert!(scan_one(DEMO, &paused).counted.is_empty());
+    assert_eq!(
+        lines(&scan_one(DEMO, &text)),
+        [(statement_line(), Kind::DeadlineCarrier)],
+        "the std-clock carrier must stay counted on a paused clock"
+    );
+}
+
+#[test]
+fn the_fixed_carrier_shape_injects_a_clock_or_takes_the_escape() {
     let injected = fixture(&in_test(
-        "    validate_with_clock(Config::default(), Instant::now);",
+        "    validate_with_clock(&config, &Instant::now);",
     ));
     assert!(scan_one(DEMO, &injected).counted.is_empty());
+    let escaped = fixture(&in_test(
+        "    // timing-allowed: #2111 the probe budget only bounds a hung fake agent\n    \
+         validate_definition_launch(&definition, spawn, &env);",
+    ));
+    assert!(scan_one(DEMO, &escaped).counted.is_empty());
+}
+
+/// The #2169 shape of `crates/daemon/tests/health_socket/project_candidates.rs`:
+/// a test-local `Rig::start_with` helper through which the production
+/// `DEFAULT_DEADLINE` reaches every scenario that starts a rig.
+const RIG: &str = "\
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rig {
+        config: Config,
+    }
+
+    impl Rig {
+        async fn start(tag: &str) -> Self {
+            Self::start_with(tag, |_| {}).await
+        }
+
+        async fn start_with(tag: &str, configure: impl FnOnce(&mut Config)) -> Self {
+            let mut config = Config { deadline: DEFAULT_DEADLINE };
+            configure(&mut config);
+            Rig { config }
+        }
+    }
+
+    #[test]
+    fn a_scenario() {
+        let rig = Rig::start(\"pcand\");
+        assert_eq!(rig.config.deadline, DEFAULT_DEADLINE);
+    }
+}
+";
+
+/// The fixed #2169 shape — what the real file does since its review: the
+/// helper bounds the scan with the sanctioned `HANG_GUARD` instead of the
+/// production default.
+const RIG_FIXED: &str = "\
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rig {
+        config: Config,
+    }
+
+    impl Rig {
+        async fn start(tag: &str) -> Self {
+            Self::start_with(tag, |_| {}).await
+        }
+
+        async fn start_with(tag: &str, configure: impl FnOnce(&mut Config)) -> Self {
+            // Far above any host load; only the scenario about time lowers it.
+            let mut config = Config { deadline: HANG_GUARD };
+            configure(&mut config);
+            Rig { config }
+        }
+    }
+
+    #[test]
+    fn a_scenario() {
+        let rig = Rig::start(\"pcand\");
+        assert_eq!(rig.config.deadline, HANG_GUARD);
+    }
+}
+";
+
+#[test]
+fn the_2169_helper_shape_makes_its_callers_findings() {
+    let text = format!("{PRODUCTION}\n{RIG}");
+    let scan = scan_one(DEMO, &text);
+    let binding = line_of(&text, "let mut config = Config { deadline: DEFAULT_DEADLINE };");
+    let chain = line_of(&text, "Self::start_with(tag, |_| {}).await");
+    let scenario = line_of(&text, "let rig = Rig::start(\"pcand\");");
+    assert!(
+        binding > 0 && chain > 0 && scenario > 0,
+        "the fixture needles vanished: {binding} {chain} {scenario}"
+    );
+    assert_eq!(
+        lines(&scan),
+        [
+            (chain, Kind::DeadlineHelper),
+            (binding, Kind::BudgetField),
+            (scenario, Kind::DeadlineHelper),
+        ],
+        "{scan:?}"
+    );
+    let failures = evaluate(&scan, &BTreeMap::new());
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("test-local deadline helper call"),
+        "{}",
+        failures[0]
+    );
+}
+
+#[test]
+fn the_fixed_2169_helper_bounds_the_scan_and_passes() {
+    let text = format!("{PRODUCTION}\n{RIG_FIXED}");
+    let scan = scan_one(DEMO, &text);
+    assert!(scan.counted.is_empty(), "{scan:?}");
+}
+
+/// The `capabilities.rs:1576` shape: a test-local probe runner with a
+/// budget-named `timeout` parameter, called with the production
+/// `VERSION_PROBE_TIMEOUT` and the ambient clock.
+const PROBE: &str = "\
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_semver_probe(
+        path: &Path,
+        timeout: Duration,
+        seeded_env: &[(&str, &str)],
+        now: &impl Fn() -> Instant,
+    ) -> Probe {
+        todo!()
+    }
+
+    #[test]
+    fn the_probe_isolation_scenario() {
+        let tool = Path::new(\"tool\");
+        let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &[], &Instant::now);
+        assert!(matches!(outcome, Probe::Output(_)));
+    }
+
+    #[test]
+    fn an_injected_clock_and_a_local_budget_are_not_findings() {
+        let timeout = Duration::from_secs(8);
+        let start = Instant::now();
+        let clock = move || start;
+        let tool = Path::new(\"tool\");
+        let outcome = run_semver_probe(&tool, timeout, &[], &clock);
+        assert!(matches!(outcome, Probe::TimedOut));
+    }
+}
+";
+
+#[test]
+fn a_deadline_argument_to_a_budget_named_parameter_fails() {
+    let text = format!("{PRODUCTION}\n{PROBE}");
+    let scan = scan_one(DEMO, &text);
+    let call = line_of(
+        &text,
+        "let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &[], &Instant::now);",
+    );
+    assert!(call > 0, "the fixture needle vanished");
+    assert_eq!(
+        lines(&scan),
+        [(call, Kind::DeadlineArgument)],
+        "the capabilities.rs:1576 shape must be flagged, the injected-clock call must not: {scan:?}"
+    );
+}
+
+#[test]
+fn the_fixed_probe_call_takes_the_escape_or_the_sanctioned_bound() {
+    let escaped = format!(
+        "{PRODUCTION}\n{}",
+        PROBE.replace(
+            "        let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &[], &Instant::now);",
+            "        // timing-allowed: #2111 the fixture probe answers at once\n        \
+             let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &[], &Instant::now);"
+        )
+    );
+    assert!(scan_one(DEMO, &escaped).counted.is_empty());
+    let bounded = format!(
+        "{PRODUCTION}\n{}",
+        PROBE.replace(
+            "run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &[], &Instant::now)",
+            "run_semver_probe(&tool, HANG_GUARD, &[], &Instant::now)"
+        )
+    );
+    assert!(scan_one(DEMO, &bounded).counted.is_empty());
 }
 
 #[test]
 fn a_production_caller_and_an_unmarked_carrier_are_not_findings() {
     let text = fixture(&in_test(
-        "    let probe = validate_probe(Config::default());",
+        "    validate_with_clock(&config, &Instant::now);",
     ));
-    assert!(scan_one(DEMO, &text).counted.is_empty());
+    let scan = scan_one(DEMO, &text);
+    assert!(scan.counted.is_empty(), "{scan:?}");
+    // The production caller's own carrier call is not scanned: production
+    // code is never a finding.
+    let caller_line = line_of(
+        &text,
+        "validate_definition_launch(&config.definition, config.spawn, &config.env)",
+    );
+    assert!(caller_line > 0, "the production caller vanished");
+    assert!(
+        scan.counted.iter().all(|o| o.line != caller_line),
+        "the production caller's line {caller_line} must not be counted: {scan:?}"
+    );
 }
 
 #[test]
@@ -1048,6 +1595,51 @@ fn a_malformed_production_deadline_marker_fails() {
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures[0].contains("malformed production-deadline marker"));
     assert!(failures[0].contains("crates/demo/src/lib.rs:1"));
+}
+
+#[test]
+fn a_valid_marker_that_names_no_item_fails() {
+    // A doc comment between the marker and the item: blanked in the skeleton,
+    // so the marker registers nothing and must be reported.
+    let doc_comment = "// production-deadline: #2111 the probe deadline\n\
+                       /// A doc comment in between.\n\
+                       const PROBE: Duration = Duration::from_secs(2);\n\
+                       \n\
+                       #[test]\n\
+                       fn f() {\n\
+                           assert_eq!(PROBE, PROBE);\n\
+                       }\n";
+    let scan = scan_one(DEMO, doc_comment);
+    assert!(scan.counted.is_empty(), "{scan:?}");
+    assert_eq!(
+        scan.unregistered,
+        [UnregisteredMarker {
+            path: DEMO.to_owned(),
+            line: 1,
+        }]
+    );
+    let failures = evaluate(&scan, &BTreeMap::new());
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("names no item") && failures[0].contains("crates/demo/src/lib.rs:1"),
+        "{}",
+        failures[0]
+    );
+    // An attribute between the marker and the item registers nothing either.
+    let attribute = "// production-deadline: #2111 the probe deadline\n\
+                     #[must_use]\n\
+                     fn probe() -> Duration {\n\
+                         Duration::from_secs(2)\n\
+                     }\n\
+                     \n\
+                     #[test]\n\
+                     fn f() {\n\
+                         assert_eq!(probe(), probe());\n\
+                     }\n";
+    let scan = scan_one(DEMO, attribute);
+    assert!(scan.counted.is_empty(), "{scan:?}");
+    assert_eq!(scan.unregistered.len(), 1, "{scan:?}");
+    assert_eq!(scan.unregistered[0].line, 1);
 }
 
 #[test]
@@ -1150,7 +1742,9 @@ fn the_real_claude_package_record_window_is_registered_and_flagged() {
 
 #[test]
 fn occurrences_above_the_baseline_fail_and_lowered_counts_must_lower_it() {
-    let text = fixture(&in_test("    start_with_defaults(Config::default());"));
+    let text = fixture(&in_test(
+        "    validate_definition_launch(&definition, spawn, &env);",
+    ));
     let scan = scan_one(DEMO, &text);
     let raised = evaluate(&scan, &BTreeMap::from([(DEMO.to_owned(), 0)]));
     assert_eq!(raised.len(), 1);

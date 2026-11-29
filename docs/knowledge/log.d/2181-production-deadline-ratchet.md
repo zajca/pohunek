@@ -6,17 +6,26 @@ registry holds the budget-named `Duration`/`_ms` constants of `crates/*/src`
 below the hang guard (harvested automatically, never `crates/test-support`)
 plus every item a `// production-deadline: #<issue> <reason>` comment marks: a
 constant the harvest cannot see, or a carrier `fn` that takes a marked
-deadline to the ambient clock, so a test that calls the carrier runs it (#2111
-reached `VERSION_PROBE_TIMEOUT` through `validate_definition_launch`, the
-marked real carrier). A finding is a registered constant in a
+deadline to the ambient clock, so a test that calls the carrier runs it (#2111's
+unit tests call the marked real carrier `validate_definition_launch`). A valid
+marker that names no item (a doc comment or an attribute line in between) is
+itself a failure, like a malformed one. A finding is a registered constant in a
 `tokio::time::timeout` first argument, in a `sleep(..)`/`sleep_until(..)`
-argument (a `thread::sleep` too, never exempted by `start_paused`), or on the
-right-hand side of a budget-named field, assignment, `const`/`static` or `let`
-binding — or a registered carrier in call position — in test code outside a
-`start_paused = true` item. The per-file baseline may only go down; a test
-that legitimately arms a production deadline on the real clock takes the usual
-`// timing-allowed: #<issue> <reason>` escape, and a malformed
-`production-deadline` marker is itself a failure.
+argument, on the right-hand side of a budget-named field, assignment,
+`const`/`static` or `let` binding, in the argument position of a budget-named
+parameter of a call to a same-file `fn` (the `capabilities.rs` probe shape
+`run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, .., &Instant::now)`; exempted by
+`start_paused` unless the call also hands that fn's clock parameter the ambient
+`Instant::now`, and not a finding at all when it hands an injected clock), or a
+registered carrier in call position — plus every call in test code of a
+test-local `fn` whose own body holds such a finding, chains included (the call
+inherits the helper's clock: only an all-tokio-timer helper body is virtualized
+by the caller's `start_paused`). A `start_paused = true` item exempts tokio
+timers and such deadline arguments, but never a carrier (the real carrier runs
+on the std clock with a blocking run) and never `thread::sleep`.
+The per-file baseline may only go down; a test that legitimately arms a
+production deadline on the real clock takes the usual
+`// timing-allowed: #<issue> <reason>` escape.
 
 Inside test code the marker still registers the `const`/`static` it names, but
 never an `fn`. That is what makes the named-constant timer shape governable:
@@ -26,8 +35,20 @@ argument names no literal — opts itself into the registry by marker, and its
 one real-clock arming takes the `timing-allowed` escape (#495). An unmarked
 test-defined budget stays outside the registry: the test chose that budget,
 and marking it is the deliberate step that puts its timer and budget uses
-under the ratchet. The #2169 reach, by contrast, ran through the test-local
-`Rig::start_with` helper; it is not production code, and no marker can
-register a test-defined function as a carrier, so the registry holds no #2169
-carrier — the production side of that reach (the `project.candidates`
-handler) is reached through the daemon API, never called by name in tests.
+under the ratchet.
+
+What the ratchet flags and what it does not, per the two #2181 shapes. The
+#2169 shape is flagged: the deadline went through the test-local
+`Rig::start_with` helper of `crates/daemon/tests/health_socket/project_candidates.rs`,
+so the ratchet treats a test-local `fn` whose body arms a real-clock deadline
+as a helper and flags its callers (the fixture mirrors `Rig::start` ->
+`Rig::start_with` -> the armed deadline, and its fixed version, which bounds
+the scan with `HANG_GUARD`, passes). The #2111 shape is flagged where the test
+calls the carrier by name (the `validate_definition_launch` call sites) and
+where it hands the constant to a budget-named parameter of a same-file `fn`.
+Not flagged: the indirect RPC reach of #2111, where `package_methods.rs` sends
+`session.new` over a real socket and the daemon's handler reaches the carrier —
+the test file names neither the carrier nor the constant, and flagging that
+needs cross-RPC reachability analysis (wire method constant -> handler ->
+carrier), which a lexical scan does not have; it is filed as a design question
+on #2181.

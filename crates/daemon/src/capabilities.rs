@@ -1573,6 +1573,7 @@ strategy = "none"
             ("UV_PROJECT_ENVIRONMENT", "ambient-python-sentinel"),
             ("POHUNEK_PROBE_SENTINEL", "present"),
         ];
+        // timing-allowed: #2111 the fixture probe answers at once; the budget only bounds a hung fake
         let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &seeded_env, &Instant::now);
         assert!(matches!(outcome, ProbeOutcome::Output(_)), "{outcome:?}");
         assert_eq!(
