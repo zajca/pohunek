@@ -92,13 +92,6 @@ impl QueryReplies {
         if self.attached.load(Ordering::Acquire) > 0 {
             return;
         }
-        eprintln!(
-            "DBGQ queue attached={}",
-            self.attached.load(Ordering::Acquire)
-        );
-        if self.attached.load(Ordering::Acquire) > 0 {
-            return;
-        }
         let mut pending = self
             .pending
             .lock()
