@@ -731,7 +731,13 @@ async fn a_package_the_owner_disabled_is_left_as_set() {
 
     let (code, disabled) = rig
         .install
-        .json(&["plugin", "disable", ASSISTANT_PACKAGE])
+        .json(&[
+            "plugin",
+            "disable",
+            ASSISTANT_PACKAGE,
+            "--digest",
+            &old_digest,
+        ])
         .await;
     assert_eq!(code, 0, "{disabled}");
     let before = rig.listed().await;
@@ -1032,6 +1038,204 @@ async fn a_faulted_listed_digest_is_installed_again_like_setup_installs_it() {
         rig.selected().await.expect("selected").digest,
         old_digest,
         "the owner's selection stays"
+    );
+}
+
+/// Case-table rows of the shared decision under an owner hold (#2558): the
+/// hold stands only for a healthy listed digest. A revoked listed digest is
+/// refused and a faulted one installed again even when the owner disabled the
+/// selection, because a revoked digest is never something to enable and a
+/// faulted install is repaired, not held. Each row drives the upgrade step
+/// and the plan `pohunek assistant` makes, and fails if the hold were read
+/// before the revoked and faulted gates.
+///
+/// The state every row judges: the listed digest is installed, and the owner
+/// selected the older version back and disabled it, which is the hold.
+async fn a_rig_with_a_hold_over_an_installed_listed_digest() -> (Rig, String, Archive) {
+    let rig = Rig::start().await;
+    let old_digest = rig.install_by_digest(OLDER_VERSION).await;
+    let archive = rig.publish(VERSION);
+    // The first upgrade installs the listed digest through the index, which
+    // is what makes it an official package a recorded catalog can revoke.
+    let first = document_of_upgrade(&rig).await;
+    assert_eq!(install_of(&first)["result"], "installed", "{first}");
+    let (code, selected) = rig
+        .install
+        .json(&[
+            "plugin",
+            "select",
+            ASSISTANT_PACKAGE,
+            "--digest",
+            &old_digest,
+        ])
+        .await;
+    assert_eq!(code, 0, "{selected}");
+    let (code, disabled) = rig
+        .install
+        .json(&[
+            "plugin",
+            "disable",
+            ASSISTANT_PACKAGE,
+            "--digest",
+            &old_digest,
+        ])
+        .await;
+    assert_eq!(code, 0, "{disabled}");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        old_digest,
+        "the disabled older version is selected"
+    );
+    (rig, old_digest, archive)
+}
+
+#[tokio::test]
+async fn a_revoked_listed_digest_is_refused_even_when_the_owner_holds_it() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let (rig, old_digest, archive) = a_rig_with_a_hold_over_an_installed_listed_digest().await;
+    rig.revoke(&archive.digest).await;
+    let before = rig.listed().await;
+
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    let install = install_of(&document);
+    assert_eq!(install["result"], "failed", "{document}");
+    let detail = install["detail"]
+        .as_str()
+        .expect("the refusal has a detail");
+    assert!(
+        detail.contains(&format!(
+            "version {VERSION} is revoked; wait for a release whose index lists a newer version"
+        )),
+        "{detail}"
+    );
+    assert_eq!(rig.listed().await, before, "nothing changed");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        old_digest,
+        "the disabled selection stays"
+    );
+
+    let (code, setup, stderr) = rig.setup();
+    assert_ne!(code, 0, "{setup} / {stderr}");
+    let recover = setup["err"]["recover"].as_str().unwrap_or_default();
+    assert!(
+        recover.contains(detail),
+        "setup words the refusal as the upgrade does, not as a hold: {recover} / {detail}"
+    );
+    assert!(!recover.contains("plugin enable"), "{recover}");
+    assert_eq!(rig.listed().await, before, "setup changes nothing");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        old_digest,
+        "the disabled selection stays"
+    );
+}
+
+#[tokio::test]
+async fn a_faulted_listed_digest_is_installed_again_even_when_the_owner_holds_it() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let (rig, old_digest, archive) = a_rig_with_a_hold_over_an_installed_listed_digest().await;
+    rig.damage_root(&archive.digest);
+
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    let install = install_of(&document);
+    assert_eq!(install["result"], "failed", "{document}");
+    let detail = install["detail"]
+        .as_str()
+        .expect("the outcome has a detail");
+    assert!(
+        detail.contains("installed but is not enabled and selected"),
+        "the digest was installed again and left unselected: {detail}"
+    );
+    let faulted = rig
+        .install
+        .packages()
+        .await
+        .into_iter()
+        .any(|info| info["digest"] == archive.digest.as_str() && !info["fault"].is_null());
+    assert!(!faulted, "the upgrade restored the root");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        old_digest,
+        "the disabled selection stays"
+    );
+
+    // The upgrade restored the root; damage it again so the plan of
+    // `pohunek assistant` reads the same state.
+    rig.damage_root(&archive.digest);
+    let (code, setup, stderr) = rig.setup();
+    assert_ne!(code, 0, "{setup} / {stderr}");
+    let combined = format!("{setup}{stderr}");
+    assert!(
+        combined.contains(detail),
+        "setup repairs the fault too instead of holding: {combined} / {detail}"
+    );
+    assert!(!combined.contains("leaves as it is"), "{combined}");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        old_digest,
+        "the disabled selection stays"
+    );
+}
+
+#[tokio::test]
+async fn a_listed_digest_under_a_hold_is_held_while_it_is_healthy() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let (rig, old_digest, _archive) = a_rig_with_a_hold_over_an_installed_listed_digest().await;
+    let before = rig.listed().await;
+    let requests = rig.server.requests().len();
+
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    let install = install_of(&document);
+    assert_eq!(install["result"], "held", "{document}");
+    assert!(
+        install["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("selected but disabled"),
+        "{document}"
+    );
+    let command = install["command"].as_str().expect("command");
+    assert!(
+        command.contains("plugin enable") && command.contains(&old_digest),
+        "{document}"
+    );
+    assert_eq!(rig.listed().await, before, "nothing changed");
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "a held package asks no index"
+    );
+
+    let (code, setup, stderr) = rig.setup();
+    assert_ne!(code, 0, "{setup} / {stderr}");
+    assert_eq!(
+        setup["err"]["code"], "assistant_package_missing",
+        "{setup} / {stderr}"
+    );
+    let recover = setup["err"]["recover"]
+        .as_str()
+        .expect("the plan outcome is the recover text");
+    assert!(recover.contains("leaves as it is"), "{recover}");
+    assert!(recover.contains("plugin enable"), "{recover}");
+    assert!(
+        recover.contains(&format!("--digest {old_digest}")),
+        "the command names the installed digest, not a placeholder: {recover}"
+    );
+    assert_eq!(rig.listed().await, before, "setup changes nothing");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        old_digest,
+        "the disabled selection stays"
     );
 }
 

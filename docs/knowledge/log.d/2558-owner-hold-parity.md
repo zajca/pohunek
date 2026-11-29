@@ -10,4 +10,7 @@
   package held names the same steps instead of installing. Whether the upgrade
   step asks the index at all is still decided by the package's status against
   the core (a current package asks no index); the hold itself lives in the one
-  shared decision.
+  shared decision. The hold stands only for a healthy listed digest: a listed
+  digest the daemon holds revoked is refused, and a faulted one installed
+  again, even under your hold, because a revoked digest is never something to
+  enable and a faulted install is repaired, not held.

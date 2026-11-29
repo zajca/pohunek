@@ -223,22 +223,22 @@ pub(crate) enum Decision<'a> {
 /// The one decision about the assistant package for the version the index
 /// `resolved`, read from the daemon's `packages`.
 ///
-/// The owner's hold is read first (#2558): a version they selected and
-/// disabled, or an installed package with no selection, is left as it is by
-/// `pohunek setup` and by `service upgrade` alike. A serving selection that is
-/// not older than the listing is read next, so a digest the owner does not run
-/// never replaces a selection that serves. An installed listed digest is never
-/// switched by the caller: the owner's choice holds, a revoked one is refused
-/// and a faulted one is installed again.
+/// A serving selection that is not older than the listing is read first, so a
+/// digest the owner does not run never replaces a selection that serves. The
+/// listed digest itself is judged next: a revoked one is refused and a
+/// faulted one is installed again, both ahead of the owner's hold (#2558),
+/// because a revoked digest is never something to enable and a faulted
+/// install is repaired, not held. The hold is read after them: a version the
+/// owner selected and disabled, or an installed package with no selection, is
+/// left as it is by `pohunek setup` and by `service upgrade` alike, and so is
+/// a healthy listed digest that their choice keeps disabled or unselected. An
+/// installed listed digest is never switched by the caller.
 pub(crate) fn decide<'a>(
     packages: &'a [protocol::PackageInfo],
     resolved: &plugin_index::Resolved,
 ) -> Decision<'a> {
     let package_id = resolved.id.to_string();
     let version = resolved.version.to_string();
-    if let Some(hold) = owner_hold(packages, &package_id) {
-        return Decision::Held(hold);
-    }
     let selected = selected_package(packages, &package_id, &version);
     if let Some(selected) = &selected {
         if serves(selected.info) && !selected.older {
@@ -249,6 +249,9 @@ pub(crate) fn decide<'a>(
         .iter()
         .find(|info| info.package.id == resolved.id && info.digest == resolved.digest);
     if let Some(info) = installed {
+        // A revoked digest is never something to enable and a faulted install
+        // is repaired, not held, so both win over the owner's hold: the hold
+        // would name `plugin enable` for a digest the daemon refuses to serve.
         if info.revoked {
             return Decision::Revoked(format!(
                 "version {version} is revoked; wait for a release whose index lists a newer version"
@@ -257,6 +260,11 @@ pub(crate) fn decide<'a>(
         if info.fault.is_some() {
             return Decision::Install { replaces: None };
         }
+    }
+    if let Some(hold) = owner_hold(packages, &package_id) {
+        return Decision::Held(hold);
+    }
+    if let Some(info) = installed {
         // `serves` also needs a selected and enabled package, which the
         // selection rule above has already kept, so what is left is the
         // owner's choice.
@@ -321,7 +329,9 @@ pub(crate) struct OwnerHold {
 /// package that is not installed, or whose selected version is enabled, has
 /// no hold, so an install may put a newer version of it in place. Both
 /// callers share this rule through [`decide`]; the service upgrade also calls
-/// it before the index is read, so a held package asks no index at all.
+/// it before the index is read, so a held package asks no index at all - and
+/// yields to a revoked or faulted digest of the package, which [`decide`]
+/// judges even under a hold.
 pub(crate) fn owner_hold(
     packages: &[protocol::PackageInfo],
     package_id: &str,

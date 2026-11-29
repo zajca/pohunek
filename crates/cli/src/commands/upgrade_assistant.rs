@@ -131,16 +131,24 @@ async fn install(
         Err(error) => return failed(error.to_string()),
     };
     // The same hold `decide` takes after the index is read, checked before
-    // it so a held package asks no index at all.
-    if let Some(hold) = setup_assistant::owner_hold(&listed.packages, PACKAGE_ID) {
-        return outcome(
-            AssistantInstallResult::Held,
-            Some(format!(
-                "{}, which the upgrade leaves as it is",
-                hold.detail
-            )),
-            Some(hold.command),
-        );
+    // it so a held package asks no index at all. A revoked or faulted digest
+    // of the package is judged by `decide` even under a hold - a revoked
+    // digest is never something to enable and a faulted one is repaired, not
+    // held - so the hold yields and the index decides.
+    let gated = listed.packages.iter().any(|info| {
+        info.package.id.to_string() == PACKAGE_ID && (info.revoked || info.fault.is_some())
+    });
+    if !gated {
+        if let Some(hold) = setup_assistant::owner_hold(&listed.packages, PACKAGE_ID) {
+            return outcome(
+                AssistantInstallResult::Held,
+                Some(format!(
+                    "{}, which the upgrade leaves as it is",
+                    hold.detail
+                )),
+                Some(hold.command),
+            );
+        }
     }
     let wanted = match setup_assistant::request(None) {
         Ok(wanted) => wanted,
