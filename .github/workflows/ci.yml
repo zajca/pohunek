@@ -378,9 +378,10 @@ jobs:
 
       # The installer acceptance of issue #2557: the daemon packaging suite
       # stages a synthetic archive and runs `packaging/install-daemon.sh`
-      # against it, natively on the runner.
+      # against it, natively on the runner. `autotests = false`: the suite is a
+      # module of the `all` test binary, filtered to its tests.
       - name: Run the daemon packaging (installer) suite
-        run: cargo nextest run --locked --profile ci -p pohunek-cli --test daemon_packaging
+        run: cargo nextest run --locked --profile ci -p pohunek-cli --test all daemon_packaging
 
       - name: Cancel the run (fail fast)
         if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
