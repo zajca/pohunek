@@ -362,6 +362,12 @@ jobs:
           item: nextest
           version: ${{ env.NEXTEST_VERSION }}
 
+      # The TestEnv of the platform process tests arms the test-owner reaper,
+      # so build it natively for the runner architecture (the archive jobs
+      # get it via `archive.include` in .config/nextest.toml).
+      - name: Build the test-owner reaper
+        run: cargo build --locked -p pohunek-test-support --bin pohunek-test-reaper
+
       # Linux clippy on the arm64 host lints the lane packages natively,
       # where their aarch64 code paths compile.
       - name: Lint the Arm64 lane packages
