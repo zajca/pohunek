@@ -1089,14 +1089,63 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertIn("trap 'cleanup_base' EXIT INT TERM", run_smoke_text)
         self.assertIn("/usr/bin/sudo -n /usr/sbin/chown", run_smoke_text)
         self.assertNotIn("chmod -R go+rX", run_smoke_text)
-        # Smoke is a matrix job, one leg per daemon-archive architecture; each
+        # Smoke is a matrix job, one leg per exact daemon-archive target; each
         # names its selector and the rows job whose consumer it downloads
-        # (issue #2557).
+        # (issue #2557). The runner takes one exact selector per invocation
+        # (it refuses globs), so each Linux architecture has one leg per
+        # target it ships.
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n        include:", smoke)
-        self.assertIn("          - os: ubuntu-24.04\n            smoke_target: x86_64-unknown-linux-*\n            consumer: release-consumer-ubuntu-24.04\n", smoke)
-        self.assertIn("          - os: ubuntu-24.04-arm\n            smoke_target: aarch64-unknown-linux-*\n            consumer: release-consumer-ubuntu-24.04-arm\n", smoke)
+        self.assertIn("          - os: ubuntu-24.04\n            smoke_target: x86_64-unknown-linux-gnu\n            consumer: release-consumer-ubuntu-24.04\n", smoke)
+        self.assertIn("          - os: ubuntu-24.04\n            smoke_target: x86_64-unknown-linux-musl\n            consumer: release-consumer-ubuntu-24.04\n", smoke)
+        self.assertIn("          - os: ubuntu-24.04-arm\n            smoke_target: aarch64-unknown-linux-gnu\n            consumer: release-consumer-ubuntu-24.04-arm\n", smoke)
+        self.assertIn("          - os: ubuntu-24.04-arm\n            smoke_target: aarch64-unknown-linux-musl\n            consumer: release-consumer-ubuntu-24.04-arm\n", smoke)
         self.assertIn("          - os: macos-15\n            smoke_target: aarch64-apple-darwin\n            consumer: release-consumer-macos-15\n", smoke)
         self.assertIn("SMOKE_TARGET: ${{ matrix.smoke_target }}", smoke)
+        # The smoke selector stays a validated word: every leg names an exact
+        # target triple, and the runner refuses a glob or any character outside
+        # its alphabet before it looks at anything else. An exact triple gets
+        # past the validation and fails later on the missing bundle pieces; a
+        # glob or a metacharacter fails with the validation error itself.
+        scratch = Path(subprocess.run(
+            ["mktemp", "-d"], capture_output=True, text=True, check=True
+        ).stdout.strip())
+        try:
+            bundle = scratch / "bundle"
+            bundle.mkdir()
+            common = {
+                "VERSION": "0.0.0",
+                "CONSUMER": str(scratch / "consumer"),
+                "ISOLATION": "sandbox",
+                "XTASK": str(scratch / "xtask"),
+                "RUNNER_TEMP": str(scratch / "runner-temp"),
+            }
+            for selector, refused in (
+                ("x86_64-unknown-linux-gnu", False),
+                ("x86_64-unknown-linux-musl", False),
+                ("aarch64-unknown-linux-gnu", False),
+                ("aarch64-unknown-linux-musl", False),
+                ("aarch64-apple-darwin", False),
+                ("x86_64-unknown-linux-*", True),
+                ("*-linux-*", True),
+                ("a/b", True),
+                ("a;b", True),
+                ("../x", True),
+            ):
+                with self.subTest(selector=selector):
+                    result = subprocess.run(
+                        [str(SCRIPTS / "run-smoke"), str(bundle)],
+                        env={**os.environ, **common, "SMOKE_TARGET": selector},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(
+                        "SMOKE_TARGET contains unsafe characters" in result.stderr,
+                        refused,
+                        result.stderr,
+                    )
+        finally:
+            subprocess.run(["rm", "-rf", str(scratch)], check=True)
 
     def test_smoke_runs_archive_scenarios_on_macos(self):
         # D1/D2 of #1259: the synthetic-archive scenarios are their own job in

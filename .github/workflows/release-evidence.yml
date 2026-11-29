@@ -741,15 +741,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One leg per daemon-archive architecture of the bundle; the leg
-          # names its selector and the rows job whose consumer it runs, so
-          # the Linux selector never matches the other architecture's
-          # archive (issue #2557).
+          # One leg per exact daemon-archive target of the bundle: the smoke
+          # runner takes one exact selector (it refuses globs and everything
+          # outside its word alphabet), and a leg never touches the other
+          # architectures' archives (issue #2557).
           - os: ubuntu-24.04
-            smoke_target: x86_64-unknown-linux-*
+            smoke_target: x86_64-unknown-linux-gnu
+            consumer: release-consumer-ubuntu-24.04
+          - os: ubuntu-24.04
+            smoke_target: x86_64-unknown-linux-musl
             consumer: release-consumer-ubuntu-24.04
           - os: ubuntu-24.04-arm
-            smoke_target: aarch64-unknown-linux-*
+            smoke_target: aarch64-unknown-linux-gnu
+            consumer: release-consumer-ubuntu-24.04-arm
+          - os: ubuntu-24.04-arm
+            smoke_target: aarch64-unknown-linux-musl
             consumer: release-consumer-ubuntu-24.04-arm
           - os: macos-15
             smoke_target: aarch64-apple-darwin
