@@ -41,7 +41,7 @@ members = [
 [workspace.dependencies]
 base64 = "0.22"
 # Host approval keys use the RFC 8032 Ed25519 implementation; the daemon
-# explicitly opts into the minimal `std` and zeroization support it needs.
+# opts into zeroization only; `fast` (precomputed tables) stays off.
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 getrandom = "0.2"
 # Runtime catalog entries state the core versions they support as a semver range.
