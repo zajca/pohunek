@@ -23,9 +23,9 @@ export type SessionSearchResult = {
   skipped?: Array<SessionSearchSkip>;
   /**
    * Sessions whose ring may hold more matches than reported: the scan hit
-   * its per-session cap, the overall cap filled the result, the deadline
-   * or the response budget truncated the scan, or the worker's response
-   * was trimmed.
+   * its per-session cap, the overall cap cut the session's hit list
+   * short, the deadline or the response budget truncated the scan, or the
+   * worker's response was trimmed.
    */
   sessions_with_more?: Array<SessionId>;
   /**
