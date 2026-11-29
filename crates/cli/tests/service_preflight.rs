@@ -251,8 +251,9 @@ impl Host {
             own.pid,
             own.start_identity.to_string(),
             "boot".to_owned(),
-            // The previous release's worker protocol window.
-            (8, 9),
+            // The previous shipped release's worker protocol window
+            // (7..=8); the head daemon's window must still overlap it.
+            (7, 8),
             "2026-09-24T00:00:00Z".to_owned(),
         );
         journal.phase = pohunek_session_worker::RuntimePhase::Live;

@@ -5,7 +5,9 @@
   per-hit session target, match cursor and line excerpt, so a client jumps to
   the cursor with `session output`. The scan runs on each session's own worker
   over a snapshot of its ring (worker protocol 10 adds the capability-gated
-  `SearchOutput` request, window `9..=10`), and the daemon fans out over the
+  `SearchOutput` request, window `8..=10` — version 9 never shipped, and the
+  shipped release's 7..=8 workers must stay adoptable), and the daemon fans
+  out over the
   selected sessions — an empty target list searches every live managed session
   — off the registry lock, skipping a worker that predates the method instead
   of failing the call. The CLI command is `pohunek session search <regex>
