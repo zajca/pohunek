@@ -24,6 +24,16 @@
 //!
 //! The assertions only check that an echo arrives at all; the numbers are the
 //! result. Post them on issue #2537.
+//!
+//! Recorded results (D1 of issue #2537), run at ae6c59879 on an idle AMD Ryzen
+//! 9 9900X (12C/24T, Linux 7.3.6-arch1 `x86_64`, rustc 1.99.0) over this link
+//! (1 MiB/s per direction, 20 ms per chunk; 30 idle and 10 flood keystrokes
+//! after an 8 MiB flood warm-up): the idle baseline echoes in 43-45 ms, and
+//! the flood per-run maxima were 325, 353 and 367 ms in three runs of this
+//! head and up to 603 ms in two further runs on the same host. The flood
+//! maximum is not stable below any fixed sub-second bound, so this scenario
+//! asserts no per-keystroke latency bound — `ECHO_TIMEOUT` only turns a
+//! wedged attach into a failing run.
 
 mod support;
 

@@ -1040,6 +1040,16 @@ types into it and prints the keystroke-to-echo latency next to the idle
 baseline. It needs the built worker binary (`cargo build -p
 pohunek-session-worker --bin pohunek-sessiond`) and runs on loopback only.
 
+Recorded at ae6c59879 on an idle AMD Ryzen 9 9900X (Linux 7.3.6-arch1
+x86_64, rustc 1.99.0) over the 1 MiB/s-per-direction, 20 ms-per-chunk link
+(30 idle and 10 flood keystrokes after an 8 MiB flood warm-up): the idle
+baseline echoes in 43-45 ms, and the flood per-run maxima were 325-603 ms
+across seven runs on that host (325, 353 and 367 ms in the three runs of
+this branch). The flood maximum is not stable below any fixed sub-second
+bound, so no per-keystroke latency bound is asserted anywhere — the echo
+queues behind flood output but stays far below the seconds-scale stall the
+#2537 hypothesis predicted, and only a wedged attach is bounded (120 s).
+
 ## Conventions that matter here
 
 - **Rust guidelines are mandatory.** The Microsoft Pragmatic Rust Guidelines
