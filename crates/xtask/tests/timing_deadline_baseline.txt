@@ -85,6 +85,7 @@ crates/service-config/tests/service_config.rs 7
 crates/session-worker/src/pty.rs 8
 crates/session-worker/src/server.rs 16
 crates/session-worker/tests/program_status_probe.rs 2
+crates/session-worker/tests/terminal_queries.rs 1
 crates/session-worker/tests/pty_launch.rs 2
 crates/session-worker/tests/resources.rs 2
 crates/test-support/src/host_lock.rs 2

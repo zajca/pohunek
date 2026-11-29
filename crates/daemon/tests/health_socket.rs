@@ -4019,6 +4019,41 @@ fn codex_dialog_capture(surface: &str, columns: u16) -> Vec<u8> {
         .collect()
 }
 
+/// The replies the worker writes for the terminal queries a captured dialog
+/// asks: DA1 with the conservative identity, the status report, and the
+/// cursor position at the query (issue #2535). A real terminal answers the
+/// same way, so the hold's job is judged on everything else: the operator's
+/// task input must not reach the stub while a dialog holds the screen.
+fn without_query_replies(captured: &[u8]) -> Vec<u8> {
+    let mut rest = Vec::with_capacity(captured.len());
+    let mut index = 0;
+    while index < captured.len() {
+        if captured[index..].starts_with(pohunek_terminal::ATTRIBUTES_REPLY) {
+            index += pohunek_terminal::ATTRIBUTES_REPLY.len();
+            continue;
+        }
+        if captured[index..].starts_with(pohunek_terminal::STATUS_REPLY) {
+            index += pohunek_terminal::STATUS_REPLY.len();
+            continue;
+        }
+        // CPR: `CSI <digits> ; <digits> R`, the worker's only other reply.
+        if captured[index..].starts_with(b"\x1b[") {
+            let params = &captured[(index + 2).min(captured.len())..];
+            let digits = params
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit() || **byte == b';')
+                .count();
+            if digits > 0 && params.get(digits) == Some(&b'R') {
+                index += 2 + digits + 1;
+                continue;
+            }
+        }
+        rest.push(captured[index]);
+        index += 1;
+    }
+    rest
+}
+
 async fn assert_codex_input_delivered_once(received: &Path) {
     let bytes = read_file_until(received, b"hello Codex").await;
     assert_eq!(
@@ -4104,9 +4139,10 @@ async fn codex_captured_startup_dialog(
     deadline_hold.release();
 
     if let Some(release) = release {
+        let captured = std::fs::read(&received).unwrap_or_default();
         assert!(
-            std::fs::read(&received).unwrap_or_default().is_empty(),
-            "held dialog received task bytes"
+            without_query_replies(&captured).is_empty(),
+            "held dialog received task bytes: {captured:?}"
         );
         let (mut barrier, _) = release.accept().await.expect("runtime awaits dismissal");
         barrier.write_all(b"release").await.expect("dismiss dialog");
@@ -4152,8 +4188,8 @@ async fn codex_captured_startup_dialog(
         );
         let captured = std::fs::read(&received).unwrap_or_default();
         assert!(
-            captured.is_empty(),
-            "the stub received input while the startup dialog held the screen"
+            without_query_replies(&captured).is_empty(),
+            "the stub received task input while the startup dialog held the screen: {captured:?}"
         );
     }
     let _ = shutdown.send(());
