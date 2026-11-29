@@ -74,12 +74,23 @@ fn warm_ring(hub: &OutputHub, payload: &[u8]) {
 
 /// Subscribes `count` output subscribers and consumes their replay markers.
 fn subscribe_output(
+    runtime: &tokio::runtime::Runtime,
     hub: &OutputHub,
     count: usize,
 ) -> Vec<pohunek_session_worker::OutputSubscriber> {
     let mut subscribers = Vec::with_capacity(count);
     for _ in 0..count {
-        subscribers.push(hub.subscribe(Some(hub.next_offset())).expect("subscribe"));
+        let mut subscriber = hub.subscribe(Some(hub.next_offset())).expect("subscribe");
+        // `subscribe(Some(..))` queues one empty replay marker; drain it here
+        // so the first measured `recv` is the push's own event, not one lag.
+        runtime.block_on(async {
+            let event = subscriber.recv().await.expect("replay marker event");
+            assert!(
+                matches!(event, pohunek_session_worker::OutputEvent::Replay(_)),
+                "the subscription seed is a replay marker"
+            );
+        });
+        subscribers.push(subscriber);
     }
     subscribers
 }
@@ -113,7 +124,7 @@ fn bench_push_drained(c: &mut Criterion, count: usize) {
         let hub = OutputHub::new(HISTORY_BYTES, DRAINED_SUBSCRIBER_BYTES, ROWS, COLS)
             .expect("create hub");
         warm_ring(&hub, &payload);
-        let mut subscribers = subscribe_output(&hub, count);
+        let mut subscribers = subscribe_output(&runtime, &hub, count);
         b.iter(|| {
             runtime.block_on(async {
                 hub.push(&payload).expect("push");
