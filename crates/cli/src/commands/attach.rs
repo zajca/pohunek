@@ -7,6 +7,7 @@
 //! stopping the PTY process.
 
 mod buffered_output;
+mod resume_report;
 mod shortcut;
 
 use std::os::fd::RawFd;
@@ -2020,6 +2021,14 @@ where
         prepare_attach_terminal(&mut status_updates).await?;
     let (mut socket_read, mut socket_write) = tokio::io::split(io.stream);
     let (mut stdin, mut stdout) = (io.stdin, BufferedOutput::new(io.stdout));
+    // Report the attach itself to a terminal that implements OSC 7577, before
+    // the first session byte, so the sequence cannot tear against the stream.
+    // A terminal without the protocol never set the token, so this sends
+    // nothing there.
+    if let Some(report) = resume_report::attach_report(&control.target) {
+        let _ = stdout.write_all(&report).await;
+        let _ = stdout.drain().await;
+    }
     let (mut stdin_buf, mut socket_buf) = ([0_u8; IO_BUFFER_BYTES], [0_u8; IO_BUFFER_BYTES]);
     let mut menu = MenuRuntime::new(modal.is_some());
     let mut shortcuts = ShortcutDecoder::new();
@@ -2041,6 +2050,12 @@ where
                 // the stream takes what it can at once and the rest is dropped.
                 let delivery = write_available(&mut socket_write, &mut stream_input.bytes).await;
                 let dropped = std::mem::take(&mut stream_input.bytes).len();
+                // The user ended the attach on purpose, so the resume record
+                // goes too; the flush below carries it to the terminal while
+                // the terminal is still in raw mode.
+                if let Some(report) = resume_report::detach_report() {
+                    let _ = stdout.write_all(&report).await;
+                }
                 flush_output_before_restore(&mut stdout).await;
                 // A stream that could not take all the input ends detached
                 // unless the daemon reports a stream failure.
