@@ -2227,8 +2227,10 @@ async fn a_damaged_package_is_repaired_and_a_disabled_one_is_kept(
     assert_eq!(repaired.verdict.assistant_gap, None);
     assert!(root.exists(), "the root is restored");
 
-    // An owner's disable is not undone by setup: the package is a gap that
-    // names the command, and the daemon keeps it disabled.
+    // An owner's disable is not undone by setup: it is the owner hold that
+    // #2558 puts into the shared decision, the plan reports `Hold` with its
+    // complete sentence and the `plugin enable` command, and the daemon keeps
+    // the package disabled.
     let mut client = host.installation.client().await;
     client
         .call::<method::PackageSetEnabled>(protocol::PackageSetEnabledParams {
@@ -2241,7 +2243,11 @@ async fn a_damaged_package_is_repaired_and_a_disabled_one_is_kept(
     assert!(
         matches!(
             &disabled.preview.assistant,
-            Some(AssistantStep::Gap { command, .. }) if command.contains("pohunek plugin enable")
+            Some(AssistantStep::Hold { detail, command })
+                if detail.contains("is selected but disabled")
+                    && detail.contains("leaves as it is")
+                    && command.contains("pohunek plugin enable")
+                    && command.contains(rig.archive.digest.as_str())
         ),
         "{:?}",
         disabled.preview.assistant
@@ -2377,10 +2383,19 @@ async fn a_daemon_without_the_index_channel_leaves_the_package_a_gap() {
 
 /// A selected version that is older than the listed one is replaced, and the
 /// preview says so; a selected version that is not older is kept (`present`).
+/// An owner's disable of the selected version is the hold #2558 puts into the
+/// shared decision: setup names `plugin enable` and changes nothing. A
+/// selection that does not serve for a reason that is not the owner's — a
+/// root that is gone, which the daemon reports as a fault — is replaced by
+/// the listed version.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(
     target_os = "linux",
     ignore = "requires POHUNEK_SYSTEMD_E2E=1, a systemd user manager, and built daemon/worker binaries"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one run follows the same host through the older, kept, held and faulted selection"
 )]
 async fn a_selected_assistant_version_is_replaced_only_when_it_is_older_or_does_not_serve() {
     let host = FreshHost::new();
@@ -2437,7 +2452,9 @@ async fn a_selected_assistant_version_is_replaced_only_when_it_is_older_or_does_
         "the newer version stays selected"
     );
 
-    // A selection that no longer serves is replaced by the listed version.
+    // An owner's disable of the selected version is the hold #2558 puts into
+    // the shared decision: the plan names `plugin enable` for the disabled
+    // selection, and the apply ends the run incomplete without changing it.
     let mut client = host.installation.client().await;
     client
         .call::<method::PackageSetEnabled>(protocol::PackageSetEnabledParams {
@@ -2446,6 +2463,55 @@ async fn a_selected_assistant_version_is_replaced_only_when_it_is_older_or_does_
         })
         .await
         .expect("disable the selected version");
+    let disabled = host.plan_assistant(&rig.options()).await;
+    assert!(
+        matches!(
+            &disabled.preview.assistant,
+            Some(AssistantStep::Hold { detail, command })
+                if detail.contains("version 0.42.1 is selected but disabled")
+                    && command.contains("pohunek plugin enable")
+                    && command.contains(newer.digest.as_str())
+        ),
+        "{:?}",
+        disabled.preview.assistant
+    );
+    let error = apply(&host.installation.context, disabled, &host.planner)
+        .await
+        .expect_err("an owner's disable ends the run incomplete");
+    assert_eq!(error.code(), "setup_incomplete");
+    assert!(
+        host.assistant_package_states()
+            .await
+            .iter()
+            .any(|(digest, _, enabled)| digest == newer.digest.as_str() && !enabled),
+        "the disabled selection stays disabled"
+    );
+
+    // A selection that does not serve for a reason that is not the owner's —
+    // its root is gone, which the daemon reports as a fault — is replaced by
+    // the listed version.
+    let mut client = host.installation.client().await;
+    client
+        .call::<method::PackageSetEnabled>(protocol::PackageSetEnabledParams {
+            digest: newer.digest.clone(),
+            enabled: true,
+        })
+        .await
+        .expect("enable the selected version again");
+    let root = host
+        .installation
+        .context
+        .paths()
+        .plugins_dir()
+        .join("packages")
+        .join(
+            newer
+                .digest
+                .as_str()
+                .strip_prefix("sha256:")
+                .expect("digest prefix"),
+        );
+    fs::remove_dir_all(&root).expect("remove the selected version's root");
     let replaced = host.plan_assistant(&rig.options()).await;
     assert!(
         matches!(
@@ -2470,7 +2536,9 @@ async fn a_selected_assistant_version_is_replaced_only_when_it_is_older_or_does_
 
 /// A serving selection is kept even while the index lists another installed
 /// digest: the kept-selection rule is read before the listed digest, and the
-/// listed digest stays as the owner left it unless the selection changed.
+/// listed digest stays as the owner left it unless the selection changed. A
+/// selection the owner disables is the hold #2558 puts into the shared
+/// decision, so the run changes nothing there either.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(
     target_os = "linux",
@@ -2536,10 +2604,10 @@ async fn an_installed_listed_digest_does_not_hide_a_serving_selection() {
         "the serving selection stays selected: {installed:?}"
     );
 
-    // A selection that no longer serves does not switch to the listed digest:
-    // the listed digest is already recorded, enabled and unselected, so
-    // selecting it stays the owner's call and the run names `plugin select`
-    // only.
+    // A selection the owner disables is the hold #2558 puts into the shared
+    // decision, read before the listed digest: the run names `plugin enable`
+    // for the disabled selection and leaves the listed digest exactly as the
+    // owner set it, so switching the selection to it stays the owner's call.
     let mut client = host.installation.client().await;
     client
         .call::<method::PackageSetEnabled>(protocol::PackageSetEnabledParams {
@@ -2552,17 +2620,18 @@ async fn an_installed_listed_digest_does_not_hide_a_serving_selection() {
     assert!(
         matches!(
             &disabled.preview.assistant,
-            Some(AssistantStep::Gap { command, .. })
-                if command.contains("pohunek plugin select")
-                    && !command.contains("plugin enable")
-                    && command.contains(&format!("--digest {listed}"))
+            Some(AssistantStep::Hold { detail, command })
+                if detail.contains("version 0.42.1 is selected but disabled")
+                    && command.contains("pohunek plugin enable")
+                    && command.contains(newer.digest.as_str())
+                    && !command.contains("plugin select")
         ),
         "{:?}",
         disabled.preview.assistant
     );
     let error = apply(&host.installation.context, disabled, &host.planner)
         .await
-        .expect_err("an installed digest the owner left disabled ends the run incomplete");
+        .expect_err("a selection the owner disabled ends the run incomplete");
     assert_eq!(error.code(), "setup_incomplete");
     let states = host.assistant_package_states().await;
     assert_eq!(
