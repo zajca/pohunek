@@ -758,6 +758,7 @@ impl ProbeEnvironment {
 ///
 /// `environment` carries the `PATH` the launched agent will see; the probe
 /// runs under it.
+// production-deadline: #2111 this carrier arms VERSION_PROBE_TIMEOUT on the ambient clock
 pub(crate) fn validate_definition_launch(
     definition: &RuntimeDefinition,
     spawn: Spawn<'_>,
@@ -1439,6 +1440,7 @@ strategy = "none"
         let binary = hermes.display().to_string();
         let definition = hermes_definition();
         let validate = |binary: &str| {
+            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
             validate_definition_launch(
                 &definition,
                 Spawn::Program(binary),
@@ -1914,6 +1916,7 @@ strategy = "none"
         assert!(supported.available);
         assert_eq!(supported.version.as_deref(), Some("1.0.2"));
         assert_eq!(supported.supported, Some(true));
+        // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
         let validated = validate_definition_launch(
             &definition,
             Spawn::Program(&binary),
@@ -1941,6 +1944,7 @@ strategy = "none"
             assert!(runtime.available, "{output:?}");
             assert_eq!(runtime.version.as_deref(), version, "{output:?}");
             assert_eq!(runtime.supported, Some(false), "{output:?}");
+            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
             let error = validate_definition_launch(
                 &definition,
                 Spawn::Program(&binary),
@@ -2042,6 +2046,7 @@ strategy = "none"
         );
         let binary = fixture.tool.display().to_string();
         assert!(
+            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
             validate_definition_launch(
                 &definition,
                 Spawn::Program(&binary),
@@ -2050,6 +2055,7 @@ strategy = "none"
             .is_ok(),
             "an interpreter inside the range launches"
         );
+        // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
         let error = validate_definition_launch(
             &definition,
             Spawn::Program(&binary),
@@ -2200,6 +2206,7 @@ strategy = "none"
             assert_eq!(runtime.version.as_deref(), Some(version), "{line}");
             assert_eq!(runtime.supported, Some(true), "{line}");
             assert!(
+                // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
                 validate_definition_launch(
                     &definition,
                     Spawn::Program(&binary),
@@ -2237,6 +2244,7 @@ strategy = "none"
             );
             assert_eq!(runtime.version, None, "{banner:?}");
             assert_eq!(runtime.supported, Some(false), "{banner:?}");
+            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
             let error = validate_definition_launch(
                 &definition,
                 Spawn::Program(&binary),

@@ -21,14 +21,20 @@
 //!   excluded: that crate is test infrastructure, and its budgets
 //!   (`HANG_GUARD`, `POLL_INTERVAL`, ..) are the sanctioned bounds.
 //! - **Marked items:** a line comment `// production-deadline: #<issue>
-//!   <reason>` on the line of, or directly above, a production `const`,
-//!   `static` or `fn` registers that item by name. The marker extends the
-//!   registry to constants the harvest cannot see (an alias, a computed
-//!   value, a name without a budget word) and to *carriers*: production
-//!   functions that take a marked deadline to the ambient clock, so a test
-//!   that calls one runs it (#2169 reached `DEFAULT_DEADLINE` through
-//!   `Rig::start_with`, #2111 reached `VERSION_PROBE_TIMEOUT` through
-//!   `validate_definition_launch`). A malformed marker is itself a failure.
+//!   <reason>` on the line of, or directly above, a `const`, `static` or `fn`
+//!   registers that item by name. The marker extends the registry to constants
+//!   the harvest cannot see (an alias, a computed value, a name without a
+//!   budget word) and to *carriers*: production functions that take a marked
+//!   deadline to the ambient clock, so a test that calls one runs it (#2111
+//!   reached `VERSION_PROBE_TIMEOUT` through the marked real carrier
+//!   `validate_definition_launch`). Inside test code the marker still
+//!   registers the `const`/`static` it names — that is how the named-constant
+//!   timer shape enters the registry, because a test-defined budget such as
+//!   the record-only `RECORD_WINDOW` of `crates/cli/tests/claude_package.rs`
+//!   is invisible to a production-only harvest — but it never registers an
+//!   `fn`: the #2169 reach ran through the test-local `Rig::start_with`
+//!   helper, and a carrier must be production code. A malformed marker is
+//!   itself a failure.
 //! - **Findings:** in test code (as classified by `xtask::test_code`), an
 //!   occurrence of a registered constant name that is
 //!   (a) inside the first argument of a `timeout(..)` call,
@@ -48,7 +54,9 @@
 //! comment exempts nothing (#2603). A production caller of a marked carrier
 //! is never a finding: only test code is scanned. A test that only reads a
 //! constant (`assert_eq!(config.deadline, DEFAULT_DEADLINE)`) is not a
-//! finding.
+//! finding. A test-defined budget constant that carries no marker stays
+//! outside the registry: the test chose that budget, and marking it is the
+//! deliberate step that puts its timer and budget uses under the ratchet.
 //!
 //! Counts are compared with `production_deadline_baseline.txt` next to this
 //! file (one `path count` pair per line). A file whose count rises above its
@@ -296,7 +304,14 @@ fn defined_name<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
 
 /// Registers the item a valid `production-deadline` marker names: the
 /// definition on the marker's own line (a trailing comment) or on the next
-/// non-blank line. A marker inside test code registers nothing.
+/// non-blank line. Outside test code the marker registers a `const`/`static`
+/// as a deadline constant and an `fn` as a carrier. Inside test code it still
+/// registers the `const`/`static` — a test-defined budget opts itself into the
+/// registry, because the harvest cannot tell a test's own deliberate budget
+/// from an unnamed hazard — but never an `fn`: a carrier is production code
+/// that takes a deadline to the ambient clock, and the #2169 reach through the
+/// test-local `Rig::start_with` helper is exactly what a marker must not
+/// resurrect inside test code.
 fn harvest_marked(
     file: &SourceFile,
     skeleton: &str,
@@ -321,7 +336,7 @@ fn harvest_marked(
             ("fn", Registration::Carrier),
         ] {
             if let Some(name) = defined_name(line_text, keyword) {
-                if !file.in_test_code(offset) {
+                if !file.in_test_code(offset) || registration == Registration::Constant {
                     registry.insert(name, registration);
                 }
                 return;
@@ -693,6 +708,11 @@ fn carrier_candidates(skeleton: &str, registry: &Registry) -> Vec<usize> {
 
 /// Scans `files` (workspace-relative path to text).
 fn scan_files(files: &BTreeMap<String, String>) -> Scan {
+    scan_with_registry(files).0
+}
+
+/// Scans `files`, also returning the harvested registry.
+fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
     let classified = classify(files);
     let mut malformed = Vec::new();
     let registry = harvest(files, &classified, &mut malformed);
@@ -739,7 +759,7 @@ fn scan_files(files: &BTreeMap<String, String>) -> Scan {
             }
         }
     }
-    scan
+    (scan, registry)
 }
 
 /// Counted occurrences per file.
@@ -807,24 +827,32 @@ fn baseline_file() -> std::path::PathBuf {
     pohunek_test_support::workspace_root().join(BASELINE_PATH)
 }
 
-fn scan_workspace() -> Scan {
+fn scan_workspace() -> (Scan, Registry) {
     let files = read_sources(&pohunek_test_support::workspace_root())
         .unwrap_or_else(|e| panic!("read workspace sources: {e}"));
-    scan_files(&files)
+    scan_with_registry(&files)
 }
 
 #[test]
 fn test_code_stays_within_the_production_deadline_baseline() {
     let text =
         fs::read_to_string(baseline_file()).unwrap_or_else(|e| panic!("read {BASELINE_PATH}: {e}"));
-    let failures = evaluate(&scan_workspace(), &parse_baseline(&text));
+    let (scan, registry) = scan_workspace();
+    // The carrier rule must be exercised on the real tree, not only on the
+    // fixtures below: the workspace registry holds the marked production
+    // carrier that #2111 reached `VERSION_PROBE_TIMEOUT` through.
+    assert!(
+        registry.registers("validate_definition_launch", Registration::Carrier),
+        "the workspace registry holds no marked real carrier"
+    );
+    let failures = evaluate(&scan, &parse_baseline(&text));
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
 #[test]
 #[ignore = "rewrites the committed baseline; run it after removing deadline reaches"]
 fn regenerate_production_deadline_baseline() {
-    let current = counts(&scan_workspace());
+    let current = counts(&scan_workspace().0);
     if let Ok(text) = fs::read_to_string(baseline_file()) {
         let committed = parse_baseline(&text);
         let raised: Vec<_> = current
@@ -1032,6 +1060,92 @@ fn a_marked_alias_without_a_budget_name_is_registered() {
                     let config = Config { stop_grace: SESSION_DEFAULT };\n\
                 }\n";
     assert_eq!(lines(&scan_one(DEMO, text)), [(6, Kind::BudgetField)]);
+}
+
+#[test]
+fn a_marked_test_defined_constant_enters_the_registry_and_an_unmarked_one_does_not() {
+    let unmarked = "#[test]\n\
+                    fn f() {\n\
+                        const TEST_WINDOW: Duration = Duration::from_secs(30);\n\
+                        tokio::time::timeout(TEST_WINDOW, fut).await;\n\
+                    }\n";
+    // A test's own budget stays outside the registry until it opts in: the
+    // harvest cannot tell a deliberate budget from an unnamed hazard.
+    assert!(scan_one(DEMO, unmarked).counted.is_empty());
+    let (_, registry) =
+        scan_with_registry(&BTreeMap::from([(DEMO.to_owned(), unmarked.to_owned())]));
+    assert!(!registry.registers("TEST_WINDOW", Registration::Constant));
+
+    // The marker is the opt-in: the timer use becomes a counted finding.
+    let marked = "#[test]\n\
+                  fn f() {\n\
+                      // production-deadline: #495 the record-only window this scenario arms\n\
+                      const TEST_WINDOW: Duration = Duration::from_secs(30);\n\
+                      tokio::time::timeout(TEST_WINDOW, fut).await;\n\
+                  }\n";
+    assert_eq!(lines(&scan_one(DEMO, marked)), [(5, Kind::TimeoutArgument)]);
+}
+
+#[test]
+fn a_marker_on_a_test_defined_fn_never_registers_a_carrier() {
+    let text = "#[test]\n\
+                fn f() {\n\
+                    // production-deadline: #2169 a test-local helper is never a carrier\n\
+                    fn start_with() {}\n\
+                    start_with();\n\
+                }\n";
+    let (scan, registry) =
+        scan_with_registry(&BTreeMap::from([(DEMO.to_owned(), text.to_owned())]));
+    assert!(
+        !registry.registers("start_with", Registration::Carrier),
+        "{scan:?}"
+    );
+    assert!(scan.counted.is_empty(), "{scan:?}");
+}
+
+/// The real named-constant timer shape the module doc cites: the record-only
+/// window of the P2.3 scenario in `crates/cli/tests/claude_package.rs`, armed
+/// in a `tokio::time::timeout` first argument. The assertions read the real
+/// file, not a fixture, so the ratchet provably flags the shape the docs name.
+#[test]
+fn the_real_claude_package_record_window_is_registered_and_flagged() {
+    let path = "crates/cli/tests/claude_package.rs";
+    let text = fs::read_to_string(pohunek_test_support::workspace_root().join(path))
+        .unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let (_, registry) = scan_with_registry(&BTreeMap::from([(path.to_owned(), text.clone())]));
+    assert!(
+        registry.registers("RECORD_WINDOW", Registration::Constant),
+        "the real record-only window is not in the registry"
+    );
+    // As committed, the sanctioned `timing-allowed` escape absorbs the flag.
+    let committed = scan_one(path, &text);
+    assert!(committed.counted.is_empty(), "{committed:?}");
+    // Without the escape the flag is real: exactly one counted occurrence,
+    // on the `RECORD_WINDOW,` timer-argument line.
+    let without_escape: String = text
+        .lines()
+        .filter(|line| !line.contains(&format!("// {ALLOWED_MARKER}:")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line = without_escape
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.trim() == "RECORD_WINDOW,")
+        .map_or(0, |(index, _)| index + 1);
+    assert!(line > 0, "the real RECORD_WINDOW timer argument vanished");
+    let scan = scan_one(path, &without_escape);
+    assert_eq!(
+        lines(&scan),
+        [(line, Kind::TimeoutArgument)],
+        "the real timeout(RECORD_WINDOW, ..) shape is not flagged"
+    );
+    let failures = evaluate(&scan, &BTreeMap::new());
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("timeout() argument"),
+        "{}",
+        failures[0]
+    );
 }
 
 #[test]

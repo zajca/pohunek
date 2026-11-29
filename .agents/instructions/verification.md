@@ -641,6 +641,10 @@ each per file against its own baseline that may only go down:
   assignment, `const`/`static` or `let` binding — or a registered carrier in
   call position — in test code, outside a `start_paused = true` test item.
   A test that only reads a constant is not a finding.
+  A marker inside test code still registers the `const`/`static` it names (a
+  marked test-defined budget opts itself into the registry) but never a `fn`:
+  carriers are production-only, so the test-local `Rig::start_with` helper
+  behind #2169 is not a carrier.
   `crates/test-support` constants are test infrastructure and never
   registered.
 
