@@ -3784,7 +3784,8 @@ fn stat_mode(stat: &Stat) -> u32 {
 
 #[cfg(target_os = "linux")]
 fn stat_links(stat: &Stat) -> u64 {
-    stat.st_nlink
+    // nlink_t is u64 on x86_64 but u32 on aarch64 glibc; convert portably.
+    stat.st_nlink.into()
 }
 
 #[cfg(not(target_os = "linux"))]
