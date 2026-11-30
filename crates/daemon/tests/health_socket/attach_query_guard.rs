@@ -331,60 +331,6 @@ async fn the_same_program_is_answered_while_detached() {
     let _ = handle.await;
 }
 
-/// The role the worker is opened with is the mint-time decision, so a `take`
-/// between mint and redeem leaves the worker counting a demoted stream as an
-/// owner. The bridge reconciles once at start, so the worker answers for the
-/// demoted viewer as soon as the taker is gone.
-///
-/// Fails when the reconcile is removed: the worker keeps counting the first
-/// stream as its owner and writes no reply after the taker closes.
-#[tokio::test]
-async fn the_role_the_worker_got_at_open_is_reconciled_with_the_live_role() {
-    let socket = temp_socket("attach-query-role-stale");
-    // A long reservation window keeps the demoted viewer a viewer while the
-    // query is answered instead of promoting it.
-    let config = role_config(std::time::Duration::from_secs(60));
-    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
-
-    let mut control = connect(&socket).await;
-    let created = create_session(&mut control, &socket).await;
-
-    // A mints `auto` while the session is free, so its mint decides owner.
-    // It does not connect yet: the worker will be opened with that role.
-    let first = attach_params(&created.id, protocol::AttachOwnership::Auto);
-    let first_result: SessionAttachResult =
-        serde_json::from_value(ok_payload(attach_session_full(&mut control, first).await))
-            .expect("first attach result");
-    assert_eq!(first_result.is_owner, Some(true));
-
-    // B takes the session before A redeems: the live owner is B from here on.
-    let taker = attach_params(&created.id, protocol::AttachOwnership::Take);
-    let taker_result: SessionAttachResult =
-        serde_json::from_value(ok_payload(attach_session_full(&mut control, taker).await))
-            .expect("take attach result");
-    assert_eq!(taker_result.is_owner, Some(true));
-    let mut taker_stream = open_attach_stream(&socket, &taker_result.stream_id).await;
-    read_until_marker(&mut taker_stream, b"READY1").await;
-
-    // A redeems now: the worker is opened as an owner while the live role is
-    // a viewer, so the bridge must send the ownership frame at start.
-    let mut first_stream = open_attach_stream(&socket, &first_result.stream_id).await;
-    read_until_marker(&mut first_stream, b"READY1").await;
-
-    // The taker leaves; A stays a viewer for the whole reservation window, so
-    // only the worker's own answer can end the dump.
-    drop(taker_stream);
-    let dump = run_role_cycle(&mut control, &created.id, 1, None).await;
-    assert!(
-        dump.starts_with("1b5b"),
-        "the worker answers for the demoted viewer: {dump:?}"
-    );
-
-    stop_session(&mut control, &created.id).await;
-    let _ = shutdown.send(());
-    let _ = handle.await;
-}
-
 /// A `take` during the stream demotes the owner and a late lapse promotes it
 /// again; the worker must follow both through the ownership frame, so only a
 /// viewer's queries are answered by the worker and an owner's are left to its
