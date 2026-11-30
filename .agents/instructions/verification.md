@@ -645,18 +645,27 @@ each per file against its own baseline that may only go down:
   finding at all when it hands an injected clock), or a registered carrier in
   call position —
   plus every call in test code of a test-local `fn` whose own body holds such
-  a finding (the #2169 `Rig::start_with` reach, chains included; the call
-  inherits the helper's clock — only an all-tokio-timer helper body is
-  virtualized by the caller's `start_paused`). A `start_paused = true` test
+  a finding (chains included; the call inherits the helper's clock — only an
+  all-tokio-timer helper body is virtualized by the caller's
+  `start_paused`). Names and calls resolve to what the file itself defines:
+  a name the file defines itself (a `const`/`static`/`fn` anywhere in it)
+  shadows the cross-file registry unless that same file registers it, an
+  associated `fn` counts only through its own impl block (`Fixture::new`
+  never makes `Vec::new`/`Command::new` count), and a method call `.name(`
+  only when the file defines or imports no other item of that name. A
+  `start_paused = true` test
   item exempts tokio timers and such deadline arguments, but never a carrier
   (the real carrier runs on the std clock) and never `thread::sleep`. A test that
   only reads a constant is not a finding.
   A marker inside test code still registers the `const`/`static` it names (a
   marked test-defined budget opts itself into the registry) but never a `fn`:
-  carriers are production-only. Not flagged: the indirect RPC reach of #2111
-  (`session.new` over a socket whose handler reaches the carrier) — that
-  needs cross-RPC reachability analysis and is filed as a design question on
-  #2181; the direct carrier calls are flagged.
+  carriers are production-only. Not flagged, as known gaps filed as design
+  questions on #2181 (syn/rust-analyzer resolution or an opt-in carrier
+  marker): the indirect RPC reach of #2111 (`session.new` over a socket whose
+  handler reaches the carrier) and the #2169 default-config reach (a deadline
+  coming in through `..T::default()`, where the test file names no registered
+  constant); the direct carrier calls a test makes are pre-existing calls,
+  and they are flagged.
   `crates/test-support` constants are test infrastructure and never
   registered.
 

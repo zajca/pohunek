@@ -6,8 +6,7 @@ registry holds the budget-named `Duration`/`_ms` constants of `crates/*/src`
 below the hang guard (harvested automatically, never `crates/test-support`)
 plus every item a `// production-deadline: #<issue> <reason>` comment marks: a
 constant the harvest cannot see, or a carrier `fn` that takes a marked
-deadline to the ambient clock, so a test that calls the carrier runs it (#2111's
-unit tests call the marked real carrier `validate_definition_launch`). A valid
+deadline to the ambient clock, so a test that calls the carrier runs it. A valid
 marker that names no item (a doc comment or an attribute line in between) is
 itself a failure, like a malformed one. A finding is a registered constant in a
 `tokio::time::timeout` first argument, in a `sleep(..)`/`sleep_until(..)`
@@ -37,18 +36,29 @@ test-defined budget stays outside the registry: the test chose that budget,
 and marking it is the deliberate step that puts its timer and budget uses
 under the ratchet.
 
-What the ratchet flags and what it does not, per the two #2181 shapes. The
-#2169 shape is flagged: the deadline went through the test-local
-`Rig::start_with` helper of `crates/daemon/tests/health_socket/project_candidates.rs`,
-so the ratchet treats a test-local `fn` whose body arms a real-clock deadline
-as a helper and flags its callers (the fixture mirrors `Rig::start` ->
-`Rig::start_with` -> the armed deadline, and its fixed version, which bounds
-the scan with `HANG_GUARD`, passes). The #2111 shape is flagged where the test
-calls the carrier by name (the `validate_definition_launch` call sites) and
+Names and calls resolve to what the file itself defines, so a lexical scan
+does not count a namesake: a name the file defines itself (a `const`/`static`/`fn`
+anywhere in it) shadows the cross-file registry unless that same file
+registers the name (its own marker, or its own production harvest) — the local
+`SWEEP_GRACE` of `crates/daemon/tests/systemd_durable_worker.rs` is not the
+`SWEEP_GRACE` of `crates/cli/src/service/settings.rs`. A call resolves to the
+defining item: an associated `fn` counts only through its own impl block
+(`Fixture::new` never makes `Vec::new`/`Command::new` count), and a method
+call `.name(` only when the file defines or imports no other item of that name.
+
+What the ratchet flags and what it does not, per the two #2181 shapes. A
+test-local `fn` whose body arms a real-clock deadline is a helper and its
+callers are flagged (chains included, the call inheriting the helper's clock;
+the `Rig::start` -> `Rig::start_with` fixture mirrors the chain of
+`crates/daemon/tests/health_socket/project_candidates.rs`). The #2111 direct
+shape is flagged where a test calls the marked carrier by name (the
+`validate_definition_launch` call sites — pre-existing calls, not #2111's) and
 where it hands the constant to a budget-named parameter of a same-file `fn`.
-Not flagged: the indirect RPC reach of #2111, where `package_methods.rs` sends
-`session.new` over a real socket and the daemon's handler reaches the carrier —
-the test file names neither the carrier nor the constant, and flagging that
-needs cross-RPC reachability analysis (wire method constant -> handler ->
-carrier), which a lexical scan does not have; it is filed as a design question
-on #2181.
+Not flagged, as known gaps filed as design questions on #2181: the #2169
+shape, where the deadline reaches the test through a `Default` config
+(`..SessionRegistryConfig::default()` -> `CandidateConfig::default()` ->
+`DEFAULT_DEADLINE`, the real pre-fix `Rig::start_with`) and the test file names
+no registered constant — no lexical rule follows the `..T::default()` reach —
+and the indirect RPC reach of #2111, where `package_methods.rs` sends
+`session.new` over a real socket and the daemon's handler reaches the carrier.
+Flagging either needs syn/rust-analyzer resolution or an opt-in carrier marker.

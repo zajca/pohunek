@@ -26,14 +26,12 @@
 //!   failure. The marker extends the registry to constants the harvest
 //!   cannot see (an alias, a computed value, a name without a budget word)
 //!   and to *carriers*: production functions that take a marked deadline to
-//!   the ambient clock, so a test that calls one runs it (#2111's unit tests
-//!   call the marked real carrier `validate_definition_launch`). Inside test
+//!   the ambient clock, so a test that calls one runs it. Inside test
 //!   code the marker still registers the `const`/`static` it names — that is
 //!   how the named-constant timer shape enters the registry, because a
 //!   test-defined budget such as the record-only `RECORD_WINDOW` of
 //!   `crates/cli/tests/claude_package.rs` is invisible to a production-only
-//!   harvest — but it never registers an `fn`: the #2169 reach ran through
-//!   the test-local `Rig::start_with` helper, and a carrier must be
+//!   harvest — but it never registers an `fn`: a carrier must be
 //!   production code.
 //! - **Findings:** in test code (as classified by `xtask::test_code`), an
 //!   occurrence of a registered constant name that is
@@ -53,10 +51,20 @@
 //!   name followed by `(`, not a definition).
 //! - **Test-local helpers:** a `fn` whose body already holds a finding arms a
 //!   real-clock deadline, so every call of that helper in test code of the
-//!   same file is a finding too, chains included — the #2169 fixture mirrors
-//!   `Rig::start` -> `Rig::start_with` -> the armed deadline. The call inherits
-//!   the helper's clock: only when every finding in the helper's body is a
-//!   tokio timer may a paused clock in the caller virtualize it.
+//!   same file is a finding too, chains included (`Rig::start` ->
+//!   `Rig::start_with` -> the armed deadline). The call inherits the helper's
+//!   clock: only when every finding in the helper's body is a tokio timer may
+//!   a paused clock in the caller virtualize it.
+//!
+//! Names and calls resolve to what the file itself defines. A name the file
+//! defines itself (a `const`/`static`/`fn` anywhere in it) shadows the
+//! cross-file registry unless that same file registers the name — its own
+//! `production-deadline` marker, or its own production harvest — so a local
+//! `SWEEP_GRACE` is not the `SWEEP_GRACE` of `crates/cli/src/service/settings.rs`.
+//! A call resolves to the defining item: an associated `fn` counts only
+//! through its own impl block (`Fixture::new` never makes `Vec::new` or
+//! `Command::new` count), and a method call `.name(` only when the file
+//! defines or imports no other item of that name.
 //!
 //! Not counted: a tokio timer (a `timeout(..)` first argument or a
 //! `tokio::time::sleep(..)` argument) is exempted by a test item declared
@@ -76,13 +84,20 @@
 //! registry: the test chose that budget, and marking it is the deliberate
 //! step that puts its timer and budget uses under the ratchet.
 //!
-//! Not flagged, on purpose: the indirect RPC reach of #2111, where a test
+//! Not flagged, on purpose: two contract shapes a lexical scan cannot see.
+//! The #2169 shape — a deadline reached through a `Default` config
+//! (`..SessionRegistryConfig::default()` -> `CandidateConfig::default()` ->
+//! `DEFAULT_DEADLINE`, the real pre-fix `Rig::start_with` of
+//! `crates/daemon/tests/health_socket/project_candidates.rs`) — names no
+//! registered constant in the test file, and no lexical rule follows the
+//! `..T::default()` reach. The indirect RPC reach of #2111, where a test
 //! sends `session.new` over a real socket and the daemon's handler reaches
 //! the carrier — the test file names neither the carrier nor the constant,
 //! and flagging that shape needs cross-RPC reachability analysis (wire method
-//! constant -> handler -> carrier), which a lexical scan does not have. It is
-//! filed as a design question on #2181; the direct carrier calls a test makes
-//! are flagged.
+//! constant -> handler -> carrier). Both are known gaps filed as design
+//! questions on #2181 (syn/rust-analyzer resolution, or an opt-in carrier
+//! marker). The direct carrier calls a test makes are pre-existing calls,
+//! and they are flagged.
 //!
 //! Counts are compared with `production_deadline_baseline.txt` next to this
 //! file (one `path count` pair per line). A file whose count rises above its
@@ -161,6 +176,10 @@ enum Registration {
 #[derive(Debug, Default)]
 struct Registry {
     names: BTreeMap<String, BTreeSet<Registration>>,
+    /// The files each name was registered from (a marker, or the production
+    /// harvest of that file). A file that defines a name itself shadows every
+    /// *other* file's registration of it.
+    from: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Registry {
@@ -170,7 +189,14 @@ impl Registry {
             .is_some_and(|kinds| kinds.contains(&registration))
     }
 
-    fn insert(&mut self, name: &str, registration: Registration) {
+    /// Whether `path` itself registered `name`.
+    fn registered_in(&self, name: &str, path: &str) -> bool {
+        self.from
+            .get(name)
+            .is_some_and(|files| files.contains(path))
+    }
+
+    fn insert(&mut self, name: &str, registration: Registration, path: &str) {
         if name.is_empty() {
             return;
         }
@@ -178,6 +204,10 @@ impl Registry {
             .entry(name.to_owned())
             .or_default()
             .insert(registration);
+        self.from
+            .entry(name.to_owned())
+            .or_default()
+            .insert(path.to_owned());
     }
 }
 
@@ -352,9 +382,7 @@ fn defined_name<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
 /// registers the `const`/`static` — a test-defined budget opts itself into the
 /// registry, because the harvest cannot tell a test's own deliberate budget
 /// from an unnamed hazard — but never an `fn`: a carrier is production code
-/// that takes a deadline to the ambient clock, and the #2169 reach through the
-/// test-local `Rig::start_with` helper is exactly what a marker must not
-/// resurrect inside test code.
+/// that takes a deadline to the ambient clock.
 ///
 /// Returns whether the marker names an item at all; a valid marker that names
 /// none (a doc comment or an attribute line in between) is reported as a
@@ -364,6 +392,7 @@ fn harvest_marked(
     skeleton: &str,
     line: usize,
     starts: &[usize],
+    path: &str,
     registry: &mut Registry,
 ) -> bool {
     for target in [line, line + 1] {
@@ -384,7 +413,7 @@ fn harvest_marked(
         ] {
             if let Some(name) = defined_name(line_text, keyword) {
                 if !file.in_test_code(offset) || registration == Registration::Constant {
-                    registry.insert(name, registration);
+                    registry.insert(name, registration, path);
                 }
                 return true;
             }
@@ -419,21 +448,21 @@ fn harvest(
         let skeleton = &file.views().skeleton;
         let starts = line_starts(skeleton);
         for line in valid {
-            if !harvest_marked(file, skeleton, line, &starts, &mut registry) {
+            if !harvest_marked(file, skeleton, line, &starts, path, &mut registry) {
                 unregistered.push(UnregisteredMarker {
                     path: path.clone(),
                     line,
                 });
             }
         }
-        harvest_constants(file, &mut registry);
+        harvest_constants(file, path, &mut registry);
     }
     registry
 }
 
 /// Registers every production `const`/`static` whose name contains a budget
 /// word and whose value is a literal below the hang guard.
-fn harvest_constants(file: &SourceFile, registry: &mut Registry) {
+fn harvest_constants(file: &SourceFile, path: &str, registry: &mut Registry) {
     let skeleton = &file.views().skeleton;
     let bytes = skeleton.as_bytes();
     for keyword in ["const", "static"] {
@@ -481,7 +510,7 @@ fn harvest_constants(file: &SourceFile, registry: &mut Registry) {
                 || (is_int && is_millisecond_name(name))
                     && int_product(value).is_some_and(|ms| 0 < ms && ms < HANG_GUARD.as_millis())
             {
-                registry.insert(name, Registration::Constant);
+                registry.insert(name, Registration::Constant, path);
             }
         }
     }
@@ -525,6 +554,133 @@ fn registered_occurrences<'a>(skeleton: &'a str, registry: &'a Registry) -> Vec<
     found.sort_by_key(|&(offset, _)| offset);
     found.dedup_by_key(|entry| entry.0);
     found
+}
+
+/// Every name the `const`/`static`/`fn` definitions of `skeleton` declare
+/// themselves (`keywords` picks which), so a file can tell its own items from
+/// the cross-file registry. A `'static` lifetime is not a definition.
+fn defined_names<'a>(skeleton: &'a str, keywords: &[&str]) -> BTreeSet<&'a str> {
+    let bytes = skeleton.as_bytes();
+    let mut names = BTreeSet::new();
+    for keyword in keywords {
+        for (at, _) in skeleton.match_indices(keyword) {
+            let end = at + keyword.len();
+            if !starts_word(bytes, at) || bytes.get(end).copied().is_some_and(is_ident) {
+                continue;
+            }
+            if *keyword == "static" && at > 0 && bytes[at - 1] == b'\'' {
+                continue; // a `'static` lifetime
+            }
+            let mut name_start = skip_whitespace(bytes, end);
+            if *keyword != "fn" && skeleton[name_start..].starts_with("mut ") {
+                name_start = skip_whitespace(bytes, name_start + "mut ".len());
+            }
+            let name_end = end_of_ident(bytes, name_start);
+            let name = &skeleton[name_start..name_end];
+            if !name.is_empty() && name != "fn" && name != *keyword {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
+/// Brace depth before each byte of `skeleton` (one extra entry at the end).
+fn brace_depths(skeleton: &str) -> Vec<usize> {
+    let bytes = skeleton.as_bytes();
+    let mut depths = Vec::with_capacity(bytes.len() + 1);
+    let mut depth = 0_usize;
+    for &byte in bytes {
+        depths.push(depth);
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depths.push(depth);
+    depths
+}
+
+/// The self type of an `impl` header: its last identifier once the `<..>`
+/// generic groups are skipped (`impl<T> Trait<T> for Foo<T>` -> `Foo`).
+fn impl_self_type(header: &str) -> &str {
+    let bytes = header.as_bytes();
+    let mut angle = 0_usize;
+    let mut last: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            _ if angle == 0 && is_ident(bytes[i]) => {
+                let start = i;
+                let end = end_of_ident(bytes, i);
+                last = Some((start, end));
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    last.map_or("", |(start, end)| &header[start..end])
+}
+
+/// The `impl` blocks of `skeleton`: (open brace, close brace, self type name).
+/// The self type is the last identifier of the header once its generic groups
+/// are stripped (`impl<T> Trait<T> for Foo<T>` -> `Foo`).
+fn impl_blocks(skeleton: &str) -> Vec<(usize, usize, &str)> {
+    let bytes = skeleton.as_bytes();
+    let mut found = Vec::new();
+    for (at, _) in skeleton.match_indices("impl") {
+        if !starts_word(bytes, at) || bytes.get(at + 4).copied().is_some_and(is_ident) {
+            continue;
+        }
+        let header_start = skip_whitespace(bytes, at + 4);
+        let mut i = header_start;
+        let mut angle = 0_usize;
+        let open = loop {
+            match bytes.get(i) {
+                Some(b'<') => angle += 1,
+                Some(b'>') => angle = angle.saturating_sub(1),
+                Some(b'{') if angle == 0 => break i,
+                None => break usize::MAX,
+                _ => {}
+            }
+            i += 1;
+        };
+        if open == usize::MAX {
+            continue;
+        }
+        let self_type = impl_self_type(&skeleton[header_start..open])
+            .rsplit("::")
+            .next()
+            .unwrap_or("");
+        if self_type.is_empty() {
+            continue;
+        }
+        found.push((open, matching_close(bytes, open), self_type));
+    }
+    found
+}
+
+/// Identifiers the `use ..;` statements of `skeleton` bring into scope,
+/// over-approximated to every word of the statement.
+fn imported_names(skeleton: &str) -> BTreeSet<&str> {
+    let bytes = skeleton.as_bytes();
+    let mut names = BTreeSet::new();
+    for (at, _) in skeleton.match_indices("use ") {
+        if !starts_word(bytes, at) {
+            continue;
+        }
+        let end = skeleton[at..].find(';').map_or(skeleton.len(), |n| at + n);
+        for word in skeleton[at..end].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if !word.is_empty() && word != "use" && word != "pub" {
+                names.insert(word);
+            }
+        }
+    }
+    names
 }
 
 /// Whether `time::timeout` is imported by a bare `use .. timeout ..` statement.
@@ -725,49 +881,45 @@ fn budget_rhs_candidates(
 
 /// Offsets of registered carrier names in call position: the name followed by
 /// `(`, not a definition (`fn name(`).
-fn carrier_candidates(skeleton: &str, registry: &Registry) -> Vec<usize> {
+fn carrier_candidates(
+    skeleton: &str,
+    occurrences: &[(usize, &str)],
+    registry: &Registry,
+) -> Vec<usize> {
     let bytes = skeleton.as_bytes();
     let mut found = Vec::new();
-    for (open, &byte) in bytes.iter().enumerate() {
-        if byte != b'(' {
-            continue;
-        }
-        let mut name_end = open;
-        while name_end > 0 && bytes[name_end - 1].is_ascii_whitespace() {
-            name_end -= 1;
-        }
-        let mut name_start = name_end;
-        while name_start > 0 && is_ident(bytes[name_start - 1]) {
-            name_start -= 1;
-        }
-        if name_start == name_end {
-            continue;
-        }
-        let name = &skeleton[name_start..name_end];
+    for &(at, name) in occurrences {
         if !registry.registers(name, Registration::Carrier) {
             continue;
         }
-        let mut word_start = name_start;
+        let open = skip_whitespace(bytes, end_of_ident(bytes, at));
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let mut word_start = at;
         while word_start > 0 && bytes[word_start - 1].is_ascii_whitespace() {
             word_start -= 1;
         }
         if ident_before(bytes, word_start) == "fn" {
             continue;
         }
-        found.push(name_start);
+        found.push(at);
     }
     found.sort_unstable();
     found.dedup();
     found
 }
 
-/// A `fn` definition of a file: its name, its parameter names and the byte
-/// span of its body.
+/// A `fn` definition of a file: its name, its parameter names, the byte span
+/// of its body and the self type of the `impl` block that defines it (`None`
+/// for a free `fn`).
 struct FnDef<'a> {
     name: &'a str,
     params: Vec<&'a str>,
     /// Span of the body braces; `(0, 0)` when the item declares no body.
     body: (usize, usize),
+    /// Self type of the directly enclosing `impl` block, if any.
+    impl_type: Option<&'a str>,
 }
 
 /// The name a parameter declares (`timeout: Duration` -> `timeout`), empty
@@ -783,8 +935,14 @@ fn param_name(param: &str) -> &str {
 }
 
 /// Every `fn` definition in `skeleton` — functions and methods of any
-/// visibility — with parameter names and the byte span of the body.
-fn fn_definitions(skeleton: &str) -> Vec<FnDef<'_>> {
+/// visibility — with parameter names, the byte span of the body and the self
+/// type of the directly enclosing `impl` block (a `fn` at the impl body's top
+/// level). `impls` and `depths` come from [`impl_blocks`] and [`brace_depths`].
+fn fn_definitions<'a>(
+    skeleton: &'a str,
+    impls: &[(usize, usize, &'a str)],
+    depths: &[usize],
+) -> Vec<FnDef<'a>> {
     let bytes = skeleton.as_bytes();
     let mut found = Vec::new();
     for (at, _) in skeleton.match_indices("fn") {
@@ -845,21 +1003,36 @@ fn fn_definitions(skeleton: &str) -> Vec<FnDef<'_>> {
             }
             i += 1;
         };
-        found.push(FnDef { name, params, body });
+        // The fn belongs to an impl only when it sits at that impl body's top
+        // level; a fn nested inside another fn is a free item.
+        let impl_type = impls
+            .iter()
+            .rev()
+            .find(|(open, close, _)| *open < at && at < *close && depths[at] == depths[*open] + 1)
+            .map(|(_, _, self_type)| *self_type);
+        found.push(FnDef {
+            name,
+            params,
+            body,
+            impl_type,
+        });
     }
     found
 }
 
-/// A call of a plain or associated function in `skeleton`: the callee name,
-/// the offset of the name and the offset of the opening parenthesis.
-/// Definitions (`fn name(`) and method calls (`x.name(`) are not included.
+/// A call in `skeleton`: the callee name, the offset of the name and the
+/// offset of the opening parenthesis, plus how the callee is qualified —
+/// `Qual::name(` carries the qualifier, `x.name(` is a method call.
+/// Definitions (`fn name(`) are not included.
 struct Call<'a> {
     name: &'a str,
     name_start: usize,
     open: usize,
+    qualifier: Option<&'a str>,
+    method: bool,
 }
 
-/// Every such call site of `skeleton`.
+/// Every call site of `skeleton`.
 fn calls(skeleton: &str) -> Vec<Call<'_>> {
     let bytes = skeleton.as_bytes();
     let mut found = Vec::new();
@@ -885,26 +1058,93 @@ fn calls(skeleton: &str) -> Vec<Call<'_>> {
         if ident_before(bytes, before) == "fn" {
             continue; // a definition
         }
-        if before > 0 && bytes[before - 1] == b'.' {
-            continue; // a method call
-        }
+        let method = before > 0 && bytes[before - 1] == b'.';
+        let qualifier = if !method && before >= 2 && &bytes[before - 2..before] == b"::" {
+            let qualifier = ident_before(bytes, before - 2);
+            (!qualifier.is_empty()).then_some(qualifier)
+        } else {
+            None
+        };
         found.push(Call {
             name: &skeleton[name_start..name_end],
             name_start,
             open,
+            qualifier,
+            method,
         });
     }
     found
 }
 
+/// Resolves a call to the index of the `FnDef` it names, when that is
+/// unambiguous: a bare `name(` or a `crate::`/`super::`/`self::` path call
+/// resolves to the one free `fn` of that name; `Qual::name(` resolves to the
+/// one associated `fn` of the impl block of `Qual` (`Self` at the call site's
+/// own impl); a method call `x.name(` resolves only when the file defines or
+/// imports no other item of that name.
+fn resolve_call<'a>(
+    call: &Call<'a>,
+    fns: &[FnDef<'a>],
+    impls: &[(usize, usize, &'a str)],
+    imported: &BTreeSet<&str>,
+    const_static: &BTreeSet<&str>,
+) -> Option<usize> {
+    let impl_at = |offset: usize| {
+        impls
+            .iter()
+            .rev()
+            .find(|(open, close, _)| *open < offset && offset < *close)
+            .map(|(_, _, self_type)| *self_type)
+    };
+    let free = |fns: &[FnDef<'a>]| -> Vec<usize> {
+        (0..fns.len())
+            .filter(|&i| fns[i].name == call.name && fns[i].impl_type.is_none())
+            .collect()
+    };
+    match (call.qualifier, call.method) {
+        (None, false) | (Some("crate" | "super" | "self"), false) => {
+            let free = free(fns);
+            (free.len() == 1).then(|| free[0])
+        }
+        (Some(qualifier), false) => {
+            let self_type = if qualifier == "Self" {
+                impl_at(call.name_start)?
+            } else {
+                qualifier
+            };
+            let assoc: Vec<usize> = (0..fns.len())
+                .filter(|&i| fns[i].name == call.name && fns[i].impl_type == Some(self_type))
+                .collect();
+            (assoc.len() == 1).then(|| assoc[0])
+        }
+        (None, true) => {
+            let assoc: Vec<usize> = (0..fns.len())
+                .filter(|&i| fns[i].name == call.name && fns[i].impl_type.is_some())
+                .collect();
+            let types: BTreeSet<&str> = assoc.iter().filter_map(|&i| fns[i].impl_type).collect();
+            (assoc.len() == 1
+                && types.len() == 1
+                && !fns
+                    .iter()
+                    .any(|def| def.name == call.name && def.impl_type.is_none())
+                && !const_static.contains(call.name)
+                && !imported.contains(call.name))
+            .then(|| assoc[0])
+        }
+        (Some(_), true) => None,
+    }
+}
+
 /// The candidates that do not depend on the flagged helpers: timer, sleep,
-/// budget, carrier and deadline-argument positions.
+/// budget, carrier and deadline-argument positions. `resolved[i]` is the
+/// `FnDef` index call `call_list[i]` resolves to, when unambiguous.
 fn base_candidates(
     skeleton: &str,
     occurrences: &[(usize, &str)],
     registry: &Registry,
     fns: &[FnDef<'_>],
     call_list: &[Call<'_>],
+    resolved: &[Option<usize>],
 ) -> Vec<(usize, Kind, bool)> {
     let bytes = skeleton.as_bytes();
     let mut candidates: Vec<(usize, Kind, bool)> =
@@ -926,7 +1166,7 @@ fn base_candidates(
     // tokio clock does not virtualize, so it is never exempted by
     // `start_paused` — treated like `thread::sleep`.
     candidates.extend(
-        carrier_candidates(skeleton, registry)
+        carrier_candidates(skeleton, occurrences, registry)
             .into_iter()
             .map(|at| (at, Kind::DeadlineCarrier, false)),
     );
@@ -935,10 +1175,11 @@ fn base_candidates(
     // `capabilities.rs:1576` shape. Virtualized like a tokio timer unless the
     // call also hands the callee's clock parameter the ambient `Instant::now`
     // — then the deadline runs on the real clock and is never virtualized.
-    for call in call_list {
-        let Some(def) = fns.iter().find(|def| def.name == call.name) else {
+    for (call, def_index) in call_list.iter().zip(resolved) {
+        let Some(def_index) = def_index else {
             continue;
         };
+        let def = &fns[*def_index];
         let close = matching_close(bytes, call.open);
         let body = &skeleton[call.open + 1..close];
         let arguments = top_level_arguments(body);
@@ -1001,10 +1242,32 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
         let text = &files[path];
         let (valid_allowed, _) = markers(file, text, ALLOWED_MARKER);
         let skeleton = &file.views().skeleton;
-        let occurrences = registered_occurrences(skeleton, &registry);
-        let fns = fn_definitions(skeleton);
+        // A name the file defines itself shadows the cross-file registry
+        // unless this same file registered it (its own marker or its own
+        // production harvest).
+        let local = defined_names(skeleton, &["const", "static", "fn"]);
+        let occurrences: Vec<(usize, &str)> = registered_occurrences(skeleton, &registry)
+            .into_iter()
+            .filter(|&(_, name)| !local.contains(name) || registry.registered_in(name, path))
+            .collect();
+        let depths = brace_depths(skeleton);
+        let impls = impl_blocks(skeleton);
+        let fns = fn_definitions(skeleton, &impls, &depths);
         let call_list = calls(skeleton);
-        let base = base_candidates(skeleton, &occurrences, &registry, &fns, &call_list);
+        let imported = imported_names(skeleton);
+        let const_static = defined_names(skeleton, &["const", "static"]);
+        let resolved: Vec<Option<usize>> = call_list
+            .iter()
+            .map(|call| resolve_call(call, &fns, &impls, &imported, &const_static))
+            .collect();
+        let base = base_candidates(
+            skeleton,
+            &occurrences,
+            &registry,
+            &fns,
+            &call_list,
+            &resolved,
+        );
         // A `fn` whose body already holds a finding arms a real-clock
         // deadline, so its calls in test code are findings too. Iterate to a
         // fixed point so chains (`Rig::start` -> `Rig::start_with`) propagate.
@@ -1013,12 +1276,14 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
         // may the caller's paused clock virtualize the call; a carrier, a
         // deadline argument or a `thread::sleep` inside the helper runs on
         // the std clock and is never virtualized.
-        let mut flagged: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut flagged: BTreeMap<usize, bool> = BTreeMap::new();
         let counted = loop {
             let mut candidates = base.clone();
-            for call in &call_list {
-                if let Some(&virtual_time) = flagged.get(call.name) {
-                    candidates.push((call.name_start, Kind::DeadlineHelper, virtual_time));
+            for (call, def_index) in call_list.iter().zip(&resolved) {
+                if let Some(def_index) = def_index {
+                    if let Some(&virtual_time) = flagged.get(def_index) {
+                        candidates.push((call.name_start, Kind::DeadlineHelper, virtual_time));
+                    }
                 }
             }
             candidates.sort_by_key(|entry| entry.0);
@@ -1037,8 +1302,8 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
                     });
                 }
             }
-            let mut next: BTreeMap<&str, bool> = BTreeMap::new();
-            for def in &fns {
+            let mut next: BTreeMap<usize, bool> = BTreeMap::new();
+            for (index, def) in fns.iter().enumerate() {
                 if def.body.0 >= def.body.1 {
                     continue;
                 }
@@ -1047,7 +1312,7 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
                     .filter(|o| def.body.0 <= o.offset && o.offset < def.body.1)
                     .collect();
                 if !inside.is_empty() {
-                    next.insert(def.name, inside.iter().all(|o| o.virtual_time));
+                    next.insert(index, inside.iter().all(|o| o.virtual_time));
                 }
             }
             if next == flagged {
@@ -1303,9 +1568,11 @@ fn the_fixed_carrier_shape_injects_a_clock_or_takes_the_escape() {
     assert!(scan_one(DEMO, &escaped).counted.is_empty());
 }
 
-/// The #2169 shape of `crates/daemon/tests/health_socket/project_candidates.rs`:
-/// a test-local `Rig::start_with` helper through which the production
-/// `DEFAULT_DEADLINE` reaches every scenario that starts a rig.
+/// The helper chain of the real #2169 file
+/// (`crates/daemon/tests/health_socket/project_candidates.rs`), but with an
+/// explicit budget-field base finding in the test-local `Rig::start_with`
+/// helper — the real file's base finding is the `..Default::default()` reach,
+/// which no lexical rule flags (see `DEFAULT_CONFIG_REACH` below).
 const RIG: &str = "\
 #[cfg(test)]
 mod tests {
@@ -1405,6 +1672,185 @@ fn the_fixed_2169_helper_bounds_the_scan_and_passes() {
     let text = format!("{PRODUCTION}\n{RIG_FIXED}");
     let scan = scan_one(DEMO, &text);
     assert!(scan.counted.is_empty(), "{scan:?}");
+}
+
+/// The production side of the real #2169 reach: `DEFAULT_DEADLINE` is
+/// harvested (budget-named literal below the hang guard) and
+/// `CandidateConfig::default()` hands it to every candidate scan — the
+/// `a58cb6840^:crates/daemon/src/project/candidates.rs:83-92` path.
+const DEFAULT_CONFIG_PRODUCTION: &str = "\
+/// Time the whole candidate scan may take.
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(15);
+
+pub struct CandidateConfig {
+    pub deadline: Duration,
+}
+
+impl Default for CandidateConfig {
+    fn default() -> Self {
+        Self { deadline: DEFAULT_DEADLINE }
+    }
+}
+
+pub struct SessionRegistryConfig {
+    pub shell_command: String,
+    pub store_path: Option<PathBuf>,
+    pub candidates: CandidateConfig,
+}
+
+impl Default for SessionRegistryConfig {
+    fn default() -> Self {
+        Self {
+            shell_command: String::new(),
+            store_path: None,
+            candidates: CandidateConfig::default(),
+        }
+    }
+}
+";
+
+/// The real pre-fix #2169 test file, copied from
+/// `a58cb6840^:crates/daemon/tests/health_socket/project_candidates.rs:51-63`:
+/// `Rig::start_with` never names `DEFAULT_DEADLINE` — the deadline comes in
+/// through `..SessionRegistryConfig::default()`.
+const DEFAULT_CONFIG_REACH: &str = "\
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rig {
+        config: SessionRegistryConfig,
+    }
+
+    impl Rig {
+        async fn start(tag: &str) -> Self {
+            Self::start_with(tag, |_config| {}).await
+        }
+
+        async fn start_with(tag: &str, configure: impl FnOnce(&mut SessionRegistryConfig)) -> Self {
+            let mut config = SessionRegistryConfig {
+                shell_command: hermetic_shell(),
+                store_path: Some(state.join(\"metadata.jsonl\")),
+                ..SessionRegistryConfig::default()
+            };
+            configure(&mut config);
+            Rig { config }
+        }
+    }
+
+    #[test]
+    fn a_scenario() {
+        let rig = Rig::start(\"pcand\");
+        assert!(rig.config.candidates.deadline > Duration::ZERO);
+    }
+}
+";
+
+#[test]
+fn the_2169_default_config_reach_is_a_known_gap_and_is_not_flagged() {
+    // Known gap tracked on #2181: the deadline reaches the test through a
+    // `..T::default()` config, so the test file names no registered constant
+    // and the lexical ratchet scans it clean — like its real fixed version,
+    // which bounds the scan explicitly. Flagging the `..T::default()` reach
+    // is a design question on #2181 (syn/rust-analyzer resolution, or an
+    // opt-in carrier marker), not a lexical rule.
+    let text = format!("{DEFAULT_CONFIG_PRODUCTION}\n{DEFAULT_CONFIG_REACH}");
+    let (scan, registry) = scan_with_registry(&BTreeMap::from([(DEMO.to_owned(), text.clone())]));
+    assert!(
+        registry.registers("DEFAULT_DEADLINE", Registration::Constant),
+        "the production default deadline is not even in the registry: {registry:?}"
+    );
+    assert!(scan.counted.is_empty(), "{scan:?}");
+}
+
+#[test]
+fn a_name_the_file_defines_itself_shadows_the_cross_file_registry() {
+    // `crates/cli/src/service/settings.rs:74` registers `SWEEP_GRACE`; a file
+    // that defines its own `SWEEP_GRACE` (like
+    // `crates/daemon/tests/systemd_durable_worker.rs:71` and the test-local one
+    // in `crates/daemon/src/session/reconcile.rs`) refers to its own namesake,
+    // so its uses are not counted through the cross-file entry.
+    let production = "crates/demo/src/settings.rs";
+    let registry_entry = "pub const SWEEP_GRACE: Duration = Duration::from_secs(5);\n";
+    let local = "#[test]\n\
+                 fn f() {\n\
+                     const SWEEP_GRACE: Duration = Duration::from_millis(300);\n\
+                     tokio::time::timeout(SWEEP_GRACE, fut).await;\n\
+                     let config = Config { sweep_grace: SWEEP_GRACE };\n\
+                 }\n";
+    let files = BTreeMap::from([
+        (production.to_owned(), registry_entry.to_owned()),
+        (DEMO.to_owned(), local.to_owned()),
+    ]);
+    let (scan, registry) = scan_with_registry(&files);
+    assert!(registry.registers("SWEEP_GRACE", Registration::Constant));
+    assert!(
+        scan.counted.iter().all(|o| o.path != DEMO),
+        "the local namesake must shadow the cross-file entry: {scan:?}"
+    );
+    // A marker in the file itself registers the local name: the opt-in, so
+    // both uses count again.
+    let marked = local.replace(
+        "const SWEEP_GRACE: Duration = Duration::from_millis(300);",
+        "// production-deadline: #495 the local sweep grace this scenario arms\n\
+         const SWEEP_GRACE: Duration = Duration::from_millis(300);",
+    );
+    let files = BTreeMap::from([
+        (production.to_owned(), registry_entry.to_owned()),
+        (DEMO.to_owned(), marked),
+    ]);
+    let (scan, _) = scan_with_registry(&files);
+    assert_eq!(
+        lines(&scan),
+        [(5, Kind::TimeoutArgument), (6, Kind::BudgetField)],
+        "the marked local namesake opts itself in: {scan:?}"
+    );
+}
+
+/// The `systemd_durable_worker.rs` collision: `Fixture::new` is an associated
+/// `fn` of `impl Fixture`, so flagging it must not make every `Vec::new(` /
+/// `Command::new(` in the file count.
+const ASSOC_NEW: &str = "\
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        config: Config,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Fixture { config: Config { deadline: DEFAULT_DEADLINE } }
+        }
+    }
+
+    #[test]
+    fn a_scenario() {
+        let fixture = Fixture::new();
+        let args: Vec<String> = Vec::new();
+        let mut command = Command::new(\"tool\");
+        command.arg(\"run\");
+        assert_eq!(fixture.config.deadline, DEFAULT_DEADLINE);
+    }
+}
+";
+
+#[test]
+fn an_associated_helper_counts_only_through_its_own_impl() {
+    let text = format!("{PRODUCTION}\n{ASSOC_NEW}");
+    let scan = scan_one(DEMO, &text);
+    let binding = line_of(
+        &text,
+        "Fixture { config: Config { deadline: DEFAULT_DEADLINE } }",
+    );
+    let call = line_of(&text, "let fixture = Fixture::new();");
+    assert!(binding > 0 && call > 0, "the fixture needles vanished");
+    assert_eq!(
+        lines(&scan),
+        [(binding, Kind::BudgetField), (call, Kind::DeadlineHelper)],
+        "only Fixture::new counts, never Vec::new/Command::new: {scan:?}"
+    );
 }
 
 /// The `capabilities.rs:1576` shape: a test-local probe runner with a
