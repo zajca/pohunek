@@ -61,7 +61,7 @@ pub struct SharedStatus {
 #[derive(Debug, Clone)]
 struct Captured {
     view: SharedView,
-    at: Option<SystemTime>,
+    at: SystemTime,
     instant: Instant,
 }
 
@@ -116,7 +116,7 @@ impl SharedStatus {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(Some(Captured {
                 view: SharedView::Full(Arc::new(status)),
-                at: Some(captured_at),
+                at: captured_at,
                 instant: Instant::now(),
             }))),
             max_age: Duration::MAX,
@@ -138,7 +138,7 @@ impl SharedStatus {
         }
         let captured = Captured {
             view: read().await?,
-            at: Some(clock()),
+            at: clock(),
             instant: (self.clock)(),
         };
         *slot = Some(captured.clone());
@@ -282,7 +282,7 @@ impl NetbirdTransport {
                     })
                     .await
                     .map_err(|error| map_error(error, &self.id))?;
-                (captured.view, captured.at)
+                (captured.view, Some(captured.at))
             }
         };
         Ok(LoadedView {

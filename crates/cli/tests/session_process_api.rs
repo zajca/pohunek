@@ -39,22 +39,15 @@ const SESSION_ID: &str = "s-fixture-1";
 const SESSION_NAME: &str = "fixture-session";
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_millis(300);
 
-/// The read connect budget these scenarios configure: below the fixture
-/// provider's delay, so only a budget mix-up can let it answer.
-const READ_CONNECT_BUDGET: u32 = 100;
+/// The read connect budget these scenarios configure. The fixture provider
+/// answers only when the test releases it, so no host speed decides whether a
+/// lookup is cut.
+// timing-allowed: #2626 the provider is gate-held, so this budget never races the host.
+const READ_CONNECT_BUDGET: Duration = Duration::from_millis(100);
 
 /// The per-request read deadline paired with [`READ_CONNECT_BUDGET`].
-const READ_REQUEST_BUDGET: u32 = 200;
-
-/// How long the delayed fixture provider waits before it answers. It is longer
-/// than [`READ_CONNECT_BUDGET`] and far shorter than the client default connect
-/// budget a command that is not a read keeps, so a mutation is never cut at the
-/// read budget.
-const DELAYED_PROVIDER_SECONDS: &str = "0.3";
-
-/// How long the wedged fixture provider waits: past any budget a scenario sets,
-/// so only a timeout can end the lookup.
-const WEDGED_PROVIDER_SECONDS: &str = "5";
+// timing-allowed: #2626 the provider is gate-held, so this budget never races the host.
+const READ_REQUEST_BUDGET: Duration = Duration::from_millis(300);
 
 /// The overlay name and address the fixture provider reports as this machine.
 const LOCAL_OVERLAY_FQDN: &str = "pohunek-self.netbird.test";
@@ -1255,52 +1248,122 @@ fn write_overlay_config(home: &TestHome, contents: &str) {
 /// default provider.
 fn read_budget_config() -> String {
     format!(
-        "providers = [\"netbird\"]\nread_connect_timeout_ms = {READ_CONNECT_BUDGET}\n\
-         read_deadline_ms = {READ_REQUEST_BUDGET}\n"
+        "providers = [\"netbird\"]\nread_connect_timeout_ms = {}\nread_deadline_ms = {}\n",
+        READ_CONNECT_BUDGET.as_millis(),
+        READ_REQUEST_BUDGET.as_millis(),
     )
 }
 
-/// Installs a fake `netbird` that waits `delay` seconds and then prints
-/// `status`. Returns the `PATH` value the CLI runs with: the fixture directory
-/// first, so the fake provider wins over any installed one.
-fn install_delayed_netbird(root: &Path, delay: &str, status: &str) -> std::ffi::OsString {
-    let bin = root.join("netbird-bin");
-    fs::create_dir_all(&bin).expect("create the provider bin");
-    pohunek_test_support::fs::write_executable(
-        bin.join("netbird"),
-        format!("#!/bin/sh\nsleep {delay}\ncat <<'POHUNEK_EOF'\n{status}\nPOHUNEK_EOF\n"),
-    )
-    .expect("write the fixture provider");
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin];
-    paths.extend(std::env::split_paths(&inherited));
-    std::env::join_paths(paths).expect("join the provider PATH")
+/// A fake `netbird` the test gates: every run records itself, then blocks on a
+/// FIFO until the test releases one line.
+///
+/// A scenario that never releases holds the provider forever, so only the
+/// caller's own budget can end the lookup, and a scenario that releases proves
+/// the held command was waiting on the provider rather than on a clock. The gate
+/// is a FIFO, so no polling interval and no provider delay enters the scenario.
+struct GatedProvider {
+    /// `PATH` value the CLI runs with: the fixture directory first, so the fake
+    /// provider wins over any installed one.
+    path: std::ffi::OsString,
+    /// The FIFO a held run reads one line from.
+    gate: PathBuf,
+    /// One line per started run, released or not.
+    runs: PathBuf,
+}
+
+impl GatedProvider {
+    fn install(root: &Path, status: &str) -> Self {
+        let bin = root.join("netbird-bin");
+        fs::create_dir_all(&bin).expect("create the provider bin");
+        let runs = root.join("netbird-runs");
+        let gate = root.join("netbird-gate");
+        let made = Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo the provider gate");
+        let script = format!(
+            "#!/bin/sh\nprintf 'run\\n' >> '{runs}'\n\
+             IFS= read -r released < '{gate}'\n\
+             cat <<'POHUNEK_EOF'\n{status}\nPOHUNEK_EOF\n",
+            runs = runs.display(),
+            gate = gate.display(),
+        );
+        pohunek_test_support::fs::write_executable(bin.join("netbird"), script)
+            .expect("write the gated provider");
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin];
+        paths.extend(std::env::split_paths(&inherited));
+        Self {
+            path: std::env::join_paths(paths).expect("join the provider PATH"),
+            gate,
+            runs,
+        }
+    }
+
+    /// How many runs the provider started, released or not.
+    fn runs(&self) -> usize {
+        fs::read_to_string(&self.runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// Waits until the provider has started `runs` runs, so a release cannot be
+    /// consumed by a run an earlier command left behind.
+    fn wait_for_runs(&self, runs: usize) {
+        pohunek_test_support::wait::poll_until("the gated provider to start", || {
+            (self.runs() >= runs).then_some(())
+        });
+    }
+
+    /// Releases one held run. Blocks until a held run reads the gate, so the
+    /// release can never be lost to a provider that has not started.
+    fn release(&self) {
+        let mut gate = fs::OpenOptions::new()
+            .write(true)
+            .open(&self.gate)
+            .expect("open the provider gate");
+        gate.write_all(b"release\n")
+            .expect("write the provider gate");
+    }
 }
 
 /// A mutation is never cut at the read connect budget: only a single-shot read
 /// spends it, and every other command resolves under the client defaults.
+///
+/// The read runs first and is never released, so only its own budget can end
+/// its lookup. The mutation then starts and is released, so its lookup outlives
+/// the read budget and still reaches the daemon.
 #[test]
 fn a_mutation_is_not_cut_at_the_read_connect_budget() {
     let home = TestHome::new();
     write_overlay_config(&home, &read_budget_config());
-    let path = install_delayed_netbird(&home.root, DELAYED_PROVIDER_SECONDS, &self_status());
+    let provider = GatedProvider::install(&home.root, &self_status());
     let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
-
     let target = format!("{LOCAL_OVERLAY_FQDN}/{SESSION_ID}");
+
     let read = home
         .command()
-        .env("PATH", &path)
+        .env("PATH", &provider.path)
         .args(["session", "inspect", &target, "--json"])
         .output()
         .expect("run the read");
     assert_json_error(&read, "netbird_state_unavailable");
+    assert_eq!(
+        provider.runs(),
+        1,
+        "the read's lookup is the run it was cut on"
+    );
 
-    let mutation = home
-        .command()
-        .env("PATH", &path)
-        .args(["session", "input", &target, "typed", "--json"])
-        .output()
-        .expect("run the mutation");
+    let mut command = home.command();
+    command
+        .env("PATH", &provider.path)
+        .args(["session", "input", &target, "typed", "--json"]);
+    let mutation = SpawnedCli::spawn(&mut command);
+    provider.wait_for_runs(2);
+    provider.release();
+    let mutation = mutation.finish("session input after the read budget");
     assert_json_success(&mutation);
 
     let requests = fixture.finish();
@@ -1312,27 +1375,73 @@ fn a_mutation_is_not_cut_at_the_read_connect_budget() {
     );
 }
 
-/// A read of a port-qualified host skips the name check and resolves through
-/// the client's read budget, which reports the wedged provider as its typed
-/// error instead of a daemon response timeout.
+/// A read of a port-qualified host skips the name check and resolves through the
+/// client's read budget, which reports the held provider as its typed error
+/// instead of a daemon response timeout.
 #[test]
 fn a_port_qualified_read_reports_the_wedged_provider() {
     let home = TestHome::new();
     write_overlay_config(&home, &read_budget_config());
-    let path = install_delayed_netbird(&home.root, WEDGED_PROVIDER_SECONDS, &self_status());
+    let provider = GatedProvider::install(&home.root, &self_status());
     let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
 
     let target = format!("{LOCAL_OVERLAY_FQDN}@18722/{SESSION_ID}");
     let output = home
         .command()
-        .env("PATH", &path)
+        .env("PATH", &provider.path)
         .args(["session", "inspect", &target, "--json"])
         .output()
         .expect("run the port-qualified read");
     assert_json_error(&output, "netbird_state_unavailable");
+    assert_eq!(provider.runs(), 1, "one held provider run, never released");
     assert!(
         fixture.finish().is_empty(),
         "the read never reached the daemon"
+    );
+}
+
+/// A read resolves its target on the read budget too: the name lookup before the
+/// read must not fall back to the 5 s client defaults.
+///
+/// The peer is a fixture-held black hole: it accepts the connection and never
+/// answers, so the id-filtered lookup can only end at the configured read
+/// deadline, which the typed error names.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_read_resolves_its_target_on_the_read_budget() {
+    let home = TestHome::new();
+    write_overlay_config(&home, &read_budget_config());
+    let peer_address = "100.64.0.42";
+    let bin = home.root.join("netbird-bin");
+    fs::create_dir_all(&bin).expect("create the provider bin");
+    pohunek_test_support::fs::write_executable(
+        bin.join("netbird"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \
+             '{{\"peers\":{{\"details\":[{{\"fqdn\":\"fixture-remote.netbird.test\",             \"netbirdIp\":\"{peer_address}\",\"publicKey\":\"a/real+netbird@key==\",             \"status\":\"Connected\"}}]}}}}'\n"
+        ),
+    )
+    .expect("write fake netbird");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&inherited));
+    let path = std::env::join_paths(paths).expect("join the provider PATH");
+    let (connect_redirect, _capture) = connect_redirect::build(&home.root);
+    let black_hole = pin_overlay::serve_black_hole();
+
+    let output = home
+        .command()
+        .env("PATH", &path)
+        .env("LD_PRELOAD", &connect_redirect)
+        .env("POHUNEK_TEST_CONNECT_REDIRECT_PORT", black_hole.to_string())
+        .args(["session", "inspect", "fixture-remote/s-remote-1", "--json"])
+        .output()
+        .expect("run the remote read");
+    let document = assert_json_error(&output, "request_timeout");
+    let message = document["err"]["msg"].as_str().expect("error message");
+    assert!(
+        message.contains(&format!("{}ms", READ_REQUEST_BUDGET.as_millis())),
+        "the read deadline bounds the target lookup: {message}"
     );
 }
 

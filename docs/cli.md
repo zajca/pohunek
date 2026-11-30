@@ -74,7 +74,9 @@ list`, `health`/`status`, `project list`) uses the short read budget from
 remote resolution, and `read_deadline_ms` (default 3000) per daemon request. A peer
 that accepts the connection and never answers therefore ends with
 `request_timeout` at the read deadline instead of the 5 s connect plus 5 s
-response default. The deadline is per request, never a total across a command:
+response default. The whole read is on that budget, including the session-name
+lookup `session inspect`, `session screen` and `session detection` run before
+the read itself. The deadline is per request, never a total across a command:
 `session list` and `notifications list` page with it per page, so a large history
 over a slow link keeps the same per-page budget it had before.
 

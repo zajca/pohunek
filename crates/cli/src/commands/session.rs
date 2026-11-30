@@ -269,6 +269,22 @@ pub(crate) async fn resolve_target_pinned(
     resolve_target_on(client, target).await
 }
 
+/// Resolve a target on the read connection, for a single-shot read.
+///
+/// The name lookup before the read is part of the read, so it runs on the read
+/// budget too: a read whose target resolves through the 5 s client defaults
+/// would end at those defaults instead of at the configured read deadline. A
+/// local route keeps [`Client::connect_pinned_read`]'s local fast path, so a
+/// broken `overlays.toml` still cannot break it.
+pub(crate) async fn resolve_target_pinned_read(
+    host: &PinnedHost,
+    paths: &Paths,
+    target: &Target,
+) -> Result<Target, CliError> {
+    let client = Client::connect_pinned_read(host, paths).await?;
+    resolve_target_on(client, target).await
+}
+
 async fn resolve_target_on(client: Client, target: &Target) -> Result<Target, CliError> {
     let mut sdk = client.into_sdk();
     let mut resolved = resolve_targets_via(&mut sdk, std::slice::from_ref(target)).await?;

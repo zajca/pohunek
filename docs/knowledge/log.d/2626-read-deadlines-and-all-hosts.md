@@ -6,7 +6,9 @@
   covers `session list`, `session inspect`, `session screen`, `session
   detection`, `host inspect`, `host governance inspect`, `notifications list`,
   `health`/`status` and `project list`; waiting and streaming calls keep their
-  existing budgets. A paged read spends the deadline per page, never as one
+  existing budgets. The name lookup `session inspect`, `session screen` and
+  `session detection` run before the read resolves on the read connection too,
+  so a black-holed peer ends at the read deadline instead of the 5 s defaults. A paged read spends the deadline per page, never as one
   total. Every other command keeps the client defaults, and its
   own-overlay-name check too: a provider slower than the read budget never cuts
   a mutation (`stop`, `rm`, `input`, `resume`, `resize`, `metadata`, `rename`,

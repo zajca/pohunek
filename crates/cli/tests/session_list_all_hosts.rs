@@ -116,12 +116,14 @@ fn serve_lines<S: Read + Write + Send + 'static>(stream: S, served: Served) {
 /// The read connect budget of every scenario: the shipped default, so a
 /// scenario does not depend on a tighter budget the shipped configuration does
 /// not use.
-const READ_CONNECT_BUDGET: &str = "1500";
+// timing-allowed: #2626 the silent peer is held by the fixture, so no host speed meets this budget.
+const READ_CONNECT_BUDGET_MS: u32 = 1500;
 
 /// The per-request read deadline of every scenario: long enough that an
 /// answering peer is never cut, because the silent peer is held by the fixture
 /// rather than raced.
-const READ_REQUEST_BUDGET: &str = "5000";
+// timing-allowed: #2626 the silent peer is held by the fixture, so no host speed meets this deadline.
+const READ_REQUEST_BUDGET_MS: u32 = 5000;
 
 /// Writes the owner-private `overlays.toml` of the scenario.
 ///
@@ -129,11 +131,11 @@ const READ_REQUEST_BUDGET: &str = "5000";
 /// for as long as the scenario runs, so nothing here races a busy machine and no
 /// local answer has to beat a short budget.
 fn write_overlays(config_home: &Path) {
-    write_overlays_with(config_home, READ_CONNECT_BUDGET, READ_REQUEST_BUDGET);
+    write_overlays_with(config_home, READ_CONNECT_BUDGET_MS, READ_REQUEST_BUDGET_MS);
 }
 
-/// Writes `overlays.toml` with explicit read budgets.
-fn write_overlays_with(config_home: &Path, connect_ms: &str, deadline_ms: &str) {
+/// Writes `overlays.toml` with explicit read budgets, in milliseconds.
+fn write_overlays_with(config_home: &Path, connect_ms: u32, deadline_ms: u32) {
     let dir = config_home.join("pohunek");
     fs::create_dir_all(&dir).expect("create the config directory");
     fs::set_permissions(&dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
@@ -405,7 +407,7 @@ fn a_wedged_provider_reports_its_typed_error() {
     // The resolution budget is far shorter than the provider's own sleep, so
     // only a timeout can end this read; the assertion does not depend on how
     // fast the machine is.
-    write_overlays_with(fixture.env.config_home(), "300", "3000");
+    write_overlays_with(fixture.env.config_home(), 300, 3000);
     let output = fixture
         .command(&path)
         .args(["session", "list", "--host", SILENT_FQDN, "--json"])

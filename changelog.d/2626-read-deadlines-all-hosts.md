@@ -4,7 +4,8 @@ kind: added
 Remote reads are bounded and fail fast. `overlays.toml` gains
 `read_connect_timeout_ms` (default 1500), `read_deadline_ms` (default 3000) and
 `connecting_stale_secs` (default 10): a single-shot read-only call uses the short
-budget per request (a paged read per page, never as one total), every other
+budget per request (a paged read per page, never as one total; the session-name
+lookup of `session inspect`/`screen`/`detection` is included), every other
 command that names a host keeps its 5 s defaults (the own-overlay-name check
 included) so a mutation or a waiting call is never cut at the read budget, and a
 local command, read or mutation, never loads the file at all. A peer whose
