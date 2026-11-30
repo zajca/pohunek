@@ -1102,7 +1102,7 @@ fn resolve_call<'a>(
             .collect()
     };
     match (call.qualifier, call.method) {
-        (None, false) | (Some("crate" | "super" | "self"), false) => {
+        (None | Some("crate" | "super" | "self"), false) => {
             let free = free(fns);
             (free.len() == 1).then(|| free[0])
         }
@@ -1755,7 +1755,7 @@ fn the_2169_default_config_reach_is_a_known_gap_and_is_not_flagged() {
     // is a design question on #2181 (syn/rust-analyzer resolution, or an
     // opt-in carrier marker), not a lexical rule.
     let text = format!("{DEFAULT_CONFIG_PRODUCTION}\n{DEFAULT_CONFIG_REACH}");
-    let (scan, registry) = scan_with_registry(&BTreeMap::from([(DEMO.to_owned(), text.clone())]));
+    let (scan, registry) = scan_with_registry(&BTreeMap::from([(DEMO.to_owned(), text)]));
     assert!(
         registry.registers("DEFAULT_DEADLINE", Registration::Constant),
         "the production default deadline is not even in the registry: {registry:?}"
