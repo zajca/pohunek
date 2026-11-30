@@ -53,12 +53,14 @@ const READ_REQUEST_BUDGET: Duration = Duration::from_millis(300);
 
 /// The read connect budget that ships, for the scenario whose provider has to
 /// answer: the host only accepts a loopback connection inside it.
+#[cfg(target_os = "linux")]
 // timing-allowed: #2626 the peer is a fixture black hole, so the lookup ends at the deadline, not a host speed.
 const SHIPPED_READ_CONNECT_BUDGET: Duration = Duration::from_millis(1500);
 
 /// The read deadline that ships, paired with [`SHIPPED_READ_CONNECT_BUDGET`]. It
 /// stays below the client's 5 s default so the two resolve paths remain
 /// distinguishable in the error.
+#[cfg(target_os = "linux")]
 // timing-allowed: #2626 the peer is a fixture black hole, so the lookup ends at the deadline, not a host speed.
 const SHIPPED_READ_REQUEST_BUDGET: Duration = Duration::from_millis(3000);
 
@@ -1264,6 +1266,7 @@ fn read_budget_config() -> String {
 }
 
 /// The `overlays.toml` the black-hole scenario uses: the budgets that ship.
+#[cfg(target_os = "linux")]
 fn shipped_read_budget_config() -> String {
     read_config(SHIPPED_READ_CONNECT_BUDGET, SHIPPED_READ_REQUEST_BUDGET)
 }
