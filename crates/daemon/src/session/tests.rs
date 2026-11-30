@@ -32518,6 +32518,14 @@ async fn managed_search_orders_hits_by_session_then_offset() {
             .then_with(|| left.offset.get().cmp(&right.offset.get()))
     });
     assert_eq!(hits, ordered, "hits are ordered by session id then offset");
+    registry
+        .stop(&heavy.id)
+        .await
+        .expect("stop the heavy session");
+    registry
+        .stop(&light.id)
+        .await
+        .expect("stop the light session");
 }
 
 #[tokio::test]
@@ -32573,4 +32581,330 @@ async fn managed_search_answers_daemon_shutting_down_after_shutdown_started() {
         .await
         .expect_err("a shutdown during the call answers the documented error");
     assert_eq!(error.code, "daemon_shutting_down");
+}
+
+#[tokio::test]
+async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
+    // The acceptance row of #2556: bounded CPU and time under 50 sessions with
+    // full rings. Every ring is filled to its configured limit with one
+    // unterminated line, so each scan's excerpt building is O(ring) per hit and
+    // the 1 ms deadline really ends the in-flight scans; the targets the
+    // fan-out dispatches afterwards are reported deadline-truncated, never
+    // sent to the worker with a zero deadline.
+    const SESSIONS: usize = 50;
+    const RING_BYTES: usize = 1_048_576;
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            [
+                "-c",
+                &format!("head -c {RING_BYTES} /dev/zero | tr '\\0' x; printf 'FULL\\n'; sleep 30"),
+            ],
+        ),
+        output_history_limit_bytes: RING_BYTES,
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let mut ids = Vec::with_capacity(SESSIONS);
+    for _ in 0..SESSIONS {
+        ids.push(registry.create(params()).await.expect("create session").id);
+    }
+    wait_until("every ring to be full", || async {
+        let mut full = 0;
+        for id in &ids {
+            if read_session_output_after_rejection(&registry, id)
+                .await
+                .contains("FULL")
+            {
+                full += 1;
+            }
+        }
+        (full == SESSIONS).then_some(())
+    })
+    .await;
+
+    let search_params =
+        protocol::SessionSearchParams::new("x".to_owned(), Vec::new(), None, None, Some(1))
+            .expect("valid params");
+    let result = registry
+        .search(&search_params)
+        .await
+        .expect("search succeeds");
+    assert!(
+        result.deadline_hit(),
+        "an in-flight scan hit the deadline branch: {result:?}"
+    );
+    assert!(
+        result
+            .skipped()
+            .iter()
+            .any(|skip| skip.reason == protocol::SessionSearchSkipReason::DeadlineTruncated),
+        "targets dispatched after the deadline are deadline-truncated: {:?}",
+        result.skipped()
+    );
+    assert!(
+        result
+            .skipped()
+            .iter()
+            .all(|skip| skip.reason != protocol::SessionSearchSkipReason::ScanFailed),
+        "no target is misreported as a scan failure: {:?}",
+        result.skipped()
+    );
+    assert_eq!(
+        usize::try_from(result.sessions_searched()).expect("searched fits usize")
+            + result.skipped().len(),
+        SESSIONS,
+        "every target is accounted for: {result:?}"
+    );
+    for id in &ids {
+        registry.stop(id).await.expect("stop the session");
+    }
+}
+
+#[tokio::test]
+async fn managed_search_clips_excerpts_at_utf8_character_boundaries() {
+    // The review's input: a needle followed by 100 box-drawing characters
+    // (U+2500, three UTF-8 bytes each). A byte-clipped 128-byte excerpt ends
+    // mid-codepoint; the excerpt must stay valid UTF-8.
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            [
+                "-c",
+                "printf 'needle'; i=0; while [ $i -lt 100 ]; do printf '\\342\\224\\200'; \
+                 i=$((i+1)); done; printf '\\n'; sleep 30",
+            ],
+        ),
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    wait_for_session_output(&registry, &created.id, &["needle"]).await;
+    let params = protocol::SessionSearchParams::new(
+        "needle".to_owned(),
+        vec![created.id.clone()],
+        None,
+        None,
+        None,
+    )
+    .expect("valid params");
+    let result = registry.search(&params).await.expect("search succeeds");
+    assert_eq!(result.hits().len(), 1);
+    let excerpt = &result.hits()[0].excerpt;
+    assert!(
+        excerpt.len() <= protocol::MAX_SESSION_SEARCH_EXCERPT_BYTES,
+        "the excerpt stays inside the byte bound: {excerpt:?}"
+    );
+    assert!(
+        !excerpt.contains('\u{FFFD}'),
+        "the excerpt is clipped at a character boundary, not mid-codepoint: {excerpt:?}"
+    );
+    assert!(excerpt.starts_with("needle"), "{excerpt:?}");
+    assert_eq!(
+        excerpt.chars().last(),
+        Some('\u{2500}'),
+        "the excerpt ends on a complete character: {excerpt:?}"
+    );
+    registry.stop(&created.id).await.expect("stop the session");
+}
+
+#[tokio::test]
+async fn input_lands_while_a_long_search_scans_the_ring() {
+    // The scan runs on a dedicated data stream, off the worker's control
+    // connection, so an input exchange is answered while the scan still runs.
+    const RING_BYTES: usize = 8_388_608;
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            [
+                "-c",
+                &format!(
+                    "head -c {RING_BYTES} /dev/zero | tr '\\0' x; printf 'FULL\\n'; exec cat >/dev/null"
+                ),
+            ],
+        ),
+        output_history_limit_bytes: RING_BYTES,
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    wait_for_session_output(&registry, &created.id, &["FULL"]).await;
+
+    let search_params = protocol::SessionSearchParams::new(
+        "x".to_owned(),
+        vec![created.id.clone()],
+        None,
+        None,
+        Some(30_000),
+    )
+    .expect("valid params");
+    let search = registry.search(&search_params);
+    tokio::pin!(search);
+    tokio::select! {
+        biased;
+        result = &mut search => panic!(
+            "the search finished before the input landed, so the scan still held the control connection: {:?}",
+            result.map(|_| ())
+        ),
+        result = registry.input(protocol::SessionInputParams {
+            session_id: created.id.clone(),
+            text: "go".to_owned(),
+            wait: None,
+        }) => {
+            result.expect("input lands while the long search runs");
+        }
+    }
+    let result = search.await.expect("the search completes after the input");
+    assert!(
+        !result.hits().is_empty() || result.deadline_hit(),
+        "the interrupted-in-flight scan still reports: {result:?}"
+    );
+    registry.stop(&created.id).await.expect("stop the session");
+}
+
+#[test]
+fn managed_search_results_are_never_logged() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log capture")).into_owned()
+        }
+    }
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log capture").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let marker = format!("search-log-marker-{}", std::process::id());
+    tracing::subscriber::with_default(subscriber, || {
+        // A line of the test itself proves the capture is alive, so the absence
+        // of the marker below is not vacuous.
+        tracing::warn!("log-capture-alive");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime");
+        runtime.block_on(async {
+            let registry = SessionRegistry::new(SessionRegistryConfig {
+                shell_command: ShellCommand::new(
+                    "/bin/sh",
+                    ["-c", &format!("printf '{marker}\\n'; sleep 30")],
+                ),
+                // The default stop grace is fine: the program exits on SIGTERM at once.
+                ..SessionRegistryConfig::default()
+            });
+            let created = registry.create(params()).await.expect("create session");
+            wait_for_session_output(&registry, &created.id, &[&marker]).await;
+            let search_params = protocol::SessionSearchParams::new(
+                marker.clone(),
+                vec![created.id.clone()],
+                None,
+                None,
+                None,
+            )
+            .expect("valid params");
+            let result = registry
+                .search(&search_params)
+                .await
+                .expect("search succeeds");
+            assert_eq!(result.hits().len(), 1, "the search found the marker");
+            assert!(result.hits()[0].excerpt.contains(&marker));
+            registry.stop(&created.id).await.expect("stop the session");
+        });
+    });
+    let logs = capture.text();
+    assert!(
+        logs.contains("log-capture-alive"),
+        "the capture is alive: {logs}"
+    );
+    assert!(
+        !logs.contains(&marker),
+        "the search result never enters the daemon log: {logs}"
+    );
+}
+
+#[tokio::test]
+async fn managed_search_skips_a_worker_that_predates_output_search() {
+    // N-1: the session's worker is handed to a controller negotiated below the
+    // search version, exactly like a worker of the previous shipped release,
+    // and the search reports a `search_unsupported` skip instead of failing.
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "printf 'needle here\\n'; sleep 30"]),
+        // The default stop grace is fine: the program exits on SIGTERM at once.
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    wait_for_session_output(&registry, &created.id, &["needle here"]).await;
+
+    let (worker, identity) = live_worker_and_identity(&registry, &created.id).await;
+    worker
+        .release_controller()
+        .await
+        .expect("release the controller lease");
+    let runtime_root = registry
+        .inner
+        .config
+        .worker_runtime_root
+        .clone()
+        .expect("the test registry owns a runtime root");
+    let socket_path = runtime_root
+        .join(&created.id.0)
+        .join(pohunek_paths::WORKER_SOCKET_NAME);
+    let previous = Worker::connect_with_range(
+        &socket_path,
+        &created.id.0,
+        "daemon-previous-version",
+        pohunek_worker_protocol::PREVIOUS_VERSION,
+        pohunek_worker_protocol::Version::new(9).expect("version nine"),
+    )
+    .await
+    .expect("negotiate below the search version");
+    assert_reconnect_transition_applied(&registry, &created.id, &identity, &previous).await;
+
+    let search_params = protocol::SessionSearchParams::new(
+        "needle".to_owned(),
+        vec![created.id.clone()],
+        None,
+        None,
+        None,
+    )
+    .expect("valid params");
+    let result = registry
+        .search(&search_params)
+        .await
+        .expect("search succeeds");
+    assert_eq!(result.sessions_searched(), 0);
+    assert!(result.hits().is_empty());
+    assert_eq!(result.skipped().len(), 1, "{result:?}");
+    assert_eq!(result.skipped()[0].session_id, created.id);
+    assert_eq!(
+        result.skipped()[0].reason,
+        protocol::SessionSearchSkipReason::SearchUnsupported
+    );
+    registry.stop(&created.id).await.expect("stop the session");
 }
