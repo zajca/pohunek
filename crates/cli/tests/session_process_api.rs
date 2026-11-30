@@ -39,15 +39,28 @@ const SESSION_ID: &str = "s-fixture-1";
 const SESSION_NAME: &str = "fixture-session";
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_millis(300);
 
-/// The read connect budget these scenarios configure. The fixture provider
-/// answers only when the test releases it, so no host speed decides whether a
-/// lookup is cut.
-// timing-allowed: #2626 the provider is gate-held, so this budget never races the host.
+/// The read connect budget the gate-held scenarios configure. The fixture
+/// provider answers only when the test releases it, so a cut is this budget
+/// expiring and never a host too slow to answer inside it.
+// timing-allowed: #2626 the gate-held provider never answers, so the cut is the budget, not a slow host.
 const READ_CONNECT_BUDGET: Duration = Duration::from_millis(100);
 
-/// The per-request read deadline paired with [`READ_CONNECT_BUDGET`].
-// timing-allowed: #2626 the provider is gate-held, so this budget never races the host.
+/// The per-request read deadline paired with [`READ_CONNECT_BUDGET`]. No
+/// gate-held scenario reaches it; it only has to stay at or above the connect
+/// budget for the configuration to be valid.
+// timing-allowed: #2626 no gate-held scenario reaches this deadline, so no host speed is compared with it.
 const READ_REQUEST_BUDGET: Duration = Duration::from_millis(300);
+
+/// The read connect budget that ships, for the scenario whose provider has to
+/// answer: the host only accepts a loopback connection inside it.
+// timing-allowed: #2626 the peer is a fixture black hole, so the lookup ends at the deadline, not a host speed.
+const SHIPPED_READ_CONNECT_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The read deadline that ships, paired with [`SHIPPED_READ_CONNECT_BUDGET`]. It
+/// stays below the client's 5 s default so the two resolve paths remain
+/// distinguishable in the error.
+// timing-allowed: #2626 the peer is a fixture black hole, so the lookup ends at the deadline, not a host speed.
+const SHIPPED_READ_REQUEST_BUDGET: Duration = Duration::from_millis(3000);
 
 /// The overlay name and address the fixture provider reports as this machine.
 const LOCAL_OVERLAY_FQDN: &str = "pohunek-self.netbird.test";
@@ -1244,13 +1257,23 @@ fn write_overlay_config(home: &TestHome, contents: &str) {
         .expect("make overlays.toml owner-private");
 }
 
-/// The `overlays.toml` a read-budget scenario uses: a short read budget and the
+/// The `overlays.toml` a gate-held scenario uses: a short read budget and the
 /// default provider.
 fn read_budget_config() -> String {
+    read_config(READ_CONNECT_BUDGET, READ_REQUEST_BUDGET)
+}
+
+/// The `overlays.toml` the black-hole scenario uses: the budgets that ship.
+fn shipped_read_budget_config() -> String {
+    read_config(SHIPPED_READ_CONNECT_BUDGET, SHIPPED_READ_REQUEST_BUDGET)
+}
+
+/// The `overlays.toml` with the given read budgets.
+fn read_config(connect: Duration, deadline: Duration) -> String {
     format!(
         "providers = [\"netbird\"]\nread_connect_timeout_ms = {}\nread_deadline_ms = {}\n",
-        READ_CONNECT_BUDGET.as_millis(),
-        READ_REQUEST_BUDGET.as_millis(),
+        connect.as_millis(),
+        deadline.as_millis(),
     )
 }
 
@@ -1317,15 +1340,59 @@ impl GatedProvider {
         });
     }
 
-    /// Releases one held run. Blocks until a held run reads the gate, so the
-    /// release can never be lost to a provider that has not started.
+    /// Releases one held run, bounded: the reader is awaited with the repo's
+    /// hang guard instead of blocking in `open`, so a lookup that ended before
+    /// its run reached the gate fails the test rather than hanging it.
     fn release(&self) {
-        let mut gate = fs::OpenOptions::new()
-            .write(true)
-            .open(&self.gate)
-            .expect("open the provider gate");
+        let mut gate =
+            pohunek_test_support::wait::poll_until("a held provider run to read the gate", || {
+                match self.try_open_gate(libc::O_WRONLY | libc::O_NONBLOCK) {
+                    Ok(gate) => Some(gate),
+                    // `ENXIO` is the FIFO saying that no run reads it yet.
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => None,
+                    Err(error) => panic!("open the provider gate: {error}"),
+                }
+            });
         gate.write_all(b"release\n")
             .expect("write the provider gate");
+    }
+
+    /// Opens the gate without blocking on a peer. A FIFO opens at once when the
+    /// runner is already there and fails with `ENXIO` when it is not.
+    fn try_open_gate(&self, flags: libc::c_int) -> std::io::Result<fs::File> {
+        let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+            self.gate.as_os_str(),
+        ))
+        .expect("the gate path has no interior NUL");
+        // SAFETY: `path` is a NUL-terminated C string that outlives the call, and
+        // `flags` carries no `O_CREAT`, so no mode argument is read.
+        let descriptor = unsafe { libc::open(path.as_ptr(), flags) };
+        if descriptor < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor comes from `open` above and this function owns
+        // it from here on.
+        Ok(unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(descriptor) })
+    }
+}
+
+/// More than any scenario leaves blocked on the gate, and far inside the FIFO
+/// buffer, so the lines of a [`Drop`] release never fill it.
+const DROP_RELEASE_LINES: usize = 16;
+
+impl Drop for GatedProvider {
+    /// Releases whatever a panicking scenario left blocked on the gate.
+    ///
+    /// A run whose command was killed mid-lookup can still be blocked in `open`,
+    /// and the CLI's group kill does not reach a provider that
+    /// `run_bounded_direct` leaves unsupervised. Opening the FIFO read-write
+    /// never blocks and makes this process a reader, so the releases below reach
+    /// those runs, and no provider outlives the test.
+    fn drop(&mut self) {
+        let Ok(mut gate) = self.try_open_gate(libc::O_RDWR | libc::O_NONBLOCK) else {
+            return;
+        };
+        let _ = gate.write_all(&b"release\n".repeat(DROP_RELEASE_LINES));
     }
 }
 
@@ -1335,6 +1402,10 @@ impl GatedProvider {
 /// The read runs first and is never released, so only its own budget can end
 /// its lookup. The mutation then starts and is released, so its lookup outlives
 /// the read budget and still reaches the daemon.
+///
+/// The read's run may be killed before it records itself, which the budget does
+/// not wait for: the mutation is released on the run after whatever the read
+/// left behind, never on a fixed count.
 #[test]
 fn a_mutation_is_not_cut_at_the_read_connect_budget() {
     let home = TestHome::new();
@@ -1350,10 +1421,10 @@ fn a_mutation_is_not_cut_at_the_read_connect_budget() {
         .output()
         .expect("run the read");
     assert_json_error(&read, "netbird_state_unavailable");
-    assert_eq!(
-        provider.runs(),
-        1,
-        "the read's lookup is the run it was cut on"
+    let read_runs = provider.runs();
+    assert!(
+        read_runs <= 1,
+        "a read the budget cut leaves at most one run: {read_runs}"
     );
 
     let mut command = home.command();
@@ -1361,7 +1432,7 @@ fn a_mutation_is_not_cut_at_the_read_connect_budget() {
         .env("PATH", &provider.path)
         .args(["session", "input", &target, "typed", "--json"]);
     let mutation = SpawnedCli::spawn(&mut command);
-    provider.wait_for_runs(2);
+    provider.wait_for_runs(read_runs + 1);
     provider.release();
     let mutation = mutation.finish("session input after the read budget");
     assert_json_success(&mutation);
@@ -1393,7 +1464,10 @@ fn a_port_qualified_read_reports_the_wedged_provider() {
         .output()
         .expect("run the port-qualified read");
     assert_json_error(&output, "netbird_state_unavailable");
-    assert_eq!(provider.runs(), 1, "one held provider run, never released");
+    assert!(
+        provider.runs() <= 1,
+        "a read the gate held leaves at most one run"
+    );
     assert!(
         fixture.finish().is_empty(),
         "the read never reached the daemon"
@@ -1405,12 +1479,14 @@ fn a_port_qualified_read_reports_the_wedged_provider() {
 ///
 /// The peer is a fixture-held black hole: it accepts the connection and never
 /// answers, so the id-filtered lookup can only end at the configured read
-/// deadline, which the typed error names.
+/// deadline, which the typed error names. The scenario runs on the budgets that
+/// ship, so the provider and the loopback connect never race a tight budget; the
+/// deadline stays below the 5 s client default, so the two paths stay apart.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_read_resolves_its_target_on_the_read_budget() {
     let home = TestHome::new();
-    write_overlay_config(&home, &read_budget_config());
+    write_overlay_config(&home, &shipped_read_budget_config());
     let peer_address = "100.64.0.42";
     let bin = home.root.join("netbird-bin");
     fs::create_dir_all(&bin).expect("create the provider bin");
@@ -1439,8 +1515,12 @@ fn a_read_resolves_its_target_on_the_read_budget() {
         .expect("run the remote read");
     let document = assert_json_error(&output, "request_timeout");
     let message = document["err"]["msg"].as_str().expect("error message");
+    // The error renders the timeout with `Duration`'s debug form, so the shipped
+    // 3000 ms deadline reads as `3s`: below the client default's `5s` that the
+    // old resolve path reported, which is what tells the two apart.
+    let expected = format!("timed out after {SHIPPED_READ_REQUEST_BUDGET:?}");
     assert!(
-        message.contains(&format!("{}ms", READ_REQUEST_BUDGET.as_millis())),
+        message.contains(&expected),
         "the read deadline bounds the target lookup: {message}"
     );
 }
