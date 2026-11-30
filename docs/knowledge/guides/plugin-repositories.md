@@ -292,7 +292,10 @@ The `plugin-kit-publish` workflow publishes the bundles as releases of
 `pohunekd/pohunek-plugin-kit`: a core release tag `vX.Y.Z` becomes
 `core-vX.Y.Z` once the tag release is published (never a draft or a
 prerelease), a scheduled nightly CI run becomes the prerelease
-`nightly-YYYYMMDD-<sha12>` (nightlies older than 30 days are pruned). The
+`nightly-YYYYMMDD-<sha12>` (nightlies older than 30 days are pruned,
+selected by the date in the nightly tag, never by a release's
+`createdAt`, which is the date of the kit repository's fixed `main`
+commit, #2619). The
 provenance of every published bundle verifies with `gh attestation verify`
 against the `release-evidence.yml` signer workflow before the publishing
 token is minted. The job is gated on `vars.PLUGIN_KIT_APP_ID`: it skips

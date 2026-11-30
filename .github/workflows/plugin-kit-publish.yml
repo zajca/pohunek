@@ -31,7 +31,12 @@ name: Publish the plugin kit bundles
 # digest it covers does not change.
 #
 # Nightly prereleases older than 30 days are deleted after a nightly
-# publish, so the kit repository keeps a bounded nightly history.
+# publish, so the kit repository keeps a bounded nightly history. The
+# prune selects by the date in the `nightly-YYYYMMDD-` tag, never by a
+# release's `createdAt`: `createdAt` is the date of the target commit,
+# and the kit repository's `main` never moves, so every nightly would
+# share one fixed old `createdAt` (#2619). The prune never deletes the
+# release the same run published.
 # Linux jobs are pinned to ubuntu-24.04 (#1731), never ubuntu-latest.
 
 on:
@@ -268,16 +273,21 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ steps.select.outputs.tag }}
         run: |
           set -euo pipefail
-          cutoff="$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          # A release's createdAt is the date of its target commit, and the
+          # kit repository's main never moves, so every nightly would carry
+          # one fixed old createdAt (#2619). The nightly tag carries the
+          # build date instead: nightly-YYYYMMDD-<sha12>.
+          cutoff="$(date -u -d '30 days ago' +%Y%m%d)"
           case "$cutoff" in
-            ????-??-??T??:??:??Z) ;;
-            *) echo "::error::unexpected cutoff date: $cutoff"; exit 1 ;;
+            20[0-9][0-9][01][0-9][0-3][0-9]) ;;
+            *) echo "::error::unexpected cutoff day: $cutoff"; exit 1 ;;
           esac
           gh release list --repo "$KIT_REPO" --limit 100 \
-            --json tagName,createdAt,isPrerelease --jq \
-            ".[] | select(.isPrerelease and (.tagName | startswith(\"nightly-\")) and .createdAt < \"$cutoff\") | .tagName" \
+            --json tagName,isPrerelease --jq \
+            ".[] | select(.isPrerelease and (.tagName | test(\"^nightly-[0-9]{8}-[0-9a-f]{12}\$\")) and (.tagName[8:16] < \"$cutoff\") and .tagName != \"$TAG\") | .tagName" \
           | while IFS= read -r old; do
             [ -n "$old" ] || continue
             gh release delete "$old" --repo "$KIT_REPO" --yes --cleanup-tag
