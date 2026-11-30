@@ -76,8 +76,8 @@ pub use control::{
 #[doc(inline)]
 pub use data::{
     read_frame, write_frame, write_frame_parts, CloseReason, Cursor, DataFrame, FrameError,
-    FrameHeader, FrameKind, ScreenModelId, TerminalLink, TerminalLinkSource, TerminalSnapshot,
-    MAX_DATA_HEADER_BYTES, MAX_DATA_PAYLOAD_BYTES,
+    FrameHeader, FrameKind, RepaintFragment, ScreenModelId, TerminalLink, TerminalLinkSource,
+    TerminalSnapshot, MAX_DATA_HEADER_BYTES, MAX_DATA_PAYLOAD_BYTES,
 };
 #[doc(inline)]
 pub use env::{

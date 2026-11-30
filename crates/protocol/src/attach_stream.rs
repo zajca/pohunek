@@ -71,6 +71,22 @@ pub struct AttachSnapshot {
     pub visible_lines: Vec<String>,
 }
 
+/// Position of one repaint fragment inside its complete repaint.
+///
+/// A `snapshot` frame carries this so a receiver can tell when a multi-frame
+/// repaint is complete and only then record its watermark as a resume point.
+/// Absent means the frame's payload is the whole repaint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AttachRepaintFragment.ts"))]
+pub struct AttachRepaintFragment {
+    /// Zero-based byte offset of this fragment's first payload byte within
+    /// the complete repaint.
+    pub offset: u64,
+    /// Total payload bytes across every fragment of this repaint.
+    pub total_bytes: u64,
+}
+
 /// What one attach stream frame carries.
 ///
 /// Serialized with an internal `kind` tag. An unknown `kind` from a newer
@@ -104,6 +120,13 @@ pub enum AttachStreamFrameKind {
     Snapshot {
         /// Complete terminal state beside the fragment.
         snapshot: Box<AttachSnapshot>,
+        /// Position of this frame's payload inside the complete repaint.
+        ///
+        /// Absent when the payload is the whole repaint (an older daemon);
+        /// additive within the public window, so older clients ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        fragment: Option<AttachRepaintFragment>,
     },
     /// Reports an output range no longer retained; a `snapshot` follows.
     Gap {
@@ -169,6 +192,9 @@ enum WireFrameKind {
     Snapshot {
         /// See [`AttachStreamFrameKind::Snapshot`].
         snapshot: Box<AttachSnapshot>,
+        /// See [`AttachStreamFrameKind::Snapshot`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fragment: Option<AttachRepaintFragment>,
     },
     /// See [`AttachStreamFrameKind::Gap`].
     Gap {
@@ -209,7 +235,9 @@ impl WireFrameKind {
             Self::Runtime { runtime } => AttachStreamFrameKind::Runtime { runtime },
             Self::Replay { offset } => AttachStreamFrameKind::Replay { offset },
             Self::Output { offset } => AttachStreamFrameKind::Output { offset },
-            Self::Snapshot { snapshot } => AttachStreamFrameKind::Snapshot { snapshot },
+            Self::Snapshot { snapshot, fragment } => {
+                AttachStreamFrameKind::Snapshot { snapshot, fragment }
+            }
             Self::Gap {
                 missing_start,
                 missing_end,
@@ -381,7 +409,16 @@ impl AttachStreamFrame {
         Ok(frame)
     }
 
-    fn validate(&self) -> Result<(), AttachFrameError> {
+    /// Checks the payload presence rules of the frame's kind.
+    ///
+    /// Called by the streaming decoders; a caller that decodes through
+    /// [`crate::tolerant`] must call this itself, because the tolerant entry
+    /// points decode without it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AttachFrameError`] like [`Self::decode`].
+    pub fn validate(&self) -> Result<(), AttachFrameError> {
         let payload = self.payload();
         match &self.kind {
             AttachStreamFrameKind::Replay { .. }
@@ -610,17 +647,46 @@ mod tests {
         let frame = AttachStreamFrame::with_payload(
             AttachStreamFrameKind::Snapshot {
                 snapshot: Box::new(snapshot),
+                fragment: Some(AttachRepaintFragment {
+                    offset: 3,
+                    total_bytes: 6,
+                }),
             },
             b"\x1b[2J",
         )
         .expect("frame");
         let encoded = frame.encode().expect("encode");
         let decoded = AttachStreamFrame::decode(&mut encoded.as_slice()).expect("decode");
-        let AttachStreamFrameKind::Snapshot { snapshot } = &decoded.kind else {
+        let AttachStreamFrameKind::Snapshot { snapshot, fragment } = &decoded.kind else {
             panic!("expected a snapshot frame");
         };
         assert_eq!(snapshot.watermark, OutputOffset::new(7));
         assert_eq!(snapshot.dimensions, dimensions());
+        assert_eq!(
+            fragment,
+            &Some(AttachRepaintFragment {
+                offset: 3,
+                total_bytes: 6
+            })
+        );
         assert_eq!(decoded.payload(), b"\x1b[2J".to_vec());
+    }
+
+    #[test]
+    fn a_snapshot_frame_without_fragment_decodes_for_an_older_sender() {
+        let document = br#"{"kind":"snapshot","snapshot":{"watermark":"7","dimensions":{"cols":80,"rows":24},"cursor":{"row":0,"col":3,"visible":true},"alternate_screen":false,"visible_lines":["line"]},"bytes":"G1sySg=="}"#;
+        let frame = AttachStreamFrame::decode_document(document).expect("decode without fragment");
+        let AttachStreamFrameKind::Snapshot { fragment, .. } = &frame.kind else {
+            panic!("expected a snapshot frame");
+        };
+        assert_eq!(*fragment, None);
+        // And a tolerant decode keeps the same default.
+        let tolerant = crate::tolerant::from_slice::<AttachStreamFrame>(document)
+            .expect("tolerant decode without fragment");
+        let AttachStreamFrameKind::Snapshot { fragment, .. } = &tolerant.kind else {
+            panic!("expected a snapshot frame");
+        };
+        assert_eq!(*fragment, None);
+        tolerant.validate().expect("payload present");
     }
 }

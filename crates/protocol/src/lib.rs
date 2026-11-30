@@ -60,8 +60,8 @@ pub use assistant::{
 };
 #[doc(inline)]
 pub use attach_stream::{
-    AttachFrameError, AttachSnapshot, AttachStreamFrame, AttachStreamFrameKind,
-    MAX_ATTACH_FRAME_BYTES, MAX_ATTACH_FRAME_PAYLOAD_BYTES,
+    AttachFrameError, AttachRepaintFragment, AttachSnapshot, AttachStreamFrame,
+    AttachStreamFrameKind, MAX_ATTACH_FRAME_BYTES, MAX_ATTACH_FRAME_PAYLOAD_BYTES,
 };
 #[doc(inline)]
 pub use capabilities::{

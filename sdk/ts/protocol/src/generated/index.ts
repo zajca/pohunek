@@ -19,6 +19,7 @@ export type { AssistantMaterializeResult } from "./AssistantMaterializeResult";
 export type { AttachEvent } from "./AttachEvent";
 export type { AttachHeader } from "./AttachHeader";
 export type { AttachOwnership } from "./AttachOwnership";
+export type { AttachRepaintFragment } from "./AttachRepaintFragment";
 export type { AttachResumePoint } from "./AttachResumePoint";
 export type { AttachSnapshot } from "./AttachSnapshot";
 export type { AttachStreamFormat } from "./AttachStreamFormat";

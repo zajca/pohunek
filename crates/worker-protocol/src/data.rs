@@ -93,6 +93,20 @@ pub struct TerminalSnapshot {
     pub links: Vec<TerminalLink>,
 }
 
+/// Position of one repaint fragment inside its complete ANSI repaint.
+///
+/// Sent on [`FrameKind::TerminalSnapshot`] frames when the connection
+/// negotiated a version that carries it; every fragment of one repaint
+/// repeats the same snapshot metadata and its own `fragment`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepaintFragment {
+    /// Zero-based byte offset of this fragment's first payload byte within
+    /// the complete repaint.
+    pub offset: u64,
+    /// Total payload bytes across every fragment of this repaint.
+    pub total_bytes: u64,
+}
+
 /// Where a [`TerminalLink`] was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -234,6 +248,14 @@ pub enum FrameKind {
     TerminalSnapshot {
         /// Complete terminal state.
         snapshot: TerminalSnapshot,
+        /// Position of this frame's payload inside the complete repaint.
+        ///
+        /// Present only when the connection negotiated
+        /// [`ATTACH_RESUME_VERSION`](crate::ATTACH_RESUME_VERSION) or newer, so
+        /// a receiver can tell when a multi-frame repaint is complete. Absent
+        /// means the payload is the whole repaint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fragment: Option<RepaintFragment>,
     },
     /// Reports an output range no longer retained.
     Gap {
@@ -810,6 +832,7 @@ mod tests {
                         column: 0,
                     }],
                 },
+                fragment: None,
             }),
             secret.as_bytes().to_vec(),
         )
