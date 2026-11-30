@@ -950,7 +950,11 @@ impl PtyOwner {
     /// snapshot first and live output from the snapshot watermark. With
     /// `resume_after`, the subscriber replays the retained ring from that
     /// offset instead; an offset left behind the ring arrives as an explicit
-    /// gap plus snapshot, and an offset ahead fails the attach.
+    /// gap plus snapshot. A resume whose replay range cannot be replayed
+    /// safely — the offset is ahead of the ring, a resize happened after it,
+    /// the attach applies its own different geometry, or the range holds a
+    /// terminal-query or side-effect sequence — falls back to the snapshot
+    /// seed instead of replaying or failing.
     ///
     /// Output parsing, terminal-model resize, snapshot capture, and subscriber
     /// registration share one ordering gate. Bytes already readable when the
@@ -960,8 +964,7 @@ impl PtyOwner {
     /// # Errors
     ///
     /// Returns [`PtyError`] when dimensions are invalid, the PTY resize fails,
-    /// the resume offset is ahead of the produced output, or the blocking
-    /// operation cannot complete.
+    /// or the blocking operation cannot complete.
     pub async fn attach_snapshot(
         &self,
         dimensions: Option<(u16, u16)>,
@@ -974,6 +977,7 @@ impl PtyOwner {
         }
 
         let mut resize = self.inner.resize.lock().await;
+        let current_dimensions = (resize.cols, resize.rows);
         let master = Arc::clone(&self.inner.master);
         let output = self.inner.output.clone();
         let output_order = Arc::clone(&self.inner.output_order);
@@ -1001,6 +1005,28 @@ impl PtyOwner {
                     settle_timeout: HELD_OUTPUT_SETTLE_TIMEOUT,
                 },
             )?;
+            // Decide the resume seed before the attach applies its own
+            // geometry (the attach's resize would otherwise count as a
+            // geometry change): a resume whose replay range is not safely
+            // replayable — offset ahead of the ring, a resize after the resume
+            // offset, the attach's own different dimensions, or a
+            // terminal-query / side-effect sequence in the range — seeds a
+            // full snapshot.
+            let seed = match resume_after {
+                Some(after_offset) => {
+                    let geometry_changed = dimensions
+                        .is_some_and(|dims| dims != current_dimensions)
+                        || output
+                            .last_resize_offset()
+                            .is_some_and(|resized_at| after_offset < resized_at);
+                    if geometry_changed || output.replay_has_terminal_side_effects(after_offset) {
+                        ResumeSeed::Snapshot
+                    } else {
+                        ResumeSeed::Replay(after_offset)
+                    }
+                }
+                None => ResumeSeed::Snapshot,
+            };
             if let Some((cols, rows)) = dimensions {
                 let master = master.lock().map_err(|_poison| PtyError::Poisoned)?;
                 master
@@ -1013,12 +1039,15 @@ impl PtyOwner {
                     .map_err(|source| PtyError::Io(io::Error::other(source)))?;
                 output.resize(rows, cols);
             }
-            // A resume attach replays the retained ring; the offset the
-            // worker already validated sits behind or at the next offset, so
-            // a seed is always available.
-            let subscriber = match resume_after {
-                Some(after_offset) => output.subscribe(Some(after_offset))?,
-                None => output.subscribe_terminal_snapshot(),
+            let subscriber = match seed {
+                ResumeSeed::Replay(after_offset) => match output.subscribe(Some(after_offset)) {
+                    Ok(subscriber) => subscriber,
+                    // A stale coordinate ahead of the ring falls back to the
+                    // snapshot seed instead of failing the attach.
+                    Err(RingError::OffsetAhead { .. }) => output.subscribe_terminal_snapshot(),
+                    Err(error) => return Err(error.into()),
+                },
+                ResumeSeed::Snapshot => output.subscribe_terminal_snapshot(),
             };
             Ok::<(OutputPause, OutputSubscriber), PtyError>((output_pause, subscriber))
         })
@@ -1414,6 +1443,15 @@ impl PtyOwner {
         join_thread(&self.inner.child_thread).await?;
         join_thread(&self.inner.reader_thread).await
     }
+}
+
+/// Which seed a resume attach subscribes with, decided under the ordering gate.
+#[derive(Debug, Clone, Copy)]
+enum ResumeSeed {
+    /// Replay the retained ring beginning at this offset.
+    Replay(u64),
+    /// Repaint from a complete terminal snapshot.
+    Snapshot,
 }
 
 #[derive(Debug)]
@@ -2577,6 +2615,522 @@ mod tests {
 
         let _ = pty
             .stop("cleanup-resume", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// Waits for the snapshot seed of a resume attach: the first event must be
+    /// a repaint, never a replay of the skipped range.
+    async fn await_resume_snapshot(subscriber: &mut OutputSubscriber) {
+        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, subscriber.recv())
+            .await
+            .expect("snapshot within the deadline")
+            .expect("snapshot event");
+        assert!(
+            matches!(event, OutputEvent::TerminalSnapshot(_)),
+            "the resume must fall back to a snapshot, got {event:?}"
+        );
+    }
+
+    /// A resume offset ahead of the ring falls back to the snapshot seed
+    /// instead of failing the attach. (#2536 R6)
+    #[tokio::test]
+    async fn resume_offset_ahead_falls_back_to_a_snapshot() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        let pty = PtyOwner::spawn(
+            shell(
+                "while read line; do printf 'ack-%s' \"$line\"; done",
+                cwd.path(),
+            ),
+            4096,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let (mut first, _) = attach_pty(&pty, None, None).await;
+        let mut watermark = None;
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match first.recv().await {
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        watermark = Some(chunk.terminal().watermark);
+                        if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Replay(_)) => panic!("fresh attach must not replay"),
+                    Some(OutputEvent::Output(_) | OutputEvent::Gap { .. }) => {}
+                    other => panic!("snapshot attach ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("snapshot within the deadline");
+        let watermark = watermark.expect("watermark");
+        drop(first);
+
+        // An offset beyond the produced output is a stale coordinate: the
+        // attach falls back to the snapshot seed, no error.
+        let (mut ahead, _) = attach_pty(&pty, None, Some(watermark + 4096)).await;
+        await_resume_snapshot(&mut ahead).await;
+
+        let _ = pty
+            .stop("cleanup-ahead", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// A resize committed after the resume point, or the attach's own different
+    /// geometry, falls back to the snapshot seed: the replay range holds
+    /// old-geometry bytes. (#2536 R7, R8)
+    #[tokio::test]
+    async fn resume_across_a_resize_falls_back_to_a_snapshot() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        let pty = PtyOwner::spawn(
+            shell(
+                "while read line; do printf 'ack-%s' \"$line\"; done",
+                cwd.path(),
+            ),
+            4096,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let (mut first, _) = attach_pty(&pty, None, None).await;
+        // Produce output so the resume point sits past produced bytes, then
+        // read to the marker and remember the last applied offset.
+        tokio::time::timeout(
+            HELD_ECHO_DEADLINE,
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"pre\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input deadline")
+        .expect("input");
+        let mut resume_point = None;
+        let mut observed = Vec::new();
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match first.recv().await {
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                            resume_point = Some(chunk.terminal().watermark);
+                        }
+                    }
+                    Some(OutputEvent::Replay(chunk) | OutputEvent::Output(chunk)) => {
+                        observed.extend_from_slice(&chunk.bytes);
+                        resume_point =
+                            Some(chunk.offset + u64::try_from(chunk.bytes.len()).unwrap_or(0));
+                        if observed
+                            .windows(b"ack-pre".len())
+                            .any(|window| window == b"ack-pre")
+                        {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Gap { .. }) => {}
+                    other => panic!("snapshot attach ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("marker within the deadline");
+        let resume_point = resume_point.expect("resume point past the marker");
+        drop(first);
+
+        // More output lands between the resume point and the resize, so the
+        // resize's ring offset is strictly past the resume point.
+        tokio::time::timeout(
+            HELD_ECHO_DEADLINE,
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"mid\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input deadline")
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"ack-mid").await;
+
+        // A resize during the outage: the bytes from the resume point on were
+        // produced at the new size, so the replay range starts in old geometry.
+        pty.resize("test-resize", 1, 100, 30).await.expect("resize");
+        let (mut resized, dimensions) = attach_pty(&pty, None, Some(resume_point)).await;
+        assert_eq!(dimensions, (100, 30));
+        await_resume_snapshot(&mut resized).await;
+        drop(resized);
+
+        // The attach's own different dimensions force the same fallback (R8).
+        let (mut resized_attach, _) = attach_pty(&pty, Some((120, 40)), Some(resume_point)).await;
+        await_resume_snapshot(&mut resized_attach).await;
+        drop(resized_attach);
+
+        // Control: a resume point at or after the resize replays normally.
+        let after_resize = pty.output().next_offset();
+        let (mut replay, _) = attach_pty(&pty, None, Some(after_resize)).await;
+        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, replay.recv())
+            .await
+            .expect("event within the deadline")
+            .expect("event");
+        assert!(
+            matches!(event, OutputEvent::Replay(_)),
+            "a resume at the post-resize ring end replays (empty range), got {event:?}"
+        );
+        drop(replay);
+
+        let _ = pty
+            .stop("cleanup-resize", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// Renders `bytes` as a `printf` format string of octal escapes, so a test
+    /// child prints raw query bytes verbatim.
+    fn octal(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "\\{byte:03o}");
+            out
+        })
+    }
+
+    /// A resume whose replay range holds a terminal query or side-effect
+    /// sequence falls back to a snapshot, so no stale reply reaches the
+    /// program; a sequence split across two PTY reads is still seen whole.
+    /// (#2536 R9-R11)
+    #[tokio::test]
+    async fn resume_over_a_terminal_query_falls_back_to_a_snapshot() {
+        let sequences: &[&[u8]] = &[
+            b"\x1b[6n",
+            b"\x1b[c",
+            b"\x1b[0c",
+            b"\x1b]11;?\x07",
+            b"\x1b]52;c;Zm9v\x07",
+            b"\x1b]9;notify\x07",
+            b"\x1b]777;notify\x1b\\",
+        ];
+        for sequence in sequences {
+            let config = WorkerConfig::new();
+            let cwd = crate::test_support::child_cwd();
+            // The child prints the query bytes verbatim (the ring keeps them
+            // contiguous even when the PTY read them split), then an ack.
+            let pty = PtyOwner::spawn(
+                shell(
+                    &format!(
+                        "while read line; do printf '{}'; printf 'query-ack'; done",
+                        octal(sequence)
+                    ),
+                    cwd.path(),
+                ),
+                4096,
+                config.subscriber_bytes,
+                config.input_dedup_entries,
+                config.input_stall,
+                config.answer_program_status_probe,
+                &config.probe_foreground_programs,
+            )
+            .expect("spawn PTY");
+            let (mut first, _) = attach_pty(&pty, None, None).await;
+            let mut watermark = None;
+            tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+                loop {
+                    match first.recv().await {
+                        Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                            watermark = Some(chunk.terminal().watermark);
+                            if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                                break;
+                            }
+                        }
+                        Some(OutputEvent::Replay(_)) => panic!("fresh attach must not replay"),
+                        Some(OutputEvent::Output(_) | OutputEvent::Gap { .. }) => {}
+                        other => panic!("snapshot attach ended early: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("snapshot within the deadline");
+            let watermark = watermark.expect("watermark");
+            drop(first);
+
+            // The query lands in the missing range after the resume point.
+            tokio::time::timeout(
+                HELD_ECHO_DEADLINE,
+                pty.input().execute_stream(vec![InputFragment {
+                    bytes: b"q\n".to_vec(),
+                    delay_after: Duration::ZERO,
+                }]),
+            )
+            .await
+            .expect("input deadline")
+            .expect("input");
+            let _seen = await_ring_marker(&pty, b"query-ack").await;
+
+            let (mut resumed, _) = attach_pty(&pty, None, Some(watermark)).await;
+            await_resume_snapshot(&mut resumed).await;
+            drop(resumed);
+
+            // Control: a resume point past the query replays the range normally.
+            let after = pty.output().next_offset();
+            let (mut control, _) = attach_pty(&pty, None, Some(after)).await;
+            let event = tokio::time::timeout(HELD_ECHO_DEADLINE, control.recv())
+                .await
+                .expect("event within the deadline")
+                .expect("event");
+            assert!(
+                matches!(event, OutputEvent::Replay(_)),
+                "a resume past the query replays, got {event:?}"
+            );
+            drop(control);
+
+            let _ = pty
+                .stop("cleanup-query", stop_grace(), kill_reap())
+                .await
+                .expect("cleanup");
+        }
+    }
+
+    /// A query sequence the PTY delivered split across two reads (`ESC [ 6`
+    /// then `n`) is still seen whole: the scan runs over the contiguous ring
+    /// range, so the resume falls back to a snapshot. (#2536 R11)
+    #[tokio::test]
+    async fn a_split_query_still_blocks_replay() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        let pty = PtyOwner::spawn(
+            shell(
+                "while read line; do printf '\\033[6'; printf 'n'; printf 'split-ack'; done",
+                cwd.path(),
+            ),
+            4096,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let (mut first, _) = attach_pty(&pty, None, None).await;
+        let mut watermark = None;
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match first.recv().await {
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        watermark = Some(chunk.terminal().watermark);
+                        if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Replay(_)) => panic!("fresh attach must not replay"),
+                    Some(OutputEvent::Output(_) | OutputEvent::Gap { .. }) => {}
+                    other => panic!("snapshot attach ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("snapshot within the deadline");
+        let watermark = watermark.expect("watermark");
+        drop(first);
+
+        tokio::time::timeout(
+            HELD_ECHO_DEADLINE,
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"s\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input deadline")
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"split-ack").await;
+
+        let (mut resumed, _) = attach_pty(&pty, None, Some(watermark)).await;
+        await_resume_snapshot(&mut resumed).await;
+
+        let _ = pty
+            .stop("cleanup-split", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// A resume point exactly at the ring end is an empty replay range: no
+    /// repaint is seeded and the next live output continues the stream.
+    /// (#2536 R12)
+    #[tokio::test]
+    async fn resume_at_the_current_end_sends_no_repaint() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        let pty = PtyOwner::spawn(
+            shell(
+                "while read line; do printf 'ack-%s' \"$line\"; done",
+                cwd.path(),
+            ),
+            4096,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let (mut first, _) = attach_pty(&pty, None, None).await;
+        let mut watermark = None;
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match first.recv().await {
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        watermark = Some(chunk.terminal().watermark);
+                        if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Replay(_)) => panic!("fresh attach must not replay"),
+                    Some(OutputEvent::Output(_) | OutputEvent::Gap { .. }) => {}
+                    other => panic!("snapshot attach ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("snapshot within the deadline");
+        let watermark = watermark.expect("watermark");
+        drop(first);
+        // Drain the ring to its end so the resume point sits at next_offset.
+        let mut drain = pty.subscribe_output(Some(watermark)).expect("drain");
+        while pty.output().next_offset() > watermark {
+            let _ = tokio::time::timeout(HELD_ECHO_DEADLINE, drain.recv())
+                .await
+                .expect("drain within the deadline");
+        }
+        let end = pty.output().next_offset();
+        drop(drain);
+
+        let (mut resumed, _) = attach_pty(&pty, None, Some(end)).await;
+        // No repaint: the first event after new input is live output at the
+        // ring end.
+        tokio::time::timeout(
+            HELD_ECHO_DEADLINE,
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"end\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input deadline")
+        .expect("input");
+        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, resumed.recv())
+            .await
+            .expect("event within the deadline")
+            .expect("event");
+        match event {
+            OutputEvent::Replay(chunk) if chunk.bytes.is_empty() => {}
+            OutputEvent::Output(chunk) => {
+                assert!(chunk.offset >= end, "live output continues at the ring end");
+            }
+            other => panic!("a resume at the ring end sends no repaint, got {other:?}"),
+        }
+        await_marker(
+            &mut resumed,
+            b"ack-end",
+            "live output after the empty replay",
+        )
+        .await;
+
+        let _ = pty
+            .stop("cleanup-end", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// A slow reader during the replay whose queue overruns the ring turns the
+    /// replay into a gap plus a complete repaint. (#2536 R13)
+    #[tokio::test]
+    async fn replay_overrun_turns_into_a_gap_and_repaint() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        let pty = PtyOwner::spawn(
+            shell(
+                "while read line; do i=1; while [ $i -le 64 ]; do printf 'flood-%s-%s;' \"$line\" \"$i\"; i=$((i+1)); done; done",
+                cwd.path(),
+            ),
+            4096,
+            256,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let (mut first, _) = attach_pty(&pty, None, None).await;
+        let mut watermark = None;
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match first.recv().await {
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        watermark = Some(chunk.terminal().watermark);
+                        if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Replay(_)) => panic!("fresh attach must not replay"),
+                    Some(OutputEvent::Output(_) | OutputEvent::Gap { .. }) => {}
+                    other => panic!("snapshot attach ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("snapshot within the deadline");
+        let watermark = watermark.expect("watermark");
+        drop(first);
+
+        // The resumed subscriber attaches at the resume point and then does
+        // not read while far more than its 256-byte queue floods in: the
+        // queue overruns into a gap + repaint.
+        let (mut resumed, _) = attach_pty(&pty, None, Some(watermark)).await;
+        tokio::time::timeout(
+            HELD_ECHO_DEADLINE,
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"flood\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input deadline")
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"flood-flood-1").await;
+
+        let mut saw_gap = false;
+        let mut saw_snapshot = false;
+        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            loop {
+                match resumed.recv().await {
+                    Some(OutputEvent::Gap { .. }) => saw_gap = true,
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        saw_snapshot = true;
+                        if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Replay(_) | OutputEvent::Output(_)) => {}
+                    other => panic!("overrun resume ended early: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("gap and repaint within the deadline");
+        assert!(saw_gap, "the overrun replay turns into a gap");
+        assert!(saw_snapshot, "the gap is followed by a complete repaint");
+
+        let _ = pty
+            .stop("cleanup-overrun", stop_grace(), kill_reap())
             .await
             .expect("cleanup");
     }

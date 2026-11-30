@@ -4359,6 +4359,8 @@ where
                 worker_instance_id,
                 payload_limit,
                 snapshot,
+                chunk.offset,
+                chunk.total_bytes,
                 &chunk.bytes,
             )
             .await
@@ -4454,6 +4456,14 @@ where
 }
 
 /// Frames one terminal repaint; every fragment carries the same snapshot header.
+///
+/// On a connection that negotiated [`ATTACH_RESUME_VERSION`] or newer, each
+/// fragment also carries its position inside the complete repaint, so a
+/// receiver can tell when a multi-frame repaint is complete.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream framing keeps authenticated stream identity, payload bounds and repaint position explicit"
+)]
 async fn write_terminal_chunks<W>(
     writer: &mut W,
     version: Version,
@@ -4461,21 +4471,34 @@ async fn write_terminal_chunks<W>(
     worker_instance_id: &WorkerInstanceId,
     payload_limit: usize,
     snapshot: WireTerminalSnapshot,
+    repaint_offset: usize,
+    repaint_total_bytes: usize,
     ansi: &[u8],
 ) -> Result<(), WorkerError>
 where
     W: AsyncWrite + Unpin + Send,
 {
-    let header = FrameHeader {
-        version,
-        stream_id: stream_id.clone(),
-        worker_instance_id: worker_instance_id.clone(),
-        kind: FrameKind::TerminalSnapshot { snapshot },
-    };
+    let carries_fragment = version >= pohunek_worker_protocol::ATTACH_RESUME_VERSION;
+    let total = u64::try_from(repaint_total_bytes).unwrap_or(u64::MAX);
+    let mut fragment_offset = u64::try_from(repaint_offset).unwrap_or(u64::MAX);
     for bytes in ansi.chunks(payload_limit) {
+        let header = FrameHeader {
+            version,
+            stream_id: stream_id.clone(),
+            worker_instance_id: worker_instance_id.clone(),
+            kind: FrameKind::TerminalSnapshot {
+                snapshot: snapshot.clone(),
+                fragment: carries_fragment.then_some(pohunek_worker_protocol::RepaintFragment {
+                    offset: fragment_offset,
+                    total_bytes: total,
+                }),
+            },
+        };
         protocol::write_frame_parts(writer, &header, bytes)
             .await
             .map_err(|error| WorkerError::Protocol(error.to_string()))?;
+        fragment_offset =
+            fragment_offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     }
     Ok(())
 }
@@ -12144,6 +12167,8 @@ mod tests {
             &worker_instance_id,
             MAX_DATA_PAYLOAD_BYTES,
             snapshot.clone(),
+            0,
+            ansi.len(),
             &ansi,
         )
         .await
@@ -12156,12 +12181,25 @@ mod tests {
                 .expect("read terminal snapshot frame")
                 .expect("terminal snapshot frame");
             let (header, bytes) = frame.into_parts();
-            assert!(matches!(
-                header.kind,
-                FrameKind::TerminalSnapshot {
-                    snapshot: ref framed
-                } if framed == &snapshot
-            ));
+            // CURRENT_VERSION carries the fragment position, so every frame
+            // of the repaint reports where its payload sits in the whole.
+            let FrameKind::TerminalSnapshot {
+                snapshot: ref framed,
+                fragment,
+            } = header.kind
+            else {
+                panic!("expected a terminal snapshot frame");
+            };
+            assert_eq!(framed, &snapshot);
+            let fragment = fragment.expect("v9 frames carry their repaint position");
+            assert_eq!(
+                fragment.offset,
+                u64::try_from(repaint.len()).unwrap_or(u64::MAX)
+            );
+            assert_eq!(
+                fragment.total_bytes,
+                u64::try_from(ansi.len()).unwrap_or(u64::MAX)
+            );
             assert!(bytes.len() <= MAX_DATA_PAYLOAD_BYTES);
             repaint.extend_from_slice(&bytes);
         }
