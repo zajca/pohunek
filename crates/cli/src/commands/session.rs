@@ -1621,7 +1621,9 @@ pub(crate) async fn run_search(
             Err(error) => Err(CliError::Protocol(error)),
         }
     } else {
-        // Each host resolves its own targets and one search carries them.
+        // Each host resolves its own targets and one search carries them; the
+        // per-host results print as exactly one JSON document, never one
+        // envelope per host.
         let mut groups: BTreeMap<String, (PinnedHost, Vec<SessionId>)> = BTreeMap::new();
         for target in &targets {
             let host = target.host.as_deref().unwrap_or(global_host);
@@ -1633,19 +1635,26 @@ pub(crate) async fn run_search(
                 .1
                 .push(SessionId(resolved.session_id));
         }
+        let mut results: Vec<host_fanout::HostResult<protocol::SessionSearchResult>> =
+            Vec::with_capacity(groups.len());
         for (host, (pinned, session_ids)) in &groups {
             let params = build_search_params(pattern, session_ids, &args)?;
             let mut client = crate::client::Client::connect_pinned(pinned, paths).await?;
             match client.session_search(params).await {
-                Ok(result) => {
-                    if json {
-                        print!("{}", crate::commands::render_json(&result)?);
-                    } else {
-                        print!("{}", render_search_human(&result, Some(host)));
-                    }
-                }
+                Ok(result) => results.push(host_fanout::HostResult::success(
+                    host_fanout::HostTarget::new(host.clone(), host.clone()),
+                    result,
+                )),
                 Err(error) => return Err(error),
             }
+        }
+        if json {
+            print!(
+                "{}",
+                crate::commands::render_json(&AllHostsSearchJson { hosts: &results })?
+            );
+        } else {
+            print!("{}", render_all_hosts_search_human(&results));
         }
         Ok(())
     }
@@ -1676,6 +1685,23 @@ struct AllHostsSearchJson<'a> {
     hosts: &'a [host_fanout::HostResult<protocol::SessionSearchResult>],
 }
 
+/// Escapes terminal control characters in a human-rendered excerpt.
+///
+/// A clipped escape or OSC sequence in raw PTY output would leave the
+/// operator's terminal in a bad state, so every C0 control and DEL becomes a
+/// visible `\xNN` escape; the JSON rendering keeps the raw excerpt.
+fn escape_excerpt(excerpt: &str) -> String {
+    let mut escaped = String::with_capacity(excerpt.len());
+    for character in excerpt.chars() {
+        if character < ' ' || character == '\u{7f}' {
+            let _ = write!(escaped, "\\x{:02x}", u32::from(character));
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 /// Renders one host's search result for human output; `host` labels the block
 /// when more than one daemon answered.
 fn render_search_human(result: &protocol::SessionSearchResult, host: Option<&str>) -> String {
@@ -1692,19 +1718,24 @@ fn render_search_human(result: &protocol::SessionSearchResult, host: Option<&str
             let _ = writeln!(output, "session {}", hit.session_id.0);
             last_session = Some(hit.session_id.0.as_str());
         }
-        let _ = writeln!(output, "  {}  {}", hit.offset.get(), hit.excerpt);
-    }
-    for skip in result.skipped() {
         let _ = writeln!(
             output,
-            "skipped {} ({})",
-            skip.session_id.0,
-            match skip.reason {
-                protocol::SessionSearchSkipReason::SearchUnsupported => "no search support",
-                protocol::SessionSearchSkipReason::RuntimeChanged => "runtime changed",
-                protocol::SessionSearchSkipReason::ScanFailed => "scan failed",
-            }
+            "  {}  {}",
+            hit.offset.get(),
+            escape_excerpt(&hit.excerpt)
         );
+    }
+    for skip in result.skipped() {
+        let label = match skip.reason {
+            protocol::SessionSearchSkipReason::SearchUnsupported => "no search support".to_owned(),
+            protocol::SessionSearchSkipReason::RuntimeChanged => "runtime changed".to_owned(),
+            protocol::SessionSearchSkipReason::ScanFailed => "scan failed".to_owned(),
+            protocol::SessionSearchSkipReason::DeadlineTruncated => {
+                "deadline passed before scan".to_owned()
+            }
+            other => other.to_string(),
+        };
+        let _ = writeln!(output, "skipped {} ({label})", skip.session_id.0);
     }
     let flags = [
         (
