@@ -527,6 +527,14 @@ export class Client {
         unsupported: (host) => ClientError.sessionRemoveTreeUnsupported(host),
       });
     }
+    // A daemon that predates `session.search` answers `method_not_found`; the
+    // client refuses to send without the advertised flag.
+    if (request.method === "session.search") {
+      await this.requireCapability(connection, {
+        flag: "session_search_supported",
+        unsupported: (host) => ClientError.sessionSearchUnsupported(host),
+      });
+    }
     if (request.method === "session.retention.sweep" && carriesRetentionSelector(request.params)) {
       await this.requireCapability(connection, {
         flag: "session_retention_selector_supported",
