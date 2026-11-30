@@ -4,15 +4,9 @@
 # Format: `<workspace-relative path> <count>`. Counts may only go down;
 # regenerate with the ignored `regenerate_production_deadline_baseline` test.
 crates/cli/src/commands/discovery_cache.rs 1
-crates/cli/src/commands/integration.rs 9
-crates/cli/src/hermes_integration/lifecycle.rs 30
-crates/cli/src/hermes_integration/policy.rs 15
-crates/cli/src/hermes_integration/setup_plan_tests.rs 6
 crates/cli/src/service/usage.rs 5
-crates/cli/tests/support/release_scenario.rs 2
 crates/client/src/discovery.rs 7
 crates/client/tests/request_response.rs 1
-crates/daemon/src/integration/reporter_retry_tests.rs 1
 crates/daemon/src/session/mod.rs 2
 crates/daemon/src/session/package_scenarios/newer_version_tests.rs 14
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 27
@@ -23,10 +17,8 @@ crates/daemon/tests/health_socket/agent_options.rs 5
 crates/daemon/tests/health_socket/native_recovery.rs 1
 crates/daemon/tests/pi_program_status.rs 1
 crates/daemon/tests/program_status_session.rs 1
-crates/daemon/tests/stop_grace.rs 1
 crates/daemon/tests/upgrade_preflight.rs 22
 crates/netbird/src/status.rs 2
-crates/protocol/tests/roundtrip.rs 1
 crates/session-worker/src/pty.rs 1
 crates/session-worker/src/server.rs 1
 crates/xtask/src/hermes.rs 33

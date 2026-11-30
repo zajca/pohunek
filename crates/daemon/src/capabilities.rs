@@ -758,7 +758,7 @@ impl ProbeEnvironment {
 ///
 /// `environment` carries the `PATH` the launched agent will see; the probe
 /// runs under it.
-// production-deadline: #2111 this carrier arms VERSION_PROBE_TIMEOUT on the ambient clock
+// production-deadline: #499 pre-existing carrier (daaf6049a) arms VERSION_PROBE_TIMEOUT on the ambient clock
 pub(crate) fn validate_definition_launch(
     definition: &RuntimeDefinition,
     spawn: Spawn<'_>,
@@ -1440,7 +1440,7 @@ strategy = "none"
         let binary = hermes.display().to_string();
         let definition = hermes_definition();
         let validate = |binary: &str| {
-            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
+            // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
             validate_definition_launch(
                 &definition,
                 Spawn::Program(binary),
@@ -1573,7 +1573,7 @@ strategy = "none"
             ("UV_PROJECT_ENVIRONMENT", "ambient-python-sentinel"),
             ("POHUNEK_PROBE_SENTINEL", "present"),
         ];
-        // timing-allowed: #2111 the fixture probe answers at once; the budget only bounds a hung fake
+        // timing-allowed: #964 pre-existing probe call site (b26d8edf1); the budget only bounds a hung fake
         let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &seeded_env, &Instant::now);
         assert!(matches!(outcome, ProbeOutcome::Output(_)), "{outcome:?}");
         assert_eq!(
@@ -1917,7 +1917,7 @@ strategy = "none"
         assert!(supported.available);
         assert_eq!(supported.version.as_deref(), Some("1.0.2"));
         assert_eq!(supported.supported, Some(true));
-        // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
+        // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
         let validated = validate_definition_launch(
             &definition,
             Spawn::Program(&binary),
@@ -1945,7 +1945,7 @@ strategy = "none"
             assert!(runtime.available, "{output:?}");
             assert_eq!(runtime.version.as_deref(), version, "{output:?}");
             assert_eq!(runtime.supported, Some(false), "{output:?}");
-            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
+            // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
             let error = validate_definition_launch(
                 &definition,
                 Spawn::Program(&binary),
@@ -2047,7 +2047,7 @@ strategy = "none"
         );
         let binary = fixture.tool.display().to_string();
         assert!(
-            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
+            // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
             validate_definition_launch(
                 &definition,
                 Spawn::Program(&binary),
@@ -2056,7 +2056,7 @@ strategy = "none"
             .is_ok(),
             "an interpreter inside the range launches"
         );
-        // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
+        // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
         let error = validate_definition_launch(
             &definition,
             Spawn::Program(&binary),
@@ -2207,7 +2207,7 @@ strategy = "none"
             assert_eq!(runtime.version.as_deref(), Some(version), "{line}");
             assert_eq!(runtime.supported, Some(true), "{line}");
             assert!(
-                // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
+                // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
                 validate_definition_launch(
                     &definition,
                     Spawn::Program(&binary),
@@ -2245,7 +2245,7 @@ strategy = "none"
             );
             assert_eq!(runtime.version, None, "{banner:?}");
             assert_eq!(runtime.supported, Some(false), "{banner:?}");
-            // timing-allowed: #2111 the probe budget only bounds a hung fake agent; the fake answers at once
+            // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
             let error = validate_definition_launch(
                 &definition,
                 Spawn::Program(&binary),

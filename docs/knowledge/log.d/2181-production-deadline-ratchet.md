@@ -50,10 +50,12 @@ What the ratchet flags and what it does not, per the two #2181 shapes. A
 test-local `fn` whose body arms a real-clock deadline is a helper and its
 callers are flagged (chains included, the call inheriting the helper's clock;
 the `Rig::start` -> `Rig::start_with` fixture mirrors the chain of
-`crates/daemon/tests/health_socket/project_candidates.rs`). The #2111 direct
-shape is flagged where a test calls the marked carrier by name (the
-`validate_definition_launch` call sites — pre-existing calls, not #2111's) and
-where it hands the constant to a budget-named parameter of a same-file `fn`.
+`crates/daemon/tests/health_socket/project_candidates.rs`). The pre-existing
+call sites are flagged: a test that calls the marked carrier by name (the
+`validate_definition_launch` call sites, from daaf6049a) and one that hands the
+constant to a budget-named parameter of a same-file `fn` (the
+`capabilities.rs:1576` probe call, from b26d8edf1). The #2111 shape — the
+indirect reach through `session.new` — is not flagged.
 Not flagged, as known gaps filed as design questions on #2181: the #2169
 shape, where the deadline reaches the test through a `Default` config
 (`..SessionRegistryConfig::default()` -> `CandidateConfig::default()` ->

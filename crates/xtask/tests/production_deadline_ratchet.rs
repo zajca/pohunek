@@ -1,7 +1,8 @@
 //! Ratchet on production deadlines that test code runs on the real clock.
 //!
 //! The other timing ratchets count literals and sleeps. They miss the shapes
-//! that cost review rounds (#2169, #2111, #2139): a named budget constant in
+//! that cost review rounds (#2169, #2139, and the #2111 shape — the indirect
+//! reach through `session.new`, not flagged below): a named budget constant in
 //! a timer position — `tokio::time::timeout(RECORD_WINDOW, ..)` — is not a
 //! literal, and a test that reaches a production deadline through the code it
 //! calls names no budget at all. When such a test runs with neither an
@@ -64,7 +65,12 @@
 //! A call resolves to the defining item: an associated `fn` counts only
 //! through its own impl block (`Fixture::new` never makes `Vec::new` or
 //! `Command::new` count), and a method call `.name(` only when the file
-//! defines or imports no other item of that name.
+//! defines or imports no other item of that name. A budget-named field,
+//! parameter or argument counts only when the same file arms a clock — a
+//! `Duration::from_*` constructor, an `Instant`, or a
+//! `tokio::time::timeout`/`sleep`/`thread::sleep` call — because config values
+//! that are only validated, serialized or asserted (the Hermes policy values)
+//! never run on a clock.
 //!
 //! Not counted: a tokio timer (a `timeout(..)` first argument or a
 //! `tokio::time::sleep(..)` argument) is exempted by a test item declared
@@ -627,13 +633,27 @@ fn impl_self_type(header: &str) -> &str {
 }
 
 /// The `impl` blocks of `skeleton`: (open brace, close brace, self type name).
-/// The self type is the last identifier of the header once its generic groups
-/// are stripped (`impl<T> Trait<T> for Foo<T>` -> `Foo`).
+/// The self type is the last identifier of the header before its `where`
+/// clause, once the generic groups are stripped (`impl<T> Trait<T> for Foo<T>`
+/// -> `Foo`). An `impl Trait` in parameter or return position
+/// (`f(x: impl FnOnce(..))`, `-> impl Trait`) is a type, not an impl block.
 fn impl_blocks(skeleton: &str) -> Vec<(usize, usize, &str)> {
     let bytes = skeleton.as_bytes();
     let mut found = Vec::new();
     for (at, _) in skeleton.match_indices("impl") {
         if !starts_word(bytes, at) || bytes.get(at + 4).copied().is_some_and(is_ident) {
+            continue;
+        }
+        // Skip an `impl Trait` bound in parameter or return position.
+        let mut before = at;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        let bound = matches!(
+            bytes.get(before.wrapping_sub(1)),
+            Some(b':' | b'(' | b',' | b'&')
+        ) || (before >= 2 && &bytes[before - 2..before] == b"->");
+        if bound {
             continue;
         }
         let header_start = skip_whitespace(bytes, at + 4);
@@ -652,16 +672,36 @@ fn impl_blocks(skeleton: &str) -> Vec<(usize, usize, &str)> {
         if open == usize::MAX {
             continue;
         }
-        let self_type = impl_self_type(&skeleton[header_start..open])
-            .rsplit("::")
-            .next()
-            .unwrap_or("");
+        let header = &skeleton[header_start..open];
+        let header = match header.match_indices("where").find(|(i, _)| {
+            starts_word(header.as_bytes(), *i)
+                && !header.as_bytes().get(i + 5).copied().is_some_and(is_ident)
+        }) {
+            Some((i, _)) => &header[..i],
+            None => header,
+        };
+        let self_type = impl_self_type(header).rsplit("::").next().unwrap_or("");
         if self_type.is_empty() {
             continue;
         }
         found.push((open, matching_close(bytes, open), self_type));
     }
     found
+}
+
+/// Whether the file arms a clock anywhere: a `Duration::from_*` constructor,
+/// an `Instant`, or a timer call (`tokio::time::timeout`/`sleep`,
+/// `sleep_until`, `thread::sleep`; deadline arithmetic sits inside those
+/// arguments). A file that never arms a clock only validates, serializes or
+/// asserts its budget values — the Hermes policy values — so its
+/// budget-named fields, parameters and arguments do not count.
+fn arms_clock(skeleton: &str) -> bool {
+    skeleton.contains("Duration::from_")
+        || contains_word(skeleton, "Instant")
+        || skeleton.contains("time::timeout")
+        || skeleton.contains("time::sleep")
+        || skeleton.contains("sleep_until")
+        || skeleton.contains("thread::sleep")
 }
 
 /// Identifiers the `use ..;` statements of `skeleton` bring into scope,
@@ -1137,7 +1177,10 @@ fn resolve_call<'a>(
 
 /// The candidates that do not depend on the flagged helpers: timer, sleep,
 /// budget, carrier and deadline-argument positions. `resolved[i]` is the
-/// `FnDef` index call `call_list[i]` resolves to, when unambiguous.
+/// `FnDef` index call `call_list[i]` resolves to, when unambiguous. Budget
+/// fields and deadline arguments count only in a file that arms a clock
+/// (`arms_clock`): config values that are only validated, serialized or
+/// asserted never run on a clock.
 fn base_candidates(
     skeleton: &str,
     occurrences: &[(usize, &str)],
@@ -1145,6 +1188,7 @@ fn base_candidates(
     fns: &[FnDef<'_>],
     call_list: &[Call<'_>],
     resolved: &[Option<usize>],
+    arms_clock: bool,
 ) -> Vec<(usize, Kind, bool)> {
     let bytes = skeleton.as_bytes();
     let mut candidates: Vec<(usize, Kind, bool)> =
@@ -1157,11 +1201,13 @@ fn base_candidates(
             .into_iter()
             .map(|(at, tokio_timer)| (at, Kind::SleepArgument, tokio_timer)),
     );
-    candidates.extend(
-        budget_rhs_candidates(skeleton, occurrences, registry)
-            .into_iter()
-            .map(|at| (at, Kind::BudgetField, true)),
-    );
+    if arms_clock {
+        candidates.extend(
+            budget_rhs_candidates(skeleton, occurrences, registry)
+                .into_iter()
+                .map(|at| (at, Kind::BudgetField, true)),
+        );
+    }
     // A carrier runs on the std clock with a blocking run, which a paused
     // tokio clock does not virtualize, so it is never exempted by
     // `start_paused` — treated like `thread::sleep`.
@@ -1172,10 +1218,15 @@ fn base_candidates(
     );
     // A registered constant in the argument position of a budget-named
     // parameter of a call to a function defined in the same file: the
-    // `capabilities.rs:1576` shape. Virtualized like a tokio timer unless the
-    // call also hands the callee's clock parameter the ambient `Instant::now`
-    // — then the deadline runs on the real clock and is never virtualized.
+    // `capabilities.rs:1576` shape (a pre-existing probe call site from
+    // b26d8edf1). Virtualized like a tokio timer unless the call also hands
+    // the callee's clock parameter the ambient `Instant::now` — then the
+    // deadline runs on the real clock and is never virtualized. Counts only
+    // in a file that arms a clock.
     for (call, def_index) in call_list.iter().zip(resolved) {
+        if !arms_clock {
+            continue;
+        }
         let Some(def_index) = def_index else {
             continue;
         };
@@ -1267,6 +1318,7 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
             &fns,
             &call_list,
             &resolved,
+            arms_clock(skeleton),
         );
         // A `fn` whose body already holds a finding arms a real-clock
         // deadline, so its calls in test code are findings too. Iterate to a
@@ -1423,7 +1475,7 @@ fn test_code_stays_within_the_production_deadline_baseline() {
     let (scan, registry) = scan_workspace();
     // The carrier rule must be exercised on the real tree, not only on the
     // fixtures below: the workspace registry holds the marked production
-    // carrier that #2111's unit tests call directly.
+    // carrier (a pre-existing call site from daaf6049a).
     assert!(
         registry.registers("validate_definition_launch", Registration::Carrier),
         "the workspace registry holds no marked real carrier"
@@ -1459,11 +1511,12 @@ fn scan_one(path: &str, text: &str) -> Scan {
 
 const DEMO: &str = "crates/demo/src/lib.rs";
 
-/// The production header of a fixture: the marked #2111 carrier, the
-/// harvested probe deadline, read timeout and #2169 default deadline, an
-/// unmarked injected-clock variant and a production caller.
+/// The production header of a fixture: the marked carrier (a pre-existing
+/// call site from daaf6049a), the harvested probe deadline, read timeout and
+/// #2169 default deadline, an unmarked injected-clock variant and a
+/// production caller.
 const PRODUCTION: &str = "\
-// production-deadline: #2111 the probe deadline the launch validation arms on the ambient clock
+// production-deadline: #499 pre-existing carrier (daaf6049a) arms the probe deadline on the ambient clock
 fn validate_definition_launch(definition: &Definition, spawn: Spawn, environment: &Env) -> Scan {
     validate_definition_launch_with_clock(definition, spawn, environment, VERSION_PROBE_TIMEOUT, &Instant::now)
 }
@@ -1562,7 +1615,7 @@ fn the_fixed_carrier_shape_injects_a_clock_or_takes_the_escape() {
     let injected = fixture(&in_test("    validate_with_clock(&config, &Instant::now);"));
     assert!(scan_one(DEMO, &injected).counted.is_empty());
     let escaped = fixture(&in_test(
-        "    // timing-allowed: #2111 the probe budget only bounds a hung fake agent\n    \
+        "    // timing-allowed: #499 pre-existing carrier call site; the probe budget only bounds a hung fake agent\n    \
          validate_definition_launch(&definition, spawn, &env);",
     ));
     assert!(scan_one(DEMO, &escaped).counted.is_empty());
@@ -1853,6 +1906,107 @@ fn an_associated_helper_counts_only_through_its_own_impl() {
     );
 }
 
+/// A production header that registers a deadline without arming a clock: an
+/// integer `_ms` constant needs no `Duration::from_*` call.
+const MS_ONLY_PRODUCTION: &str = "const READ_TIMEOUT_MS: u64 = 250;\n";
+
+#[test]
+fn a_config_only_budget_field_is_not_flagged_but_the_armed_one_is() {
+    // The Hermes policy shape: a budget value that is only validated,
+    // serialized or asserted arms no clock, so the field does not count.
+    let config_only = format!(
+        "{MS_ONLY_PRODUCTION}\n{}",
+        in_test(
+            "    let config = Config { stop_grace_ms: READ_TIMEOUT_MS };\n    \
+             assert_eq!(config.stop_grace_ms, READ_TIMEOUT_MS);"
+        )
+    );
+    let scan = scan_one(DEMO, &config_only);
+    assert!(
+        scan.counted.is_empty(),
+        "a config-only budget field in a file that never arms a clock: {scan:?}"
+    );
+    // The same field in a file that arms a clock counts again.
+    let armed = format!(
+        "{MS_ONLY_PRODUCTION}\n{}",
+        in_test(
+            "    let config = Config { stop_grace_ms: READ_TIMEOUT_MS };\n    \
+             tokio::time::timeout(Duration::from_millis(50), fut).await;"
+        )
+    );
+    let field = line_of(
+        &armed,
+        "let config = Config { stop_grace_ms: READ_TIMEOUT_MS };",
+    );
+    assert!(field > 0, "the fixture needle vanished");
+    let scan = scan_one(DEMO, &armed);
+    assert_eq!(
+        lines(&scan),
+        [(field, Kind::BudgetField)],
+        "the armed file's budget field must count: {scan:?}"
+    );
+}
+
+/// An `impl Trait` in parameter position (`impl FnOnce(..)`, as in the real
+/// #2169 `Rig::start_with`) is a type, not an impl block: it must not shadow
+/// the real `impl Rig` when resolving `Self::` calls inside the fn body.
+const IMPL_PARAM: &str = "\
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rig {
+        config: Config,
+    }
+
+    impl Rig {
+        fn start_with(tag: &str, configure: impl FnOnce(&mut Config)) -> Self {
+            let mut config = Config { deadline: DEFAULT_DEADLINE };
+            configure(&mut config);
+            let _again = Self::armed();
+            Rig { config }
+        }
+
+        fn armed() -> Config {
+            Config { deadline: DEFAULT_DEADLINE }
+        }
+    }
+
+    #[test]
+    fn a_scenario() {
+        let rig = Rig::start_with(\"pcand\", |_| {});
+        assert_eq!(rig.config.deadline, DEFAULT_DEADLINE);
+    }
+}
+";
+
+#[test]
+fn an_impl_trait_parameter_is_not_an_impl_block() {
+    let text = format!("{PRODUCTION}\n{IMPL_PARAM}");
+    let scan = scan_one(DEMO, &text);
+    let binding_a = line_of(
+        &text,
+        "let mut config = Config { deadline: DEFAULT_DEADLINE };",
+    );
+    let binding_b = line_of(&text, "Config { deadline: DEFAULT_DEADLINE }");
+    let armed_call = line_of(&text, "let _again = Self::armed();");
+    let scenario = line_of(&text, "let rig = Rig::start_with(\"pcand\", |_| {});");
+    assert!(
+        binding_a > 0 && binding_b > 0 && armed_call > 0 && scenario > 0,
+        "the fixture needles vanished: {binding_a} {binding_b} {armed_call} {scenario}"
+    );
+    assert_eq!(
+        lines(&scan),
+        [
+            (binding_a, Kind::BudgetField),
+            (armed_call, Kind::DeadlineHelper),
+            (binding_b, Kind::BudgetField),
+            (scenario, Kind::DeadlineHelper),
+        ],
+        "Self::armed() inside the impl-FnOnce-parameter fn must still resolve to impl Rig: {scan:?}"
+    );
+}
+
 /// The `capabilities.rs:1576` shape: a test-local probe runner with a
 /// budget-named `timeout` parameter, called with the production
 /// `VERSION_PROBE_TIMEOUT` and the ambient clock.
@@ -1911,7 +2065,7 @@ fn the_fixed_probe_call_takes_the_escape_or_the_sanctioned_bound() {
         "{PRODUCTION}\n{}",
         PROBE.replace(
             "        let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &[], &Instant::now);",
-            "        // timing-allowed: #2111 the fixture probe answers at once\n        \
+            "        // timing-allowed: #964 pre-existing probe call site (b26d8edf1); the fixture probe answers at once\n        \
              let outcome = run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, &[], &Instant::now);"
         )
     );
@@ -2038,7 +2192,7 @@ fn a_malformed_production_deadline_marker_fails() {
 fn a_valid_marker_that_names_no_item_fails() {
     // A doc comment between the marker and the item: blanked in the skeleton,
     // so the marker registers nothing and must be reported.
-    let doc_comment = "// production-deadline: #2111 the probe deadline\n\
+    let doc_comment = "// production-deadline: #499 the probe deadline\n\
                        /// A doc comment in between.\n\
                        const PROBE: Duration = Duration::from_secs(2);\n\
                        \n\
@@ -2063,7 +2217,7 @@ fn a_valid_marker_that_names_no_item_fails() {
         failures[0]
     );
     // An attribute between the marker and the item registers nothing either.
-    let attribute = "// production-deadline: #2111 the probe deadline\n\
+    let attribute = "// production-deadline: #499 the probe deadline\n\
                      #[must_use]\n\
                      fn probe() -> Duration {\n\
                          Duration::from_secs(2)\n\
@@ -2081,12 +2235,14 @@ fn a_valid_marker_that_names_no_item_fails() {
 
 #[test]
 fn a_marked_alias_without_a_budget_name_is_registered() {
+    // The file arms a clock (the timer call), so the budget field counts.
     let text = "// production-deadline: #2139 the stop grace the session default applies\n\
                 const SESSION_DEFAULT: Duration = pohunek_service_config::DEFAULT_STOP_GRACE;\n\
                 \n\
                 #[test]\n\
                 fn f() {\n\
                     let config = Config { stop_grace: SESSION_DEFAULT };\n\
+                    tokio::time::timeout(Duration::from_millis(50), fut).await;\n\
                 }\n";
     assert_eq!(lines(&scan_one(DEMO, text)), [(6, Kind::BudgetField)]);
 }
