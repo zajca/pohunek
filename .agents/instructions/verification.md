@@ -656,7 +656,11 @@ each per file against its own baseline that may only go down:
   `start_paused = true` test
   item exempts tokio timers and such deadline arguments, but never a carrier
   (the real carrier runs on the std clock) and never `thread::sleep`. A test that
-  only reads a constant is not a finding.
+  only reads a constant is not a finding. A
+  budget-named field, parameter or argument counts only in a file that itself
+  arms a clock (`Duration::from_*`, an `Instant`, `tokio::time::timeout`/`sleep`,
+  `sleep_until`, `thread::sleep`); a config-only budget a test only serializes or
+  validates, in a file that never arms a clock, is not a finding.
   A marker inside test code still registers the `const`/`static` it names (a
   marked test-defined budget opts itself into the registry) but never a `fn`:
   carriers are production-only. Not flagged, as known gaps filed as design

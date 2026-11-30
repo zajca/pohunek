@@ -636,7 +636,9 @@ fn impl_self_type(header: &str) -> &str {
 /// The self type is the last identifier of the header before its `where`
 /// clause, once the generic groups are stripped (`impl<T> Trait<T> for Foo<T>`
 /// -> `Foo`). An `impl Trait` in parameter or return position
-/// (`f(x: impl FnOnce(..))`, `-> impl Trait`) is a type, not an impl block.
+/// (`f(x: impl FnOnce(..))`, `f(x: &mut impl FnOnce(..))`,
+/// `f(x: Option<impl FnOnce(..)>)`, `-> impl Trait`) is a type, not an impl
+/// block.
 fn impl_blocks(skeleton: &str) -> Vec<(usize, usize, &str)> {
     let bytes = skeleton.as_bytes();
     let mut found = Vec::new();
@@ -651,8 +653,11 @@ fn impl_blocks(skeleton: &str) -> Vec<(usize, usize, &str)> {
         }
         let bound = matches!(
             bytes.get(before.wrapping_sub(1)),
-            Some(b':' | b'(' | b',' | b'&')
-        ) || (before >= 2 && &bytes[before - 2..before] == b"->");
+            Some(b':' | b'(' | b',' | b'&' | b'<')
+        ) || (before >= 2 && &bytes[before - 2..before] == b"->")
+            || (before >= 4
+                && &bytes[before - 3..before] == b"mut"
+                && !is_ident(bytes[before - 4]));
         if bound {
             continue;
         }
@@ -1947,9 +1952,10 @@ fn a_config_only_budget_field_is_not_flagged_but_the_armed_one_is() {
     );
 }
 
-/// An `impl Trait` in parameter position (`impl FnOnce(..)`, as in the real
-/// #2169 `Rig::start_with`) is a type, not an impl block: it must not shadow
-/// the real `impl Rig` when resolving `Self::` calls inside the fn body.
+/// An `impl Trait` in parameter position (`impl FnOnce(..)`, `&mut impl ..`,
+/// `Option<impl ..>`, as in the real #2169 `Rig::start_with`) is a type, not
+/// an impl block: it must not shadow the real `impl Rig` when resolving
+/// `Self::` calls inside the fn body.
 const IMPL_PARAM: &str = "\
 #[cfg(test)]
 mod tests {
@@ -1967,6 +1973,20 @@ mod tests {
             Rig { config }
         }
 
+        fn patch_with(patch: &mut impl FnOnce(&mut Config)) -> Self {
+            let mut patch_config = Config { deadline: DEFAULT_DEADLINE };
+            patch(&mut patch_config);
+            let _patched = Self::armed();
+            Rig { config: patch_config }
+        }
+
+        fn build_with(build: Option<impl FnOnce(&mut Config)>) -> Self {
+            let mut built = Config { deadline: DEFAULT_DEADLINE };
+            let _built = Self::armed();
+            let _ = build;
+            Rig { config: built }
+        }
+
         fn armed() -> Config {
             Config { deadline: DEFAULT_DEADLINE }
         }
@@ -1976,6 +1996,19 @@ mod tests {
     fn a_scenario() {
         let rig = Rig::start_with(\"pcand\", |_| {});
         assert_eq!(rig.config.deadline, DEFAULT_DEADLINE);
+    }
+
+    #[test]
+    fn a_mut_scenario() {
+        let mut patch = |_: &mut Config| {};
+        let patched = Rig::patch_with(&mut patch);
+        assert_eq!(patched.config.deadline, DEFAULT_DEADLINE);
+    }
+
+    #[test]
+    fn an_option_scenario() {
+        let built = Rig::build_with(Some(|_: &mut Config| {}));
+        assert_eq!(built.config.deadline, DEFAULT_DEADLINE);
     }
 }
 ";
@@ -1991,19 +2024,51 @@ fn an_impl_trait_parameter_is_not_an_impl_block() {
     let binding_b = line_of(&text, "Config { deadline: DEFAULT_DEADLINE }");
     let armed_call = line_of(&text, "let _again = Self::armed();");
     let scenario = line_of(&text, "let rig = Rig::start_with(\"pcand\", |_| {});");
+    let mut_binding = line_of(
+        &text,
+        "let mut patch_config = Config { deadline: DEFAULT_DEADLINE };",
+    );
+    let mut_armed = line_of(&text, "let _patched = Self::armed();");
+    let option_binding = line_of(
+        &text,
+        "let mut built = Config { deadline: DEFAULT_DEADLINE };",
+    );
+    let option_armed = line_of(&text, "let _built = Self::armed();");
+    let mut_scenario = line_of(&text, "let patched = Rig::patch_with(&mut patch);");
+    let option_scenario = line_of(
+        &text,
+        "let built = Rig::build_with(Some(|_: &mut Config| {}));",
+    );
     assert!(
-        binding_a > 0 && binding_b > 0 && armed_call > 0 && scenario > 0,
-        "the fixture needles vanished: {binding_a} {binding_b} {armed_call} {scenario}"
+        binding_a > 0
+            && binding_b > 0
+            && armed_call > 0
+            && scenario > 0
+            && mut_binding > 0
+            && mut_armed > 0
+            && option_binding > 0
+            && option_armed > 0
+            && mut_scenario > 0
+            && option_scenario > 0,
+        "the fixture needles vanished: {binding_a} {binding_b} {armed_call} {scenario} \
+         {mut_binding} {mut_armed} {option_binding} {option_armed} {mut_scenario} \
+         {option_scenario}"
     );
     assert_eq!(
         lines(&scan),
         [
             (binding_a, Kind::BudgetField),
             (armed_call, Kind::DeadlineHelper),
+            (mut_binding, Kind::BudgetField),
+            (mut_armed, Kind::DeadlineHelper),
+            (option_binding, Kind::BudgetField),
+            (option_armed, Kind::DeadlineHelper),
             (binding_b, Kind::BudgetField),
             (scenario, Kind::DeadlineHelper),
+            (mut_scenario, Kind::DeadlineHelper),
+            (option_scenario, Kind::DeadlineHelper),
         ],
-        "Self::armed() inside the impl-FnOnce-parameter fn must still resolve to impl Rig: {scan:?}"
+        "Self::armed() inside impl-Trait-parameter fns must still resolve to impl Rig: {scan:?}"
     );
 }
 

@@ -19,7 +19,13 @@ parameter of a call to a same-file `fn` (the `capabilities.rs` probe shape
 registered carrier in call position — plus every call in test code of a
 test-local `fn` whose own body holds such a finding, chains included (the call
 inherits the helper's clock: only an all-tokio-timer helper body is virtualized
-by the caller's `start_paused`). A `start_paused = true` item exempts tokio
+by the caller's `start_paused`). A budget-named field, parameter or argument
+counts only where the same file arms a clock (`Duration::from_*`, an `Instant`,
+`tokio::time::timeout`/`sleep`, `sleep_until`, `thread::sleep`); a config-only
+budget a test only serializes or validates, in a file that never arms a clock,
+is not a finding (the fixture
+`a_config_only_budget_field_is_not_flagged_but_the_armed_one_is`).
+A `start_paused = true` item exempts tokio
 timers and such deadline arguments, but never a carrier (the real carrier runs
 on the std clock with a blocking run) and never `thread::sleep`.
 The per-file baseline may only go down; a test that legitimately arms a
@@ -64,3 +70,13 @@ no registered constant — no lexical rule follows the `..T::default()` reach �
 and the indirect RPC reach of #2111, where `package_methods.rs` sends
 `session.new` over a real socket and the daemon's handler reaches the carrier.
 Flagging either needs syn/rust-analyzer resolution or an opt-in carrier marker.
+
+Test-code classification is the layer that decides whether a line is test code
+at all, and a defect there misclassifies production lines as test-code hits: a
+field-level `#[cfg(test)]` inside a struct literal must not extend the test span
+over the following production fields. The classifier rejects a path prefix (`::`)
+when it reads a field (`pohunek_test_support::hold_image!();` is not an
+`ident :` field) and terminates the span at a depth-0 `;` as a safety net
+(`a_cfg_test_field_does_not_extend_over_the_following_struct_fields`); the two
+production lines in `crates/daemon/src/session/mod.rs` that the defect had
+counted are no longer findings.

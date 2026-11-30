@@ -7,7 +7,6 @@ crates/cli/src/commands/discovery_cache.rs 1
 crates/cli/src/service/usage.rs 5
 crates/client/src/discovery.rs 7
 crates/client/tests/request_response.rs 1
-crates/daemon/src/session/mod.rs 2
 crates/daemon/src/session/package_scenarios/newer_version_tests.rs 14
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 27
 crates/daemon/src/session/reconcile.rs 1

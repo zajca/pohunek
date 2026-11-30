@@ -540,6 +540,65 @@ fn end_of_item(bytes: &[u8], from: usize) -> usize {
     bytes.len()
 }
 
+/// Whether the ident at `from` is exactly `word`; the caller reads `from`
+/// after whitespace, so no identifier continues into it.
+fn word_is(bytes: &[u8], from: usize, word: &[u8]) -> bool {
+    bytes.get(from..).is_some_and(|rest| {
+        rest.starts_with(word) && !bytes.get(from + word.len()).copied().is_some_and(is_ident)
+    })
+}
+
+/// Whether the tokens at `from` open a struct-definition or struct-literal
+/// field: an optional `pub(..)` visibility, then an identifier and a `:`.
+fn at_field(bytes: &[u8], from: usize) -> bool {
+    let mut i = skip_whitespace(bytes, from);
+    if word_is(bytes, i, b"pub") {
+        i = skip_whitespace(bytes, i + 3);
+        if bytes.get(i) == Some(&b'(') {
+            i = matching_close(bytes, i) + 1;
+            i = skip_whitespace(bytes, i);
+        }
+    }
+    let start = i;
+    while bytes.get(i).copied().is_some_and(is_ident) {
+        i += 1;
+    }
+    let sep = skip_whitespace(bytes, i);
+    // A single `:` opens a field; `::` continues a path (`Foo::bar()` is an
+    // item, not a field separator).
+    i > start && bytes.get(sep) == Some(&b':') && bytes.get(sep + 1) != Some(&b':')
+}
+
+/// Index one past a struct-definition or struct-literal field that starts at
+/// `from`: the `,` that separates it from the next field, or the `}` that
+/// closes the enclosing braces, both outside parentheses, brackets and brace
+/// groups. Generic `<..>` groups are not tracked, so a `,` inside one ends
+/// the span early — that only under-covers a type or turbofish, which never
+/// holds a counted deadline, while running on over the following fields would
+/// misclassify their production code as test code.
+fn end_of_field(bytes: &[u8], from: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            // A struct field's value never reaches a `;` or `,` at depth 0
+            // before its separator, so both bound the span here — the `;` is
+            // a safety net that ends a runaway span on a misjudged item.
+            b',' | b';' if depth == 0 => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 /// Whether a `cfg` predicate is satisfied only when `cfg(test)` is on:
 /// `test`, or `all(..)` with such an argument. `any` and `not` are not.
 fn is_test_only(predicate: &str) -> bool {
@@ -708,7 +767,15 @@ fn attributed_items(views: &Views) -> (Vec<AttributedItem>, bool) {
                         items.push(AttributedItem {
                             start,
                             header_start: cursor,
-                            end: end_of_item(skeleton, cursor),
+                            // A field of a struct definition or literal ends
+                            // at its separating comma; `end_of_item` would run
+                            // on to the closing brace and cover the fields
+                            // after it, which are not test code.
+                            end: if at_field(skeleton, cursor) {
+                                end_of_field(skeleton, cursor)
+                            } else {
+                                end_of_item(skeleton, cursor)
+                            },
                             test_only,
                             path_attribute: path,
                             attributes,
@@ -1008,6 +1075,26 @@ mod tests {
                 "{shape}"
             );
         }
+    }
+
+    #[test]
+    fn a_cfg_test_field_does_not_extend_over_the_following_struct_fields() {
+        // A `#[cfg(test)]` on a field of a struct literal covers only that
+        // field: the production fields after it stay production code (the
+        // real case is `SessionRegistryConfig::default()`).
+        let literal = "impl S {\n    fn make() -> S {\n        S {\n            plain: 1,\n            #[cfg(test)]\n            probed: @,\n            after: 2,\n        }\n    }\n}\nfn tool() {\n    let p = @;\n}\n";
+        assert_eq!(
+            lines_of("crates/demo/src/lib.rs", literal),
+            [6],
+            "the cfg(test) field is test code, the field after it is not"
+        );
+        // The same for a field of a struct definition.
+        let definition = "#[derive(Debug)]\nstruct S {\n    plain: u8,\n    #[cfg(test)]\n    probed: @,\n    after: u8,\n}\nfn tool() {\n    let p = @;\n}\n";
+        assert_eq!(
+            lines_of("crates/demo/src/lib.rs", definition),
+            [5],
+            "the cfg(test) field is test code, the field after it is not"
+        );
     }
 
     #[test]
