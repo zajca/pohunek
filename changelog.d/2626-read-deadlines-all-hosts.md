@@ -12,7 +12,7 @@ local command, read or mutation, never loads the file at all. A peer whose
 overlay state is `Disconnected`, or `Connecting` past the threshold, fails before
 dialing with `host_unreachable` and the observed state, and `Idle` peers stay
 dialable. A provider that outlasts the connect budget during resolution fails
-with `netbird_state_unavailable`, not with a daemon timeout. One CLI invocation
+under its own `<provider>_state_unavailable` code, not with a daemon timeout. One CLI invocation
 reads `netbird status` once (directly, without a `/bin/sh` wrapper) and shares the
 stamped snapshot across every host it resolves; a command that outlives
 `connecting_stale_secs` reads it again (judged on a monotonic clock, so a wall

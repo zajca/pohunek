@@ -5543,10 +5543,12 @@ Public exports:
   (3000 ms) are their defaults and derive from the same constants as the
   `overlays.toml` defaults; the CLI takes both from `overlays.toml`. Waiting
   and streaming calls keep the options below.
-- `ClientError::OverlayStateBudget { budget }`: a provider did not answer
-  within the read connect budget during resolution. It maps to
-  `netbird_state_unavailable` (`discovery` class) and names the budget, so a
-  wedged overlay CLI is never reported as a daemon response timeout.
+- `ClientError::overlay_state_budget(registry, budget)`: the typed failure of
+  a read whose provider lookup outlasted the read connect budget. Every
+  configured provider is named, so one provider reports its own
+  `<provider>_state_unavailable` code (`discovery` class) and several aggregate
+  as `overlay_discovery_failed`; the detail names the budget, so a wedged
+  overlay CLI is never reported as a daemon response timeout.
 - `OverlayConfig::registry_sharing(shared)`: the same registry with one provider
   snapshot shared across resolutions (the CLI's one read per invocation). Only
   the CLI uses it; `registry()` and `registry_without_static_peers()` observe
@@ -5713,9 +5715,9 @@ total), and
 stays dialable: a `Disconnected` peer, or a `Connecting` peer whose provider
 timestamp is older than that, fails before dialing with `host_unreachable`
 carrying the observed state. `Idle` peers are always dialable. A provider that
-outlasts `read_connect_timeout_ms` during resolution fails the read with
-`netbird_state_unavailable` naming the budget, not with a daemon response
-timeout. Only that command class spends the read budget: every other command
+outlasts `read_connect_timeout_ms` during resolution fails the read with its
+own `<provider>_state_unavailable` code naming the budget, not with a daemon
+response timeout. Only that command class spends the read budget: every other command
 that names a host keeps the 5 s client defaults, including the
 own-overlay-name check before dispatch, so a mutation or a waiting call is never
 cut at the read budget. A local command, read or mutation, never loads

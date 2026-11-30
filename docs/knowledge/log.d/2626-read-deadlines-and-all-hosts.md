@@ -17,8 +17,8 @@
   client defaults, so an invalid file cannot break it. A peer that
   accepts a connection and never answers ends with `request_timeout` at the read
   deadline; a provider that outlasts the connect budget during resolution fails
-  with `netbird_state_unavailable` naming the budget, not with a daemon
-  response timeout.
+  under its own `<provider>_state_unavailable` code naming the budget, not with
+  a daemon response timeout.
 - A peer whose overlay state is `Disconnected`, or `Connecting` for longer than
   `connecting_stale_secs` (default 10, measured on the provider's
   `lastStatusUpdate`/`lastSeen` against the time the snapshot was taken), fails

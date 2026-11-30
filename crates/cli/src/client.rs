@@ -331,9 +331,9 @@ fn options_for(paths: &Paths) -> pohunek_client::ClientOptions {
 
 /// Resolve `host` under the read connect budget.
 ///
-/// A provider that outlasts the budget reports the typed
-/// `netbird_state_unavailable` error, not a daemon response timeout, which would
-/// name the wrong side of the connection.
+/// A provider that outlasts the budget reports its own typed
+/// `*_state_unavailable` error, not a daemon response timeout, which would name
+/// the wrong side of the connection.
 async fn resolve_within_connect_budget(
     host: &str,
     budget: Duration,
@@ -347,7 +347,7 @@ async fn resolve_within_connect_budget(
     {
         Ok(result) => result.map_err(map_connect_error),
         Err(_elapsed) => Err(CliError::Client(
-            pohunek_client::ClientError::OverlayStateBudget { budget },
+            pohunek_client::ClientError::overlay_state_budget(&registry, budget),
         )),
     }
 }

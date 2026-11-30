@@ -154,20 +154,6 @@ pub enum ClientError {
         detail: String,
     },
 
-    /// The overlay provider did not answer within the caller's read budget.
-    ///
-    /// A read-only call bounds remote resolution by its connect budget; a
-    /// provider that outlasts it reports this typed error instead of a daemon
-    /// response timeout, which would name the wrong side of the connection.
-    #[error(
-        "the overlay provider did not answer within the {budget:?} read connect budget \
-         (raise overlays.toml read_connect_timeout_ms or check the overlay CLI)"
-    )]
-    OverlayStateBudget {
-        /// The budget the provider outlasted.
-        budget: Duration,
-    },
-
     /// The local socket location cannot be derived: the runtime directory
     /// variable is missing or malformed, or the platform is unsupported.
     #[error("cannot locate the local daemon socket: {source}")]
@@ -332,6 +318,29 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// The typed failure of a read whose provider lookup outlasted `budget`.
+    ///
+    /// Every configured provider is named, so a single-provider configuration
+    /// reports that provider's own `*_state_unavailable` code and a
+    /// configuration with several aggregates them the way a failed discovery
+    /// does. Naming the provider keeps the error honest: the budget belongs to
+    /// the read, not to one hard-coded overlay.
+    #[must_use]
+    pub fn overlay_state_budget(registry: &overlay::OverlayRegistry, budget: Duration) -> Self {
+        let failures = registry
+            .entries()
+            .iter()
+            .map(|entry| overlay::OverlayFailure {
+                overlay: entry.id().clone(),
+                error: overlay::OverlayError::StateUnavailable {
+                    overlay: entry.id().clone(),
+                    detail: format!("did not answer within the {budget:?} read connect budget"),
+                },
+            })
+            .collect();
+        Self::OverlayDiscoveryFailed { failures }
+    }
+
     /// Structured, serializable representation of this SDK client error.
     #[must_use]
     #[expect(
@@ -482,15 +491,6 @@ impl ClientError {
                 format!("remote host discovery failed: {detail}"),
                 Some(
                     "retry the remote request; if it persists, check the local overlay state"
-                        .to_owned(),
-                ),
-            ),
-            ClientError::OverlayStateBudget { budget } => ProtocolError::new(
-                ErrorClass::Discovery,
-                "netbird_state_unavailable",
-                format!("the overlay provider did not answer within the {budget:?} read connect budget"),
-                Some(
-                    "raise overlays.toml read_connect_timeout_ms, or check the overlay CLI state"
                         .to_owned(),
                 ),
             ),
@@ -852,7 +852,7 @@ fn lifecycle_timeout_message(host: Option<&str>, timeout: Duration, action: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use overlay::{CandidateIdentity, HostCandidate, OverlayError, OverlayId};
+    use overlay::{CandidateIdentity, HostCandidate, OverlayError, OverlayFailure, OverlayId};
 
     fn candidate(identity: CandidateIdentity) -> HostCandidate {
         HostCandidate {
@@ -889,6 +889,25 @@ mod tests {
 
     fn netbird_id() -> OverlayId {
         OverlayId::new("netbird").expect("id")
+    }
+
+    fn tailscale_id() -> OverlayId {
+        OverlayId::new("tailscale").expect("id")
+    }
+
+    /// The failure [`ClientError::overlay_state_budget`] builds for one
+    /// provider that did not answer inside the read connect budget.
+    fn overlay_state_budget_failure(overlay: OverlayId) -> OverlayFailure {
+        OverlayFailure {
+            overlay: overlay.clone(),
+            error: OverlayError::StateUnavailable {
+                overlay,
+                detail: format!(
+                    "did not answer within the {:?} read connect budget",
+                    crate::transport::DEFAULT_READ_CONNECT_TIMEOUT
+                ),
+            },
+        }
     }
 
     #[test]
@@ -977,12 +996,12 @@ mod tests {
                 vec!["blocking task"],
             ),
             (
-                "a provider that outlasts the read connect budget is a provider error",
-                ClientError::OverlayStateBudget {
-                    budget: crate::transport::DEFAULT_READ_CONNECT_TIMEOUT,
+                "a provider that outlasts the read connect budget is reported under its own code",
+                ClientError::OverlayDiscoveryFailed {
+                    failures: vec![overlay_state_budget_failure(tailscale_id())],
                 },
                 ErrorClass::Discovery,
-                "netbird_state_unavailable",
+                "tailscale_state_unavailable",
                 vec!["1.5s"],
             ),
             (

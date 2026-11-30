@@ -88,8 +88,10 @@ mutation (`session stop`, `rm`, `input`, `resume`, `resize`, `metadata`, `rename
 wait-turn`, `attach`, `events`/`notifications watch`) and the own-overlay-name
 check before dispatch. A local command, read or mutation, never loads
 `overlays.toml`: an invalid file cannot break it. A provider that outlasts
-`read_connect_timeout_ms` during the resolution of a read fails with
-`netbird_state_unavailable`, not with a daemon response timeout. A peer whose
+`read_connect_timeout_ms` during the resolution of a read fails with that
+provider's own `<provider>_state_unavailable` code (aggregated as
+`overlay_discovery_failed` when several are configured), not with a daemon
+response timeout that would name the wrong side of the connection. A peer whose
 overlay state is `Disconnected`, or `Connecting` for longer than
 `connecting_stale_secs` (default 10, never `Idle`), fails before dialing with
 `host_unreachable` and the observed state in the message. One invocation reads

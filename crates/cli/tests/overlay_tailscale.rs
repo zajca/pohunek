@@ -937,13 +937,17 @@ fn read_until_released(mut alive: fs::File) {
         .expect("read the liveness pipe to its end");
 }
 
-/// A status deadline longer than the 5 s connect timeout ends the probe as
-/// `tailscale_state_unavailable`: the resolution budget follows the status
-/// deadline.
+/// A status deadline longer than the read connect budget ends the read as
+/// `tailscale_state_unavailable`: a single-shot read resolves on its own budget,
+/// so the provider is named instead of the read being reported as a daemon
+/// response timeout.
+///
+/// Before issue #2626 the resolution budget followed the status deadline; the
+/// read budget, and the provider-named error it produces, now bound the read.
 #[test]
 fn host_resolution_waits_for_a_status_deadline_longer_than_the_connect_timeout() {
     let fixture = Fixture::new(&tailnet());
-    // timing-allowed: #1565 the deadline versus the 5 s connect timeout is the behaviour under test and runs in a separate binary.
+    // timing-allowed: #2626 the read connect budget versus the 6 s status deadline is the behaviour under test and runs in a separate binary.
     fixture.configure("status_timeout_secs = 6");
     install_hanging_cli(&fixture);
     let (output, targets) = fixture.dial("alpha");

@@ -42,8 +42,8 @@ connecting_stale_secs = 10      # optional; how long a Connecting peer stays dia
   local command, read or mutation, never loads `overlays.toml`. A peer that
   accepts the connection and never answers ends with `request_timeout` at the
   read deadline; a provider that outlasts the connect budget during the
-  resolution of a read fails with `netbird_state_unavailable`, not with a daemon
-  timeout.
+  resolution of a read fails with its own `<provider>_state_unavailable` code,
+  not with a daemon timeout.
 - A peer whose provider state is `Disconnected`, or `Connecting` for longer than
   `connecting_stale_secs` (default 10 s, measured on the provider's last status
   update against the time the snapshot was taken), fails before dialing with

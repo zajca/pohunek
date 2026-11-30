@@ -47,7 +47,7 @@ pub(crate) fn is_local_host(host: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NameCheckBudget {
     /// A single-shot read: the configured read connect budget, and an expiry is
-    /// the typed `netbird_state_unavailable` error.
+    /// the configured provider's typed `*_state_unavailable` error.
     Read,
     /// Every other command: the client default connect budget, and an expiry
     /// means "not this machine".
@@ -67,9 +67,9 @@ pub(crate) enum NameCheckBudget {
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] for an ambiguous or invalid host, and the typed
-/// `netbird_state_unavailable` error when a read's name check outlasts its
-/// budget.
+/// Returns [`CliError`] for an ambiguous or invalid host, and the configured
+/// provider's typed `*_state_unavailable` error when a read's name check
+/// outlasts its budget.
 pub(crate) async fn prime_local_aliases<'a>(
     hosts: impl IntoIterator<Item = &'a str>,
     budget: NameCheckBudget,
@@ -117,7 +117,9 @@ async fn own_overlay_names<'a>(
             )
             .await
             .map_err(|_elapsed| {
-                CliError::Client(pohunek_client::ClientError::OverlayStateBudget { budget })
+                CliError::Client(pohunek_client::ClientError::overlay_state_budget(
+                    &registry, budget,
+                ))
             })?
             .map_err(crate::client::map_client_error)?,
             None => pohunek_client::names_this_machine_in(
