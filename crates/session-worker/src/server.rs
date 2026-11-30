@@ -39,7 +39,8 @@ use protocol::{
     SubagentSnapshot, TerminalLink as WireTerminalLink,
     TerminalLinkSource as WireTerminalLinkSource, TerminalSnapshot as WireTerminalSnapshot,
     TransactionId, Version, WorkerId, WorkerInstanceId, WriteAck, WriteId, ATTACH_SNAPSHOT_VERSION,
-    BACKGROUND_MAX_ITEMS, OUTPUT_SEARCH_PATTERN_BYTES, SUPPORTED_RANGE,
+    BACKGROUND_MAX_ITEMS, OUTPUT_SEARCH_MAX_HITS, OUTPUT_SEARCH_PATTERN_BYTES,
+    OUTPUT_SEARCH_VERSION, SUPPORTED_RANGE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -972,12 +973,21 @@ struct DataGrant {
     after_offset: Option<u64>,
     attach: Option<AttachStart>,
     observation: Option<ObservationGrant>,
+    search: Option<SearchGrant>,
 }
 
 #[derive(Debug, Clone)]
 struct ObservationGrant {
     max_bytes: usize,
     wait: Duration,
+}
+
+/// Parameters of one bounded retained-output search, held by its data grant.
+#[derive(Debug, Clone)]
+struct SearchGrant {
+    pattern: String,
+    max_hits: u32,
+    deadline_ms: u64,
 }
 
 #[derive(Debug)]
@@ -1259,11 +1269,21 @@ async fn handle_request(
         }
         RequestKind::SearchOutput {
             scope,
+            stream_id,
             pattern,
             max_hits,
             deadline_ms,
         } => {
-            search_output_request(shared, connection, &scope, pattern, max_hits, deadline_ms).await
+            search_output_request(
+                shared,
+                connection,
+                &scope,
+                stream_id,
+                pattern,
+                max_hits,
+                deadline_ms,
+            )
+            .await
         }
         RequestKind::Resize { scope, resize } => {
             resize_request(shared, connection, &scope, resize).await
@@ -1752,6 +1772,7 @@ async fn open_data_request(
         after_offset,
         attach,
         observation: None,
+        search: None,
     };
     let mut tokens = lock(&shared.tokens);
     tokens
@@ -1910,6 +1931,7 @@ async fn read_output_request(
         after_offset,
         attach: None,
         observation: Some(ObservationGrant { max_bytes, wait }),
+        search: None,
     };
     let mut tokens = lock(&shared.tokens);
     tokens
@@ -1921,12 +1943,6 @@ async fn read_output_request(
     })
 }
 
-/// Hard ceiling on one search's hit cap.
-///
-/// Matches the daemon-side ceiling so one target can never ask the worker for
-/// more hits than the public result can carry.
-const MAX_SEARCH_HITS: u32 = 256;
-
 /// Hard ceiling on one search's deadline, in milliseconds.
 ///
 /// Bounds a scan abandoned by its requester: the scan checks its deadline
@@ -1934,20 +1950,17 @@ const MAX_SEARCH_HITS: u32 = 256;
 /// at most this deadline plus one linear pass over the snapshot.
 const MAX_SEARCH_DEADLINE_MS: u64 = 60_000;
 
-/// Serialized bytes of a control response reserved for the envelope.
+/// Opens one bounded retained-output search stream.
 ///
-/// Keeps the trimmed search response strictly below the configured control
-/// line even with the request id and framing overhead.
-const SEARCH_RESPONSE_HEADROOM_BYTES: usize = 4 * 1024;
-
-/// Runs one bounded regex search over the retained ring.
-///
-/// The scan runs on a blocking thread, so the control loop stays responsive
-/// while it works; the scan's own deadline ends an abandoned search.
+/// The request only validates and mints a one-use data grant; the scan runs
+/// on the data stream the token opens (see [`serve_search_data`]), so this
+/// control exchange answers immediately and the worker's serial request loop
+/// keeps serving input, resize and events while the scan works.
 async fn search_output_request(
     shared: &Shared,
     connection: &Connection,
     scope: &RuntimeScope,
+    stream_id: StreamId,
     pattern: String,
     max_hits: u32,
     deadline_ms: u64,
@@ -1967,7 +1980,7 @@ async fn search_output_request(
             false,
         ));
     }
-    if max_hits == 0 || max_hits > MAX_SEARCH_HITS {
+    if max_hits == 0 || max_hits > OUTPUT_SEARCH_MAX_HITS {
         return Err(control_error_message(
             ControlCode::ObservationLimitExceeded,
             "search hit cap exceeds the worker limit",
@@ -1981,64 +1994,39 @@ async fn search_output_request(
             false,
         ));
     }
-    let pty = {
-        let state = shared.state.lock().await;
-        state.pty.as_ref().ok_or_else(identity_mismatch)?.clone()
+    let token_value = random_value("search")
+        .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
+    let token = DataToken::new(token_value)
+        .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
+    let now = shared.now_ms();
+    let ttl = u64::try_from(shared.config.data_token_ttl.as_millis()).unwrap_or(u64::MAX);
+    let expires_at_ms = now.saturating_add(ttl);
+    let (lease_owner, lease_epoch, version) = data_grant_authority(shared, connection)?;
+    let grant = DataGrant {
+        lease_owner,
+        lease_id: scope.lease_id.clone(),
+        lease_epoch,
+        version,
+        expires_at_ms,
+        worker_instance_id: scope.worker_instance_id.clone(),
+        stream_id,
+        mode: StreamMode::Search,
+        after_offset: None,
+        attach: None,
+        observation: None,
+        search: Some(SearchGrant {
+            pattern,
+            max_hits,
+            deadline_ms,
+        }),
     };
-    let hub = pty.output().clone();
-    let deadline = Instant::now()
-        + Duration::from_millis(deadline_ms).min(Duration::from_millis(MAX_SEARCH_DEADLINE_MS));
-    let scan = tokio::task::spawn_blocking(move || {
-        hub.search(&pattern, usize::try_from(max_hits).unwrap_or(0), deadline)
-    })
-    .await
-    .map_err(|error| {
-        control_error(
-            ControlCode::RuntimeFault,
-            WorkerError::Protocol(format!("search task failed: {error}")),
-            true,
-        )
-    })?;
-    let search = scan.map_err(|error| {
-        control_error_message(ControlCode::InvalidRequest, &error.to_string(), false)
-    })?;
-    let RingSearch {
-        mut hits,
-        history_start_offset,
-        end_offset,
-        mut complete,
-        deadline_hit,
-    } = search;
-    let response_budget = shared
-        .config
-        .control_line_bytes
-        .saturating_sub(SEARCH_RESPONSE_HEADROOM_BYTES);
-    while serde_json::to_vec(&ResponseKind::OutputSearched {
-        hits: hits.clone(),
-        history_start_offset,
-        end_offset,
-        complete,
-        deadline_hit,
-    })
-    .map_or(true, |serialized| serialized.len() > response_budget)
-    {
-        let Some(_) = hits.pop() else {
-            // Even an empty result must fit; an over-limit control line
-            // configuration is a configuration fault.
-            return Err(control_error_message(
-                ControlCode::RuntimeFault,
-                "serialized search response exceeds the worker limit",
-                false,
-            ));
-        };
-        complete = false;
-    }
-    Ok(ResponseKind::OutputSearched {
-        hits,
-        history_start_offset,
-        end_offset,
-        complete,
-        deadline_hit,
+    let mut tokens = lock(&shared.tokens);
+    tokens
+        .insert(token.clone(), grant, now)
+        .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
+    Ok(ResponseKind::SearchOpened {
+        token,
+        expires_at_ms,
     })
 }
 
@@ -2086,6 +2074,17 @@ fn validate_data_start(
         }
         (StreamMode::Attach, None) if selected < ATTACH_SNAPSHOT_VERSION => Ok(()),
         (StreamMode::Detector, None) => Ok(()),
+        (StreamMode::Search, None)
+            if selected >= OUTPUT_SEARCH_VERSION
+                && connection.capabilities.contains(&Capability::OutputSearch) =>
+        {
+            Ok(())
+        }
+        (StreamMode::Search, _) => Err(control_error_message(
+            ControlCode::InvalidRequest,
+            "search streams require an output-search grant",
+            false,
+        )),
         (StreamMode::Observation, _) => Err(control_error_message(
             ControlCode::InvalidRequest,
             "observation streams require a read-output grant",
@@ -3427,6 +3426,20 @@ async fn serve_data(
         )
         .await;
     }
+    if mode == StreamMode::Search {
+        let search = grant
+            .search
+            .ok_or_else(|| WorkerError::Protocol("search data grant is incomplete".to_owned()))?;
+        return serve_search_data(
+            &pty,
+            &mut write_half,
+            header.version,
+            &header.stream_id,
+            &header.worker_instance_id,
+            search,
+        )
+        .await;
+    }
     let subscriber = if let Some(attach) = attach {
         let dimensions = attach
             .dimensions
@@ -4157,6 +4170,89 @@ where
         worker_instance_id,
         FrameKind::Close {
             reason: CloseReason::ObservationComplete,
+        },
+        &[],
+    )
+    .await
+}
+
+/// Runs one bounded retained-output search on its own data stream.
+///
+/// The scan runs on a blocking thread while this stream owns the answer, so
+/// the worker's control loop never waits behind it; the scan's own deadline
+/// ends an abandoned search. Each match is one `SearchHit` frame and the
+/// `SearchResult` frame closes the hit list, so the frames stay small under
+/// worst-case excerpt escaping.
+async fn serve_search_data<W>(
+    pty: &PtyOwner,
+    writer: &mut W,
+    version: Version,
+    stream_id: &StreamId,
+    worker_instance_id: &WorkerInstanceId,
+    search: SearchGrant,
+) -> Result<(), WorkerError>
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    let hub = pty.output().clone();
+    let deadline = Instant::now()
+        + Duration::from_millis(search.deadline_ms)
+            .min(Duration::from_millis(MAX_SEARCH_DEADLINE_MS));
+    let scan = tokio::task::spawn_blocking(move || {
+        hub.search(
+            &search.pattern,
+            usize::try_from(search.max_hits).unwrap_or(0),
+            deadline,
+        )
+    })
+    .await
+    .map_err(|error| WorkerError::Protocol(format!("search task failed: {error}")))?;
+    let RingSearch {
+        hits,
+        history_start_offset,
+        end_offset,
+        complete,
+        deadline_hit,
+    } = match scan {
+        Ok(search) => search,
+        Err(error) => {
+            let error =
+                control_error_message(ControlCode::InvalidRequest, &error.to_string(), false);
+            return write_data_error(writer, version, stream_id, worker_instance_id, error).await;
+        }
+    };
+    for hit in hits {
+        write_data_frame(
+            writer,
+            version,
+            stream_id,
+            worker_instance_id,
+            FrameKind::SearchHit { hit },
+            &[],
+        )
+        .await?;
+    }
+    write_data_frame(
+        writer,
+        version,
+        stream_id,
+        worker_instance_id,
+        FrameKind::SearchResult {
+            history_start_offset,
+            end_offset,
+            complete,
+            deadline_hit,
+        },
+        &[],
+    )
+    .await?;
+    write_data_frame(
+        writer,
+        version,
+        stream_id,
+        worker_instance_id,
+        FrameKind::Close {
+            reason: CloseReason::SearchComplete,
         },
         &[],
     )
@@ -10646,6 +10742,7 @@ mod tests {
             after_offset: None,
             attach: None,
             observation: None,
+            search: None,
         }
     }
 

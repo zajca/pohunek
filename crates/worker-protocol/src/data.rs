@@ -159,6 +159,8 @@ pub enum CloseReason {
     LeaseReleased,
     /// A bounded observation page was delivered completely.
     ObservationComplete,
+    /// A bounded retained-output search was delivered completely.
+    SearchComplete,
 }
 
 /// Describes one data frame and its kind-specific metadata.
@@ -203,6 +205,22 @@ pub enum FrameKind {
         has_more: bool,
         /// The wait deadline elapsed without new output or runtime termination.
         timed_out: bool,
+    },
+    /// Carries one match of a bounded retained-output search.
+    SearchHit {
+        /// The match: cursor, containing line offsets and a bounded excerpt.
+        hit: crate::OutputSearchHit,
+    },
+    /// Ends a bounded retained-output search with its scan summary.
+    SearchResult {
+        /// First retained byte offset the scan covered.
+        history_start_offset: u64,
+        /// Offset immediately after the scanned retained bytes.
+        end_offset: u64,
+        /// Whether every retained byte was scanned and every match kept.
+        complete: bool,
+        /// Whether the scan stopped at its deadline before the ring end.
+        deadline_hit: bool,
     },
     /// Carries newly observed PTY output.
     Output {
@@ -401,9 +419,22 @@ fn validate_payload(kind: &FrameKind, payload: &[u8]) -> Result<(), FrameError> 
         | FrameKind::InputAck { .. }
         | FrameKind::Exit { .. }
         | FrameKind::Error { .. }
-        | FrameKind::Close { .. } => {
+        | FrameKind::Close { .. }
+        | FrameKind::SearchHit { .. } => {
             if !payload.is_empty() {
                 return Err(FrameError::UnexpectedPayload);
+            }
+        }
+        FrameKind::SearchResult {
+            history_start_offset,
+            end_offset,
+            ..
+        } => {
+            if !payload.is_empty() {
+                return Err(FrameError::UnexpectedPayload);
+            }
+            if history_start_offset > end_offset {
+                return Err(FrameError::InvalidObservationOffsets);
             }
         }
     }

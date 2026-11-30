@@ -1077,6 +1077,11 @@ impl Worker {
 
     /// Runs one bounded retained-output search on the worker.
     ///
+    /// The control connection only opens the search's data stream with a
+    /// short exchange; the scan itself runs on that dedicated stream, exactly
+    /// like [`Worker::read_output`], so input, resize, observation opens and
+    /// event forwarding never wait behind a search.
+    ///
     /// # Errors
     ///
     /// Returns [`WorkerError::SearchUnsupported`] for a previous worker and
@@ -1087,14 +1092,31 @@ impl Worker {
         max_hits: u32,
         deadline_ms: u64,
     ) -> Result<SearchedOutput, WorkerError> {
+        // The open is a short exchange on the shared control connection; a
+        // caller dropped mid-exchange leaves its response marked for the next
+        // exchange to drain, so the connection never desynchronizes. The
+        // potentially long scan runs only on the dedicated data socket below.
+        let open = self.open_search(pattern, max_hits, deadline_ms).await?;
+        read_search_stream(&self.socket_path, open).await
+    }
+
+    /// Opens one search data stream on the shared control connection.
+    async fn open_search(
+        &self,
+        pattern: &str,
+        max_hits: u32,
+        deadline_ms: u64,
+    ) -> Result<SearchOpen, WorkerError> {
         let mut inner = self.inner.lock().await;
         ensure_search(&inner)?;
         let scope = scope(&inner)?;
+        let stream_id = self.next_stream_id("search")?;
         let response = request_locked(
             &mut inner,
             self.next_request_id("search-output")?,
             RequestKind::SearchOutput {
                 scope: scope.clone(),
+                stream_id: stream_id.clone(),
                 pattern: pattern.to_owned(),
                 max_hits,
                 deadline_ms,
@@ -1102,26 +1124,20 @@ impl Worker {
         )
         .await?;
         match response {
-            ResponseKind::OutputSearched {
-                hits,
-                history_start_offset,
-                end_offset,
-                complete,
-                deadline_hit,
-            } if inner
-                .worker_instance_id
-                .as_ref()
-                .is_some_and(|id| scope.worker_instance_id == *id) =>
+            ResponseKind::SearchOpened { token, .. }
+                if inner
+                    .worker_instance_id
+                    .as_ref()
+                    .is_some_and(|id| scope.worker_instance_id == *id) =>
             {
-                Ok(SearchedOutput {
-                    hits,
-                    history_start_offset,
-                    end_offset,
-                    complete,
-                    deadline_hit,
+                Ok(SearchOpen {
+                    token,
+                    version: inner.selected_version,
+                    stream_id,
+                    worker_instance_id: scope.worker_instance_id,
                 })
             }
-            ResponseKind::OutputSearched { .. } => Err(WorkerError::ResponseMismatch),
+            ResponseKind::SearchOpened { .. } => Err(WorkerError::ResponseMismatch),
             other => response_error(other),
         }
     }
@@ -1846,6 +1862,111 @@ async fn collect_observation_frames(
         has_more,
         timed_out,
     })
+}
+
+#[derive(Debug)]
+struct SearchOpen {
+    token: pohunek_worker_protocol::DataToken,
+    version: Version,
+    stream_id: StreamId,
+    worker_instance_id: WorkerInstanceId,
+}
+
+/// Reads one search data stream to its close and assembles the scan.
+async fn read_search_stream(
+    socket_path: &Path,
+    open: SearchOpen,
+) -> Result<SearchedOutput, WorkerError> {
+    let mut stream = connect_search_stream(socket_path, &open).await?;
+    collect_search_frames(&mut stream, open).await
+}
+
+/// Connects the dedicated search socket and sends its open frame.
+async fn connect_search_stream(
+    socket_path: &Path,
+    open: &SearchOpen,
+) -> Result<UnixStream, WorkerError> {
+    let mut stream =
+        UnixStream::connect(socket_path)
+            .await
+            .map_err(|source| WorkerError::Socket {
+                path: socket_path.to_path_buf(),
+                source,
+            })?;
+    let open_frame = DataFrame::new(
+        FrameHeader {
+            version: open.version,
+            stream_id: open.stream_id.clone(),
+            worker_instance_id: open.worker_instance_id.clone(),
+            kind: FrameKind::Open {
+                token: open.token.clone(),
+                mode: StreamMode::Search,
+                after_offset: None,
+                attach: None,
+            },
+        },
+        Vec::new(),
+    )
+    .map_err(|error| WorkerError::Protocol(error.to_string()))?;
+    write_frame(&mut stream, &open_frame)
+        .await
+        .map_err(|error| WorkerError::Protocol(error.to_string()))?;
+    Ok(stream)
+}
+
+/// Collects the hit frames of one search stream until its closing summary.
+async fn collect_search_frames(
+    stream: &mut UnixStream,
+    open: SearchOpen,
+) -> Result<SearchedOutput, WorkerError> {
+    let mut hits: Vec<OutputSearchHit> = Vec::new();
+    let mut summary = None;
+    loop {
+        let frame = read_matching_frame(
+            stream,
+            open.version,
+            &open.stream_id,
+            &open.worker_instance_id,
+        )
+        .await?;
+        match frame.header().kind.clone() {
+            FrameKind::SearchHit { hit } => hits.push(hit),
+            FrameKind::SearchResult {
+                history_start_offset,
+                end_offset,
+                complete,
+                deadline_hit,
+            } => {
+                if summary.is_some() {
+                    return Err(WorkerError::ResponseMismatch);
+                }
+                summary = Some((history_start_offset, end_offset, complete, deadline_hit));
+            }
+            FrameKind::Close {
+                reason: pohunek_worker_protocol::CloseReason::SearchComplete,
+            } => {
+                let Some((history_start_offset, end_offset, complete, deadline_hit)) = summary
+                else {
+                    return Err(WorkerError::ResponseMismatch);
+                };
+                return Ok(SearchedOutput {
+                    hits,
+                    history_start_offset,
+                    end_offset,
+                    complete,
+                    deadline_hit,
+                });
+            }
+            FrameKind::Error { error } => {
+                return Err(WorkerError::Rejected {
+                    code: error.code,
+                    message: error.message,
+                    retryable: error.retryable,
+                });
+            }
+            _ => return Err(WorkerError::ResponseMismatch),
+        }
+    }
 }
 
 async fn read_matching_frame(

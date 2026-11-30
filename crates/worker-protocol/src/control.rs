@@ -941,6 +941,9 @@ pub enum StreamMode {
     Detector,
     /// One bounded control-plane output observation.
     Observation,
+    /// One bounded retained-output search; the scan runs on this stream, off
+    /// the control connection.
+    Search,
 }
 
 /// Defines the atomic start state for a public terminal attachment.
@@ -1382,13 +1385,16 @@ pub enum RequestKind {
         /// Optional bounded wait when the cursor is at the current end.
         wait_ms: u64,
     },
-    /// Executes one bounded regex search over the retained output ring.
+    /// Opens one bounded regex search over the retained output ring.
     ///
     /// Sent only to a worker that granted [`Capability::OutputSearch`]; the
-    /// scan runs off the control path inside the worker.
+    /// scan itself runs on the data stream this request opens, so the control
+    /// connection stays free for input, resize and events while it works.
     SearchOutput {
         /// Exact leased runtime scope.
         scope: RuntimeScope,
+        /// Stream that carries the scan and its result.
+        stream_id: StreamId,
         /// Validated regex pattern. The worker compiles it again with the
         /// agreed size limit; an uncompilable pattern is an error.
         pattern: String,
@@ -1547,19 +1553,15 @@ pub enum ResponseKind {
         /// Worker monotonic millisecond expiry.
         expires_at_ms: u64,
     },
-    /// Reports the outcome of one bounded retained-output search.
-    OutputSearched {
-        /// Matches in offset order. An excerpt is bounded lossy UTF-8 of the
-        /// line around the match.
-        hits: Vec<OutputSearchHit>,
-        /// First retained byte offset the scan covered.
-        history_start_offset: u64,
-        /// Offset immediately after the scanned retained bytes.
-        end_offset: u64,
-        /// Whether every retained byte was scanned and every match kept.
-        complete: bool,
-        /// Whether the scan stopped at its deadline before the ring end.
-        deadline_hit: bool,
+    /// Opens one bounded retained-output search stream.
+    ///
+    /// The scan runs on the data stream this token opens, so the control
+    /// connection answers immediately and stays free while it works.
+    SearchOpened {
+        /// Redacted one-use data-stream credential.
+        token: DataToken,
+        /// Worker monotonic millisecond expiry.
+        expires_at_ms: u64,
     },
     /// Reports successful input completion.
     WriteCompleted {
@@ -1662,6 +1664,19 @@ pub const OUTPUT_SEARCH_EXCERPT_BYTES: usize = 128;
 /// Keeps the request line small and bounds the regex compile; the compile
 /// itself is additionally size-limited by the worker.
 pub const OUTPUT_SEARCH_PATTERN_BYTES: usize = 1024;
+
+/// Hard ceiling on one search's hit cap.
+///
+/// Matches the daemon-side ceiling so one target can never ask the worker for
+/// more hits than the public result can carry.
+pub const OUTPUT_SEARCH_MAX_HITS: u32 = 256;
+
+/// Maximum compiled size of one search regex, in bytes.
+///
+/// The `regex` crate's own default compile limit is 10 MiB; the tighter 1 MiB
+/// bound keeps a pathological pattern from occupying worker memory while still
+/// admitting every ordinary expression.
+pub const OUTPUT_SEARCH_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 
 /// Message of the retryable [`ControlCode::RuntimeFault`] that answers a stop
 /// whose wait for the runtime's terminal journal commit elapsed.
