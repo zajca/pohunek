@@ -130,7 +130,7 @@ tarball or runs a compiler:
   JSON. Locally, install the pinned Zig (the `[zig]` table names its version and
   sha256) and build the target you need into a directory outside the worktree;
   a cold build takes about four minutes.
-- `.github/actions/libghostty-vt` (Linux x86_64 and aarch64 runners) is the CI
+- `.github/actions/libghostty-vt` (Linux x86_64 runners) is the CI
   entry point: it restores the built library from its cache entry, keyed by
   the pin file, the script, the ABI probe and the target, and on a miss installs
   Zig through `setup-zig`, restores or downloads the two tarballs (their own
@@ -185,8 +185,7 @@ tarball or runs a compiler:
   for `pohunek-sessiond` (+1.82 MiB, `report/sessiond.json`).
 - Release: `release-build.yml` runs the action in `binaries`, `kit-linux` and
   `packages` and builds the macOS and Arm64 Linux libraries in
-  `libghostty-cross` (renamed from `libghostty-darwin` there and in
-  `release-evidence.yml`) for `kit-macos`, `rehearsal-macos` and the `binaries-arm`
+  `libghostty-cross` for `kit-macos`, `rehearsal-macos` and the `binaries-arm`
   job; `ci.yml` keeps the `libghostty-darwin` id (the reuse machinery pins it)
   and `release.yml` does the same for `stage-macos`. `libghostty-cross` also
   uploads `libghostty-vt-evidence`, the pin as JSON, which `release-evidence.yml`

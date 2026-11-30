@@ -9,9 +9,13 @@ description: >-
   installs Zig through `setup-zig` and restores or downloads the two tarballs
   (cached under their own key, so a bumped build script does not download them
   again). Runs on a Linux x86_64 runner only: the Zig release is the x86_64
-  Linux build, and the aarch64-apple-darwin library is cross-built here and
-  handed to the macOS jobs as an artifact (`--probe-native` there records the
-  layout of the mirrored types).
+  Linux build, and the aarch64-apple-darwin and aarch64-unknown-linux-gnu /
+  aarch64-unknown-linux-musl libraries are cross-built here. The Darwin
+  library is handed to the macOS jobs as an artifact (`--probe-native` there
+  records the layout of the mirrored types); the aarch64 Linux libraries are
+  uploaded as evidence artifacts and reach the ubuntu-24.04-arm jobs through
+  `.github/actions/libghostty-vt-linux-arm`, which downloads them and verifies
+  the directory natively.
 
 inputs:
   target:
