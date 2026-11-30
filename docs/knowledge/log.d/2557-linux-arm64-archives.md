@@ -37,7 +37,7 @@
 - CI runs the worker and platform contract tests on an Arm64 Linux runner: the
   new `worker-contracts-arm` lane runs clippy and nextest for
   `pohunek-platform`, `pohunek-paths`, `pohunek-worker-protocol` and
-  `pohunek-session-worker`, plus `pohunek-cli --test daemon_packaging` (the
+  `pohunek-session-worker`, plus `-p pohunek-cli --test all daemon_packaging` (the
   `install-daemon.sh` acceptance, exercised natively on the target
   architecture). It uploads no JUnit report: the same tests already report
   from the x86_64 lanes, and the duplicate check reads those. The

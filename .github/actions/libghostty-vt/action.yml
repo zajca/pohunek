@@ -17,7 +17,8 @@ inputs:
   target:
     description: >-
       Rust target triple, a key of the `[targets]` table of the pin file
-      (x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl or
+      (x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl,
+      aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl or
       aarch64-apple-darwin).
     required: true
   export-env:

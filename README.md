@@ -31,8 +31,8 @@ the right worktree, and tells you or your tooling when one of them needs
 attention.
 
 > **Status: pre-1.0, experimental.** Wire shapes, config files, and on-disk
-> metadata may change freely between releases. Runs on Linux x86_64 and on
-> macOS on Apple Silicon.
+> metadata may change freely between releases. Runs on Linux (x86_64 and
+> aarch64) and on macOS on Apple Silicon.
 
 ## Two machines, one minute
 
@@ -200,7 +200,7 @@ projects, agent profiles, and remote hosts.
 
 ## Install manually
 
-- **Linux x86_64:** each [release](https://github.com/zajca/pohunek/releases)
+- **Linux (x86_64 and aarch64):** each [release](https://github.com/zajca/pohunek/releases)
   publishes glibc and MUSL CLI and daemon archives. Unpack the daemon archive
   and run `./packaging/install-daemon.sh`.
 - **macOS (Apple Silicon, macOS 14 or newer, tested on macOS 15):**

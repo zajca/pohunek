@@ -130,15 +130,19 @@ tarball or runs a compiler:
   JSON. Locally, install the pinned Zig (the `[zig]` table names its version and
   sha256) and build the target you need into a directory outside the worktree;
   a cold build takes about four minutes.
-- `.github/actions/libghostty-vt` (Linux x86_64 runners) is the CI entry point:
-  it restores the built library from its cache entry, keyed by the pin file,
-  the script, the ABI probe and the target, and on a miss installs Zig through
-  `setup-zig`, restores or downloads the two tarballs (their own entry),
-  builds, verifies and saves. It exports `LIBGHOSTTY_VT_DIR`. The
-  `aarch64-apple-darwin` library is cross-built there (the Zig release is an
-  x86_64 Linux binary) and reaches the macOS jobs as a run artifact through
+- `.github/actions/libghostty-vt` (Linux x86_64 and aarch64 runners) is the CI
+  entry point: it restores the built library from its cache entry, keyed by
+  the pin file, the script, the ABI probe and the target, and on a miss installs
+  Zig through `setup-zig`, restores or downloads the two tarballs (their own
+  entry), builds, verifies and saves. It exports `LIBGHOSTTY_VT_DIR`. The
+  `aarch64-apple-darwin` and `aarch64-unknown-linux-*` libraries are
+  cross-built there (the Zig release is an x86_64 Linux binary); the Darwin
+  library reaches the macOS jobs as a run artifact through
   `.github/actions/libghostty-vt-macos`, which records the layout of the
-  mirrored types natively and verifies the directory.
+  mirrored types natively and verifies the directory, and the Arm64 Linux
+  libraries reach the arm runners through
+  `.github/actions/libghostty-vt-linux-arm`, which downloads them from the
+  producer's evidence artifact and verifies the directory natively.
 - **Default build and the vt100 fallback (issue #2538 P3b).** The default build
   of every product crate links the library: `crates/terminal` has
   `default = ["libghostty"]` and `crates/cli`, `crates/daemon`,
@@ -180,11 +184,14 @@ tarball or runs a compiler:
   check: on Linux its growth (+1.90 MiB) is slightly above the one measured
   for `pohunek-sessiond` (+1.82 MiB, `report/sessiond.json`).
 - Release: `release-build.yml` runs the action in `binaries`, `kit-linux` and
-  `packages` and builds the macOS library in `libghostty-darwin` for
-  `kit-macos` and `rehearsal-macos`; `release.yml` does the same for
-  `stage-macos`. `libghostty-darwin` also uploads `libghostty-vt-evidence`, the
-  pin as JSON, which `release-evidence.yml` attests with the archives: the
-  supply-chain record of the C library, which `cargo audit` does not see.
+  `packages` and builds the macOS and Arm64 Linux libraries in
+  `libghostty-cross` (renamed from `libghostty-darwin` there and in
+  `release-evidence.yml`) for `kit-macos`, `rehearsal-macos` and the `binaries-arm`
+  job; `ci.yml` keeps the `libghostty-darwin` id (the reuse machinery pins it)
+  and `release.yml` does the same for `stage-macos`. `libghostty-cross` also
+  uploads `libghostty-vt-evidence`, the pin as JSON, which `release-evidence.yml`
+  attests with the archives: the supply-chain record of the C library, which
+  `cargo audit` does not see.
 - `pinned-cache-offline.yml` has a `libghostty-vt` job with the same two
   steps, for `workflow_dispatch` (it is skipped on a pull request, where
   `libghostty-vt.yml` proves the same thing in its own run, after the job
@@ -265,7 +272,12 @@ has no such domain. The `macos-lint` rows are `not-applicable` there:
 runs the `dev-bootstrap` scenarios and this native check on the macOS runner.
 The `macOS tier packages (arm64)` job runs the macOS tests of the packages the
 lane does not, on main and nightly only; `scripts/test-partitions` documents
-the selections.
+the selections. The `worker + platform contracts (aarch64-linux)` job
+(`worker-contracts-arm`) runs clippy and the nextest suites of
+`pohunek-platform`, `pohunek-paths`, `pohunek-worker-protocol` and
+`pohunek-session-worker`, plus `-p pohunek-cli --test all daemon_packaging`,
+natively on an `ubuntu-24.04-arm` runner; the `test selection verdict` gates it
+and it skips only on the docs-only path.
 
 ## Required checks
 
@@ -289,6 +301,7 @@ that path too.
   `doctests`, `build bins (pohunekd + pohunek-sessiond + pohunek)`,
   `SDK workspace`, `cargo-audit (RustSec advisories)`,
   `cargo-shear (unused dependencies)`, `platform contracts (arm64)`,
+  `worker + platform contracts (aarch64-linux)`,
   `macOS release daemon build (macos-15)` and
   `pinned Hermes compatibility (macOS arm64, model-free)`.
 - These jobs decide the pull request by their own result, outside the
@@ -352,12 +365,15 @@ because the label is now present.
 
 The `libghostty-vt` workflow (`.github/workflows/libghostty-vt.yml`) is outside
 `ci.yml` and outside the verdict. Its checks `library (x86_64-unknown-linux-gnu)`,
-`library (x86_64-unknown-linux-musl)`, `library (aarch64-apple-darwin)`,
+`library (x86_64-unknown-linux-musl)`, `library (aarch64-unknown-linux-gnu)`,
+`library (aarch64-unknown-linux-musl)`, `library (aarch64-apple-darwin)`,
 `offline rebuild (glibc)` and `macos arm64 (link, minos, size)` run on a pull
 request that touches the library build inputs (see
 [libghostty-vt library](#libghostty-vt-library)) and decide that pull request by
-their own result. The release jobs `libghostty-vt for aarch64-apple-darwin`
-(`release-build.yml`, `release.yml`) belong to the release run.
+their own result. The release jobs `libghostty-vt for the cross-built targets`
+(`release-build.yml`, covering the Arm64 Linux and Apple Silicon libraries) and
+`libghostty-vt for aarch64-apple-darwin` (`release.yml`) belong to the release
+run.
 
 The nightly `CI budgets` workflow checks per-step and per-job medians over the
 newest 30 green `ci.yml` runs per event against `scripts/ci-budgets.json`:
@@ -680,7 +696,7 @@ minutes) and upload `target/nextest/package/junit.xml` as
 `package-junit-<runtime>`, also when the tests fail. Each release evidence row
 writes the wall clock and outcome of its consumer run as a one-testcase JUnit
 report, `junit-<runtime>-<target>.xml`; the row job of each runner uploads its
-rows' reports as `matrix-junit-<os>`. `scripts/ci-timings junit` reads all of
+rows' reports as `matrix-junit-<runner>`. `scripts/ci-timings junit` reads all of
 them.
 
 The official runtime package jobs (`pi-package`, `codex-package`,
@@ -1133,7 +1149,7 @@ main and nightly evidence of the release commit covers those.
    in a release, and the `attest-kit` job attests them on the nightly tier,
    and they never enter the release bundle.
 2. **Evidence** (`release-evidence.yml`, reusable): one job per runner
-   (`Rows on ubuntu-24.04`, `Rows on macos-15`) builds the release consumer
+   (`Rows on ubuntu-24.04`, `Rows on ubuntu-24.04-arm`, `Rows on macos-15`) builds the release consumer
    executable once, uploads it for the smoke, then runs the runner's
    (runtime x target) rows of `compat/matrix.json` in sequence through
    `scripts/release-workflow/run-rows`. Each row extracts the binaries from the
@@ -1142,8 +1158,8 @@ main and nightly evidence of the release commit covers those.
    and emits `attestation-<runtime>-<target>.json`, plus
    `junit-<runtime>-<target>.xml` with the timed consumer run (written also when
    the consumer fails, never a release input). The job uploads them as
-   `attestation-<os>` (only rows that passed) and `matrix-junit-<os>`, and one
-   result line per row as `row-results-<os>`. Every row gets a fresh,
+   `attestation-<runner>` (only rows that passed) and `matrix-junit-<runner>`, and one
+   result line per row as `row-results-<runner>`. Every row gets a fresh,
    owner-only root for its `HOME`, XDG directories, `TMPDIR` and staged upstream,
    and after each row `run-rows` fails the row for a process, root, user
    service, launchd job or keychain item it left behind, and stops the job when

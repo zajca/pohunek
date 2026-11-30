@@ -730,7 +730,7 @@ jobs:
   # synthetic-archive scenarios of the macOS leg run in `smoke-scenarios`
   # above (in a rehearsal, in ci.yml).
   smoke:
-    name: Archive smoke (network-isolated, ${{ matrix.os }})
+    name: Archive smoke (network-isolated, ${{ matrix.os }}, ${{ matrix.smoke_target }})
     needs: [plan, rows, assemble, assemble-rehearsal, libghostty-cross]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && (needs.assemble.result == 'success' || needs.assemble-rehearsal.result == 'success') }}
     runs-on: ${{ matrix.os }}

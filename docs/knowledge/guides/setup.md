@@ -210,7 +210,7 @@ or one launchd job per worker generation, and the daemon and workers are
 siblings, so restarting the daemon never stops a worker. The release archive's
 `packaging/install-daemon.sh` wraps this command and first verifies the archive:
 the `MANIFEST` must describe a daemon archive built for this host (Linux x86_64
-or native macOS arm64, never an Intel Mac or a Rosetta shell), the host must meet
+or Linux aarch64, or native macOS arm64; never an Intel Mac or a Rosetta shell), the host must meet
 the archive's minimum macOS version, and every listed member must be present,
 unmodified, and not writable by another account; otherwise it exits before
 running any archive binary, with nothing changed. The verifier runs `id` from

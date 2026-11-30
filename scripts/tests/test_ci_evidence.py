@@ -642,13 +642,22 @@ class CiEvidenceCliTests(unittest.TestCase):
         self.assertFalse(names_a_workflow_job(f"{smoke} (network-isolated)", workflow))
         self.assertFalse(names_a_workflow_job(f"{smoke} (network-isolated, macos-13)", workflow))
         self.assertFalse(names_a_workflow_job(f"{smoke} (network-isolated, ubuntu-24.04) extra", workflow))
+        # Every smoke leg names its exact target, so two legs of one runner
+        # never share one display name.
+        self.assertFalse(names_a_workflow_job(f"{smoke} (network-isolated, ubuntu-24.04)", workflow))
         self.assertFalse(names_a_workflow_job("tests (gpu, fast)", workflow))
         # A caller of a reusable workflow is shown only as `caller / called job`.
         self.assertFalse(names_a_workflow_job("release rehearsal (evidence, assembly, archive smoke)", workflow))
-        # The release rehearsal is nightly-tier evidence: both legs of its
+        # The release rehearsal is nightly-tier evidence: every leg of its
         # archive smoke gate a release through the nightly run, and the main
         # tier, which never starts the rehearsal, requires none of its jobs.
-        for leg in ("ubuntu-24.04", "macos-15"):
+        for leg in (
+            "ubuntu-24.04, x86_64-unknown-linux-gnu",
+            "ubuntu-24.04, x86_64-unknown-linux-musl",
+            "ubuntu-24.04-arm, aarch64-unknown-linux-gnu",
+            "ubuntu-24.04-arm, aarch64-unknown-linux-musl",
+            "macos-15, aarch64-apple-darwin",
+        ):
             self.assertIn(f"{smoke} (network-isolated, {leg})", config["required_jobs"]["nightly"])
         self.assertIn(
             "release rehearsal (archive smoke scenarios) / Archive smoke scenarios (network-isolated, macos-15)",
@@ -656,10 +665,11 @@ class CiEvidenceCliTests(unittest.TestCase):
         )
         rehearsal = [name for name in config["required_jobs"]["nightly"] if name.startswith("release rehearsal ")]
         self.assertTrue(rehearsal)
-        # A rehearsal runs at most 18 runner jobs (#1208; #1259 split the macOS
+        # A rehearsal runs at most 20 runner jobs (#1208; #1259 split the macOS
         # archive smoke into the parallel scenario job; #2557 added the Arm64
-        # Linux archives and their rows and smoke legs).
-        self.assertLessEqual(len(rehearsal), 18)
+        # Linux archives and their rows and smoke legs, and each smoke leg
+        # names its exact target in the job name).
+        self.assertLessEqual(len(rehearsal), 20)
         self.assertEqual(
             [name for name in config["required_jobs"]["main"] if name.startswith("release rehearsal ")],
             [],

@@ -55,7 +55,7 @@ pohunek plugin install runtime/packages/pi.tar.zst --catalog runtime/runtime-cat
 pohunek plugin install runtime/packages/pi.tar.zst --catalog runtime/runtime-catalog.json --yes
 ```
 
-Current releases list the Linux x86_64 glibc and musl targets, and Apple Silicon
+Current releases list the Linux x86_64 and aarch64 glibc and musl targets, and Apple Silicon
 (aarch64-apple-darwin). `pohunek doctor` must report the
 `catalog_trust_anchor` check as `ok` first. Installing `codex.tar.zst`,
 `claude.tar.zst` or `hermes.tar.zst` makes the package the only source of that
