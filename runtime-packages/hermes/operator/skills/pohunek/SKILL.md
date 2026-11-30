@@ -26,7 +26,7 @@ reference with `hermes chat --resume <reference>`; it never infers a reference
 from an ambient Hermes conversation.
 
 `runtime-packages/hermes/` is the official Hermes runtime package. Releases
-build it, attest it on Linux x86_64 (glibc and musl) and Apple Silicon
+build it, attest it on Linux x86_64 and aarch64 (glibc and musl) and Apple Silicon
 (aarch64-apple-darwin), and ship it with the signed catalog entry that
 authorizes the reserved `hermes` runtime id in all daemon archives. The package
 carries the Hermes launch, resume and detection contract (`runtime.toml`,

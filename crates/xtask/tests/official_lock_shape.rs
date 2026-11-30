@@ -25,9 +25,12 @@ use sha2::{Digest as _, Sha256};
 /// also requires that no other directory there holds one.
 const LOCKED_RUNTIMES: [&str; 4] = ["claude", "codex", "hermes", "pi"];
 
-/// Targets every official package is attested on.
-const TARGETS: [&str; 3] = [
+/// Targets every official package is attested on; mirrors `DECLARED_TARGETS`
+/// of `crates/xtask/src/attestation.rs`.
+const TARGETS: [&str; 5] = [
     "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
 ];

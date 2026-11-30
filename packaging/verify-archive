@@ -3,8 +3,8 @@
 #
 # usage: verify-archive <archive-dir> <component> <required-member>...
 #
-# Succeeds only on a supported host (Linux x86_64 or native macOS arm64; an
-# Intel Mac or a Rosetta shell is refused), with the macOS version the archive
+# Succeeds only on a supported host (Linux x86_64, Linux aarch64 or native
+# macOS arm64; an Intel Mac or a Rosetta shell is refused), with the macOS version the archive
 # demands, and for an archive of <component> whose target matches the host,
 # listing every <required-member> as an executable and every member present, a
 # regular file, unmodified, and not writable by another account; nothing in the
@@ -29,6 +29,7 @@ host_os=$(uname -s)
 host_arch=$(uname -m)
 case "$host_os $host_arch" in
     "Linux x86_64") host_targets="x86_64-unknown-linux-gnu x86_64-unknown-linux-musl" ;;
+    "Linux aarch64") host_targets="aarch64-unknown-linux-gnu aarch64-unknown-linux-musl" ;;
     "Darwin arm64") host_targets="aarch64-apple-darwin" ;;
     "Darwin x86_64")
         echo "this is an Intel Mac or a shell translated by Rosetta; pohunek supports native Apple Silicon only" >&2
@@ -36,7 +37,7 @@ case "$host_os $host_arch" in
         exit 1
         ;;
     *)
-        echo "unsupported host: $host_os $host_arch (supported: Linux x86_64, macOS arm64)" >&2
+        echo "unsupported host: $host_os $host_arch (supported: Linux x86_64, Linux aarch64, macOS arm64)" >&2
         echo "nothing was changed" >&2
         exit 1
         ;;

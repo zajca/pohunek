@@ -247,15 +247,20 @@ env:
   PACKAGE_BUMP_RELEASE_LIMIT: 200
 
 jobs:
-  # The libghostty-vt library for aarch64-apple-darwin, cross-built on Linux
-  # (the pinned Zig is an x86_64 Linux binary); the macOS lanes download it
-  # through `libghostty-vt-macos` as the `libghostty-vt-darwin-ci` artifact.
-  # It shares its cache entry with the producer jobs of release-build.yml and
-  # release.yml (issue #2538).
+  # Cross-built libghostty-vt libraries: aarch64-apple-darwin for the macOS
+  # lanes (which download it through `libghostty-vt-macos` as the
+  # `libghostty-vt-darwin-ci` artifact) and aarch64-unknown-linux-gnu for the
+  # Arm64 Linux lane (issue #2557). The build shares its cache entry with the
+  # producer jobs of release-build.yml and release.yml (issue #2538). The
+  # pinned Zig release is an x86_64 Linux binary, so the build runs here and
+  # the consumers download the artifact.
   libghostty-darwin:
-    name: libghostty-vt for aarch64-apple-darwin
+    name: libghostty-vt for the cross-built targets
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-gate') && (needs.changes.outputs.macos == 'true' || needs.changes.outputs.macos_package == 'true' || needs.changes.outputs.hermes_macos == 'true' || needs.changes.outputs.sdk_macos == 'true'))) }}
+    # Every pull request runs, so the Arm64 Linux lane (which runs on every
+    # pull request) always has its library; the macOS lanes gate their runs
+    # with the macos-gate label and the paths filter.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly')) || github.event_name == 'pull_request') }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     timeout-minutes: 45
     permissions:
@@ -273,6 +278,14 @@ jobs:
           target: aarch64-apple-darwin
           export-env: "false"
 
+      - name: Provide libghostty-vt (aarch64-unknown-linux-gnu)
+        id: library-arm
+        uses: ./.github/actions/libghostty-vt
+        timeout-minutes: 30
+        with:
+          target: aarch64-unknown-linux-gnu
+          export-env: "false"
+
       - name: Upload the library for the macOS lanes
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -281,6 +294,104 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
+
+      - name: Upload the library for the Arm64 Linux lane
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libghostty-vt-aarch64-unknown-linux-gnu-ci
+          path: ${{ steps.library-arm.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # The worker and platform contract tests on an Arm64 Linux runner (issue
+  # #2557): the platform, path, worker protocol and session worker crates
+  # whose contracts are defined by the host platform, plus the daemon
+  # packaging suite (the `install-daemon.sh` acceptance runs here, on the
+  # architecture the Arm64 Linux archives ship for). The default (non-ignored)
+  # tests run; the ignored child-process suites stay in the x86_64 heavy
+  # lanes, and no JUnit report is uploaded, because the same tests already
+  # report from the x86_64 lanes and the duplicate check reads those.
+  worker-contracts-arm:
+    name: worker + platform contracts (aarch64-linux)
+    needs: [changes, test-selection, libghostty-darwin]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      actions: write
+    timeout-minutes: 45
+    env:
+      # mold ships x86_64 binaries only (see release-build.yml's Arm64 jobs):
+      # keep the default linker on the Arm64 Linux runner.
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+        id: infra-1
+        with:
+          persist-credentials: false
+
+      # The cross-built library for aarch64-unknown-linux-gnu, uploaded by the
+      # `libghostty-darwin` producer job. Exports LIBGHOSTTY_VT_DIR.
+      - name: Provide libghostty-vt
+        uses: ./.github/actions/libghostty-vt-linux-arm
+        timeout-minutes: 30
+        with:
+          artifact: libghostty-vt-aarch64-unknown-linux-gnu-ci
+          target: aarch64-unknown-linux-gnu
+
+      - name: Verify native runner architecture
+        shell: bash
+        run: test "$(uname -m)" = "aarch64"
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: worker-contracts-arm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Restore the pinned cargo-nextest
+        id: infra-2
+        uses: ./.github/actions/pinned-cache
+        with:
+          item: nextest
+          version: ${{ env.NEXTEST_VERSION }}
+
+      # The TestEnv of the platform process tests arms the test-owner reaper,
+      # so build it natively for the runner architecture (the archive jobs
+      # get it via `archive.include` in .config/nextest.toml).
+      - name: Build the test-owner reaper
+        run: cargo build --locked -p pohunek-test-support --bin pohunek-test-reaper
+
+      # Linux clippy on the arm64 host lints the lane packages natively,
+      # where their aarch64 code paths compile.
+      - name: Lint the Arm64 lane packages
+        run: cargo clippy --locked -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker --all-targets -- -D warnings
+
+      - name: Run the worker and platform contract tests
+        run: cargo nextest run --locked --profile ci -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker
+
+      # The installer acceptance of issue #2557: the daemon packaging suite
+      # stages a synthetic archive and runs `packaging/install-daemon.sh`
+      # against it, natively on the runner. `autotests = false`: the suite is a
+      # module of the `all` test binary, filtered to its tests.
+      - name: Run the daemon packaging (installer) suite
+        run: cargo nextest run --locked --profile ci -p pohunek-cli --test all daemon_packaging
+
+      - name: Cancel the run (fail fast)
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/cancel-run
+      - name: Note the infrastructure failure (no cancel)
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
   platform-contracts:
     name: platform contracts (arm64)
@@ -1710,6 +1821,7 @@ jobs:
               - '.github/actions/setup-zig/**'
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/libghostty-vt-macos/**'
+              - '.github/actions/libghostty-vt-linux-arm/**'
               - 'scripts/build-libghostty-vt'
               - 'scripts/libghostty-vt-abi-probe.c'
               - 'scripts/libghostty-vt.pin.toml'
@@ -2355,7 +2467,7 @@ jobs:
   # skip the selection does not confirm always fails this job.
   test-selection-verdict:
     name: test selection verdict
-    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, darwin-check, doctests, build-bins, sdk, audit, shear, platform-contracts, macos-release-build, hermes-compatibility-macos, reuse]
+    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, darwin-check, doctests, build-bins, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, hermes-compatibility-macos, reuse]
     if: ${{ always() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     steps:
@@ -2398,6 +2510,17 @@ jobs:
           RESULTS: "hermes-macos=${{ needs.hermes-compatibility-macos.result }} macos-release-build=${{ needs.macos-release-build.result }} hermes_macos=${{ needs.changes.outputs.hermes_macos }}"
         run: |
           echo "::error::the Hermes macOS job did not pass the hermes_package tests the macOS lane left to it: $RESULTS"
+          exit 1
+      # The Arm64 Linux lane never skips but on the docs-only path of a pull
+      # request (its own if), and it is not a reuse consumer, so a skip needs
+      # no reuse excuse.
+      - name: Fail the Arm64 Linux lane that failed or was skipped without the docs-only path
+        if: ${{ needs.worker-contracts-arm.result != 'success' && !(needs.worker-contracts-arm.result == 'skipped' && (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) }}
+        shell: bash
+        env:
+          RESULTS: "lane=${{ needs.worker-contracts-arm.result }} selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }}"
+        run: |
+          echo "::error::the Arm64 Linux lane did not run as the selection requires: $RESULTS"
           exit 1
 
   # Skipped on the docs-only path of a pull request (#1218): a narrowed
@@ -2563,7 +2686,7 @@ jobs:
       commit: ${{ github.sha }}
       mode: rehearsal
       nightly: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'nightly')) && 'true' || 'false' }}
-      targets: x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-apple-darwin
+      targets: x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin
       # The scenarios ran in this run, not in the called workflow (which runs
       # them in a release only). The verdict refuses a rehearsal whose external
       # scenario result is not `success`.

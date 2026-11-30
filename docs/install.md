@@ -10,7 +10,7 @@ covers Homebrew, Gatekeeper, upgrade, and removal on a Mac.
 ## Release archives
 
 Each release publishes `pohunek-cli-*` and `pohunek-daemon-*` archives for
-x86_64 Linux with both glibc and MUSL. Every
+x86_64 and Arm64 Linux, each with glibc and MUSL. Every
 archive contains its license, the README, the reference pages under `docs/`
 (features, install, CLI, SDK, development), and the offline knowledge
 documentation under `docs/offline/`.
@@ -19,7 +19,7 @@ Daemon archives contain `pohunekd`, `pohunek-sessiond`, `pohunek`, and the
 `runtime-catalog-anchor.json`, the runtime-catalog trust anchor that the daemon
 reads from the directory of its executable. The CLI archive does not
 contain it. A release daemon archive also carries a `runtime/` directory with
-the signed `runtime-catalog.json` and, for the Linux x86_64 targets and the
+the signed `runtime-catalog.json` and, for every Linux target and the
 Apple Silicon target, `runtime/packages/<runtime>.tar.zst` and
 `runtime/attestations/<runtime>-<target>.json`. The `MANIFEST` covers these files.
 Every CLI and daemon archive is packed deterministically
@@ -254,8 +254,8 @@ pohunek-daemon-<version>-<target>/
 The same catalog and package archives are also published as separate release
 assets (`runtime-catalog.json`, `pohunek-runtime-<runtime>-<version>.tar.zst`).
 Every catalog entry pins its package to exactly the core version of its release
-(`core = "=<version>"`). Current releases list the Linux x86_64 glibc and musl
-targets and the Apple Silicon target.
+(`core = "=<version>"`). Current releases list every Linux target (x86_64 and
+Arm64, glibc and musl) and the Apple Silicon target.
 
 1. Install or upgrade the daemon from this same archive with
    `./packaging/install-daemon.sh`. A catalog from a release other than the
@@ -329,7 +329,8 @@ host profile with `base = "hermes"` and no package pin with
 lifecycle (`pohunek integration ... --agent hermes`) runs in the CLI against a
 named Hermes profile; see the
 [Hermes operator](knowledge/guides/hermes-operator.md) guide. The catalog lists
-the official packages (`runtime-packages/*`) for the Linux x86_64 targets and the Apple Silicon target.
+the official packages (`runtime-packages/*`) for every Linux target (x86_64
+and Arm64, glibc and musl) and the Apple Silicon target.
 A `claude`, `codex` or
 `hermes` started in a shell session or outside pohunek is not recognized as that
 agent without its package.

@@ -31,8 +31,8 @@ the right worktree, and tells you or your tooling when one of them needs
 attention.
 
 > **Status: pre-1.0, experimental.** Wire shapes, config files, and on-disk
-> metadata may change freely between releases. Runs on Linux x86_64 and on
-> macOS on Apple Silicon.
+> metadata may change freely between releases. Runs on Linux (x86_64 and
+> aarch64) and on macOS on Apple Silicon.
 
 ## Two machines, one minute
 
@@ -157,8 +157,9 @@ Read these first and follow them, they are the source of truth:
 - on macOS also https://raw.githubusercontent.com/zajca/pohunek/main/docs/knowledge/runbooks/install-on-macos.md
 
 Rules:
-1. Detect the OS and CPU. Linux x86_64 uses the latest release's
-   pohunek-daemon-<version>-x86_64-unknown-linux-gnu.tar.gz (or -musl).
+1. Detect the OS and CPU. Linux x86_64 or Arm64 uses the latest release's
+   pohunek-daemon-<version>-<cpu>-unknown-linux-gnu.tar.gz (or -musl),
+   where <cpu> is x86_64 or aarch64.
    macOS 14 or newer on Apple Silicon (tested on macOS 15) uses
    `brew install zajca/pohunek/pohunek`. For anything else, stop and tell me.
 2. Verify every download with its .sha256 file and, when `gh` is available,
@@ -199,7 +200,7 @@ projects, agent profiles, and remote hosts.
 
 ## Install manually
 
-- **Linux x86_64:** each [release](https://github.com/zajca/pohunek/releases)
+- **Linux (x86_64 and aarch64):** each [release](https://github.com/zajca/pohunek/releases)
   publishes glibc and MUSL CLI and daemon archives. Unpack the daemon archive
   and run `./packaging/install-daemon.sh`.
 - **macOS (Apple Silicon, macOS 14 or newer, tested on macOS 15):**

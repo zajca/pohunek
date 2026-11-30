@@ -3,9 +3,9 @@ name: release
 description: >-
   Cut a pohunek release with scripts/release — bump the workspace version, tag
   vX.Y.Z, push, verify the GitHub Actions Release workflow builds and
-  publishes the glibc + MUSL x86_64 binaries, publish the reviewed release
-  post, and drive the downstream updates. Use when the user asks to cut or
-  publish a new version.
+  publishes the glibc + MUSL x86_64 and aarch64 Linux binaries, publish the
+  reviewed release post, and drive the downstream updates. Use when the user
+  asks to cut or publish a new version.
 ---
 
 # release — cut and publish a release
@@ -96,8 +96,10 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
 7. **Verify the Release workflow — do not trust, confirm.** Pushing the `vX.Y.Z`
    tag triggers `.github/workflows/release.yml`, which runs the fmt/clippy/test
    gate + docs-gate, then builds `pohunek` and `pohunekd` for
-   both `x86_64-unknown-linux-gnu` (dynamic glibc, primary) and
+   `x86_64-unknown-linux-gnu` (dynamic glibc, primary),
    `x86_64-unknown-linux-musl` (fully static, runs on any x86_64 Linux),
+   `aarch64-unknown-linux-gnu` and `aarch64-unknown-linux-musl` (native
+   `ubuntu-24.04-arm` build), and `aarch64-apple-darwin`,
    packages per-component tarballs with sha256 checksums in read-only build jobs
    (`release-build.yml`), builds the official runtime package archives, runs the
    compatibility rows, assembles and signs the runtime catalog and rebuilds the
@@ -112,6 +114,13 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    gh run watch "$(gh run list --workflow=release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
    gh release view "vX.Y.Z"   # confirm the tarballs + .sha256 (incl. the three pohunek-ts-*.tgz) are attached
    ```
+
+   Note for Arm64 Linux: the `binaries-arm` Hermes steps (setup-python, setup-uv,
+   `provision-hermes-compat`, `xtask hermes compatibility`,
+   `smoke-hermes-plugin-release`) run only when `mode == 'release'`, so a
+   rehearsal never exercises them — the tag's release run is their first run on
+   aarch64. A failure there stops the release before `publish`, so it is safe,
+   but expect it to be untested on the first aarch64 release night (#2557).
 
 8. **Release post (required).** pohunek.dev shows only the part of the release
    body between `<!-- pohunek-changelog:start -->` and

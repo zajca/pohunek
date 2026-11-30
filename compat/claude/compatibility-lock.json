@@ -12,6 +12,7 @@
     "version_output": "{release} (Claude Code)",
     "sha256": {
       "darwin-arm64": "5eadc0009cdcdbc0d06e58110d7b2baf88ced6088b1c33a60a21217fe410619c",
+      "linux-arm64": "9796dd26899337f687739a0b39a7353b639f062a3436a7b941fcf19a1b757a9b",
       "linux-x64": "4d704a8aecbe038affa3000f498ae17c1b4f753add8facb8764120affc99b658"
     }
   },

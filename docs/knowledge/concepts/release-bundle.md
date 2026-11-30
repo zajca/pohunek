@@ -26,8 +26,9 @@ source of the expected inventory:
 - `catalog_validity_days`: days from the commit time until the catalog
   expires (365).
 - `archives`: every `{component, target}` a release contains. `cli` and
-  `daemon` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and
-  `x86_64-unknown-linux-musl`.
+  `daemon` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+  `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-musl`.
   The archive name is `pohunek-<component>-<version>-<target>.tar.gz`, the
   names `packaging/stage-archive` produces.
 - `sdk_packages`: `protocol`, `sdk` and `testkit`, shipped as
@@ -175,8 +176,8 @@ stages the pinned upstream (with npm, or for a lock whose `upstream.kind` is
 the `rows` and `smoke` jobs install Python and uv) and runs the consumer suite,
 then `compat attest` writes `attestation-<runtime>-<target>.json`; the job
 uploads the attestations of its passing rows as one artifact,
-`attestation-<os>`. The row also writes the wall clock and outcome of the
-consumer run as a one-testcase JUnit report (in the `matrix-junit-<os>`
+`attestation-<runner>`. The row also writes the wall clock and outcome of the
+consumer run as a one-testcase JUnit report (in the `matrix-junit-<runner>`
 artifact, uploaded also when a row fails); it is timing evidence only, never a
 release input. `attest` attests every producer artifact;
 `assemble` verifies every input with `gh attestation verify` (signer workflow
@@ -189,7 +190,7 @@ with the isolation strategy a probe step proved available, and on the Apple
 Silicon archive under `sandbox-exec` on macos-15, and `verdict` fails
 unless exactly the jobs of the mode succeeded (a skipped job counts as success
 to a caller). It also names every planned row that did not pass, from the
-`row-results-<os>` artifacts, including a row without a result. The bundle is the artifact `release-bundle`.
+`row-results-<runner>` artifacts, including a row without a result. The bundle is the artifact `release-bundle`.
 
 `publish` is the only job with `contents: write`. It needs every producer and
 the evidence call, downloads only `release-bundle`, and uses `gh` and coreutils

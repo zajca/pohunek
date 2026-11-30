@@ -201,7 +201,7 @@ The checks are in `crates/daemon/src/packages/trust.rs` and
    canonical bytes.
 4. `package_incompatible` means the entry does not support this daemon: every
    official entry pins exactly the core version of its release
-   (`core = "=<version>"`), and current releases list the Linux x86_64
+   (`core = "=<version>"`), and current releases list the Linux x86_64 and aarch64
    glibc and musl targets, and Apple Silicon (aarch64-apple-darwin). Install the catalog and packages from the daemon archive of
    the version the daemon runs (`pohunek health` reports it).
 

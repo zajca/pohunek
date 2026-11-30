@@ -392,8 +392,8 @@ fn a_non_executable_required_binary_is_refused() {
 #[test]
 fn unsupported_hosts_are_refused_before_the_archive_is_read() {
     for (system, machine, reason) in [
-        ("Linux", "aarch64", "unsupported host: Linux aarch64"),
         ("FreeBSD", "amd64", "unsupported host: FreeBSD amd64"),
+        ("Linux", "riscv64", "unsupported host: Linux riscv64"),
         (
             "Darwin",
             "x86_64",
@@ -404,6 +404,18 @@ fn unsupported_hosts_are_refused_before_the_archive_is_read() {
         fixture.fake_host(system, machine);
         let output = fixture.run(&[], &[]);
         assert_refused_untouched(&fixture, &output, reason);
+    }
+}
+
+#[test]
+fn a_linux_aarch64_host_accepts_its_archives() {
+    // The Arm64 Linux archives (issue #2557) install natively: either target
+    // runs on an aarch64 glibc host, as on x86_64.
+    for target in ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"] {
+        let fixture = Fixture::new();
+        fixture.fake_host("Linux", "aarch64");
+        seal_manifest(&fixture.archive, target, "daemon");
+        assert_success(&fixture.run(&[], &[]));
     }
 }
 

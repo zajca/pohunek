@@ -49,6 +49,7 @@ readonly PYTHON_STANDALONE_RELEASE="20260807"
 readonly PYTHON_STANDALONE_VERSION="3.12.13"
 readonly PYTHON_STANDALONE_FLAVOR="install_only_stripped"
 readonly PYTHON_STANDALONE_SHA256_X86_64_LINUX_GNU="506191be3ee7bd190a8834dcdc1b3bc70aab50608deccc711935aa007239cabd"
+readonly PYTHON_STANDALONE_SHA256_AARCH64_LINUX_GNU="11e713ae1f969385907a76533cc554f6b2e3f1a84896009f91c3fc871034a170"
 readonly PYTHON_STANDALONE_SHA256_AARCH64_DARWIN="25baa97c65b3f0aa90e21131b4f9e80aef8899e8144006db8a9d2c1ab9e807e3"
 
 fail() {
@@ -114,12 +115,18 @@ case "$(uname -s)/$(uname -m)" in
     python_target="x86_64-unknown-linux-gnu"
     python_archive_sha256="$PYTHON_STANDALONE_SHA256_X86_64_LINUX_GNU"
     ;;
+  Linux/aarch64)
+    # The Arm64 Linux release archives build and verify on ubuntu-24.04-arm
+    # (issue #2557).
+    python_target="aarch64-unknown-linux-gnu"
+    python_archive_sha256="$PYTHON_STANDALONE_SHA256_AARCH64_LINUX_GNU"
+    ;;
   Darwin/arm64)
     python_target="aarch64-apple-darwin"
     python_archive_sha256="$PYTHON_STANDALONE_SHA256_AARCH64_DARWIN"
     ;;
   *)
-    fail "no pinned CPython runtime for $(uname -s)/$(uname -m); supported: Linux/x86_64, Darwin/arm64"
+    fail "no pinned CPython runtime for $(uname -s)/$(uname -m); supported: Linux/x86_64, Linux/aarch64, Darwin/arm64"
     ;;
 esac
 

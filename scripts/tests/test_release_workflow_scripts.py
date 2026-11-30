@@ -98,6 +98,7 @@ class RowMatrixTests(unittest.TestCase):
         rows = [
             {"runtime": "alpha", "target": "x86_64-unknown-linux-gnu"},
             {"runtime": "alpha", "target": "x86_64-unknown-linux-musl"},
+            {"runtime": "alpha", "target": "aarch64-unknown-linux-gnu"},
             {"runtime": "alpha", "target": "aarch64-apple-darwin"},
             {"runtime": "beta", "target": "x86_64-unknown-linux-gnu"},
         ]
@@ -110,10 +111,18 @@ class RowMatrixTests(unittest.TestCase):
                     {
                         "runner": "ubuntu-24.04",
                         "os": "linux",
-                        "daemon_pattern": "build-daemon-*",
+                        "daemon_pattern": "build-daemon-x86_64-*",
                         "rows": "alpha:x86_64-unknown-linux-gnu alpha:x86_64-unknown-linux-musl beta:x86_64-unknown-linux-gnu",
                         "row_limit_seconds": 900,
                         "timeout_minutes": 40 + 3 * 15,
+                    },
+                    {
+                        "runner": "ubuntu-24.04-arm",
+                        "os": "linux",
+                        "daemon_pattern": "build-daemon-aarch64-*",
+                        "rows": "alpha:aarch64-unknown-linux-gnu",
+                        "row_limit_seconds": 900,
+                        "timeout_minutes": 40 + 15,
                     },
                     {
                         "runner": "macos-15",
@@ -1097,7 +1106,7 @@ class PreparePolicyTests(unittest.TestCase):
         reduced = json.loads(output.read_text())
         self.assertEqual(
             reduced["archives"],
-            [slot for slot in original["archives"] if "-linux-" in slot["target"]],
+            [slot for slot in original["archives"] if slot["target"] in ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl")],
         )
         self.assertEqual({k: v for k, v in reduced.items() if k != "archives"}, {k: v for k, v in original.items() if k != "archives"})
 

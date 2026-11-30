@@ -30,13 +30,16 @@ SCRIPTS = ROOT / "scripts"
 PIN = SCRIPTS / "libghostty-vt.pin.toml"
 LIBRARY_ACTION = "./.github/actions/libghostty-vt"
 MACOS_ACTION = "./.github/actions/libghostty-vt-macos"
+ARM_ACTION = "./.github/actions/libghostty-vt-linux-arm"
 # The plugin workflows build the core checkout of a plugin repository, so
 # there the same actions run from `core/.github/actions/...`.
 ACTIONS_USED = (
     LIBRARY_ACTION,
     MACOS_ACTION,
+    ARM_ACTION,
     "./core/" + LIBRARY_ACTION[2:],
     "./core/" + MACOS_ACTION[2:],
+    "./core/" + ARM_ACTION[2:],
 )
 CARGO_LANE = re.compile(
     r"\bcargo\s+(build|check|clippy|test|nextest|run|hack|udeps|xtask|install|doc|bench|llvm-cov|fuzz|zigbuild)\b"
@@ -51,6 +54,7 @@ WIRED_LANES = {
     "libghostty-spike.yml:spike-libghostty-linux",
     "libghostty-spike.yml:spike-libghostty-macos",
     "release-build.yml:binaries",
+    "release-build.yml:binaries-arm",
     "release-build.yml:kit-linux",
     "release-build.yml:kit-macos",
     "release-build.yml:packages",
@@ -64,6 +68,7 @@ WIRED_LANES = {
     "ci.yml:udeps",
     "gate-tests.yml:tests",
     "ci.yml:platform-contracts",
+    "ci.yml:worker-contracts-arm",
     "ci.yml:macos-tier",
     "ci.yml:macos-release-build",
     "ci.yml:macos-package",
@@ -232,6 +237,25 @@ class LaneGuardTests(unittest.TestCase):
                 self.assertEqual([step["with"]["target"] for step in steps], [target])
                 self.assertRegex(str(steps[0].get("timeout-minutes")), r"^\d+$")
 
+        # The arm64 lanes download the cross-built library of the matrix
+        # target through the arm64 action (issue #2557).
+        arm_expected = {
+            "release-build.yml:binaries-arm": (
+                "libghostty-vt-${{ matrix.target }}-release-build", "${{ matrix.target }}"
+            ),
+            "ci.yml:worker-contracts-arm": (
+                "libghostty-vt-aarch64-unknown-linux-gnu-ci", "aarch64-unknown-linux-gnu"
+            ),
+        }
+        for job, (artifact, target) in arm_expected.items():
+            steps = [step for step in jobs[job] if step.get("uses") == ARM_ACTION]
+            with self.subTest(job=job):
+                self.assertEqual(
+                    [(step["with"]["artifact"], step["with"]["target"]) for step in steps],
+                    [(artifact, target)],
+                )
+                self.assertRegex(str(steps[0].get("timeout-minutes")) or "", r"^\d+$")
+
     def test_the_release_gate_provides_the_library_before_its_first_cargo_step(self):
         # Closes #2602: gate-tests.yml (the release gate and the nightly) runs
         # `--all-features`, whose pohunek-terminal-ghostty-sys build script
@@ -257,11 +281,12 @@ class LaneGuardTests(unittest.TestCase):
             "release-build.yml:rehearsal-macos": "libghostty-vt-darwin-release-build",
             "release.yml:stage-macos": "libghostty-vt-darwin-release",
         }
+        producers = {"release-build.yml": "libghostty-cross", "release.yml": "libghostty-darwin"}
         for job, artifact in artifacts.items():
             steps = [step for step in jobs[job] if step.get("uses") == MACOS_ACTION]
             with self.subTest(job=job):
                 self.assertEqual([step["with"]["artifact"] for step in steps], [artifact])
-                producer = f"{job.split(':')[0]}:libghostty-darwin"
+                producer = f"{job.split(':')[0]}:{producers[job.split(':')[0]]}"
                 uploads = [
                     step for step in jobs[producer]
                     if str(step.get("uses", "")).startswith("actions/upload-artifact@")
@@ -270,12 +295,15 @@ class LaneGuardTests(unittest.TestCase):
                 self.assertEqual(len(uploads), 1)
 
     def test_the_macos_jobs_need_their_producer(self):
-        for name, jobs in (("release-build.yml", ("kit-macos", "rehearsal-macos")), ("release.yml", ("stage-macos",))):
+        for name, producer, jobs in (
+            ("release-build.yml", "libghostty-cross", ("kit-macos", "rehearsal-macos")),
+            ("release.yml", "libghostty-darwin", ("stage-macos",)),
+        ):
             text = (WORKFLOWS / name).read_text()
             for job in jobs:
                 block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", text).group(1)
                 with self.subTest(workflow=name, job=job):
-                    self.assertRegex(block, r"(?m)^    needs: \[[^\]]*\blibghostty-darwin\b")
+                    self.assertRegex(block, rf"(?m)^    needs: \[[^\]]*\b{producer}\b")
 
 
 class WorkflowWiringTests(unittest.TestCase):
@@ -370,7 +398,7 @@ class WorkflowWiringTests(unittest.TestCase):
 
     def test_the_release_attests_the_pin_record(self):
         build = (WORKFLOWS / "release-build.yml").read_text()
-        steps = harness.job_steps(build, "libghostty-darwin")
+        steps = harness.job_steps(build, "libghostty-cross")
         uploads = [
             step["with"]["name"] for step in steps if str(step.get("uses", "")).startswith("actions/upload-artifact@")
         ]

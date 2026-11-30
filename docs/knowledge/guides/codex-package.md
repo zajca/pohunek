@@ -30,8 +30,8 @@ has the procedure. The Codex hook handler (`codex-hook-v1`) and its reporter
 template stay compiled into core; the descriptor and detection manifest come
 only from the package.
 
-The release catalog lists the package for the Linux x86_64 glibc and musl
-targets, and for Apple Silicon (aarch64-apple-darwin).
+The release catalog lists the package for the Linux x86_64 and aarch64 glibc
+and musl targets, and for Apple Silicon (aarch64-apple-darwin).
 
 On a host without the package nothing serves `codex`:
 
