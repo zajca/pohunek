@@ -339,8 +339,11 @@ pub(crate) struct OwnerHold {
 /// record — absent means install and select, installed disabled means
 /// enable and select, installed enabled means select — and a healthy
 /// selection is undone with `plugin enable` of its own digest. With no
-/// selection at all, the hold names the newest installed version that can
-/// be enabled — a revoked or faulted one is skipped. Both callers share
+/// selection at all, an installed package is held with the `plugin enable`
+/// and `plugin select` of the newest installed version that can be enabled
+/// — a revoked or faulted one is skipped — and when every installed version
+/// is revoked or faulted the hold stands only with the listing known, naming
+/// the same undo the listed digest's record gives. Both callers share
 /// this rule through [`decide`]; the service upgrade also calls it before
 /// the index is read (with no listing yet, behind a gate that yields to any
 /// revoked or faulted digest of the package), so a held package asks no
@@ -362,30 +365,10 @@ pub(crate) fn owner_hold(
             // selection. The undo names `plugin enable` of the disabled
             // digest when it is healthy; a revoked or faulted one is undone
             // through the listed digest instead, because the daemon refuses
-            // to enable a revoked digest. That undo is built from the
-            // listed digest's installed record — the daemon keeps an
-            // already-installed record's flags, so a plain install would
-            // not enable it: absent means install and select, installed
-            // disabled means enable and select, installed enabled means
-            // select alone.
+            // to enable a revoked digest.
             let command = match listed {
                 Some(listed) if info.revoked || info.fault.is_some() => {
-                    let digest = listed.digest.as_str();
-                    let record = packages
-                        .iter()
-                        .find(|p| p.package.id == listed.id && p.digest == listed.digest);
-                    match record {
-                        None => format!(
-                            "pohunek plugin install {} --yes && pohunek plugin select {package_id} --digest {digest}",
-                            listed.pinned()
-                        ),
-                        Some(record) if !record.enabled => format!(
-                            "pohunek plugin enable {package_id} --digest {digest} && pohunek plugin select {package_id} --digest {digest}"
-                        ),
-                        Some(_) => {
-                            format!("pohunek plugin select {package_id} --digest {digest}")
-                        }
-                    }
+                    undo_from_listed_record(packages, package_id, listed)
                 }
                 _ => format!(
                     "pohunek plugin enable {package_id} --digest {}",
@@ -398,9 +381,17 @@ pub(crate) fn owner_hold(
             })
         }
         None => {
-            // The newest installed version that can be enabled: a revoked or
-            // faulted one is skipped, so the hold never names an `enable`
-            // the daemon refuses.
+            // An installed package with no selection is held too. The undo
+            // names the `plugin enable` and `plugin select` of the newest
+            // installed version that can be enabled: a revoked or faulted
+            // one is skipped, so the hold never names an `enable` the daemon
+            // refuses. When no installed version is healthy, the hold stands
+            // only with the listing known, and the undo is then built from
+            // the listed digest's installed record like the revoked or
+            // faulted selection above.
+            // An installed package with no selection is held; nothing
+            // installed at all is not.
+            installed().next()?;
             let newest = installed()
                 .filter(|info| !info.revoked && info.fault.is_none())
                 .max_by(|left, right| {
@@ -411,15 +402,46 @@ pub(crate) fn owner_hold(
                         (Ok(left), Ok(right)) => left.cmp_precedence(&right),
                         _ => std::cmp::Ordering::Equal,
                     }
-                })?;
-            Some(OwnerHold {
-                detail: "a version is installed and none is selected".to_owned(),
-                command: format!(
+                });
+            let command = if let Some(newest) = newest {
+                format!(
                     "pohunek plugin enable {package_id} --digest {digest} && pohunek plugin select {package_id} --digest {digest}",
                     digest = newest.digest.as_str()
-                ),
+                )
+            } else {
+                let listed = listed?;
+                undo_from_listed_record(packages, package_id, listed)
+            };
+            Some(OwnerHold {
+                detail: "a version is installed and none is selected".to_owned(),
+                command,
             })
         }
+    }
+}
+
+/// The undo command built from the listed digest's installed record: the
+/// daemon keeps an already-installed record's flags, so a plain install
+/// would not enable it — absent means install and select, installed disabled
+/// means enable and select, installed enabled means select alone.
+fn undo_from_listed_record(
+    packages: &[protocol::PackageInfo],
+    package_id: &str,
+    listed: &plugin_index::Resolved,
+) -> String {
+    let digest = listed.digest.as_str();
+    let record = packages
+        .iter()
+        .find(|p| p.package.id == listed.id && p.digest == listed.digest);
+    match record {
+        None => format!(
+            "pohunek plugin install {} --yes && pohunek plugin select {package_id} --digest {digest}",
+            listed.pinned()
+        ),
+        Some(record) if !record.enabled => format!(
+            "pohunek plugin enable {package_id} --digest {digest} && pohunek plugin select {package_id} --digest {digest}"
+        ),
+        Some(_) => format!("pohunek plugin select {package_id} --digest {digest}"),
     }
 }
 
