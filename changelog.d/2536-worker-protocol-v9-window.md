@@ -6,8 +6,10 @@ The private worker protocol window of 0.46 is 8..=10 (`PREVIOUS_VERSION` is now 
 `CURRENT_VERSION` is now 10; protocol 9 adds no wire change of its own and opens the
 window for the framed offset-based reattach, and protocol 10 adds the capability-gated
 retained-output search, which the daemon sends only to a worker negotiated at that
-version). A session still running on a worker started by a 0.44-era daemon (worker
-protocol 7) is outside the window: the daemon does not adopt it, `pohunek service check`
-reports its session as `would_not_be_adopted` with `worker_protocol_incompatible`, and
-the session becomes unreachable after the upgrade until it is relaunched.
+version). A worker whose newest protocol is 7 (started by a 0.35-or-older daemon and
+still running) is outside the window: the daemon does not adopt it,
+`pohunek service check` reports its session as `would_not_be_adopted` with
+`worker_protocol_incompatible`, and the session becomes unreachable after the upgrade
+until it is relaunched. A worker started by 0.36 through 0.45 speaks `7..=8`, so it
+negotiates protocol 8 and stays adoptable.
 ([#2536](https://github.com/zajca/pohunek/issues/2536), [#2556](https://github.com/zajca/pohunek/issues/2556))

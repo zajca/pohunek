@@ -2,12 +2,13 @@
 
 - The private worker protocol window changes: `PREVIOUS_VERSION` is now 8 (was 7)
   and `CURRENT_VERSION` is now 9 (was 8). Protocol 9 adds no wire change yet; it
-  opens the window for the offset-based reattach of #2536. A worker that
-  negotiated protocol 7 (started by a 0.44-era daemon and still running) is
-  outside the window: the daemon does not adopt it, and the upgrade preflight
-  reports its session as `would_not_be_adopted` with `worker_protocol_incompatible`,
-  so the upgrade refuses without `--accept-runtime-loss`; the session must be
-  relaunched.
+  opens the window for the offset-based reattach of #2536. A worker whose newest
+  protocol is 7 (started by a 0.35-or-older daemon and still running) is outside
+  the window: the daemon does not adopt it, and the upgrade preflight reports its
+  session as `would_not_be_adopted` with `worker_protocol_incompatible`, so the
+  upgrade refuses without `--accept-runtime-loss`; the session must be relaunched.
+  A worker started by 0.36 through 0.45 speaks `7..=8`, so it negotiates protocol
+  8 and stays adoptable.
 - Protocol 8 is the floor, so the daemon always sends `RecordActiveIdentity` and
   `ReleaseActiveIdentity`, and the worker snapshot always carries the forwarded
   claim's label, origin and reported session, the active identity revision, the
