@@ -47,5 +47,9 @@
   (`3.12.13+20260807`, `install_only_stripped`) for `Linux/aarch64`, so the
   release-mode Hermes verification of the Arm64 archives runs on the arm64
   builder.
+- The Hermes operator guide (and with it the operator skill of
+  `pohunek.runtime.hermes`, bumped to 1.3.1 so the version gate accepts the
+  changed payload) names the Arm64 Linux attestation targets next to Linux
+  x86_64 and Apple Silicon.
 - The Linux plugin kit bundle stays x86_64-only (`kit-linux`); the tap and
   Homebrew side is untouched (the issue does not name it).
