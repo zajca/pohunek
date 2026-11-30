@@ -1,0 +1,145 @@
+{
+  "schema_version": 2,
+  "catalog": {
+    "schema_version": 2,
+    "sequence": 47185920,
+    "expires_at": 1827208283,
+    "release": {
+      "version": "0.45.0",
+      "commit": "b7e45fcb84dbb747912201af6ffe863a77b449a3",
+      "binary_sets": [
+        {
+          "target": "aarch64-apple-darwin",
+          "digest": "sha256:f44df3103026e6a7b6934d5233aeb533cbd72f6ba392d66b00a148c21624bba1"
+        },
+        {
+          "target": "x86_64-unknown-linux-gnu",
+          "digest": "sha256:1102d186b2b93e99be3889034d5bd1573fe4cae5746d25d5195cde1823f544d9"
+        },
+        {
+          "target": "x86_64-unknown-linux-musl",
+          "digest": "sha256:228a138a56e2710645efac34690ceb99a4e43e3959065732924b58a03a1dab19"
+        }
+      ]
+    },
+    "revoked_key_ids": [],
+    "revoked_digests": [],
+    "entries": [
+      {
+        "package_id": "pohunek.runtime.claude",
+        "runtime_id": "claude",
+        "version": "2.3.0",
+        "digest": "sha256:d857f8d1d1b4d674966bb8f490ce3892eae43ef00a3c101bd052160aff8f44de",
+        "runtime_api": 1,
+        "platforms": [
+          "aarch64-apple-darwin",
+          "x86_64-unknown-linux-gnu",
+          "x86_64-unknown-linux-musl"
+        ],
+        "attestations": [
+          {
+            "platform": "aarch64-apple-darwin",
+            "digest": "sha256:b735a26d13104d482efade0c3174b7d36cd01fb2b0d777448ed715cbff23df7e"
+          },
+          {
+            "platform": "x86_64-unknown-linux-gnu",
+            "digest": "sha256:8c486a43ae13faf739e0ddb819515da82e8c3868efadc38c7aba877f8ddb4309"
+          },
+          {
+            "platform": "x86_64-unknown-linux-musl",
+            "digest": "sha256:4bc80344410738be8e2d8892db6d71de0ce52d7dbe40e9e4a0b66a8c8400abe0"
+          }
+        ],
+        "core": "=0.45.0"
+      },
+      {
+        "package_id": "pohunek.runtime.codex",
+        "runtime_id": "codex",
+        "version": "1.9.0",
+        "digest": "sha256:05640a964368a6085905c0f8ccaeac83603b35dd32b78f9ef1e63136289aff83",
+        "runtime_api": 1,
+        "platforms": [
+          "aarch64-apple-darwin",
+          "x86_64-unknown-linux-gnu",
+          "x86_64-unknown-linux-musl"
+        ],
+        "attestations": [
+          {
+            "platform": "aarch64-apple-darwin",
+            "digest": "sha256:33b0e80d8e69aca5d3f8e7c34be900273485881b02abd9071c0fe6a48d90b4ca"
+          },
+          {
+            "platform": "x86_64-unknown-linux-gnu",
+            "digest": "sha256:a1196de5ff6267dc08a226db169df1379af38e6fb7d41dbd5ca41d0db4ff60d4"
+          },
+          {
+            "platform": "x86_64-unknown-linux-musl",
+            "digest": "sha256:bce7a3e2820a4eb88ed4f8aea3efb1f6699fac0afaf5f4d5513f70fb9c6d2907"
+          }
+        ],
+        "core": "=0.45.0"
+      },
+      {
+        "package_id": "pohunek.runtime.hermes",
+        "runtime_id": "hermes",
+        "version": "1.3.0",
+        "digest": "sha256:2bf52d2a7169a029b6dada288919c7ad085f10b6a0d76f843bbd7dabfa595459",
+        "runtime_api": 1,
+        "platforms": [
+          "aarch64-apple-darwin",
+          "x86_64-unknown-linux-gnu",
+          "x86_64-unknown-linux-musl"
+        ],
+        "attestations": [
+          {
+            "platform": "aarch64-apple-darwin",
+            "digest": "sha256:d60aa7c9b8b639a97ca6e6c16298b9c2be145ef4b8582fe3baa0159628276945"
+          },
+          {
+            "platform": "x86_64-unknown-linux-gnu",
+            "digest": "sha256:cff93734dc2d73614defd03f9510af9dbeb1e1cac54742bbcee7862a87fb4dff"
+          },
+          {
+            "platform": "x86_64-unknown-linux-musl",
+            "digest": "sha256:e1595326eaf501cd7de5259213fd781df7aac37e45378fd2314bf509bfe8b298"
+          }
+        ],
+        "core": "=0.45.0"
+      },
+      {
+        "package_id": "pohunek.runtime.pi",
+        "runtime_id": "pi",
+        "version": "1.4.0",
+        "digest": "sha256:7a018debb4b3d50d2deadaf337c96d908190ccb7c9b9f5163a375223176a9897",
+        "runtime_api": 1,
+        "platforms": [
+          "aarch64-apple-darwin",
+          "x86_64-unknown-linux-gnu",
+          "x86_64-unknown-linux-musl"
+        ],
+        "attestations": [
+          {
+            "platform": "aarch64-apple-darwin",
+            "digest": "sha256:16c7ad280883027828c7a68dba91b64c9e7fa3999fca237745806b4997156ae4"
+          },
+          {
+            "platform": "x86_64-unknown-linux-gnu",
+            "digest": "sha256:a769245ca8306867a1f300d0f7008c4a7a15af66f102ce88612ca8e8061d4295"
+          },
+          {
+            "platform": "x86_64-unknown-linux-musl",
+            "digest": "sha256:4983ae88e8b7d0de1887396fb1fa995ac2ace4e8499b643fc43c389f3bfbad75"
+          }
+        ],
+        "core": "=0.45.0"
+      }
+    ]
+  },
+  "key_chain": [],
+  "signatures": [
+    {
+      "key_id": "e68204fe73c49ca6df7892bda5bdbb9a1694bf240e0e2d8ed80268574c8cd771",
+      "signature": "bb4276aa27f3f1d2ffbbe3d8c5f1542aad9adddcd708bc2640d6fa2a6c3bc9e790df653097607cbbc867e92d8064df70afb933c9beccb2aecc5e93389b1ba001"
+    }
+  ]
+}
