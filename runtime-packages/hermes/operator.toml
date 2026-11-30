@@ -30,4 +30,4 @@ sha256 = "63aa8d31299c909635eedad827b3210d157fed8b90c2eeff6ec426f96adf762e"
 
 [[payload]]
 path = "skills/pohunek/SKILL.md"
-sha256 = "f1186732bf4266c513866ec4b9fb164a4fce1c015fd1e51dbfcd25aa6e54d589"
+sha256 = "503f4997357a6a404a4b0c2a4ce717a12c928e2f4632ea14d18f403bde6e54e1"
