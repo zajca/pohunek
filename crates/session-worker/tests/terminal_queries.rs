@@ -95,9 +95,12 @@ fn dump(output: &str, number: usize) -> String {
 }
 
 /// Shell fragment that reads `count` bytes and prints them as `DUMP<n>:<hex>:END<n>`.
+/// Reads byte by byte: one `read()` can return every reply the worker wrote in
+/// one burst, and an `head -c N` on such a buffered read takes bytes that the
+/// following dump still waits for, which never returns on BSD `head`.
 fn read_dump(number: usize, count: usize) -> String {
     format!(
-        "printf 'DUMP{number}:'; head -c {count} | od -An -v -tx1 | tr -d ' \\n'; printf ':END{number}\\n'; "
+        "printf 'DUMP{number}:'; dd bs=1 count={count} 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'; printf ':END{number}\\n'; "
     )
 }
 
