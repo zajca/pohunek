@@ -57,7 +57,30 @@ struct RegistryRoute {
 
 /// Return a fresh standalone discovery snapshot, refreshing the cache if needed.
 pub(crate) async fn records(cache_root: &Path, refresh: bool) -> Result<Vec<HostRecord>, CliError> {
-    let registry = pohunek_client::default_overlay_registry()?;
+    records_in(cache_root, refresh, None).await
+}
+
+/// Return a fresh discovery snapshot through `registry`.
+///
+/// A caller that resolves hosts in the same invocation passes its registry so
+/// discovery and resolution share one provider read.
+pub(crate) async fn records_with_registry(
+    cache_root: &Path,
+    refresh: bool,
+    registry: pohunek_client::OverlayRegistry,
+) -> Result<Vec<HostRecord>, CliError> {
+    records_in(cache_root, refresh, Some(registry)).await
+}
+
+async fn records_in(
+    cache_root: &Path,
+    refresh: bool,
+    registry: Option<pohunek_client::OverlayRegistry>,
+) -> Result<Vec<HostRecord>, CliError> {
+    let registry = match registry {
+        Some(registry) => registry,
+        None => pohunek_client::default_overlay_registry()?,
+    };
     let routes = registry_routes(&registry);
     let options = pohunek_client::DiscoveryOptions::new().covering(&registry);
     records_with(cache_root, refresh, routes, options, move |options| {

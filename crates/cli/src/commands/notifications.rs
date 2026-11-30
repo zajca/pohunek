@@ -322,7 +322,35 @@ async fn connect_target(paths: &Paths, target: &HostTarget) -> Result<Client, Cl
     Client::connect(&target.transport_target, paths).await
 }
 
+/// Connect for one single-shot notification read.
+async fn connect_target_read(paths: &Paths, target: &HostTarget) -> Result<Client, CliError> {
+    Client::connect_read(&target.transport_target, paths).await
+}
+
 async fn list_on_target(
+    paths: &Paths,
+    target: HostTarget,
+    params: NotificationListParams,
+    agent: Option<protocol::RuntimeRef>,
+) -> Result<NotificationListResult, protocol::ProtocolError> {
+    let host_id = target.host_id.clone();
+    let deadline = paths.read_deadline().map_err(error_details)?;
+    match tokio::time::timeout(
+        deadline,
+        list_on_target_bounded(paths, target, params, agent),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_elapsed) => Err(CliError::Client(pohunek_client::ClientError::RequestTimeout {
+            host: Some(host_id),
+            timeout: deadline,
+        })
+        .to_protocol_error()),
+    }
+}
+
+async fn list_on_target_bounded(
     paths: &Paths,
     target: HostTarget,
     params: NotificationListParams,
@@ -349,7 +377,7 @@ async fn list_one_page(
     target: &HostTarget,
     params: NotificationListParams,
 ) -> Result<NotificationListResult, CliError> {
-    let mut sdk = connect_target(paths, target).await?.into_sdk();
+    let mut sdk = connect_target_read(paths, target).await?.into_sdk();
     Ok(sdk.list_notifications(params).await?)
 }
 
@@ -375,7 +403,7 @@ async fn list_every_page(
     target: &HostTarget,
     params: NotificationListParams,
 ) -> Result<NotificationListResult, CliError> {
-    let mut sdk = connect_target(paths, target).await?.into_sdk();
+    let mut sdk = connect_target_read(paths, target).await?.into_sdk();
     let mut page_params = params.clone();
     let mut notifications = Vec::new();
     let mut visited = std::collections::HashSet::new();
@@ -392,7 +420,7 @@ async fn list_every_page(
                 pohunek_client::ClientError::Framing(_)
                 | pohunek_client::ClientError::RemoteDaemonUnavailable { .. },
             ) if page_size > 1 => {
-                sdk = connect_target(paths, target).await?.into_sdk();
+                sdk = connect_target_read(paths, target).await?.into_sdk();
                 page_params = params.clone();
                 notifications.clear();
                 visited.clear();

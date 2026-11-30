@@ -28,7 +28,9 @@ impl PinnedHost {
             pohunek_client::ResolvedHost::Local
         } else {
             let timeout = pohunek_client::ClientOptions::default().connect_timeout;
-            pohunek_client::resolve_host_target(host, timeout)
+            let config_dir = crate::paths::Paths::config_dir_only()?;
+            let registry = crate::overlays::registry_at(&config_dir)?;
+            pohunek_client::resolve_host_target_in(host, timeout, &registry)
                 .await
                 .map_err(map_connect_error)?
         };
@@ -65,16 +67,69 @@ impl Client {
         Self::connect_with_options(host, paths, options_for(paths)).await
     }
 
+    /// Connect for a single-shot read-only call.
+    ///
+    /// Both bounds come from `overlays.toml`; the caller also wraps its whole
+    /// operation (resolution, connect and response) in the read deadline. A
+    /// waiting or streaming call must keep [`Self::connect`] instead.
+    pub(crate) async fn connect_read(host: &str, paths: &Paths) -> Result<Self, CliError> {
+        Self::connect_with_options(host, paths, paths.read_options()?).await
+    }
+
     /// Connect to a host resolved once for the whole operation.
     pub(crate) async fn connect_pinned(host: &PinnedHost, paths: &Paths) -> Result<Self, CliError> {
-        let inner = pohunek_client::Client::connect_resolved_with_options(
+        let registry = paths.overlay_registry()?;
+        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
             &host.resolved,
             &paths.socket,
+            registry,
             options_for(paths),
         )
         .await
         .map_err(map_connect_error)?;
         Ok(Self { inner })
+    }
+
+    /// Connect to a pinned host for a single-shot read-only call.
+    pub(crate) async fn connect_pinned_read(
+        host: &PinnedHost,
+        paths: &Paths,
+    ) -> Result<Self, CliError> {
+        let registry = paths.overlay_registry()?;
+        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
+            &host.resolved,
+            &paths.socket,
+            registry,
+            paths.read_options()?,
+        )
+        .await
+        .map_err(map_connect_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Run one read-only operation under the configured total read deadline.
+    ///
+    /// The deadline covers resolution, connect and the response, so a
+    /// black-holed peer ends the call instead of holding it for the connect and
+    /// response budgets separately.
+    pub(crate) async fn within_read_deadline<T, F>(
+        paths: &Paths,
+        host: &str,
+        operation: F,
+    ) -> Result<T, CliError>
+    where
+        F: std::future::Future<Output = Result<T, CliError>>,
+    {
+        let deadline = paths.read_deadline()?;
+        match tokio::time::timeout(deadline, operation).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(CliError::Client(
+                pohunek_client::ClientError::RequestTimeout {
+                    host: Some(host.to_owned()),
+                    timeout: deadline,
+                },
+            )),
+        }
     }
 
     /// Connect with a custom daemon response timeout.
@@ -98,9 +153,20 @@ impl Client {
         } else {
             host
         };
-        let inner = pohunek_client::Client::connect_with_options(host, &paths.socket, options)
+        // A local connection never consults an overlay, so a broken
+        // `overlays.toml` keeps local commands working.
+        let inner = if pohunek_client::is_local_host(host) {
+            pohunek_client::Client::connect_local_with_options(&paths.socket, options).await
+        } else {
+            pohunek_client::Client::connect_with_registry_and_options(
+                host,
+                &paths.socket,
+                paths.overlay_registry()?,
+                options,
+            )
             .await
-            .map_err(map_connect_error)?;
+        }
+        .map_err(map_connect_error)?;
         Ok(Self { inner })
     }
 

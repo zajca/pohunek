@@ -17,6 +17,7 @@ mod commands;
 mod completion;
 mod error;
 mod hermes_integration;
+mod overlays;
 mod paths;
 mod process;
 pub mod host_setup {
@@ -1325,6 +1326,12 @@ enum SessionAction {
             conflicts_with = "top_level"
         )]
         tree: bool,
+        /// Query `local` and every discovered peer in one process, each under
+        /// the configured read deadline. One JSON entry per host; a host that
+        /// does not answer carries its `error_code` instead of failing the
+        /// command. Conflicts with `--host`, `--tree` and `--quiet`.
+        #[arg(long = "all-hosts", conflicts_with = "tree", conflicts_with = "quiet")]
+        all_hosts: bool,
     },
 
     /// Inspect one session.
@@ -1681,6 +1688,7 @@ impl Commands {
     fn uses_all_hosts(&self) -> bool {
         match self {
             Commands::Notifications { action } => action.uses_all_hosts(),
+            Commands::Session { action } => action.uses_all_hosts(),
             Commands::Attach { .. }
             | Commands::Completions { .. }
             | Commands::AgentSkill { .. }
@@ -1690,7 +1698,6 @@ impl Commands {
             | Commands::Plugin { .. }
             | Commands::Health { .. }
             | Commands::Status { .. }
-            | Commands::Session { .. }
             | Commands::Subscribe { .. }
             | Commands::Integration { .. }
             | Commands::Setup { .. }
@@ -1766,6 +1773,13 @@ impl NotificationsAction {
 }
 
 impl SessionAction {
+    fn uses_all_hosts(&self) -> bool {
+        match self {
+            SessionAction::List { all_hosts, .. } => *all_hosts,
+            _ => false,
+        }
+    }
+
     fn wants_json(&self) -> bool {
         match self {
             SessionAction::New { json, .. }
@@ -2024,6 +2038,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     spawned_by,
                     top_level,
                     tree,
+                    all_hosts,
                 } => {
                     filters.extend(spawned_by.map(commands::session::ListFilter::SpawnedBy));
                     filters.extend(top_level.then_some(commands::session::ListFilter::TopLevel));
@@ -2045,7 +2060,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     } else {
                         commands::session::ListOutputMode::Human
                     };
-                    commands::session::run_list(&host, &paths, &filters, output_mode).await?;
+                    commands::session::run_list(&host, &paths, &filters, output_mode, all_hosts)
+                        .await?;
                 }
                 SessionAction::Inspect { target, json } => {
                     let host = effective_host(&global_host, Some(&target));

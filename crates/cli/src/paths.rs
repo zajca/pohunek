@@ -6,6 +6,7 @@
 //! invented fallbacks (hard project rule).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use pohunek_client::OriginSource;
 use pohunek_paths::{PathEnv, Platform};
@@ -74,6 +75,65 @@ impl Paths {
         pohunek_paths::cache_home()
             .map(|path| path.join(pohunek_paths::APP_DIR))
             .map_err(path_error)
+    }
+
+    /// Resolve only pohunek's config directory.
+    ///
+    /// Overlay resolution and its settings need no runtime directory, so host
+    /// checks that run before paths are resolved must not require one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::MissingEnv`] when neither `XDG_CONFIG_HOME` nor
+    /// `HOME` is available.
+    pub(crate) fn config_dir_only() -> Result<PathBuf, CliError> {
+        pohunek_paths::config_home()
+            .map(|path| path.join(pohunek_paths::APP_DIR))
+            .map_err(path_error)
+    }
+
+    /// The overlay configuration of this process, loaded once.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`pohunek_client::OverlayConfig::load_from`].
+    pub(crate) fn overlay_config(&self) -> Result<pohunek_client::OverlayConfig, CliError> {
+        crate::overlays::config_at(&self.config_dir)
+    }
+
+    /// The overlay registry of this process, built once.
+    ///
+    /// Every host this invocation resolves shares it, so one invocation runs
+    /// the provider status command once.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`pohunek_client::OverlayConfig::registry`].
+    pub(crate) fn overlay_registry(&self) -> Result<pohunek_client::OverlayRegistry, CliError> {
+        crate::overlays::registry_at(&self.config_dir)
+    }
+
+    /// Transport settings of one read-only call, from the overlay settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::overlay_config`].
+    pub(crate) fn read_options(&self) -> Result<pohunek_client::ClientOptions, CliError> {
+        let config = self.overlay_config()?;
+        Ok(pohunek_client::ClientOptions::read(
+            config.read_connect_timeout(),
+            config.read_deadline(),
+        )
+        .with_origin_source(self.origin_source))
+    }
+
+    /// Total deadline of one read-only call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::overlay_config`].
+    pub(crate) fn read_deadline(&self) -> Result<Duration, CliError> {
+        Ok(self.overlay_config()?.read_deadline())
     }
 
     /// Resolve CLI paths from the environment, failing fast on missing required

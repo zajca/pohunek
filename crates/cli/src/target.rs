@@ -70,7 +70,10 @@ async fn own_overlay_names<'a>(
     if candidates.is_empty() {
         return Ok(aliases);
     }
-    let Ok(registry) = pohunek_client::default_overlay_registry() else {
+    let Ok(config_dir) = crate::paths::Paths::config_dir_only() else {
+        return Ok(aliases);
+    };
+    let Ok(registry) = crate::overlays::registry_at(&config_dir) else {
         return Ok(aliases);
     };
     let connect_timeout = pohunek_client::ClientOptions::default().connect_timeout;

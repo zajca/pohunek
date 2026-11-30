@@ -71,8 +71,11 @@ pub(crate) async fn fetch_records(
 /// Returns [`CliError`] when the host cannot be resolved or reached, or the
 /// daemon returns an error or an unexpected payload.
 pub(crate) async fn run_inspect(host: &str, paths: &Paths, json: bool) -> Result<(), CliError> {
-    let mut client = Client::connect(host, paths).await?;
-    let caps: HostCapabilities = client.call::<method::HostInspect>(()).await?;
+    let caps: HostCapabilities = Client::within_read_deadline(paths, host, async {
+        let mut client = Client::connect_read(host, paths).await?;
+        Ok(client.call::<method::HostInspect>(()).await?)
+    })
+    .await?;
 
     if json {
         print!("{}", crate::commands::render_json(&caps)?);
@@ -93,8 +96,13 @@ pub(crate) async fn run_governance_inspect(
     paths: &Paths,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client = Client::connect(host, paths).await?;
-    let status: HostGovernanceStatus = client.call::<method::HostGovernanceInspect>(()).await?;
+    let status: HostGovernanceStatus = Client::within_read_deadline(paths, host, async {
+        let mut client = Client::connect_read(host, paths).await?;
+        Ok(client
+            .call::<method::HostGovernanceInspect>(())
+            .await?)
+    })
+    .await?;
 
     if json {
         print!("{}", crate::commands::render_json(&status)?);

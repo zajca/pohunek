@@ -20,7 +20,7 @@ use crate::target::LOCAL_HOST;
 /// Four hosts keeps a single CLI invocation responsive without stampeding the
 /// operator's mesh with connect attempts. Each connection already has its own
 /// SDK timeout, so this bound mainly limits aggregate pressure.
-const FAN_OUT_CONCURRENCY: usize = 4;
+pub(crate) const FAN_OUT_CONCURRENCY: usize = 4;
 
 /// Host fan-out mode selected by a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,13 @@ pub(crate) enum FanOutMode {
     },
     /// Execute against `local` plus reachable hosts discovered locally.
     AllHosts,
+    /// Execute against `local` plus every discovered peer that has an address
+    /// and an identity, reachable or not.
+    ///
+    /// A read that reports per-host results needs an entry for a peer whose
+    /// daemon did not answer, so the peer's own error is the entry instead of
+    /// being dropped before the operation runs.
+    AllHostsIncludingUnreachable,
 }
 
 /// One daemon target selected for a fan-out operation.
@@ -108,9 +115,9 @@ pub(crate) async fn resolve_targets(
 ) -> Result<Vec<HostTarget>, CliError> {
     match mode {
         FanOutMode::One { .. } => Ok(targets_for_records(mode, &[])),
-        FanOutMode::AllHosts => {
+        FanOutMode::AllHosts | FanOutMode::AllHostsIncludingUnreachable => {
             let records = fetch_records(paths).await?;
-            Ok(targets_for_records(FanOutMode::AllHosts, &records))
+            Ok(targets_for_records(mode, &records))
         }
     }
 }
@@ -175,12 +182,28 @@ fn targets_for_records(mode: FanOutMode, records: &[HostRecord]) -> Vec<HostTarg
                 }
             }
         }
+        FanOutMode::AllHostsIncludingUnreachable => {
+            targets.insert(
+                LOCAL_HOST.to_owned(),
+                HostTarget::new(LOCAL_HOST, LOCAL_HOST),
+            );
+            for record in records {
+                if let Some(target) = peer_target(record) {
+                    targets.entry(target.host_id.clone()).or_insert(target);
+                }
+            }
+        }
     }
     targets.into_values().collect()
 }
 
 async fn fetch_records(paths: &Paths) -> Result<Vec<HostRecord>, CliError> {
-    crate::commands::host::fetch_records(&paths.cache_dir, false).await
+    crate::commands::discovery_cache::records_with_registry(
+        &paths.cache_dir,
+        false,
+        paths.overlay_registry()?,
+    )
+    .await
 }
 
 /// The fan-out target of a reachable peer record.
@@ -192,23 +215,33 @@ pub(crate) fn reachable_target(record: &HostRecord) -> Option<HostTarget> {
         return None;
     }
     match &record.class {
-        HostClass::ReachableDaemon { .. } => {
-            record
-                .address
-                .as_deref()?
-                .parse::<std::net::IpAddr>()
-                .ok()?;
-            let host_id = pohunek_client::pinned_host_id(
-                &record.overlay,
-                record.peer_id.as_deref(),
-                record.fqdn.as_deref(),
-            )?;
-            let transport_target =
-                pohunek_client::remote_host_with_port(&host_id, record.port).ok()?;
-            Some(HostTarget::new(host_id, transport_target))
-        }
+        HostClass::ReachableDaemon { .. } => peer_target(record),
         HostClass::VersionMismatch { .. } | HostClass::Unreachable | HostClass::Candidate => None,
     }
+}
+
+/// The fan-out target of any peer record that has a route, whatever discovery
+/// classified it as.
+///
+/// A per-host read reports the peer's own error, so a peer whose daemon did not
+/// answer still gets an entry instead of disappearing from the result.
+pub(crate) fn peer_target(record: &HostRecord) -> Option<HostTarget> {
+    if record.local {
+        return None;
+    }
+    record
+        .address
+        .as_deref()?
+        .parse::<std::net::IpAddr>()
+        .ok()?;
+    let host_id = pohunek_client::pinned_host_id(
+        &record.overlay,
+        record.peer_id.as_deref(),
+        record.fqdn.as_deref(),
+    )?;
+    let transport_target =
+        pohunek_client::remote_host_with_port(&host_id, record.port).ok()?;
+    Some(HostTarget::new(host_id, transport_target))
 }
 
 fn normalize_host(host: &str) -> String {
