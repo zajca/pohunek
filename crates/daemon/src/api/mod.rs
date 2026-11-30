@@ -1052,6 +1052,7 @@ where
                 initial_input,
                 framed,
                 attach.resume_sent,
+                attach.role_sent,
             )
             .await
         }
@@ -1073,6 +1074,7 @@ async fn run_worker_attach_bridge<S>(
     initial_input: Vec<u8>,
     framed_identity: Option<protocol::SessionRuntimeIdentity>,
     resume_sent: bool,
+    role_sent: Option<bool>,
 ) -> Result<(), AttachBridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1094,6 +1096,7 @@ where
         initial_input,
         framed_identity,
         resume_sent,
+        role_sent,
     )
     .await
 }
@@ -1150,6 +1153,7 @@ async fn bridge_worker_frames<S, W>(
     initial_input: Vec<u8>,
     framed_identity: Option<protocol::SessionRuntimeIdentity>,
     resume_sent: bool,
+    role_sent: Option<bool>,
 ) -> Result<(), AttachBridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1190,11 +1194,27 @@ where
     let framed = framed_identity.is_some();
     // The worker counts the streams that own the session, not the plain attach
     // streams, to decide whether it answers the basic terminal queries itself.
-    // The role arrives with the open frame and is kept right from here on; a
-    // worker below the resume version has no role and counts every stream as
-    // its owner, exactly as before.
-    let mut role_frames = identity.version >= pohunek_worker_protocol::ATTACH_RESUME_VERSION;
-    let mut owner_sent = is_owner();
+    // The role the worker holds now is the one its open frame carried, decided
+    // at mint; a worker opened without a role counts every stream as its
+    // owner and gets no role frames at all, exactly as before.
+    let mut role_frames = role_sent.is_some();
+    let mut owner_sent = role_sent.unwrap_or(false);
+    // The mint-time role can already be stale: another client's `take` or a
+    // grace lapse between mint and redeem changes the live role without a
+    // watch change (the watch was subscribed at redeem). Reconcile once, before
+    // the first frame, so the worker never runs on the role the session had
+    // when the token was minted.
+    if role_frames {
+        let live = is_owner();
+        if live != owner_sent {
+            owner_sent = live;
+            let writer = worker_write.take().expect("the worker writer is idle");
+            pending_send = Some((
+                WorkerSendKind::Ownership,
+                Box::pin(send_owned_attach_ownership(writer, identity, owner_sent)),
+            ));
+        }
+    }
     // A framed resume counts as started before its first frame: a resume at
     // the ring end sends no replay and no repaint, so the first live `output`
     // frame is the stream's start and must be accepted.
@@ -2050,6 +2070,7 @@ mod tests {
             stream_id: StreamId::new("a-typed-error").expect("stream id"),
             worker_instance_id: WorkerInstanceId::new("runtime-typed-error").expect("runtime id"),
             dimension_update: None,
+            owner_sent: None,
         }
     }
 
@@ -2145,6 +2166,7 @@ mod tests {
             Vec::new(),
             None,
             false,
+            None,
         )
         .await
         .expect_err("worker error frame must fail the raw bridge");
@@ -2186,6 +2208,7 @@ mod tests {
             Vec::new(),
             None,
             false,
+            None,
         )
         .await
         .expect_err("partial worker frame must fail the raw bridge");
@@ -2289,6 +2312,7 @@ mod tests {
                 Vec::new(),
                 Some(framed_identity),
                 false,
+                Some(true),
             )
             .await
         });
@@ -2408,6 +2432,7 @@ mod tests {
                 Vec::new(),
                 Some(framed_identity),
                 true,
+                Some(true),
             )
             .await
         });
@@ -2492,6 +2517,7 @@ mod tests {
                 Vec::new(),
                 Some(framed_identity),
                 false,
+                Some(true),
             )
             .await
         });
@@ -2561,6 +2587,7 @@ mod tests {
                 b"pre-attach-input".to_vec(),
                 None,
                 false,
+                Some(false),
             )
             .await
         });
@@ -2588,6 +2615,65 @@ mod tests {
             forwarded.is_none(),
             "a viewer's input never reaches the worker, got {forwarded:?}"
         );
+    }
+
+    /// The role the worker got at open is the mint-time decision: a grace
+    /// lapse between mint and redeem can promote the stream before its bridge
+    /// starts, and a `take` can demote it. The bridge reconciles its mirror
+    /// with the live role once, before it forwards anything, so the worker
+    /// never runs on the role the token was minted with.
+    #[tokio::test]
+    async fn worker_attach_bridge_reconciles_a_stale_role_at_start() {
+        for (minted, live) in [(false, true), (true, false)] {
+            let identity = WorkerFrameIdentity {
+                version: Version::new(9).expect("version"),
+                stream_id: StreamId::new("a-stale-role").expect("stream id"),
+                worker_instance_id: WorkerInstanceId::new("runtime-stale-role")
+                    .expect("runtime id"),
+            };
+            let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+            let (mut public_stream, public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+            let bridge = tokio::spawn(async move {
+                bridge_worker_frames(
+                    &mut public_stream,
+                    &mut daemon_worker,
+                    &identity,
+                    "a-stale-role",
+                    &protocol::SessionId("s-stale-role".to_owned()),
+                    &move || live,
+                    tokio::sync::watch::channel(None).1,
+                    AttachControl {
+                        cancel: &CancellationToken::new(),
+                        stopping: &CancellationToken::new(),
+                        on_submit: &|| {},
+                        hangup: None,
+                    },
+                    Vec::new(),
+                    None,
+                    false,
+                    Some(minted),
+                )
+                .await
+            });
+
+            let sent = read_frame(&mut fake_worker)
+                .await
+                .expect("read the worker side")
+                .expect("the bridge sends the reconciling frame first");
+            let (header, _) = sent.into_parts();
+            assert_eq!(
+                header.kind,
+                FrameKind::AttachOwnership { owner: live },
+                "the worker learns the live role of a stream minted {minted}"
+            );
+
+            drop(fake_worker);
+            drop(public_peer);
+            pohunek_test_support::wait::guard("the stale-role bridge ends", bridge)
+                .await
+                .expect("the bridge task ends")
+                .expect("the bridge ends without a failure");
+        }
     }
 
     /// Public input that arrives while a worker frame is only partly read must
@@ -2677,6 +2763,7 @@ mod tests {
                 Vec::new(),
                 None,
                 false,
+                Some(true),
             )
             .await
         });
@@ -2765,6 +2852,7 @@ mod tests {
                     Vec::new(),
                     None,
                     false,
+                    Some(true),
                 )
                 .await
             }
@@ -2850,6 +2938,7 @@ mod tests {
             Vec::new(),
             None,
             false,
+            None,
         )
         .await
         .expect_err("fresh attach must reject retained history replay");

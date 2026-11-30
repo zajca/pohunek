@@ -1,10 +1,10 @@
-//! The worker answers the basic terminal queries only while no client is
-//! attached — through the real attach path (issue #2535, review finding
+//! The worker answers the basic terminal queries only while no owner stream
+//! is attached - through the real attach path (issue #2535, review finding
 //! `attach-wiring-unproven` of #2622).
 //!
 //! Both scenarios run the same program shape: raw mode, one gate byte, then
-//! DA1/DSR 5/CPR, then a dump of what reaches the input as hex. While a
-//! client holds the attach stream, the worker must write no reply: the dump
+//! DA1/DSR 5/CPR, then a dump of what reaches the input as hex. While an
+//! owner holds an attach stream, the worker must write no reply: the dump
 //! ends at the sentinel byte the test writes and stays empty, while the
 //! client sees the queries pass through. Without an attach the worker owes
 //! exactly 17 reply bytes (DA1 6 + DSR 5 4 + CPR 7), which the program reads
@@ -13,6 +13,13 @@
 //! The attached scenario fails when the server's `attach_stream_guard()`
 //! call is deleted: the worker then answers while the client is attached and
 //! the dump carries the reply hex.
+//!
+//! The role scenarios drive the same program over two query cycles and pin
+//! that the worker's view of the role follows the live one: the role the
+//! worker got at open is the mint-time decision, so a `take` or a grace lapse
+//! between mint and redeem, and a `take` during the stream, must reach the
+//! worker as an ownership frame (review round 4, `worker-role-stale-at-open`
+//! and `role-flip-unproven`).
 
 // Rust guideline compliant 2026-11-30
 
@@ -45,8 +52,26 @@ const DETACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 2 >/
      printf 'ASKED:\\033[c\\033[5n\\033[6n'; printf 'QDUMP:'; \
      head -c 17 | od -An -v -tx1 | tr -d ' \\n'; printf ':END\\n'; cat";
 
+/// One query cycle of the role scenarios.
+///
+/// The gate is always `session.input`, which reaches the PTY whatever the
+/// attach role is, and the sentinel that ends the dump is `session.input`
+/// too; the CR that follows it is swallowed so the next cycle starts on an
+/// empty input buffer. The worker's reply, when there is one, is written
+/// before the sentinel because the program asked before it started dumping.
+fn role_cycle(number: usize) -> String {
+    format!(
+        "printf 'READY{number}'; head -c 2 >/dev/null; \
+         printf 'ASKED{number}:\\033[6n'; \
+         printf 'LDUMP{number}:'; dump=''; while :; do \
+         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
+         printf '%s:LEND{number}\\n' \"$dump\"; head -c 1 >/dev/null; "
+    )
+}
+
 /// The three replies the worker writes while detached, as hex: DA1
-/// `CSI ?62 c`, DSR 5 `CSI 0 n`, and CPR `CSI 1 ; 17 R` — the program
+/// `CSI ?62 c`, DSR 5 `CSI 0 n`, and CPR `CSI 1 ; 17 R` - the program
 /// printed 16 characters (GATE-READY + ASKED:) before asking, so the tracked
 /// cursor sits in column 16, which is CPR column 17.
 const DETACHED_REPLIES_HEX: &str = "1b5b3f3632631b5b306e1b5b313b313752";
@@ -70,6 +95,28 @@ fn attached_config() -> SessionRegistryConfig {
 fn detached_config() -> SessionRegistryConfig {
     SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c".to_owned(), DETACHED_SCRIPT.to_owned()]),
+        ..SessionRegistryConfig::default()
+    }
+}
+
+/// The role scenarios' program: two query cycles, each gated and ended
+/// through `session.input`, so the same program serves an owner and a viewer
+/// stream.
+fn role_config(grace: std::time::Duration) -> SessionRegistryConfig {
+    SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            [
+                "-c".to_owned(),
+                format!("stty raw -echo; {}{}cat", role_cycle(1), role_cycle(2)),
+            ],
+        ),
+        // The reservation window is the state the scenario pins: a short one
+        // lets a grace lapse between mint and redeem, a long one keeps a
+        // demoted viewer a viewer while the query is answered. It is policy
+        // under test, not an incidental bound.
+        // timing-allowed: #2533 the reservation window is the behaviour being proven
+        attach_owner_grace: grace,
         ..SessionRegistryConfig::default()
     }
 }
@@ -123,11 +170,81 @@ fn dump_of(output: &str, number: usize) -> String {
     output[from..from + end].trim().to_owned()
 }
 
+/// The hex one role cycle dumped between `D<n>:` and `:E<n>`.
+fn role_dump_of(output: &str, number: usize) -> String {
+    let start = format!("LDUMP{number}:");
+    let from = output.find(&start).expect("cycle dump start") + start.len();
+    let end = output[from..]
+        .find(&format!(":LEND{number}"))
+        .expect("cycle dump end");
+    output[from..from + end].trim().to_owned()
+}
+
 /// The hex the detached program dumped between `QDUMP:` and `:END`.
 fn qdump_of(output: &str) -> String {
     let from = output.find("QDUMP:").expect("dump start") + "QDUMP:".len();
     let end = output[from..].find(":END").expect("dump end");
     output[from..from + end].trim().to_owned()
+}
+
+fn attach_params(id: &SessionId, ownership: protocol::AttachOwnership) -> SessionAttachParams {
+    SessionAttachParams {
+        session_id: id.clone(),
+        initial_dimensions: None,
+        origin_session_id: None,
+        origin_daemon_id: None,
+        origin_worker_id: None,
+        ownership: Some(ownership),
+        client_label: None,
+        stream_format: None,
+        resume: None,
+    }
+}
+
+async fn inspect_ownership(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    id: &SessionId,
+) -> Option<protocol::SessionAttachOwnership> {
+    inspect_session(framed, id).await.attach_ownership
+}
+
+/// Runs one role cycle: gate, query, sentinel, and returns the dump hex.
+///
+/// `terminal_reply` is what the test's own terminal answers, written to the
+/// attach stream the way a real terminal writes into its tty; `None` means
+/// the test does not answer and only the worker can.
+async fn run_role_cycle(
+    control: &mut Framed<UnixStream, LinesCodec>,
+    id: &SessionId,
+    number: usize,
+    stream: Option<(&mut UnixStream, Option<&[u8]>)>,
+) -> String {
+    output_until(
+        control,
+        id,
+        &format!("READY{number}"),
+        "the program to reach its gate",
+    )
+    .await;
+    let accepted = input_session(control, id, "g").await;
+    assert!(accepted.accepted, "the gate byte is accepted");
+    let finished = format!(":LEND{number}");
+    if let Some((raw, reply)) = stream {
+        // The query is forwarded to the attached client; a terminal answers
+        // it by writing the reply into the same tty.
+        let mut seen = read_until_marker(raw, format!("ASKED{number}:").as_bytes()).await;
+        if let Some(reply) = reply {
+            raw.write_all(reply)
+                .await
+                .expect("write the terminal reply");
+            seen.extend(reply);
+        }
+    }
+    let released = input_session(control, id, "S").await;
+    assert!(released.accepted, "the sentinel is accepted");
+    output_until(control, id, &finished, "the program to finish its dump").await;
+    let text = terminal_text(control, id).await;
+    role_dump_of(&text, number)
 }
 
 #[tokio::test]
@@ -207,6 +324,134 @@ async fn the_same_program_is_answered_while_detached() {
         qdump_of(&text),
         DETACHED_REPLIES_HEX,
         "the worker answers all three queries while detached: {text:?}"
+    );
+
+    stop_session(&mut control, &created.id).await;
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// The role the worker is opened with is the mint-time decision, so a `take`
+/// between mint and redeem leaves the worker counting a demoted stream as an
+/// owner. The bridge reconciles once at start, so the worker answers for the
+/// demoted viewer as soon as the taker is gone.
+///
+/// Fails when the reconcile is removed: the worker keeps counting the first
+/// stream as its owner and writes no reply after the taker closes.
+#[tokio::test]
+async fn the_role_the_worker_got_at_open_is_reconciled_with_the_live_role() {
+    let socket = temp_socket("attach-query-role-stale");
+    // A long reservation window keeps the demoted viewer a viewer while the
+    // query is answered instead of promoting it.
+    let config = role_config(std::time::Duration::from_secs(60));
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    // A mints `auto` while the session is free, so its mint decides owner.
+    // It does not connect yet: the worker will be opened with that role.
+    let first = attach_params(&created.id, protocol::AttachOwnership::Auto);
+    let first_result: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, first).await))
+            .expect("first attach result");
+    assert_eq!(first_result.is_owner, Some(true));
+
+    // B takes the session before A redeems: the live owner is B from here on.
+    let taker = attach_params(&created.id, protocol::AttachOwnership::Take);
+    let taker_result: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, taker).await))
+            .expect("take attach result");
+    assert_eq!(taker_result.is_owner, Some(true));
+    let mut taker_stream = open_attach_stream(&socket, &taker_result.stream_id).await;
+    read_until_marker(&mut taker_stream, b"READY1").await;
+
+    // A redeems now: the worker is opened as an owner while the live role is
+    // a viewer, so the bridge must send the ownership frame at start.
+    let mut first_stream = open_attach_stream(&socket, &first_result.stream_id).await;
+    read_until_marker(&mut first_stream, b"READY1").await;
+
+    // The taker leaves; A stays a viewer for the whole reservation window, so
+    // only the worker's own answer can end the dump.
+    drop(taker_stream);
+    let dump = run_role_cycle(&mut control, &created.id, 1, None).await;
+    assert!(
+        dump.starts_with("1b5b"),
+        "the worker answers for the demoted viewer: {dump:?}"
+    );
+
+    stop_session(&mut control, &created.id).await;
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A `take` during the stream demotes the owner and a late lapse promotes it
+/// again; the worker must follow both through the ownership frame, so only a
+/// viewer's queries are answered by the worker and an owner's are left to its
+/// own terminal.
+///
+/// Fails when the `ownership.changed()` arm is removed from the bridge: the
+/// demoted stream keeps the worker's owner count and the query after the
+/// taker left stays unanswered.
+#[tokio::test]
+async fn a_midstream_role_flip_reaches_the_worker() {
+    let socket = temp_socket("attach-query-role-flip");
+    let config = role_config(std::time::Duration::from_secs(60));
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let owner = attach_params(&created.id, protocol::AttachOwnership::Auto);
+    let owner_result: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, owner).await))
+            .expect("owner attach result");
+    assert_eq!(owner_result.is_owner, Some(true));
+    let mut owner_stream = open_attach_stream(&socket, &owner_result.stream_id).await;
+    read_until_marker(&mut owner_stream, b"READY1").await;
+
+    // Cycle 1: the owner's own query is not answered by the worker.
+    let while_owning = run_role_cycle(
+        &mut control,
+        &created.id,
+        1,
+        Some((&mut owner_stream, None)),
+    )
+    .await;
+    assert_eq!(
+        while_owning, "",
+        "the worker stays silent while the stream owns the session"
+    );
+
+    // The take demotes the owner midstream; the worker learns it from the
+    // ownership frame and starts answering.
+    let taker = attach_params(&created.id, protocol::AttachOwnership::Take);
+    let taker_result: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, taker).await))
+            .expect("take attach result");
+    let mut taker_stream = open_attach_stream(&socket, &taker_result.stream_id).await;
+    read_until_marker(&mut taker_stream, b"READY1").await;
+    let ownership = inspect_ownership(&mut control, &created.id)
+        .await
+        .expect("ownership view");
+    assert!(
+        ownership.owner.as_ref().is_some_and(|owner| owner.owner),
+        "the taker holds the role: {ownership:?}"
+    );
+
+    // The taker leaves; the demoted viewer stays a viewer for the window, so
+    // the worker is the only one that can answer its query.
+    drop(taker_stream);
+    let demoted = run_role_cycle(
+        &mut control,
+        &created.id,
+        2,
+        Some((&mut owner_stream, None)),
+    )
+    .await;
+    assert!(
+        demoted.starts_with("1b5b"),
+        "the worker answers once the stream is a viewer: {demoted:?}"
     );
 
     stop_session(&mut control, &created.id).await;

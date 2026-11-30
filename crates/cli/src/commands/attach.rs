@@ -1100,6 +1100,17 @@ impl FramedDecoder {
         if let Some(line_error) = self.take_refusal_line() {
             return Err(line_error);
         }
+        if self.buffer.first() == Some(&b'{') {
+            // The refusal line arrived in pieces: a frame's length prefix never
+            // starts with `{`, so this is still the line. Wait for its end
+            // instead of reading the partial line as a frame length.
+            if self.buffer.len() > MAX_REFUSAL_LINE_BYTES {
+                return Err(framing_error(format!(
+                    "framed attach refusal line exceeds {MAX_REFUSAL_LINE_BYTES} bytes"
+                )));
+            }
+            return Ok(Vec::new());
+        }
         let mut events = Vec::new();
         loop {
             if self.buffer.len() < 4 {
@@ -1188,6 +1199,12 @@ impl FramedDecoder {
 fn framing_error(message: String) -> CliError {
     CliError::Io(std::io::Error::other(message))
 }
+
+/// Upper bound on the one-line JSON refusal a refused redeem may open with.
+///
+/// The daemon writes a single response line, so a stream that starts with `{`
+/// and grows past this without a newline is not a refusal.
+const MAX_REFUSAL_LINE_BYTES: usize = 64 * 1024;
 
 impl FramedDecoder {
     /// Consumes a one-line JSON refusal if the stream opened with one.
@@ -5181,6 +5198,56 @@ mod tests {
         let events = feed_framed_events(&exit, &mut decoder, &mut resume).expect("exit frame");
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], FramedEvent::Exit));
+    }
+
+    /// A refused redeem's JSON line can arrive split across reads; the
+    /// decoder waits for its newline instead of reading the partial line as a
+    /// frame length, and gives up once the line outgrows its bound. (review
+    /// round 4, `refusal-line-split`)
+    #[test]
+    fn a_split_refusal_line_is_reported_as_the_daemon_error() {
+        let refusal = protocol::Response::err(
+            protocol::PROTOCOL_VERSION,
+            "attach-refused",
+            protocol::ProtocolError::new(
+                protocol::ErrorClass::Runtime,
+                "session_not_running",
+                "the session is not running",
+                None,
+            ),
+        )
+        .expect("encode the refusal response");
+        let mut line = serde_json::to_vec(&refusal).expect("encode the refusal line");
+        // The daemon writes the response followed by a newline.
+        line.push(b'\n');
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+
+        let (head, tail) = line.split_at(line.len() / 2);
+        assert!(
+            feed_framed_events(head, &mut decoder, &mut resume)
+                .expect("the partial line is buffered")
+                .is_empty(),
+            "a partial refusal line yields no events"
+        );
+        let error = feed_framed_events(tail, &mut decoder, &mut resume)
+            .expect_err("the completed line is the daemon's refusal");
+        match error {
+            CliError::Protocol(error) => assert_eq!(error.code, "session_not_running"),
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+
+        // A stream that starts with `{` and never ends its line is not a
+        // refusal and must not grow without bound.
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+        let flood = vec![b'{'; MAX_REFUSAL_LINE_BYTES + 1];
+        let error = feed_framed_events(&flood, &mut decoder, &mut resume)
+            .expect_err("an unbounded line fails");
+        assert!(
+            format!("{error:?}").contains("refusal line exceeds"),
+            "the bound is reported: {error:?}"
+        );
     }
 
     fn snapshot_frame(

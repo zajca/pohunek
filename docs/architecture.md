@@ -1107,7 +1107,7 @@ session's worker answers only a probe of a listed foreground program and does
 not drop the attached terminal's reply, so a program started below a shell can
 read two replies, which it swallows.
 
-While no client is attached, the worker also answers the three basic terminal
+While no owner client is attached, the worker also answers the three basic terminal
 queries a program asks its terminal (issue #2535), because nothing else reads
 the PTY's input and the program would otherwise wait out its own timeout for
 each — measured at the program's full wait (5.0 s per query for a naive

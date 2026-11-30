@@ -15,4 +15,7 @@ dropped at mint and never replays stale bytes. The daemon drops a `resume`
 without `stream_format: "framed"` with `bad_request`, and a daemon that
 predates framing ignores both fields and echoes no `stream_format`, so a
 client falls back to today's raw opaque byte stream. The retained-history size
-stays the configured value. ([#2536](https://github.com/zajca/pohunek/issues/2536))
+stays the configured value. Worker protocol 9 also carries the attach role:
+`AttachStart.owner` (absent means owner, so a daemon that predates the field
+keeps today's single-client behaviour) and the `AttachOwnership` stream frame
+that changes a live stream's role midstream. ([#2536](https://github.com/zajca/pohunek/issues/2536))

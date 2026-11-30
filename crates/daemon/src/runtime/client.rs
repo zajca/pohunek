@@ -539,6 +539,13 @@ pub struct DataStream {
     pub worker_instance_id: WorkerInstanceId,
     /// Serialized dimension update held until the registry records it.
     pub dimension_update: Option<DimensionUpdate>,
+    /// The attach role this stream put on the wire, if any.
+    ///
+    /// `Some` exactly when the open frame carried `AttachStart.owner`: the
+    /// worker counts the stream according to it until an ownership frame says
+    /// otherwise. `None` means the worker negotiated no role and counts every
+    /// attach stream as an owner, so the bridge must not send role frames.
+    pub owner_sent: Option<bool>,
 }
 
 /// Holds the worker's dimension-order gate until control-plane metadata commits.
@@ -1635,6 +1642,9 @@ impl Worker {
                 source,
             })?;
         let expects_attach_ready = attach.is_some();
+        // The role the open frame carries is the role the worker holds until
+        // an ownership frame changes it.
+        let owner_sent = attach.as_ref().and_then(|start| start.owner);
         let open = DataFrame::new(
             FrameHeader {
                 version,
@@ -1676,6 +1686,7 @@ impl Worker {
             stream_id,
             worker_instance_id: scope.worker_instance_id,
             dimension_update,
+            owner_sent,
         })
     }
 

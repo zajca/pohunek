@@ -5450,9 +5450,12 @@ Exactly one attached client owns the session's PTY geometry and input:
   returning owner whose `client_label` matches the disconnected owner's gets
   the role back with `"auto"` inside the grace window (a stable client claim),
   and `ownership: "take"` remains the explicit override. When the grace
-  lapses while clients are still connected, the oldest connected client is
-  promoted to owner, so the session never sits ownerless while a viewer is
-  attached. When the owner was the only attached client, the session is free
+  lapses while clients are still connected, the oldest connected client that
+  did not attach explicitly as a `viewer` is promoted to owner, so a client
+  that asked for the silent role is never given one whose input the daemon
+  drops; when only explicit viewers remain, the session stays ownerless until
+  one of them reattaches with `"auto"` or `"take"`. When the owner was the
+  only attached client, the session is free
   immediately and the next attach — which carries no ownership data, as every
   client of the previous behaviour — re-claims it, so a single-client reconnect
   works exactly as before.

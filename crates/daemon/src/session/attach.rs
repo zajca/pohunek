@@ -156,6 +156,12 @@ pub struct RedeemedAttach {
     /// The stream id that owns the session now, published on every ownership
     /// change. The bridge follows it to keep the worker's owner count right.
     pub owner_watch: tokio::sync::watch::Receiver<Option<String>>,
+    /// The attach role the worker was opened with, if any.
+    ///
+    /// The role is decided at mint, so it can differ from the live role at
+    /// redeem; the bridge seeds its mirror from this value and reconciles it
+    /// once against the live role before it forwards anything.
+    pub role_sent: Option<bool>,
     /// Cancellation signal fired by detach or explicit lifecycle revocation.
     pub cancel: CancellationToken,
 }
@@ -425,6 +431,9 @@ impl SessionRegistry {
         };
 
         let cancel = CancellationToken::new();
+        let role_sent = match &runtime {
+            RedeemedRuntime::Worker(data) => data.owner_sent,
+        };
         {
             let mut active_attaches = self.inner.active_attaches.lock().await;
             active_attaches.insert(
@@ -470,6 +479,7 @@ impl SessionRegistry {
             runtime_identity,
             runtime,
             owner_watch,
+            role_sent,
             cancel,
         })
     }
@@ -855,8 +865,9 @@ fn prune_attach_failures(
 /// Clear an owner whose grace period after disconnect has passed.
 ///
 /// When the grace lapses while other clients are connected, the
-/// first-registered connected one is promoted to owner, so the session never
-/// sits ownerless while a viewer is attached.
+/// first-registered connected one that did not attach as an explicit viewer is
+/// promoted to owner, so the session does not sit ownerless while a client
+/// that asked for the role is attached.
 fn expire_lapsed_owner(
     state: &mut OwnershipState,
     now: tokio::time::Instant,
