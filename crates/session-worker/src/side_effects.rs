@@ -2,21 +2,27 @@
 //! query or fire a side effect from stale bytes.
 //!
 //! A framed resume replays the ring range the client missed. When that range
-//! holds a device query (`CSI 6 n`, `CSI c`, `OSC 11;?`) or a side-effect
-//! sequence (`OSC 52` clipboard set, `OSC 9`/`OSC 777` notifications), replaying
-//! it would make the program answer from a stale point or the terminal act on
-//! stale state, so the attach falls back to a full snapshot instead. The scan
-//! runs over one contiguous ring range, so a sequence split across two PTY
-//! reads is still seen whole.
-
+//! holds a device query (`CSI 5 n`, `CSI 6 n`, `CSI c`, `OSC 11;?`) or a
+//! side-effect sequence (`OSC 52` clipboard set, `OSC 9`/`OSC 777`
+//! notifications), replaying it would make the program answer from a stale
+//! point or the terminal act on stale state, so the attach falls back to a full
+//! snapshot instead. The scan runs over one contiguous ring range, so a
+//! sequence split across two PTY reads is still seen whole.
+//!
+//! The query set is the one the terminal tracker answers (`Query::Status`,
+//! `Query::Cursor`, `Query::Attributes` in `crates/terminal/src/snapshot.rs`):
+//! a query the worker answers while detached must not be answered a second
+//! time by the client's terminal from replayed bytes.
+///
 /// Whether `bytes` hold a terminal-query or side-effect sequence.
 ///
 /// Recognized: `CSI ... c` (primary device attributes, any parameters),
-/// `CSI 6 n` (cursor position report), `OSC 11;? ...` (background color query),
-/// and `OSC 52;...`, `OSC 9;...`, `OSC 777;...` (clipboard set, OSC 9 and OSC
-/// 777 notifications). A sequence truncated at the end of `bytes` is not
-/// flagged: its tail arrives as live output, so replaying the head is
-/// byte-identical to live delivery and cannot produce a stale reply.
+/// `CSI 5 n` (device status report) and `CSI 6 n` (cursor position report),
+/// `OSC 11;? ...` (background color query), and `OSC 52;...`, `OSC 9;...`,
+/// `OSC 777;...` (clipboard set, OSC 9 and OSC 777 notifications). A sequence
+/// truncated at the end of `bytes` is not flagged: its tail arrives as live
+/// output, so replaying the head is byte-identical to live delivery and cannot
+/// produce a stale reply.
 #[must_use]
 pub(crate) fn contains_terminal_side_effects(bytes: &[u8]) -> bool {
     let mut index = 0;
@@ -32,7 +38,9 @@ pub(crate) fn contains_terminal_side_effects(bytes: &[u8]) -> bool {
             b'[' => {
                 if let Some(final_byte) = csi_final(bytes, index + 2) {
                     let params = &bytes[final_byte.params_start..final_byte.params_end];
-                    if final_byte.byte == b'c' || (final_byte.byte == b'n' && params == b"6") {
+                    if final_byte.byte == b'c'
+                        || (final_byte.byte == b'n' && (params == b"5" || params == b"6"))
+                    {
                         return true;
                     }
                     index = final_byte.end;
@@ -144,12 +152,15 @@ mod tests {
     #[test]
     fn device_queries_are_flagged() {
         assert!(contains_terminal_side_effects(b"\x1b[6n"));
+        assert!(contains_terminal_side_effects(b"\x1b[5n"));
         assert!(contains_terminal_side_effects(b"\x1b[0c"));
         assert!(contains_terminal_side_effects(b"\x1b[>c"));
         assert!(contains_terminal_side_effects(b"\x1b[?c"));
         assert!(contains_terminal_side_effects(b"before \x1b[6n after"));
-        // Other DSR replies (CSI 5 n) are not queries the terminal answers.
-        assert!(!contains_terminal_side_effects(b"\x1b[5n"));
+        // The other DSR finals are not queries: `CSI 0 n` is the reply to
+        // `CSI 5 n`, and replaying a reply fires nothing.
+        assert!(!contains_terminal_side_effects(b"\x1b[0n"));
+        assert!(!contains_terminal_side_effects(b"\x1b[3n"));
     }
 
     #[test]

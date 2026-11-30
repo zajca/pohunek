@@ -38,13 +38,27 @@
   removal. (finding 5 + LOWs, O7/O8/R28/R29/R30)
 - Resume safety: an offset ahead of the ring, a geometry change (a resize
   after the resume point or the attach's own dimensions), or a replay range
-  holding `CSI 6 n` / `CSI c` / `OSC 11;?` / `OSC 52` / `OSC 9` / `OSC 777`
-  falls back to the snapshot seed; the scan runs over the contiguous ring
-  range so split sequences are seen whole; resume never replays
-  terminal-side-effect sequences. (findings 6/7, R6-R11)
+  holding `CSI 5 n` / `CSI 6 n` / `CSI c` / `OSC 11;?` / `OSC 52` / `OSC 9` /
+  `OSC 777` falls back to the snapshot seed; the list is the query set the
+  terminal tracker answers, so a query answered while detached is never
+  answered again from replayed bytes (#2622 merge); the scan runs over the
+  contiguous ring range so split sequences are seen whole; resume never
+  replays terminal-side-effect sequences. (findings 6/7, R6-R11)
 - The resume identity is re-checked at redeem (mint AND redeem), and framing
   is decided once at mint: the echo appears only with a live runtime identity
   and a resume-capable (v9) worker; a framed token that lost either at redeem
   is refused with `session_runtime_changed`, never silently raw. (LOWs, R26/R27)
 - A terminal shorter than the menu rows sends no resume point on the next
   attach (the stderr retry line stays as today). (R21)
+
+### Worker protocol window 8..=10 (main at #2611, worker protocol 10 and session search)
+
+- The private worker protocol moved to version ten for retained-output search,
+  with the window at `8..=10` (`PREVIOUS_VERSION` 8, `CURRENT_VERSION` 10).
+  Attach ownership and the offset resume stay gated on
+  `ATTACH_RESUME_VERSION` (9): a version-nine-or-newer worker carries the
+  `owner` field on `AttachStart` and the `AttachOwnership` stream frame, a
+  version-eight worker gets neither and counts every attach stream as its
+  owner, and the daemon clears the role on a connection that negotiated below
+  nine. The search capability gate is untouched and stays on
+  `OUTPUT_SEARCH_VERSION` (10).

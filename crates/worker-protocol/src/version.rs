@@ -44,7 +44,10 @@ pub const SUBAGENT_OBSERVATION_VERSION: Version = Version(5);
 ///
 /// A daemon may open an attach stream with `after_offset`; the worker replays
 /// the retained ring instead of repainting, and falls back to the gap plus
-/// snapshot seed when the offset left the ring.
+/// snapshot seed when the offset left the ring. The same version admits the
+/// attach owner field and the `AttachOwnership` stream frame, so a worker at
+/// this version or newer always sees the client's role and a worker below it
+/// never does.
 pub const ATTACH_RESUME_VERSION: Version = Version(9);
 
 /// First version with bounded retained-output search.

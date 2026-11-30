@@ -2804,6 +2804,7 @@ mod tests {
     #[tokio::test]
     async fn resume_over_a_terminal_query_falls_back_to_a_snapshot() {
         let sequences: &[&[u8]] = &[
+            b"\x1b[5n",
             b"\x1b[6n",
             b"\x1b[c",
             b"\x1b[0c",
