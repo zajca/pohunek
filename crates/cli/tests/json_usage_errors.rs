@@ -460,6 +460,30 @@ fn notifications_all_hosts_conflicts_with_host_under_json() {
 }
 
 #[test]
+fn session_all_hosts_conflicts_with_host_tree_and_quiet() {
+    for arguments in [
+        &[
+            "--host",
+            "host-b",
+            "session",
+            "list",
+            "--all-hosts",
+            "--json",
+        ][..],
+        &["session", "list", "--all-hosts", "--tree", "--json"][..],
+        &["session", "list", "--all-hosts", "--quiet", "--json"][..],
+    ] {
+        let out = pohunek().args(arguments).output().expect("spawn pohunek");
+
+        assert_eq!(out.status.code(), Some(2), "{arguments:?}");
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let doc: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {stdout:?}"));
+        assert_eq!(doc["err"]["code"], "cli_usage", "{arguments:?}");
+    }
+}
+
+#[test]
 fn human_argument_conflicts_end_with_a_newline() {
     // Each conflict is detected after parsing, so the message is the CLI's own
     // text rather than one clap renders.

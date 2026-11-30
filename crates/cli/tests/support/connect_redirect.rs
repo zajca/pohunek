@@ -6,7 +6,9 @@
 //! `POHUNEK_TEST_CONNECT_REDIRECT_PORT` replaces the redirected port when the
 //! fixture listens elsewhere than the dialed port. `POHUNEK_TEST_CONNECT_REFUSE`
 //! makes the connection fail with `ECONNREFUSED` instead, as a peer whose daemon
-//! is not listening does.
+//! is not listening does. `POHUNEK_TEST_CONNECT_REDIRECT_MAP` names a file of
+//! `<ipv4> <port>` lines that replaces the redirected port per overlay peer, so
+//! one test reaches two fixture daemons through two peers.
 
 // Rust guideline compliant 2026-10-14
 
@@ -41,6 +43,27 @@ pub(crate) fn build(dir: &Path) -> (PathBuf, PathBuf) {
 
 typedef int (*connect_fn)(int, const struct sockaddr *, socklen_t);
 
+// Port a map file redirects `ip` to, or 0 when the map does not name it.
+// Each line is `<ipv4> <port>`; the map lets one test reach two fixture
+// daemons through two overlay peers.
+static int mapped_port(const char *path, const char *ip) {
+    FILE *map = fopen(path, "r");
+    if (map == NULL) {
+        return 0;
+    }
+    char entry[64];
+    unsigned int port = 0;
+    int found = 0;
+    while (fscanf(map, "%63s %u", entry, &port) == 2) {
+        if (strcmp(entry, ip) == 0 && port > 0 && port < 65536) {
+            found = (int)port;
+            break;
+        }
+    }
+    fclose(map);
+    return found;
+}
+
 int connect(int fd, const struct sockaddr *address, socklen_t length) {
     static connect_fn real_connect = NULL;
     if (real_connect == NULL) {
@@ -51,11 +74,11 @@ int connect(int fd, const struct sockaddr *address, socklen_t length) {
         const struct sockaddr_in *original = (const struct sockaddr_in *)address;
         unsigned int host = ntohl(original->sin_addr.s_addr);
         if ((host & 0xffc00000U) == 0x64400000U) {
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &original->sin_addr, ip, sizeof(ip));
             const char *capture = getenv("POHUNEK_TEST_CONNECT_CAPTURE");
             if (capture != NULL) {
-                char ip[INET_ADDRSTRLEN];
                 char line[96];
-                inet_ntop(AF_INET, &original->sin_addr, ip, sizeof(ip));
                 int count = snprintf(line, sizeof(line), "%s:%u\n", ip, ntohs(original->sin_port));
                 int output = open(capture, O_WRONLY | O_CREAT | O_APPEND, 0600);
                 if (output >= 0) {
@@ -69,9 +92,15 @@ int connect(int fd, const struct sockaddr *address, socklen_t length) {
             }
             struct sockaddr_in redirected = *original;
             redirected.sin_addr.s_addr = htonl(0x7f000001U);
-            const char *port = getenv("POHUNEK_TEST_CONNECT_REDIRECT_PORT");
-            if (port != NULL && atoi(port) > 0 && atoi(port) < 65536) {
-                redirected.sin_port = htons((unsigned short)atoi(port));
+            const char *map = getenv("POHUNEK_TEST_CONNECT_REDIRECT_MAP");
+            int mapped = map == NULL ? 0 : mapped_port(map, ip);
+            if (mapped > 0) {
+                redirected.sin_port = htons((unsigned short)mapped);
+            } else {
+                const char *port = getenv("POHUNEK_TEST_CONNECT_REDIRECT_PORT");
+                if (port != NULL && atoi(port) > 0 && atoi(port) < 65536) {
+                    redirected.sin_port = htons((unsigned short)atoi(port));
+                }
             }
             return real_connect(fd, (const struct sockaddr *)&redirected, sizeof(redirected));
         }
