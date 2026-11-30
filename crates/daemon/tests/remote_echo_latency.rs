@@ -26,6 +26,15 @@
 //! must arrive before `ECHO_TIMEOUT` and at or above the `2 x LINK_DELAY`
 //! floor, so a stale match of an earlier sample's echo is rejected instead of
 //! under-reporting. The numbers are the result. Post them on issue #2537.
+//!
+//! Recorded results (D1 of issue #2537): three full runs at 0bdf6dd76 on an
+//! idle AMD Ryzen 9 9900X (12C/24T, Linux 7.3.6-arch1 `x86_64`, rustc 1.99.0)
+//! over this link (1 MiB/s per direction, 20 ms per chunk; 30 idle and 10
+//! flood marker keystrokes after an 8 MiB flood warm-up). The idle baseline
+//! echoes in 43-45 ms; under the flood the per-run maxima varied between 11.4
+//! and 12.0 s (single-sample minimum 244 ms). Earlier runs that posted 39-671
+//! ms flood values matched stale marker bytes carried by repaints and
+//! under-reported; the per-sample marker pair and the floor fixed that.
 
 mod support;
 
