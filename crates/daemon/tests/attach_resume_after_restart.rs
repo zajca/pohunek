@@ -225,7 +225,7 @@ fn last_offset(frames: &[Seen]) -> u64 {
 }
 
 #[tokio::test]
-async fn a_framed_resume_after_a_daemon_restart_replays_from_the_ring() {
+async fn framed_reattach_after_a_daemon_restart_replays_from_the_ring() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
     }
