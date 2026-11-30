@@ -3,9 +3,9 @@ name: release
 description: >-
   Cut a pohunek release with scripts/release — bump the workspace version, tag
   vX.Y.Z, push, verify the GitHub Actions Release workflow builds and
-  publishes the glibc + MUSL x86_64 binaries, publish the reviewed release
-  post, and drive the downstream updates. Use when the user asks to cut or
-  publish a new version.
+  publishes the glibc + MUSL x86_64 and aarch64 Linux binaries, publish the
+  reviewed release post, and drive the downstream updates. Use when the user
+  asks to cut or publish a new version.
 ---
 
 # release — cut and publish a release

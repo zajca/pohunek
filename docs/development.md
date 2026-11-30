@@ -1126,9 +1126,10 @@ jobs (real systemd supervision, the four `*-package` jobs with
 main and nightly evidence of the release commit covers those.
 
 1. **Producers** upload workflow artifacts only: `release-build.yml` (reusable)
-   builds the glibc and MUSL x86_64 CLI and daemon archives
-   in one job per target, each component with its own `cargo build`
-   and archived before the next one builds (artifacts
+   builds the glibc and MUSL x86_64 and aarch64 Linux CLI and daemon archives
+   in one job per target (`binaries`, and the native `binaries-arm` job on
+   `ubuntu-24.04-arm` for both Arm64 Linux ones), each component with its own
+   `cargo build` and archived before the next one builds (artifacts
    `build-<component>-<target>`). One job builds the official runtime package
    archives (every `runtime-packages/*` directory: `package verify`, then
    `package build`, named `pohunek-runtime-<runtime>-<version>.tar.zst` with a
@@ -1281,7 +1282,9 @@ Nothing in `release.yml`, `release-build.yml` or `release-evidence.yml` names a
 runtime: the package job, the row matrix and the smoke derive them from those
 directories and files. A new target needs a runner
 mapping in `scripts/release-workflow/row-matrix`, a matrix entry (target and
-components) in the `binaries` job of `release-build.yml` and the policy entries in `packaging/release-policy.json`.
+components) in the `binaries` job (or `binaries-arm` for an Arm64 Linux target)
+of `release-build.yml` and the policy entries in
+`packaging/release-policy.json`.
 The per-pull-request package job in `ci.yml` needs the runtime in the
 `package-selection` loop, the selector outputs `<runtime>` and
 `<runtime>_baseline_digest`, a "Match the release baseline" step after its

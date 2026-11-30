@@ -40,9 +40,9 @@ daemon compiles no Hermes in, and the package tests compare the package with
 them.
 The reserved `hermes` runtime id can be served by a package only when a signed
 catalog authorizes its digest. Releases attest the package for the Linux
-x86_64 glibc and musl targets of `compat/matrix.json` and ship it with that
-catalog in every Linux daemon archive; the macOS daemon archive carries no
-runtime package.
+x86_64 and aarch64 glibc and musl targets of `compat/matrix.json` and ship it
+with that catalog in every Linux daemon archive; the macOS daemon archive
+carries no runtime package.
 
 The package's `operator.toml` is the closed sidecar of the allowlisted Hermes
 operator payload in its `operator/` directory. The CLI verifies the sidecar and
@@ -112,11 +112,11 @@ tree, and canonical source archive before installing the hash-locked upstream
 environment. It clears provider and GitHub credential variables and the `uv`
 interpreter redirects, and builds the environment from one pinned
 python-build-standalone CPython: the release, version, flavor and a SHA-256 per
-supported host (Linux x86_64, macOS arm64) are fixed at the top of the script,
-the archive is fetched over HTTPS only and checked against its digest before it
-is extracted into the isolated runtime root required by Pohunek's
-executable-containment checks. A framework build, another version, or an
-unsupported host is refused, because the frozen launch rule needs the
+supported host (Linux x86_64, Linux aarch64, macOS arm64) are fixed at the top
+of the script, the archive is fetched over HTTPS only and checked against its
+digest before it is extracted into the isolated runtime root required by
+Pohunek's executable-containment checks. A framework build, another version,
+or an unsupported host is refused, because the frozen launch rule needs the
 entrypoint's shebang interpreter to run the script itself. The host `python3`
 only runs the provisioner's helper programs. It uses the reviewed frozen
 upstream resolution, and its network-free fail-closed test is
