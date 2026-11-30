@@ -10,7 +10,7 @@
   replays only the missing bytes instead of a full repaint; the fallback stays
   the snapshot repaint. See [Sessions](concepts/sessions.md).
 
-## Review round 2 (PR #2617, Opus review of the 2617 head)
+### Review round 2 (PR #2617, Opus review of the 2617 head)
 
 - A framed resume at the ring end (`after_offset == next_offset`) is an empty
   replay range and starts the stream: the daemon treats a framed resume as
