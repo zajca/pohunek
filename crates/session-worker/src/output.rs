@@ -373,7 +373,8 @@ impl OutputHub {
             .is_some_and(|responder| !responder.conditional)
     }
 
-    /// How many probe replies the foreground filter refused so far.
+    /// How many probe replies were dropped so far: the foreground filter
+    /// refused them or the reply queue was full.
     pub(crate) fn withheld_probe_replies(&self) -> u64 {
         lock(&self.inner)
             .replies

@@ -46,7 +46,13 @@ const MAX_PENDING_REPLIES: usize = 16;
 /// queries; a value above zero means a client's terminal is on the stream.
 /// The counter is shared between the query responder and the server, which
 /// raises it for the lifetime of each attach stream.
-#[cfg_attr(not(feature = "test-util"), allow(unreachable_pub))]
+#[cfg_attr(
+    not(feature = "test-util"),
+    allow(
+        unreachable_pub,
+        reason = "only the test-util re-export in lib.rs makes these public"
+    )
+)]
 pub type AttachedStreams = Arc<AtomicUsize>;
 
 /// Raises and lowers the live-attach count of one PTY.
@@ -55,13 +61,25 @@ pub type AttachedStreams = Arc<AtomicUsize>;
 /// again exactly when the last attach stream ends, however it ends. Tests of
 /// the worker hold one to act as an attached client.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "test-util"), allow(unreachable_pub))]
+#[cfg_attr(
+    not(feature = "test-util"),
+    allow(
+        unreachable_pub,
+        reason = "only the test-util re-export in lib.rs makes this public"
+    )
+)]
 pub struct AttachStreamGuard(AttachedStreams);
 
 impl AttachStreamGuard {
     /// Raises the count for the lifetime of the guard.
     #[must_use]
-    #[cfg_attr(not(feature = "test-util"), allow(unreachable_pub))]
+    #[cfg_attr(
+        not(feature = "test-util"),
+        allow(
+            unreachable_pub,
+            reason = "only the test-util re-export in lib.rs makes this public"
+        )
+    )]
     pub fn raise(count: AttachedStreams) -> Self {
         count.fetch_add(1, Ordering::Release);
         Self(count)
@@ -97,7 +115,8 @@ pub(crate) struct QueryReplies {
     pending: Mutex<VecDeque<PendingReply>>,
     /// Basic-query replies dropped because the queue was full.
     withheld_queries: AtomicU64,
-    /// Probe replies the foreground filter refused.
+    /// Probe replies dropped: the foreground filter refused them or the
+    /// queue was full.
     withheld_probes: AtomicU64,
     closed: AtomicBool,
     wake: Notify,
@@ -116,8 +135,9 @@ impl QueryReplies {
         })
     }
 
-    /// Queues a probe reply. Probes coalesce only in the writer's decision,
-    /// so every admitted probe keeps its place in the order.
+    /// Queues a probe reply. Every admitted probe takes one queue slot and
+    /// keeps its place in the stream order; the writer task does not
+    /// coalesce them.
     pub(crate) fn queue_probe(&self) {
         self.push(PendingReply::Probe);
     }
@@ -170,7 +190,8 @@ impl QueryReplies {
         self.withheld_queries.load(Ordering::Acquire)
     }
 
-    /// How many probe replies the foreground filter refused so far.
+    /// How many probe replies were dropped so far: the foreground filter
+    /// refused them or the queue was full.
     pub(crate) fn withheld_probes(&self) -> u64 {
         self.withheld_probes.load(Ordering::Acquire)
     }

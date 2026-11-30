@@ -1115,8 +1115,9 @@ courtesy: pi 1.4.0 sends its OSC 7501 probe and DA1 in one startup burst and
 never announces `OSC 7501;state=idle` when the DA1 reply reaches it before
 the probe reply (traced on a raw PTY, 3/3 runs), which would push a detached
 session's first idle from `osc_progress` back to screen heuristics. The worker
-stops answering at the first attach stream and answers none while any is live —
-an attached terminal answers its own queries, and the pass-through rule above
+stops answering the basic queries at the first attach stream and answers no
+basic query while any is live (probe replies are not gated on attach) — an
+attached terminal answers its own queries, and the pass-through rule above
 applies unchanged, so a silent attached terminal behaves exactly as before
 this change. The DEC private forms (`CSI ? ... c`, `CSI ? 6 n`) are not
 answered: their meaning depends on capabilities the worker does not claim.

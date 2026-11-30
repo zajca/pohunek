@@ -101,11 +101,17 @@ fn read_dump(number: usize, count: usize) -> String {
     )
 }
 
-/// Shell fragment that reads `count` bytes with a bounded wait, so a correct
-/// product (no reply) still finishes, and prints them as `DUMP<n>:<hex>:END<n>`.
-fn read_dump_bounded(number: usize, count: usize, seconds: u64) -> String {
+/// Shell fragment that dumps input as hex until the sentinel byte `S`
+/// (0x53) the test writes, printed as `DUMP<n>:<hex>:END<n>`. Plain `head`
+/// runs in the shell's own process group and can read the PTY; `timeout`
+/// would move it to a background group and SIGTTIN would stop it before it
+/// reads anything, making the dump vacuously empty.
+fn dump_until_sentinel(number: usize) -> String {
     format!(
-        "printf 'DUMP{number}:'; timeout {seconds} head -c {count} | od -An -v -tx1 | tr -d ' \\n'; printf ':END{number}\\n'; "
+        "printf 'DUMP{number}:'; dump=''; while :; do \
+         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
+         printf '%s:END{number}\\n' \"$dump\"; "
     )
 }
 
@@ -157,18 +163,37 @@ async fn da1_with_the_default_parameter_is_answered_too() {
 #[tokio::test]
 async fn a_query_split_across_two_writes_is_answered_once() {
     let cwd = tempdir().expect("temp dir");
+    // The second half of the query is printed only after one input byte the
+    // test writes once it has seen the first half, so the split is real. The
+    // program then reads exactly the six reply bytes, prints them, and reads
+    // one further byte, which must be the sentinel the test sends — a
+    // duplicate reply would be read instead of it.
     let script = format!(
-        "stty raw -echo; printf '\\033['; sleep 0.3; printf 'c'; {}",
-        read_dump(1, ATTRIBUTES_BYTES),
+        "stty raw -echo; printf '\\033['; head -c 1 >/dev/null; printf 'c'; \
+         printf 'DUMP1:'; head -c {ATTRIBUTES_BYTES} | od -An -v -tx1 | tr -d ' \\n'; \
+         printf ':GOT'; head -c 1 | od -An -v -tx1 | tr -d ' \\n'; printf ':END1\\n'",
     );
     let pty = spawn(&script, cwd.path(), false);
 
+    output_until(&pty, "\u{1b}[").await;
+    write_stream(&pty, b"g").await;
+    output_until(&pty, ":GOT").await;
+    write_stream(&pty, b"S").await;
     let output = output_until(&pty, ":END1").await;
 
+    let reply = output
+        .split("DUMP1:")
+        .nth(1)
+        .and_then(|rest| rest.split(":GOT").next())
+        .expect("the reply dump");
     assert_eq!(
-        dump(&output, 1),
-        ATTRIBUTES_HEX,
-        "one DA1 reply for the split query"
+        reply, ATTRIBUTES_HEX,
+        "one DA1 reply for the split query: {output:?}"
+    );
+    let after = output.split(":GOT").nth(1).expect("the GOT marker");
+    assert!(
+        after.starts_with("53:END1"),
+        "the byte after the reply is the sentinel, not a duplicate reply: {output:?}"
     );
 }
 
@@ -252,12 +277,12 @@ async fn a_probe_a_status_and_a_da1_in_one_burst_are_answered_in_request_order()
 async fn no_query_is_answered_while_a_client_is_attached() {
     let cwd = tempdir().expect("temp dir");
     // The queries are printed only after one input byte the test writes once
-    // the guard is raised, so the scenario cannot race its own guard. What
-    // reaches the program's input afterwards is dumped; a worker reply would
-    // show up in it.
+    // the guard is raised, so the scenario cannot race its own guard. The
+    // dump ends at the sentinel byte the test writes after the queries are
+    // out; a worker reply would land in it.
     let script = format!(
-        "stty raw -echo; printf READY; head -c 1 >/dev/null; printf '{QUERIES}'; printf QDONE; {}",
-        read_dump_bounded(1, ATTRIBUTES_BYTES + STATUS_BYTES + CURSOR_BYTES, 2),
+        "stty raw -echo; printf READY; head -c 1 >/dev/null; printf '{QUERIES}'; {}",
+        dump_until_sentinel(1),
     );
     let pty = spawn(&script, cwd.path(), false);
     // The guard is the attached client: no reply may be queued for the
@@ -266,6 +291,8 @@ async fn no_query_is_answered_while_a_client_is_attached() {
 
     output_until(&pty, "READY").await;
     write_stream(&pty, b"g").await;
+    output_until(&pty, "DUMP1:").await;
+    write_stream(&pty, b"S").await;
     let output = output_until(&pty, ":END1").await;
 
     assert_eq!(

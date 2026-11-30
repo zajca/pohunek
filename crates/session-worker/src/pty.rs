@@ -794,8 +794,9 @@ impl PtyOwner {
         self.inner.output.answers_probes()
     }
 
-    /// How many probe replies the foreground filter refused so far. A probe
-    /// the filter refuses is counted after its decision is final.
+    /// How many probe replies were dropped so far: the foreground filter
+    /// refused them or the reply queue was full. A probe the filter refuses
+    /// is counted after its decision is final.
     #[must_use]
     pub fn withheld_probe_replies(&self) -> u64 {
         self.inner.output.withheld_probe_replies()

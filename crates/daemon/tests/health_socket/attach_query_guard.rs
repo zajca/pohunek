@@ -2,12 +2,13 @@
 //! attached — through the real attach path (issue #2535, review finding
 //! `attach-wiring-unproven` of #2622).
 //!
-//! The program waits for one gate byte, then prints DA1/DSR 5/CPR and dumps
-//! the bytes that reach its input as hex. While a client holds the attach
-//! stream, the worker must write no reply: the dump stays empty and the
-//! client sees the queries pass through. Without an attach the same program
-//! gets the three replies, which is the contrast proving the scenario can
-//! observe a worker reply at all.
+//! Both scenarios run the same program shape: raw mode, one gate byte, then
+//! DA1/DSR 5/CPR, then a dump of what reaches the input as hex. While a
+//! client holds the attach stream, the worker must write no reply: the dump
+//! ends at the sentinel byte the test writes and stays empty, while the
+//! client sees the queries pass through. Without an attach the worker owes
+//! exactly 17 reply bytes (DA1 6 + DSR 5 4 + CPR 7), which the program reads
+//! by count, bounded by the test's `HANG_GUARD`.
 //!
 //! The attached scenario fails when the server's `attach_stream_guard()`
 //! call is deleted: the worker then answers while the client is attached and
@@ -17,21 +18,32 @@
 
 use super::*;
 
-/// The program: raw mode, wait for the gate byte, ask the three queries,
-/// then dump what arrives on stdin within a bounded window (a `select`
-/// loop, not `timeout | head` — `timeout` runs `head` in its own process
-/// group, which the PTY stops with SIGTTIN before it can read), and stay
-/// alive so the attach stream can be detached afterwards.
-const QUERY_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 1 >/dev/null; \
-     printf 'ASKED:\\033[c\\033[5n\\033[6n'; printf 'QDUMP:'; python3 -c \"import os,select,sys,time
-end=time.time()+6
-got=b''
-while time.time()<end and len(got)<24:
-    r,_,_=select.select([0],[],[],0.2)
-    if r:
-        got+=os.read(0,4096)
-sys.stdout.write(got.hex()); sys.stdout.flush()
-\"; printf ':END\\n'; cat";
+/// The dump loop: read one byte at a time until the sentinel `S` (0x53) or
+/// EOF, printing the hex of everything read as `DUMP<n>:<hex>:END<n>`.
+/// Plain `head` runs in the shell's own process group, so it can read the
+/// PTY; `timeout` would move it to a background group and SIGTTIN would stop
+/// it before it reads anything.
+fn dump_until_sentinel(number: usize) -> String {
+    format!(
+        "printf 'DUMP{number}:'; dump=''; while :; do \
+         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
+         printf '%s:END{number}\\n' \"$dump\"; "
+    )
+}
+
+/// The attached scenario's program: gate byte through the attach stream
+/// (one byte, no framing), the three queries, then the sentinel-terminated
+/// dump, then stay alive so the stream can be detached.
+const ATTACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 1 >/dev/null; \
+     printf 'ASKED:\\033[c\\033[5n\\033[6n'; {DUMP} cat";
+
+/// The detached scenario's program: the `session.input` framing sends the
+/// gate byte plus a CR, so the gate reads two bytes; then the three queries
+/// and a dump of exactly the 17 reply bytes the worker owes.
+const DETACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 2 >/dev/null; \
+     printf 'ASKED:\\033[c\\033[5n\\033[6n'; printf 'QDUMP:'; \
+     head -c 17 | od -An -v -tx1 | tr -d ' \\n'; printf ':END\\n'; cat";
 
 /// The three replies the worker writes while detached, as hex: DA1
 /// `CSI ?62 c`, DSR 5 `CSI 0 n`, and CPR `CSI 1 ; 17 R` — the program
@@ -39,9 +51,25 @@ sys.stdout.write(got.hex()); sys.stdout.flush()
 /// cursor sits in column 16, which is CPR column 17.
 const DETACHED_REPLIES_HEX: &str = "1b5b3f3632631b5b306e1b5b313b313752";
 
-fn query_config() -> SessionRegistryConfig {
+/// The sentinel byte that ends the attached dump, `S`.
+const SENTINEL: &[u8] = b"S";
+
+fn attached_config() -> SessionRegistryConfig {
     SessionRegistryConfig {
-        shell_command: ShellCommand::new("/bin/sh", ["-c".to_owned(), QUERY_SCRIPT.to_owned()]),
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            [
+                "-c".to_owned(),
+                ATTACHED_SCRIPT.replace("{DUMP}", &dump_until_sentinel(1)),
+            ],
+        ),
+        ..SessionRegistryConfig::default()
+    }
+}
+
+fn detached_config() -> SessionRegistryConfig {
+    SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c".to_owned(), DETACHED_SCRIPT.to_owned()]),
         ..SessionRegistryConfig::default()
     }
 }
@@ -84,26 +112,28 @@ async fn output_until(
     .await;
 }
 
-/// The hex the program dumped between `QDUMP:` and `:END`.
-fn qdump(bytes: &[u8]) -> String {
-    let start = bytes
-        .windows(b"QDUMP:".len())
-        .position(|window| window == b"QDUMP:")
-        .expect("the dump start")
-        + b"QDUMP:".len();
-    let end = bytes[start..]
-        .windows(b":END".len())
-        .position(|window| window == b":END")
-        .expect("the dump end");
-    String::from_utf8_lossy(&bytes[start..start + end])
-        .trim()
-        .to_owned()
+/// The hex the program dumped between `DUMP<n>:` and `:END<n>` (or `QDUMP:`
+/// and `:END`).
+fn dump_of(output: &str, number: usize) -> String {
+    let start = format!("DUMP{number}:");
+    let from = output.find(&start).expect("dump start") + start.len();
+    let end = output[from..]
+        .find(&format!(":END{number}"))
+        .expect("dump end");
+    output[from..from + end].trim().to_owned()
+}
+
+/// The hex the detached program dumped between `QDUMP:` and `:END`.
+fn qdump_of(output: &str) -> String {
+    let from = output.find("QDUMP:").expect("dump start") + "QDUMP:".len();
+    let end = output[from..].find(":END").expect("dump end");
+    output[from..from + end].trim().to_owned()
 }
 
 #[tokio::test]
 async fn a_client_attached_means_the_worker_answers_no_query() {
     let socket = temp_socket("attach-query-guard");
-    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", query_config()).await;
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", attached_config()).await;
 
     let mut control = connect(&socket).await;
     let created = create_session(&mut control, &socket).await;
@@ -117,16 +147,19 @@ async fn a_client_attached_means_the_worker_answers_no_query() {
     // Release the program through the attach stream: it asks its three
     // queries while the client is attached.
     raw.write_all(b"g").await.expect("send the gate byte");
-    collected.extend(read_until_marker(&mut raw, b":END\n").await);
+    collected.extend(read_until_marker(&mut raw, b"DUMP1:").await);
 
     // The client sees the queries pass through untouched…
     assert!(
         collected.windows(3).any(|window| window == b"\x1b[c"),
         "the DA1 query is forwarded to the attached client: {collected:?}"
     );
-    // …and no worker reply reaches the program: the dump is empty.
+    // …and ends the program's dump with the sentinel: no worker reply may
+    // reach the program while the client is attached.
+    raw.write_all(SENTINEL).await.expect("send the sentinel");
+    collected.extend(read_until_marker(&mut raw, b":END1\n").await);
     assert_eq!(
-        qdump(&collected),
+        dump_of(&String::from_utf8_lossy(&collected), 1),
         "",
         "the worker writes no reply while a client is attached: {}",
         String::from_utf8_lossy(&collected)
@@ -144,12 +177,14 @@ async fn a_client_attached_means_the_worker_answers_no_query() {
 #[tokio::test]
 async fn the_same_program_is_answered_while_detached() {
     let socket = temp_socket("detached-query-answer");
-    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", query_config()).await;
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", detached_config()).await;
 
     let mut control = connect(&socket).await;
     let created = create_session(&mut control, &socket).await;
 
-    // No attach: release the program through `session.input`.
+    // No attach: release the program through `session.input` (its framing
+    // sends the gate byte plus a CR). The program then reads exactly the 17
+    // reply bytes; the wait below is bounded by HANG_GUARD.
     output_until(
         &mut control,
         &created.id,
@@ -168,11 +203,9 @@ async fn the_same_program_is_answered_while_detached() {
     .await;
     let text = terminal_text(&mut control, &created.id).await;
 
-    // The gate byte's input framing leaves a CR in front of the replies.
-    let dumped = qdump(text.as_bytes());
-    let dumped = dumped.strip_prefix("0d").unwrap_or(&dumped);
     assert_eq!(
-        dumped, DETACHED_REPLIES_HEX,
+        qdump_of(&text),
+        DETACHED_REPLIES_HEX,
         "the worker answers all three queries while detached: {text:?}"
     );
 
