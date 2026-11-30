@@ -96,11 +96,12 @@ enum Mode {
     /// serves a second attach, and ends that stream with a stop. The
     /// attach must reattach.
     RestartAndResume,
-    /// #2536 review round 2 finding 5: the first framed stream drops with a
-    /// resume point (so the client keeps the terminal), and the re-attach
-    /// connection is answered with the daemon's one-line JSON redeem
-    /// refusal instead of frames. The client must report that typed error
-    /// and restore the kept terminal's modes.
+    /// #2536 review round 4 finding 25: the first attach is answered with
+    /// `stream_format: framed` and then the attach connection is answered
+    /// with the daemon's one-line JSON redeem refusal instead of frames. The
+    /// client must report that typed error rather than reading the `{` as a
+    /// frame length. The terminal-mode half of the sequence (a dropped resumed
+    /// stream that keeps the terminal) is not exercised by this fixture mode.
     RefuseRedeem,
     /// #2440 T3: after the stream EOF the fixture drops the accepted
     /// probe connection without a reply while it has not seen the
