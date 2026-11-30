@@ -153,6 +153,13 @@ impl Rig {
         self.server.url(INDEX_PATH)
     }
 
+    /// The assistant package step of the `pohunek setup` plan against this
+    /// rig, driven directly so rows whose selection serves are judged by the
+    /// plan too, not only by the launch.
+    async fn plan_step(&self) -> pohunek_cli::host_setup::AssistantStep {
+        pohunek_cli::host_setup::assistant_plan(&self.base(), Some(&self.url())).await
+    }
+
     /// Serves a signed index that lists `version` of the package, and its
     /// archive.
     fn publish(&self, version: &str) -> Archive {
@@ -1878,11 +1885,6 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
     );
     // Whether the listed digest's record is installed healthy.
     let listed_healthy_installed = matches!(c.listed, InstDisabled | InstEnabled);
-    // Whether the listed digest's record is installed revoked or faulted.
-    let listed_unhealthy_installed = matches!(
-        c.listed,
-        InstFaultedEnabled | InstFaultedDisabled | InstRevoked
-    );
     // Whether the listed digest's record is healthy once a fault is repaired.
     let listed_healthy_after_repair =
         listed_healthy_installed || matches!(c.listed, InstFaultedEnabled | InstFaultedDisabled);
@@ -1903,17 +1905,30 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
             Undo::InstallSelectListed
         };
     // Whether the selected entry serves and is not older than the listing:
-    // the `Keep` of `decide`. `Same` selections are never older.
+    // the `Keep` of `decide`. `Same` selections are never older, and a
+    // `Newer` selection sits between the listing and the core, so both keep.
     let keeps = matches!(c.sel, Enabled(Healthy)) && (c.listed == Same || c.order == Order::Newer);
-    // A serving selection that is not older than the listing is kept: the
-    // launch runs from it and asks no index, whatever the listed digest's
-    // state — the `Keep` of `decide`, which is judged ahead of everything.
+    // A serving selection that is not older than the listing is kept — the
+    // `Keep` of `decide`, which is judged ahead of everything. The setup leg
+    // plans `present` when the listing is known and gaps when it is not (the
+    // plan resolves the index before it decides); the upgrade leg reports
+    // `current` only for a `Same` selection at the core version — a `Newer`
+    // selection is outdated against the core, so the upgrade runs the
+    // install step and the `Keep` reports `not_published`.
     if keeps {
         return Some(CaseRow {
             name,
             combo: c,
-            setup: SetupAction::Present,
-            upgrade: UpgradeAction::Current,
+            setup: if c.listed == Unknown {
+                SetupAction::GapNotListed
+            } else {
+                SetupAction::Present
+            },
+            upgrade: if c.listed == Same {
+                UpgradeAction::Current
+            } else {
+                UpgradeAction::NotPublished
+            },
             undo: Undo::None,
         });
     }
@@ -1947,15 +1962,9 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
             Disabled(Faulted) => (SetupAction::HoldAfterRepair, Undo::EnableSelected),
             Disabled(Healthy) => (SetupAction::Hold, Undo::EnableSelected),
         },
-        InstRevoked => {
-            // A revoked listed digest is refused ahead of any hold, unless a
-            // serving selection not older than the listing is kept.
-            if keeps {
-                (SetupAction::Present, Undo::None)
-            } else {
-                (SetupAction::GapRevoked, Undo::None)
-            }
-        }
+        // A revoked listed digest is refused ahead of any hold (a kept
+        // selection returned above).
+        InstRevoked => (SetupAction::GapRevoked, Undo::None),
         InstFaultedEnabled | InstFaultedDisabled => (
             SetupAction::HoldAfterRepair,
             match c.sel {
@@ -1995,17 +2004,11 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
     // faulted, otherwise after the index; a revoked listing fails; the rest
     // installs or reports not_published.
     let upgrade = match c.listed {
-        Unknown => {
-            if keeps {
-                UpgradeAction::Current
-            } else {
-                match c.sel {
-                    Disabled(Healthy) => UpgradeAction::Held,
-                    Sel::None if c.others == Others::SomeHealthy => UpgradeAction::Held,
-                    _ => UpgradeAction::NotPublished,
-                }
-            }
-        }
+        Unknown => match c.sel {
+            Disabled(Healthy) => UpgradeAction::Held,
+            Sel::None if c.others == Others::SomeHealthy => UpgradeAction::Held,
+            _ => UpgradeAction::NotPublished,
+        },
         Same => match c.sel {
             Sel::None => return None,
             Enabled(Healthy) => UpgradeAction::Current,
@@ -2013,35 +2016,23 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
             Enabled(Faulted) => UpgradeAction::Installed,
             Disabled(Faulted | Healthy) => UpgradeAction::Held,
         },
-        InstRevoked => {
-            if keeps {
-                UpgradeAction::Current
-            } else {
-                UpgradeAction::Failed
-            }
-        }
+        InstRevoked => UpgradeAction::Failed,
         InstFaultedEnabled | InstFaultedDisabled => UpgradeAction::Held,
-        Absent | InstDisabled | InstEnabled => {
-            if keeps {
-                UpgradeAction::Current
-            } else {
-                match c.sel {
-                    Disabled(_) => UpgradeAction::Held,
-                    Enabled(_) => match c.listed {
-                        Absent => UpgradeAction::Installed,
-                        InstDisabled | InstEnabled => UpgradeAction::Held,
-                        _ => return None,
-                    },
-                    Sel::None => {
-                        if c.others == Others::None && c.listed == Absent {
-                            UpgradeAction::Installed
-                        } else {
-                            UpgradeAction::Held
-                        }
-                    }
+        Absent | InstDisabled | InstEnabled => match c.sel {
+            Disabled(_) => UpgradeAction::Held,
+            Enabled(_) => match c.listed {
+                Absent => UpgradeAction::Installed,
+                InstDisabled | InstEnabled => UpgradeAction::Held,
+                _ => return None,
+            },
+            Sel::None => {
+                if c.others == Others::None && c.listed == Absent {
+                    UpgradeAction::Installed
+                } else {
+                    UpgradeAction::Held
                 }
             }
-        }
+        },
     };
     // The command a hold names; for an unknown listing only the upgrade
     // holds, with the pre-index command.
@@ -2053,7 +2044,6 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
         },
         _ => undo,
     };
-    let _ = listed_unhealthy_installed;
     Some(CaseRow {
         name,
         combo: c,
@@ -2071,9 +2061,11 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
 // digest (unknown / absent / installed disabled / installed enabled /
 // installed faulted enabled / installed faulted disabled / installed
 // revoked / same as selected) — and the test fails on any combination
-// without a decided row. Every row drives the upgrade step and the plan
-// `pohunek assistant` makes, asserts both actions and, where a hold names a
-// command, runs that command and asserts the assistant ends enabled and
+// without a decided row. Every row drives the upgrade step and the setup plan
+// (`host_setup::assistant_plan`, the plan `pohunek setup` makes) and asserts
+// both actions; rows that are not a kept selection also run the full
+// `pohunek assistant` launch and assert its exit code, and where a hold names
+// a command, the command runs and the assistant must end enabled and
 // selected on a healthy digest. With `CASE_TABLE_MD` set, the table is also
 // written as Markdown for the #2558 comment.
 macro_rules! case_table_shard {
@@ -2184,12 +2176,14 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
                     row.combo.sel,
                     Sel::Enabled(Health::Faulted) | Sel::Disabled(Health::Faulted)
                 ));
+        let listed_version = listed_version_of(row.combo.order);
         let built = build_case(row.combo).await;
         let undo = undo_command(
             row.undo,
             built.sel_digest.as_deref(),
             built.listed_digest.as_deref(),
             built.newest_healthy.as_deref(),
+            listed_version,
         );
         check_upgrade(row, &built, undo.as_deref()).await;
 
@@ -2203,6 +2197,7 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
             built.sel_digest.as_deref(),
             built.listed_digest.as_deref(),
             built.newest_healthy.as_deref(),
+            listed_version,
         );
         check_setup(row, &built, undo.as_deref()).await;
         if let Some(command) = &undo {
@@ -2239,6 +2234,8 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
         }
     }
 }
+
+/// The case table as Markdown for the #2558 comment.
 fn case_table_markdown(rows: &[CaseRow]) -> String {
     use std::fmt::Write as _;
     let sel_md = |sel: Sel| match sel {
@@ -2334,12 +2331,14 @@ fn undo_target<'a>(
     }
 }
 
-/// The exact undo command a hold names for `row`.
+/// The exact undo command a hold names for `row`, installing the listed
+/// version the row's order puts in the index.
 fn undo_command(
     undo: Undo,
     sel: Option<&str>,
     listed: Option<&str>,
     newest: Option<&str>,
+    listed_version: &str,
 ) -> Option<String> {
     let command = match undo {
         Undo::None => return None,
@@ -2356,7 +2355,7 @@ fn undo_command(
             listed.expect("a listed digest")
         ),
         Undo::InstallSelectListed => format!(
-            "pohunek plugin install {ASSISTANT_PACKAGE}@{VERSION} --yes && pohunek plugin select {ASSISTANT_PACKAGE} --digest {}",
+            "pohunek plugin install {ASSISTANT_PACKAGE}@{listed_version} --yes && pohunek plugin select {ASSISTANT_PACKAGE} --digest {}",
             listed.expect("a listed digest")
         ),
         Undo::EnableSelectNewest => format!(
@@ -2370,9 +2369,12 @@ fn undo_command(
 /// The rig state of a case-table combination: the selected entry with its
 /// flags, the listed digest in its state and the other installed versions.
 /// `Order::Older` puts the selection at `OLDER_VERSION` and the others at
-/// `MID_VERSION`, both below the listed `VERSION`; `Order::Newer` puts them
-/// above it. The selected entry is the listed digest when `Same`; an entry
-/// or listed digest that must be revocable is installed through the index.
+/// `MID_VERSION`, both below the listed `VERSION`; `Order::Newer` puts the
+/// listing at `OLDER_VERSION` and the selection at `MID_VERSION`, so the
+/// selection is newer than the listing yet below the core `VERSION` and the
+/// plan still reaches `decide`. The selected entry is the listed digest when
+/// `Same`; an entry or listed digest that must be revocable is installed
+/// through the index.
 struct Built {
     rig: Rig,
     sel_digest: Option<String>,
@@ -2384,8 +2386,18 @@ struct Built {
 /// A version between the older selected one and the listed one.
 const MID_VERSION: &str = "0.0.2";
 
-/// A version above the listed one, for `Order::Newer` fixtures.
-const NEWER_OTHER_VERSION: &str = "98.0.0";
+/// A version between the `Newer` selection and the core, for `Order::Newer`
+/// fixtures.
+const NEWER_OTHER_VERSION: &str = "0.0.3";
+
+/// The version the index lists for a combination: the core `VERSION` when the
+/// selection is older than the listing, `OLDER_VERSION` when it is newer.
+fn listed_version_of(order: Order) -> &'static str {
+    match order {
+        Order::Older => VERSION,
+        Order::Newer => OLDER_VERSION,
+    }
+}
 
 /// Builds the rig state of a combination; see the struct doc above.
 #[allow(
@@ -2397,9 +2409,10 @@ async fn build_case(c: Combo) -> Built {
     use ListState::*;
     use Sel::{Disabled, Enabled};
     let rig = Rig::start().await;
+    let listed_version = listed_version_of(c.order);
     let (sel_version, other_version) = match c.order {
         Order::Older => (OLDER_VERSION, MID_VERSION),
-        Order::Newer => (FUTURE_VERSION, NEWER_OTHER_VERSION),
+        Order::Newer => (MID_VERSION, NEWER_OTHER_VERSION),
     };
     let mut sel_digest = None;
     let mut listed_digest = None;
@@ -2414,7 +2427,13 @@ async fn build_case(c: Combo) -> Built {
                 InstDisabled | InstEnabled | InstFaultedEnabled | InstFaultedDisabled | InstRevoked
             ))
     {
-        seed = Some(rig.install_by_digest(OLDER_VERSION).await);
+        // A version that collides with neither the listed one nor the other
+        // installed ones (for `Newer` both sit at or below `MID_VERSION`).
+        let seed_version = match c.order {
+            Order::Older => OLDER_VERSION,
+            Order::Newer => MID_VERSION,
+        };
+        seed = Some(rig.install_by_digest(seed_version).await);
     }
     // The selected entry. A revoked selection must be official, and a
     // newer-than-listed selection must be launchable (a `present` run starts
@@ -2445,11 +2464,11 @@ async fn build_case(c: Combo) -> Built {
         match c.listed {
             Unknown => {}
             Absent => {
-                let archive = rig.publish(VERSION);
+                let archive = rig.publish(listed_version);
                 listed_digest = Some(archive.digest.as_str().to_owned());
             }
             InstDisabled | InstEnabled | InstFaultedEnabled | InstFaultedDisabled => {
-                let archive = rig.publish(VERSION);
+                let archive = rig.publish(listed_version);
                 listed_digest = Some(archive.digest.as_str().to_owned());
                 match c.listed {
                     InstDisabled => rig.install_archive_disabled(&archive).await,
@@ -2466,9 +2485,9 @@ async fn build_case(c: Combo) -> Built {
                 }
             }
             InstRevoked => {
-                let archive = rig.publish(VERSION);
+                let archive = rig.publish(listed_version);
                 listed_digest = Some(archive.digest.as_str().to_owned());
-                rig.install_listed_via_index(VERSION).await;
+                rig.install_listed_via_index(listed_version).await;
             }
             Same => unreachable!(),
         }
@@ -2587,10 +2606,42 @@ async fn check_upgrade(row: &CaseRow, built: &Built, undo: Option<&str>) {
     }
 }
 
-/// Asserts the setup leg of a case-table row.
+/// Asserts the setup leg of a case-table row: first the plan `pohunek setup`
+/// makes, driven directly, then — unless the row is a kept selection, where
+/// the launch runs from the serving selection and the plan is the action —
+/// the full `pohunek assistant` run with its exit code.
 async fn check_setup(row: &CaseRow, built: &Built, undo: Option<&str>) {
-    let (code, setup, stderr) = built.rig.setup();
+    use pohunek_cli::host_setup::AssistantStep;
     let name = &row.name;
+    let step = built.rig.plan_step().await;
+    let plan_matches = match row.setup {
+        SetupAction::Install | SetupAction::HoldAfterRepair => {
+            matches!(step, AssistantStep::Install { .. })
+        }
+        SetupAction::Present => matches!(step, AssistantStep::Present { .. }),
+        SetupAction::Hold => matches!(step, AssistantStep::Hold { .. }),
+        SetupAction::GapRevoked | SetupAction::GapNotListed => {
+            matches!(step, AssistantStep::Gap { .. })
+        }
+    };
+    assert!(
+        plan_matches,
+        "{name}: the setup plan is {step:?}, not the row's setup action"
+    );
+    // A kept selection: the plan above is the setup action; the selection
+    // stays as it was.
+    let keeps = matches!(row.combo.sel, Sel::Enabled(Health::Healthy))
+        && (row.combo.listed == ListState::Same || row.combo.order == Order::Newer);
+    if keeps {
+        let selected = built.rig.selected().await.expect("a selection");
+        assert_eq!(
+            selected.digest,
+            built.sel_digest.as_deref().expect("a selection"),
+            "{name}: the kept selection is unchanged"
+        );
+        return;
+    }
+    let (code, setup, stderr) = built.rig.setup();
     match row.setup {
         SetupAction::Install => {
             assert_eq!(code, 0, "{name}: {setup} / {stderr}");
