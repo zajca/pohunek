@@ -52,6 +52,18 @@ const DETACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 2 >/
      printf 'ASKED:\\033[c\\033[5n\\033[6n'; printf 'QDUMP:'; \
      head -c 17 | od -An -v -tx1 | tr -d ' \\n'; printf ':END\\n'; cat";
 
+/// Reads until the gate byte (`g`, 0x67) arrives, discarding what precedes it,
+/// then swallows the carriage return that follows it.
+///
+/// A reply the worker wrote after the previous cycle's dump can still be
+/// queued here: a gate read of a fixed byte count would consume that reply
+/// instead and leave the real gate byte to be dumped, so an attempt would see
+/// another attempt's bytes.
+fn role_gate() -> &'static str {
+    "while :; do b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+     [ \"$b\" = \"67\" ] && break; done; head -c 1 >/dev/null; "
+}
+
 /// One query cycle of the role scenarios.
 ///
 /// The gate is always `session.input`, which reaches the PTY whatever the
@@ -61,12 +73,13 @@ const DETACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 2 >/
 /// before the sentinel because the program asked before it started dumping.
 fn role_cycle(number: usize) -> String {
     format!(
-        "printf 'READY{number}'; head -c 2 >/dev/null; \
+        "printf 'READY{number}'; {gate}\
          printf 'ASKED{number}:\\033[6n'; \
          printf 'LDUMP{number}:'; dump=''; while :; do \
          b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
          [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
-         printf '%s:LEND{number}\\n' \"$dump\"; head -c 1 >/dev/null; "
+         printf '%s:LEND{number}\\n' \"$dump\"; head -c 1 >/dev/null; ",
+        gate = role_gate()
     )
 }
 
@@ -78,14 +91,16 @@ fn role_cycle(number: usize) -> String {
 /// reach the worker; it cannot make a wrong rule right, because a wrong rule
 /// leaves every attempt's dump empty.
 fn role_cycle_attempts() -> String {
-    "n=2; while :; do \
-     printf 'READY%s' \"$n\"; head -c 2 >/dev/null; \
-     printf 'ASKED%s:\\033[6n' \"$n\"; \
-     printf 'LDUMP%s:' \"$n\"; dump=''; while :; do \
-     b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
-     [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
-     printf '%s:LEND%s\\n' \"$dump\" \"$n\"; head -c 1 >/dev/null; n=$((n+1)); done"
-        .to_owned()
+    format!(
+        "n=2; while :; do \
+         printf 'READY%s' \"$n\"; {gate}\
+         printf 'ASKED%s:\\033[6n' \"$n\"; \
+         printf 'LDUMP%s:' \"$n\"; dump=''; while :; do \
+         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
+         printf '%s:LEND%s\\n' \"$dump\" \"$n\"; head -c 1 >/dev/null; n=$((n+1)); done",
+        gate = role_gate()
+    )
 }
 
 /// The three replies the worker writes while detached, as hex: DA1
@@ -435,8 +450,10 @@ async fn a_midstream_role_flip_reaches_the_worker() {
     })
     .await;
     assert!(
-        demoted.starts_with("1b5b"),
-        "the worker answers once the stream is a viewer: {demoted:?}"
+        demoted.starts_with("1b5b")
+            && demoted.ends_with("52")
+            && demoted.matches("1b5b").count() == 1,
+        "the worker answers this attempt with one CPR: {demoted:?}"
     );
 
     stop_session(&mut control, &created.id).await;
