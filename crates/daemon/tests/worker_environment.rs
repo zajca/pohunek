@@ -1216,7 +1216,9 @@ async fn worker_socket_rejects_a_protocol_range_above_its_window() {
 }
 
 /// A daemon that only speaks protocol 7, the version that left the window, is
-/// refused: the window is the previous and the current version.
+/// refused: the window starts at the previous shipped release's maximum
+/// (`PREVIOUS_VERSION`, 8) so its 7..=8 workers stay adoptable, and 7 falls
+/// below it.
 #[tokio::test]
 async fn worker_socket_rejects_a_daemon_that_only_speaks_protocol_seven() {
     let dropped = Version::new(7).expect("version seven is nonzero");

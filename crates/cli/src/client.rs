@@ -248,6 +248,18 @@ impl Client {
             .map_err(map_client_error)
     }
 
+    /// Search the retained output rings of the selected sessions, refusing
+    /// before sending when the daemon does not advertise `session.search`.
+    pub(crate) async fn session_search(
+        &mut self,
+        params: protocol::SessionSearchParams,
+    ) -> Result<protocol::SessionSearchResult, CliError> {
+        self.inner
+            .session_search(params)
+            .await
+            .map_err(map_client_error)
+    }
+
     /// Remove a session together with its descendants, refusing before
     /// sending when the daemon does not advertise `session.remove_tree`.
     pub(crate) async fn session_remove_tree(

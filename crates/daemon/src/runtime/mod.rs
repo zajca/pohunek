@@ -13,11 +13,11 @@ mod launcher;
 pub mod lifecycle;
 pub mod manager_path;
 
-pub(crate) use client::WriteReservation;
 pub use client::{
     DataStream, DimensionUpdate, ExchangeDeadlines, ExchangeOrder, ExchangePhase, SentAt,
     StopWaits, Worker, WorkerError,
 };
+pub(crate) use client::{SearchedOutput, WriteReservation};
 pub use environment::{EnvironmentSource, LaunchEnvironment};
 #[cfg(test)]
 pub use launcher::InProcessWorkerLauncher;

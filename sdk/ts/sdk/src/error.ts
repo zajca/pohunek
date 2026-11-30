@@ -54,6 +54,7 @@ export const ClientErrorCode = {
   SessionListTreeFiltersUnsupported: "session_list_tree_filters_unsupported",
   SessionRetentionSelectorUnsupported: "session_retention_selector_unsupported",
   SessionRemoveTreeUnsupported: "session_remove_tree_unsupported",
+  SessionSearchUnsupported: "session_search_unsupported",
   CommandUnsupported: "command_unsupported",
   PackageInstallCommandsUnsupported: "package_install_commands_unsupported",
 } as const;
@@ -87,6 +88,7 @@ export type ClientErrorKind =
   | "sessionListTreeFiltersUnsupported"
   | "sessionRetentionSelectorUnsupported"
   | "sessionRemoveTreeUnsupported"
+  | "sessionSearchUnsupported"
   | "commandUnsupported"
   | "packageInstallCommandsUnsupported";
 
@@ -486,6 +488,25 @@ export class ClientError extends Error {
       protocolError(
         ClientErrorClass.Daemon,
         ClientErrorCode.SessionRemoveTreeUnsupported,
+        msg,
+        "upgrade the daemon, then retry",
+      ),
+    );
+  }
+
+  /**
+   * The daemon does not advertise `session_search_supported`, so it would
+   * answer `method_not_found`; the client refuses to send the search.
+   */
+  public static sessionSearchUnsupported(host: string | undefined): ClientError {
+    const target = daemonTarget(host);
+    const msg = `${target} predates session.search; nothing was sent`;
+    return new ClientError(
+      "sessionSearchUnsupported",
+      msg,
+      protocolError(
+        ClientErrorClass.Daemon,
+        ClientErrorCode.SessionSearchUnsupported,
         msg,
         "upgrade the daemon, then retry",
       ),

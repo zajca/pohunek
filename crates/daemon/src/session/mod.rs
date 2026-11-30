@@ -173,6 +173,7 @@ mod profile_secret_env_tests;
 mod profile_use;
 mod read;
 mod reconcile;
+mod search;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use reconcile::worker_import_probe;
 mod rejected_lines;

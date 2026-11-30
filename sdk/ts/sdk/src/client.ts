@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SESSION_SEARCH_TIMEOUT_MS,
   MAX_SESSION_WAIT_MS,
   MAX_SESSION_WAIT_TURN_MS,
   MAX_WORKER_INSTANCE_ID_BYTES,
@@ -23,6 +24,8 @@ import {
   type SessionNewParams,
   type SessionScreenParams,
   type SessionScreenResult,
+  type SessionSearchParams,
+  type SessionSearchResult,
   type StateSource,
   type SessionWaitParams,
   type SessionWaitResult,
@@ -314,6 +317,19 @@ export class Client {
     return this.call("session.screen", params);
   }
 
+  /**
+   * Searches the retained output rings of the selected sessions with a bounded
+   * regex. Each hit carries the session target, the match cursor and the
+   * containing line's offsets, so a caller can jump to the cursor with
+   * `session.output`. A dedicated connection carries the call with a budget of
+   * the requested or default deadline plus headroom.
+   */
+  public async sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult> {
+    const budget =
+      (params.timeout_ms ?? DEFAULT_SESSION_SEARCH_TIMEOUT_MS) + DEDICATED_REQUEST_HEADROOM_MS;
+    return this.callDedicated("session.search", params, budget);
+  }
+
   public async sessionOutput(params: SessionOutputParams): Promise<SessionOutputResult> {
     if (params.wait_ms !== undefined) {
       return this.callDedicated("session.output", params, params.wait_ms);
@@ -509,6 +525,14 @@ export class Client {
       await this.requireCapability(connection, {
         flag: "session_remove_tree_supported",
         unsupported: (host) => ClientError.sessionRemoveTreeUnsupported(host),
+      });
+    }
+    // A daemon that predates `session.search` answers `method_not_found`; the
+    // client refuses to send without the advertised flag.
+    if (request.method === "session.search") {
+      await this.requireCapability(connection, {
+        flag: "session_search_supported",
+        unsupported: (host) => ClientError.sessionSearchUnsupported(host),
       });
     }
     if (request.method === "session.retention.sweep" && carriesRetentionSelector(request.params)) {
@@ -812,6 +836,7 @@ export class Client {
       | "session.remove_tree"
       | "session.input"
       | "session.output"
+      | "session.search"
       | "session.wait"
       | "session.wait_turn",
   >(

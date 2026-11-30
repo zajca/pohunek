@@ -1644,6 +1644,8 @@ impl SessionRegistry {
                             FrameKind::Open { .. }
                             | FrameKind::AttachReady { .. }
                             | FrameKind::ObservationStart { .. }
+                            | FrameKind::SearchHit { .. }
+                            | FrameKind::SearchResult { .. }
                             | FrameKind::Input { .. } => {
                                 warn!("worker detector received an invalid server frame");
                                 break;

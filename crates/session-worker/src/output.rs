@@ -5,14 +5,19 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
+use pohunek_worker_protocol::OutputSearchHit;
 use tokio::sync::Notify;
 
 use pohunek_terminal::{
     cursor_reply, CompletedQuery, ProbeGuard, ProbeSpan, Query, ScreenLink, TerminalSnapshot,
     TerminalTracker, ATTRIBUTES_REPLY, STATUS_REPLY,
 };
-use pohunek_worker_protocol::MAX_DATA_PAYLOAD_BYTES;
+use pohunek_worker_protocol::{
+    MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES, OUTPUT_SEARCH_PATTERN_BYTES,
+    OUTPUT_SEARCH_REGEX_SIZE_LIMIT,
+};
 
 use crate::query::{AttachedStreams, QueryReplies};
 
@@ -25,6 +30,9 @@ pub enum RingError {
         /// Invalid field name.
         field: &'static str,
     },
+    /// A search pattern does not compile within the size limit.
+    #[error("search pattern failed to compile: {0}")]
+    BadPattern(String),
     /// The runtime's byte offset would overflow.
     #[error("runtime output offset overflowed")]
     OffsetOverflow,
@@ -95,6 +103,100 @@ pub struct ObservationPage {
     pub has_more: bool,
     /// Whether the output source has reached EOF.
     pub exited: bool,
+}
+
+/// Outcome of one bounded retained-output search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingSearch {
+    /// Matches in offset order, at most the requested hit cap.
+    pub hits: Vec<OutputSearchHit>,
+    /// First retained byte offset the scan covered.
+    pub history_start_offset: u64,
+    /// Offset immediately after the scanned retained bytes.
+    pub end_offset: u64,
+    /// Whether every retained byte was scanned and every found match kept.
+    pub complete: bool,
+    /// Whether the deadline ended the scan before the retained end.
+    pub deadline_hit: bool,
+}
+
+/// Bytes before the match kept in a search excerpt when the line is longer.
+///
+/// Keeps the match visible with a little left-hand context; the full line is
+/// recoverable through `line_start`.
+const SEARCH_EXCERPT_BEFORE_BYTES: usize = 64;
+
+/// Builds one hit: absolute offsets of the match and its containing line, and
+/// a bounded lossy UTF-8 excerpt of that line around the match.
+///
+/// The excerpt is at most [`OUTPUT_SEARCH_EXCERPT_BYTES`] bytes and both of its
+/// edges lie on a UTF-8 character boundary of the retained bytes, so a window
+/// that starts or ends beside a match in a multi-byte line never decodes a
+/// partial codepoint into U+FFFD.
+fn build_search_hit(bytes: &[u8], base: u64, match_start: u64) -> OutputSearchHit {
+    let relative_start =
+        usize::try_from(match_start - base).expect("match position within the snapshot buffer");
+    let line_start = bytes[..relative_start]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |position| position + 1);
+    let line_end = bytes[relative_start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |position| relative_start + position + 1);
+    // Window starts at the line when it begins near the match, else shortly
+    // before the match, and never exceeds the line or the excerpt cap.
+    let mut excerpt_start =
+        line_start.max(relative_start.saturating_sub(SEARCH_EXCERPT_BEFORE_BYTES));
+    // Clip the window start forward to a character boundary: starting inside a
+    // codepoint would decode its tail as U+FFFD and lose the first real
+    // character of the excerpt. The match itself is never passed, because a
+    // byte-regex match may begin inside an invalid sequence.
+    while excerpt_start < relative_start
+        && excerpt_start < bytes.len()
+        && (bytes[excerpt_start] & 0xC0) == 0x80
+    {
+        excerpt_start += 1;
+    }
+    let mut excerpt_end = line_end
+        .min(excerpt_start + OUTPUT_SEARCH_EXCERPT_BYTES)
+        .max(excerpt_start);
+    // Clip the window back to a UTF-8 character boundary, so the lossy decode
+    // below never splits a multi-byte codepoint into a U+FFFD replacement. A
+    // genuinely invalid byte inside the window still decodes lossily.
+    while excerpt_end > excerpt_start
+        && excerpt_end < bytes.len()
+        && (bytes[excerpt_end] & 0xC0) == 0x80
+    {
+        excerpt_end -= 1;
+    }
+    let mut excerpt_bytes = &bytes[excerpt_start..excerpt_end];
+    while let Some(last) = excerpt_bytes.last() {
+        if *last == b'\n' || *last == b'\r' {
+            excerpt_bytes = &excerpt_bytes[..excerpt_bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let decoded = String::from_utf8_lossy(excerpt_bytes);
+    // Lossy decoding replaces one invalid byte with a three-byte U+FFFD, so a
+    // window of at most the cap can still decode past it; clip the decoded
+    // text on a character boundary to keep the documented byte bound.
+    let excerpt = if decoded.len() > OUTPUT_SEARCH_EXCERPT_BYTES {
+        let mut end = OUTPUT_SEARCH_EXCERPT_BYTES;
+        while !decoded.is_char_boundary(end) {
+            end -= 1;
+        }
+        decoded[..end].to_owned()
+    } else {
+        decoded.into_owned()
+    };
+    OutputSearchHit {
+        offset: match_start,
+        line_start: base + line_start as u64,
+        line_end: base + line_end as u64,
+        excerpt,
+    }
 }
 
 /// Event delivered to one bounded subscriber.
@@ -461,6 +563,92 @@ impl OutputHub {
             () = &mut notified => {}
             () = cancellation.cancelled() => {}
         }
+    }
+
+    /// Runs one bounded regex search over a snapshot of the retained ring.
+    ///
+    /// The snapshot copies the retained bytes under the ring lock (one
+    /// transient allocation bounded by the ring's own history budget); the
+    /// scan and excerpt building then run
+    /// without the lock, so a concurrent PTY push is never blocked by the
+    /// scan. The scan is one linear pass over the whole snapshot, so a match
+    /// of any length the snapshot holds is reported whole. Matches are
+    /// reported in offset order, capped at `max_hits`; the deadline, checked
+    /// between matches, ends the scan with [`RingSearch::complete`] false —
+    /// a stretch of the snapshot that produces no match cannot be
+    /// interrupted, so the scan may run one pass past the deadline at most.
+    /// Retained bytes are opaque PTY bytes, so the pattern is compiled as a
+    /// byte regex and excerpts decode lossily.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RingError::BadPattern`] when `pattern` does not compile, and
+    /// [`RingError::InvalidLimit`] for a zero hit cap.
+    pub fn search(
+        &self,
+        pattern: &str,
+        max_hits: usize,
+        deadline: Instant,
+    ) -> Result<RingSearch, RingError> {
+        if pattern.len() > OUTPUT_SEARCH_PATTERN_BYTES {
+            return Err(RingError::InvalidLimit { field: "pattern" });
+        }
+        if max_hits == 0 {
+            return Err(RingError::InvalidLimit { field: "max_hits" });
+        }
+        let regex = regex::bytes::RegexBuilder::new(pattern)
+            .size_limit(OUTPUT_SEARCH_REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|error| RingError::BadPattern(error.to_string()))?;
+        // One memcpy at most as large as the ring's history budget. Held only
+        // for the copy, never for the scan.
+        let (start, end, bytes) = {
+            let state = lock(&self.inner);
+            (
+                state.ring.start_offset,
+                state.ring.next_offset,
+                state.ring.bytes.iter().copied().collect::<Vec<u8>>(),
+            )
+        };
+        let mut hits = Vec::new();
+        let mut complete = true;
+        let mut deadline_hit = false;
+        if !bytes.is_empty() {
+            // One linear pass over the whole snapshot: a match of any length
+            // the snapshot holds is reported whole, never cut at a window
+            // boundary. The deadline is checked between matches; a stretch
+            // that produces no match runs to the snapshot's end in one pass.
+            for matched in regex.find_iter(&bytes) {
+                if Instant::now() >= deadline {
+                    // The deadline ended the scan before the snapshot was
+                    // fully covered; matches past this point are unknown.
+                    complete = false;
+                    deadline_hit = true;
+                    break;
+                }
+                if matched.start() == matched.end() {
+                    // A zero-length match carries no cursor to jump to.
+                    continue;
+                }
+                let hit = build_search_hit(
+                    &bytes,
+                    start,
+                    (matched.start() as u64).saturating_add(start),
+                );
+                hits.push(hit);
+                if hits.len() >= max_hits {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        Ok(RingSearch {
+            hits,
+            history_start_offset: start,
+            end_offset: end,
+            complete,
+            deadline_hit,
+        })
     }
 
     /// Resizes the terminal model after a successful PTY resize.
@@ -1037,7 +1225,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::{OutputCompletion, OutputEvent, OutputHub, OutputSnapshot, RingError};
     use pohunek_terminal::TerminalSnapshot;
-    use pohunek_worker_protocol::MAX_DATA_PAYLOAD_BYTES;
+    use pohunek_worker_protocol::{MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -1080,6 +1268,46 @@ mod tests {
             OutputSnapshot::Replay { chunk, watermark: 6 }
                 if chunk.offset == 2 && &*chunk.bytes == b"cdef"
         ));
+    }
+
+    #[test]
+    fn search_excerpt_starts_on_a_character_boundary_within_its_byte_cap() {
+        // A needle between two runs of 100 box-drawing characters (U+2500,
+        // three bytes each). The 64-byte left margin lands inside a codepoint,
+        // so the window start moves forward to the next character boundary:
+        // the excerpt keeps the needle, stays valid UTF-8 and stays inside the
+        // excerpt cap.
+        let mut bytes = "\u{2500}".repeat(100).into_bytes();
+        bytes.extend_from_slice(b"needle");
+        bytes.extend_from_slice("\u{2500}".repeat(100).as_bytes());
+        bytes.push(b'\n');
+        let hub = OutputHub::new(4096, 64, 2, 10).expect("hub");
+        hub.push(&bytes).expect("push");
+
+        let searched = hub
+            .search(
+                "needle",
+                4,
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .expect("search");
+        assert_eq!(searched.hits.len(), 1);
+        let excerpt = &searched.hits[0].excerpt;
+        assert!(excerpt.contains("needle"), "{excerpt:?}");
+        assert!(
+            excerpt.len() <= OUTPUT_SEARCH_EXCERPT_BYTES,
+            "the excerpt stays inside its byte cap: {} bytes",
+            excerpt.len()
+        );
+        assert!(
+            !excerpt.contains('\u{FFFD}'),
+            "both edges sit on a character boundary: {excerpt:?}"
+        );
+        assert_eq!(
+            excerpt.chars().next(),
+            Some('\u{2500}'),
+            "the excerpt starts on the first complete character of its window"
+        );
     }
 
     #[test]

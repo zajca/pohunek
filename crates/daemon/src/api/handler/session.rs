@@ -12,7 +12,7 @@ use protocol::{
     SessionReleaseAgentParams, SessionRemoveTreeParams, SessionRenameParams,
     SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
     SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
+    SessionSearchParams, SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
 };
 
 use super::audit;
@@ -459,6 +459,20 @@ pub(super) async fn handle_session_output(
         Err(err) => return error_value(request, err),
     };
     match sessions.output(&params).await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+pub(super) async fn handle_session_search(
+    request: &Request,
+    sessions: &SessionRegistry,
+) -> Response {
+    let params = match parse_params::<SessionSearchParams>(request) {
+        Ok(params) => params,
+        Err(err) => return error_value(request, err),
+    };
+    match sessions.search(&params).await {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

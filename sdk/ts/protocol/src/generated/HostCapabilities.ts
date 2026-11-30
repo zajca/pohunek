@@ -54,6 +54,15 @@ export type HostCapabilities = {
    */
   session_wait_supported: boolean;
   /**
+   * Whether the daemon serves `session.search` over the retained output
+   * rings.
+   *
+   * A daemon that predates the method omits the field, which decodes as
+   * `false`; it answers `method_not_found` for the method. `false` is
+   * likewise omitted on the wire.
+   */
+  session_search_supported?: boolean;
+  /**
    * Whether the daemon serves `session.wait_turn` turn-event waits.
    *
    * A daemon that predates the method omits the field, which decodes as

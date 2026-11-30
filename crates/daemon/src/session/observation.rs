@@ -777,6 +777,7 @@ fn wait_result(reason: SessionWaitReason, snapshot: WaitSnapshot) -> SessionWait
 pub(crate) fn observation_worker_error(error: WorkerError) -> ProtocolError {
     match error {
         WorkerError::ObservationUnsupported { .. }
+        | WorkerError::SearchUnsupported { .. }
         | WorkerError::Rejected {
             code: pohunek_worker_protocol::ControlCode::WorkerFeatureUnavailable,
             ..

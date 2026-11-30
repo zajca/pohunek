@@ -1446,6 +1446,32 @@ enum SessionAction {
         json: bool,
     },
 
+    /// Search the retained output rings of live sessions.
+    Search {
+        /// Regex pattern applied to each selected session's retained output.
+        pattern: String,
+        /// Session targets to search: `session-id` or `host/session-id`.
+        /// Without any, the target daemon searches every live session.
+        #[arg(long = "session", value_name = "TARGET", conflicts_with = "all_hosts")]
+        sessions: Vec<Target>,
+        /// Overall hit cap across the search.
+        #[arg(long, value_parser = commands::session::parse_search_hit_cap)]
+        max_hits: Option<u32>,
+        /// Per-session hit cap.
+        #[arg(long, value_parser = commands::session::parse_search_hit_cap)]
+        max_hits_per_session: Option<u32>,
+        /// Bounded search deadline in milliseconds.
+        #[arg(long, value_parser = commands::session::parse_search_timeout_ms)]
+        timeout_ms: Option<u32>,
+        /// Search the sessions of every host the CLI can reach, one daemon at
+        /// a time. Conflicts with `--session` and with `--host`.
+        #[arg(long)]
+        all_hosts: bool,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Wait for the next turn event of sessions, or for one bounded session change.
     ///
     /// Turn mode, the default (also with no flags at all): waits until one of
@@ -1709,6 +1735,18 @@ impl Commands {
     }
 }
 
+impl SessionAction {
+    /// Whether the command targets every reachable daemon instead of one.
+    fn uses_all_hosts(&self) -> bool {
+        match self {
+            SessionAction::List { all_hosts, .. } | SessionAction::Search { all_hosts, .. } => {
+                *all_hosts
+            }
+            _ => false,
+        }
+    }
+}
+
 impl ProjectAction {
     fn wants_json(&self) -> bool {
         match self {
@@ -1773,13 +1811,6 @@ impl NotificationsAction {
 }
 
 impl SessionAction {
-    fn uses_all_hosts(&self) -> bool {
-        match self {
-            SessionAction::List { all_hosts, .. } => *all_hosts,
-            _ => false,
-        }
-    }
-
     fn wants_json(&self) -> bool {
         match self {
             SessionAction::New { json, .. }
@@ -1792,6 +1823,7 @@ impl SessionAction {
             | SessionAction::Detection { json, .. }
             | SessionAction::Read { json, .. }
             | SessionAction::Output { json, .. }
+            | SessionAction::Search { json, .. }
             | SessionAction::Wait { json, .. }
             | SessionAction::Resume { json, .. }
             | SessionAction::Resize { json, .. }
@@ -2191,6 +2223,30 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             max_bytes,
                             wait_ms,
                         },
+                        json,
+                    )
+                    .await?;
+                }
+                SessionAction::Search {
+                    pattern,
+                    sessions,
+                    max_hits,
+                    max_hits_per_session,
+                    timeout_ms,
+                    all_hosts,
+                    json,
+                } => {
+                    commands::session::run_search(
+                        &global_host,
+                        &paths,
+                        &pattern,
+                        sessions,
+                        commands::session::SearchArgs {
+                            max_hits,
+                            max_hits_per_session,
+                            timeout_ms,
+                        },
+                        all_hosts,
                         json,
                     )
                     .await?;
@@ -2935,6 +2991,10 @@ fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&
         | SessionAction::Adopt { target, .. }
         | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
         SessionAction::Wait { target, .. } if !target.is_empty() => target
+            .iter()
+            .map(|target| target_host(target, global))
+            .collect(),
+        SessionAction::Search { sessions, .. } if !sessions.is_empty() => sessions
             .iter()
             .map(|target| target_host(target, global))
             .collect(),

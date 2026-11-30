@@ -33,6 +33,8 @@ pohunek-worker-protocol = { path = "../worker-protocol" }
 libc = { workspace = true }
 nix = { version = "0.29", features = ["process", "signal", "socket", "user"] }
 portable-pty = { workspace = true }
+# Bounded search over the retained output ring.
+regex = { workspace = true }
 rustix = { version = "1", features = ["event", "fs", "process", "termios", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

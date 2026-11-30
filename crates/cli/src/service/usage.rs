@@ -638,6 +638,8 @@ pub(crate) mod tests {
             pid,
             start_identity.to_owned(),
             "boot".to_owned(),
+            // The previous shipped release's worker protocol window
+            // (7..=8); the head daemon's window must still overlap it.
             (7, 8),
             "2026-09-24T00:00:00Z".to_owned(),
         );

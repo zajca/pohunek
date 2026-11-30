@@ -28,6 +28,10 @@ bounded current-screen text. Current workers safely report `source_used:
 "visible"` for recent, unwrapped, and detection requests because they do not
 expose scrollback or soft-wrap metadata; `alternate_screen` remains truthful.
 `pohunek session output <target> --json` for a bounded newest retained tail,
+`pohunek session search <regex> --json` for a bounded, capped regex search
+across the retained rings of one, several, or every live session on a host
+(each hit carries the match cursor to jump to with `session output`; an
+`--all-hosts` run walks every reachable daemon),
 and `pohunek session wait <target> --state ... --timeout-ms <1..8000> --json`
 (any legacy predicate flag selects this mode) for one bounded
 state/activity/terminal/output change of one session. Continue output with the exact
