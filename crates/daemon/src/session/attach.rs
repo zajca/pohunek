@@ -58,6 +58,10 @@ pub(super) struct OwnershipState {
     /// The owner a `take` displaced, kept so a take whose token never redeems
     /// restores it instead of silently demoting a still-connected owner.
     displaced_owner: Option<DisplacedOwner>,
+    /// Registration order of the next recorded client. The promotion after a
+    /// lapsed grace picks the lowest one, so "oldest" is the connection order
+    /// and never depends on the wall clock's resolution.
+    next_client_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +82,9 @@ struct DisplacedOwner {
 struct ClientRecord {
     client_label: Option<String>,
     since_ms: u64,
+    /// Registration order of this client within its session, from
+    /// [`OwnershipState::next_client_seq`].
+    connected_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -395,11 +402,14 @@ impl SessionRegistry {
         // minted-but-never-redeemed token must not show up in `session.inspect`.
         let mut map = self.lock_ownership();
         let state = map.entry(pending.session_id.clone()).or_default();
+        let connected_seq = state.next_client_seq;
+        state.next_client_seq = state.next_client_seq.saturating_add(1);
         state.clients.insert(
             stream_id.to_owned(),
             ClientRecord {
                 client_label: pending.client_label.clone(),
                 since_ms: now_ms(),
+                connected_seq,
             },
         );
         drop(map);
@@ -782,9 +792,9 @@ fn prune_attach_failures(
 
 /// Clear an owner whose grace period after disconnect has passed.
 ///
-/// When the grace lapses while other clients are connected, the oldest
-/// connected one is promoted to owner, so the session never sits ownerless
-/// while a viewer is attached.
+/// When the grace lapses while other clients are connected, the
+/// first-registered connected one is promoted to owner, so the session never
+/// sits ownerless while a viewer is attached.
 fn expire_lapsed_owner(
     state: &mut OwnershipState,
     now: tokio::time::Instant,
@@ -799,11 +809,11 @@ fn expire_lapsed_owner(
         state.owner_gone_at = None;
         state.displaced_owner = None;
         // Every entry in `clients` belongs to a redeemed, still-connected
-        // stream; promote the oldest of them.
+        // stream; promote the first-registered (oldest connected) one.
         if let Some((stream_id, record)) = state
             .clients
             .iter()
-            .min_by_key(|(_, record)| record.since_ms)
+            .min_by_key(|(_, record)| record.connected_seq)
             .map(|(stream_id, record)| (stream_id.clone(), record.clone()))
         {
             state.owner = Some(AttachOwner {

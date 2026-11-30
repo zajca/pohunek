@@ -4984,9 +4984,11 @@ mod tests {
                     .write_all(&output)
                     .await
                     .expect("send output frame");
-                // Give the read loop a beat to consume the frame, then confirm
-                // the bytes wait in the modal's pending output, not on the tty.
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // The read loop shares this runtime: once it parks after the
+                // frame, every applied byte is either in the modal's buffer or
+                // on the tty, so a scheduler-quiescence barrier replaces a
+                // wall-clock wait.
+                settle().await;
                 assert!(
                     !probe
                         .taken()

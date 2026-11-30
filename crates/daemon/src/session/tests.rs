@@ -7647,10 +7647,10 @@ async fn attach_owner_grace_reserves_then_lapses() {
 /// (#2533 O7, review finding 5)
 #[tokio::test]
 async fn attach_returning_owner_reclaims_within_grace_via_stable_label() {
+    // The default grace outlives this whole test, so the reservation stays in
+    // effect and the re-claim below happens inside the window.
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        // timing-allowed: #2533 the reservation window is the behaviour being proven
-        attach_owner_grace: Duration::from_secs(60),
         ..SessionRegistryConfig::default()
     });
     let created = registry.create(params()).await.expect("create session");
@@ -7707,10 +7707,11 @@ async fn attach_returning_owner_reclaims_within_grace_via_stable_label() {
 /// finding 5)
 #[tokio::test]
 async fn attach_grace_lapse_promotes_the_oldest_connected_viewer() {
+    // A zero grace lapses the owner on the next ownership read, so the test
+    // needs no wait for the window to pass.
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        // timing-allowed: #2533 the promotion window is the behaviour being proven
-        attach_owner_grace: Duration::from_millis(50),
+        attach_owner_grace: Duration::ZERO,
         ..SessionRegistryConfig::default()
     });
     let created = registry.create(params()).await.expect("create session");
@@ -7730,8 +7731,6 @@ async fn attach_grace_lapse_promotes_the_oldest_connected_viewer() {
         .redeem_attach(&viewer_one.stream_id)
         .await
         .expect("redeem first viewer");
-    // Keep the two viewers' since_ms apart so the oldest is deterministic.
-    tokio::time::sleep(Duration::from_millis(5)).await;
     let viewer_two = registry
         .attach(&attach_params(&created.id))
         .await
@@ -7743,8 +7742,8 @@ async fn attach_grace_lapse_promotes_the_oldest_connected_viewer() {
     registry
         .finish_attach(&redeemed_owner.stream_id, None)
         .await;
-    // Let the grace lapse in real time, then read the ownership.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // The first ownership read lapses the zero grace and promotes the
+    // first-registered connected viewer, whatever the wall clock read.
     assert!(
         registry.is_attach_owner(&created.id, &redeemed_one.stream_id),
         "the oldest connected viewer is promoted when the grace lapses"

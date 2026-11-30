@@ -22,6 +22,7 @@ use pohunek_daemon::session::{
 };
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::process_env::ProcessEnv;
+use pohunek_test_support::wait::HANG_GUARD;
 use pohunek_test_support::worker_binary;
 use pohunek_worker_protocol::{
     read_frame, write_frame, DataFrame, FrameHeader, FrameKind, WriteId,
@@ -39,6 +40,10 @@ const BEFORE_MARK: &[u8] = b"BEFORE-MARK";
 
 /// Marker printed while only the restarted daemon is serving.
 const AFTER_MARK: &[u8] = b"AFTER-RESTART-MARK";
+
+/// Bound on one worker frame arriving: an incidental wait, so it derives from
+/// the shared hang guard instead of racing the host with a test-local budget.
+const FRAME_TIMEOUT: Duration = HANG_GUARD;
 
 /// One worker data frame the test observed, reduced to what the assertions
 /// need: the offset of a replay or live-output frame, whether the frame was a
@@ -177,7 +182,7 @@ async fn send_input(data: &mut DataStream, bytes: &[u8]) {
 async fn read_until_marker(data: &mut DataStream, marker: &[u8]) -> Vec<Seen> {
     let mut seen = Vec::new();
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(60), read_frame(&mut data.stream))
+        let frame = tokio::time::timeout(FRAME_TIMEOUT, read_frame(&mut data.stream))
             .await
             .expect("a frame arrives before the timeout")
             .expect("the frame decodes")
