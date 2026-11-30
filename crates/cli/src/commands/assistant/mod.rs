@@ -267,7 +267,8 @@ async fn recover_missing_package(
             .await
         }
         crate::commands::setup_assistant::AssistantStep::Present { .. }
-        | crate::commands::setup_assistant::AssistantStep::Gap { .. } => {
+        | crate::commands::setup_assistant::AssistantStep::Gap { .. }
+        | crate::commands::setup_assistant::AssistantStep::Hold { .. } => {
             let recover = outcome_recover(&step, cause, Some(daemon_version.as_str()));
             if let Some(text) = &recover {
                 eprintln!("pohunek: {text}");
@@ -287,6 +288,9 @@ fn outcome_recover(
 ) -> Option<String> {
     use crate::commands::setup_assistant::{AssistantStep, GapCause};
     match step {
+        // A hold's detail is the complete sentence: the choice stands, the
+        // command undoes it, and nothing here installs.
+        AssistantStep::Hold { detail, .. } => Some(detail.clone()),
         AssistantStep::Gap { detail, command } => Some(match (cause, daemon_version) {
             (Some(GapCause::NotListed), Some(version)) => {
                 crate::commands::setup_assistant::not_listed_text(version)

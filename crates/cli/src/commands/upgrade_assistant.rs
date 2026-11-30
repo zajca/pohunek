@@ -108,8 +108,28 @@ async fn attempt(
             Some(UPDATE_COMMAND.to_owned()),
         ));
     }
-    if !moved_forward(report, options.repair) || *status == AssistantPackageStatus::Current {
+    if !moved_forward(report, options.repair) {
         return None;
+    }
+    if *status == AssistantPackageStatus::Current {
+        // A selected version that serves is current: the step has nothing to
+        // do and asks no index. One the owner disabled, or that is revoked
+        // or faulted, does not serve, so the step still runs and reports
+        // the hold, the refusal or the repair instead of staying silent.
+        let serves = match Client::connect(LOCAL_HOST, paths).await {
+            Ok(mut client) => match plugin::list(&mut client).await {
+                Ok(listed) => listed.packages.iter().any(|info| {
+                    info.package.id.to_string() == PACKAGE_ID
+                        && info.selected
+                        && setup_assistant::serves(info)
+                }),
+                Err(_) => return None,
+            },
+            Err(_) => return None,
+        };
+        if serves {
+            return None;
+        }
     }
     Some(install(&report.to_version, selected_version, paths, options).await)
 }
@@ -130,15 +150,27 @@ async fn install(
         Ok(listed) => listed,
         Err(error) => return failed(error.to_string()),
     };
-    if let Some(hold) = setup_assistant::owner_hold(&listed.packages, PACKAGE_ID) {
-        return outcome(
-            AssistantInstallResult::Held,
-            Some(format!(
-                "{}, which the upgrade leaves as it is",
-                hold.detail
-            )),
-            Some(hold.command),
-        );
+    // The same hold `decide` takes after the index is read, checked before
+    // it so a held package asks no index at all. Any installed revoked or
+    // faulted digest of the package yields the pre-index hold: the listed
+    // digest may be among them and `decide` judges the listed digest's
+    // revoked or fault ahead of the hold, and a revoked or faulted selected
+    // version needs the listing to name an undo command the daemon accepts.
+    // The listing is unknown before the index is read, so a revoked or
+    // faulted digest that turns out not to be the listed one costs the index
+    // request; when that request then fails, the step falls back to the
+    // pre-index hold whenever it names a command that works without the
+    // listing, and otherwise reports `not_published` (nothing listed for
+    // this core) or `failed` — a revoked or faulted disabled selection and
+    // a no-selection state with no healthy installed version are the states
+    // where no such command exists.
+    let gated = listed.packages.iter().any(|info| {
+        info.package.id.to_string() == PACKAGE_ID && (info.revoked || info.fault.is_some())
+    });
+    if !gated {
+        if let Some(hold) = setup_assistant::owner_hold(&listed.packages, PACKAGE_ID, None) {
+            return held_outcome(hold);
+        }
     }
     let wanted = match setup_assistant::request(None) {
         Ok(wanted) => wanted,
@@ -146,38 +178,82 @@ async fn install(
     };
     let resolved = match plugin_index::resolve(&wanted, options.index_url, None).await {
         Ok(resolved) => resolved,
-        Err(error)
+        Err(error) => {
+            // While gated, a resolve failure falls back to the pre-index
+            // hold when it names a command that works without the listing.
+            if gated {
+                if let Some(hold) = pre_index_fallback(&listed.packages) {
+                    return held_outcome(hold);
+                }
+            }
             if plugin_index::is_unlisted_for_core(&error)
-                || matches!(error, Error::IndexPlatformUnsupported { .. }) =>
-        {
-            // No entry fits this core or this platform: the index does not
-            // publish the package for this host yet.
-            return not_published(core, selected_version);
+                || matches!(error, Error::IndexPlatformUnsupported { .. })
+            {
+                // No entry fits this core or this platform: the index does not
+                // publish the package for this host yet.
+                return not_published(core, selected_version);
+            }
+            return failed(error.to_string());
         }
-        Err(error) => return failed(error.to_string()),
     };
     let version = resolved.version.to_string();
     let digest = resolved.digest.as_str().to_owned();
     match setup_assistant::decide(&listed.packages, &resolved) {
         Decision::Keep(_) => not_published(core, selected_version),
         Decision::Revoked(detail) => failed(detail),
-        Decision::Held(hold) => outcome(
-            AssistantInstallResult::Held,
-            Some(format!(
-                "{}, which the upgrade leaves as it is",
-                hold.detail
-            )),
-            Some(hold.command),
-        ),
+        Decision::Held(hold) => held_outcome(hold),
         Decision::Install { replaces } => {
             match setup_assistant::install(&mut client, &version, &digest, options.index_url, None)
                 .await
             {
                 Ok(()) => installed_outcome(version, digest, replaces),
-                Err(detail) => failed(detail),
+                Err(failure) => {
+                    // An install that restored a faulted root changed the
+                    // daemon's state under the owner's hold without enabling
+                    // anything; the re-read lets the one decision speak and
+                    // the hold report, exactly as setup's apply does.
+                    if failure.root_restored {
+                        if let Ok(listed) = plugin::list(&mut client).await {
+                            if let Decision::Held(hold) =
+                                setup_assistant::decide(&listed.packages, &resolved)
+                            {
+                                return held_outcome(hold);
+                            }
+                        }
+                    }
+                    failed(failure.detail)
+                }
             }
         }
     }
+}
+
+/// The `held` outcome for a hold the upgrade leaves as it is.
+fn held_outcome(hold: setup_assistant::OwnerHold) -> AssistantInstall {
+    outcome(
+        AssistantInstallResult::Held,
+        Some(format!(
+            "{}, which the upgrade leaves as it is",
+            hold.detail
+        )),
+        Some(hold.command),
+    )
+}
+
+/// The pre-index hold when it names a command that works without the
+/// listing — a healthy disabled selection, or a no-selection hold over a
+/// healthy installed version — used as the fallback when a gated index
+/// cannot be read.
+fn pre_index_fallback(packages: &[protocol::PackageInfo]) -> Option<setup_assistant::OwnerHold> {
+    let hold = setup_assistant::owner_hold(packages, PACKAGE_ID, None)?;
+    let selected = packages
+        .iter()
+        .find(|info| info.selected && info.package.id.to_string() == PACKAGE_ID);
+    let works = match selected {
+        Some(info) => !info.enabled && !info.revoked && info.fault.is_none(),
+        None => true,
+    };
+    works.then_some(hold)
 }
 
 fn installed_outcome(

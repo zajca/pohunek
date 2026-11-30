@@ -1903,6 +1903,11 @@ fn render_assistant(out: &mut String, step: Option<&AssistantStep>) {
                 "assistant: gap, {detail}\n  install by hand: {command}"
             );
         }
+        // A hold is no install obstruction: the detail is the complete
+        // sentence and already names the command that undoes the choice.
+        Some(AssistantStep::Hold { detail, .. }) => {
+            let _ = writeln!(out, "assistant: hold, {detail}");
+        }
     }
 }
 
