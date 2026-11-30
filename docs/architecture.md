@@ -888,7 +888,7 @@ states the contract and then the current state.
 
 - **Live workers.** The private worker protocol negotiates the range
   `PREVIOUS_VERSION..=CURRENT_VERSION` (`crates/worker-protocol/src/version.rs`,
-  currently 8 and 10), so workers started by the previous shipped release keep
+  currently 8 through 10), so workers started by the previous shipped release keep
   serving through a daemon update. The window spans three versions because
   version 9 was current only on an unreleased main: the shipped release's
   workers negotiate at most 8, and the search capability needs 10. A worker
@@ -2699,6 +2699,7 @@ never `unreachable!()`.
 | `BackgroundKind`, `BackgroundStatus` | display | maps to the existing `Other` | done |
 | `RuntimeState` | safe | may own a runtime, cannot be stopped or removed, blocks `service uninstall`; `session stop` and `session rm` refuse locally | done |
 | `RuntimeInventoryStatus`, `SessionRetentionReason`, `SessionWaitTurnReason`, `SessionReadSource` | display | | done |
+| `SessionSearchSkipReason` | display | the CLI renders an unknown reason as `unknown`; the TS SDK keeps the generated union and passes the daemon's value through | [#2611](https://github.com/zajca/pohunek/pull/2611) |
 | `SessionRetentionHold` | safe | never `None` (free to remove) | done |
 | `SessionWaitReason` | safe | `session wait` exits non-zero with `session_wait_reason_unknown` | done |
 | `DetectionRegionKind` | drop, display | dropped from `supported_regions` | done |
