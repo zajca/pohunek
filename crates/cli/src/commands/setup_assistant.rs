@@ -11,7 +11,10 @@
 // Rust guideline compliant 2026-11-11
 
 use package::OFFICIAL_CONTEXT_PACKAGE_PREFIX;
-use protocol::{method, HostInspectParams, PackageInstallParams, PackageTrust};
+use protocol::{
+    method, HostInspectParams, PackageDigest, PackageId, PackageInstallParams, PackageTrust,
+    PackageVersion,
+};
 use serde::Serialize;
 
 use crate::client::Client;
@@ -172,10 +175,7 @@ pub(crate) async fn plan_with_cause(
             Decision::Held(hold) => {
                 return (
                     AssistantStep::Hold {
-                        detail: format!(
-                            "{}, which setup leaves as it is; run `{}` to change it",
-                            hold.detail, hold.command
-                        ),
+                        detail: hold_sentence(&hold),
                         command: hold.command,
                     },
                     Some(GapCause::Other),
@@ -229,12 +229,12 @@ pub(crate) enum Decision<'a> {
 /// faulted one is installed again, both ahead of the owner's hold (#2558),
 /// because a revoked digest is never something to enable and a faulted
 /// install is repaired, not held. The hold is read after them: a version the
-/// owner selected and disabled, or an installed package with no selection, is
-/// left as it is by `pohunek setup` and by `service upgrade` alike, and so is
-/// a healthy listed digest that their choice keeps disabled or unselected. A
-/// revoked or faulted selection is not held either: [`owner_hold`] skips it,
-/// so the install below replaces it. An installed listed digest is never
-/// switched by the caller.
+/// owner selected and disabled — even one that is revoked or faulted — is
+/// left as it is by `pohunek setup` and by `service upgrade` alike, and
+/// nothing installs enabled and selected over it; the hold names a command
+/// that works in that state. So is an installed package with no selection,
+/// and so is a healthy listed digest that their choice keeps disabled or
+/// unselected. An installed listed digest is never switched by the caller.
 pub(crate) fn decide<'a>(
     packages: &'a [protocol::PackageInfo],
     resolved: &plugin_index::Resolved,
@@ -263,7 +263,7 @@ pub(crate) fn decide<'a>(
             return Decision::Install { replaces: None };
         }
     }
-    if let Some(hold) = owner_hold(packages, &package_id) {
+    if let Some(hold) = owner_hold(packages, &package_id, Some(resolved)) {
         return Decision::Held(hold);
     }
     if let Some(info) = installed {
@@ -329,16 +329,23 @@ pub(crate) struct OwnerHold {
 /// The owner's hold on `package_id` among `packages`: it is installed and
 /// either no version is selected or the selected version is disabled. A
 /// package that is not installed, or whose selected version is enabled, has
-/// no hold, so an install may put a newer version of it in place. A revoked
-/// or faulted entry is skipped in both branches — the daemon refuses to
-/// enable a revoked digest and a faulted install is repaired, not held — so
-/// [`decide`] replaces such a selection instead of naming an `enable` that
-/// fails. Both callers share this rule through [`decide`]; the service
-/// upgrade also calls it before the index is read, so a held package asks no
-/// index at all.
+/// no hold, so an install may put a newer version of it in place. The
+/// owner's disable always wins: a selected version the owner disabled is
+/// held even when that version is revoked or faulted, and nothing installs
+/// enabled and selected over it. The undo command must work in that state,
+/// so a revoked or faulted selection is not undone with `plugin enable` of
+/// its own digest (the daemon refuses that); when the listing `listed` is
+/// known, the hold names an install and select of that healthy digest
+/// instead. With no selection at all, the hold names the newest installed
+/// version that can be enabled — a revoked or faulted one is skipped. Both
+/// callers share this rule through [`decide`]; the service upgrade also
+/// calls it before the index is read (with no listing yet, behind a gate
+/// that yields to any revoked or faulted digest of the package), so a held
+/// package asks no index at all.
 pub(crate) fn owner_hold(
     packages: &[protocol::PackageInfo],
     package_id: &str,
+    listed: Option<&plugin_index::Resolved>,
 ) -> Option<OwnerHold> {
     let installed = || {
         packages
@@ -346,21 +353,33 @@ pub(crate) fn owner_hold(
             .filter(|info| info.package.id.to_string() == package_id)
     };
     match installed().find(|info| info.selected) {
-        // A revoked or faulted selection is never held: the daemon refuses to
-        // enable a revoked digest and a faulted install is repaired, not
-        // held, so `decide` replaces the selection instead.
-        Some(info) if info.revoked || info.fault.is_some() => None,
         Some(info) if info.enabled => None,
-        Some(info) => Some(OwnerHold {
-            detail: format!("version {} is selected but disabled", info.package.version),
-            command: format!(
-                "pohunek plugin enable {package_id} --digest {}",
-                info.digest.as_str()
-            ),
-        }),
+        Some(info) => {
+            // The owner's disable wins even over a revoked or faulted
+            // selection. The undo names `plugin enable` of the disabled
+            // digest when it is healthy, and otherwise an install and select
+            // of the healthy listed digest, because the daemon refuses to
+            // enable a revoked digest.
+            let command = match listed {
+                Some(listed) if info.revoked || info.fault.is_some() => format!(
+                    "pohunek plugin install {} --yes && pohunek plugin select {package_id} --digest {}",
+                    listed.pinned(),
+                    listed.digest.as_str()
+                ),
+                _ => format!(
+                    "pohunek plugin enable {package_id} --digest {}",
+                    info.digest.as_str()
+                ),
+            };
+            Some(OwnerHold {
+                detail: format!("version {} is selected but disabled", info.package.version),
+                command,
+            })
+        }
         None => {
             // The newest installed version that can be enabled: a revoked or
-            // faulted one is skipped for the same reason as above.
+            // faulted one is skipped, so the hold never names an `enable`
+            // the daemon refuses.
             let newest = installed()
                 .filter(|info| !info.revoked && info.fault.is_none())
                 .max_by(|left, right| {
@@ -425,6 +444,15 @@ pub(crate) enum AssistantOutcome {
 /// The archive is resolved again at the previewed version. A digest that
 /// differs from the previewed one is refused before anything is sent to the
 /// daemon, so what installs is what the owner saw.
+/// The complete sentence a hold renders as: what the owner set, that setup
+/// leaves it as it is, and the command that undoes it.
+fn hold_sentence(hold: &OwnerHold) -> String {
+    format!(
+        "{}, which setup leaves as it is; run `{}` to change it",
+        hold.detail, hold.command
+    )
+}
+
 pub(crate) async fn apply(
     client: &mut Client,
     step: &AssistantStep,
@@ -444,7 +472,33 @@ pub(crate) async fn apply(
             ..
         } => match install(client, version, digest, index_url, daemon_core).await {
             Ok(()) => AssistantOutcome::Installed(format!("package {package_id}@{version}")),
-            Err(detail) => AssistantOutcome::Gap(describe(&detail, MANUAL_COMMAND)),
+            Err(detail) => {
+                // An install that restored a faulted root under the owner's
+                // hold changed the daemon's state without enabling anything.
+                // Re-read it and let the one decision speak: the hold, not a
+                // gap that claims an installed, repaired package is missing.
+                let resolved = PackageId::parse(package_id)
+                    .ok()
+                    .zip(PackageVersion::parse(version).ok())
+                    .zip(PackageDigest::parse(digest).ok())
+                    .map(|((id, version), digest)| plugin_index::Resolved {
+                        id,
+                        version,
+                        digest,
+                    });
+                let mut held = None;
+                if let Some(resolved) = resolved {
+                    if let Ok(listed) = plugin::list(client).await {
+                        if let Decision::Held(hold) = decide(&listed.packages, &resolved) {
+                            held = Some(hold_sentence(&hold));
+                        }
+                    }
+                }
+                match held {
+                    Some(sentence) => AssistantOutcome::Gap(sentence),
+                    None => AssistantOutcome::Gap(describe(&detail, MANUAL_COMMAND)),
+                }
+            }
         },
     }
 }

@@ -237,6 +237,30 @@ impl Rig {
         assert_eq!(code, 0, "{document}");
     }
 
+    /// Runs each ` && `-separated part of a hold's `command` as the owner
+    /// would, with the official index redirected to the rig's server, and
+    /// asserts every part exits 0.
+    async fn run_command(&self, command: &str) {
+        for part in command.split(" && ") {
+            let part = part.strip_prefix("pohunek ").unwrap_or(part);
+            let mut arguments: Vec<&str> = part.split_whitespace().collect();
+            arguments.push("--json");
+            let output = self
+                .install
+                .run_with_env(
+                    &arguments,
+                    &[("POHUNEK_TEST_OFFICIAL_INDEX_URL_V2", &self.url())],
+                )
+                .await;
+            assert!(
+                output.status.success(),
+                "{part}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     /// The assistant package versions the daemon lists.
     async fn listed(&self) -> Vec<Listed> {
         let mut listed: Vec<Listed> = self
@@ -1073,14 +1097,21 @@ async fn a_faulted_listed_digest_is_installed_again_like_setup_installs_it() {
         "the digest was installed again and left unselected: {detail}"
     );
     // The upgrade step restored the root; damage it again so the plan of
-    // `pohunek assistant` reads the same state.
+    // `pohunek assistant` reads the same state. Setup repairs the root too
+    // and then reports the hold the repaired state reads as, not a gap that
+    // calls the installed, repaired package missing.
     rig.damage_root(&archive.digest);
     let (code, setup, stderr) = rig.setup();
     assert_ne!(code, 0, "{setup} / {stderr}");
     let combined = format!("{setup}{stderr}");
     assert!(
-        combined.contains(detail),
-        "setup ends the same way: {combined} / {detail}"
+        combined.contains("leaves as it is"),
+        "setup reports the hold after repairing the root: {combined}"
+    );
+    assert!(combined.contains("pohunek plugin select"), "{combined}");
+    assert!(
+        !combined.contains("is not installed"),
+        "a repaired, installed package is not called missing: {combined}"
     );
     assert_eq!(
         rig.selected().await.expect("selected").digest,
@@ -1215,16 +1246,27 @@ async fn a_faulted_listed_digest_is_installed_again_even_when_the_owner_holds_it
     );
 
     // The upgrade restored the root; damage it again so the plan of
-    // `pohunek assistant` reads the same state.
+    // `pohunek assistant` reads the same state. Setup repairs the root too
+    // and then reports the hold — naming `plugin enable` of the disabled
+    // selection — instead of a gap that calls the installed, repaired
+    // package missing.
     rig.damage_root(&archive.digest);
     let (code, setup, stderr) = rig.setup();
     assert_ne!(code, 0, "{setup} / {stderr}");
     let combined = format!("{setup}{stderr}");
     assert!(
-        combined.contains(detail),
-        "setup repairs the fault too instead of holding: {combined} / {detail}"
+        combined.contains("leaves as it is"),
+        "setup repairs the fault and then reports the hold: {combined}"
     );
-    assert!(!combined.contains("leaves as it is"), "{combined}");
+    assert!(combined.contains("pohunek plugin enable"), "{combined}");
+    assert!(
+        combined.contains(&format!("--digest {old_digest}")),
+        "the hold names the disabled selection's digest: {combined}"
+    );
+    assert!(
+        !combined.contains("is not installed"),
+        "a repaired, installed package is not called missing: {combined}"
+    );
     assert_eq!(
         rig.selected().await.expect("selected").digest,
         old_digest,
@@ -1366,12 +1408,14 @@ async fn an_installed_package_with_no_selection_is_held() {
 }
 
 /// A selected version the owner disabled and that the daemon then holds
-/// revoked is not held: `owner_hold` skips revoked entries, so the upgrade
-/// and the plan `pohunek assistant` makes replace it with the newer listing,
-/// as they do on main. (With the hold read first, both named `plugin enable`
-/// for the revoked digest, which the daemon refuses.)
+/// revoked is still held: the owner's disable always wins, so the upgrade
+/// and the plan `pohunek assistant` makes report `held` and never install
+/// enabled and selected over the disable. The hold names an undo command
+/// that works in that state — an install and select of the healthy listed
+/// digest, never `plugin enable` of the revoked one, which the daemon
+/// refuses — and running that named command succeeds.
 #[tokio::test]
-async fn a_revoked_disabled_selection_is_replaced_by_the_newer_listing() {
+async fn a_revoked_disabled_selection_is_held_with_a_working_command() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
     }
@@ -1392,33 +1436,75 @@ async fn a_revoked_disabled_selection_is_replaced_by_the_newer_listing() {
     // daemon revokes the selected older digest.
     let archive = rig.publish(VERSION);
     rig.revoke(&old_archive.digest).await;
+    let before = rig.listed().await;
 
     let report = rig.upgrade().await;
     let document = as_json(&report);
     let install = install_of(&document);
-    assert_eq!(install["result"], "installed", "{document}");
-    assert_eq!(install["digest"], archive.digest.as_str(), "{document}");
-    assert_eq!(install["replaced_version"], OLDER_VERSION, "{document}");
+    assert_eq!(install["result"], "held", "{document}");
+    assert!(
+        install["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("selected but disabled"),
+        "{document}"
+    );
+    let command = install["command"].as_str().expect("command");
     assert_eq!(
-        rig.selected().await.expect("selected").digest,
-        archive.digest.as_str(),
-        "the newer listing serves"
+        command,
+        &format!(
+            "pohunek plugin install {ASSISTANT_PACKAGE}@{VERSION} --yes \
+             && pohunek plugin select {ASSISTANT_PACKAGE} --digest {}",
+            archive.digest.as_str()
+        ),
+        "the hold names an install and select of the healthy listed digest: {document}"
+    );
+    assert!(
+        !command.contains("plugin enable"),
+        "never an enable of the revoked digest: {command}"
+    );
+    assert_eq!(rig.listed().await, before, "nothing changed");
+    assert!(
+        rig.listed().await.iter().all(|entry| !entry.enabled),
+        "nothing is enabled: {:?}",
+        rig.listed().await
     );
 
+    // The plan `pohunek assistant` makes takes the same hold and names the
+    // same working command.
     let (code, setup, stderr) = rig.setup();
-    assert_eq!(code, 0, "{setup} / {stderr}");
+    assert_ne!(code, 0, "{setup} / {stderr}");
     assert_eq!(
-        rig.selected().await.expect("selected").digest,
-        archive.digest.as_str(),
-        "setup installs the newer listing too"
+        setup["err"]["code"], "assistant_package_missing",
+        "{setup} / {stderr}"
+    );
+    let recover = setup["err"]["recover"]
+        .as_str()
+        .expect("the plan outcome is the recover text");
+    assert!(recover.contains("leaves as it is"), "{recover}");
+    assert!(
+        recover.contains(command),
+        "setup names the same working command: {recover} / {command}"
+    );
+    assert_eq!(rig.listed().await, before, "setup changes nothing");
+
+    // The named command actually works in this state: run it as the owner
+    // would and the healthy listed digest ends up enabled and selected.
+    rig.run_command(command).await;
+    let selected = rig.selected().await.expect("selected after the undo");
+    assert_eq!(selected.digest, archive.digest.as_str(), "{selected:?}");
+    assert!(
+        selected.enabled,
+        "the listed digest is enabled: {selected:?}"
     );
 }
 
 /// The faulted twin of the revoked case: a selected version the owner
-/// disabled whose root is then damaged is not held either, so the upgrade
-/// and the plan `pohunek assistant` makes replace it with the newer listing.
+/// disabled whose root is then damaged is still held — the disable wins
+/// over the fault — with the same working install-and-select command, and
+/// nothing is enabled.
 #[tokio::test]
-async fn a_faulted_disabled_selection_is_replaced_by_the_newer_listing() {
+async fn a_faulted_disabled_selection_is_held_with_a_working_command() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
     }
@@ -1427,26 +1513,47 @@ async fn a_faulted_disabled_selection_is_replaced_by_the_newer_listing() {
     rig.disable(&old_digest).await;
     let archive = rig.publish(VERSION);
     rig.damage_root(&package::PackageDigest::parse(&old_digest).expect("digest"));
+    let before = rig.listed().await;
 
     let report = rig.upgrade().await;
     let document = as_json(&report);
     let install = install_of(&document);
-    assert_eq!(install["result"], "installed", "{document}");
-    assert_eq!(install["digest"], archive.digest.as_str(), "{document}");
-    assert_eq!(install["replaced_version"], OLDER_VERSION, "{document}");
+    assert_eq!(install["result"], "held", "{document}");
+    let command = install["command"].as_str().expect("command");
     assert_eq!(
-        rig.selected().await.expect("selected").digest,
-        archive.digest.as_str(),
-        "the newer listing serves"
+        command,
+        &format!(
+            "pohunek plugin install {ASSISTANT_PACKAGE}@{VERSION} --yes \
+             && pohunek plugin select {ASSISTANT_PACKAGE} --digest {}",
+            archive.digest.as_str()
+        ),
+        "{document}"
+    );
+    assert!(
+        !command.contains("plugin enable"),
+        "never an enable of the faulted digest: {command}"
+    );
+    assert_eq!(rig.listed().await, before, "nothing changed");
+    assert!(
+        rig.listed().await.iter().all(|entry| !entry.enabled),
+        "nothing is enabled: {:?}",
+        rig.listed().await
     );
 
     let (code, setup, stderr) = rig.setup();
-    assert_eq!(code, 0, "{setup} / {stderr}");
-    assert_eq!(
-        rig.selected().await.expect("selected").digest,
-        archive.digest.as_str(),
-        "setup installs the newer listing too"
-    );
+    assert_ne!(code, 0, "{setup} / {stderr}");
+    let recover = setup["err"]["recover"]
+        .as_str()
+        .expect("the plan outcome is the recover text");
+    assert!(recover.contains("leaves as it is"), "{recover}");
+    assert!(recover.contains(command), "{recover} / {command}");
+    assert_eq!(rig.listed().await, before, "setup changes nothing");
+
+    // The named command works here too.
+    rig.run_command(command).await;
+    let selected = rig.selected().await.expect("selected after the undo");
+    assert_eq!(selected.digest, archive.digest.as_str(), "{selected:?}");
+    assert!(selected.enabled, "{selected:?}");
 }
 
 /// `--no-assistant-package` asks no index and installs nothing; the report

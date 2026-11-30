@@ -10,9 +10,10 @@
   package held names the same steps instead of installing. Whether the upgrade
   step asks the index at all is still decided by the package's status against
   the core (a current package asks no index); the hold itself lives in the one
-  shared decision. The hold stands only for a healthy digest: a listed
+  shared decision. The hold stands only for a healthy listed digest: a listed
   digest the daemon holds revoked is refused, and a faulted one installed
   again, even under your hold, because a revoked digest is never something to
-  enable and a faulted install is repaired, not held. A selected version the
-  daemon holds revoked or faulted is not held either: both commands replace it
-  with the version the index lists, as they did before the hold.
+  enable and a faulted install is repaired, not held. Your disable wins even
+  over a revoked or faulted selected version: nothing installs enabled and
+  selected over it, and the hold names an install and select of the healthy
+  listed version, never an `plugin enable` of a revoked digest.

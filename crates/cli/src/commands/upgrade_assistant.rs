@@ -131,18 +131,20 @@ async fn install(
         Err(error) => return failed(error.to_string()),
     };
     // The same hold `decide` takes after the index is read, checked before
-    // it so a held package asks no index at all. Any revoked or faulted
-    // digest of the package yields the pre-index hold, because the listed
-    // digest may be that one and `decide` judges the listed digest's revoked
-    // or fault ahead of the hold - a revoked digest is never something to
-    // enable and a faulted one is repaired, not held. A revoked or faulted
-    // digest that is not the listed one only costs the index request here:
-    // `decide` takes the same healthy hold afterwards.
+    // it so a held package asks no index at all. Any installed revoked or
+    // faulted digest of the package yields the pre-index hold: the listed
+    // digest may be among them and `decide` judges the listed digest's
+    // revoked or fault ahead of the hold, and a revoked or faulted selected
+    // version needs the listing to name an undo command the daemon accepts.
+    // The listing is unknown before the index is read, so a revoked or
+    // faulted digest that turns out not to be the listed one costs the index
+    // request, and an index that is then unreachable or lists nothing reports
+    // `failed` or `not_published` where the pre-hold code reported `held`.
     let gated = listed.packages.iter().any(|info| {
         info.package.id.to_string() == PACKAGE_ID && (info.revoked || info.fault.is_some())
     });
     if !gated {
-        if let Some(hold) = setup_assistant::owner_hold(&listed.packages, PACKAGE_ID) {
+        if let Some(hold) = setup_assistant::owner_hold(&listed.packages, PACKAGE_ID, None) {
             return outcome(
                 AssistantInstallResult::Held,
                 Some(format!(
