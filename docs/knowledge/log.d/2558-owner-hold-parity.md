@@ -16,4 +16,7 @@
   enable and a faulted install is repaired, not held. Your disable wins even
   over a revoked or faulted selected version: nothing installs enabled and
   selected over it, and the hold names an install and select of the healthy
-  listed version, never an `plugin enable` of a revoked digest.
+  listed version, never an `plugin enable` of a revoked digest. When an
+  install restores a faulted root under your hold, both commands re-read the
+  daemon and re-decide, so the upgrade reports the same `held` outcome with
+  the hold's command instead of a failure.

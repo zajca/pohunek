@@ -1099,18 +1099,25 @@ async fn a_faulted_listed_digest_is_installed_again_like_setup_installs_it() {
 
     let document = document_of_upgrade(&rig).await;
     let install = install_of(&document);
-    assert_eq!(install["result"], "failed", "{document}");
-    let detail = install["detail"]
+    assert_eq!(install["result"], "held", "{document}");
+    let command = install["command"]
         .as_str()
-        .expect("the outcome has a detail");
+        .expect("the hold names a command");
     assert!(
-        detail.contains("installed but is not enabled and selected"),
-        "the digest was installed again and left unselected: {detail}"
+        command.contains("plugin select") && command.contains(archive.digest.as_str()),
+        "the repair is reported as the hold naming the select of the repaired digest: {document}"
     );
-    // The upgrade step restored the root; damage it again so the plan of
-    // `pohunek assistant` reads the same state. Setup repairs the root too
-    // and then reports the hold the repaired state reads as, not a gap that
-    // calls the installed, repaired package missing.
+    let faulted = rig
+        .install
+        .packages()
+        .await
+        .into_iter()
+        .any(|info| info["digest"] == archive.digest.as_str() && !info["fault"].is_null());
+    assert!(!faulted, "the upgrade restored the root");
+    // Damage it again so the plan of `pohunek assistant` reads the same
+    // state. Setup repairs the root too and then reports the hold the
+    // repaired state reads as, not a gap that calls the installed, repaired
+    // package missing.
     rig.damage_root(&archive.digest);
     let (code, setup, stderr) = rig.setup();
     assert_ne!(code, 0, "{setup} / {stderr}");
@@ -1235,13 +1242,20 @@ async fn a_faulted_listed_digest_is_installed_again_even_when_the_owner_holds_it
     let report = rig.upgrade().await;
     let document = as_json(&report);
     let install = install_of(&document);
-    assert_eq!(install["result"], "failed", "{document}");
+    assert_eq!(install["result"], "held", "{document}");
     let detail = install["detail"]
         .as_str()
         .expect("the outcome has a detail");
     assert!(
-        detail.contains("installed but is not enabled and selected"),
-        "the digest was installed again and left unselected: {detail}"
+        detail.contains("selected but disabled") && detail.contains("leaves as it is"),
+        "the repair is reported as the hold: {detail}"
+    );
+    let command = install["command"]
+        .as_str()
+        .expect("the hold names a command");
+    assert!(
+        command.contains("plugin enable") && command.contains(&format!("--digest {old_digest}")),
+        "the hold names the disabled selection's digest: {document}"
     );
     let faulted = rig
         .install
@@ -1733,6 +1747,7 @@ enum ListedAs {
     Absent,
     InstalledDisabled,
     InstalledEnabled,
+    InstalledFaulted,
     SameAsSelected,
 }
 
@@ -1883,6 +1898,14 @@ async fn the_case_table_of_the_shared_decision() {
             undo: Undo::EnableSelected,
         },
         CaseRow {
+            name: "disabled healthy x installed faulted",
+            selected: Selected::DisabledHealthy,
+            listed: ListedAs::InstalledFaulted,
+            setup: SetupAction::HoldAfterRepair,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelected,
+        },
+        CaseRow {
             name: "disabled healthy x same",
             selected: Selected::DisabledHealthy,
             listed: ListedAs::SameAsSelected,
@@ -1953,7 +1976,7 @@ async fn the_case_table_of_the_shared_decision() {
             selected: Selected::DisabledFaulted,
             listed: ListedAs::SameAsSelected,
             setup: SetupAction::HoldAfterRepair,
-            upgrade: UpgradeAction::Failed,
+            upgrade: UpgradeAction::Held,
             undo: Undo::EnableSelected,
         },
         // selected: enabled revoked
@@ -2159,6 +2182,10 @@ async fn build_case(row: &CaseRow) -> (Rig, String, String) {
         ListedAs::Absent => {}
         ListedAs::InstalledDisabled => rig.install_archive_disabled(&archive).await,
         ListedAs::InstalledEnabled => rig.install_archive_enabled(&archive).await,
+        ListedAs::InstalledFaulted => {
+            rig.install_archive_enabled(&archive).await;
+            rig.damage_root(&archive.digest);
+        }
         ListedAs::SameAsSelected => unreachable!(),
     }
     if row.selected == Selected::None {
@@ -2215,23 +2242,18 @@ async fn check_upgrade(row: &CaseRow, rig: &Rig, listed_digest: &str, undo: Opti
             );
         }
         UpgradeAction::Failed => {
+            // Only a revoked listed digest fails the upgrade; a faulted one
+            // is repaired and then reported as the hold the repaired state
+            // reads as.
             assert_eq!(install["result"], "failed", "{}: {document}", row.name);
-            let detail = install["detail"].as_str().expect("detail");
-            if matches!(
-                row.selected,
-                Selected::EnabledRevoked | Selected::DisabledRevoked
-            ) {
-                assert!(detail.contains("is revoked"), "{}: {document}", row.name);
-            } else {
-                // The listed digest is the faulted selection: the daemon
-                // restored its root and kept it disabled, which the step
-                // reports as a failure.
-                assert!(
-                    detail.contains("not enabled and selected"),
-                    "{}: {document}",
-                    row.name
-                );
-            }
+            assert!(
+                install["detail"]
+                    .as_str()
+                    .expect("detail")
+                    .contains("is revoked"),
+                "{}: {document}",
+                row.name
+            );
         }
         UpgradeAction::Current => unreachable!("handled above"),
     }

@@ -209,7 +209,29 @@ async fn install(
                 .await
             {
                 Ok(()) => installed_outcome(version, digest, replaces),
-                Err(failure) => failed(failure.detail),
+                Err(failure) => {
+                    // An install that restored a faulted root changed the
+                    // daemon's state under the owner's hold without enabling
+                    // anything; the re-read lets the one decision speak and
+                    // the hold report, exactly as setup's apply does.
+                    if failure.root_restored {
+                        if let Ok(listed) = plugin::list(&mut client).await {
+                            if let Decision::Held(hold) =
+                                setup_assistant::decide(&listed.packages, &resolved)
+                            {
+                                return outcome(
+                                    AssistantInstallResult::Held,
+                                    Some(format!(
+                                        "{}, which the upgrade leaves as it is",
+                                        hold.detail
+                                    )),
+                                    Some(hold.command),
+                                );
+                            }
+                        }
+                    }
+                    failed(failure.detail)
+                }
             }
         }
     }
