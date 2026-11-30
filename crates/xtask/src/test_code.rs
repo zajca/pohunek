@@ -572,10 +572,12 @@ fn at_field(bytes: &[u8], from: usize) -> bool {
 /// Index one past a struct-definition or struct-literal field that starts at
 /// `from`: the `,` that separates it from the next field, or the `}` that
 /// closes the enclosing braces, both outside parentheses, brackets and brace
-/// groups. Generic `<..>` groups are not tracked, so a `,` inside one ends
-/// the span early — that only under-covers a type or turbofish, which never
-/// holds a counted deadline, while running on over the following fields would
-/// misclassify their production code as test code.
+/// groups. Two non-separator commas are not tracked and end the span early:
+/// a comma inside a generic `<..>` group (a type or turbofish, which never
+/// holds a counted deadline) and a comma inside a closure parameter list
+/// (`|a, b| { .. }`, whose body can hold a counted deadline). Both only
+/// under-cover the field's own value; running on over the following fields
+/// would misclassify their production code as test code.
 fn end_of_field(bytes: &[u8], from: usize) -> usize {
     let mut depth = 0_usize;
     let mut i = from;
@@ -1081,19 +1083,36 @@ mod tests {
     fn a_cfg_test_field_does_not_extend_over_the_following_struct_fields() {
         // A `#[cfg(test)]` on a field of a struct literal covers only that
         // field: the production fields after it stay production code (the
-        // real case is `SessionRegistryConfig::default()`).
-        let literal = "impl S {\n    fn make() -> S {\n        S {\n            plain: 1,\n            #[cfg(test)]\n            probed: @,\n            after: 2,\n        }\n    }\n}\nfn tool() {\n    let p = @;\n}\n";
+        // real case is `SessionRegistryConfig::default()`). The probe sits on
+        // the field after the `#[cfg(test)]` one, so the old `end_of_item`
+        // (which ran the span on to the closing `}`) flagged it too — this
+        // scenario is red on the pre-fix code.
+        let literal = "impl S {\n    fn make() -> S {\n        S {\n            plain: 1,\n            #[cfg(test)]\n            probed: @,\n            after: @,\n        }\n    }\n}\nfn tool() {\n    let p = @;\n}\n";
         assert_eq!(
             lines_of("crates/demo/src/lib.rs", literal),
             [6],
             "the cfg(test) field is test code, the field after it is not"
         );
-        // The same for a field of a struct definition.
-        let definition = "#[derive(Debug)]\nstruct S {\n    plain: u8,\n    #[cfg(test)]\n    probed: @,\n    after: u8,\n}\nfn tool() {\n    let p = @;\n}\n";
+        // The same, for a field of a struct definition: old code ran the span
+        // from the `#[cfg(test)]` field to the struct's closing `}` and
+        // swallowed the `after:` field's probe.
+        let definition = "#[derive(Debug)]\nstruct S {\n    plain: u8,\n    #[cfg(test)]\n    probed: @,\n    after: @,\n}\nfn tool() {\n    let p = @;\n}\n";
         assert_eq!(
             lines_of("crates/demo/src/lib.rs", definition),
             [5],
             "the cfg(test) field is test code, the field after it is not"
+        );
+        // A `#[cfg(test)]` on a macro statement ends at its depth-0 `;`: the
+        // statement itself is test code and the following item is not. This
+        // covers both guards of `attributed_items`: the `::` rejection (the
+        // `crate::m!()` before the `;` is a path, not an `ident :` field)
+        // and the depth-0 `;` terminator that ends the span on a misjudged
+        // item.
+        let statement = "#[cfg(test)]\ncrate::m!(@);\nfn after() {\n    let p = @;\n}\n";
+        assert_eq!(
+            lines_of("crates/demo/src/lib.rs", statement),
+            [2],
+            "the cfg(test) macro statement is test code, the item after it is not"
         );
     }
 

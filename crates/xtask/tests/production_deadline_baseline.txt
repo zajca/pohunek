@@ -17,7 +17,6 @@ crates/daemon/tests/health_socket/native_recovery.rs 1
 crates/daemon/tests/pi_program_status.rs 1
 crates/daemon/tests/program_status_session.rs 1
 crates/daemon/tests/upgrade_preflight.rs 22
-crates/netbird/src/status.rs 2
 crates/session-worker/src/pty.rs 1
 crates/session-worker/src/server.rs 1
 crates/xtask/src/hermes.rs 33
