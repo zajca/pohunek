@@ -96,6 +96,12 @@ enum Mode {
     /// serves a second attach, and ends that stream with a stop. The
     /// attach must reattach.
     RestartAndResume,
+    /// #2536 review round 2 finding 5: the first framed stream drops with a
+    /// resume point (so the client keeps the terminal), and the re-attach
+    /// connection is answered with the daemon's one-line JSON redeem
+    /// refusal instead of frames. The client must report that typed error
+    /// and restore the kept terminal's modes.
+    RefuseRedeem,
     /// #2440 T3: after the stream EOF the fixture drops the accepted
     /// probe connection without a reply while it has not seen the
     /// scripted restart count, then answers `session_not_found` (the
@@ -279,6 +285,7 @@ fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
             | Mode::RemovedBeforeProbe
             | Mode::DaemonShuttingDown
             | Mode::ShuttingDownReattach
+            | Mode::RefuseRedeem
             | Mode::ConfirmConnectRefused => 0,
         })),
         ..Fixture::default()
@@ -357,7 +364,7 @@ fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
                 // The first attach and the refused modes script no
                 // post-EOF answer: the match above already selected them
                 // out, so this arm is unreachable.
-                Mode::RefusedReattach | Mode::RefuseFirstAttach => {
+                Mode::RefusedReattach | Mode::RefuseFirstAttach | Mode::RefuseRedeem => {
                     unreachable!("unscripted modes never queue post-EOF answers")
                 }
             });
@@ -409,7 +416,7 @@ fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
         }
     });
 
-    if !matches!(mode, Mode::RefuseFirstAttach) {
+    if !matches!(mode, Mode::RefuseFirstAttach | Mode::RefuseRedeem) {
         // The raw stream and the status updater's subscription arrive on
         // two fixture threads, so neither orders the other: wait for both
         // the subscription record and the stored first stream before the
@@ -566,6 +573,27 @@ fn serve_connection(stream: UnixStream, fixture: &Fixture) {
         }
         let first: Value = serde_json::from_str(line.trim_end()).expect("parse a fixture line");
         if first.get("attach").and_then(Value::as_str) == Some(STREAM_ID) {
+            if fixture.mode() == Mode::RefuseRedeem {
+                // The daemon validates the token before it streams and
+                // answers a refused redeem with one JSON line on this
+                // connection.
+                let refusal = Response::err(
+                    PROTOCOL_VERSION,
+                    STREAM_ID,
+                    ProtocolError::new(
+                        ErrorClass::Runtime,
+                        "session_not_running",
+                        format!("session is not running: {SESSION_ID}"),
+                        None,
+                    ),
+                )
+                .expect("valid fixture refusal");
+                let mut line = serde_json::to_vec(&refusal).expect("serialize the refusal");
+                line.push(b'\n');
+                (&stream).write_all(&line).expect("write the refusal line");
+                let _ignored = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
             // The re-attach after the outage reuses the same stream id.
             // Once the scenario killed the first stream, the next
             // connection is the resumed stream the scenario stops.
@@ -824,6 +852,20 @@ fn result_for(request: &Request, fixture: Fixture) -> Response {
             }
             let mut attaches = fixture.attaches.lock().expect("attaches lock");
             *attaches += 1;
+            if fixture.mode() == Mode::RefuseRedeem {
+                // The daemon decided framing at mint, so the client goes on
+                // to redeem a framed stream that the daemon then refuses.
+                return Response::ok(
+                    PROTOCOL_VERSION,
+                    request.id(),
+                    json!({
+                        "stream_id": STREAM_ID,
+                        "stream_format": "framed",
+                        "is_owner": true
+                    }),
+                )
+                .expect("valid fixture response");
+            }
             if *attaches == 1 {
                 Response::ok(
                     PROTOCOL_VERSION,
@@ -1027,6 +1069,24 @@ fn a_first_attach_to_a_missing_session_still_fails_with_session_not_found() {
     assert!(
         output.contains("session_not_found"),
         "the refusal surfaces unchanged: {output:?}"
+    );
+}
+
+#[test]
+fn a_refused_redeem_reports_the_daemon_error_not_a_framing_error() {
+    let (exited_zero, output, _fixture) = attach_scenario(Mode::RefuseRedeem);
+
+    assert!(
+        !exited_zero,
+        "a refused redeem fails the attach: {output:?}"
+    );
+    assert!(
+        output.contains("session_not_running"),
+        "the daemon's typed refusal is reported: {output:?}"
+    );
+    assert!(
+        !output.contains("framed attach frame is"),
+        "the refusal line is not read as a frame length: {output:?}"
     );
 }
 
