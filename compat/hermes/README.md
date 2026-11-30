@@ -39,10 +39,11 @@ detection manifest of release 0.34.2 (`runtime.toml`, `detect.toml`); the
 daemon compiles no Hermes in, and the package tests compare the package with
 them.
 The reserved `hermes` runtime id can be served by a package only when a signed
-catalog authorizes its digest. Releases attest the package for the Linux
-x86_64 and aarch64 glibc and musl targets of `compat/matrix.json` and ship it
-with that catalog in every Linux daemon archive; the macOS daemon archive
-carries no runtime package.
+catalog authorizes its digest. Releases attest the package for every target of
+`compat/matrix.json` (`aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`,
+`aarch64-unknown-linux-musl`, `x86_64-unknown-linux-gnu` and
+`x86_64-unknown-linux-musl`) and ship it with that catalog in every daemon
+archive.
 
 The package's `operator.toml` is the closed sidecar of the allowlisted Hermes
 operator payload in its `operator/` directory. The CLI verifies the sidecar and
