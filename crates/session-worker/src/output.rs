@@ -125,6 +125,11 @@ const SEARCH_EXCERPT_BEFORE_BYTES: usize = 64;
 
 /// Builds one hit: absolute offsets of the match and its containing line, and
 /// a bounded lossy UTF-8 excerpt of that line around the match.
+///
+/// The excerpt is at most [`OUTPUT_SEARCH_EXCERPT_BYTES`] bytes and both of its
+/// edges lie on a UTF-8 character boundary of the retained bytes, so a window
+/// that starts or ends beside a match in a multi-byte line never decodes a
+/// partial codepoint into U+FFFD.
 fn build_search_hit(bytes: &[u8], base: u64, match_start: u64) -> OutputSearchHit {
     let relative_start =
         usize::try_from(match_start - base).expect("match position within the snapshot buffer");
@@ -138,7 +143,18 @@ fn build_search_hit(bytes: &[u8], base: u64, match_start: u64) -> OutputSearchHi
         .map_or(bytes.len(), |position| relative_start + position + 1);
     // Window starts at the line when it begins near the match, else shortly
     // before the match, and never exceeds the line or the excerpt cap.
-    let excerpt_start = line_start.max(relative_start.saturating_sub(SEARCH_EXCERPT_BEFORE_BYTES));
+    let mut excerpt_start =
+        line_start.max(relative_start.saturating_sub(SEARCH_EXCERPT_BEFORE_BYTES));
+    // Clip the window start forward to a character boundary: starting inside a
+    // codepoint would decode its tail as U+FFFD and lose the first real
+    // character of the excerpt. The match itself is never passed, because a
+    // byte-regex match may begin inside an invalid sequence.
+    while excerpt_start < relative_start
+        && excerpt_start < bytes.len()
+        && (bytes[excerpt_start] & 0xC0) == 0x80
+    {
+        excerpt_start += 1;
+    }
     let mut excerpt_end = line_end
         .min(excerpt_start + OUTPUT_SEARCH_EXCERPT_BYTES)
         .max(excerpt_start);
@@ -159,11 +175,24 @@ fn build_search_hit(bytes: &[u8], base: u64, match_start: u64) -> OutputSearchHi
             break;
         }
     }
+    let decoded = String::from_utf8_lossy(excerpt_bytes);
+    // Lossy decoding replaces one invalid byte with a three-byte U+FFFD, so a
+    // window of at most the cap can still decode past it; clip the decoded
+    // text on a character boundary to keep the documented byte bound.
+    let excerpt = if decoded.len() > OUTPUT_SEARCH_EXCERPT_BYTES {
+        let mut end = OUTPUT_SEARCH_EXCERPT_BYTES;
+        while !decoded.is_char_boundary(end) {
+            end -= 1;
+        }
+        decoded[..end].to_owned()
+    } else {
+        decoded.into_owned()
+    };
     OutputSearchHit {
         offset: match_start,
         line_start: base + line_start as u64,
         line_end: base + line_end as u64,
-        excerpt: String::from_utf8_lossy(excerpt_bytes).into_owned(),
+        excerpt,
     }
 }
 
@@ -1066,7 +1095,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::{OutputCompletion, OutputEvent, OutputHub, OutputSnapshot, RingError};
     use pohunek_terminal::TerminalSnapshot;
-    use pohunek_worker_protocol::MAX_DATA_PAYLOAD_BYTES;
+    use pohunek_worker_protocol::{MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -1109,6 +1138,46 @@ mod tests {
             OutputSnapshot::Replay { chunk, watermark: 6 }
                 if chunk.offset == 2 && &*chunk.bytes == b"cdef"
         ));
+    }
+
+    #[test]
+    fn search_excerpt_starts_on_a_character_boundary_within_its_byte_cap() {
+        // A needle between two runs of 100 box-drawing characters (U+2500,
+        // three bytes each). The 64-byte left margin lands inside a codepoint,
+        // so the window start moves forward to the next character boundary:
+        // the excerpt keeps the needle, stays valid UTF-8 and stays inside the
+        // excerpt cap.
+        let mut bytes = "\u{2500}".repeat(100).into_bytes();
+        bytes.extend_from_slice(b"needle");
+        bytes.extend_from_slice("\u{2500}".repeat(100).as_bytes());
+        bytes.push(b'\n');
+        let hub = OutputHub::new(4096, 64, 2, 10).expect("hub");
+        hub.push(&bytes).expect("push");
+
+        let searched = hub
+            .search(
+                "needle",
+                4,
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .expect("search");
+        assert_eq!(searched.hits.len(), 1);
+        let excerpt = &searched.hits[0].excerpt;
+        assert!(excerpt.contains("needle"), "{excerpt:?}");
+        assert!(
+            excerpt.len() <= OUTPUT_SEARCH_EXCERPT_BYTES,
+            "the excerpt stays inside its byte cap: {} bytes",
+            excerpt.len()
+        );
+        assert!(
+            !excerpt.contains('\u{FFFD}'),
+            "both edges sit on a character boundary: {excerpt:?}"
+        );
+        assert_eq!(
+            excerpt.chars().next(),
+            Some('\u{2500}'),
+            "the excerpt starts on the first complete character of its window"
+        );
     }
 
     #[test]
