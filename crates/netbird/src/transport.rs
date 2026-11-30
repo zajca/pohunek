@@ -70,14 +70,9 @@ impl SharedStatus {
     async fn get_or_read<F, Fut>(&self, read: F) -> Result<SharedView, NetbirdError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<NetbirdStatus, NetbirdError>>,
+        Fut: std::future::Future<Output = Result<SharedView, NetbirdError>>,
     {
-        self.cell
-            .get_or_try_init(|| async move {
-                read().await.map(|status| SharedView::Full(Arc::new(status)))
-            })
-            .await
-            .cloned()
+        self.cell.get_or_try_init(read).await.cloned()
     }
 }
 
@@ -100,9 +95,8 @@ pub struct PeerStatePolicy {
 }
 
 impl fmt::Debug for PeerStatePolicy {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PeerStatePolicy")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerStatePolicy")
             .field("connecting_stale", &self.connecting_stale)
             .finish_non_exhaustive()
     }
@@ -120,7 +114,10 @@ impl PeerStatePolicy {
     /// `clock`.
     #[must_use]
     pub fn with_clock(connecting_stale: Duration, clock: Clock) -> Self {
-        Self { connecting_stale, clock }
+        Self {
+            connecting_stale,
+            clock,
+        }
     }
 }
 
@@ -140,9 +137,8 @@ pub struct NetbirdTransport {
 }
 
 impl fmt::Debug for NetbirdTransport {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("NetbirdTransport")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetbirdTransport")
             .field("id", &self.id)
             .field("status_deadline", &self.status_deadline)
             .field("has_static_peers", &self.static_peers.is_some())
@@ -163,12 +159,7 @@ impl NetbirdTransport {
     /// may run.
     #[must_use]
     pub fn with_status_deadline(status_deadline: Duration) -> Self {
-        Self::configured(
-            status_deadline,
-            None,
-            None,
-            PeerStatePolicy::default(),
-        )
+        Self::configured(status_deadline, None, None, PeerStatePolicy::default())
     }
 
     /// Create the adapter with `status_deadline` and owner-configured static
@@ -216,7 +207,15 @@ impl NetbirdTransport {
                 Err(error) => return Err(map_error(error, &self.id)),
             },
             Some(shared) => shared
-                .get_or_read(|| crate::run_status_async(self.status_deadline))
+                .get_or_read(|| async {
+                    match crate::run_status_async(self.status_deadline).await {
+                        Ok(status) => Ok(SharedView::Full(Arc::new(status))),
+                        Err(NetbirdError::DetailRestricted { daemon_status }) => {
+                            Ok(SharedView::Restricted { daemon_status })
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
                 .await
                 .map_err(|error| map_error(error, &self.id))?,
         };

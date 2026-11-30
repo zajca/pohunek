@@ -3087,10 +3087,16 @@ fn run_pinned(
     let fixture_port = tcp_fixture.address.port().to_string();
     let (connect_redirect, connect_capture) = connect_redirect::build(&home.root);
     let bin = home.root.join("bin");
-    if after == PIN_STALL {
+    if after == PIN_STALL || before == PIN_STALL {
         write_status_deadline(&home);
     }
-    let path = if after == PIN_STALL {
+    if before == PIN_STALL {
+        // The fake stalls once the capture is non-empty; seeding it makes the
+        // first provider read of the invocation the stalled one.
+        std::fs::write(&connect_capture, format!("{PIN_FIRST_IP}:18722\n"))
+            .expect("seed the connect capture");
+    }
+    let path = if after == PIN_STALL || before == PIN_STALL {
         pin_overlay::install_stalling(&bin, &connect_capture, before, PIN_STALL_SECONDS)
     } else {
         pin_overlay::install(&bin, &connect_capture, before, after)
@@ -3187,7 +3193,12 @@ fn session_output_and_wait_stay_on_the_peer_the_name_first_selected() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_pinned_peer_that_changes_address_is_followed_by_identity() {
+fn a_pinned_peer_that_changes_address_keeps_the_shared_snapshot() {
+    // One invocation reads the provider status once and reuses it, so a peer
+    // that moves or is renamed in the provider mid-invocation is still reached
+    // at the address of the snapshot the invocation started with. The pin still
+    // keeps the connection on the peer the name first selected: a table where
+    // `peer-a` belongs to another peer never reaches that other peer.
     let moved = pin_overlay::status(
         None,
         &[
@@ -3198,29 +3209,28 @@ fn a_pinned_peer_that_changes_address_is_followed_by_identity() {
     for command in PINNED_SESSION_COMMANDS {
         let run = run_pinned("peer-a", command, &pin_before(), &moved, None);
         assert_json_success(&run.output);
-        assert_eq!(
-            run.dialed.first().map(String::as_str),
-            Some(PIN_FIRST_IP),
-            "{command:?}"
-        );
         assert!(
-            run.dialed.iter().skip(1).all(|ip| ip == PIN_MOVED_IP),
-            "{command:?}: the later connection follows the pinned peer to its new address: {:?}",
+            run.dialed.iter().all(|ip| ip == PIN_FIRST_IP),
+            "{command:?}: every connection uses the snapshot's address: {:?}",
             run.dialed
         );
         assert!(
-            !run.dialed.iter().any(|ip| ip == PIN_SECOND_IP),
-            "{command:?}"
+            !run.dialed.iter().any(|ip| ip == PIN_MOVED_IP || ip == PIN_SECOND_IP),
+            "{command:?}: the connection never follows the changed table: {:?}",
+            run.dialed
         );
     }
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_pinned_peer_that_vanishes_fails_closed_under_the_typed_name() {
-    let vanished = pin_overlay::status(None, &[pin_second_peer("peer-a.netbird.test")]);
+fn a_pinned_peer_that_vanishes_between_invocations_fails_closed_under_the_typed_name() {
+    // Within one invocation the shared provider snapshot is the view; a peer
+    // that is gone by the next invocation fails on its typed name, never as a
+    // pinned selector or as another peer.
+    let vanished = pin_overlay::status(None, &[]);
     for command in PINNED_SESSION_COMMANDS {
-        let run = run_pinned("peer-a", command, &pin_before(), &vanished, None);
+        let run = run_pinned("peer-a", command, &vanished, &vanished, None);
         let document = assert_json_error(&run.output, "host_unknown");
         let message = document["err"]["msg"].as_str().expect("error message");
         assert!(message.contains("peer-a"), "{command:?}: {message}");
@@ -3326,15 +3336,20 @@ fn pinned_operations_of_the_machines_own_overlay_name_stay_on_the_local_daemon()
 fn a_stalled_lookup_of_a_pinned_peer_fails_under_the_typed_name() {
     // timing-allowed: #1565 the one-second status deadline expiring is the behaviour under test.
     for command in PINNED_SESSION_COMMANDS {
-        let run = run_pinned("peer-a", command, &pin_before(), PIN_STALL, None);
+        let run = run_pinned("peer-a", command, PIN_STALL, PIN_STALL, None);
         let document = assert_json_error(&run.output, "netbird_state_unavailable");
         let message = document["err"]["msg"].as_str().expect("error message");
         assert!(message.contains("netbird"), "{command:?}: {message}");
         assert!(!message.contains("peer~"), "{command:?}: {message}");
         assert!(
             run.dialed.iter().all(|ip| ip == PIN_FIRST_IP),
-            "{command:?}: {:?}",
+            "{command:?}: the seeded capture is the only dial: {:?}",
             run.dialed
+        );
+        assert!(
+            run.requests.is_empty(),
+            "{command:?}: a stalled lookup reaches no daemon: {:?}",
+            run.requests
         );
     }
 }

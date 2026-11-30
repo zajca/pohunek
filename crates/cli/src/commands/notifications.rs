@@ -342,11 +342,13 @@ async fn list_on_target(
     .await
     {
         Ok(result) => result,
-        Err(_elapsed) => Err(CliError::Client(pohunek_client::ClientError::RequestTimeout {
-            host: Some(host_id),
-            timeout: deadline,
-        })
-        .to_protocol_error()),
+        Err(_elapsed) => Err(
+            CliError::Client(pohunek_client::ClientError::RequestTimeout {
+                host: Some(host_id),
+                timeout: deadline,
+            })
+            .to_protocol_error(),
+        ),
     }
 }
 

@@ -13,6 +13,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -134,10 +135,10 @@ fn write_overlays(config_home: &Path) {
 
 /// Writes the per-peer port map of the connect interposer.
 fn write_port_map(path: &Path, entries: &[(&str, u16)]) {
-    let body = entries
-        .iter()
-        .map(|(ip, port)| format!("{ip} {port}\n"))
-        .collect::<String>();
+    let body = entries.iter().fold(String::new(), |mut body, (ip, port)| {
+        let _ = writeln!(body, "{ip} {port}");
+        body
+    });
     pohunek_test_support::fs::write_file(path, body).expect("write the port map");
 }
 
@@ -238,10 +239,8 @@ impl Fixture {
                 Some("2026-11-30T03:00:00Z"),
             ),
         ];
-        let document = pin_overlay::status_from_entries(
-            Some(("self.netbird.test", SELF_IP)),
-            peers.to_vec(),
-        );
+        let document =
+            pin_overlay::status_from_entries(Some(("self.netbird.test", SELF_IP)), &peers);
         pin_overlay::install_counting(&self.bin, &document, &self.count, &self.parent)
     }
 
@@ -360,9 +359,7 @@ fn a_disconnected_peer_fails_fast_with_its_state() {
 
     let document = document(&output);
     assert_eq!(document["err"]["code"], "host_unreachable", "{document}");
-    let message = document["err"]["msg"]
-        .as_str()
-        .expect("the error message");
+    let message = document["err"]["msg"].as_str().expect("the error message");
     assert!(
         message.contains("Disconnected"),
         "the refusal names the observed state: {message}"

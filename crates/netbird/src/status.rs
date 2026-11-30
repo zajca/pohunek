@@ -144,7 +144,9 @@ impl Peer {
     /// The provider's connection state as it spells it, when reported.
     #[must_use]
     pub fn connection_status(&self) -> Option<&str> {
-        self.connection_status.as_deref().filter(|value| !value.is_empty())
+        self.connection_status
+            .as_deref()
+            .filter(|value| !value.is_empty())
     }
 
     /// True when this peer's connection status equals `"Connected"`
@@ -466,15 +468,18 @@ async fn run_status_async_at(
     // paths still kill the probe's process group; only the shell supervisor's
     // abrupt-caller-death watchdog is not available here (see
     // `pohunek_platform::bounded_command::run_bounded_direct`).
-    let output =
-        pohunek_platform::bounded_command::run_bounded_direct(program, &NETBIRD_STATUS_ARGS, deadline)
-            .await
-            .map_err(|err| match err {
-                BoundedError::Io(err) => command_error(program, &err),
-                BoundedError::Expired(deadline) => NetbirdError::StateUnavailable(format!(
-                    "`netbird status` did not answer within {deadline:?}"
-                )),
-            })?;
+    let output = pohunek_platform::bounded_command::run_bounded_direct(
+        program,
+        &NETBIRD_STATUS_ARGS,
+        deadline,
+    )
+    .await
+    .map_err(|err| match err {
+        BoundedError::Io(err) => command_error(program, &err),
+        BoundedError::Expired(deadline) => NetbirdError::StateUnavailable(format!(
+            "`netbird status` did not answer within {deadline:?}"
+        )),
+    })?;
     status_from_output(&output)
 }
 

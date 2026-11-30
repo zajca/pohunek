@@ -618,7 +618,10 @@ impl Client {
             ResolvedHost::Remote { .. } => {
                 let registry = crate::default_overlay_registry()?;
                 Self::connect_resolved_with_registry_and_options(
-                    resolved, socket_path, registry, options,
+                    resolved,
+                    socket_path,
+                    registry,
+                    options,
                 )
                 .await
             }

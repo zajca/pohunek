@@ -182,9 +182,9 @@ pub(crate) async fn run_list(
 ) -> Result<(), CliError> {
     let projects = Client::within_read_deadline(paths, host, async {
         let mut client = Client::connect_read(host, paths).await?;
-        Ok(client
+        client
             .call::<method::ProjectList>(list_params(filters))
-            .await?)
+            .await
     })
     .await?;
     if json {

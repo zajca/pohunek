@@ -50,7 +50,9 @@ fn registry(state: &str, last: Option<&str>, now_after_last: Duration) -> Overla
     let status = provider_status(state, last);
     let now = status.peers()[0]
         .last_status_update_time()
-        .map_or(SystemTime::UNIX_EPOCH, |last_time| last_time + now_after_last);
+        .map_or(SystemTime::UNIX_EPOCH, |last_time| {
+            last_time + now_after_last
+        });
     let clock = Arc::new(move || now);
     let transport = NetbirdTransport::configured(
         Duration::from_secs(1),
@@ -71,7 +73,10 @@ fn refused_state(error: RegistryError) -> String {
         panic!("one configured overlay answers with one failure");
     };
     let OverlayError::PeerNotConnected { host, state, .. } = &failure.error else {
-        panic!("a refused peer is a peer-state refusal: {:?}", failure.error);
+        panic!(
+            "a refused peer is a peer-state refusal: {:?}",
+            failure.error
+        );
     };
     assert_eq!(host, PEER);
     state.clone()
@@ -79,7 +84,11 @@ fn refused_state(error: RegistryError) -> String {
 
 #[tokio::test]
 async fn a_disconnected_peer_fails_fast_with_its_state() {
-    let registry = registry("Disconnected", Some("2026-11-30T03:00:00Z"), Duration::from_secs(1));
+    let registry = registry(
+        "Disconnected",
+        Some("2026-11-30T03:00:00Z"),
+        Duration::from_secs(1),
+    );
 
     let error = registry
         .resolve_host(PEER)
@@ -90,7 +99,11 @@ async fn a_disconnected_peer_fails_fast_with_its_state() {
 
 #[tokio::test]
 async fn a_peer_connecting_past_the_threshold_fails_fast() {
-    let registry = registry("Connecting", Some("2026-11-30T03:00:00Z"), Duration::from_secs(30));
+    let registry = registry(
+        "Connecting",
+        Some("2026-11-30T03:00:00Z"),
+        Duration::from_secs(30),
+    );
 
     let error = registry
         .resolve_host(PEER)
@@ -101,7 +114,11 @@ async fn a_peer_connecting_past_the_threshold_fails_fast() {
 
 #[tokio::test]
 async fn a_peer_connecting_within_the_threshold_resolves() {
-    let registry = registry("Connecting", Some("2026-11-30T03:00:00Z"), Duration::from_secs(2));
+    let registry = registry(
+        "Connecting",
+        Some("2026-11-30T03:00:00Z"),
+        Duration::from_secs(2),
+    );
 
     let route = registry
         .resolve_host(PEER)
@@ -112,7 +129,11 @@ async fn a_peer_connecting_within_the_threshold_resolves() {
 
 #[tokio::test]
 async fn an_idle_peer_still_resolves() {
-    let registry = registry("Idle", Some("2026-11-30T03:00:00Z"), Duration::from_secs(3_600));
+    let registry = registry(
+        "Idle",
+        Some("2026-11-30T03:00:00Z"),
+        Duration::from_secs(3_600),
+    );
 
     let route = registry
         .resolve_host(PEER)

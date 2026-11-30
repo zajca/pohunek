@@ -2,7 +2,7 @@
 //! own.
 //!
 //! The peer accepts the connection and never answers, which is what a black
-//! holed overlay peer looks like once NetBird has a stale route. Virtual time
+//! holed overlay peer looks like once `NetBird` has a stale route. Virtual time
 //! makes the deadline the only thing that moves, so the assertion is about the
 //! configured value, not about how long the test happened to run.
 

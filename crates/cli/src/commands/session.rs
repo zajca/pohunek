@@ -1009,7 +1009,7 @@ pub(crate) async fn run_list(
     let params = list_params(filters);
     let sessions = Client::within_read_deadline(paths, host, async {
         let mut client = Client::connect_read(host, paths).await?;
-        Ok(client.session_list(params).await?)
+        client.session_list(params).await
     })
     .await?;
 
@@ -1040,7 +1040,12 @@ struct AllHostsSessions {
 }
 
 impl AllHostsSessionEntry {
-    fn success(host_id: String, transport_target: String, sessions: Vec<SessionInfo>, elapsed: Duration) -> Self {
+    fn success(
+        host_id: String,
+        transport_target: String,
+        sessions: Vec<SessionInfo>,
+        elapsed: Duration,
+    ) -> Self {
         Self {
             host_id,
             transport_target,
@@ -1097,17 +1102,14 @@ async fn run_list_all_hosts(
             let started = std::time::Instant::now();
             let outcome = tokio::time::timeout(deadline, async {
                 let mut client = Client::connect_read(&transport_target, paths).await?;
-                Ok::<_, CliError>(client.session_list(params).await?)
+                client.session_list(params).await
             })
             .await;
             let elapsed = started.elapsed();
             match outcome {
-                Ok(Ok(sessions)) => AllHostsSessionEntry::success(
-                    host_id,
-                    transport_target,
-                    sessions,
-                    elapsed,
-                ),
+                Ok(Ok(sessions)) => {
+                    AllHostsSessionEntry::success(host_id, transport_target, sessions, elapsed)
+                }
                 Ok(Err(error)) => AllHostsSessionEntry::failure(
                     host_id,
                     transport_target,
@@ -1159,25 +1161,28 @@ fn render_all_hosts_list(
     for entry in entries {
         match (&entry.sessions, &entry.error_code, &entry.last_error) {
             (Some(sessions), _, _) => {
-                rendered.push_str(&format!(
-                    "host {} ({} sessions, {} ms)\n",
+                let _ = writeln!(
+                    rendered,
+                    "host {} ({} sessions, {} ms)",
                     entry.host_id,
                     sessions.len(),
                     entry.elapsed_ms
-                ));
+                );
                 rendered.push_str(&render_list_output(sessions, filters, output_mode)?);
             }
             (None, Some(code), Some(message)) => {
-                rendered.push_str(&format!(
-                    "host {} ({} ms)\n  error: {code}: {message}\n",
+                let _ = writeln!(
+                    rendered,
+                    "host {} ({} ms)\n  error: {code}: {message}",
                     entry.host_id, entry.elapsed_ms
-                ));
+                );
             }
             _ => {
-                rendered.push_str(&format!(
-                    "host {} ({} ms)\n  error: host_unreachable: no result\n",
+                let _ = writeln!(
+                    rendered,
+                    "host {} ({} ms)\n  error: host_unreachable: no result",
                     entry.host_id, entry.elapsed_ms
-                ));
+                );
             }
         }
     }
@@ -1199,9 +1204,9 @@ pub(crate) async fn run_inspect(
 ) -> Result<(), CliError> {
     let info = Client::within_read_deadline(paths, host.label(), async {
         let mut client = Client::connect_pinned_read(host, paths).await?;
-        Ok(client
+        client
             .call::<method::SessionInspect>(SessionId(target.session_id.clone()))
-            .await?)
+            .await
     })
     .await?;
 

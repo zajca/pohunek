@@ -42,9 +42,7 @@ pub(crate) fn registry_at(config_dir: &Path) -> Result<OverlayRegistry, CliError
 }
 
 fn overlay_at(config_dir: &Path) -> Result<CachedOverlay, CliError> {
-    let mut cached = cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut cached = cache().lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(entry) = cached.get(config_dir) {
         return Ok(entry.clone());
     }

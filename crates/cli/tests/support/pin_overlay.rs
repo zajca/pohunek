@@ -57,7 +57,7 @@ pub(crate) fn peer_entry(peer: &Peer, state: &str, last_status_update: Option<&s
 }
 
 /// The `status --json` document of a machine named `own` holding `entries`.
-pub(crate) fn status_from_entries(own: Option<(&str, &str)>, entries: Vec<Value>) -> String {
+pub(crate) fn status_from_entries(own: Option<(&str, &str)>, entries: &[Value]) -> String {
     let mut document = json!({ "peers": { "details": entries } });
     if let Some((fqdn, ip)) = own {
         document["fqdn"] = json!(fqdn);
@@ -132,7 +132,8 @@ pub(crate) fn install_stalling(
 }
 
 /// The `NetBird` addresses the CLI dialed, in order, without ports.
-pub(crate) fn dialed_ips(capture: &Path) -> Vec<String> {    fs::read_to_string(capture)
+pub(crate) fn dialed_ips(capture: &Path) -> Vec<String> {
+    fs::read_to_string(capture)
         .unwrap_or_default()
         .lines()
         .map(|line| line.split(':').next().unwrap_or(line).to_owned())

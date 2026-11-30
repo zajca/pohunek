@@ -18,6 +18,10 @@ use std::process::Command;
 /// Compiles the interposer into `dir` and returns the library path and the
 /// file it appends every original overlay-range target to (`<ip>:<port>`, or
 /// `[<ip>]:<port>` for IPv6).
+#[expect(
+    clippy::too_many_lines,
+    reason = "the function is one shape: a C source literal and the one compiler invocation for it"
+)]
 pub(crate) fn build(dir: &Path) -> (PathBuf, PathBuf) {
     // The production resolver must reject loopback as a NetBird peer. This
     // process-local interposer preserves that validation: the CLI resolves and

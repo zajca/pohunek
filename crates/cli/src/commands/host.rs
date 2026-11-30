@@ -73,7 +73,7 @@ pub(crate) async fn fetch_records(
 pub(crate) async fn run_inspect(host: &str, paths: &Paths, json: bool) -> Result<(), CliError> {
     let caps: HostCapabilities = Client::within_read_deadline(paths, host, async {
         let mut client = Client::connect_read(host, paths).await?;
-        Ok(client.call::<method::HostInspect>(()).await?)
+        client.call::<method::HostInspect>(()).await
     })
     .await?;
 
@@ -98,9 +98,7 @@ pub(crate) async fn run_governance_inspect(
 ) -> Result<(), CliError> {
     let status: HostGovernanceStatus = Client::within_read_deadline(paths, host, async {
         let mut client = Client::connect_read(host, paths).await?;
-        Ok(client
-            .call::<method::HostGovernanceInspect>(())
-            .await?)
+        client.call::<method::HostGovernanceInspect>(()).await
     })
     .await?;
 

@@ -239,8 +239,7 @@ pub(crate) fn peer_target(record: &HostRecord) -> Option<HostTarget> {
         record.peer_id.as_deref(),
         record.fqdn.as_deref(),
     )?;
-    let transport_target =
-        pohunek_client::remote_host_with_port(&host_id, record.port).ok()?;
+    let transport_target = pohunek_client::remote_host_with_port(&host_id, record.port).ok()?;
     Some(HostTarget::new(host_id, transport_target))
 }
 

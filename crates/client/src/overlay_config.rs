@@ -552,51 +552,15 @@ fn parse(text: &str) -> Result<OverlayConfig, String> {
         None => None,
         Some(netbird) => Some(parse_static_peers(&providers, &netbird)?),
     };
-    let read_connect_timeout = match raw.read_connect_timeout_ms {
-        None => default_read_connect_timeout(),
-        Some(ms) => u64::try_from(ms)
-            .ok()
-            .filter(|ms| (MIN_READ_CONNECT_TIMEOUT_MS..=MAX_READ_CONNECT_TIMEOUT_MS).contains(ms))
-            .map(Duration::from_millis)
-            .ok_or_else(|| {
-                format!(
-                    "read_connect_timeout_ms must be a number in \
-                     {MIN_READ_CONNECT_TIMEOUT_MS}..={MAX_READ_CONNECT_TIMEOUT_MS}"
-                )
-            })?,
-    };
-    let read_deadline = match raw.read_deadline_ms {
-        None => default_read_deadline(),
-        Some(ms) => u64::try_from(ms)
-            .ok()
-            .filter(|ms| (MIN_READ_DEADLINE_MS..=MAX_READ_DEADLINE_MS).contains(ms))
-            .map(Duration::from_millis)
-            .ok_or_else(|| {
-                format!(
-                    "read_deadline_ms must be a number in \
-                     {MIN_READ_DEADLINE_MS}..={MAX_READ_DEADLINE_MS}"
-                )
-            })?,
-    };
+    let read_connect_timeout = parse_read_connect_timeout(raw.read_connect_timeout_ms)?;
+    let read_deadline = parse_read_deadline(raw.read_deadline_ms)?;
     if read_deadline < read_connect_timeout {
         return Err(format!(
             "read_deadline_ms must be at least read_connect_timeout_ms \
              ({MIN_READ_DEADLINE_MS}..={MAX_READ_DEADLINE_MS} and not shorter)"
         ));
     }
-    let connecting_stale = match raw.connecting_stale_secs {
-        None => DEFAULT_CONNECTING_STALE,
-        Some(secs) => u64::try_from(secs)
-            .ok()
-            .filter(|secs| (MIN_CONNECTING_STALE_SECS..=MAX_CONNECTING_STALE_SECS).contains(secs))
-            .map(Duration::from_secs)
-            .ok_or_else(|| {
-                format!(
-                    "connecting_stale_secs must be a number in \
-                     {MIN_CONNECTING_STALE_SECS}..={MAX_CONNECTING_STALE_SECS}"
-                )
-            })?,
-    };
+    let connecting_stale = parse_connecting_stale(raw.connecting_stale_secs)?;
     Ok(OverlayConfig {
         providers,
         port,
@@ -608,6 +572,57 @@ fn parse(text: &str) -> Result<OverlayConfig, String> {
         shared_status: SharedStatus::new(),
         from_file: true,
     })
+}
+
+/// Validate `read_connect_timeout_ms`.
+fn parse_read_connect_timeout(raw: Option<i64>) -> Result<Duration, String> {
+    match raw {
+        None => Ok(default_read_connect_timeout()),
+        Some(ms) => u64::try_from(ms)
+            .ok()
+            .filter(|ms| (MIN_READ_CONNECT_TIMEOUT_MS..=MAX_READ_CONNECT_TIMEOUT_MS).contains(ms))
+            .map(Duration::from_millis)
+            .ok_or_else(|| {
+                format!(
+                    "read_connect_timeout_ms must be a number in \
+                     {MIN_READ_CONNECT_TIMEOUT_MS}..={MAX_READ_CONNECT_TIMEOUT_MS}"
+                )
+            }),
+    }
+}
+
+/// Validate `read_deadline_ms`.
+fn parse_read_deadline(raw: Option<i64>) -> Result<Duration, String> {
+    match raw {
+        None => Ok(default_read_deadline()),
+        Some(ms) => u64::try_from(ms)
+            .ok()
+            .filter(|ms| (MIN_READ_DEADLINE_MS..=MAX_READ_DEADLINE_MS).contains(ms))
+            .map(Duration::from_millis)
+            .ok_or_else(|| {
+                format!(
+                    "read_deadline_ms must be a number in \
+                     {MIN_READ_DEADLINE_MS}..={MAX_READ_DEADLINE_MS}"
+                )
+            }),
+    }
+}
+
+/// Validate `connecting_stale_secs`.
+fn parse_connecting_stale(raw: Option<i64>) -> Result<Duration, String> {
+    match raw {
+        None => Ok(DEFAULT_CONNECTING_STALE),
+        Some(secs) => u64::try_from(secs)
+            .ok()
+            .filter(|secs| (MIN_CONNECTING_STALE_SECS..=MAX_CONNECTING_STALE_SECS).contains(secs))
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                format!(
+                    "connecting_stale_secs must be a number in \
+                     {MIN_CONNECTING_STALE_SECS}..={MAX_CONNECTING_STALE_SECS}"
+                )
+            }),
+    }
 }
 
 /// Validate the `[netbird]` table and build its static peers.
