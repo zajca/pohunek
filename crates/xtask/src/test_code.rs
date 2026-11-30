@@ -1104,15 +1104,35 @@ mod tests {
         );
         // A `#[cfg(test)]` on a macro statement ends at its depth-0 `;`: the
         // statement itself is test code and the following item is not. This
-        // covers both guards of `attributed_items`: the `::` rejection (the
-        // `crate::m!()` before the `;` is a path, not an `ident :` field)
-        // and the depth-0 `;` terminator that ends the span on a misjudged
-        // item.
+        // case needs both guards reverted to turn red (`at_field`'s `::`
+        // rejection and `end_of_field`'s depth-0 `;`); the two cases below
+        // isolate each guard on its own.
         let statement = "#[cfg(test)]\ncrate::m!(@);\nfn after() {\n    let p = @;\n}\n";
         assert_eq!(
             lines_of("crates/demo/src/lib.rs", statement),
             [2],
             "the cfg(test) macro statement is test code, the item after it is not"
+        );
+        // The `::` rejection alone: a `::`-path item is not an `ident :`
+        // field, so `end_of_item` ends the span at the block that follows the
+        // path. Accepting `crate:` as a field makes `end_of_field` run on past
+        // that block and swallow the following item's probe, so this case is
+        // red when only the `::` rejection is reverted.
+        let path_item = "#[cfg(test)]\ncrate::f(@) {}\nfn after() {\n    let p = @;\n}\n";
+        assert_eq!(
+            lines_of("crates/demo/src/lib.rs", path_item),
+            [2],
+            "the cfg(test) path item is test code, the item after it is not"
+        );
+        // The depth-0 `;` terminator alone: a misjudged `ident: ..;` item is
+        // read as a field, and only the depth-0 `;` in `end_of_field` ends its
+        // span. Without that terminator the span runs on into the following
+        // item, so this case is red when only the `;` is reverted.
+        let misjudged = "#[cfg(test)]\nweird: @;\nfn after() {\n    let p = @;\n}\n";
+        assert_eq!(
+            lines_of("crates/demo/src/lib.rs", misjudged),
+            [2],
+            "the cfg(test) field-shaped item ends at its `;`, the following item is not"
         );
     }
 

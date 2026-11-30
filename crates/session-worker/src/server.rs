@@ -9607,6 +9607,7 @@ mod tests {
     async fn an_initialize_without_a_reap_deadline_waits_at_least_its_grace() {
         // A grace longer than the worker's own reap default, which the
         // fallback must not undercut.
+        // timing-allowed: #2629 assertion-only: `grace` is read back through `assert_eq!` on the stop policy and never arms a clock; the only stop in this test uses the `shared.config` defaults, not this binding.
         let grace = crate::config::DEFAULT_KILL_REAP_DEADLINE + Duration::from_secs(1);
         let grace_ms = u64::try_from(grace.as_millis()).expect("grace in milliseconds");
         let directory = pohunek_test_support::tempdir().expect("fixture directory");
