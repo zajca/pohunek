@@ -72,6 +72,10 @@ name = "all"
 path = "tests/all.rs"
 
 [[test]]
+name = "attach_resume_report"
+path = "tests/attach_resume_report.rs"
+
+[[test]]
 name = "release_consumer"
 path = "tests/release_consumer.rs"
 
