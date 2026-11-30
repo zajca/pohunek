@@ -3215,7 +3215,9 @@ fn a_pinned_peer_that_changes_address_keeps_the_shared_snapshot() {
             run.dialed
         );
         assert!(
-            !run.dialed.iter().any(|ip| ip == PIN_MOVED_IP || ip == PIN_SECOND_IP),
+            !run.dialed
+                .iter()
+                .any(|ip| ip == PIN_MOVED_IP || ip == PIN_SECOND_IP),
             "{command:?}: the connection never follows the changed table: {:?}",
             run.dialed
         );
