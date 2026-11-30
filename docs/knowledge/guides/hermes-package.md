@@ -18,7 +18,7 @@ directory holds exactly what the archive holds:
 
 ```text
 runtime-packages/hermes/
-  runtime.toml    runtime descriptor (package pohunek.runtime.hermes 1.0.4)
+  runtime.toml    runtime descriptor (package pohunek.runtime.hermes 1.3.1)
   detect.toml     detection manifest named by `detect_manifest`
   operator.toml   closed sidecar: every operator payload file and its SHA-256
   operator/       the operator plugin payload the sidecar lists
@@ -40,9 +40,11 @@ install trusted by `--sha256` is refused with `package_runtime_not_claimable`.
 
 Releases build the package like every other official package
 (`pohunek-runtime-hermes-<version>.tar.zst` from `runtime-packages/hermes`).
-`compat/matrix.json` attests it for `x86_64-unknown-linux-gnu` and
-`x86_64-unknown-linux-musl`, so the signed catalog entry lists those platforms
-and every Linux daemon archive ships `runtime/packages/hermes.tar.zst` and
+`compat/matrix.json` attests it for `aarch64-apple-darwin`,
+`aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`,
+`x86_64-unknown-linux-gnu` and `x86_64-unknown-linux-musl`, so the signed
+catalog entry lists those platforms and every Linux daemon archive ships
+`runtime/packages/hermes.tar.zst` and
 `runtime/attestations/hermes-<target>.json` beside
 `runtime/runtime-catalog.json`.
 [Installing official packages](runtime-packages.md#install-official-packages-from-a-release)
