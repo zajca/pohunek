@@ -707,6 +707,14 @@ fn overlay_error_to_protocol(error: &overlay::OverlayError) -> ProtocolError {
             format!("host '{host}' matches multiple peers inside {overlay}"),
             Some("use a unique provider peer identity or concrete discovered route".to_owned()),
         ),
+        overlay::OverlayError::PeerNotConnected { host, state, .. } => ProtocolError::new(
+            ErrorClass::Transport,
+            "host_unreachable",
+            format!("host '{host}' cannot be reached on {overlay}: the overlay reports peer state {state}"),
+            Some(format!(
+                "wait until {overlay} reports the peer Connected (it reports {state} now), or select `local`"
+            )),
+        ),
         _ => ProtocolError::new(
             ErrorClass::Discovery,
             "overlay_error",

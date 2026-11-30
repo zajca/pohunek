@@ -100,6 +100,18 @@ pub enum OverlayError {
         /// Bounded, non-secret action that lets this account read the state.
         remedy: String,
     },
+    /// The provider reports the peer with a state the overlay cannot route to
+    /// right now (for example `Disconnected`, or a `Connecting` peer past the
+    /// caller's threshold). The state is what the provider reported.
+    #[error("host '{host}' is not reachable in overlay {overlay}: peer state {state}")]
+    PeerNotConnected {
+        /// User-provided host selector, or the identity the caller asked for.
+        host: String,
+        /// Stable overlay identifier.
+        overlay: OverlayId,
+        /// Bounded, non-secret provider state text.
+        state: String,
+    },
     /// Provider configuration is invalid.
     #[error("overlay {overlay} configuration is invalid: {detail}")]
     InvalidConfig {
@@ -129,6 +141,7 @@ impl OverlayError {
         match self {
             Self::HostUnknown { overlay, .. }
             | Self::PeerCollision { overlay, .. }
+            | Self::PeerNotConnected { overlay, .. }
             | Self::StateUnavailable { overlay, .. }
             | Self::StateRestricted { overlay, .. }
             | Self::InvalidConfig { overlay, .. }
