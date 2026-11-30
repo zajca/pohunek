@@ -22,10 +22,13 @@
 //! cargo nextest run --release -p pohunek-daemon --test remote_echo_latency --run-ignored only --no-capture
 //! ```
 //!
-//! Each timed keystroke is a per-sample marker pair (see [`marker`]): its echo
-//! must arrive before `ECHO_TIMEOUT` and at or above the `2 x LINK_DELAY`
-//! floor, so a stale match of an earlier sample's echo is rejected instead of
-//! under-reporting. The numbers are the result. Post them on issue #2537.
+//! Each timed keystroke is a per-sample marker token (see [`token`]): `Q<run
+//! nonce>-<sample index>Z`, matched contiguously with flood NULs skipped in
+//! bytes received after the send, with the matcher state reset per sample. Its
+//! echo must arrive before `ECHO_TIMEOUT`; a sample below the `2 x LINK_DELAY`
+//! floor fails the run. Because the token occurs in no earlier screen content,
+//! a stale match is impossible by construction. The numbers are the result.
+//! Post them on issue #2537.
 //!
 //! Recorded results (D1 of issue #2537): three full runs at 0bdf6dd76 on an
 //! idle AMD Ryzen 9 9900X (12C/24T, Linux 7.3.6-arch1 `x86_64`, rustc 1.99.0)
@@ -41,6 +44,7 @@ mod support;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,7 +62,7 @@ use tokio_util::codec::{Framed, LinesCodec};
 use pohunek_daemon::api::{DaemonState, HealthInfo, RemoteServer};
 use pohunek_daemon::governance::HostGovernanceService;
 use pohunek_daemon::runtime::{SubprocessWorkerEnvironment, SubprocessWorkerLauncher};
-use pohunek_daemon::session::{SessionRegistry, SessionRegistryConfig};
+use pohunek_daemon::session::{SessionRegistry, SessionRegistryConfig, ShellCommand};
 use pohunek_test_support::worker_binary;
 
 use protocol::method;
@@ -93,36 +97,116 @@ const FLOOD_SAMPLES: u32 = 10;
 /// timed keystroke queues behind the same steady backlog.
 const FLOOD_WARMUP_BYTES: usize = 8 << 20;
 
-/// First byte of every keystroke marker: `!`. It is printable, so unlike a
-/// control byte it survives the terminal-snapshot repaint the attach switches
-/// to when its queue overflows under the flood (a repaint renders screen
-/// cells, so a TAB echo would be dropped with the queued flood and never
-/// reach the client). At the same time `!` appears in neither the prompt, nor
-/// the typed command line, nor any escape sequence a repaint emits, so the
-/// only `!` bytes in the stream are the markers' own.
-const MARKER_PREFIX: u8 = b'!';
+/// The test shell's pinned prompt: `> ` holds no ASCII letter or digit, so no
+/// marker token (letters, digits and `-` only) can appear in it. The prompt
+/// is pinned through the shell command itself because `PS1` is not on the
+/// worker environment allowlist.
+const PINNED_PS1: &str = "> ";
 
-/// Second byte of the marker of sample `index`: cycles over the printable
-/// ASCII range so every sample of a scenario gets a distinct marker pair.
-fn marker_byte(index: u32) -> u8 {
-    const FIRST: u8 = b'!';
-    const LAST: u8 = 0x7E;
-    const PRINTABLE: u32 = (LAST - FIRST + 1) as u32;
-    FIRST + (index % PRINTABLE) as u8
+/// Run nonce shared by every token of one scenario run: process id plus a
+/// per-run counter, so tokens of different runs never collide either.
+static RUN_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn next_nonce() -> u64 {
+    (u64::from(std::process::id()) << 32) | RUN_NONCE.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The marker pair typed as the keystroke of sample `index`.
-fn marker(index: u32) -> [u8; 2] {
-    [MARKER_PREFIX, marker_byte(index)]
+/// The marker token typed as the keystroke of sample `index` of the run with
+/// `nonce`: `Q<nonce>-<index>Z`, ASCII letters, digits and `-` only — no
+/// shell-special and no prompt characters. It is printable, so it survives the
+/// terminal-snapshot repaint the attach switches to when its queue overflows
+/// under the flood (a control byte would be dropped with the queued flood), and
+/// because it embeds the run nonce and the sample index it cannot occur in any
+/// earlier screen content: the pinned prompt, the command line and repaint
+/// escape sequences hold no `Q`, and repaints only re-render earlier tokens.
+fn token(nonce: u64, index: u32) -> String {
+    format!("Q{nonce:x}-{index}Z")
 }
 
-/// The warm-up marker: a `!` space pair, distinct from every sample marker.
-const WARMUP_MARKER: [u8; 2] = [MARKER_PREFIX, b' '];
+/// Streaming matcher for one sample's token: the token must match
+/// contiguously in the received bytes with NUL bytes (the `/dev/zero` flood)
+/// skipped. State is reset per sample and only bytes received after that
+/// sample's send are fed, so a match is necessarily the echo of the token just
+/// typed — a stale match is impossible by construction, because repaints only
+/// re-render earlier tokens and the current token occurs in no earlier screen
+/// content.
+struct TokenMatcher {
+    token: Vec<u8>,
+    progress: usize,
+}
+
+impl TokenMatcher {
+    fn new(token: &[u8]) -> Self {
+        Self {
+            token: token.to_vec(),
+            progress: 0,
+        }
+    }
+
+    /// Feeds received bytes; returns true once the token has matched.
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &byte in bytes {
+            if byte == 0 {
+                continue; // flood NULs never break the token's contiguity
+            }
+            if byte == self.token[self.progress] {
+                self.progress += 1;
+                if self.progress == self.token.len() {
+                    return true;
+                }
+            } else if byte == self.token[0] {
+                // `Q` occurs only at the token start, so a mismatch restarts
+                // cleanly at a fresh token beginning.
+                self.progress = 1;
+            } else {
+                self.progress = 0;
+            }
+        }
+        false
+    }
+}
+
+/// Self-test of the matcher, run once per scenario: a captured repaint byte
+/// sequence (prompt row plus echo line carrying only earlier tokens) must not
+/// match the current sample's token, and the token itself — also when split
+/// by flood NULs across reads — must match. A token matched before it was sent
+/// would fail the run here.
+fn matcher_self_test(nonce: u64) {
+    let earlier = token(nonce, 0);
+    let current = token(nonce, 1);
+    let repaint =
+        format!("{PINNED_PS1}dd if=/dev/zero {earlier}\x1b[2J\x1b[H{PINNED_PS1}{earlier}");
+    let mut matcher = TokenMatcher::new(current.as_bytes());
+    assert!(
+        !matcher.feed(repaint.as_bytes()),
+        "a repaint carrying only earlier tokens must not match the current token"
+    );
+    assert!(
+        !matcher.feed(b"\x00\x00\x00"),
+        "flood NULs alone must not match"
+    );
+    let mut matcher = TokenMatcher::new(current.as_bytes());
+    assert!(
+        matcher.feed(current.as_bytes()),
+        "the sent token must match"
+    );
+    let mut matcher = TokenMatcher::new(current.as_bytes());
+    let bytes = current.as_bytes();
+    assert!(!matcher.feed(&bytes[..3]), "a partial token must not match");
+    assert!(
+        !matcher.feed(b"\x00"),
+        "an interleaved flood NUL must not match"
+    );
+    assert!(
+        matcher.feed(&bytes[3..]),
+        "the token split by flood NULs must still match contiguously"
+    );
+}
 
 /// Lowest latency a fresh keystroke-to-echo round trip can take: each proxy
-/// pump sleeps [`LINK_DELAY`] per chunk in each direction, so an echo that
-/// arrives below `2 * LINK_DELAY` was not produced by the marker just typed
-/// (a stale match), and the sample is rejected.
+/// pump sleeps [`LINK_DELAY`] per chunk in each direction, so a sample below
+/// `2 * LINK_DELAY` was not produced by the token just typed (a stale match)
+/// and fails the run.
 fn echo_floor() -> Duration {
     LINK_DELAY * 2
 }
@@ -141,6 +225,14 @@ impl Request {
     fn make(id: &str, m: &str, params: Value) -> ProtocolRequest {
         ProtocolRequest::new(id, m, params).expect("valid test request")
     }
+}
+
+/// The test shell with the prompt pinned to [`PINNED_PS1`]: `PS1` is not on the
+/// worker environment allowlist, so the prompt is pinned through the shell
+/// command itself — the outer `sh -c` sets it and execs an interactive shell.
+fn pinned_shell() -> ShellCommand {
+    let inner = format!("PS1='{PINNED_PS1}' exec /bin/sh -i");
+    ShellCommand::new("/bin/sh", ["-c".to_owned(), inner])
 }
 
 /// Directory name, next to the socket, that sessions of a fixture work in.
@@ -192,7 +284,7 @@ async fn spawn_remote_server(
         daemon_socket: socket.clone(),
     };
     let config = SessionRegistryConfig {
-        shell_command: support::hermetic_shell(),
+        shell_command: pinned_shell(),
         socket_path: Some(socket.clone()),
         worker_runtime_root: Some(worker_environment.runtime_home.join("pohunek/workers")),
         worker_state_root: Some(worker_environment.state_home.join("pohunek/workers")),
@@ -360,34 +452,28 @@ async fn create_session(
     serde_json::from_value(ok_payload(exchange(framed, &request).await)).expect("session info")
 }
 
-/// Sends one keystroke marker over the attach stream and returns the time
-/// until its echo arrives.
+/// Sends one keystroke token over the attach stream and returns the time until
+/// its echo arrives.
 ///
-/// The scanner matches the marker pair in order, never contiguously: the flood
-/// and the echo share the stream, so flood bytes can interleave between the
-/// two echo bytes, and the pair can straddle chunk boundaries or arrive inside
-/// a repaint. Because the marker prefix occurs nowhere else, the first prefix
-/// byte after the previous sample's match is the current marker's own, and
-/// only the current sample's second byte can complete the pair — an echo of
-/// an earlier sample still queued behind the flood can never match. A sample
-/// that arrives below the echo floor was a stale match and is rejected.
-async fn timed_keystroke(raw: &mut TcpStream, marker: [u8; 2]) -> Duration {
-    raw.write_all(&marker).await.expect("type the marker");
-    raw.flush().await.expect("flush the marker");
+/// The matcher state is reset per sample and only fed bytes received after
+/// the send, and the token is matched contiguously with flood NULs skipped, so
+/// it can straddle chunk boundaries, arrive inside a repaint, or be split by
+/// flood bytes. Because the token embeds the run nonce and the sample index,
+/// it occurs in no earlier screen content — repaints only re-render earlier
+/// tokens — so a stale match is impossible by construction. A sample below
+/// the echo floor was a stale match and fails the run.
+async fn timed_keystroke(raw: &mut TcpStream, token: &[u8]) -> Duration {
+    let mut matcher = TokenMatcher::new(token);
+    raw.write_all(token).await.expect("type the marker token");
+    raw.flush().await.expect("flush the marker token");
     let start = std::time::Instant::now();
     tokio::time::timeout(ECHO_TIMEOUT, async {
-        let mut seen = 0_usize;
         let mut buffer = [0_u8; 8192];
         loop {
             let read = raw.read(&mut buffer).await.expect("attach read");
             assert_ne!(read, 0, "attach stream closed before the echo arrived");
-            for &byte in &buffer[..read] {
-                if byte == marker[seen] {
-                    seen += 1;
-                    if seen == marker.len() {
-                        return;
-                    }
-                }
+            if matcher.feed(&buffer[..read]) {
+                return;
             }
         }
     })
@@ -396,7 +482,7 @@ async fn timed_keystroke(raw: &mut TcpStream, marker: [u8; 2]) -> Duration {
     let latency = start.elapsed();
     assert!(
         latency >= echo_floor(),
-        "echo of the marker arrived in {latency:?}, below the 2 x LINK_DELAY floor: stale match"
+        "a sample below the 2 x LINK_DELAY floor ({latency:?}) fails the run: stale match"
     );
     latency
 }
@@ -465,12 +551,18 @@ async fn measure_scenario(name: &str, command: &str, samples: u32, warmup_bytes:
         assert_ne!(read, 0, "attach stream closed during warm-up");
         received += read;
     }
-    // One warm-up keystroke not counted: proves the echo path works.
-    let _ = timed_keystroke(&mut raw, WARMUP_MARKER).await;
+    // One warm-up keystroke not counted: proves the echo path works. The
+    // matcher self-test fails the run if a token could match before it was
+    // sent (a stale repaint byte sequence must not match).
+    let nonce = next_nonce();
+    matcher_self_test(nonce);
+    let warmup = token(nonce, u32::MAX);
+    let _ = timed_keystroke(&mut raw, warmup.as_bytes()).await;
 
     let mut latencies = Vec::with_capacity(samples as usize);
     for index in 0..samples {
-        let latency = timed_keystroke(&mut raw, marker(index)).await;
+        let sample_token = token(nonce, index);
+        let latency = timed_keystroke(&mut raw, sample_token.as_bytes()).await;
         eprintln!(
             "scenario={name} sample={index} latency_ms={}",
             latency.as_millis()
@@ -478,11 +570,15 @@ async fn measure_scenario(name: &str, command: &str, samples: u32, warmup_bytes:
         latencies.push(latency);
     }
     let min = *latencies.iter().min().expect("samples");
+    let min_sample = latencies
+        .iter()
+        .position(|latency| *latency == min)
+        .expect("samples");
     let max = *latencies.iter().max().expect("samples");
     let half = median(&mut latencies);
     eprintln!(
         "RESULT scenario={name} link_bps={LINK_BYTES_PER_SECOND} delay_ms={} samples={samples} \
-         min_ms={} median_ms={} max_ms={}",
+         min_ms={} min_sample={min_sample} median_ms={} max_ms={}",
         LINK_DELAY.as_millis(),
         min.as_millis(),
         half.as_millis(),
@@ -511,7 +607,7 @@ async fn measure_keystroke_echo_latency_under_flood() {
     // Idle: `cat` keeps the session in foreground with the PTY echo on, and
     // produces no output of its own. One marker keystroke as warm-up.
     measure_scenario("idle", "cat", IDLE_SAMPLES, 0).await;
-    // Flood: `dd` writes NUL bytes forever; the marker pairs never appear in
+    // Flood: `dd` writes NUL bytes forever; the marker tokens never appear in
     // the flood, and the pipeline fills during the warm-up.
     measure_scenario(
         "flood",
