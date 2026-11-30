@@ -30,14 +30,17 @@
 //! a stale match is impossible by construction. The numbers are the result.
 //! Post them on issue #2537.
 //!
-//! Recorded results (D1 of issue #2537): three full runs at 0bdf6dd76 on an
+//! Recorded results (D1 of issue #2537): three full runs at 124466eb5 on an
 //! idle AMD Ryzen 9 9900X (12C/24T, Linux 7.3.6-arch1 `x86_64`, rustc 1.99.0)
 //! over this link (1 MiB/s per direction, 20 ms per chunk; 30 idle and 10
 //! flood marker keystrokes after an 8 MiB flood warm-up). The idle baseline
-//! echoes in 43-45 ms; under the flood the per-run maxima varied between 11.4
-//! and 12.0 s (single-sample minimum 244 ms). Earlier runs that posted 39-671
-//! ms flood values matched stale marker bytes carried by repaints and
-//! under-reported; the per-sample marker pair and the floor fixed that.
+//! echoes in 43-46 ms (per-run minimum 43-44 ms at samples 5-7, median 44 ms);
+//! under the flood the per-sample minimum was 7723-7781 ms (samples 2 and 8),
+//! the per-run medians 8260-8758 ms and the per-run maxima 11232-11652 ms
+//! (11.2-11.7 s). Earlier runs that posted 39-671 ms (or a 244 ms minimum)
+//! flood values matched stale marker bytes carried by repaints and
+//! under-reported; the nonce-indexed per-sample token matched contiguously
+//! in post-send bytes fixed that.
 
 mod support;
 
