@@ -557,6 +557,7 @@ mod tests {
                     let _ = stalled.recv_timeout(LOOKUP_STALL);
                     Err(NetbirdError::CliMissing { refused: None })
                 },
+                // timing-allowed: #2629 the test-local DEADLINE arms the timer; DEFAULT_STATUS_DEADLINE is only an argument the early Err return never lets the callee reach.
                 overlay::DEFAULT_STATUS_DEADLINE,
             );
             tokio::time::timeout(DEADLINE, status).await
@@ -569,6 +570,7 @@ mod tests {
                 run_status_async_resolving(
                     &GATE,
                     || Err(NetbirdError::CliMissing { refused: None }),
+                    // timing-allowed: #2629 the test-local DEADLINE arms the queued timer; DEFAULT_STATUS_DEADLINE is only an argument the early Err return never lets the callee reach.
                     overlay::DEFAULT_STATUS_DEADLINE,
                 ),
             )

@@ -602,7 +602,7 @@ alone); `thread::sleep` and `Timer::after` stay counted. An unavoidable real-tim
 carries `// timing-allowed: #<issue> <reason>` on or directly above its line.
 
 A wall-clock budget handed to the code under test races the host like a sleep
-does, and lengthening it never held (#494, #590). Two more ratchets count them,
+does, and lengthening it never held (#494, #590). Three more ratchets count them,
 each per file against its own baseline that may only go down:
 
 - `crates/xtask/tests/timing_deadline_ratchet.rs` (Rust,
@@ -627,12 +627,60 @@ each per file against its own baseline that may only go down:
   `jest.useFakeTimers()` to the next `jest.useRealTimers()` (or the end of the
   callback) is exempt; a budget given before the call or after the restore is
   counted.
+- `crates/xtask/tests/production_deadline_ratchet.rs` (Rust,
+  `production_deadline_baseline.txt`) counts a *named production deadline* a
+  test arms on the real clock: the registry holds the budget-named
+  `Duration`/`_ms` constants of `crates/*/src` below `HANG_GUARD` (harvested,
+  not listed) plus every item a `// production-deadline: #<issue> <reason>`
+  comment marks — a `const`/`static` the harvest cannot see, or a carrier
+  `fn` that takes a marked deadline to the ambient clock (a test that calls
+  the carrier runs it); a valid marker that names no item is itself a
+  failure. A finding is a registered constant in the first argument of
+  `tokio::time::timeout`, in the argument of a `sleep(..)`/`sleep_until(..)`,
+  on the right-hand side of a budget-named field, assignment,
+  `const`/`static` or `let` binding, in the argument position of a
+  budget-named parameter of a call to a same-file `fn` (the
+  `capabilities.rs` probe shape; exempted by `start_paused` unless the call
+  also hands that fn's clock parameter the ambient `Instant::now`, and not a
+  finding at all when it hands an injected clock), or a registered carrier in
+  call position —
+  plus every call in test code of a test-local `fn` whose own body holds such
+  a finding (chains included; the call inherits the helper's clock — only an
+  all-tokio-timer helper body is virtualized by the caller's
+  `start_paused`). Names and calls resolve to what the file itself defines:
+  a name the file defines itself (a `const`/`static`/`fn` anywhere in it)
+  shadows the cross-file registry unless that same file registers it, an
+  associated `fn` counts only through its own impl block (`Fixture::new`
+  never makes `Vec::new`/`Command::new` count), and a method call `.name(`
+  only when the file defines or imports no other item of that name. A
+  `start_paused = true` test
+  item exempts tokio timers and such deadline arguments, but never a carrier
+  (the real carrier runs on the std clock) and never `thread::sleep`. A test that
+  only reads a constant is not a finding. A
+  budget-named field, parameter or argument counts only in a file that itself
+  arms a clock (`Duration::from_*`, an `Instant`, `tokio::time::timeout`/`sleep`,
+  `sleep_until`, `thread::sleep`); a config-only budget a test only serializes or
+  validates, in a file that never arms a clock, is not a finding.
+  A marker inside test code still registers the `const`/`static` it names (a
+  marked test-defined budget opts itself into the registry) but never a `fn`:
+  carriers are production-only. Not flagged, as known gaps filed as design
+  questions on #2181 (syn/rust-analyzer resolution or an opt-in carrier
+  marker): the indirect RPC reach of #2111 (`session.new` over a socket whose
+  handler reaches the carrier) and the #2169 default-config reach (a deadline
+  coming in through `..T::default()`, where the test file names no registered
+  constant); the direct carrier calls a test makes are pre-existing calls,
+  and they are flagged.
+  `crates/test-support` constants are test infrastructure and never
+  registered.
 
-Both accept `// timing-allowed: #<issue> <reason>` on or directly above the
-line, and a malformed marker is a failure (reported by `timing_ratchet` for
-Rust). Lowering a count means removing
-the budget, then rewriting the baseline with the ignored
-`regenerate_timing_deadline_baseline` or `regenerate_sdk_timing_baseline` test
+All three accept `// timing-allowed: #<issue> <reason>` on or directly above
+the line, and a malformed marker is a failure (reported by `timing_ratchet`
+for Rust, except the `production-deadline` markers, which
+`production_deadline_ratchet` reports itself, including a valid marker that
+names no item). Lowering a count means
+removing the budget, then rewriting the baseline with the ignored
+`regenerate_timing_deadline_baseline`, `regenerate_production_deadline_baseline`
+or `regenerate_sdk_timing_baseline` test
 (`cargo nextest run -p xtask --run-ignored only -E 'test(<name>)'`); neither
 raises a count. Remove a budget instead of widening it: virtual time (add
 `pohunek_test_support::time::AutoAdvanceInhibitor` when the test also awaits

@@ -4338,6 +4338,12 @@ async fn a_real_claude_background_shell_leaves_the_snapshot_at_the_next_main_sto
 }
 
 /// How long the record-only scenarios watch for a main `Stop` that never comes.
+///
+/// The marker puts the constant into the production-deadline ratchet's
+/// registry: it is a named budget in a timer position, the shape the literal
+/// deadline ratchets count past, so every timer use below runs on the paused
+/// clock or takes the `timing-allowed` escape.
+// production-deadline: #495 the record-only window the P2.3 scenarios arm on the real clock
 const RECORD_WINDOW: Duration = Duration::from_secs(30);
 
 /// Record only (design row P2.3): whether a background shell that is killed
@@ -4382,8 +4388,8 @@ async fn a_killed_real_claude_background_shell_is_recorded_for_the_hold_limit() 
     }
     assert!(killed > 0, "the background shell's process was found");
 
-    // timing-allowed: #495 record-only window for a main Stop that may never come
     let followed = tokio::time::timeout(
+        // timing-allowed: #495 record-only window for a main Stop that may never come
         RECORD_WINDOW,
         wait_until("the snapshot to drop the killed shell", || async {
             fixture.background_kinds(&id).await.is_empty().then_some(())
