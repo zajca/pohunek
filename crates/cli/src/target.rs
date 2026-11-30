@@ -36,6 +36,24 @@ pub(crate) fn is_local_host(host: &str) -> bool {
             .contains(host)
 }
 
+/// Which budget the own-overlay-name check spends.
+///
+/// The read budget bounds a single-shot read end to end, so the name check that
+/// is part of resolving a read target spends it too and reports its typed
+/// provider error. Every other command that names a host keeps the pre-existing
+/// behaviour: the check runs on the client default connect budget and an
+/// expired lookup means "not this machine", so a mutation is never cut at the
+/// read budget before it reaches its own connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameCheckBudget {
+    /// A single-shot read: the configured read connect budget, and an expiry is
+    /// the typed `netbird_state_unavailable` error.
+    Read,
+    /// Every other command: the client default connect budget, and an expiry
+    /// means "not this machine".
+    Default,
+}
+
 /// Resolve which of `hosts` name this machine by its own overlay identity, so
 /// [`is_local_host`] treats them as `local`. Each call replaces the aliases a
 /// previous call resolved.
@@ -44,14 +62,19 @@ pub(crate) fn is_local_host(host: &str) -> bool {
 /// runs. Resolution follows [`pohunek_client::names_this_machine_in`]: a name
 /// this machine shares with a peer is the typed ambiguous-host error, and an
 /// unknown name stays remote, so its connection reports what it reports today.
+/// `budget` decides whether the check runs on the read budget of a single-shot
+/// read or on the client defaults every other command keeps.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] for an ambiguous or invalid host.
+/// Returns [`CliError`] for an ambiguous or invalid host, and the typed
+/// `netbird_state_unavailable` error when a read's name check outlasts its
+/// budget.
 pub(crate) async fn prime_local_aliases<'a>(
     hosts: impl IntoIterator<Item = &'a str>,
+    budget: NameCheckBudget,
 ) -> Result<(), CliError> {
-    let aliases = own_overlay_names(hosts).await?;
+    let aliases = own_overlay_names(hosts, budget).await?;
     *LOCAL_ALIASES
         .write()
         .unwrap_or_else(PoisonError::into_inner) = aliases;
@@ -61,6 +84,7 @@ pub(crate) async fn prime_local_aliases<'a>(
 /// The members of `hosts` that name this machine on a configured overlay.
 async fn own_overlay_names<'a>(
     hosts: impl IntoIterator<Item = &'a str>,
+    budget: NameCheckBudget,
 ) -> Result<BTreeSet<String>, CliError> {
     let candidates = hosts
         .into_iter()
@@ -76,24 +100,34 @@ async fn own_overlay_names<'a>(
     let Ok(registry) = crate::overlays::registry_at(&config_dir) else {
         return Ok(aliases);
     };
-    // A name check is part of resolving a read-only target, so it runs on the
-    // read connect budget and reports the same typed provider error: a wedged
-    // overlay CLI must not turn into a bare "host not found" after the client
-    // defaults let it run for seconds.
-    let Ok(config) = crate::overlays::config_at(&config_dir) else {
-        return Ok(aliases);
+    let read_budget = match budget {
+        NameCheckBudget::Read => {
+            let Ok(config) = crate::overlays::config_at(&config_dir) else {
+                return Ok(aliases);
+            };
+            Some(config.read_connect_timeout())
+        }
+        NameCheckBudget::Default => None,
     };
-    let budget = config.read_connect_timeout();
     for host in candidates {
-        let named = tokio::time::timeout(
-            budget,
-            pohunek_client::names_this_machine_in(host, budget, &registry),
-        )
-        .await
-        .map_err(|_elapsed| {
-            CliError::Client(pohunek_client::ClientError::OverlayStateBudget { budget })
-        })?
-        .map_err(crate::client::map_client_error)?;
+        let named = match read_budget {
+            Some(budget) => tokio::time::timeout(
+                budget,
+                pohunek_client::names_this_machine_in(host, budget, &registry),
+            )
+            .await
+            .map_err(|_elapsed| {
+                CliError::Client(pohunek_client::ClientError::OverlayStateBudget { budget })
+            })?
+            .map_err(crate::client::map_client_error)?,
+            None => pohunek_client::names_this_machine_in(
+                host,
+                pohunek_client::ClientOptions::default().connect_timeout,
+                &registry,
+            )
+            .await
+            .map_err(crate::client::map_client_error)?,
+        };
         if named {
             aliases.insert(host.to_owned());
         }

@@ -20,7 +20,7 @@ pub use discovery::{
 pub use error::ClientError;
 pub use local_socket::{local_socket_path, local_socket_path_for};
 /// One provider snapshot a caller shares across resolutions of one invocation.
-pub use netbird::SharedStatus;
+pub use netbird::{MonotonicClock, SharedStatus};
 pub use overlay::{
     ConfiguredTransport, ExternalIdentity, ExternalIdentityKind, HostTarget, LocalIdentity,
     OverlayDiagnostic, OverlayRegistry, RegistryError,

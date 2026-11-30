@@ -104,16 +104,20 @@ fn fixture(root: &Path) -> (ProcessEnv, PathBuf, PathBuf) {
     (process_env, count, parent)
 }
 
-/// A registry over one frozen snapshot with `max_age` and a movable clock.
+/// A registry over one frozen snapshot with `max_age` and a movable monotonic
+/// clock, so an expired snapshot is proven without waiting on real time.
 fn shared_registry(
     max_age: Duration,
-    clock: Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>,
+    snapshot_clock: pohunek_client::MonotonicClock,
 ) -> OverlayRegistry {
     let transport = NetbirdTransport::configured(
         Duration::from_secs(5),
         None,
-        Some(SharedStatus::new(max_age)),
-        PeerStatePolicy::with_clock(Duration::from_secs(10), clock),
+        Some(SharedStatus::with_clock(max_age, snapshot_clock)),
+        PeerStatePolicy::with_clock(
+            Duration::from_secs(10),
+            Arc::new(std::time::SystemTime::now),
+        ),
     );
     let entry = ConfiguredTransport::new(Arc::new(transport), PORT).expect("one overlay entry");
     OverlayRegistry::new(vec![entry]).expect("the registry holds one overlay")
@@ -180,15 +184,15 @@ async fn a_snapshot_older_than_its_max_age_is_read_again() {
         .expect("private test root");
     let (process_env, count, _parent) = fixture(root.path());
 
-    let start = std::time::SystemTime::UNIX_EPOCH + Duration::from_mins(90);
+    let start = std::time::Instant::now();
     let now = Arc::new(std::sync::Mutex::new(start));
     let clock_now = Arc::clone(&now);
-    let clock: Arc<dyn Fn() -> std::time::SystemTime + Send + Sync> = Arc::new(move || {
+    let snapshot_clock: pohunek_client::MonotonicClock = Arc::new(move || {
         *clock_now
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
-    let registry = shared_registry(Duration::from_secs(10), clock);
+    let registry = shared_registry(Duration::from_secs(10), snapshot_clock);
 
     let first = registry
         .resolve_host(PEER)

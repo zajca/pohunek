@@ -76,14 +76,19 @@ that accepts the connection and never answers therefore ends with
 `request_timeout` at the read deadline instead of the 5 s connect plus 5 s
 response default. The deadline is per request, never a total across a command:
 `session list` and `notifications list` page with it per page, so a large history
-over a slow link keeps the same per-page budget it had before. Local reads never
-load `overlays.toml`: an invalid file cannot break them, and they keep the 5 s
-client defaults. A provider that outlasts `read_connect_timeout_ms` during
-resolution fails with `netbird_state_unavailable`, not with a daemon response
-timeout. Waiting and streaming calls keep their own budgets: `session
-output`/`session read` with `--wait`, `session wait`, `session wait-turn`,
-`attach`, `events`/`notifications watch` and `command run`. A peer whose overlay
-state is `Disconnected`, or `Connecting` for longer than
+over a slow link keeps the same per-page budget it had before.
+
+The budget belongs to that command class only. Every other command that names a
+host keeps the 5 s client defaults and is never cut at the read budget: a
+mutation (`session stop`, `rm`, `input`, `resume`, `resize`, `metadata`, `rename`,
+`adopt`, `session new --host`, `host command run`), a waiting or streaming call
+(`session output`/`session read` with `--wait`, `session wait`, `session
+wait-turn`, `attach`, `events`/`notifications watch`) and the own-overlay-name
+check before dispatch. A local command, read or mutation, never loads
+`overlays.toml`: an invalid file cannot break it. A provider that outlasts
+`read_connect_timeout_ms` during the resolution of a read fails with
+`netbird_state_unavailable`, not with a daemon response timeout. A peer whose
+overlay state is `Disconnected`, or `Connecting` for longer than
 `connecting_stale_secs` (default 10, never `Idle`), fails before dialing with
 `host_unreachable` and the observed state in the message. One invocation reads
 the provider status once (`netbird status` runs directly, shared by every host
@@ -91,8 +96,10 @@ the invocation resolves), so resolving several hosts costs one provider read. Th
 snapshot is stamped when it is taken and the `Connecting` age is measured against
 that stamp, so a fresh peer stays dialable for the life of the snapshot; an
 operation that outlives `connecting_stale_secs` (a long `attach` or `wait`)
-reads the provider again instead of holding a frozen view. The daemon builds no
-snapshot: it observes every provider read, as the SDK does.
+reads the provider again instead of holding a frozen view. That refresh is judged
+on a monotonic clock, so a wall clock that steps backwards cannot freeze the
+snapshot. The daemon builds no snapshot: it observes every provider read, as the
+SDK does.
 
 A remote host is resolved once per operation when the operation opens more than
 one connection: `attach` (including its automatic re-attach, the live status

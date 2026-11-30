@@ -114,7 +114,13 @@ impl Client {
     }
 
     /// Connect to a host resolved once for the whole operation.
+    ///
+    /// A local route never consults `overlays.toml`: an invalid file cannot
+    /// break a local command, and the connection keeps the client defaults.
     pub(crate) async fn connect_pinned(host: &PinnedHost, paths: &Paths) -> Result<Self, CliError> {
+        if matches!(host.resolved, pohunek_client::ResolvedHost::Local) {
+            return Self::connect_local(paths).await;
+        }
         let registry = paths.overlay_registry()?;
         let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
             &host.resolved,
@@ -128,10 +134,16 @@ impl Client {
     }
 
     /// Connect to a pinned host for a single-shot read-only call.
+    ///
+    /// A local route never consults `overlays.toml` and keeps the client
+    /// defaults, so a broken file cannot break a local read either.
     pub(crate) async fn connect_pinned_read(
         host: &PinnedHost,
         paths: &Paths,
     ) -> Result<Self, CliError> {
+        if matches!(host.resolved, pohunek_client::ResolvedHost::Local) {
+            return Self::connect_local(paths).await;
+        }
         let registry = paths.overlay_registry()?;
         let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
             &host.resolved,
@@ -141,6 +153,15 @@ impl Client {
         )
         .await
         .map_err(map_connect_error)?;
+        Ok(Self { inner })
+    }
+
+    /// The local daemon with the client defaults, never reading `overlays.toml`.
+    async fn connect_local(paths: &Paths) -> Result<Self, CliError> {
+        let inner =
+            pohunek_client::Client::connect_local_with_options(&paths.socket, options_for(paths))
+                .await
+                .map_err(map_connect_error)?;
         Ok(Self { inner })
     }
 

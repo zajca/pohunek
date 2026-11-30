@@ -5551,6 +5551,10 @@ Public exports:
   snapshot shared across resolutions (the CLI's one read per invocation). Only
   the CLI uses it; `registry()` and `registry_without_static_peers()` observe
   every provider read, which is what the daemon needs.
+- `SharedStatus::with_clock(max_age, clock)` and the `MonotonicClock` type: the
+  snapshot's refresh age is judged on a monotonic clock, injectable so the
+  expiry is provable without waiting; `from_status_at` stays the seam that feeds
+  a provider state a scenario cannot produce.
 - `resolve_host_peer_in(host, connect_timeout, registry)`: for a static peer
   the returned `address` is safe to dial only behind the host-id check that
   `Client` runs when it dials the `pinned_route`; a caller that dials
@@ -5711,9 +5715,13 @@ timestamp is older than that, fails before dialing with `host_unreachable`
 carrying the observed state. `Idle` peers are always dialable. A provider that
 outlasts `read_connect_timeout_ms` during resolution fails the read with
 `netbird_state_unavailable` naming the budget, not with a daemon response
-timeout. Local reads never load `overlays.toml` and keep the client defaults. A
-CLI invocation reads the provider status once and shares it across every host it
-resolves; the snapshot is stamped with the time it was taken, so the `Connecting`
+timeout. Only that command class spends the read budget: every other command
+that names a host keeps the 5 s client defaults, including the
+own-overlay-name check before dispatch, so a mutation or a waiting call is never
+cut at the read budget. A local command, read or mutation, never loads
+`overlays.toml`. A CLI invocation reads the provider status once and shares it
+across every host it resolves; the snapshot is stamped with the time it was
+taken, so the `Connecting`
 age is measured against that stamp (a frozen snapshot never turns a fresh peer
 stale) and a command that outlives `connecting_stale_secs` reads the provider
 again. The snapshot is CLI-only (`OverlayConfig::registry_sharing`); a registry

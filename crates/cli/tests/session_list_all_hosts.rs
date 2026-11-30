@@ -113,13 +113,23 @@ fn serve_lines<S: Read + Write + Send + 'static>(stream: S, served: Served) {
     });
 }
 
+/// The read connect budget of every scenario: the shipped default, so a
+/// scenario does not depend on a tighter budget the shipped configuration does
+/// not use.
+const READ_CONNECT_BUDGET: &str = "1500";
+
+/// The per-request read deadline of every scenario: long enough that an
+/// answering peer is never cut, because the silent peer is held by the fixture
+/// rather than raced.
+const READ_REQUEST_BUDGET: &str = "5000";
+
 /// Writes the owner-private `overlays.toml` of the scenario.
 ///
-/// The budgets are generous on purpose: the silent peer is held by the fixture
-/// for as long as the scenario runs, so nothing here races a busy machine. A
-/// local answer never has to beat a 500 ms budget.
+/// The budgets are the shipped defaults: the silent peer is held by the fixture
+/// for as long as the scenario runs, so nothing here races a busy machine and no
+/// local answer has to beat a short budget.
 fn write_overlays(config_home: &Path) {
-    write_overlays_with(config_home, "1500", "5000");
+    write_overlays_with(config_home, READ_CONNECT_BUDGET, READ_REQUEST_BUDGET);
 }
 
 /// Writes `overlays.toml` with explicit read budgets.
@@ -336,7 +346,11 @@ fn one_answering_and_one_silent_peer_are_both_listed() {
 
     // One provider read served discovery and both per-host resolutions, and
     // the CLI spawned it directly.
-    assert_eq!(pin_overlay::run_count(&fixture.count), 1);
+    assert_eq!(
+        pin_overlay::run_count(&fixture.count),
+        1,
+        "one provider read serves the whole invocation"
+    );
     let parents = pin_overlay::parent_names(&fixture.parent);
     assert_eq!(parents.len(), 1, "{parents:?}");
     assert_eq!(parents[0], "pohunek", "netbird runs as a direct child");
@@ -407,7 +421,12 @@ fn a_wedged_provider_reports_its_typed_error() {
         document["err"]["code"], "netbird_state_unavailable",
         "a wedged provider is a provider error, not a daemon response timeout: {document}"
     );
-    assert_eq!(pin_overlay::run_count(&fixture.count), 1);
+    // The lookup is bounded before the provider can print anything, so it may be
+    // killed before it records a run: at most one run, never a second lookup.
+    assert!(
+        pin_overlay::run_count(&fixture.count) <= 1,
+        "one provider lookup per read"
+    );
     assert!(
         pin_overlay::dialed_ips(&fixture.capture).is_empty(),
         "an unresolved peer is never dialed"

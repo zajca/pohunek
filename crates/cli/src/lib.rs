@@ -1711,6 +1711,34 @@ impl Commands {
         }
     }
 
+    /// Whether the active command is a single-shot read, the only command class
+    /// the read connect budget and the read deadline belong to.
+    ///
+    /// The own-overlay-name check runs before dispatch, so it spends the read
+    /// budget only for these commands; every other command that names a host
+    /// keeps the client defaults and is never cut at the read budget.
+    fn uses_read_budget(&self) -> bool {
+        match self {
+            Commands::Health { .. } | Commands::Status { .. } => true,
+            Commands::Session { action } => action.uses_read_budget(),
+            Commands::Host { action } => action.uses_read_budget(),
+            Commands::Notifications { action } => action.uses_read_budget(),
+            Commands::Project { action } => action.uses_read_budget(),
+            Commands::Attach { .. }
+            | Commands::Completions { .. }
+            | Commands::AgentSkill { .. }
+            | Commands::Doctor { .. }
+            | Commands::Daemon { .. }
+            | Commands::Service { .. }
+            | Commands::Plugin { .. }
+            | Commands::Subscribe { .. }
+            | Commands::Integration { .. }
+            | Commands::Setup { .. }
+            | Commands::Prompt { .. }
+            | Commands::Assistant { .. } => false,
+        }
+    }
+
     fn uses_all_hosts(&self) -> bool {
         match self {
             Commands::Notifications { action } => action.uses_all_hosts(),
@@ -1745,9 +1773,25 @@ impl SessionAction {
             _ => false,
         }
     }
+
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(
+            self,
+            SessionAction::List { .. }
+                | SessionAction::Inspect { .. }
+                | SessionAction::Screen { .. }
+                | SessionAction::Detection { .. }
+        )
+    }
 }
 
 impl ProjectAction {
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(self, ProjectAction::List { .. })
+    }
+
     fn wants_json(&self) -> bool {
         match self {
             ProjectAction::List { json, .. }
@@ -1783,6 +1827,17 @@ impl HostAction {
             HostAction::Governance { action } => action.wants_json(),
         }
     }
+
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(
+            self,
+            HostAction::Inspect { .. }
+                | HostAction::Governance {
+                    action: HostGovernanceAction::Inspect { .. },
+                }
+        )
+    }
 }
 
 impl HostGovernanceAction {
@@ -1807,6 +1862,11 @@ impl NotificationsAction {
             NotificationsAction::List { all_hosts, .. }
             | NotificationsAction::Watch { all_hosts, .. } => *all_hosts,
         }
+    }
+
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(self, NotificationsAction::List { .. })
     }
 }
 
@@ -1905,8 +1965,16 @@ pub async fn run_cli() -> ExitCode {
     // `cli`, so a failure is rendered in the same mode a success would have been.
     let json = cli.command.wants_json();
     // Resolved before any host check, so this machine's own overlay name is
-    // `local` everywhere the command looks.
-    if let Err(err) = crate::target::prime_local_aliases(command_line_hosts(&cli)).await {
+    // `local` everywhere the command looks. Only a single-shot read spends the
+    // read budget here.
+    let name_budget = if cli.command.uses_read_budget() {
+        crate::target::NameCheckBudget::Read
+    } else {
+        crate::target::NameCheckBudget::Default
+    };
+    if let Err(err) =
+        crate::target::prime_local_aliases(command_line_hosts(&cli), name_budget).await
+    {
         error::render(&err, json);
         return ExitCode::FAILURE;
     }

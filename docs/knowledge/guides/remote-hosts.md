@@ -36,11 +36,14 @@ connecting_stale_secs = 10      # optional; how long a Connecting peer stays dia
   `notifications list`, `health`/`status`, `project list`). The connect value
   defaults to 1500 ms and the per-request deadline to 3000 ms; a deadline
   shorter than the connect timeout is refused, and a paged read spends the
-  deadline per page, not as one total. Waiting and streaming calls keep their
-  own budgets, and a local read never loads `overlays.toml`. A peer that accepts
-  the connection and never answers ends with `request_timeout` at the read
-  deadline; a provider that outlasts the connect budget during resolution fails
-  with `netbird_state_unavailable`, not with a daemon timeout.
+  deadline per page, not as one total. Every other command that names a host
+  keeps the 5 s client defaults and is never cut at the read budget: waiting and
+  streaming calls, mutations, and the own-overlay-name check before dispatch. A
+  local command, read or mutation, never loads `overlays.toml`. A peer that
+  accepts the connection and never answers ends with `request_timeout` at the
+  read deadline; a provider that outlasts the connect budget during the
+  resolution of a read fails with `netbird_state_unavailable`, not with a daemon
+  timeout.
 - A peer whose provider state is `Disconnected`, or `Connecting` for longer than
   `connecting_stale_secs` (default 10 s, measured on the provider's last status
   update against the time the snapshot was taken), fails before dialing with

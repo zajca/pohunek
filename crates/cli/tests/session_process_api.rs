@@ -39,6 +39,27 @@ const SESSION_ID: &str = "s-fixture-1";
 const SESSION_NAME: &str = "fixture-session";
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_millis(300);
 
+/// The read connect budget these scenarios configure: below the fixture
+/// provider's delay, so only a budget mix-up can let it answer.
+const READ_CONNECT_BUDGET: u32 = 100;
+
+/// The per-request read deadline paired with [`READ_CONNECT_BUDGET`].
+const READ_REQUEST_BUDGET: u32 = 200;
+
+/// How long the delayed fixture provider waits before it answers. It is longer
+/// than [`READ_CONNECT_BUDGET`] and far shorter than the client default connect
+/// budget a command that is not a read keeps, so a mutation is never cut at the
+/// read budget.
+const DELAYED_PROVIDER_SECONDS: &str = "0.3";
+
+/// How long the wedged fixture provider waits: past any budget a scenario sets,
+/// so only a timeout can end the lookup.
+const WEDGED_PROVIDER_SECONDS: &str = "5";
+
+/// The overlay name and address the fixture provider reports as this machine.
+const LOCAL_OVERLAY_FQDN: &str = "pohunek-self.netbird.test";
+const LOCAL_OVERLAY_ADDRESS: &str = "100.64.0.9";
+
 #[derive(Debug, Clone, Copy)]
 enum Scenario {
     Success,
@@ -1205,6 +1226,146 @@ fn assert_json_success(output: &Output) -> Value {
     );
     assert!(document.get("err").is_none());
     document["ok"].clone()
+}
+
+/// The provider status a read-budget scenario reports: this machine's own
+/// overlay identity and no peers, so the host it names resolves as `local`.
+fn self_status() -> String {
+    json!({
+        "netbirdIp": LOCAL_OVERLAY_ADDRESS,
+        "fqdn": LOCAL_OVERLAY_FQDN,
+        "peers": {"details": []}
+    })
+    .to_string()
+}
+
+/// Writes `overlays.toml` under the fixture config home, owner-private.
+fn write_overlay_config(home: &TestHome, contents: &str) {
+    let dir = home.env.config_home().join("pohunek");
+    fs::create_dir_all(&dir).expect("create the overlay configuration directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .expect("make the configuration directory owner-private");
+    let path = dir.join("overlays.toml");
+    fs::write(&path, contents).expect("write overlays.toml");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .expect("make overlays.toml owner-private");
+}
+
+/// The `overlays.toml` a read-budget scenario uses: a short read budget and the
+/// default provider.
+fn read_budget_config() -> String {
+    format!(
+        "providers = [\"netbird\"]\nread_connect_timeout_ms = {READ_CONNECT_BUDGET}\n\
+         read_deadline_ms = {READ_REQUEST_BUDGET}\n"
+    )
+}
+
+/// Installs a fake `netbird` that waits `delay` seconds and then prints
+/// `status`. Returns the `PATH` value the CLI runs with: the fixture directory
+/// first, so the fake provider wins over any installed one.
+fn install_delayed_netbird(root: &Path, delay: &str, status: &str) -> std::ffi::OsString {
+    let bin = root.join("netbird-bin");
+    fs::create_dir_all(&bin).expect("create the provider bin");
+    pohunek_test_support::fs::write_executable(
+        bin.join("netbird"),
+        format!("#!/bin/sh\nsleep {delay}\ncat <<'POHUNEK_EOF'\n{status}\nPOHUNEK_EOF\n"),
+    )
+    .expect("write the fixture provider");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&inherited));
+    std::env::join_paths(paths).expect("join the provider PATH")
+}
+
+/// A mutation is never cut at the read connect budget: only a single-shot read
+/// spends it, and every other command resolves under the client defaults.
+#[test]
+fn a_mutation_is_not_cut_at_the_read_connect_budget() {
+    let home = TestHome::new();
+    write_overlay_config(&home, &read_budget_config());
+    let path = install_delayed_netbird(&home.root, DELAYED_PROVIDER_SECONDS, &self_status());
+    let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
+
+    let target = format!("{LOCAL_OVERLAY_FQDN}/{SESSION_ID}");
+    let read = home
+        .command()
+        .env("PATH", &path)
+        .args(["session", "inspect", &target, "--json"])
+        .output()
+        .expect("run the read");
+    assert_json_error(&read, "netbird_state_unavailable");
+
+    let mutation = home
+        .command()
+        .env("PATH", &path)
+        .args(["session", "input", &target, "typed", "--json"])
+        .output()
+        .expect("run the mutation");
+    assert_json_success(&mutation);
+
+    let requests = fixture.finish();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method() == protocol::method::SESSION_INPUT),
+        "the mutation reached the daemon"
+    );
+}
+
+/// A read of a port-qualified host skips the name check and resolves through
+/// the client's read budget, which reports the wedged provider as its typed
+/// error instead of a daemon response timeout.
+#[test]
+fn a_port_qualified_read_reports_the_wedged_provider() {
+    let home = TestHome::new();
+    write_overlay_config(&home, &read_budget_config());
+    let path = install_delayed_netbird(&home.root, WEDGED_PROVIDER_SECONDS, &self_status());
+    let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
+
+    let target = format!("{LOCAL_OVERLAY_FQDN}@18722/{SESSION_ID}");
+    let output = home
+        .command()
+        .env("PATH", &path)
+        .args(["session", "inspect", &target, "--json"])
+        .output()
+        .expect("run the port-qualified read");
+    assert_json_error(&output, "netbird_state_unavailable");
+    assert!(
+        fixture.finish().is_empty(),
+        "the read never reached the daemon"
+    );
+}
+
+/// A local read and a local mutation never read `overlays.toml`, so an invalid
+/// file cannot break them and they keep the client defaults.
+#[test]
+fn local_reads_and_mutations_ignore_an_invalid_overlay_configuration() {
+    let home = TestHome::new();
+    write_overlay_config(&home, "providers = [\n");
+    let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
+
+    let target = format!("local/{SESSION_ID}");
+    let read = home
+        .command()
+        .args(["session", "inspect", &target, "--json"])
+        .output()
+        .expect("run the local read");
+    assert_json_success(&read);
+
+    let mutation = home
+        .command()
+        .args(["session", "input", SESSION_ID, "typed", "--json"])
+        .output()
+        .expect("run the local mutation");
+    assert_json_success(&mutation);
+
+    let requests = fixture.finish();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method() == protocol::method::SESSION_INPUT),
+        "the local mutation reached the daemon"
+    );
 }
 
 fn assert_json_error(output: &Output, expected_code: &str) -> Value {

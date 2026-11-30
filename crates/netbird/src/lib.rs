@@ -37,8 +37,8 @@ pub use status::{
     NetbirdError, NetbirdStatus, Peer,
 };
 pub use transport::{
-    Clock, NetbirdTransport, PeerStatePolicy, SharedStatus, DEFAULT_CONNECTING_STALE,
-    NETBIRD_OVERLAY_ID,
+    Clock, MonotonicClock, NetbirdTransport, PeerStatePolicy, SharedStatus,
+    DEFAULT_CONNECTING_STALE, NETBIRD_OVERLAY_ID,
 };
 
 /// True when `ip` is an IPv4 address inside the `NetBird` CGNAT range

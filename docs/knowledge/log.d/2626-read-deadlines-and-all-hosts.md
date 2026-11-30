@@ -7,8 +7,12 @@
   detection`, `host inspect`, `host governance inspect`, `notifications list`,
   `health`/`status` and `project list`; waiting and streaming calls keep their
   existing budgets. A paged read spends the deadline per page, never as one
-  total, and a local read never loads `overlays.toml` (it keeps the 5 s client
-  defaults), so an invalid file cannot break a local command. A peer that
+  total. Every other command keeps the client defaults, and its
+  own-overlay-name check too: a provider slower than the read budget never cuts
+  a mutation (`stop`, `rm`, `input`, `resume`, `resize`, `metadata`, `rename`,
+  `adopt`, `session new --host`, `host command run`) or a waiting call. A local
+  command, read or mutation, never loads `overlays.toml` and keeps the 5 s
+  client defaults, so an invalid file cannot break it. A peer that
   accepts a connection and never answers ends with `request_timeout` at the read
   deadline; a provider that outlasts the connect budget during resolution fails
   with `netbird_state_unavailable` naming the budget, not with a daemon
@@ -21,11 +25,15 @@
 - One CLI invocation reads `netbird status` once and shares the stamped snapshot
   across every host it resolves; a command that outlives
   `connecting_stale_secs` (a long `attach` or `wait`) reads the provider again
-  instead of holding a frozen view. The snapshot and the direct spawn live in
-  the CLI layer: a registry built from `OverlayConfig` alone (the daemon, the
-  SDK) has no snapshot, observes every provider read, and keeps the `/bin/sh`
-  supervisor that the daemon's probes and Tailscale use. A CLI killed abruptly
-  while its probe runs leaves that one provider process to end on its own.
+  instead of holding a frozen view. The refresh age is judged on a monotonic
+  clock (`SharedStatus::with_clock`), so a wall clock that steps backwards
+  cannot freeze the snapshot; only the peer-state age stays on the wall clock,
+  because it compares the provider's own timestamps. The snapshot and the
+  direct spawn live in the CLI layer: a registry built from `OverlayConfig` alone
+  (the daemon, the SDK) has no snapshot, observes every provider read, and keeps
+  the `/bin/sh` supervisor that the daemon's probes and Tailscale use. A CLI
+  killed abruptly while its probe runs leaves that one provider process to end
+  on its own.
 - `pohunek session list --all-hosts` queries `local` and every discovered peer
   in one process, each under the per-request read deadline, and reports one
   `ok.hosts` entry per host: `host_id`, `transport_target`, `ok`, `elapsed_ms`,

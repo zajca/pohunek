@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use overlay::{
     BindAddrError, DiscoveredPeer, ExternalIdentity, ExternalIdentityKind, LocalIdentity,
@@ -45,18 +45,31 @@ pub const DEFAULT_CONNECTING_STALE: Duration = Duration::from_secs(10);
 /// rest of the process. Only the CLI opts in: a registry built from a bare
 /// configuration (the daemon and the SDK) has no snapshot and observes every
 /// provider read.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SharedStatus {
     inner: Arc<tokio::sync::Mutex<Option<Captured>>>,
     max_age: Duration,
+    clock: MonotonicClock,
 }
 
-/// One provider read and the time it was taken.
+/// One provider read and the two times it was taken.
+///
+/// `at` is the wall clock a peer-state age is measured against, because the
+/// provider's own timestamps are wall clock. `instant` is the monotonic stamp
+/// `max_age` is judged on, so a wall clock that steps backwards cannot freeze
+/// the snapshot.
 #[derive(Debug, Clone)]
 struct Captured {
     view: SharedView,
-    captured_at: SystemTime,
+    at: Option<SystemTime>,
+    instant: Instant,
 }
+
+/// Where a [`SharedStatus`] takes the monotonic time it judges `max_age` on.
+///
+/// Production uses [`Instant::now`]; a scenario injects a clock so an expired
+/// snapshot is proven without waiting on real time.
+pub type MonotonicClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// What one provider read produced, shared by every resolution that reuses it.
 #[derive(Debug, Clone)]
@@ -65,14 +78,32 @@ enum SharedView {
     Restricted { daemon_status: String },
 }
 
+impl std::fmt::Debug for SharedStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedStatus")
+            .field("max_age", &self.max_age)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SharedStatus {
     /// Create an empty snapshot that reads the provider on first use and reads
     /// it again whenever the snapshot is older than `max_age`.
     #[must_use]
     pub fn new(max_age: Duration) -> Self {
+        Self::with_clock(max_age, Arc::new(Instant::now))
+    }
+
+    /// Like [`Self::new`], with the monotonic clock `max_age` is judged on.
+    ///
+    /// This is the seam that proves an expired snapshot is read again without
+    /// making the scenario wait for the real age to pass.
+    #[must_use]
+    pub fn with_clock(max_age: Duration, clock: MonotonicClock) -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(None)),
             max_age,
+            clock,
         }
     }
 
@@ -85,9 +116,11 @@ impl SharedStatus {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(Some(Captured {
                 view: SharedView::Full(Arc::new(status)),
-                captured_at,
+                at: Some(captured_at),
+                instant: Instant::now(),
             }))),
             max_age: Duration::MAX,
+            clock: Arc::new(Instant::now),
         }
     }
 
@@ -98,16 +131,15 @@ impl SharedStatus {
     {
         let mut slot = self.inner.lock().await;
         if let Some(captured) = slot.as_ref() {
-            let age = clock()
-                .duration_since(captured.captured_at)
-                .unwrap_or_default();
+            let age = (self.clock)().saturating_duration_since(captured.instant);
             if age <= self.max_age {
                 return Ok(captured.clone());
             }
         }
         let captured = Captured {
             view: read().await?,
-            captured_at: clock(),
+            at: Some(clock()),
+            instant: (self.clock)(),
         };
         *slot = Some(captured.clone());
         Ok(captured)
@@ -250,7 +282,7 @@ impl NetbirdTransport {
                     })
                     .await
                     .map_err(|error| map_error(error, &self.id))?;
-                (captured.view, Some(captured.captured_at))
+                (captured.view, captured.at)
             }
         };
         Ok(LoadedView {
