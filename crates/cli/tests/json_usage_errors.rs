@@ -461,25 +461,41 @@ fn notifications_all_hosts_conflicts_with_host_under_json() {
 
 #[test]
 fn session_all_hosts_conflicts_with_host_tree_and_quiet() {
-    for arguments in [
-        &[
+    // `--tree` and `--quiet` already conflict with `--json`, so dropping it is
+    // what proves the `--all-hosts` conflict itself: the message must name
+    // `--all-hosts`. The `--host` case is the CLI's own check, which runs after
+    // parsing.
+    let out = pohunek()
+        .args([
             "--host",
             "host-b",
             "session",
             "list",
             "--all-hosts",
             "--json",
-        ][..],
-        &["session", "list", "--all-hosts", "--tree", "--json"][..],
-        &["session", "list", "--all-hosts", "--quiet", "--json"][..],
+        ])
+        .output()
+        .expect("spawn pohunek");
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let doc: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {stdout:?}"));
+    assert_eq!(doc["err"]["code"], "cli_usage");
+    let message = doc["err"]["msg"].as_str().expect("the usage message");
+    assert!(message.contains("--all-hosts"), "{message}");
+
+    for arguments in [
+        &["session", "list", "--all-hosts", "--tree"][..],
+        &["session", "list", "--all-hosts", "--quiet"][..],
     ] {
         let out = pohunek().args(arguments).output().expect("spawn pohunek");
 
         assert_eq!(out.status.code(), Some(2), "{arguments:?}");
-        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
-        let doc: serde_json::Value = serde_json::from_str(&stdout)
-            .unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {stdout:?}"));
-        assert_eq!(doc["err"]["code"], "cli_usage", "{arguments:?}");
+        let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+        assert!(
+            stderr.contains("--all-hosts"),
+            "the conflict names --all-hosts: {arguments:?}: {stderr}"
+        );
     }
 }
 

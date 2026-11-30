@@ -76,12 +76,25 @@ async fn own_overlay_names<'a>(
     let Ok(registry) = crate::overlays::registry_at(&config_dir) else {
         return Ok(aliases);
     };
-    let connect_timeout = pohunek_client::ClientOptions::default().connect_timeout;
+    // A name check is part of resolving a read-only target, so it runs on the
+    // read connect budget and reports the same typed provider error: a wedged
+    // overlay CLI must not turn into a bare "host not found" after the client
+    // defaults let it run for seconds.
+    let Ok(config) = crate::overlays::config_at(&config_dir) else {
+        return Ok(aliases);
+    };
+    let budget = config.read_connect_timeout();
     for host in candidates {
-        if pohunek_client::names_this_machine_in(host, connect_timeout, &registry)
-            .await
-            .map_err(crate::client::map_client_error)?
-        {
+        let named = tokio::time::timeout(
+            budget,
+            pohunek_client::names_this_machine_in(host, budget, &registry),
+        )
+        .await
+        .map_err(|_elapsed| {
+            CliError::Client(pohunek_client::ClientError::OverlayStateBudget { budget })
+        })?
+        .map_err(crate::client::map_client_error)?;
+        if named {
             aliases.insert(host.to_owned());
         }
     }

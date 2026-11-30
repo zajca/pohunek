@@ -5537,11 +5537,20 @@ Public exports:
   (`OverlayError::PeerNotConnected`), and `host.resolve` can return it too.
 - `ClientOptions::read(read_connect_timeout, read_deadline)`: the settings of
   one single-shot read-only call. `read_connect_timeout` bounds connection
-  setup and remote resolution and `read_deadline` bounds one response (and is
-  the caller's total budget for the call). `DEFAULT_READ_CONNECT_TIMEOUT`
-  (1500 ms) and `DEFAULT_READ_DEADLINE` (3000 ms) are their defaults; the CLI
-  takes both from `overlays.toml`. Waiting and streaming calls keep the
-  options below.
+  setup and remote resolution and `read_deadline` bounds each daemon request
+  (a paged read spends it per page, never as one total for the command).
+  `DEFAULT_READ_CONNECT_TIMEOUT` (1500 ms) and `DEFAULT_READ_DEADLINE`
+  (3000 ms) are their defaults and derive from the same constants as the
+  `overlays.toml` defaults; the CLI takes both from `overlays.toml`. Waiting
+  and streaming calls keep the options below.
+- `ClientError::OverlayStateBudget { budget }`: a provider did not answer
+  within the read connect budget during resolution. It maps to
+  `netbird_state_unavailable` (`discovery` class) and names the budget, so a
+  wedged overlay CLI is never reported as a daemon response timeout.
+- `OverlayConfig::registry_sharing(shared)`: the same registry with one provider
+  snapshot shared across resolutions (the CLI's one read per invocation). Only
+  the CLI uses it; `registry()` and `registry_without_static_peers()` observe
+  every provider read, which is what the daemon needs.
 - `resolve_host_peer_in(host, connect_timeout, registry)`: for a static peer
   the returned `address` is safe to dial only behind the host-id check that
   `Client` runs when it dials the `pinned_route`; a caller that dials
@@ -5664,7 +5673,7 @@ providers = ["netbird"]   # exactly one overlay provider per host: "netbird" or 
 port = 18722              # optional; TCP port of the remote control listener
 status_timeout_secs = 10  # optional; longest a provider status probe may run, 1..=120
 read_connect_timeout_ms = 1500  # optional; read-only connection setup and resolution, 100..=10000
-read_deadline_ms = 3000         # optional; total deadline of one read-only call, 100..=60000
+read_deadline_ms = 3000         # optional; per-request deadline of one read-only call, 100..=60000
 connecting_stale_secs = 10      # optional; how long a Connecting peer stays dialable, 1..=120
 ```
 
@@ -5693,13 +5702,26 @@ probe runs leaves that one provider process to end on its own. The daemon's
 provider probes keep the supervisor. `read_connect_timeout_ms` (default 1500,
 `100..=10000`) bounds connection setup and remote resolution of a single-shot
 read-only call, `read_deadline_ms` (default 3000, `100..=60000`, never shorter
-than `read_connect_timeout_ms`) bounds the whole call, and
+than `read_connect_timeout_ms`) bounds each daemon request of one read-only call
+(a paged `session list` or `notifications list` spends it per page, never as one
+total), and
 `connecting_stale_secs` (default 10, `1..=120`) is how long a `Connecting` peer
 stays dialable: a `Disconnected` peer, or a `Connecting` peer whose provider
 timestamp is older than that, fails before dialing with `host_unreachable`
-carrying the observed state. `Idle` peers are always dialable. One CLI
-invocation reads the provider status once and shares it across every host it
-resolves. A peer address that
+carrying the observed state. `Idle` peers are always dialable. A provider that
+outlasts `read_connect_timeout_ms` during resolution fails the read with
+`netbird_state_unavailable` naming the budget, not with a daemon response
+timeout. Local reads never load `overlays.toml` and keep the client defaults. A
+CLI invocation reads the provider status once and shares it across every host it
+resolves; the snapshot is stamped with the time it was taken, so the `Connecting`
+age is measured against that stamp (a frozen snapshot never turns a fresh peer
+stale) and a command that outlives `connecting_stale_secs` reads the provider
+again. The snapshot is CLI-only (`OverlayConfig::registry_sharing`); a registry
+built from `OverlayConfig::registry` (the daemon, the SDK) observes every
+provider read, and its transports keep the `sh` supervisor. The three keys are
+additive: a binary from an older release refuses an `overlays.toml` that sets one
+of them (`deny_unknown_fields`, `overlay_configuration_invalid`, and the daemon
+will not start), so a rollback must drop them from the file first. A peer address that
 the status lists for another peer, for this machine, or in any of the peer's
 addresses (a Tailscale node lists several) is never a route: a selector that reaches
 it fails as `overlay_host_ambiguous` naming every peer that lists it, and

@@ -333,31 +333,6 @@ async fn list_on_target(
     params: NotificationListParams,
     agent: Option<protocol::RuntimeRef>,
 ) -> Result<NotificationListResult, protocol::ProtocolError> {
-    let host_id = target.host_id.clone();
-    let deadline = paths.read_deadline().map_err(error_details)?;
-    match tokio::time::timeout(
-        deadline,
-        list_on_target_bounded(paths, target, params, agent),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_elapsed) => Err(
-            CliError::Client(pohunek_client::ClientError::RequestTimeout {
-                host: Some(host_id),
-                timeout: deadline,
-            })
-            .to_protocol_error(),
-        ),
-    }
-}
-
-async fn list_on_target_bounded(
-    paths: &Paths,
-    target: HostTarget,
-    params: NotificationListParams,
-    agent: Option<protocol::RuntimeRef>,
-) -> Result<NotificationListResult, protocol::ProtocolError> {
     let listed = if params.limit.is_some() {
         list_one_page(paths, &target, params).await
     } else {

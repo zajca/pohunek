@@ -40,6 +40,26 @@ impl PinnedHost {
         })
     }
 
+    /// Resolve `host` once under the read connect budget.
+    ///
+    /// A provider that outlasts the budget reports its typed error instead of
+    /// letting the read fail as a daemon response timeout.
+    pub(crate) async fn resolve_read(host: &str, paths: &Paths) -> Result<Self, CliError> {
+        if crate::target::is_local_host(host) {
+            return Ok(Self {
+                resolved: pohunek_client::ResolvedHost::Local,
+                label: host.to_owned(),
+            });
+        }
+        let budget = paths.read_options()?.connect_timeout;
+        let resolved =
+            resolve_within_connect_budget(host, budget, paths.overlay_registry()?).await?;
+        Ok(Self {
+            resolved,
+            label: host.to_owned(),
+        })
+    }
+
     /// The local daemon.
     #[cfg(test)]
     pub(crate) fn local() -> Self {
@@ -69,11 +89,28 @@ impl Client {
 
     /// Connect for a single-shot read-only call.
     ///
-    /// Both bounds come from `overlays.toml`; the caller also wraps its whole
-    /// operation (resolution, connect and response) in the read deadline. A
-    /// waiting or streaming call must keep [`Self::connect`] instead.
+    /// A remote host resolves under the read connect budget and answers under
+    /// the read deadline, each request on its own. A local read never consults
+    /// `overlays.toml`, so an invalid file cannot break it, and it keeps the
+    /// client defaults. A waiting or streaming call must keep [`Self::connect`]
+    /// instead.
     pub(crate) async fn connect_read(host: &str, paths: &Paths) -> Result<Self, CliError> {
-        Self::connect_with_options(host, paths, paths.read_options()?).await
+        if crate::target::is_local_host(host) {
+            return Self::connect_with_options(host, paths, options_for(paths)).await;
+        }
+        let options = paths.read_options()?;
+        let registry = paths.overlay_registry()?;
+        let resolved =
+            resolve_within_connect_budget(host, options.connect_timeout, registry.clone()).await?;
+        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
+            &resolved,
+            &paths.socket,
+            registry,
+            options,
+        )
+        .await
+        .map_err(map_connect_error)?;
+        Ok(Self { inner })
     }
 
     /// Connect to a host resolved once for the whole operation.
@@ -105,31 +142,6 @@ impl Client {
         .await
         .map_err(map_connect_error)?;
         Ok(Self { inner })
-    }
-
-    /// Run one read-only operation under the configured total read deadline.
-    ///
-    /// The deadline covers resolution, connect and the response, so a
-    /// black-holed peer ends the call instead of holding it for the connect and
-    /// response budgets separately.
-    pub(crate) async fn within_read_deadline<T, F>(
-        paths: &Paths,
-        host: &str,
-        operation: F,
-    ) -> Result<T, CliError>
-    where
-        F: std::future::Future<Output = Result<T, CliError>>,
-    {
-        let deadline = paths.read_deadline()?;
-        match tokio::time::timeout(deadline, operation).await {
-            Ok(result) => result,
-            Err(_elapsed) => Err(CliError::Client(
-                pohunek_client::ClientError::RequestTimeout {
-                    host: Some(host.to_owned()),
-                    timeout: deadline,
-                },
-            )),
-        }
     }
 
     /// Connect with a custom daemon response timeout.
@@ -294,6 +306,29 @@ impl Client {
 /// Default transport settings with the origin source carried by `paths`.
 fn options_for(paths: &Paths) -> pohunek_client::ClientOptions {
     pohunek_client::ClientOptions::default().with_origin_source(paths.origin_source)
+}
+
+/// Resolve `host` under the read connect budget.
+///
+/// A provider that outlasts the budget reports the typed
+/// `netbird_state_unavailable` error, not a daemon response timeout, which would
+/// name the wrong side of the connection.
+async fn resolve_within_connect_budget(
+    host: &str,
+    budget: Duration,
+    registry: pohunek_client::OverlayRegistry,
+) -> Result<pohunek_client::ResolvedHost, CliError> {
+    match tokio::time::timeout(
+        budget,
+        pohunek_client::resolve_host_target_in(host, budget, &registry),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(map_connect_error),
+        Err(_elapsed) => Err(CliError::Client(
+            pohunek_client::ClientError::OverlayStateBudget { budget },
+        )),
+    }
 }
 
 fn map_connect_error(err: pohunek_client::ClientError) -> CliError {

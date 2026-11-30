@@ -154,6 +154,20 @@ pub enum ClientError {
         detail: String,
     },
 
+    /// The overlay provider did not answer within the caller's read budget.
+    ///
+    /// A read-only call bounds remote resolution by its connect budget; a
+    /// provider that outlasts it reports this typed error instead of a daemon
+    /// response timeout, which would name the wrong side of the connection.
+    #[error(
+        "the overlay provider did not answer within the {budget:?} read connect budget \
+         (raise overlays.toml read_connect_timeout_ms or check the overlay CLI)"
+    )]
+    OverlayStateBudget {
+        /// The budget the provider outlasted.
+        budget: Duration,
+    },
+
     /// The local socket location cannot be derived: the runtime directory
     /// variable is missing or malformed, or the platform is unsupported.
     #[error("cannot locate the local daemon socket: {source}")]
@@ -468,6 +482,15 @@ impl ClientError {
                 format!("remote host discovery failed: {detail}"),
                 Some(
                     "retry the remote request; if it persists, check the local overlay state"
+                        .to_owned(),
+                ),
+            ),
+            ClientError::OverlayStateBudget { budget } => ProtocolError::new(
+                ErrorClass::Discovery,
+                "netbird_state_unavailable",
+                format!("the overlay provider did not answer within the {budget:?} read connect budget"),
+                Some(
+                    "raise overlays.toml read_connect_timeout_ms, or check the overlay CLI state"
                         .to_owned(),
                 ),
             ),
@@ -952,6 +975,15 @@ mod tests {
                 ErrorClass::Discovery,
                 "remote_discovery_failed",
                 vec!["blocking task"],
+            ),
+            (
+                "a provider that outlasts the read connect budget is a provider error",
+                ClientError::OverlayStateBudget {
+                    budget: crate::transport::DEFAULT_READ_CONNECT_TIMEOUT,
+                },
+                ErrorClass::Discovery,
+                "netbird_state_unavailable",
+                vec!["1.5s"],
             ),
             (
                 "overlay host unknown names the host",

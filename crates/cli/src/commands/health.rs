@@ -22,11 +22,8 @@ pub(crate) async fn fetch(
     host: &str,
     paths: &Paths,
 ) -> Result<protocol::DaemonHealthResult, CliError> {
-    Client::within_read_deadline(paths, host, async {
-        let mut client = Client::connect_read(host, paths).await?;
-        client.call::<method::DaemonHealth>(()).await
-    })
-    .await
+    let mut client = Client::connect_read(host, paths).await?;
+    client.call::<method::DaemonHealth>(()).await
 }
 
 /// Run `health`/`status` against the daemon for `host`.

@@ -114,21 +114,29 @@ fn serve_lines<S: Read + Write + Send + 'static>(stream: S, served: Served) {
 }
 
 /// Writes the owner-private `overlays.toml` of the scenario.
+///
+/// The budgets are generous on purpose: the silent peer is held by the fixture
+/// for as long as the scenario runs, so nothing here races a busy machine. A
+/// local answer never has to beat a 500 ms budget.
 fn write_overlays(config_home: &Path) {
+    write_overlays_with(config_home, "1500", "5000");
+}
+
+/// Writes `overlays.toml` with explicit read budgets.
+fn write_overlays_with(config_home: &Path, connect_ms: &str, deadline_ms: &str) {
     let dir = config_home.join("pohunek");
     fs::create_dir_all(&dir).expect("create the config directory");
     fs::set_permissions(&dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
         .expect("make the config directory owner-private");
     let path = dir.join("overlays.toml");
-    pohunek_test_support::fs::write_file(
-        &path,
+    let body = format!(
         "providers = [\"netbird\"]\n\
          port = 18722\n\
-         read_connect_timeout_ms = 500\n\
-         read_deadline_ms = 1000\n\
-         connecting_stale_secs = 10\n",
-    )
-    .expect("write the overlay configuration");
+         read_connect_timeout_ms = {connect_ms}\n\
+         read_deadline_ms = {deadline_ms}\n\
+         connecting_stale_secs = 10\n"
+    );
+    pohunek_test_support::fs::write_file(&path, body).expect("write the overlay configuration");
     fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))
         .expect("make the overlay configuration owner-private");
 }
@@ -242,6 +250,11 @@ impl Fixture {
         let document =
             pin_overlay::status_from_entries(Some(("self.netbird.test", SELF_IP)), &peers);
         pin_overlay::install_counting(&self.bin, &document, &self.count, &self.parent)
+    }
+
+    /// Install a fake `netbird` that hangs far beyond any read budget.
+    fn install_wedged_provider(&self) -> std::ffi::OsString {
+        pin_overlay::install_wedged(&self.bin, &self.count)
     }
 
     fn command(&self, path: &std::ffi::OsStr) -> std::process::Command {
@@ -369,4 +382,34 @@ fn a_disconnected_peer_fails_fast_with_its_state() {
         "a disconnected peer is never dialed"
     );
     assert_eq!(pin_overlay::run_count(&fixture.count), 1);
+}
+
+#[test]
+fn a_wedged_provider_reports_its_typed_error() {
+    let fixture = Fixture::new();
+    let path = fixture.install_wedged_provider();
+    // The resolution budget is far shorter than the provider's own sleep, so
+    // only a timeout can end this read; the assertion does not depend on how
+    // fast the machine is.
+    write_overlays_with(fixture.env.config_home(), "300", "3000");
+    let output = fixture
+        .command(&path)
+        .args(["session", "list", "--host", SILENT_FQDN, "--json"])
+        .output()
+        .expect("run the single-host listing");
+    assert!(
+        !output.status.success(),
+        "the read reports the provider error"
+    );
+
+    let document = document(&output);
+    assert_eq!(
+        document["err"]["code"], "netbird_state_unavailable",
+        "a wedged provider is a provider error, not a daemon response timeout: {document}"
+    );
+    assert_eq!(pin_overlay::run_count(&fixture.count), 1);
+    assert!(
+        pin_overlay::dialed_ips(&fixture.capture).is_empty(),
+        "an unresolved peer is never dialed"
+    );
 }

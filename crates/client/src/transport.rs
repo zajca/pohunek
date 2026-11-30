@@ -36,16 +36,21 @@ pub const LOCAL_HOST: &str = "local";
 /// Response deadline of an ordinary request when the caller sets none.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default total deadline of one read-only call when the caller sets none.
+/// Default total deadline of one read-only request when the caller sets none.
 ///
 /// A read (listing, inspecting, a screen or detection snapshot) must answer
-/// quickly or fail; it never needs the budget a mutation or a wait does.
-pub const DEFAULT_READ_DEADLINE: Duration = Duration::from_millis(3_000);
+/// quickly or fail; it never needs the budget a mutation or a wait does. A
+/// multi-page read applies it to each page. The value comes from the same
+/// constant as the `overlays.toml` default.
+pub const DEFAULT_READ_DEADLINE: Duration =
+    Duration::from_millis(crate::overlay_config::DEFAULT_READ_DEADLINE_MS);
 /// Default connect setup and remote resolution budget of one read-only call.
 ///
 /// It matches the discovery probe timeout, so one read costs at most one health
-/// probe against a black-holed peer.
-pub const DEFAULT_READ_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// probe against a black-holed peer. The value comes from the same constant as
+/// the `overlays.toml` default.
+pub const DEFAULT_READ_CONNECT_TIMEOUT: Duration =
+    Duration::from_millis(crate::overlay_config::DEFAULT_READ_CONNECT_TIMEOUT_MS);
 /// A creation waits for bounded worker startup, the project's create hooks
 /// and, with initial input, the host's configured reader grace. In a native
 /// service, worker connection, initialization, and reader grace can each reach

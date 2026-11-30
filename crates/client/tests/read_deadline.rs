@@ -21,9 +21,11 @@ use tokio::net::TcpListener;
 const HOST: &str = "black-holed-peer";
 
 /// Read connect timeout the scenario configures.
+// timing-allowed: #2626 the read deadline is the policy under test on the paused clock
 const READ_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Read deadline the scenario configures.
+// timing-allowed: #2626 the read deadline is the policy under test on the paused clock
 const READ_DEADLINE: Duration = Duration::from_millis(3_000);
 
 fn read_options() -> ClientOptions {

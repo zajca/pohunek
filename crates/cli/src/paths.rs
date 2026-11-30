@@ -6,7 +6,6 @@
 //! invented fallbacks (hard project rule).
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use pohunek_client::OriginSource;
 use pohunek_paths::{PathEnv, Platform};
@@ -113,7 +112,10 @@ impl Paths {
         crate::overlays::registry_at(&self.config_dir)
     }
 
-    /// Transport settings of one read-only call, from the overlay settings.
+    /// Transport settings of one read-only request, from the overlay settings.
+    ///
+    /// Each request of a read-only command carries them; no total budget spans
+    /// several requests.
     ///
     /// # Errors
     ///
@@ -125,15 +127,6 @@ impl Paths {
             config.read_deadline(),
         )
         .with_origin_source(self.origin_source))
-    }
-
-    /// Total deadline of one read-only call.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::overlay_config`].
-    pub(crate) fn read_deadline(&self) -> Result<Duration, CliError> {
-        Ok(self.overlay_config()?.read_deadline())
     }
 
     /// Resolve CLI paths from the environment, failing fast on missing required

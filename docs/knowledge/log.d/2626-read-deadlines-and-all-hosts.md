@@ -2,21 +2,36 @@
 
 - A single-shot read-only call now runs on a short budget from `overlays.toml`:
   `read_connect_timeout_ms` (default 1500) for connection setup and remote
-  resolution and `read_deadline_ms` (default 3000) for the whole call. This
+  resolution and `read_deadline_ms` (default 3000) per daemon request. This
   covers `session list`, `session inspect`, `session screen`, `session
   detection`, `host inspect`, `host governance inspect`, `notifications list`,
   `health`/`status` and `project list`; waiting and streaming calls keep their
-  existing budgets. A peer that accepts a connection and never answers ends with
-  `request_timeout` at the read deadline.
+  existing budgets. A paged read spends the deadline per page, never as one
+  total, and a local read never loads `overlays.toml` (it keeps the 5 s client
+  defaults), so an invalid file cannot break a local command. A peer that
+  accepts a connection and never answers ends with `request_timeout` at the read
+  deadline; a provider that outlasts the connect budget during resolution fails
+  with `netbird_state_unavailable` naming the budget, not with a daemon
+  response timeout.
 - A peer whose overlay state is `Disconnected`, or `Connecting` for longer than
   `connecting_stale_secs` (default 10, measured on the provider's
-  `lastStatusUpdate`/`lastSeen`), fails before dialing with `host_unreachable`
-  and the observed state in the message. `Idle` peers stay dialable.
-- One CLI invocation reads `netbird status` once and shares the snapshot across
-  every host it resolves; the CLI runs it directly, without the `/bin/sh`
-  supervisor that the daemon's probes and Tailscale keep.
+  `lastStatusUpdate`/`lastSeen` against the time the snapshot was taken), fails
+  before dialing with `host_unreachable` and the observed state in the message.
+  `Idle` peers stay dialable.
+- One CLI invocation reads `netbird status` once and shares the stamped snapshot
+  across every host it resolves; a command that outlives
+  `connecting_stale_secs` (a long `attach` or `wait`) reads the provider again
+  instead of holding a frozen view. The snapshot and the direct spawn live in
+  the CLI layer: a registry built from `OverlayConfig` alone (the daemon, the
+  SDK) has no snapshot, observes every provider read, and keeps the `/bin/sh`
+  supervisor that the daemon's probes and Tailscale use. A CLI killed abruptly
+  while its probe runs leaves that one provider process to end on its own.
 - `pohunek session list --all-hosts` queries `local` and every discovered peer
-  in one process, each under the read deadline, and reports one `ok.hosts` entry
-  per host: `host_id`, `transport_target`, `ok`, `elapsed_ms`, then `sessions` or
-  `error_code`/`last_error`. One unreachable host never fails the command and
-  never delays the others past the deadline.
+  in one process, each under the per-request read deadline, and reports one
+  `ok.hosts` entry per host: `host_id`, `transport_target`, `ok`, `elapsed_ms`,
+  then `sessions` or `error_code`/`last_error` (one value, not three optional
+  fields). One unreachable host never fails the command.
+- The three new keys are additive: `deny_unknown_fields` makes a binary from an
+  older release refuse an `overlays.toml` that sets one of them, and its daemon
+  will not start, so a rollback must drop them from the file first (same
+  precedent as `status_timeout_secs`).

@@ -159,14 +159,14 @@ impl Provider {
         self,
         status_deadline: Duration,
         static_peers: Option<StaticPeers>,
-        shared_status: &SharedStatus,
+        shared_status: Option<&SharedStatus>,
         peer_state: &PeerStatePolicy,
     ) -> Arc<dyn OverlayTransport> {
         match self {
             Self::Netbird => Arc::new(NetbirdTransport::configured(
                 status_deadline,
                 static_peers,
-                Some(shared_status.clone()),
+                shared_status.cloned(),
                 peer_state.clone(),
             )),
             Self::Tailscale => Arc::new(TailscaleTransport::with_status_deadline(status_deadline)),
@@ -234,8 +234,6 @@ pub struct OverlayConfig {
     read_deadline: Duration,
     connecting_stale: Duration,
     static_peers: Option<StaticPeers>,
-    /// One provider snapshot shared by every registry built from this config.
-    shared_status: SharedStatus,
     /// `true` when the providers came from `overlays.toml`, `false` for the
     /// `NetBird` default of an absent file.
     from_file: bool,
@@ -295,7 +293,8 @@ impl OverlayConfig {
         self.read_connect_timeout
     }
 
-    /// Total deadline of one read-only call: resolution, connect and response.
+    /// Total deadline of one read-only request: never shorter than the connect
+    /// timeout. A multi-page read applies it per page.
     #[must_use]
     pub fn read_deadline(&self) -> Duration {
         self.read_deadline
@@ -343,7 +342,6 @@ impl OverlayConfig {
                 read_deadline: default_read_deadline(),
                 connecting_stale: DEFAULT_CONNECTING_STALE,
                 static_peers: None,
-                shared_status: SharedStatus::new(),
                 from_file: false,
             },
         };
@@ -355,14 +353,30 @@ impl OverlayConfig {
 
     /// Build the registry of the configured providers on the configured port.
     ///
-    /// No provider is consulted: construction only wires the transports.
+    /// No provider is consulted: construction only wires the transports. The
+    /// built registry observes every provider read: a caller that wants one
+    /// probe shared across resolutions of one invocation opts in with
+    /// [`Self::registry_sharing`].
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::OverlayRegistry`] when the registry rejects an
     /// entry, which a validated configuration never does.
     pub fn registry(&self) -> Result<OverlayRegistry, ClientError> {
-        self.build_registry(true)
+        self.build_registry(true, None)
+    }
+
+    /// Build the registry with `shared` as its one provider snapshot.
+    ///
+    /// Only the CLI opts in, once per invocation; a daemon keeps
+    /// [`Self::registry`] because it must observe every provider read. The
+    /// snapshot is cloned into the transport.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::registry`].
+    pub fn registry_sharing(&self, shared: &SharedStatus) -> Result<OverlayRegistry, ClientError> {
+        self.build_registry(true, Some(shared))
     }
 
     /// Build the registry without owner-configured static peers.
@@ -374,10 +388,14 @@ impl OverlayConfig {
     ///
     /// Same as [`Self::registry`].
     pub fn registry_without_static_peers(&self) -> Result<OverlayRegistry, ClientError> {
-        self.build_registry(false)
+        self.build_registry(false, None)
     }
 
-    fn build_registry(&self, with_static_peers: bool) -> Result<OverlayRegistry, ClientError> {
+    fn build_registry(
+        &self,
+        with_static_peers: bool,
+        shared: Option<&SharedStatus>,
+    ) -> Result<OverlayRegistry, ClientError> {
         let peer_state = PeerStatePolicy::new(self.connecting_stale);
         let entries = self
             .providers
@@ -387,12 +405,7 @@ impl OverlayConfig {
                     .then(|| self.static_peers.clone())
                     .flatten();
                 ConfiguredTransport::new(
-                    provider.transport(
-                        self.status_deadline,
-                        peers,
-                        &self.shared_status,
-                        &peer_state,
-                    ),
+                    provider.transport(self.status_deadline, peers, shared, &peer_state),
                     self.port,
                 )
             })
@@ -569,7 +582,6 @@ fn parse(text: &str) -> Result<OverlayConfig, String> {
         read_deadline,
         connecting_stale,
         static_peers,
-        shared_status: SharedStatus::new(),
         from_file: true,
     })
 }

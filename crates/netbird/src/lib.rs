@@ -33,8 +33,8 @@ pub use bind::{validate_netbird_bind_addr, BindAddrError};
 pub use host::resolve_host;
 pub use static_peers::{StaticPeer, StaticPeers};
 pub use status::{
-    parse_status, run_status, run_status_async, run_status_with_program, NetbirdError,
-    NetbirdStatus, Peer,
+    parse_status, run_status, run_status_async, run_status_async_direct, run_status_with_program,
+    NetbirdError, NetbirdStatus, Peer,
 };
 pub use transport::{
     Clock, NetbirdTransport, PeerStatePolicy, SharedStatus, DEFAULT_CONNECTING_STALE,

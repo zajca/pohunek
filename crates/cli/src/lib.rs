@@ -2097,7 +2097,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 SessionAction::Inspect { target, json } => {
                     let host = effective_host(&global_host, Some(&target));
-                    let host = client::PinnedHost::resolve(&host).await?;
+                    let host = client::PinnedHost::resolve_read(&host, &paths).await?;
                     let target =
                         commands::session::resolve_target_pinned(&host, &paths, &target).await?;
                     commands::session::run_inspect(&host, &paths, &target, json).await?;
@@ -2166,14 +2166,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 SessionAction::Screen { target, json } => {
                     let host = effective_host(&global_host, Some(&target));
-                    let host = client::PinnedHost::resolve(&host).await?;
+                    let host = client::PinnedHost::resolve_read(&host, &paths).await?;
                     let target =
                         commands::session::resolve_target_pinned(&host, &paths, &target).await?;
                     commands::session::run_screen(&host, &paths, &target, json).await?;
                 }
                 SessionAction::Detection { target, json } => {
                     let host = effective_host(&global_host, Some(&target));
-                    let host = client::PinnedHost::resolve(&host).await?;
+                    let host = client::PinnedHost::resolve_read(&host, &paths).await?;
                     let target =
                         commands::session::resolve_target_pinned(&host, &paths, &target).await?;
                     commands::session::run_detection(&host, &paths, &target, json).await?;

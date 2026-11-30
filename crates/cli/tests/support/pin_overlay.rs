@@ -207,6 +207,27 @@ pub(crate) fn install_counting(
     std::env::join_paths(paths).expect("join PATH")
 }
 
+/// Installs a fake `netbird` that counts its runs and then hangs far beyond a
+/// read budget before it prints anything.
+///
+/// The deadline can therefore only be met by a timeout, never by the provider
+/// answering quickly on a slow machine.
+pub(crate) fn install_wedged(bin: &Path, count: &Path) -> std::ffi::OsString {
+    fs::create_dir_all(bin).expect("create fixture bin");
+    let netbird = bin.join("netbird");
+    let script = format!(
+        "#!/bin/sh\nprintf 'run\\n' >> '{count}'\nsleep 5\nprintf '{{}}'\n",
+        count = count.display(),
+    );
+    pohunek_test_support::fs::write_file(&netbird, script).expect("write wedged netbird");
+    fs::set_permissions(&netbird, fs::Permissions::from_mode(0o700))
+        .expect("make wedged netbird executable");
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![PathBuf::from(bin)];
+    paths.extend(std::env::split_paths(&inherited_path));
+    std::env::join_paths(paths).expect("join PATH")
+}
+
 /// The number of times a [`install_counting`] fake `netbird` ran.
 pub(crate) fn run_count(count: &Path) -> usize {
     fs::read_to_string(count)

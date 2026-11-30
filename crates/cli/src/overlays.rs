@@ -15,11 +15,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use pohunek_client::{OverlayConfig, OverlayRegistry};
+use pohunek_client::{OverlayConfig, OverlayRegistry, SharedStatus};
 
 use crate::error::CliError;
 
 /// Configured overlays and the registry built from them.
+///
+/// The registry shares one provider snapshot across every resolution of this
+/// invocation, refreshed when it is older than `connecting_stale_secs`. The
+/// snapshot lives here, in the CLI layer: a registry built from
+/// [`OverlayConfig`] alone (the daemon, the SDK) has none and observes every
+/// provider read.
 #[derive(Debug, Clone)]
 struct CachedOverlay {
     config: OverlayConfig,
@@ -47,7 +53,8 @@ fn overlay_at(config_dir: &Path) -> Result<CachedOverlay, CliError> {
         return Ok(entry.clone());
     }
     let config = OverlayConfig::load_from(config_dir)?;
-    let registry = config.registry()?;
+    let shared = SharedStatus::new(config.connecting_stale());
+    let registry = config.registry_sharing(&shared)?;
     let entry = CachedOverlay { config, registry };
     cached.insert(config_dir.to_path_buf(), entry.clone());
     Ok(entry)

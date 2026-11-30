@@ -53,11 +53,25 @@ fn registry(state: &str, last: Option<&str>, now_after_last: Duration) -> Overla
         .map_or(SystemTime::UNIX_EPOCH, |last_time| {
             last_time + now_after_last
         });
-    let clock = Arc::new(move || now);
+    let clock: netbird::Clock = Arc::new(move || now);
+    shared_registry(state, last, now, clock)
+}
+
+/// A registry over one frozen snapshot taken at `captured_at`, judged with
+/// `clock`.
+fn shared_registry(
+    state: &str,
+    last: Option<&str>,
+    captured_at: SystemTime,
+    clock: netbird::Clock,
+) -> OverlayRegistry {
     let transport = NetbirdTransport::configured(
         Duration::from_secs(1),
         None,
-        Some(SharedStatus::from_status(status)),
+        Some(SharedStatus::from_status_at(
+            provider_status(state, last),
+            captured_at,
+        )),
         PeerStatePolicy::with_clock(CONNECTING_STALE, clock),
     );
     let entry = ConfiguredTransport::new(Arc::new(transport), PORT).expect("one overlay entry");
@@ -124,6 +138,45 @@ async fn a_peer_connecting_within_the_threshold_resolves() {
         .resolve_host(PEER)
         .await
         .expect("a fresh connecting peer is dialable");
+    assert_eq!(route.addr.ip().to_string(), PEER_ADDRESS);
+}
+
+#[tokio::test]
+async fn a_frozen_snapshot_ages_a_connecting_peer_from_its_capture() {
+    // The provider said "Connecting" two seconds ago and the snapshot was taken
+    // then. The process outlives the stale threshold; the peer must stay
+    // dialable because the snapshot itself never ages.
+    let last = provider_status("Connecting", Some("2026-11-30T03:00:00Z"));
+    let last_time = last.peers()[0]
+        .last_status_update_time()
+        .expect("the fixture timestamp parses");
+    let captured_at = last_time + Duration::from_secs(2);
+    let now = Arc::new(std::sync::Mutex::new(captured_at));
+    let clock_now = Arc::clone(&now);
+    let clock: netbird::Clock = Arc::new(move || {
+        *clock_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    let registry = shared_registry(
+        "Connecting",
+        Some("2026-11-30T03:00:00Z"),
+        captured_at,
+        clock,
+    );
+
+    let route = registry
+        .resolve_host(PEER)
+        .await
+        .expect("a fresh connecting peer is dialable");
+    assert_eq!(route.addr.ip().to_string(), PEER_ADDRESS);
+
+    *now.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = last_time + Duration::from_secs(100);
+    let route = registry
+        .resolve_host(PEER)
+        .await
+        .expect("the age of the snapshot decides, not the age of the process");
     assert_eq!(route.addr.ip().to_string(), PEER_ADDRESS);
 }
 

@@ -362,7 +362,40 @@ pub fn run_status() -> Result<NetbirdStatus, NetbirdError> {
 /// Returns the same errors as [`run_status`], and
 /// [`NetbirdError::StateUnavailable`] when the command outlasts `deadline`.
 pub async fn run_status_async(deadline: Duration) -> Result<NetbirdStatus, NetbirdError> {
-    run_status_async_resolving(&LOOKUP_GATE, resolve_host_program, deadline).await
+    run_status_async_resolving(
+        &LOOKUP_GATE,
+        resolve_host_program,
+        deadline,
+        ProbeRunner::Supervised,
+    )
+    .await
+}
+
+/// Like [`run_status_async`], but the probe runs as a direct child.
+///
+/// The CLI's read paths use this so one invocation costs one probe without a
+/// shell in between. The deadline and drop paths still kill the probe's process
+/// group; only the shell supervisor's abrupt-caller-death watchdog is missing
+/// (see [`pohunek_platform::bounded_command::run_bounded_direct`]). Callers with
+/// an unbounded lifetime keep the supervised form.
+pub async fn run_status_async_direct(deadline: Duration) -> Result<NetbirdStatus, NetbirdError> {
+    run_status_async_resolving(
+        &LOOKUP_GATE,
+        resolve_host_program,
+        deadline,
+        ProbeRunner::Direct,
+    )
+    .await
+}
+
+/// How the status probe is spawned.
+#[derive(Copy, Clone)]
+pub(crate) enum ProbeRunner {
+    /// Through the `/bin/sh` supervisor, which outlives an abrupt caller death
+    /// and ends the probe then.
+    Supervised,
+    /// As a direct child of this process.
+    Direct,
 }
 
 /// Admits one lookup thread at a time.
@@ -383,6 +416,7 @@ async fn run_status_async_resolving<R>(
     gate: &'static Semaphore,
     resolve: R,
     deadline: Duration,
+    runner: ProbeRunner,
 ) -> Result<NetbirdStatus, NetbirdError>
 where
     R: FnOnce() -> Result<PathBuf, NetbirdError> + Send + 'static,
@@ -406,7 +440,7 @@ where
     let program = receiver.await.map_err(|_closed| {
         NetbirdError::StateUnavailable("the netbird lookup ended without a result".to_owned())
     })??;
-    run_status_async_at(&program, deadline).await
+    run_status_async_at(&program, deadline, runner).await
 }
 
 /// Resolves the `netbird` CLI for this host's environment.
@@ -462,19 +496,23 @@ fn refused_detail(error: &ExecutableError) -> Option<String> {
 async fn run_status_async_at(
     program: &Path,
     deadline: Duration,
+    runner: ProbeRunner,
 ) -> Result<NetbirdStatus, NetbirdError> {
-    // The status probe runs directly: the CLI's read paths need the shortest
-    // possible path and share one probe per invocation. The deadline and drop
-    // paths still kill the probe's process group; only the shell supervisor's
-    // abrupt-caller-death watchdog is not available here (see
-    // `pohunek_platform::bounded_command::run_bounded_direct`).
-    let output = pohunek_platform::bounded_command::run_bounded_direct(
-        program,
-        &NETBIRD_STATUS_ARGS,
-        deadline,
-    )
-    .await
-    .map_err(|err| match err {
+    let bounded = match runner {
+        ProbeRunner::Supervised => {
+            pohunek_platform::bounded_command::run_bounded(program, &NETBIRD_STATUS_ARGS, deadline)
+                .await
+        }
+        ProbeRunner::Direct => {
+            pohunek_platform::bounded_command::run_bounded_direct(
+                program,
+                &NETBIRD_STATUS_ARGS,
+                deadline,
+            )
+            .await
+        }
+    };
+    let output = bounded.map_err(|err| match err {
         BoundedError::Io(err) => command_error(program, &err),
         BoundedError::Expired(deadline) => NetbirdError::StateUnavailable(format!(
             "`netbird status` did not answer within {deadline:?}"
@@ -598,6 +636,7 @@ mod tests {
                     Err(NetbirdError::CliMissing { refused: None })
                 },
                 overlay::DEFAULT_STATUS_DEADLINE,
+                ProbeRunner::Supervised,
             );
             tokio::time::timeout(DEADLINE, status).await
         });
@@ -610,6 +649,7 @@ mod tests {
                     &GATE,
                     || Err(NetbirdError::CliMissing { refused: None }),
                     overlay::DEFAULT_STATUS_DEADLINE,
+                    ProbeRunner::Supervised,
                 ),
             )
             .await

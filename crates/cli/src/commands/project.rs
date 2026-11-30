@@ -180,13 +180,10 @@ pub(crate) async fn run_list(
     filters: &[ProjectListFilter],
     json: bool,
 ) -> Result<(), CliError> {
-    let projects = Client::within_read_deadline(paths, host, async {
-        let mut client = Client::connect_read(host, paths).await?;
-        client
-            .call::<method::ProjectList>(list_params(filters))
-            .await
-    })
-    .await?;
+    let mut client = Client::connect_read(host, paths).await?;
+    let projects = client
+        .call::<method::ProjectList>(list_params(filters))
+        .await?;
     if json {
         print!("{}", crate::commands::render_json(&projects)?);
     } else {

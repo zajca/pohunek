@@ -37,9 +37,25 @@ pub const DEFAULT_CONNECTING_STALE: Duration = Duration::from_secs(10);
 /// resolution and its `--all-hosts` fan-out) reads `netbird status` once and
 /// reuses the snapshot, so one invocation costs one probe. A failed probe is
 /// not cached: the next resolution reports the provider error again.
-#[derive(Debug, Clone, Default)]
+///
+/// The snapshot is stamped with the time it was taken. A peer-state age is
+/// measured against that stamp, so a frozen snapshot never turns a still-fresh
+/// peer stale, and a caller that lives longer than `max_age` (a long-lived
+/// attach or wait) reads the provider again instead of holding one view for the
+/// rest of the process. Only the CLI opts in: a registry built from a bare
+/// configuration (the daemon and the SDK) has no snapshot and observes every
+/// provider read.
+#[derive(Debug, Clone)]
 pub struct SharedStatus {
-    cell: Arc<tokio::sync::OnceCell<SharedView>>,
+    inner: Arc<tokio::sync::Mutex<Option<Captured>>>,
+    max_age: Duration,
+}
+
+/// One provider read and the time it was taken.
+#[derive(Debug, Clone)]
+struct Captured {
+    view: SharedView,
+    captured_at: SystemTime,
 }
 
 /// What one provider read produced, shared by every resolution that reuses it.
@@ -50,29 +66,51 @@ enum SharedView {
 }
 
 impl SharedStatus {
-    /// Create an empty snapshot that reads the provider once on first use.
+    /// Create an empty snapshot that reads the provider on first use and reads
+    /// it again whenever the snapshot is older than `max_age`.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(max_age: Duration) -> Self {
+        Self {
+            inner: Arc::new(tokio::sync::Mutex::new(None)),
+            max_age,
+        }
     }
 
-    /// Create a snapshot that already holds `status`.
+    /// Create a snapshot that already holds `status`, taken at `captured_at`.
     ///
     /// Later resolutions reuse it without running the provider. This is the
     /// seam scenarios use to feed a provider state the host does not report.
     #[must_use]
-    pub fn from_status(status: NetbirdStatus) -> Self {
-        let snapshot = Self::new();
-        let _ = snapshot.cell.set(SharedView::Full(Arc::new(status)));
-        snapshot
+    pub fn from_status_at(status: NetbirdStatus, captured_at: SystemTime) -> Self {
+        Self {
+            inner: Arc::new(tokio::sync::Mutex::new(Some(Captured {
+                view: SharedView::Full(Arc::new(status)),
+                captured_at,
+            }))),
+            max_age: Duration::MAX,
+        }
     }
 
-    async fn get_or_read<F, Fut>(&self, read: F) -> Result<SharedView, NetbirdError>
+    async fn view<F, Fut>(&self, clock: &Clock, read: F) -> Result<Captured, NetbirdError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<SharedView, NetbirdError>>,
     {
-        self.cell.get_or_try_init(read).await.cloned()
+        let mut slot = self.inner.lock().await;
+        if let Some(captured) = slot.as_ref() {
+            let age = clock()
+                .duration_since(captured.captured_at)
+                .unwrap_or_default();
+            if age <= self.max_age {
+                return Ok(captured.clone());
+            }
+        }
+        let captured = Captured {
+            view: read().await?,
+            captured_at: clock(),
+        };
+        *slot = Some(captured.clone());
+        Ok(captured)
     }
 }
 
@@ -197,42 +235,65 @@ impl NetbirdTransport {
         }
     }
 
-    async fn load_view(&self) -> Result<View, OverlayError> {
-        let view = match &self.shared_status {
-            None => match crate::run_status_async(self.status_deadline).await {
-                Ok(status) => SharedView::Full(Arc::new(status)),
-                Err(NetbirdError::DetailRestricted { daemon_status }) => {
-                    SharedView::Restricted { daemon_status }
-                }
-                Err(error) => return Err(map_error(error, &self.id)),
-            },
-            Some(shared) => shared
-                .get_or_read(|| async {
-                    match crate::run_status_async(self.status_deadline).await {
-                        Ok(status) => Ok(SharedView::Full(Arc::new(status))),
-                        Err(NetbirdError::DetailRestricted { daemon_status }) => {
-                            Ok(SharedView::Restricted { daemon_status })
-                        }
-                        Err(error) => Err(error),
-                    }
-                })
-                .await
-                .map_err(|error| map_error(error, &self.id))?,
+    async fn load_view(&self) -> Result<LoadedView, OverlayError> {
+        let (view, captured_at) = match &self.shared_status {
+            None => (
+                read_view(self.status_deadline, crate::status::ProbeRunner::Supervised)
+                    .await
+                    .map_err(|error| map_error(error, &self.id))?,
+                None,
+            ),
+            Some(shared) => {
+                let captured = shared
+                    .view(&self.peer_state.clock, || async {
+                        read_view(self.status_deadline, crate::status::ProbeRunner::Direct).await
+                    })
+                    .await
+                    .map_err(|error| map_error(error, &self.id))?;
+                (captured.view, Some(captured.captured_at))
+            }
         };
-        Ok(match view {
-            SharedView::Full(status) => View::Full(status),
-            SharedView::Restricted { daemon_status } => View::Restricted { daemon_status },
+        Ok(LoadedView {
+            view: match view {
+                SharedView::Full(status) => View::Full(status),
+                SharedView::Restricted { daemon_status } => View::Restricted { daemon_status },
+            },
+            captured_at,
         })
     }
 
     async fn load_status(&self) -> Result<Arc<NetbirdStatus>, OverlayError> {
-        match self.load_view().await? {
+        match self.load_view().await?.view {
             View::Full(status) => Ok(status),
             View::Restricted { daemon_status } => Err(map_error(
                 NetbirdError::DetailRestricted { daemon_status },
                 &self.id,
             )),
         }
+    }
+}
+
+/// One provider read: the view and, for a shared snapshot, when it was taken.
+struct LoadedView {
+    view: View,
+    captured_at: Option<SystemTime>,
+}
+
+/// Run one status probe with the given spawn form.
+async fn read_view(
+    deadline: Duration,
+    runner: crate::status::ProbeRunner,
+) -> Result<SharedView, NetbirdError> {
+    let status = match runner {
+        crate::status::ProbeRunner::Supervised => crate::run_status_async(deadline).await,
+        crate::status::ProbeRunner::Direct => crate::run_status_async_direct(deadline).await,
+    };
+    match status {
+        Ok(status) => Ok(SharedView::Full(Arc::new(status))),
+        Err(NetbirdError::DetailRestricted { daemon_status }) => {
+            Ok(SharedView::Restricted { daemon_status })
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -273,10 +334,17 @@ impl OverlayTransport for NetbirdTransport {
 
     fn resolve_peer<'a>(&'a self, host: &'a str) -> OverlayFuture<'a, ResolvedPeer> {
         Box::pin(async move {
-            match self.load_view().await? {
+            let loaded = self.load_view().await?;
+            match loaded.view {
                 View::Full(status) => {
                     self.cross_check(&status)?;
-                    resolve_from_status(&status, host, self.id(), &self.peer_state)
+                    resolve_from_status(
+                        &status,
+                        host,
+                        self.id(),
+                        &self.peer_state,
+                        loaded.captured_at,
+                    )
                 }
                 View::Restricted { daemon_status } => self.static_peer(host, &daemon_status),
             }
@@ -288,10 +356,17 @@ impl OverlayTransport for NetbirdTransport {
         identity: &'a ExternalIdentity,
     ) -> OverlayFuture<'a, ResolvedPeer> {
         Box::pin(async move {
-            match self.load_view().await? {
+            let loaded = self.load_view().await?;
+            match loaded.view {
                 View::Full(status) => {
                     self.cross_check(&status)?;
-                    resolve_identity_from_status(&status, identity, self.id(), &self.peer_state)
+                    resolve_identity_from_status(
+                        &status,
+                        identity,
+                        self.id(),
+                        &self.peer_state,
+                        loaded.captured_at,
+                    )
                 }
                 View::Restricted { daemon_status } => {
                     if self.static_peers.is_none() {
@@ -351,10 +426,17 @@ impl OverlayTransport for NetbirdTransport {
 
     fn resolve_selector<'a>(&'a self, host: &'a str) -> OverlayFuture<'a, ResolvedSelector> {
         Box::pin(async move {
-            match self.load_view().await? {
+            let loaded = self.load_view().await?;
+            match loaded.view {
                 View::Full(status) => {
                     self.cross_check(&status)?;
-                    selector_from_status(&status, host, self.id(), &self.peer_state)
+                    selector_from_status(
+                        &status,
+                        host,
+                        self.id(),
+                        &self.peer_state,
+                        loaded.captured_at,
+                    )
                 }
                 View::Restricted { daemon_status } => Ok(ResolvedSelector::Peer(
                     self.static_peer(host, &daemon_status)?,
@@ -522,9 +604,10 @@ fn resolve_from_status(
     host: &str,
     id: &OverlayId,
     peer_state: &PeerStatePolicy,
+    captured_at: Option<SystemTime>,
 ) -> Result<ResolvedPeer, OverlayError> {
     let peer = crate::host::resolve_peer(status, host).map_err(|error| map_error(error, id))?;
-    check_peer_state(peer_state, peer, host, id)?;
+    check_peer_state(peer_state, peer, captured_at, host, id)?;
     Ok(resolved_peer(peer))
 }
 
@@ -533,11 +616,12 @@ fn selector_from_status(
     host: &str,
     id: &OverlayId,
     peer_state: &PeerStatePolicy,
+    captured_at: Option<SystemTime>,
 ) -> Result<ResolvedSelector, OverlayError> {
     match crate::host::resolve_selector(status, host).map_err(|error| map_error(error, id))? {
         crate::host::Selected::LocalHost => Ok(ResolvedSelector::LocalHost),
         crate::host::Selected::Peer(peer) => {
-            check_peer_state(peer_state, peer, host, id)?;
+            check_peer_state(peer_state, peer, captured_at, host, id)?;
             Ok(ResolvedSelector::Peer(resolved_peer(peer)))
         }
     }
@@ -560,20 +644,25 @@ fn resolve_identity_from_status(
     identity: &ExternalIdentity,
     id: &OverlayId,
     peer_state: &PeerStatePolicy,
+    captured_at: Option<SystemTime>,
 ) -> Result<ResolvedPeer, OverlayError> {
     let peer = crate::host::resolve_peer_identity(status, identity)
         .map_err(|error| map_error(error, id))?;
-    check_peer_state(peer_state, peer, identity.value(), id)?;
+    check_peer_state(peer_state, peer, captured_at, identity.value(), id)?;
     Ok(resolved_peer(peer))
 }
 
 /// Fail fast when the provider reports a peer that cannot be routed right now.
 ///
 /// Streamed and discovery reads keep every peer; only resolving one peer for a
-/// dial consults the state.
+/// dial consults the state. `captured_at` is the time the provider snapshot was
+/// taken when the caller shares one: the age of a `Connecting` peer is measured
+/// against that stamp, so a frozen snapshot keeps a fresh peer dialable instead
+/// of turning stale with the process age.
 fn check_peer_state(
     policy: &PeerStatePolicy,
     peer: &Peer,
+    captured_at: Option<SystemTime>,
     host: &str,
     id: &OverlayId,
 ) -> Result<(), OverlayError> {
@@ -595,7 +684,10 @@ fn check_peer_state(
         let Some(last) = peer.last_status_update_time() else {
             return Ok(());
         };
-        let age = (policy.clock)().duration_since(last).unwrap_or_default();
+        let age = captured_at
+            .unwrap_or_else(|| (policy.clock)())
+            .duration_since(last)
+            .unwrap_or_default();
         if age > policy.connecting_stale {
             return Err(blocked(state));
         }
@@ -606,15 +698,20 @@ fn check_peer_state(
 /// Bound and sanitize a provider state string for an error message.
 fn clamp_state(state: &str) -> String {
     let trimmed = state.trim();
-    let mut clamped = String::new();
-    for character in trimmed.chars().take(MAX_STATE_BYTES) {
-        clamped.push(if character.is_control() {
-            ' '
-        } else {
-            character
-        });
+    let mut end = trimmed.len().min(MAX_STATE_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
     }
-    clamped
+    trimmed[..end]
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 fn resolved_peer(peer: &Peer) -> ResolvedPeer {
