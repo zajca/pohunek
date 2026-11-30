@@ -48,8 +48,11 @@ max_download_bytes = 67108864
 # program in the PTY can then never make the worker open a file.
 vt_features = "-kitty-graphics"
 
-# Rust target triple to Zig target.
+# Rust target triple to Zig target. The glibc targets carry the glibc of the
+# 24.04 runner images, where the release binaries build (#1731, #2557).
 [targets]
 x86_64-unknown-linux-gnu = "x86_64-linux-gnu.2.39"
 x86_64-unknown-linux-musl = "x86_64-linux-musl"
+aarch64-unknown-linux-gnu = "aarch64-linux-gnu.2.39"
+aarch64-unknown-linux-musl = "aarch64-linux-musl"
 aarch64-apple-darwin = "aarch64-macos.14.0"

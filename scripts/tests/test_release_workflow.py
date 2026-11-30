@@ -923,13 +923,13 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
     def test_the_jobs_run_in_the_documented_order(self):
         needs = {name: needs_of(block) for name, block in self.evidence_jobs.items()}
         self.assertEqual(needs["plan"], [])
-        self.assertEqual(needs["libghostty-darwin"], ["plan"])
-        self.assertEqual(needs["rows"], ["plan", "libghostty-darwin"])
+        self.assertEqual(needs["libghostty-cross"], ["plan"])
+        self.assertEqual(needs["rows"], ["plan", "libghostty-cross"])
         self.assertEqual(needs["attest"], ["rows"])
         self.assertEqual(needs["attest-kit"], ["rows"])
         self.assertEqual(needs["assemble"], ["rows", "attest"])
         self.assertEqual(needs["assemble-rehearsal"], ["rows"])
-        self.assertEqual(needs["smoke"], ["plan", "rows", "assemble", "assemble-rehearsal", "libghostty-darwin"])
+        self.assertEqual(needs["smoke"], ["plan", "rows", "assemble", "assemble-rehearsal", "libghostty-cross"])
         # The scenarios read no artifact of the build, the bundle or the rows,
         # so they start as soon as the workflow does (issue #1259, D2).
         self.assertEqual(needs["smoke-scenarios"], [])
@@ -940,7 +940,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
             sorted(needs_of(verdict)), sorted(name for name in self.evidence_jobs if name != "verdict")
         )
         self.assertIn("    if: ${{ always() }}\n", verdict)
-        for name in ("plan", "libghostty-darwin", "rows", "attest", "attest-kit", "assemble", "assemble-rehearsal", "attest-bundle", "smoke", "smoke-scenarios"):
+        for name in ("plan", "libghostty-cross", "rows", "attest", "attest-kit", "assemble", "assemble-rehearsal", "attest-bundle", "smoke", "smoke-scenarios"):
             self.assertIn(f'"{name}"', verdict)
         self.assertIn('"skipped"', verdict)
 
@@ -990,8 +990,8 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         run_step = rows.index("      - name: Run the rows and write their attestations\n")
         self.assertIn("          OUT_DIR: ${{ runner.temp }}/rows\n", rows)
         for name, artifact, path in (
-            ("Upload the row test reports", "matrix-junit-${{ matrix.os }}", "junit-*.xml"),
-            ("Upload the row results", "row-results-${{ matrix.os }}", "row-results.jsonl"),
+            ("Upload the row test reports", "matrix-junit-${{ matrix.runner }}", "junit-*.xml"),
+            ("Upload the row results", "row-results-${{ matrix.runner }}", "row-results.jsonl"),
         ):
             with self.subTest(step=name):
                 upload = self.step(rows, name)
@@ -1005,15 +1005,15 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         # pattern may pick them up.
         for pattern in re.findall(r"(?m)^\s+pattern: (\S+)$", self.release + self.build + self.evidence + self.ci):
             with self.subTest(pattern=pattern):
-                self.assertFalse(fnmatch.fnmatchcase("matrix-junit-linux", pattern))
+                self.assertFalse(fnmatch.fnmatchcase("matrix-junit-ubuntu-24.04", pattern))
                 if pattern != "row-results-*":
-                    self.assertFalse(fnmatch.fnmatchcase("row-results-linux", pattern))
+                    self.assertFalse(fnmatch.fnmatchcase("row-results-ubuntu-24.04", pattern))
 
     def test_rows_upload_only_passing_attestations_under_the_attestation_pattern(self):
         rows = self.evidence_jobs["rows"]
         upload = self.step(rows, "Upload the attestations")
         self.assertIn("        if: ${{ matrix.rows != '' }}\n", upload)
-        self.assertIn("          name: attestation-${{ matrix.os }}\n", upload)
+        self.assertIn("          name: attestation-${{ matrix.runner }}\n", upload)
         self.assertIn("          path: ${{ runner.temp }}/rows/attestation-*.json\n", upload)
         self.assertIn("          if-no-files-found: error\n", upload)
         for os_name in ("linux", "macos"):
@@ -1038,7 +1038,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         ):
             with self.subTest(step=later):
                 self.assertLess(upload, rows.index(later))
-        self.assertIn("          name: release-consumer-${{ runner.os }}\n", self.step(rows, "Upload the consumer executable"))
+        self.assertIn("          name: release-consumer-${{ matrix.runner }}\n", self.step(rows, "Upload the consumer executable"))
         self.assertNotIn("matrix.rows", self.step(rows, "Upload the consumer executable"))
 
     def test_the_row_guards_name_their_scopes_like_the_test_support_crate(self):
@@ -1089,11 +1089,63 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertIn("trap 'cleanup_base' EXIT INT TERM", run_smoke_text)
         self.assertIn("/usr/bin/sudo -n /usr/sbin/chown", run_smoke_text)
         self.assertNotIn("chmod -R go+rX", run_smoke_text)
-        # Smoke is a matrix job with ubuntu-24.04 and macos-15
+        # Smoke is a matrix job, one leg per exact daemon-archive target; each
+        # names its selector and the rows job whose consumer it downloads
+        # (issue #2557). The runner takes one exact selector per invocation
+        # (it refuses globs), so each Linux architecture has one leg per
+        # target it ships.
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n        include:", smoke)
-        self.assertIn("          - os: ubuntu-24.04\n            smoke_target: \"\"", smoke)
-        self.assertIn("          - os: macos-15\n            smoke_target: aarch64-apple-darwin", smoke)
+        self.assertIn("          - os: ubuntu-24.04\n            smoke_target: x86_64-unknown-linux-gnu\n            consumer: release-consumer-ubuntu-24.04\n", smoke)
+        self.assertIn("          - os: ubuntu-24.04\n            smoke_target: x86_64-unknown-linux-musl\n            consumer: release-consumer-ubuntu-24.04\n", smoke)
+        self.assertIn("          - os: ubuntu-24.04-arm\n            smoke_target: aarch64-unknown-linux-gnu\n            consumer: release-consumer-ubuntu-24.04-arm\n", smoke)
+        self.assertIn("          - os: ubuntu-24.04-arm\n            smoke_target: aarch64-unknown-linux-musl\n            consumer: release-consumer-ubuntu-24.04-arm\n", smoke)
+        self.assertIn("          - os: macos-15\n            smoke_target: aarch64-apple-darwin\n            consumer: release-consumer-macos-15\n", smoke)
         self.assertIn("SMOKE_TARGET: ${{ matrix.smoke_target }}", smoke)
+        # The smoke selector stays a validated word: every leg names an exact
+        # target triple, and the runner refuses a glob or any character outside
+        # its alphabet before it looks at anything else. An exact triple gets
+        # past the validation and fails later on the missing bundle pieces; a
+        # glob or a metacharacter fails with the validation error itself.
+        scratch = Path(subprocess.run(
+            ["mktemp", "-d"], capture_output=True, text=True, check=True
+        ).stdout.strip())
+        try:
+            bundle = scratch / "bundle"
+            bundle.mkdir()
+            common = {
+                "VERSION": "0.0.0",
+                "CONSUMER": str(scratch / "consumer"),
+                "ISOLATION": "sandbox",
+                "XTASK": str(scratch / "xtask"),
+                "RUNNER_TEMP": str(scratch / "runner-temp"),
+            }
+            for selector, refused in (
+                ("x86_64-unknown-linux-gnu", False),
+                ("x86_64-unknown-linux-musl", False),
+                ("aarch64-unknown-linux-gnu", False),
+                ("aarch64-unknown-linux-musl", False),
+                ("aarch64-apple-darwin", False),
+                ("x86_64-unknown-linux-*", True),
+                ("*-linux-*", True),
+                ("a/b", True),
+                ("a;b", True),
+                ("../x", True),
+            ):
+                with self.subTest(selector=selector):
+                    result = subprocess.run(
+                        [str(SCRIPTS / "run-smoke"), str(bundle)],
+                        env={**os.environ, **common, "SMOKE_TARGET": selector},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(
+                        "SMOKE_TARGET contains unsafe characters" in result.stderr,
+                        refused,
+                        result.stderr,
+                    )
+        finally:
+            subprocess.run(["rm", "-rf", str(scratch)], check=True)
 
     def test_smoke_runs_archive_scenarios_on_macos(self):
         # D1/D2 of #1259: the synthetic-archive scenarios are their own job in
@@ -1130,7 +1182,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         )
 
     def test_the_verdict_fails_a_phase_that_failed_cancelled_or_was_skipped(self):
-        success = {name: "success" for name in ("plan", "libghostty-darwin", "rows", "assemble-rehearsal", "smoke")}
+        success = {name: "success" for name in ("plan", "libghostty-cross", "rows", "assemble-rehearsal", "smoke")}
         skipped = {name: "skipped" for name in ("attest", "attest-kit", "assemble", "attest-bundle", "smoke-scenarios")}
         passing_rehearsal = {**success, **skipped}
         with self.subTest(case="a passing rehearsal"):
@@ -1159,7 +1211,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
                 self.assertNotEqual(verdict.returncode, 0, verdict.stdout)
 
     def test_the_verdict_fails_a_release_phase_that_did_not_pass(self):
-        release_success = {name: "success" for name in ("plan", "libghostty-darwin", "rows", "attest", "assemble", "attest-bundle", "smoke", "smoke-scenarios")}
+        release_success = {name: "success" for name in ("plan", "libghostty-cross", "rows", "attest", "assemble", "attest-bundle", "smoke", "smoke-scenarios")}
         release_success["assemble-rehearsal"] = "skipped"
         release_success["attest-kit"] = "skipped"
         with self.subTest(case="a passing release"):
@@ -1224,8 +1276,19 @@ class AssetNameTests(ReleaseWorkflowFiles):
 
     def test_the_linux_matrix_equals_the_policy_archives(self):
         linux = {(slot["component"], slot["target"]) for slot in self.policy["archives"] if "-linux-" in slot["target"]}
-        binaries = self.build_jobs["binaries"]
+        # Two jobs with literal runners: the x86_64 archives build on
+        # ubuntu-24.04, the Arm64 ones on ubuntu-24.04-arm (issue #2557).
+        binaries = self.build_jobs["binaries"] + self.build_jobs["binaries-arm"]
+        self.assertIn("runs-on: ubuntu-24.04\n", self.build_jobs["binaries"])
+        self.assertIn("runs-on: ubuntu-24.04-arm\n", self.build_jobs["binaries-arm"])
         self.assertEqual(self.matrix_entries(binaries), linux)
+        # The arm job builds every target its matrix names from the
+        # cross-built library of that target, and never the x86_64 cache.
+        arm = self.build_jobs["binaries-arm"]
+        self.assertIn("uses: ./.github/actions/libghostty-vt-linux-arm", arm)
+        self.assertIn("artifact: libghostty-vt-${{ matrix.target }}-release-build", arm)
+        self.assertIn("shared-key: release-linux-arm", arm)
+        self.assertNotIn("shared-key: ci-", arm)
         # One upload per component, under the name the evidence workflow reads.
         for component in {component for component, _target in linux}:
             with self.subTest(component=component):
@@ -1355,10 +1418,17 @@ class AssetNameTests(ReleaseWorkflowFiles):
                 self.assertIn(name, consumed)
         # `release-bundle` must stay outside every `release-*` download pattern.
         self.assertNotRegex(self.release + self.evidence + self.build, r"pattern: release-")
-        # Consumer artifacts must include the OS suffix; smoke runs on ubuntu and
-        # macos and must download release-consumer-${{ runner.os }} specifically.
+        # Consumer artifacts must include the runner suffix: two Linux runners
+        # of different architectures upload to one run, and each smoke leg
+        # downloads the consumer of its rows job by the runner's name.
         smoke = self.evidence_jobs["smoke"]
-        self.assertIn("name: release-consumer-${{ runner.os }}", smoke)
+        self.assertIn("name: ${{ matrix.consumer }}", smoke)
+        for consumer in (
+            "release-consumer-ubuntu-24.04",
+            "release-consumer-ubuntu-24.04-arm",
+            "release-consumer-macos-15",
+        ):
+            self.assertIn(f"consumer: {consumer}", smoke)
 
     def test_the_package_evidence_is_uploaded_and_never_consumed(self):
         # Builder evidence is in-house JSON outside the release policy: it is

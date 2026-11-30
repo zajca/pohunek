@@ -1093,6 +1093,50 @@ session's worker answers only a probe of a listed foreground program and does
 not drop the attached terminal's reply, so a program started below a shell can
 read two replies, which it swallows.
 
+While no client is attached, the worker also answers the three basic terminal
+queries a program asks its terminal (issue #2535), because nothing else reads
+the PTY's input and the program would otherwise wait out its own timeout for
+each — measured at the program's full wait (5.0 s per query for a naive
+waiter, ~106 ms for nvim's bounded startup wait) before the change, and ~0 ms
+after it. The answered set is exactly:
+
+- `CSI c` and `CSI 0 c` (primary device attributes), answered with the
+  conservative identity `CSI ?62 c`: a VT200-class terminal with no optional
+  DEC feature, the least a real terminal claims (Ghostty answers
+  `CSI ?62;22;52 c`). A program reads every finer capability from `TERM`, so
+  the answer steers nothing the session's screen does not deliver.
+- `CSI 5 n` (operator status), answered with `CSI 0 n`, "no malfunction".
+- `CSI 6 n` (cursor position), answered from the worker's tracked cursor at
+  the query, shifted to the one-based CPR form. A failed cursor read answers
+  nothing: a wrong cursor is worse than no answer.
+
+Each completed query is answered once, written between input plans and attach
+frames like the probe replies. Probe replies and basic-query replies share
+one queue and are written in the order the requests arrived in the output
+stream, the way a real terminal answers — the order is a contract, not a
+courtesy: pi 1.4.0 sends its OSC 7501 probe and DA1 in one startup burst and
+never announces `OSC 7501;state=idle` when the DA1 reply reaches it before
+the probe reply (traced on a raw PTY, 3/3 runs), which would push a detached
+session's first idle from `osc_progress` back to screen heuristics. The worker
+stops answering the basic queries at the first attach stream and answers no
+basic query while any is live (probe replies are not gated on attach) — an
+attached terminal answers its own queries, and the pass-through rule above
+applies unchanged, so a silent attached terminal behaves exactly as before
+this change. The DEC private forms (`CSI ? ... c`, `CSI ? 6 n`) are not
+answered: their meaning depends on capabilities the worker does not claim.
+
+`pohunek attach` reports itself to the terminal through OSC 7577, the Program
+Resume Protocol (issue #2541): when the terminal set `OSC7577_TOKEN` in the
+attach's environment, the client sends one report naming its own absolute
+path, `attach` and the session target as the resume command right after the
+stream is up, and `clear=1` when the user detaches on purpose (Ctrl-] or the
+menu detach). It reports nothing without the token, and sends nothing when the
+stream ends for any other reason — the terminal ending is when the record is
+still needed. The report is a hint the terminal may ignore, and the token
+never leaves the environment: only the mac proves it was read. Pohunek's own
+resume binding stays the source of truth for sessions; the report only brings
+the attach client back.
+
 If the private worker stream reports a typed failure, the daemon closes the raw
 pipe and retains that sanitized failure in a short-lived bounded result mailbox.
 The client consumes it once through `session.detach` and stops reconnecting that

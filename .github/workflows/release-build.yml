@@ -100,14 +100,15 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # The aarch64-apple-darwin libghostty-vt library, cross-built on Linux (the
-  # pinned Zig is an x86_64 Linux binary) for the macOS jobs of this workflow,
-  # which download it and record the layout of the mirrored types natively. The
-  # job also writes the supply-chain record of the pin (library, tarball and Zig
-  # sha256, signing key) as `libghostty-vt-evidence`; the evidence workflow
-  # attests it next to the archives. The Linux jobs build their own targets
-  # with the same action.
-  libghostty-darwin:
-    name: libghostty-vt for aarch64-apple-darwin
+  # pinned Zig is an x86_64 Linux binary) for the macOS and Linux arm64 jobs
+  # of this workflow, which download them and record the layout of the
+  # mirrored types natively. The job also writes the supply-chain record of
+  # the pin (library, tarball and Zig sha256, signing key) as
+  # `libghostty-vt-evidence`; the evidence workflow attests it next to the
+  # archives. The Linux x86_64 jobs build their own targets with the same
+  # action.
+  libghostty-cross:
+    name: libghostty-vt for the cross-built targets
     needs: [meta]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -118,12 +119,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Provide libghostty-vt
+      - name: Provide libghostty-vt (aarch64-apple-darwin)
         id: library
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
         with:
           target: aarch64-apple-darwin
+          export-env: "false"
+
+      - name: Provide libghostty-vt (aarch64-unknown-linux-gnu)
+        id: library-gnu
+        uses: ./.github/actions/libghostty-vt
+        timeout-minutes: 30
+        with:
+          target: aarch64-unknown-linux-gnu
+          export-env: "false"
+
+      - name: Provide libghostty-vt (aarch64-unknown-linux-musl)
+        id: library-musl
+        uses: ./.github/actions/libghostty-vt
+        timeout-minutes: 30
+        with:
+          target: aarch64-unknown-linux-musl
           export-env: "false"
 
       - name: Record the pin
@@ -140,6 +157,24 @@ jobs:
         with:
           name: libghostty-vt-darwin-release-build
           path: ${{ steps.library.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload the library for the Arm64 Linux gnu job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libghostty-vt-aarch64-unknown-linux-gnu-release-build
+          path: ${{ steps.library-gnu.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload the library for the Arm64 Linux musl job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libghostty-vt-aarch64-unknown-linux-musl-release-build
+          path: ${{ steps.library-musl.outputs.dir }}
           if-no-files-found: error
           retention-days: 1
           overwrite: true
@@ -391,6 +426,237 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # The Arm64 Linux archives (issue #2557): the same per-component build,
+  # stage and verify as the `binaries` job, natively on the `ubuntu-24.04-arm`
+  # runner image (still Ubuntu 24.04, the glibc floor of the shipped
+  # binaries). A separate job with a literal runner because a job whose
+  # `runs-on` is an expression may not use the rust cache, and with its own
+  # cache key so the x86_64 `ci-` entry (a different architecture's artifacts)
+  # is never restored here. mold and sccache ship x86_64 binaries only (their
+  # setup actions refuse any other host), so this job links with the default
+  # linker and builds uncached by sccache; the rust cache still covers it.
+  # The cross-built library of the matrix target comes from `libghostty-cross`.
+  binaries-arm:
+    name: Build ${{ matrix.target }} (cli daemon, arm64)
+    needs: [meta, libghostty-cross]
+    runs-on: ubuntu-24.04-arm
+    env:
+      RUSTFLAGS: -D warnings
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Dynamically linked glibc build (primary target).
+          - target: aarch64-unknown-linux-gnu
+            components: cli daemon
+          # Fully static musl CLI and daemon builds: self-contained binaries
+          # that run on Arm64 Linux regardless of the host glibc version.
+          - target: aarch64-unknown-linux-musl
+            components: cli daemon
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify native runner architecture
+        shell: bash
+        run: test "$(uname -m)" = "aarch64"
+
+      - name: Install Python for Hermes release verification
+        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv for Hermes release verification
+        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+
+      - name: Install musl toolchain
+        if: ${{ endsWith(matrix.target, '-musl') }}
+        # The step limit bounds a hung mirror; apt's own timeouts end a stalled
+        # connection inside each attempt, and the step fails with apt's error.
+        timeout-minutes: 10
+        run: |
+          # One retried unit: update and install succeed or fail together, so
+          # a DNS outage (#2192) retries from a clean package list.
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label apt-musl \
+            --attempts "$CI_RETRY_ATTEMPTS" \
+            --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_APT_SECONDS" \
+            --backoff "$CI_RETRY_BACKOFF_SECONDS" -- \
+            sudo sh -c 'apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y musl-tools'
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ matrix.target }}
+
+      # The cross-built static library of the matrix target, produced by
+      # `libghostty-cross` (cached there, downloaded here). It records the
+      # layout of the mirrored types with this host's compiler and verifies
+      # the directory against the pin. Exports LIBGHOSTTY_VT_DIR.
+      - name: Provide libghostty-vt
+        uses: ./.github/actions/libghostty-vt-linux-arm
+        timeout-minutes: 30
+        with:
+          artifact: libghostty-vt-${{ matrix.target }}-release-build
+          target: ${{ matrix.target }}
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-linux-arm
+
+      - name: Build docs artifacts
+        # Host tool: built without the library, because LIBGHOSTTY_VT_DIR names
+        # the matrix target (musl on that leg), not the host (issue #2538 P3b).
+        run: cargo run -p xtask --no-default-features -- docs site
+
+      # The throwaway anchor replaces the production one in this ephemeral
+      # checkout only; stage-archive copies it into the daemon archive alone.
+      - name: Install the rehearsal trust anchor
+        if: ${{ inputs.mode == 'rehearsal' && contains(matrix.components, 'daemon') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Host tool, built without the library (see "Build docs artifacts").
+          cargo build --locked -p xtask --no-default-features
+          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/rehearsal-trust \
+            "$RUNNER_TEMP/rehearsal-trust" "$GITHUB_RUN_ID" "$GITHUB_SHA"
+          cp "$RUNNER_TEMP/rehearsal-trust/anchor.json" packaging/runtime-catalog-anchor.json
+
+      - name: Build and package each component
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          COMPONENTS: ${{ matrix.components }}
+        run: |
+          set -euo pipefail
+          # Archives are stamped with the commit time, so rebuilding the same
+          # commit yields the same archive bytes.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          build_args=(--release --locked --target "$TARGET")
+          for component in $COMPONENTS; do
+            case "$component" in
+              cli)
+                cargo build "${build_args[@]}" -p pohunek-cli --bin pohunek
+                ;;
+              daemon)
+                cargo build "${build_args[@]}" \
+                  -p pohunek-cli \
+                  -p pohunek-daemon \
+                  -p pohunek-session-worker \
+                  --bin pohunek \
+                  --bin pohunekd \
+                  --bin pohunek-sessiond
+                ;;
+              *)
+                echo "::error::unsupported release component: $component"
+                exit 1
+                ;;
+            esac
+            case "$component" in
+              cli)
+                packaging/check-no-embedded-knowledge docs/knowledge/assistant/system.md \
+                  "target/$TARGET/release/pohunek"
+                ;;
+              daemon)
+                packaging/check-no-embedded-knowledge docs/knowledge/assistant/system.md \
+                  "target/$TARGET/release/pohunek" \
+                  "target/$TARGET/release/pohunekd" \
+                  "target/$TARGET/release/pohunek-sessiond"
+                ;;
+            esac
+            name="$(packaging/stage-archive "$component" "$VERSION" "$TARGET" \
+              "target/$TARGET/release" target/pohunek-docs dist)"
+            if [ "$name" != "pohunek-$component-$VERSION-$TARGET" ]; then
+              echo "::error::staged archive $name does not match the component $component"
+              exit 1
+            fi
+            sh packaging/write-manifest "dist/$name" "$component" "$VERSION" "$TARGET" none
+            sh packaging/archive dist "$name" dist
+          done
+
+      - name: Provision locked Hermes runtime
+        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        id: hermes
+        shell: bash
+        run: |
+          set -euo pipefail
+          hermes_bin="$(scripts/provision-hermes-compat "$RUNNER_TEMP/hermes-compat")"
+          printf 'bin=%s\n' "$hermes_bin" >> "$GITHUB_OUTPUT"
+
+      # The gate and the packaged smoke install the operator plugin from the
+      # Hermes runtime package through the archive's own daemon. This archive
+      # does not carry the signed release catalog yet (the evidence workflow
+      # assembles it), so the package is built here from
+      # runtime-packages/hermes and authorized by a throwaway catalog whose
+      # anchor only the smoke's private prefix trusts; the archive's
+      # production anchor is untouched.
+      - name: Verify packaged daemon against pinned Hermes
+        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        shell: bash
+        env:
+          HERMES_BIN: ${{ steps.hermes.outputs.bin }}
+          ARCHIVE_NAME: pohunek-daemon-${{ needs.meta.outputs.version }}-${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          extract_dir="$(mktemp -d)"
+          trap 'rm -rf "$extract_dir"' EXIT
+          tar -xzf "dist/$ARCHIVE_NAME.tar.gz" -C "$extract_dir"
+          release_root="$(realpath "$extract_dir/$ARCHIVE_NAME")"
+          packaged_smoke="$release_root/packaging/smoke-hermes-plugin-release"
+          for binary in pohunek pohunekd pohunek-sessiond; do
+            test -x "$release_root/$binary"
+          done
+          test -x "$packaged_smoke"
+          package_dir="$extract_dir/hermes-package"
+          mkdir "$package_dir"
+          scripts/build-hermes-package "$package_dir/hermes.tar.zst"
+          # Host tools, built without the library (see "Build docs artifacts").
+          cargo run -p xtask --no-default-features -- hermes throwaway-catalog \
+            --package "$package_dir/hermes.tar.zst" \
+            --output-dir "$package_dir/trust"
+          cargo run -p xtask --no-default-features -- hermes compatibility \
+            --hermes-bin "$HERMES_BIN" \
+            --bin-dir "$release_root" \
+            --package "$package_dir/hermes.tar.zst"
+          "$packaged_smoke" "$release_root" "$package_dir/hermes.tar.zst" \
+            "$package_dir/trust/runtime-catalog.json" \
+            "$package_dir/trust/runtime-catalog-anchor.json" \
+            "$HERMES_BIN"
+
+      # Only the archives and their checksums leave this job, one artifact per
+      # component. A rerun of the job replaces the uploads of its failed
+      # attempt instead of failing on a name the attempt already used.
+      - name: Upload the cli archive
+        if: ${{ contains(matrix.components, 'cli') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-cli-${{ matrix.target }}
+          path: |
+            dist/pohunek-cli-${{ needs.meta.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/pohunek-cli-${{ needs.meta.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload the daemon archive
+        if: ${{ contains(matrix.components, 'daemon') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-daemon-${{ matrix.target }}
+          path: |
+            dist/pohunek-daemon-${{ needs.meta.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/pohunek-daemon-${{ needs.meta.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          overwrite: true
+
   # The owner-side plugin kit bundles (issue #1613): `pohunek`, `pohunekd`,
   # `pohunek-sessiond` and `pohunek-plugin-kit` plus the descriptor schema
   # note, as one deterministic `.tar.zst` per target. The bundle is not a
@@ -492,7 +758,7 @@ jobs:
   kit-macos:
     name: Build the plugin kit bundle for aarch64-apple-darwin
     if: ${{ inputs.mode == 'release' || inputs.nightly == 'true' }}
-    needs: [meta, libghostty-darwin]
+    needs: [meta, libghostty-cross]
     runs-on: macos-15
     timeout-minutes: 120
     permissions:
@@ -708,7 +974,7 @@ jobs:
   rehearsal-macos:
     name: Build and sign cli and daemon for aarch64-apple-darwin (rehearsal)
     if: ${{ inputs.mode == 'rehearsal' }}
-    needs: [meta, libghostty-darwin]
+    needs: [meta, libghostty-cross]
     runs-on: macos-15
     timeout-minutes: 120
     permissions:

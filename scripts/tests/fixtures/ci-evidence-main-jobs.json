@@ -354,6 +354,11 @@
       "name": "release rehearsal (evidence, assembly, archive smoke) / Evidence verdict",
       "status": "completed",
       "conclusion": "success"
+    },
+    {
+      "name": "worker + platform contracts (aarch64-linux)",
+      "status": "completed",
+      "conclusion": "success"
     }
   ]
 }

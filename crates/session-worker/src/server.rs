@@ -3440,6 +3440,9 @@ async fn serve_data(
         )
         .await;
     }
+    // The guard lives for the whole stream, not just the attach branch: it
+    // raises the live-attach count for the basic-query responder.
+    let _attached = attach.is_some().then(|| pty.attach_stream_guard());
     let subscriber = if let Some(attach) = attach {
         let dimensions = attach
             .dimensions
@@ -3472,6 +3475,9 @@ async fn serve_data(
             &[],
         )
         .await?;
+        // The stream is a live attach from here to its end: the worker stops
+        // answering the basic terminal queries while it runs, because the
+        // attached terminal answers them itself.
         subscriber
     } else {
         pty.subscribe_output(after_offset)

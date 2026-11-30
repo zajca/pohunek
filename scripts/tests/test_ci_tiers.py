@@ -2134,10 +2134,10 @@ class SetupUvActionTests(unittest.TestCase):
                 continue
             sites += text.count("uses: ./.github/actions/setup-uv\n")
             self.assertNotIn("0.9.28", text, path)
-        # The other seven sites, plus two in the offline proof's
+        # The other eight sites, plus two in the offline proof's
         # ubuntu-24.04 job: population, then the offline proof itself
         # (issue #2576).
-        self.assertEqual(sites, 9)
+        self.assertEqual(sites, 10)
 
     def test_the_composite_pins_one_version_and_a_checksum_per_target(self):
         action = self.ACTION.read_text()
@@ -2216,7 +2216,7 @@ class FailFastTests(unittest.TestCase):
     def test_every_cancelling_job_ends_with_the_step_the_notice_and_exact_conditions(self):
         jobs = workflow_jobs()
         cancelling = self.cancelling_set()
-        self.assertEqual(len(cancelling - self.OUTSIDE), 15)
+        self.assertEqual(len(cancelling - self.OUTSIDE), 16)
         self.assertEqual(cancelling - self.OUTSIDE - set(job_needs(jobs["test-selection-verdict"])), set())
         for name in sorted(cancelling):
             with self.subTest(job=name):
@@ -5611,10 +5611,11 @@ class RunnerImageTests(unittest.TestCase):
         for workflow in self.FLOOR_WORKFLOWS:
             text = (ROOT / ".github" / "workflows" / workflow).read_text()
             with self.subTest(workflow=workflow):
-                self.assertEqual(
-                    set(re.findall(r"(?m)^\s+(?:runs-on|os): (ubuntu-\S+)", text)),
-                    {"ubuntu-24.04"},
-                )
+                # The Arm64 Linux release jobs run on the 24.04 arm64 image
+                # (issue #2557): same distribution, same glibc floor.
+                runners = set(re.findall(r"(?m)^\s+(?:runs-on|os): (ubuntu-\S+)", text))
+                self.assertLessEqual(runners, {"ubuntu-24.04", "ubuntu-24.04-arm"})
+                self.assertTrue(runners, workflow)
 
     @staticmethod
     def cache_uses(entries):
