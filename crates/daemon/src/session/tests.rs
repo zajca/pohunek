@@ -32587,12 +32587,21 @@ async fn managed_search_answers_daemon_shutting_down_after_shutdown_started() {
 async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
     // The acceptance row of #2556: bounded CPU and time under 50 sessions with
     // full rings. Every ring is filled to its configured limit with one
-    // unterminated line, so each scan's excerpt building is O(ring) per hit and
-    // the 1 ms deadline really ends the in-flight scans; the targets the
-    // fan-out dispatches afterwards are reported deadline-truncated, never
-    // sent to the worker with a zero deadline.
+    // unterminated line, so each scan's excerpt building is O(ring) per hit.
+    //
+    // The deadline runs on the paused clock this test installs after the rings
+    // are full: no wall-clock budget is handed to the code under test. The
+    // call enters at a frozen instant, the test spends most of its virtual
+    // window, and every later target is dispatched with the one virtual
+    // millisecond that remains, so its scan really starts and really ends at
+    // that deadline inside the worker.
     const SESSIONS: usize = 50;
     const RING_BYTES: usize = 1_048_576;
+    /// Virtual window of one search; only the test's `advance` spends it.
+    const VIRTUAL_WINDOW_MS: u32 = 5;
+    /// Virtual time left on the clock when the later targets dispatch: positive,
+    /// so each of their scans runs, and one millisecond of worker budget.
+    const SCAN_LEFTOVER_MS: u32 = 1;
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new(
             "/bin/sh",
@@ -32623,39 +32632,95 @@ async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
     })
     .await;
 
-    let search_params =
-        protocol::SessionSearchParams::new("x".to_owned(), Vec::new(), None, None, Some(1))
-            .expect("valid params");
-    let result = registry
-        .search(&search_params)
-        .await
-        .expect("search succeeds");
+    // From here the clock moves only through `advance`: the dispatch deadline
+    // and its skips are virtual while the worker scans and the sockets are
+    // real.
+    let inhibitor = AutoAdvanceInhibitor::new();
+    tokio::time::pause();
+    let search_params = protocol::SessionSearchParams::new(
+        "x".to_owned(),
+        Vec::new(),
+        None,
+        None,
+        Some(VIRTUAL_WINDOW_MS),
+    )
+    .expect("valid params");
+
+    // One poll enters the call: it reads the frozen clock into its deadline and
+    // dispatches the first scans, whose worker budgets start from there.
+    let mut search = Box::pin(registry.search(&search_params));
+    let entered = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(std::future::Future::poll(search.as_mut(), context))
+    })
+    .await;
+    assert!(
+        entered.is_pending(),
+        "the call waits for the scans it dispatched"
+    );
+    tokio::time::advance(Duration::from_millis(u64::from(
+        VIRTUAL_WINDOW_MS - SCAN_LEFTOVER_MS,
+    )))
+    .await;
+    let result = search.await.expect("search succeeds");
     assert!(
         result.deadline_hit(),
-        "an in-flight scan hit the deadline branch: {result:?}"
+        "an in-flight scan hit its deadline: {result:?}"
     );
     assert!(
-        result
-            .skipped()
-            .iter()
-            .any(|skip| skip.reason == protocol::SessionSearchSkipReason::DeadlineTruncated),
-        "targets dispatched after the deadline are deadline-truncated: {:?}",
-        result.skipped()
-    );
-    assert!(
-        result
-            .skipped()
-            .iter()
-            .all(|skip| skip.reason != protocol::SessionSearchSkipReason::ScanFailed),
-        "no target is misreported as a scan failure: {:?}",
+        result.skipped().is_empty(),
+        "every dispatched scan ran and none failed: {:?}",
         result.skipped()
     );
     assert_eq!(
-        usize::try_from(result.sessions_searched()).expect("searched fits usize")
-            + result.skipped().len(),
+        usize::try_from(result.sessions_searched()).expect("searched fits usize"),
         SESSIONS,
-        "every target is accounted for: {result:?}"
+        "every target was really searched: {result:?}"
     );
+    for id in &ids {
+        assert!(
+            result.sessions_with_more().contains(id),
+            "a scan the deadline ended reports its ring as possibly holding more: {}",
+            id.0
+        );
+    }
+
+    // A second search spends the window before the targets resolve, so the
+    // scans that start after it are reported deadline-truncated, never sent to
+    // a worker with a zero deadline.
+    let mut truncated_search = Box::pin(registry.search(&search_params));
+    let entered = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(std::future::Future::poll(
+            truncated_search.as_mut(),
+            context,
+        ))
+    })
+    .await;
+    assert!(
+        entered.is_pending(),
+        "the second call waits for the scans it dispatched"
+    );
+    tokio::time::advance(
+        Duration::from_millis(u64::from(VIRTUAL_WINDOW_MS)) + TIMER_TICK,
+    )
+    .await;
+    let truncated = truncated_search.await.expect("search succeeds");
+    assert!(
+        truncated
+            .skipped()
+            .iter()
+            .all(|skip| skip.reason == protocol::SessionSearchSkipReason::DeadlineTruncated),
+        "targets that start after the deadline are deadline-truncated: {:?}",
+        truncated.skipped()
+    );
+    assert_eq!(
+        usize::try_from(truncated.sessions_searched()).expect("searched fits usize")
+            + truncated.skipped().len(),
+        SESSIONS,
+        "every target is accounted for: {truncated:?}"
+    );
+
+    inhibitor.release().await;
+    tokio::time::resume();
     for id in &ids {
         registry.stop(id).await.expect("stop the session");
     }
