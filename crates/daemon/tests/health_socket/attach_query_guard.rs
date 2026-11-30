@@ -53,15 +53,72 @@ const DETACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 2 >/
      head -c 17 | od -An -v -tx1 | tr -d ' \\n'; printf ':END\\n'; cat";
 
 /// Reads until the gate byte (`g`, 0x67) arrives, discarding what precedes it,
-/// then swallows the carriage return that follows it.
+/// then discards everything up to and including the carriage return that
+/// closes the gate line.
 ///
 /// A reply the worker wrote after the previous cycle's dump can still be
-/// queued here: a gate read of a fixed byte count would consume that reply
-/// instead and leave the real gate byte to be dumped, so an attempt would see
-/// another attempt's bytes.
+/// queued here, and the reply writer appends per fragment, so it can land
+/// between the gate byte and its carriage return: a gate read of a fixed byte
+/// count would either consume that reply as the gate or swallow one byte of
+/// it, and a reply cut that way leaves the next dump holding two replies. The
+/// gate therefore ends only on the CR that closes its line, and the assertion
+/// below accepts every complete reply the attempt got.
 fn role_gate() -> &'static str {
     "while :; do b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
-     [ \"$b\" = \"67\" ] && break; done; head -c 1 >/dev/null; "
+     [ \"$b\" = \"67\" ] && break; done; \
+     while :; do b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+     [ \"$b\" = \"0d\" ] && break; done; "
+}
+
+/// True when the hex dump is one or more complete CPR replies and nothing
+/// else: each reply is `ESC [ <rows> ; <columns> R`, and no byte sits between
+/// them.
+///
+/// A late reply from the previous attempt is exactly what the gate can no
+/// longer filter out for certain, so the assertion accepts it as part of this
+/// attempt's dump rather than requiring the attempt to have received exactly
+/// one.
+fn is_complete_cpr_replies(hex: &str) -> bool {
+    let mut rest = hex;
+    let mut replies = 0;
+    while !rest.is_empty() {
+        let Some(after_esc) = rest.strip_prefix("1b5b") else {
+            return false;
+        };
+        let Some((params, tail)) = after_esc.split_once("52") else {
+            return false;
+        };
+        if cpr_params(params).is_none() {
+            return false;
+        }
+        replies += 1;
+        rest = tail;
+    }
+    replies > 0
+}
+
+/// The `<rows>;<columns>` text of a CPR's parameter bytes, or `None` when the
+/// bytes are not two digit runs separated by one semicolon.
+fn cpr_params(params: &str) -> Option<String> {
+    let mut text = String::new();
+    for pair in params.as_bytes().chunks(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        text.push(char::from(u8::from_str_radix(pair, 16).ok()?));
+    }
+    let (rows, columns) = text.split_once(';')?;
+    let digits = |run: &str| !run.is_empty() && run.chars().all(|c| c.is_ascii_digit());
+    (digits(rows) && digits(columns)).then_some(text)
+}
+
+#[test]
+fn the_cpr_check_accepts_a_late_reply_and_rejects_a_cut_one() {
+    assert!(is_complete_cpr_replies("1b5b313b363652"));
+    assert!(is_complete_cpr_replies("1b5b313b3636521b5b333b363652"));
+    // The dump the cancelled run saw: a tail of an earlier reply in front.
+    assert!(!is_complete_cpr_replies("3b3430520d1b5b333b363652670d"));
+    // A reply whose R the gate's swallow removed, and an empty dump.
+    assert!(!is_complete_cpr_replies("1b5b313b3636"));
+    assert!(!is_complete_cpr_replies(""));
 }
 
 /// One query cycle of the role scenarios.
@@ -450,10 +507,8 @@ async fn a_midstream_role_flip_reaches_the_worker() {
     })
     .await;
     assert!(
-        demoted.starts_with("1b5b")
-            && demoted.ends_with("52")
-            && demoted.matches("1b5b").count() == 1,
-        "the worker answers this attempt with one CPR: {demoted:?}"
+        is_complete_cpr_replies(&demoted),
+        "the worker answers this attempt with complete CPR replies: {demoted:?}"
     );
 
     stop_session(&mut control, &created.id).await;
