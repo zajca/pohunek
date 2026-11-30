@@ -18,4 +18,6 @@ client falls back to today's raw opaque byte stream. The retained-history size
 stays the configured value. Worker protocol 9 also carries the attach role:
 `AttachStart.owner` (absent means owner, so a daemon that predates the field
 keeps today's single-client behaviour) and the `AttachOwnership` stream frame
-that changes a live stream's role midstream. ([#2536](https://github.com/zajca/pohunek/issues/2536))
+that changes a live stream's role midstream; a `snapshot` frame sent at
+version 9 or above may additionally be split into `fragment` parts so a large
+repaint does not have to be one frame. ([#2536](https://github.com/zajca/pohunek/issues/2536))

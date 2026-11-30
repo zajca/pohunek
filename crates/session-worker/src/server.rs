@@ -3487,9 +3487,10 @@ async fn serve_data(
             &[],
         )
         .await?;
-        // The stream is a live attach from here to its end: the worker stops
-        // answering the basic terminal queries while it runs, because the
-        // attached terminal answers them itself.
+        // The stream is a live attach from here to its end: while it owns the
+        // session the worker stops answering the basic terminal queries,
+        // because the owner's terminal answers them itself. A viewer stream
+        // does not stop them.
         subscriber
     } else {
         pty.subscribe_output(after_offset)

@@ -1,16 +1,18 @@
-//! Answers the terminal queries of the PTY child while no client is
+//! Answers the terminal queries of the PTY child while no owner stream is
 //! attached: the basic queries DA1, DSR 5 and CPR (issue #2535) and the
 //! OSC 7501 program-status probe.
 //!
 //! A program started in a detached session asks its terminal for the primary
 //! device attributes, the operator status and the cursor position and waits
-//! for the reply; without an attached client nothing answers, so the program
+//! for the reply; without an owner stream nothing answers, so the program
 //! waits out its own timeout. This module queues one reply per completed
-//! query while the PTY has no attached client, and a task writes the replies
+//! query while the PTY has no owner stream, and a task writes the replies
 //! through the [`WriteCoordinator`]: between input plans and attach frames,
-//! never inside a fragment. Once a client is attached, its terminal answers
-//! the basic queries itself and the documented pass-through of the attach
-//! path applies, so the worker stops queueing those replies immediately.
+//! never inside a fragment. While an owner stream is attached, that client's
+//! terminal answers the basic queries itself and the documented pass-through
+//! of the attach path applies, so the worker stops queueing those replies
+//! immediately. A viewer-only session is answered here: a viewer has no
+//! terminal that could own the reply it would have to write into the tty.
 //!
 //! Probe replies and basic-query replies share this one queue and this one
 //! writer task, and are queued in stream order: a program that asks a probe
@@ -74,11 +76,13 @@ impl AttachedStreams {
     }
 }
 
-/// Raises and lowers the live-attach count of one PTY.
+/// Raises and lowers the owner count of one PTY.
 ///
-/// The server holds one guard per attach stream, so the count reaches zero
-/// again exactly when the last attach stream ends, however it ends. Tests of
-/// the worker hold one to act as an attached client.
+/// The server holds one guard per attach stream, so the count is the number
+/// of live streams whose current role owns the session: it is raised when
+/// such a stream opens, follows a midstream role change, and is lowered when
+/// the stream ends, however it ends. Tests of the worker hold one to act as
+/// an owning attached client.
 #[derive(Debug)]
 #[cfg_attr(
     not(feature = "test-util"),

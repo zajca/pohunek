@@ -70,6 +70,24 @@ fn role_cycle(number: usize) -> String {
     )
 }
 
+/// The same cycle, repeated with an increasing number, so a scenario can ask
+/// again when the reply it expects has not been written yet.
+///
+/// The number starts at two: cycle one is always the fixed one above.
+/// Retrying only changes how long the scenario waits for a stream close to
+/// reach the worker; it cannot make a wrong rule right, because a wrong rule
+/// leaves every attempt's dump empty.
+fn role_cycle_attempts() -> String {
+    "n=2; while :; do \
+     printf 'READY%s' \"$n\"; head -c 2 >/dev/null; \
+     printf 'ASKED%s:\\033[6n' \"$n\"; \
+     printf 'LDUMP%s:' \"$n\"; dump=''; while :; do \
+     b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+     [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
+     printf '%s:LEND%s\\n' \"$dump\" \"$n\"; head -c 1 >/dev/null; n=$((n+1)); done"
+        .to_owned()
+}
+
 /// The three replies the worker writes while detached, as hex: DA1
 /// `CSI ?62 c`, DSR 5 `CSI 0 n`, and CPR `CSI 1 ; 17 R` - the program
 /// printed 16 characters (GATE-READY + ASKED:) before asking, so the tracked
@@ -99,22 +117,21 @@ fn detached_config() -> SessionRegistryConfig {
     }
 }
 
-/// The role scenarios' program: two query cycles, each gated and ended
-/// through `session.input`, so the same program serves an owner and a viewer
-/// stream.
+/// The role scenarios' program: one fixed query cycle, then the same cycle
+/// repeated with an increasing number, each gated and ended through
+/// `session.input`, so the same program serves an owner and a viewer stream.
 fn role_config(grace: std::time::Duration) -> SessionRegistryConfig {
     SessionRegistryConfig {
         shell_command: ShellCommand::new(
             "/bin/sh",
             [
                 "-c".to_owned(),
-                format!("stty raw -echo; {}{}cat", role_cycle(1), role_cycle(2)),
+                format!("stty raw -echo; {}{}", role_cycle(1), role_cycle_attempts()),
             ],
         ),
-        // The reservation window is the state the scenario pins: a short one
-        // lets a grace lapse between mint and redeem, a long one keeps a
-        // demoted viewer a viewer while the query is answered. It is policy
-        // under test, not an incidental bound.
+        // The reservation window is the state the scenario pins: a long one
+        // keeps a demoted viewer a viewer while the query is answered. It is
+        // policy under test, not an incidental bound.
         // timing-allowed: #2533 the reservation window is the behaviour being proven
         attach_owner_grace: grace,
         ..SessionRegistryConfig::default()
@@ -331,14 +348,24 @@ async fn the_same_program_is_answered_while_detached() {
     let _ = handle.await;
 }
 
-/// A `take` during the stream demotes the owner and a late lapse promotes it
-/// again; the worker must follow both through the ownership frame, so only a
-/// viewer's queries are answered by the worker and an owner's are left to its
-/// own terminal.
+/// A `take` during the stream demotes the owner midstream; the worker must
+/// follow the demotion through the ownership frame, so the demoted viewer's
+/// queries are answered by the worker while an owner's are left to its own
+/// terminal. The promotion half (a lapse promoting the viewer again) is not
+/// run here: the window is 60 s and no lapse happens, it is pinned by
+/// `session::tests::attach_grace_lapse_promotes_the_oldest_connected_viewer`.
+///
+/// The reply the scenario waits for needs the taker's stream to be gone from
+/// the worker, and that is a close that travels: the daemon drops its
+/// `DataStream` after `finish_attach` (`api/mod.rs`), the worker drops its
+/// guard after the stream's EOF and the writer drains (`server.rs`). Nothing
+/// orders that against the query, so the scenario asks again, with a new
+/// cycle each time, until the reply appears; the retry is bounded by the
+/// `wait` hang guard, not by a sleep or a clock.
 ///
 /// Fails when the `ownership.changed()` arm is removed from the bridge: the
-/// demoted stream keeps the worker's owner count and the query after the
-/// taker left stays unanswered.
+/// demoted stream keeps the worker's owner count and every attempt's dump
+/// stays empty, until the hang guard fails the scenario.
 #[tokio::test]
 async fn a_midstream_role_flip_reaches_the_worker() {
     let socket = temp_socket("attach-query-role-flip");
@@ -386,14 +413,26 @@ async fn a_midstream_role_flip_reaches_the_worker() {
     );
 
     // The taker leaves; the demoted viewer stays a viewer for the window, so
-    // the worker is the only one that can answer its query.
+    // the worker is the only one that can answer its query. The reply needs
+    // the taker's close to reach the worker first, so the scenario asks in a
+    // new cycle until it does.
     drop(taker_stream);
-    let demoted = run_role_cycle(
-        &mut control,
-        &created.id,
-        2,
-        Some((&mut owner_stream, None)),
-    )
+    let mut attempt = 2;
+    let demoted = wait::guard("the worker to answer once the stream is a viewer", async {
+        loop {
+            let dump = run_role_cycle(
+                &mut control,
+                &created.id,
+                attempt,
+                Some((&mut owner_stream, None)),
+            )
+            .await;
+            if !dump.is_empty() {
+                return dump;
+            }
+            attempt += 1;
+        }
+    })
     .await;
     assert!(
         demoted.starts_with("1b5b"),
