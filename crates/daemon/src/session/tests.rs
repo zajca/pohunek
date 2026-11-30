@@ -32584,6 +32584,10 @@ async fn managed_search_answers_daemon_shutting_down_after_shutdown_started() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "both deadline phases share one registry of fifty full rings"
+)]
 async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
     // The acceptance row of #2556: bounded CPU and time under 50 sessions with
     // full rings. Every ring is filled to its configured limit with one
@@ -32699,10 +32703,7 @@ async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
         entered.is_pending(),
         "the second call waits for the scans it dispatched"
     );
-    tokio::time::advance(
-        Duration::from_millis(u64::from(VIRTUAL_WINDOW_MS)) + TIMER_TICK,
-    )
-    .await;
+    tokio::time::advance(Duration::from_millis(u64::from(VIRTUAL_WINDOW_MS)) + TIMER_TICK).await;
     let truncated = truncated_search.await.expect("search succeeds");
     assert!(
         truncated
