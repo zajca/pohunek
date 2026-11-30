@@ -189,6 +189,54 @@ impl Rig {
         format!("sha256:{digest}")
     }
 
+    /// Installs `archive` by digest with `--no-enable`, as the owner would:
+    /// the package is installed disabled and, while another version is
+    /// installed, unselected.
+    async fn install_archive_disabled(&self, archive: &Archive) {
+        let path = self
+            .install
+            .write("assistant-no-enable.tar.zst", &archive.bytes);
+        let (code, document) = self
+            .install
+            .json(&[
+                "plugin",
+                "install",
+                path.to_str().expect("UTF-8 path"),
+                "--sha256",
+                archive.digest.as_str(),
+                "--yes",
+                "--no-enable",
+            ])
+            .await;
+        assert_eq!(code, 0, "{document}");
+    }
+
+    /// Disables `digest`, as `plugin disable` does.
+    async fn disable(&self, digest: &str) {
+        let (code, document) = self
+            .install
+            .json(&["plugin", "disable", ASSISTANT_PACKAGE, "--digest", digest])
+            .await;
+        assert_eq!(code, 0, "{document}");
+    }
+
+    /// Uninstalls `digest`, as `plugin uninstall` does; uninstalling the
+    /// selected version clears the selection.
+    async fn uninstall(&self, digest: &str) {
+        let (code, document) = self
+            .install
+            .json(&[
+                "plugin",
+                "uninstall",
+                ASSISTANT_PACKAGE,
+                "--digest",
+                digest,
+                "--yes",
+            ])
+            .await;
+        assert_eq!(code, 0, "{document}");
+    }
+
     /// The assistant package versions the daemon lists.
     async fn listed(&self) -> Vec<Listed> {
         let mut listed: Vec<Listed> = self
@@ -1236,6 +1284,168 @@ async fn a_listed_digest_under_a_hold_is_held_while_it_is_healthy() {
         rig.selected().await.expect("selected").digest,
         old_digest,
         "the disabled selection stays"
+    );
+}
+
+/// An installed package with no selection at all is the hold's no-selection
+/// branch, reached through `plugin install --no-enable` of one version while
+/// another is selected, then uninstalling the selected one: the upgrade
+/// reports `held` naming the `plugin enable` and `plugin select` of the
+/// newest installed digest — which need not be the listed one — without
+/// asking the index, and the plan `pohunek assistant` makes takes the same
+/// hold, so nothing changes. On main the same state installs the listed
+/// version instead (`Install { replaces: None }`).
+#[tokio::test]
+async fn an_installed_package_with_no_selection_is_held() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let rig = Rig::start().await;
+    let old_digest = rig.install_by_digest(OLDER_VERSION).await;
+    rig.publish(VERSION);
+    // `plugin install --no-enable` of another version installs it disabled
+    // and unselected; uninstalling the selected version clears the
+    // selection, which leaves the package installed with none.
+    let mid = assistant_index::assistant_archive("0.41.0", "mid");
+    rig.install_archive_disabled(&mid).await;
+    rig.uninstall(&old_digest).await;
+    assert!(rig.selected().await.is_none(), "no version is selected");
+    let before = rig.listed().await;
+    let requests = rig.server.requests().len();
+
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    let install = install_of(&document);
+    assert_eq!(install["result"], "held", "{document}");
+    assert!(
+        install["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("a version is installed and none is selected"),
+        "{document}"
+    );
+    let command = install["command"].as_str().expect("command");
+    assert_eq!(
+        command,
+        &format!(
+            "pohunek plugin enable {ASSISTANT_PACKAGE} --digest {digest} \
+             && pohunek plugin select {ASSISTANT_PACKAGE} --digest {digest}",
+            digest = mid.digest.as_str()
+        ),
+        "the hold names the newest installed digest, not the listed one: {document}"
+    );
+    assert_eq!(rig.listed().await, before, "nothing changed");
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "a held package asks no index"
+    );
+
+    let (code, setup, stderr) = rig.setup();
+    assert_ne!(code, 0, "{setup} / {stderr}");
+    assert_eq!(
+        setup["err"]["code"], "assistant_package_missing",
+        "{setup} / {stderr}"
+    );
+    let recover = setup["err"]["recover"]
+        .as_str()
+        .expect("the plan outcome is the recover text");
+    assert!(
+        recover.contains("a version is installed and none is selected"),
+        "{recover}"
+    );
+    assert!(recover.contains("leaves as it is"), "{recover}");
+    assert!(recover.contains("pohunek plugin enable"), "{recover}");
+    assert!(recover.contains("pohunek plugin select"), "{recover}");
+    assert!(
+        recover.contains(&format!("--digest {}", mid.digest.as_str())),
+        "the command names the installed digest: {recover}"
+    );
+    assert!(!recover.contains("install it by hand"), "{recover}");
+    assert_eq!(rig.listed().await, before, "setup changes nothing");
+}
+
+/// A selected version the owner disabled and that the daemon then holds
+/// revoked is not held: `owner_hold` skips revoked entries, so the upgrade
+/// and the plan `pohunek assistant` makes replace it with the newer listing,
+/// as they do on main. (With the hold read first, both named `plugin enable`
+/// for the revoked digest, which the daemon refuses.)
+#[tokio::test]
+async fn a_revoked_disabled_selection_is_replaced_by_the_newer_listing() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let rig = Rig::start().await;
+    // Install the older version through the index, so it is an official
+    // package a recorded catalog can revoke.
+    let old_archive = rig.publish(OLDER_VERSION);
+    let first = document_of_upgrade(&rig).await;
+    assert_eq!(install_of(&first)["result"], "installed", "{first}");
+    assert_eq!(install_of(&first)["version"], OLDER_VERSION, "{first}");
+    rig.disable(old_archive.digest.as_str()).await;
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        old_archive.digest.as_str(),
+        "the disabled older version is selected"
+    );
+    // The index now lists a newer version that is not installed, and the
+    // daemon revokes the selected older digest.
+    let archive = rig.publish(VERSION);
+    rig.revoke(&old_archive.digest).await;
+
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    let install = install_of(&document);
+    assert_eq!(install["result"], "installed", "{document}");
+    assert_eq!(install["digest"], archive.digest.as_str(), "{document}");
+    assert_eq!(install["replaced_version"], OLDER_VERSION, "{document}");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        archive.digest.as_str(),
+        "the newer listing serves"
+    );
+
+    let (code, setup, stderr) = rig.setup();
+    assert_eq!(code, 0, "{setup} / {stderr}");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        archive.digest.as_str(),
+        "setup installs the newer listing too"
+    );
+}
+
+/// The faulted twin of the revoked case: a selected version the owner
+/// disabled whose root is then damaged is not held either, so the upgrade
+/// and the plan `pohunek assistant` makes replace it with the newer listing.
+#[tokio::test]
+async fn a_faulted_disabled_selection_is_replaced_by_the_newer_listing() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let rig = Rig::start().await;
+    let old_digest = rig.install_by_digest(OLDER_VERSION).await;
+    rig.disable(&old_digest).await;
+    let archive = rig.publish(VERSION);
+    rig.damage_root(&package::PackageDigest::parse(&old_digest).expect("digest"));
+
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    let install = install_of(&document);
+    assert_eq!(install["result"], "installed", "{document}");
+    assert_eq!(install["digest"], archive.digest.as_str(), "{document}");
+    assert_eq!(install["replaced_version"], OLDER_VERSION, "{document}");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        archive.digest.as_str(),
+        "the newer listing serves"
+    );
+
+    let (code, setup, stderr) = rig.setup();
+    assert_eq!(code, 0, "{setup} / {stderr}");
+    assert_eq!(
+        rig.selected().await.expect("selected").digest,
+        archive.digest.as_str(),
+        "setup installs the newer listing too"
     );
 }
 

@@ -2111,6 +2111,24 @@ impl FreshHost {
             .output()
             .expect("run pohunek assistant")
     }
+
+    /// Runs the built `pohunek` binary with `arguments` against this host's
+    /// daemon, as a fresh process with this installation's directories.
+    fn run_cli(&self, arguments: &[&str]) -> std::process::Output {
+        let root = &self.installation.root;
+        std::process::Command::new(pohunek_test_support::bin_exe("pohunek"))
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("HOME", root.join("home"))
+            .output()
+            .expect("run pohunek")
+    }
 }
 
 /// A fresh host installs the assistant package the signed index lists under
@@ -2726,4 +2744,92 @@ async fn the_assistant_step_does_not_depend_on_the_hook_selection() {
     assert_eq!(outcome.verdict.assistant_gap, None);
     assert!(outcome.hooks.is_empty(), "{:?}", outcome.hooks);
     assert_eq!(host.assistant_packages().await.len(), 1);
+}
+
+/// An installed assistant package with no selection at all — `plugin
+/// install --no-enable` of one version while the listed one is selected,
+/// then uninstalling that selected version — is the hold's no-selection
+/// branch: the plan reports `Hold` naming the `plugin enable` and `plugin
+/// select` of the newest installed digest, which need not be the listed one,
+/// and the apply ends `setup_incomplete` without changing anything.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires POHUNEK_SYSTEMD_E2E=1, a systemd user manager, and built daemon/worker binaries"
+)]
+async fn an_installed_assistant_package_with_no_selection_is_held() {
+    let host = FreshHost::new();
+    let rig = AssistantRig::publish(&host);
+    let planned = host.plan_assistant(&rig.options()).await;
+    apply(&host.installation.context, planned, &host.planner)
+        .await
+        .expect("the first run installs the listed package");
+    let listed = rig.archive.digest.as_str();
+
+    // `plugin install --no-enable` of another version installs it disabled
+    // and unselected; uninstalling the selected listed version clears the
+    // selection, which leaves the package installed with none.
+    let mid = assistant_index::assistant_archive("0.41.0", "mid");
+    let mid_path = host.installation.root.join("assistant-mid.tar.zst");
+    fs::write(&mid_path, &mid.bytes).expect("write the archive");
+    let mid_hex = mid.digest.as_str().trim_start_matches("sha256:");
+    let run = |arguments: &[&str]| {
+        let output = host.run_cli(arguments);
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    run(&[
+        "plugin",
+        "install",
+        mid_path.to_str().expect("UTF-8 path"),
+        "--sha256",
+        mid_hex,
+        "--yes",
+        "--no-enable",
+    ]);
+    run(&[
+        "plugin",
+        "uninstall",
+        assistant_index::ASSISTANT_PACKAGE,
+        "--digest",
+        listed,
+        "--yes",
+    ]);
+    let states = host.assistant_package_states().await;
+    assert!(
+        states
+            .iter()
+            .all(|(digest, selected, _)| digest != listed && !selected),
+        "no version is selected and the listed one is gone: {states:?}"
+    );
+
+    let held = host.plan_assistant(&rig.options()).await;
+    assert!(
+        matches!(
+            &held.preview.assistant,
+            Some(AssistantStep::Hold { detail, command })
+                if detail.contains("a version is installed and none is selected")
+                    && detail.contains("leaves as it is")
+                    && command.contains("pohunek plugin enable")
+                    && command.contains("pohunek plugin select")
+                    && command.contains(mid.digest.as_str())
+        ),
+        "{:?}",
+        held.preview.assistant
+    );
+    let before = host.assistant_package_states().await;
+    let error = apply(&host.installation.context, held, &host.planner)
+        .await
+        .expect_err("a package with no selection ends the run incomplete");
+    assert_eq!(error.code(), "setup_incomplete");
+    assert_eq!(
+        host.assistant_package_states().await,
+        before,
+        "the hold changes nothing"
+    );
 }

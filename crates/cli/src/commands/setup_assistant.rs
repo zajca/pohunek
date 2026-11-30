@@ -231,8 +231,10 @@ pub(crate) enum Decision<'a> {
 /// install is repaired, not held. The hold is read after them: a version the
 /// owner selected and disabled, or an installed package with no selection, is
 /// left as it is by `pohunek setup` and by `service upgrade` alike, and so is
-/// a healthy listed digest that their choice keeps disabled or unselected. An
-/// installed listed digest is never switched by the caller.
+/// a healthy listed digest that their choice keeps disabled or unselected. A
+/// revoked or faulted selection is not held either: [`owner_hold`] skips it,
+/// so the install below replaces it. An installed listed digest is never
+/// switched by the caller.
 pub(crate) fn decide<'a>(
     packages: &'a [protocol::PackageInfo],
     resolved: &plugin_index::Resolved,
@@ -327,11 +329,13 @@ pub(crate) struct OwnerHold {
 /// The owner's hold on `package_id` among `packages`: it is installed and
 /// either no version is selected or the selected version is disabled. A
 /// package that is not installed, or whose selected version is enabled, has
-/// no hold, so an install may put a newer version of it in place. Both
-/// callers share this rule through [`decide`]; the service upgrade also calls
-/// it before the index is read, so a held package asks no index at all - and
-/// yields to a revoked or faulted digest of the package, which [`decide`]
-/// judges even under a hold.
+/// no hold, so an install may put a newer version of it in place. A revoked
+/// or faulted entry is skipped in both branches — the daemon refuses to
+/// enable a revoked digest and a faulted install is repaired, not held — so
+/// [`decide`] replaces such a selection instead of naming an `enable` that
+/// fails. Both callers share this rule through [`decide`]; the service
+/// upgrade also calls it before the index is read, so a held package asks no
+/// index at all.
 pub(crate) fn owner_hold(
     packages: &[protocol::PackageInfo],
     package_id: &str,
@@ -342,6 +346,10 @@ pub(crate) fn owner_hold(
             .filter(|info| info.package.id.to_string() == package_id)
     };
     match installed().find(|info| info.selected) {
+        // A revoked or faulted selection is never held: the daemon refuses to
+        // enable a revoked digest and a faulted install is repaired, not
+        // held, so `decide` replaces the selection instead.
+        Some(info) if info.revoked || info.fault.is_some() => None,
         Some(info) if info.enabled => None,
         Some(info) => Some(OwnerHold {
             detail: format!("version {} is selected but disabled", info.package.version),
@@ -351,15 +359,19 @@ pub(crate) fn owner_hold(
             ),
         }),
         None => {
-            let newest = installed().max_by(|left, right| {
-                match (
-                    semver::Version::parse(left.package.version.as_ref()),
-                    semver::Version::parse(right.package.version.as_ref()),
-                ) {
-                    (Ok(left), Ok(right)) => left.cmp_precedence(&right),
-                    _ => std::cmp::Ordering::Equal,
-                }
-            })?;
+            // The newest installed version that can be enabled: a revoked or
+            // faulted one is skipped for the same reason as above.
+            let newest = installed()
+                .filter(|info| !info.revoked && info.fault.is_none())
+                .max_by(|left, right| {
+                    match (
+                        semver::Version::parse(left.package.version.as_ref()),
+                        semver::Version::parse(right.package.version.as_ref()),
+                    ) {
+                        (Ok(left), Ok(right)) => left.cmp_precedence(&right),
+                        _ => std::cmp::Ordering::Equal,
+                    }
+                })?;
             Some(OwnerHold {
                 detail: "a version is installed and none is selected".to_owned(),
                 command: format!(

@@ -131,10 +131,13 @@ async fn install(
         Err(error) => return failed(error.to_string()),
     };
     // The same hold `decide` takes after the index is read, checked before
-    // it so a held package asks no index at all. A revoked or faulted digest
-    // of the package is judged by `decide` even under a hold - a revoked
-    // digest is never something to enable and a faulted one is repaired, not
-    // held - so the hold yields and the index decides.
+    // it so a held package asks no index at all. Any revoked or faulted
+    // digest of the package yields the pre-index hold, because the listed
+    // digest may be that one and `decide` judges the listed digest's revoked
+    // or fault ahead of the hold - a revoked digest is never something to
+    // enable and a faulted one is repaired, not held. A revoked or faulted
+    // digest that is not the listed one only costs the index request here:
+    // `decide` takes the same healthy hold afterwards.
     let gated = listed.packages.iter().any(|info| {
         info.package.id.to_string() == PACKAGE_ID && (info.revoked || info.fault.is_some())
     });

@@ -279,7 +279,9 @@ a gap too: the run leaves your choice as it is and names the `plugin enable`
 and `plugin select` steps, the same hold `pohunek service upgrade` reports.
 A listed digest the daemon holds revoked is still refused, and a faulted one
 still installed again, even under such a hold: a revoked digest is never
-something to enable and a faulted install is repaired, not held.
+something to enable and a faulted install is repaired, not held. The same
+goes for the selected version itself: one the daemon holds revoked or faulted
+is not held, and the run replaces it with the version the index lists.
 `pohunek service
 upgrade` installs the package itself after a committed upgrade to a newer version
 (`--no-assistant-package` skips it) and reports the outcome as `assistant.install`,
