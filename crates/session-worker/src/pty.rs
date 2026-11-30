@@ -2412,7 +2412,10 @@ mod tests {
         OutputReady, OutputReadyState, PtyError, PtyOwner, ResizeCommit, ResizeState,
         SnapshotDrain, SpawnGuard, StartupLatch, OUTPUT_DRAIN_BATCH_BYTES, READ_CHUNK_BYTES,
     };
-    use crate::{InputFragment, InputPlan, OutputEvent, OutputHub, OutputSubscriber, WorkerConfig};
+    use crate::{
+        InputFragment, InputPlan, OutputEvent, OutputHub, OutputSnapshot, OutputSubscriber,
+        WorkerConfig,
+    };
     use pohunek_platform::process::{HostInspector, ProcessInspector};
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     use std::collections::{HashMap, VecDeque};
@@ -2444,34 +2447,33 @@ mod tests {
     const OVERSIZED_INPUT_BYTES: usize = 1024 * 1024;
     /// Bounds each step of the oversized-input round trip.
     const OVERSIZED_INPUT_DEADLINE: Duration = Duration::from_secs(10);
-    /// Bounds each signal of the held-echo scenarios. Every wait ends on an
-    /// explicit terminal signal; expiry means the signal never came.
-    const HELD_ECHO_DEADLINE: Duration = Duration::from_secs(5);
     /// A complete line, so the terminal reports it readable once accepted.
     const PAUSED_INPUT: &[u8] = b"echo-during-pause\n";
 
-    /// Waits until the PTY output ring contains `marker`, returning the
-    /// subscriber that observed it.
-    async fn await_ring_marker(pty: &PtyOwner, marker: &[u8]) -> OutputSubscriber {
-        let mut subscriber = pty.subscribe_output(None).expect("subscribe");
-        let mut observed = Vec::new();
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
-            while !observed
-                .windows(marker.len())
-                .any(|window| window == marker)
-            {
-                match subscriber.recv().await {
-                    Some(OutputEvent::Replay(chunk) | OutputEvent::Output(chunk)) => {
-                        observed.extend_from_slice(&chunk.bytes);
-                    }
-                    Some(OutputEvent::Gap { .. } | OutputEvent::TerminalSnapshot(_)) => {}
-                    other => panic!("output ended before {marker:?}: {other:?}"),
-                }
+    /// Waits until the PTY output ring retains `marker`.
+    ///
+    /// It reads the ring, not a subscriber: a subscriber's queue is bounded by
+    /// `subscriber_bytes`, so a marker that is further back than that bound was
+    /// never delivered to it and the wait could not be met however long it ran.
+    /// The ring keeps `history_bytes`, so the marker is observable exactly while
+    /// it is retained; a marker the ring has evicted fails here instead of
+    /// waiting, which is what a scan of the retained bytes can decide.
+    async fn await_ring_marker(pty: &PtyOwner, marker: &[u8]) {
+        pohunek_test_support::wait::wait_until("the ring to retain the marker", || async {
+            let snapshot = pty
+                .output()
+                .snapshot(Some(0))
+                .expect("a snapshot from the ring start");
+            match snapshot {
+                OutputSnapshot::Replay { chunk, .. } => chunk
+                    .bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker)
+                    .then_some(()),
+                OutputSnapshot::Gap { .. } => None,
             }
         })
-        .await
-        .expect("marker within the deadline");
-        subscriber
+        .await;
     }
 
     /// Applies one attach and returns its subscriber and committed dimensions.
@@ -2520,7 +2522,7 @@ mod tests {
         // A snapshot attach replays a repaint, never retained ring bytes.
         let mut repaint = Vec::new();
         let mut watermark = None;
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the snapshot seed", async {
             loop {
                 match first.recv().await {
                     Some(OutputEvent::TerminalSnapshot(chunk)) => {
@@ -2538,29 +2540,26 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("snapshot within the deadline");
+        .await;
         let watermark = watermark.expect("snapshot watermark");
         drop(first);
 
         // Produce output the first client has not seen, then reconnect with
         // the resume point: only the missing bytes replay, without a repaint.
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: b"ping-1\n".to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("input");
         let _seen = await_ring_marker(&pty, b"ack-ping-1").await;
 
         let (mut resumed, _dimensions) = attach_pty(&pty, None, Some(watermark)).await;
-        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, resumed.recv())
+        let event = pohunek_test_support::wait::guard("the replay event", resumed.recv())
             .await
-            .expect("replay within the deadline")
             .expect("replay event");
         let OutputEvent::Replay(chunk) = event else {
             panic!("a resume attach replays ring bytes, got {event:?}");
@@ -2575,15 +2574,14 @@ mod tests {
         );
 
         // Live output after the replay continues at the ring end.
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: b"ping-2\n".to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("input");
         await_marker(&mut resumed, b"ack-ping-2", "live output").await;
         drop(resumed);
@@ -2592,7 +2590,7 @@ mod tests {
         // complete snapshot instead of the lost bytes.
         let (mut stale, _dimensions) = attach_pty(&pty, None, Some(0)).await;
         let mut gap = None;
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the gap event", async {
             loop {
                 match stale.recv().await {
                     Some(OutputEvent::Gap {
@@ -2610,8 +2608,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("gap within the deadline");
+        .await;
         let (missing, _gap_watermark) = gap.expect("the stale resume point replays a gap");
         assert_eq!(missing.start, 0, "the requested offset is missing");
 
@@ -2624,9 +2621,8 @@ mod tests {
     /// Waits for the snapshot seed of a resume attach: the first event must be
     /// a repaint, never a replay of the skipped range.
     async fn await_resume_snapshot(subscriber: &mut OutputSubscriber) {
-        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, subscriber.recv())
+        let event = pohunek_test_support::wait::guard("the snapshot seed", subscriber.recv())
             .await
-            .expect("snapshot within the deadline")
             .expect("snapshot event");
         assert!(
             matches!(event, OutputEvent::TerminalSnapshot(_)),
@@ -2655,7 +2651,7 @@ mod tests {
         .expect("spawn PTY");
         let (mut first, _) = attach_pty(&pty, None, None).await;
         let mut watermark = None;
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the snapshot seed", async {
             loop {
                 match first.recv().await {
                     Some(OutputEvent::TerminalSnapshot(chunk)) => {
@@ -2670,8 +2666,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("snapshot within the deadline");
+        .await;
         let watermark = watermark.expect("watermark");
         drop(first);
 
@@ -2709,19 +2704,18 @@ mod tests {
         let (mut first, _) = attach_pty(&pty, None, None).await;
         // Produce output so the resume point sits past produced bytes, then
         // read to the marker and remember the last applied offset.
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: b"pre\n".to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("input");
         let mut resume_point = None;
         let mut observed = Vec::new();
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the ring marker", async {
             loop {
                 match first.recv().await {
                     Some(OutputEvent::TerminalSnapshot(chunk)) => {
@@ -2745,22 +2739,20 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("marker within the deadline");
+        .await;
         let resume_point = resume_point.expect("resume point past the marker");
         drop(first);
 
         // More output lands between the resume point and the resize, so the
         // resize's ring offset is strictly past the resume point.
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: b"mid\n".to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("input");
         let _seen = await_ring_marker(&pty, b"ack-mid").await;
 
@@ -2780,9 +2772,8 @@ mod tests {
         // Control: a resume point at or after the resize replays normally.
         let after_resize = pty.output().next_offset();
         let (mut replay, _) = attach_pty(&pty, None, Some(after_resize)).await;
-        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, replay.recv())
+        let event = pohunek_test_support::wait::guard("the output event", replay.recv())
             .await
-            .expect("event within the deadline")
             .expect("event");
         assert!(
             matches!(event, OutputEvent::Replay(_)),
@@ -2844,7 +2835,7 @@ mod tests {
             .expect("spawn PTY");
             let (mut first, _) = attach_pty(&pty, None, None).await;
             let mut watermark = None;
-            tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+            pohunek_test_support::wait::guard("the snapshot seed", async {
                 loop {
                     match first.recv().await {
                         Some(OutputEvent::TerminalSnapshot(chunk)) => {
@@ -2859,21 +2850,19 @@ mod tests {
                     }
                 }
             })
-            .await
-            .expect("snapshot within the deadline");
+            .await;
             let watermark = watermark.expect("watermark");
             drop(first);
 
             // The query lands in the missing range after the resume point.
-            tokio::time::timeout(
-                HELD_ECHO_DEADLINE,
+            pohunek_test_support::wait::guard(
+                "the input write to finish",
                 pty.input().execute_stream(vec![InputFragment {
                     bytes: b"q\n".to_vec(),
                     delay_after: Duration::ZERO,
                 }]),
             )
             .await
-            .expect("input deadline")
             .expect("input");
             let _seen = await_ring_marker(&pty, b"query-ack").await;
 
@@ -2884,9 +2873,8 @@ mod tests {
             // Control: a resume point past the query replays the range normally.
             let after = pty.output().next_offset();
             let (mut control, _) = attach_pty(&pty, None, Some(after)).await;
-            let event = tokio::time::timeout(HELD_ECHO_DEADLINE, control.recv())
+            let event = pohunek_test_support::wait::guard("the output event", control.recv())
                 .await
-                .expect("event within the deadline")
                 .expect("event");
             assert!(
                 matches!(event, OutputEvent::Replay(_)),
@@ -2923,7 +2911,7 @@ mod tests {
         .expect("spawn PTY");
         let (mut first, _) = attach_pty(&pty, None, None).await;
         let mut watermark = None;
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the snapshot seed", async {
             loop {
                 match first.recv().await {
                     Some(OutputEvent::TerminalSnapshot(chunk)) => {
@@ -2938,20 +2926,18 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("snapshot within the deadline");
+        .await;
         let watermark = watermark.expect("watermark");
         drop(first);
 
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: b"s\n".to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("input");
         let _seen = await_ring_marker(&pty, b"split-ack").await;
 
@@ -2986,7 +2972,7 @@ mod tests {
         .expect("spawn PTY");
         let (mut first, _) = attach_pty(&pty, None, None).await;
         let mut watermark = None;
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the snapshot seed", async {
             loop {
                 match first.recv().await {
                     Some(OutputEvent::TerminalSnapshot(chunk)) => {
@@ -3001,16 +2987,13 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("snapshot within the deadline");
+        .await;
         let watermark = watermark.expect("watermark");
         drop(first);
         // Drain the ring to its end so the resume point sits at next_offset.
         let mut drain = pty.subscribe_output(Some(watermark)).expect("drain");
         while pty.output().next_offset() > watermark {
-            let _ = tokio::time::timeout(HELD_ECHO_DEADLINE, drain.recv())
-                .await
-                .expect("drain within the deadline");
+            let _ = pohunek_test_support::wait::guard("the drain to finish", drain.recv()).await;
         }
         let end = pty.output().next_offset();
         drop(drain);
@@ -3018,19 +3001,17 @@ mod tests {
         let (mut resumed, _) = attach_pty(&pty, None, Some(end)).await;
         // No repaint: the first event after new input is live output at the
         // ring end.
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: b"end\n".to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("input");
-        let event = tokio::time::timeout(HELD_ECHO_DEADLINE, resumed.recv())
+        let event = pohunek_test_support::wait::guard("the output event", resumed.recv())
             .await
-            .expect("event within the deadline")
             .expect("event");
         match event {
             OutputEvent::Replay(chunk) if chunk.bytes.is_empty() => {}
@@ -3073,7 +3054,7 @@ mod tests {
         .expect("spawn PTY");
         let (mut first, _) = attach_pty(&pty, None, None).await;
         let mut watermark = None;
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the snapshot seed", async {
             loop {
                 match first.recv().await {
                     Some(OutputEvent::TerminalSnapshot(chunk)) => {
@@ -3088,8 +3069,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("snapshot within the deadline");
+        .await;
         let watermark = watermark.expect("watermark");
         drop(first);
 
@@ -3097,21 +3077,26 @@ mod tests {
         // not read while far more than its 256-byte queue floods in: the
         // queue overruns into a gap + repaint.
         let (mut resumed, _) = attach_pty(&pty, None, Some(watermark)).await;
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: b"flood\n".to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("input");
-        let _seen = await_ring_marker(&pty, b"flood-flood-1").await;
+        // Wait until the whole flood has reached the ring: the resumed
+        // subscriber is not read until then, so its 256-byte queue holds every
+        // flood byte and the overrun that turns into a gap plus a repaint is
+        // what the next read must observe. Waiting for the first entry would
+        // start reading while the flood is still arriving, and a reader that
+        // keeps up never overruns.
+        await_ring_marker(&pty, b"flood-flood-64;").await;
 
         let mut saw_gap = false;
         let mut saw_snapshot = false;
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the overrun gap and repaint", async {
             loop {
                 match resumed.recv().await {
                     Some(OutputEvent::Gap { .. }) => saw_gap = true,
@@ -3126,8 +3111,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("gap and repaint within the deadline");
+        .await;
         assert!(saw_gap, "the overrun replay turns into a gap");
         assert!(saw_snapshot, "the gap is followed by a complete repaint");
 
@@ -4626,7 +4610,7 @@ mod tests {
     /// Reads `output` until it contains `marker`.
     async fn await_marker(output: &mut OutputSubscriber, marker: &[u8], what: &str) {
         let mut observed = Vec::new();
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard(what, async {
             while !observed
                 .windows(marker.len())
                 .any(|window| window == marker)
@@ -4640,8 +4624,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap_or_else(|_elapsed| panic!("{what} within the deadline: {observed:?}"));
+        .await;
     }
 
     /// Waits until the line discipline has accepted the whole of
@@ -4677,15 +4660,14 @@ mod tests {
             std::sync::Arc::clone(&pty.inner.held_echo),
         )
         .expect("pause output");
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: PAUSED_INPUT.to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("the terminal accepts the paused input");
         await_paused_input_accepted(&pause).await;
         (pty, output, pause, cwd)
@@ -4738,15 +4720,14 @@ mod tests {
             },
         )
         .await;
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: PAUSED_INPUT.to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("the terminal accepts the paused input");
         await_paused_input_accepted(&pause).await;
 
@@ -4773,21 +4754,20 @@ mod tests {
             std::sync::Arc::clone(&pty.inner.held_echo),
         )
         .expect("pause output");
-        tokio::time::timeout(
-            HELD_ECHO_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: PAUSED_INPUT.to_vec(),
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("the terminal accepts the paused input");
         pause.resume().expect("resume output");
 
         let reply = b"got:echo-during-pause;";
         let mut observed = Vec::new();
-        tokio::time::timeout(HELD_ECHO_DEADLINE, async {
+        pohunek_test_support::wait::guard("the child's reply", async {
             while !observed.ends_with(reply) {
                 match output.recv().await {
                     Some(OutputEvent::Replay(chunk) | OutputEvent::Output(chunk)) => {
@@ -4798,8 +4778,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap_or_else(|_elapsed| panic!("the child's reply within the deadline: {observed:?}"));
+        .await;
         assert_eq!(
             observed, reply,
             "the resume writes nothing to a terminal that does not echo"
