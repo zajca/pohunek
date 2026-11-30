@@ -27,30 +27,45 @@ use super::*;
 
 /// The dump loop: read one byte at a time until the sentinel `S` (0x53) or
 /// EOF, printing the hex of everything read as `DUMP<n>:<hex>:END<n>`.
+/// Reads one byte exactly, then prints it the way the scenarios read PTY
+/// bytes.
+///
+/// `dd bs=1 count=1` is exact, while `head -c 1` is not portable: the BSD
+/// `head` on macOS reads a whole block and writes only the byte it was asked
+/// for, so every other byte it consumed is lost and the following reads
+/// desynchronise. That is the shape the macOS lane failed with, and a reader
+/// that consumes a block reproduces it on Linux.
+fn read_one_byte() -> &'static str {
+    "dd bs=1 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'"
+}
+
 /// Plain `head` runs in the shell's own process group, so it can read the
 /// PTY; `timeout` would move it to a background group and SIGTTIN would stop
 /// it before it reads anything.
 fn dump_until_sentinel(number: usize) -> String {
     format!(
         "printf 'DUMP{number}:'; dump=''; while :; do \
-         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         b=$({read_one_byte}); \
          [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
-         printf '%s:END{number}\\n' \"$dump\"; "
+         printf '%s:END{number}\\n' \"$dump\"; ",
+        read_one_byte = read_one_byte()
     )
 }
 
 /// The attached scenario's program: gate byte through the attach stream
 /// (one byte, no framing), the three queries, then the sentinel-terminated
 /// dump, then stay alive so the stream can be detached.
-const ATTACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 1 >/dev/null; \
+const ATTACHED_SCRIPT: &str =
+    "stty raw -echo; printf 'GATE-READY'; dd bs=1 count=1 2>/dev/null >/dev/null; \
      printf 'ASKED:\\033[c\\033[5n\\033[6n'; {DUMP} cat";
 
 /// The detached scenario's program: the `session.input` framing sends the
 /// gate byte plus a CR, so the gate reads two bytes; then the three queries
 /// and a dump of exactly the 17 reply bytes the worker owes.
-const DETACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 2 >/dev/null; \
+const DETACHED_SCRIPT: &str =
+    "stty raw -echo; printf 'GATE-READY'; dd bs=1 count=2 2>/dev/null >/dev/null; \
      printf 'ASKED:\\033[c\\033[5n\\033[6n'; printf 'QDUMP:'; \
-     head -c 17 | od -An -v -tx1 | tr -d ' \\n'; printf ':END\\n'; cat";
+     dd bs=1 count=17 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'; printf ':END\\n'; cat";
 
 /// Reads until the gate byte (`g`, 0x67) arrives, discarding what precedes it,
 /// then discards everything up to and including the carriage return that
@@ -63,11 +78,14 @@ const DETACHED_SCRIPT: &str = "stty raw -echo; printf 'GATE-READY'; head -c 2 >/
 /// it, and a reply cut that way leaves the next dump holding two replies. The
 /// gate therefore ends only on the CR that closes its line, and the assertion
 /// below accepts every complete reply the attempt got.
-fn role_gate() -> &'static str {
-    "while :; do b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
-     [ \"$b\" = \"67\" ] && break; done; \
-     while :; do b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
-     [ \"$b\" = \"0d\" ] && break; done; "
+fn role_gate() -> String {
+    format!(
+        "while :; do b=$({read_one_byte}); \
+         [ \"$b\" = \"67\" ] && break; done; \
+         while :; do b=$({read_one_byte}); \
+         [ \"$b\" = \"0d\" ] && break; done; ",
+        read_one_byte = read_one_byte()
+    )
 }
 
 /// True when the hex dump is one or more complete CPR replies and nothing
@@ -133,10 +151,11 @@ fn role_cycle(number: usize) -> String {
         "printf 'READY{number}'; {gate}\
          printf 'ASKED{number}:\\033[6n'; \
          printf 'LDUMP{number}:'; dump=''; while :; do \
-         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         b=$({read_one_byte}); \
          [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
-         printf '%s:LEND{number}\\n' \"$dump\"; head -c 1 >/dev/null; ",
-        gate = role_gate()
+         printf '%s:LEND{number}\\n' \"$dump\"; dd bs=1 count=1 2>/dev/null >/dev/null; ",
+        gate = role_gate(),
+        read_one_byte = read_one_byte()
     )
 }
 
@@ -153,10 +172,11 @@ fn role_cycle_attempts() -> String {
          printf 'READY%s' \"$n\"; {gate}\
          printf 'ASKED%s:\\033[6n' \"$n\"; \
          printf 'LDUMP%s:' \"$n\"; dump=''; while :; do \
-         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         b=$({read_one_byte}); \
          [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
-         printf '%s:LEND%s\\n' \"$dump\" \"$n\"; head -c 1 >/dev/null; n=$((n+1)); done",
-        gate = role_gate()
+         printf '%s:LEND%s\\n' \"$dump\" \"$n\"; dd bs=1 count=1 2>/dev/null >/dev/null; n=$((n+1)); done",
+        gate = role_gate(),
+        read_one_byte = read_one_byte()
     )
 }
 
