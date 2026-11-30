@@ -39,7 +39,8 @@ use protocol::{
     SubagentSnapshot, TerminalLink as WireTerminalLink,
     TerminalLinkSource as WireTerminalLinkSource, TerminalSnapshot as WireTerminalSnapshot,
     TransactionId, Version, WorkerId, WorkerInstanceId, WriteAck, WriteId, ATTACH_SNAPSHOT_VERSION,
-    BACKGROUND_MAX_ITEMS, SUPPORTED_RANGE,
+    BACKGROUND_MAX_ITEMS, OUTPUT_SEARCH_MAX_HITS, OUTPUT_SEARCH_PATTERN_BYTES,
+    OUTPUT_SEARCH_VERSION, SUPPORTED_RANGE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,7 +66,7 @@ use crate::journal::{
 };
 use crate::launch::{self, LaunchClaimStatus};
 use crate::notification;
-use crate::output::OutputCompletion;
+use crate::output::{OutputCompletion, RingSearch};
 use crate::{
     Command, ControllerLease, Exit, InputFragment, InputPlan, Journal, LeaseError, LeaseOwner,
     OutputEvent, OutputSubscriber, ProcessIdentity, PtyError, PtyOwner, WorkerConfig, WorkerError,
@@ -972,12 +973,21 @@ struct DataGrant {
     after_offset: Option<u64>,
     attach: Option<AttachStart>,
     observation: Option<ObservationGrant>,
+    search: Option<SearchGrant>,
 }
 
 #[derive(Debug, Clone)]
 struct ObservationGrant {
     max_bytes: usize,
     wait: Duration,
+}
+
+/// Parameters of one bounded retained-output search, held by its data grant.
+#[derive(Debug, Clone)]
+struct SearchGrant {
+    pattern: String,
+    max_hits: u32,
+    deadline_ms: u64,
 }
 
 #[derive(Debug)]
@@ -1179,6 +1189,10 @@ where
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat dispatch over the private control requests keeps every handler one hop away"
+)]
 async fn handle_request(
     shared: &Arc<Shared>,
     connection: &mut Connection,
@@ -1252,6 +1266,24 @@ async fn handle_request(
         }
         RequestKind::WritePlan { scope, plan } => {
             write_request(shared, connection, &scope, plan).await
+        }
+        RequestKind::SearchOutput {
+            scope,
+            stream_id,
+            pattern,
+            max_hits,
+            deadline_ms,
+        } => {
+            search_output_request(
+                shared,
+                connection,
+                &scope,
+                stream_id,
+                pattern,
+                max_hits,
+                deadline_ms,
+            )
+            .await
         }
         RequestKind::Resize { scope, resize } => {
             resize_request(shared, connection, &scope, resize).await
@@ -1740,6 +1772,7 @@ async fn open_data_request(
         after_offset,
         attach,
         observation: None,
+        search: None,
     };
     let mut tokens = lock(&shared.tokens);
     tokens
@@ -1898,12 +1931,100 @@ async fn read_output_request(
         after_offset,
         attach: None,
         observation: Some(ObservationGrant { max_bytes, wait }),
+        search: None,
     };
     let mut tokens = lock(&shared.tokens);
     tokens
         .insert(token.clone(), grant, now)
         .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
     Ok(ResponseKind::OutputReadOpened {
+        token,
+        expires_at_ms,
+    })
+}
+
+/// Hard ceiling on one search's deadline, in milliseconds.
+///
+/// Bounds a scan abandoned by its requester: the scan checks its deadline
+/// between matches, so an abandoned search occupies one blocking thread for
+/// at most this deadline plus one linear pass over the snapshot.
+const MAX_SEARCH_DEADLINE_MS: u64 = 60_000;
+
+/// Opens one bounded retained-output search stream.
+///
+/// The request only validates and mints a one-use data grant; the scan runs
+/// on the data stream the token opens (see [`serve_search_data`]), so this
+/// control exchange answers immediately and the worker's serial request loop
+/// keeps serving input, resize and events while the scan works.
+async fn search_output_request(
+    shared: &Shared,
+    connection: &Connection,
+    scope: &RuntimeScope,
+    stream_id: StreamId,
+    pattern: String,
+    max_hits: u32,
+    deadline_ms: u64,
+) -> Result<ResponseKind, ControlError> {
+    if !connection.capabilities.contains(&Capability::OutputSearch) {
+        return Err(control_error_message(
+            ControlCode::WorkerFeatureUnavailable,
+            "output search was not negotiated",
+            false,
+        ));
+    }
+    validate_scope(shared, connection, scope).await?;
+    if pattern.len() > OUTPUT_SEARCH_PATTERN_BYTES || pattern.is_empty() {
+        return Err(control_error_message(
+            ControlCode::InvalidRequest,
+            "search pattern length is invalid",
+            false,
+        ));
+    }
+    if max_hits == 0 || max_hits > OUTPUT_SEARCH_MAX_HITS {
+        return Err(control_error_message(
+            ControlCode::ObservationLimitExceeded,
+            "search hit cap exceeds the worker limit",
+            false,
+        ));
+    }
+    if deadline_ms == 0 || deadline_ms > MAX_SEARCH_DEADLINE_MS {
+        return Err(control_error_message(
+            ControlCode::ObservationLimitExceeded,
+            "search deadline exceeds the worker limit",
+            false,
+        ));
+    }
+    let token_value = random_value("search")
+        .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
+    let token = DataToken::new(token_value)
+        .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
+    let now = shared.now_ms();
+    let ttl = u64::try_from(shared.config.data_token_ttl.as_millis()).unwrap_or(u64::MAX);
+    let expires_at_ms = now.saturating_add(ttl);
+    let (lease_owner, lease_epoch, version) = data_grant_authority(shared, connection)?;
+    let grant = DataGrant {
+        lease_owner,
+        lease_id: scope.lease_id.clone(),
+        lease_epoch,
+        version,
+        expires_at_ms,
+        worker_instance_id: scope.worker_instance_id.clone(),
+        stream_id,
+        mode: StreamMode::Search,
+        after_offset: None,
+        attach: None,
+        observation: None,
+        search: Some(SearchGrant {
+            pattern,
+            max_hits,
+            deadline_ms,
+        }),
+    };
+    let mut tokens = lock(&shared.tokens);
+    tokens
+        .insert(token.clone(), grant, now)
+        .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
+    Ok(ResponseKind::SearchOpened {
         token,
         expires_at_ms,
     })
@@ -1953,6 +2074,17 @@ fn validate_data_start(
         }
         (StreamMode::Attach, None) if selected < ATTACH_SNAPSHOT_VERSION => Ok(()),
         (StreamMode::Detector, None) => Ok(()),
+        (StreamMode::Search, None)
+            if selected >= OUTPUT_SEARCH_VERSION
+                && connection.capabilities.contains(&Capability::OutputSearch) =>
+        {
+            Ok(())
+        }
+        (StreamMode::Search, _) => Err(control_error_message(
+            ControlCode::InvalidRequest,
+            "search streams require an output-search grant",
+            false,
+        )),
         (StreamMode::Observation, _) => Err(control_error_message(
             ControlCode::InvalidRequest,
             "observation streams require a read-output grant",
@@ -3294,6 +3426,20 @@ async fn serve_data(
         )
         .await;
     }
+    if mode == StreamMode::Search {
+        let search = grant
+            .search
+            .ok_or_else(|| WorkerError::Protocol("search data grant is incomplete".to_owned()))?;
+        return serve_search_data(
+            &pty,
+            &mut write_half,
+            header.version,
+            &header.stream_id,
+            &header.worker_instance_id,
+            search,
+        )
+        .await;
+    }
     // The guard lives for the whole stream, not just the attach branch: it
     // raises the live-attach count for the basic-query responder.
     let _attached = attach.is_some().then(|| pty.attach_stream_guard());
@@ -4030,6 +4176,89 @@ where
         worker_instance_id,
         FrameKind::Close {
             reason: CloseReason::ObservationComplete,
+        },
+        &[],
+    )
+    .await
+}
+
+/// Runs one bounded retained-output search on its own data stream.
+///
+/// The scan runs on a blocking thread while this stream owns the answer, so
+/// the worker's control loop never waits behind it; the scan's own deadline
+/// ends an abandoned search. Each match is one `SearchHit` frame and the
+/// `SearchResult` frame closes the hit list, so the frames stay small under
+/// worst-case excerpt escaping.
+async fn serve_search_data<W>(
+    pty: &PtyOwner,
+    writer: &mut W,
+    version: Version,
+    stream_id: &StreamId,
+    worker_instance_id: &WorkerInstanceId,
+    search: SearchGrant,
+) -> Result<(), WorkerError>
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    let hub = pty.output().clone();
+    let deadline = Instant::now()
+        + Duration::from_millis(search.deadline_ms)
+            .min(Duration::from_millis(MAX_SEARCH_DEADLINE_MS));
+    let scan = tokio::task::spawn_blocking(move || {
+        hub.search(
+            &search.pattern,
+            usize::try_from(search.max_hits).unwrap_or(0),
+            deadline,
+        )
+    })
+    .await
+    .map_err(|error| WorkerError::Protocol(format!("search task failed: {error}")))?;
+    let RingSearch {
+        hits,
+        history_start_offset,
+        end_offset,
+        complete,
+        deadline_hit,
+    } = match scan {
+        Ok(search) => search,
+        Err(error) => {
+            let error =
+                control_error_message(ControlCode::InvalidRequest, &error.to_string(), false);
+            return write_data_error(writer, version, stream_id, worker_instance_id, error).await;
+        }
+    };
+    for hit in hits {
+        write_data_frame(
+            writer,
+            version,
+            stream_id,
+            worker_instance_id,
+            FrameKind::SearchHit { hit },
+            &[],
+        )
+        .await?;
+    }
+    write_data_frame(
+        writer,
+        version,
+        stream_id,
+        worker_instance_id,
+        FrameKind::SearchResult {
+            history_start_offset,
+            end_offset,
+            complete,
+            deadline_hit,
+        },
+        &[],
+    )
+    .await?;
+    write_data_frame(
+        writer,
+        version,
+        stream_id,
+        worker_instance_id,
+        FrameKind::Close {
+            reason: CloseReason::SearchComplete,
         },
         &[],
     )
@@ -7864,6 +8093,9 @@ fn capabilities(version: Version) -> Vec<Capability> {
     if version >= protocol::SUBAGENT_OBSERVATION_VERSION {
         capabilities.push(Capability::SubagentObservation);
     }
+    if version >= protocol::OUTPUT_SEARCH_VERSION {
+        capabilities.push(Capability::OutputSearch);
+    }
     capabilities
 }
 
@@ -10516,6 +10748,7 @@ mod tests {
             after_offset: None,
             attach: None,
             observation: None,
+            search: None,
         }
     }
 

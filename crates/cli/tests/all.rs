@@ -172,6 +172,8 @@ mod session_new_request_id;
 mod session_process_api;
 #[path = "session_rights.rs"]
 mod session_rights;
+#[path = "session_search_json.rs"]
+mod session_search_json;
 #[path = "session_spawned_by.rs"]
 mod session_spawned_by;
 #[path = "session_tree.rs"]

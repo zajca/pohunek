@@ -1,8 +1,10 @@
 //! Worker protocol version negotiation.
 //!
 //! A daemon and worker select the highest version in their shared inclusive
-//! ranges. Every worker-aware release supports the current protocol and the
-//! immediately preceding protocol.
+//! ranges. A release supports its current protocol and the newest protocol
+//! version the previous shipped release speaks; when a release ships more
+//! than one bump ahead of the last shipped release, the window widens
+//! accordingly so every shipped worker stays adoptable.
 
 // Rust guideline compliant 2026-10-14
 
@@ -13,11 +15,16 @@ use thiserror::Error;
 
 /// Current worker protocol version.
 ///
-/// Version nine opens the window for the framed, offset-based reattach; it
-/// adds no wire change of its own.
-pub const CURRENT_VERSION: Version = Version(9);
+/// Version ten adds bounded retained-output search (`SearchOutput`), gated by
+/// the [`OUTPUT_SEARCH_VERSION`] capability grant.
+pub const CURRENT_VERSION: Version = Version(10);
 
-/// Immediately preceding worker protocol version.
+/// Newest worker protocol version the previous shipped release speaks.
+///
+/// Version nine was current only on an unreleased main, so no shipped worker
+/// speaks it. This release therefore spans a three-version window (`8..=10`):
+/// the shipped release's workers negotiate at most version eight and must stay
+/// adoptable after an upgrade, while the search capability needs version ten.
 pub const PREVIOUS_VERSION: Version = Version(8);
 
 /// First version with atomic attach snapshots.
@@ -32,6 +39,12 @@ pub const CONTROL_PLANE_OBSERVATION_VERSION: Version = Version(4);
 
 /// First version with durable provider-managed subagent observation.
 pub const SUBAGENT_OBSERVATION_VERSION: Version = Version(5);
+
+/// First version with bounded retained-output search.
+///
+/// A worker selected at this version grants `Capability::OutputSearch`, so a
+/// daemon only sends `SearchOutput` to workers that serve it.
+pub const OUTPUT_SEARCH_VERSION: Version = Version(10);
 
 /// Versions supported by this crate release.
 pub const SUPPORTED_RANGE: VersionRange = VersionRange {

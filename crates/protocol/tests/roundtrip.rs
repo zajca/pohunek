@@ -4011,6 +4011,7 @@ fn host_capabilities_json_shape_roundtrips() {
         terminal_read_supported: true,
         output_read_supported: true,
         session_wait_supported: true,
+        session_search_supported: true,
         session_wait_turn_supported: true,
         session_new_cwd_supported: true,
         session_new_input_ack_supported: true,
@@ -4070,6 +4071,7 @@ fn host_capabilities_json_shape_roundtrips() {
             "terminal_read_supported": true,
             "output_read_supported": true,
             "session_wait_supported": true,
+            "session_search_supported": true,
             "session_wait_turn_supported": true,
             "session_new_cwd_supported": true,
             "session_new_branch_source_supported": true,
@@ -4197,6 +4199,10 @@ fn host_capabilities_ignores_unknown_fields_for_additive_evolution() {
     assert!(
         !caps.session_wait_turn_supported,
         "a host that omits the turn-wait flag does not serve session.wait_turn"
+    );
+    assert!(
+        !caps.session_search_supported,
+        "a host that omits the search flag does not serve session.search"
     );
     assert!(
         !caps.session_new_cwd_supported,
@@ -5708,6 +5714,33 @@ fn a_tolerant_enum_rejects_unknown_values_unless_the_client_decodes_it() {
     }
     .check("ErrorClass");
     assert_eq!(ErrorClass::Unknown.to_string(), "unknown");
+}
+
+#[test]
+fn session_search_skip_reason_is_tolerant_only_on_the_client() {
+    use protocol::SessionSearchSkipReason;
+    TolerantEnum {
+        known: vec![
+            (
+                "search_unsupported",
+                SessionSearchSkipReason::SearchUnsupported,
+            ),
+            ("runtime_changed", SessionSearchSkipReason::RuntimeChanged),
+            ("scan_failed", SessionSearchSkipReason::ScanFailed),
+            (
+                "deadline_truncated",
+                SessionSearchSkipReason::DeadlineTruncated,
+            ),
+        ],
+        unknown: SessionSearchSkipReason::Unknown,
+        unknown_wire: "unknown",
+    }
+    .check("SessionSearchSkipReason");
+    assert_eq!(
+        SessionSearchSkipReason::DeadlineTruncated.to_string(),
+        "deadline_truncated"
+    );
+    assert_eq!(SessionSearchSkipReason::Unknown.to_string(), "unknown");
 }
 
 #[test]

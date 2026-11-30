@@ -171,6 +171,14 @@ pub struct HostCapabilities {
     pub output_read_supported: bool,
     /// Whether managed sessions support bounded `session.wait` long polls.
     pub session_wait_supported: bool,
+    /// Whether the daemon serves `session.search` over the retained output
+    /// rings.
+    ///
+    /// A daemon that predates the method omits the field, which decodes as
+    /// `false`; it answers `method_not_found` for the method. `false` is
+    /// likewise omitted on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_search_supported: bool,
     /// Whether the daemon serves `session.wait_turn` turn-event waits.
     ///
     /// A daemon that predates the method omits the field, which decodes as

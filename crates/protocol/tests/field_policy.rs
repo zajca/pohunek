@@ -300,6 +300,13 @@ const ROWS: &[Row] = &[
         WIRE_ONLY
     ),
     row!(
+        SessionSearchResult,
+        Relax,
+        [],
+        Probe::Key(empty_document),
+        WIRE_ONLY
+    ),
+    row!(
         SessionOutputGap,
         Relax,
         [],
@@ -477,6 +484,13 @@ const ROWS: &[Row] = &[
         SessionOutputParams,
         Strict,
         ["WireParams", "StrictWireIdentity"],
+        Probe::Key(empty_document),
+        PARAMS_STRICT
+    ),
+    row!(
+        SessionSearchParams,
+        Strict,
+        ["WireParams"],
         Probe::Key(empty_document),
         PARAMS_STRICT
     ),

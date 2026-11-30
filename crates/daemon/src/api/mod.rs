@@ -585,6 +585,7 @@ const CANCEL_ON_HANGUP: &[&str] = &[
     method::SESSION_WAIT,
     method::SESSION_OUTPUT,
     method::SESSION_WAIT_TURN,
+    method::SESSION_SEARCH,
     method::COMMAND_RUN,
 ];
 
@@ -1212,6 +1213,8 @@ where
                     }
                     FrameKind::Open { .. }
                     | FrameKind::AttachReady { .. }
+                    | FrameKind::SearchHit { .. }
+                    | FrameKind::SearchResult { .. }
                     | FrameKind::Input { .. } => {
                         return Err(AttachBridgeError::worker_message(
                             "worker sent an invalid attach frame",

@@ -394,6 +394,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test asserts every capability row of the table"
+    )]
     fn renders_capabilities_table() {
         let caps = HostCapabilities {
             daemon_version: "0.1.0".to_owned(),
@@ -401,6 +405,7 @@ mod tests {
             terminal_read_supported: true,
             output_read_supported: true,
             session_wait_supported: true,
+            session_search_supported: false,
             session_wait_turn_supported: true,
             session_new_cwd_supported: true,
             session_new_input_ack_supported: true,
@@ -520,6 +525,7 @@ mod tests {
             terminal_read_supported: true,
             output_read_supported: true,
             session_wait_supported: true,
+            session_search_supported: true,
             session_wait_turn_supported: true,
             session_new_cwd_supported: true,
             session_new_input_ack_supported: true,

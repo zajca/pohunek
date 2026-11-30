@@ -579,7 +579,7 @@ screen state, and the daemon forwards both to `session.screen` as
 `screen_model`/`format_version` (issue #2538). The fields are optional on the
 wire: an older peer omits them and a newer peer ignores them, because no
 receiving type in either protocol window denies unknown fields, so they are
-additive without a version bump (worker protocol stays 9, window 8..=9; public
+additive without a version bump (worker protocol is 10, window 8..=10; public
 protocol stays 5). Absent means `vt100` / `1`, i.e. an N-1 worker or the vt100
 fallback build. The tracker stamps both from `TerminalTracker::model()` and
 `CURRENT_FORMAT_VERSION`, which a pin or repaint change bumps; the committed
@@ -888,9 +888,12 @@ states the contract and then the current state.
 
 - **Live workers.** The private worker protocol negotiates the range
   `PREVIOUS_VERSION..=CURRENT_VERSION` (`crates/worker-protocol/src/version.rs`,
-  currently 8 and 9), so a worker started by N-1 keeps serving through a daemon
-  update. A worker below the window is not adopted, and the upgrade preflight
-  reports its session as `would_not_be_adopted`.
+  currently 8 through 10), so workers started by the previous shipped release keep
+  serving through a daemon update. The window spans three versions because
+  version 9 was current only on an unreleased main: the shipped release's
+  workers negotiate at most 8, and the search capability needs 10. A worker
+  below the window is not adopted, and the upgrade preflight reports its
+  session as `would_not_be_adopted`.
 - **Worker journal.** The daemon reads the previous journal schema. The
   readable schemas are the explicit list `WORKER_JOURNAL_READABLE_SCHEMAS`
   (`crates/daemon/src/runtime/lifecycle.rs`); a schema is listed only when its
@@ -2740,6 +2743,7 @@ never `unreachable!()`.
 | `BackgroundKind`, `BackgroundStatus` | display | maps to the existing `Other` | done |
 | `RuntimeState` | safe | may own a runtime, cannot be stopped or removed, blocks `service uninstall`; `session stop` and `session rm` refuse locally | done |
 | `RuntimeInventoryStatus`, `SessionRetentionReason`, `SessionWaitTurnReason`, `SessionReadSource` | display | | done |
+| `SessionSearchSkipReason` | display | the CLI renders an unknown reason as `unknown`; the TS SDK keeps the generated union and passes the daemon's value through | [#2611](https://github.com/zajca/pohunek/pull/2611) |
 | `SessionRetentionHold` | safe | never `None` (free to remove) | done |
 | `SessionWaitReason` | safe | `session wait` exits non-zero with `session_wait_reason_unknown` | done |
 | `DetectionRegionKind` | drop, display | dropped from `supported_regions` | done |

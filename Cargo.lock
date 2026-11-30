@@ -2141,6 +2141,7 @@ dependencies = [
  "pohunek-test-support",
  "pohunek-worker-protocol",
  "portable-pty",
+ "regex",
  "rustix",
  "serde",
  "serde_json",

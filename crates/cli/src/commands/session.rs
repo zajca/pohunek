@@ -31,6 +31,9 @@ use protocol::{
     MAX_SESSION_WAIT_TURN_MS,
 };
 
+use serde::Serialize;
+
+use super::host_fanout;
 use super::plugin::sanitize;
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
@@ -1506,6 +1509,273 @@ fn runtime_identity(
                 .to_owned(),
         }),
     }
+}
+
+/// Cap and deadline arguments of `session search`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchArgs {
+    pub max_hits: Option<u32>,
+    pub max_hits_per_session: Option<u32>,
+    pub timeout_ms: Option<u32>,
+}
+
+/// Parse a `session search` hit cap against the protocol ceiling.
+pub(crate) fn parse_search_hit_cap(value: &str) -> Result<u32, String> {
+    let parsed = value
+        .parse::<u32>()
+        .map_err(|_error| "the hit cap must be an unsigned 32-bit integer".to_owned())?;
+    if parsed == 0 || parsed > protocol::MAX_SESSION_SEARCH_HITS {
+        return Err(format!(
+            "the hit cap must be between 1 and {}",
+            protocol::MAX_SESSION_SEARCH_HITS
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Parse the `session search` deadline against the protocol ceiling.
+pub(crate) fn parse_search_timeout_ms(value: &str) -> Result<u32, String> {
+    let parsed = value
+        .parse::<u32>()
+        .map_err(|_error| "--timeout-ms must be an unsigned 32-bit integer".to_owned())?;
+    if parsed == 0 || parsed > protocol::MAX_SESSION_SEARCH_TIMEOUT_MS {
+        return Err(format!(
+            "--timeout-ms must be between 1 and {}",
+            protocol::MAX_SESSION_SEARCH_TIMEOUT_MS
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Build the protocol parameters for one daemon's search.
+fn build_search_params(
+    pattern: &str,
+    session_ids: &[SessionId],
+    args: &SearchArgs,
+) -> Result<protocol::SessionSearchParams, CliError> {
+    protocol::SessionSearchParams::new(
+        pattern.to_owned(),
+        session_ids.to_vec(),
+        args.max_hits_per_session,
+        args.max_hits,
+        args.timeout_ms,
+    )
+    .map_err(|error| CliError::InvalidObservation {
+        detail: error.to_string(),
+    })
+}
+
+/// Run `session search`.
+///
+/// Without `--all-hosts` the call groups the `--session` targets by their
+/// effective host and searches each selected daemon once; without targets the
+/// daemon searches every live session it owns. With `--all-hosts` every
+/// reachable daemon is searched without explicit ids; `--host` is refused
+/// before anything runs.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when target resolution, a daemon call, or rendering
+/// fails.
+pub(crate) async fn run_search(
+    global_host: &str,
+    paths: &Paths,
+    pattern: &str,
+    targets: Vec<Target>,
+    args: SearchArgs,
+    all_hosts: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    if all_hosts {
+        let fan_out_targets =
+            host_fanout::resolve_targets(paths, host_fanout::FanOutMode::AllHosts).await?;
+        let results = host_fanout::fan_out(fan_out_targets, |target| {
+            let paths = paths.clone();
+            async move { search_on_target(&paths, target, pattern, &[], &args).await }
+        })
+        .await;
+        if json {
+            print!(
+                "{}",
+                crate::commands::render_json(&AllHostsSearchJson { hosts: &results })?
+            );
+        } else {
+            print!("{}", render_all_hosts_search_human(&results));
+        }
+        return Ok(());
+    }
+
+    // Group explicit targets by effective host; each group is one daemon call.
+    if targets.is_empty() {
+        let fan_out_target = host_fanout::single_target(global_host);
+        let result = search_on_target(paths, fan_out_target, pattern, &[], &args).await;
+        match result {
+            Ok(result) => {
+                if json {
+                    print!("{}", crate::commands::render_json(&result)?);
+                } else {
+                    print!("{}", render_search_human(&result, None));
+                }
+                Ok(())
+            }
+            Err(error) => Err(CliError::Protocol(error)),
+        }
+    } else {
+        // Each host resolves its own targets and one search carries them; the
+        // per-host results print as exactly one JSON document, never one
+        // envelope per host.
+        let mut groups: BTreeMap<String, (PinnedHost, Vec<SessionId>)> = BTreeMap::new();
+        for target in &targets {
+            let host = target.host.as_deref().unwrap_or(global_host);
+            let pinned = PinnedHost::resolve(host).await?;
+            let resolved = resolve_target_pinned(&pinned, paths, target).await?;
+            groups
+                .entry(host.to_owned())
+                .or_insert((pinned, Vec::new()))
+                .1
+                .push(SessionId(resolved.session_id));
+        }
+        let mut results: Vec<host_fanout::HostResult<protocol::SessionSearchResult>> =
+            Vec::with_capacity(groups.len());
+        for (host, (pinned, session_ids)) in &groups {
+            let params = build_search_params(pattern, session_ids, &args)?;
+            let mut client = crate::client::Client::connect_pinned(pinned, paths).await?;
+            match client.session_search(params).await {
+                Ok(result) => results.push(host_fanout::HostResult::success(
+                    host_fanout::HostTarget::new(host.clone(), host.clone()),
+                    result,
+                )),
+                Err(error) => return Err(error),
+            }
+        }
+        if json {
+            print!(
+                "{}",
+                crate::commands::render_json(&AllHostsSearchJson { hosts: &results })?
+            );
+        } else {
+            print!("{}", render_all_hosts_search_human(&results));
+        }
+        Ok(())
+    }
+}
+
+/// Runs one daemon's search and returns its protocol result.
+async fn search_on_target(
+    paths: &Paths,
+    target: host_fanout::HostTarget,
+    pattern: &str,
+    session_ids: &[SessionId],
+    args: &SearchArgs,
+) -> Result<protocol::SessionSearchResult, protocol::ProtocolError> {
+    let params =
+        build_search_params(pattern, session_ids, args).map_err(host_fanout::error_details)?;
+    let mut client = Client::connect(&target.transport_target, paths)
+        .await
+        .map_err(host_fanout::error_details)?;
+    client
+        .session_search(params)
+        .await
+        .map_err(host_fanout::error_details)
+}
+
+/// The per-host envelope of an all-hosts search.
+#[derive(Debug, Serialize)]
+struct AllHostsSearchJson<'a> {
+    hosts: &'a [host_fanout::HostResult<protocol::SessionSearchResult>],
+}
+
+/// Escapes terminal control characters in a human-rendered excerpt.
+///
+/// A clipped escape or OSC sequence in raw PTY output would leave the
+/// operator's terminal in a bad state, so every C0 control and DEL becomes a
+/// visible `\xNN` escape; the JSON rendering keeps the raw excerpt.
+fn escape_excerpt(excerpt: &str) -> String {
+    let mut escaped = String::with_capacity(excerpt.len());
+    for character in excerpt.chars() {
+        if character < ' ' || character == '\u{7f}' {
+            let _ = write!(escaped, "\\x{:02x}", u32::from(character));
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
+/// Renders one host's search result for human output; `host` labels the block
+/// when more than one daemon answered.
+fn render_search_human(result: &protocol::SessionSearchResult, host: Option<&str>) -> String {
+    let mut output = String::new();
+    if let Some(host) = host {
+        let _ = writeln!(output, "host {host}:");
+    }
+    if result.hits().is_empty() {
+        let _ = writeln!(output, "no matches");
+    }
+    let mut last_session: Option<&str> = None;
+    for hit in result.hits() {
+        if last_session != Some(hit.session_id.0.as_str()) {
+            let _ = writeln!(output, "session {}", hit.session_id.0);
+            last_session = Some(hit.session_id.0.as_str());
+        }
+        let _ = writeln!(
+            output,
+            "  {}  {}",
+            hit.offset.get(),
+            escape_excerpt(&hit.excerpt)
+        );
+    }
+    for skip in result.skipped() {
+        let label = match skip.reason {
+            protocol::SessionSearchSkipReason::SearchUnsupported => "no search support".to_owned(),
+            protocol::SessionSearchSkipReason::RuntimeChanged => "runtime changed".to_owned(),
+            protocol::SessionSearchSkipReason::ScanFailed => "scan failed".to_owned(),
+            protocol::SessionSearchSkipReason::DeadlineTruncated => {
+                "deadline passed before scan".to_owned()
+            }
+            other => other.to_string(),
+        };
+        let _ = writeln!(output, "skipped {} ({label})", skip.session_id.0);
+    }
+    let flags = [
+        (
+            result.total_cap_hit(),
+            "the overall hit cap stopped the search",
+        ),
+        (result.deadline_hit(), "the deadline ended some scan"),
+        (
+            !result.sessions_with_more().is_empty(),
+            "some sessions may hold more matches",
+        ),
+    ];
+    let flags: Vec<&str> = flags
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .map(|(_, text)| text)
+        .collect();
+    if !flags.is_empty() {
+        let _ = writeln!(output, "({})", flags.join("; "));
+    }
+    output
+}
+
+/// Renders every host's search result for human output.
+fn render_all_hosts_search_human(
+    results: &[host_fanout::HostResult<protocol::SessionSearchResult>],
+) -> String {
+    let mut output = String::new();
+    for result in results {
+        if let Some(value) = &result.value {
+            output.push_str(&render_search_human(value, Some(&result.host_id)));
+        } else {
+            let error = result
+                .error
+                .as_ref()
+                .map_or_else(|| "unknown failure".to_owned(), ToString::to_string);
+            let _ = writeln!(output, "host {}: {}", result.host_id, error);
+        }
+    }
+    output
 }
 
 pub(crate) async fn run_output(
