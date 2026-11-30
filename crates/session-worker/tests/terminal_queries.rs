@@ -39,6 +39,10 @@ const QUERIES: &str = r"\033[c\033[5n\033[6n";
 /// burst — the order pi 1.4.0 sends at startup. The string is a `printf`
 /// format: `\\` is the backslash of the probe's ST terminator.
 const PROBE_THEN_QUERY: &str = r"\033]7501;?\033\\\033[c";
+/// DA1 followed by the probe in one burst — the reverse request order.
+const QUERY_THEN_PROBE: &str = r"\033[c\033]7501;?\033\\";
+/// The probe, DSR 5 and DA1 in one burst, in that order.
+const PROBE_STATUS_THEN_QUERY: &str = r"\033]7501;?\033\\\033[5n\033[c";
 
 fn spawn(script: &str, cwd: &Path, answers_probe: bool) -> PtyOwner {
     let config = WorkerConfig::new();
@@ -203,6 +207,44 @@ async fn a_probe_and_a_da1_in_one_burst_are_answered_in_stream_order() {
         dump(&output, 1),
         format!("{PROBE_HEX}{ATTRIBUTES_HEX}"),
         "the probe reply is written before the DA1 reply"
+    );
+}
+
+#[tokio::test]
+async fn a_da1_then_a_probe_in_one_burst_are_answered_in_request_order() {
+    let cwd = tempdir().expect("temp dir");
+    // The reverse request order must come out reversed too: the worker
+    // preserves request order, it does not always put the probe first.
+    let script = format!(
+        "stty raw -echo; printf '{QUERY_THEN_PROBE}'; {}",
+        read_dump(1, ATTRIBUTES_BYTES + PROBE_BYTES),
+    );
+    let pty = spawn(&script, cwd.path(), true);
+
+    let output = output_until(&pty, ":END1").await;
+
+    assert_eq!(
+        dump(&output, 1),
+        format!("{ATTRIBUTES_HEX}{PROBE_HEX}"),
+        "the DA1 reply is written before the probe reply"
+    );
+}
+
+#[tokio::test]
+async fn a_probe_a_status_and_a_da1_in_one_burst_are_answered_in_request_order() {
+    let cwd = tempdir().expect("temp dir");
+    let script = format!(
+        "stty raw -echo; printf '{PROBE_STATUS_THEN_QUERY}'; {}",
+        read_dump(1, PROBE_BYTES + STATUS_BYTES + ATTRIBUTES_BYTES),
+    );
+    let pty = spawn(&script, cwd.path(), true);
+
+    let output = output_until(&pty, ":END1").await;
+
+    assert_eq!(
+        dump(&output, 1),
+        format!("{PROBE_HEX}{STATUS_HEX}{ATTRIBUTES_HEX}"),
+        "probe, DSR 5 and DA1 replies in the order the program asked"
     );
 }
 
