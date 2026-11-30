@@ -5717,6 +5717,33 @@ fn a_tolerant_enum_rejects_unknown_values_unless_the_client_decodes_it() {
 }
 
 #[test]
+fn session_search_skip_reason_is_tolerant_only_on_the_client() {
+    use protocol::SessionSearchSkipReason;
+    TolerantEnum {
+        known: vec![
+            (
+                "search_unsupported",
+                SessionSearchSkipReason::SearchUnsupported,
+            ),
+            ("runtime_changed", SessionSearchSkipReason::RuntimeChanged),
+            ("scan_failed", SessionSearchSkipReason::ScanFailed),
+            (
+                "deadline_truncated",
+                SessionSearchSkipReason::DeadlineTruncated,
+            ),
+        ],
+        unknown: SessionSearchSkipReason::Unknown,
+        unknown_wire: "unknown",
+    }
+    .check("SessionSearchSkipReason");
+    assert_eq!(
+        SessionSearchSkipReason::DeadlineTruncated.to_string(),
+        "deadline_truncated"
+    );
+    assert_eq!(SessionSearchSkipReason::Unknown.to_string(), "unknown");
+}
+
+#[test]
 fn an_error_with_a_class_from_a_newer_daemon_keeps_its_code_message_and_hint() {
     let document = json!({
         "class": "a_class_from_a_newer_daemon",

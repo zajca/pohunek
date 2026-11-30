@@ -6,4 +6,5 @@
 export type SessionSearchSkipReason =
   | "search_unsupported"
   | "runtime_changed"
-  | "scan_failed";
+  | "scan_failed"
+  | "deadline_truncated";

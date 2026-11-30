@@ -2433,16 +2433,45 @@ pub struct SessionSearchHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "SessionSearchSkipReason.ts"))]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", remote = "Self")]
 pub enum SessionSearchSkipReason {
     /// The session's worker predates output search and does not serve it.
+    #[serde(rename = "search_unsupported")]
     SearchUnsupported,
     /// The session's runtime was replaced or ended while it was searched; its
     /// partial hits were dropped.
+    #[serde(rename = "runtime_changed")]
     RuntimeChanged,
     /// The session's worker refused or failed the scan; it is skipped so one
     /// broken runtime never fails a fleet-wide search.
+    #[serde(rename = "scan_failed")]
     ScanFailed,
+    /// The call's deadline had already passed when this session's scan would
+    /// have started; no scan was attempted.
+    #[serde(rename = "deadline_truncated")]
+    DeadlineTruncated,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(SessionSearchSkipReason);
+
+impl std::fmt::Display for SessionSearchSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::SearchUnsupported => "search_unsupported",
+            Self::RuntimeChanged => "runtime_changed",
+            Self::ScanFailed => "scan_failed",
+            Self::DeadlineTruncated => "deadline_truncated",
+            Self::Unknown => "unknown",
+        };
+        f.write_str(s)
+    }
 }
 
 /// One target session a `session.search` could not report hits for.
