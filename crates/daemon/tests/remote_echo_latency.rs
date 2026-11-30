@@ -22,10 +22,11 @@
 //! cargo nextest run --release -p pohunek-daemon --test remote_echo_latency --run-ignored only --no-capture
 //! ```
 //!
-//! Each timed keystroke is a per-sample marker pair (see [`marker`]): its echo
-//! must arrive before `ECHO_TIMEOUT` and at or above the `2 x LINK_DELAY`
-//! floor, so a stale match of an earlier sample's echo is rejected instead of
-//! under-reporting. The numbers are the result. Post them on issue #2537.
+//! Each timed keystroke is a marker pair of TAB bytes (see [`MARKER`]): its
+//! echo must arrive before `ECHO_TIMEOUT` and at or above the
+//! `2 x LINK_DELAY` floor, so a stale match of an earlier sample's echo is
+//! rejected instead of under-reporting. The numbers are the result. Post them
+//! on issue #2537.
 
 mod support;
 
@@ -84,32 +85,17 @@ const FLOOD_SAMPLES: u32 = 10;
 /// timed keystroke queues behind the same steady backlog.
 const FLOOD_WARMUP_BYTES: usize = 8 << 20;
 
-/// First byte of every keystroke marker: a TAB. The line discipline echoes
-/// TAB verbatim (`ECHOCTL` prints the other control bytes in caret notation),
-/// but the terminal never stores a tab cell — it only moves the cursor — so a
-/// repaint, which renders screen cells, never contains a raw TAB; neither do
-/// the prompt, the typed command line, any escape sequence, or the NUL flood
-/// of `/dev/zero`.
-const MARKER_TAB: u8 = 0x09;
-
-/// Second byte of the marker of sample `index`: cycles over the printable
-/// ASCII range so every sample of a scenario gets a distinct marker pair.
-/// Only the pair is matched and the TAB prefix occurs nowhere else, so the
-/// echo of an earlier sample still queued behind the flood can never match.
-fn marker_byte(index: u32) -> u8 {
-    const FIRST: u8 = b'!';
-    const LAST: u8 = 0x7E;
-    const PRINTABLE: u32 = (LAST - FIRST + 1) as u32;
-    FIRST + (index % PRINTABLE) as u8
-}
-
-/// The marker pair typed as the keystroke of sample `index`.
-fn marker(index: u32) -> [u8; 2] {
-    [MARKER_TAB, marker_byte(index)]
-}
-
-/// The warm-up marker: a TAB TAB pair, distinct from every sample marker.
-const WARMUP_MARKER: [u8; 2] = [MARKER_TAB, MARKER_TAB];
+/// The keystroke marker typed for every timed sample: two TAB bytes. The line
+/// discipline echoes TAB verbatim (`ECHOCTL` prints the other control bytes in
+/// caret notation), but the terminal never stores a tab cell — it only moves
+/// the cursor — so a repaint, which renders screen cells, never contains a raw
+/// TAB; neither do the prompt, the typed command line, any escape sequence, or
+/// the NUL flood of `/dev/zero`. The scanner consumes exactly one marker pair
+/// per sample and markers are typed one at a time, each awaited before the
+/// next is typed, so the next pair of TABs in the stream is always the echo of
+/// the marker just typed: an echo of an earlier sample still queued behind the
+/// flood can never match.
+const MARKER: [u8; 2] = [0x09, 0x09];
 
 /// Lowest latency a fresh keystroke-to-echo round trip can take: each proxy
 /// pump sleeps [`LINK_DELAY`] per chunk in each direction, so an echo that
@@ -355,32 +341,29 @@ async fn create_session(
 /// Sends one keystroke marker over the attach stream and returns the time
 /// until its echo arrives.
 ///
-/// The scanner checks every arrived chunk for the marker pair: the flood and
-/// the echo share the stream, so a chunk that is mostly flood can still carry
-/// the echo in its middle, and the pair can straddle a chunk boundary (the
-/// last byte of the previous chunk is carried over). A sample that arrives
-/// below the echo floor was a stale match and is rejected.
-async fn timed_keystroke(raw: &mut TcpStream, marker: [u8; 2]) -> Duration {
-    raw.write_all(&marker).await.expect("type the marker");
+/// The scanner counts the marker's two TAB bytes in order: the flood and the
+/// echo share the stream, so flood bytes can interleave between the two echo
+/// bytes (only the order is matched, never contiguity), and the pair can
+/// straddle chunk boundaries. A sample that arrives below the echo floor was
+/// a stale match and is rejected.
+async fn timed_keystroke(raw: &mut TcpStream) -> Duration {
+    raw.write_all(&MARKER).await.expect("type the marker");
     raw.flush().await.expect("flush the marker");
     let start = std::time::Instant::now();
-    let mut carried = None;
     tokio::time::timeout(ECHO_TIMEOUT, async {
+        let mut seen = 0_usize;
         let mut buffer = [0_u8; 8192];
         loop {
             let read = raw.read(&mut buffer).await.expect("attach read");
             assert_ne!(read, 0, "attach stream closed before the echo arrived");
-            let straddles = matches!(carried, Some(byte) if byte == marker[0])
-                && read > 0
-                && buffer[0] == marker[1];
-            if straddles
-                || buffer[..read]
-                    .windows(2)
-                    .any(|pair| pair == marker.as_slice())
-            {
-                return;
+            for &byte in &buffer[..read] {
+                if byte == MARKER[seen] {
+                    seen += 1;
+                    if seen == MARKER.len() {
+                        return;
+                    }
+                }
             }
-            carried = (read > 0).then(|| buffer[read - 1]);
         }
     })
     .await
@@ -458,11 +441,11 @@ async fn measure_scenario(name: &str, command: &str, samples: u32, warmup_bytes:
         received += read;
     }
     // One warm-up keystroke not counted: proves the echo path works.
-    let _ = timed_keystroke(&mut raw, WARMUP_MARKER).await;
+    let _ = timed_keystroke(&mut raw).await;
 
     let mut latencies = Vec::with_capacity(samples as usize);
     for index in 0..samples {
-        let latency = timed_keystroke(&mut raw, marker(index)).await;
+        let latency = timed_keystroke(&mut raw).await;
         eprintln!(
             "scenario={name} sample={index} latency_ms={}",
             latency.as_millis()
