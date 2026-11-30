@@ -36,6 +36,21 @@ pub const LOCAL_HOST: &str = "local";
 /// Response deadline of an ordinary request when the caller sets none.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default total deadline of one read-only request when the caller sets none.
+///
+/// A read (listing, inspecting, a screen or detection snapshot) must answer
+/// quickly or fail; it never needs the budget a mutation or a wait does. A
+/// multi-page read applies it to each page. The value comes from the same
+/// constant as the `overlays.toml` default.
+pub const DEFAULT_READ_DEADLINE: Duration =
+    Duration::from_millis(crate::overlay_config::DEFAULT_READ_DEADLINE_MS);
+/// Default connect setup and remote resolution budget of one read-only call.
+///
+/// It matches the discovery probe timeout, so one read costs at most one health
+/// probe against a black-holed peer. The value comes from the same constant as
+/// the `overlays.toml` default.
+pub const DEFAULT_READ_CONNECT_TIMEOUT: Duration =
+    Duration::from_millis(crate::overlay_config::DEFAULT_READ_CONNECT_TIMEOUT_MS);
 /// A creation waits for bounded worker startup, the project's create hooks
 /// and, with initial input, the host's configured reader grace. In a native
 /// service, worker connection, initialization, and reader grace can each reach
@@ -334,6 +349,23 @@ impl Default for ClientOptions {
 }
 
 impl ClientOptions {
+    /// Transport settings of one read-only call.
+    ///
+    /// Both bounds come from the caller's configuration (`overlays.toml`):
+    /// `read_connect_timeout` bounds connection setup and remote resolution,
+    /// `read_deadline` bounds one response. `read_deadline` is also the
+    /// caller's total budget for the call, so a caller that measures the whole
+    /// operation uses it as the outer bound too.
+    #[must_use]
+    pub fn read(read_connect_timeout: Duration, read_deadline: Duration) -> Self {
+        Self {
+            request_timeout: read_deadline,
+            connect_timeout: read_connect_timeout,
+            origin_source: OriginSource::default(),
+            request_timeout_explicit: true,
+        }
+    }
+
     /// Return options with a custom per-request response timeout.
     #[must_use]
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
@@ -594,11 +626,41 @@ impl Client {
         options.origin_source.resolve()?;
         match resolved {
             ResolvedHost::Local => Self::connect_local_with_options(socket_path, options).await,
+            ResolvedHost::Remote { .. } => {
+                let registry = crate::default_overlay_registry()?;
+                Self::connect_resolved_with_registry_and_options(
+                    resolved,
+                    socket_path,
+                    registry,
+                    options,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Connect to a host resolved once by [`resolve_host_target`], through an
+    /// explicit overlay registry.
+    ///
+    /// A caller that resolves several hosts in one invocation passes the same
+    /// registry, so the provider is read once for all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed registry, provider, connection, and protocol errors.
+    pub async fn connect_resolved_with_registry_and_options(
+        resolved: &ResolvedHost,
+        socket_path: impl AsRef<Path>,
+        registry: OverlayRegistry,
+        options: ClientOptions,
+    ) -> Result<Self, ClientError> {
+        options.origin_source.resolve()?;
+        match resolved {
+            ResolvedHost::Local => Self::connect_local_with_options(socket_path, options).await,
             ResolvedHost::Remote {
                 pinned_route,
                 display,
             } => {
-                let registry = crate::default_overlay_registry()?;
                 let (overlay, addr, expected_host_id) =
                     resolve_remote_addr(pinned_route.clone(), options.connect_timeout, registry)
                         .await

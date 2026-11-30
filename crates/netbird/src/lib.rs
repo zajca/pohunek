@@ -33,10 +33,13 @@ pub use bind::{validate_netbird_bind_addr, BindAddrError};
 pub use host::resolve_host;
 pub use static_peers::{StaticPeer, StaticPeers};
 pub use status::{
-    parse_status, run_status, run_status_async, run_status_with_program, NetbirdError,
-    NetbirdStatus, Peer,
+    parse_status, run_status, run_status_async, run_status_async_direct, run_status_with_program,
+    NetbirdError, NetbirdStatus, Peer,
 };
-pub use transport::{NetbirdTransport, NETBIRD_OVERLAY_ID};
+pub use transport::{
+    Clock, MonotonicClock, NetbirdTransport, PeerStatePolicy, SharedStatus,
+    DEFAULT_CONNECTING_STALE, NETBIRD_OVERLAY_ID,
+};
 
 /// True when `ip` is an IPv4 address inside the `NetBird` CGNAT range
 /// `100.64.0.0/10` (RFC 6598).

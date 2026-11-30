@@ -40,6 +40,32 @@ impl Peer {
     }
 }
 
+/// One peer entry of a fake `netbird status --json` document with an explicit
+/// state and last status update.
+pub(crate) fn peer_entry(peer: &Peer, state: &str, last_status_update: Option<&str>) -> Value {
+    let mut entry = json!({ "netbirdIp": peer.ip, "status": state });
+    if let Some(fqdn) = peer.fqdn {
+        entry["fqdn"] = json!(fqdn);
+    }
+    if let Some(key) = peer.key {
+        entry["publicKey"] = json!(key);
+    }
+    if let Some(last) = last_status_update {
+        entry["lastStatusUpdate"] = json!(last);
+    }
+    entry
+}
+
+/// The `status --json` document of a machine named `own` holding `entries`.
+pub(crate) fn status_from_entries(own: Option<(&str, &str)>, entries: &[Value]) -> String {
+    let mut document = json!({ "peers": { "details": entries } });
+    if let Some((fqdn, ip)) = own {
+        document["fqdn"] = json!(fqdn);
+        document["netbirdIp"] = json!(ip);
+    }
+    document.to_string()
+}
+
 /// The `status --json` document of a machine named `own` with `peers`.
 pub(crate) fn status(own: Option<(&str, &str)>, peers: &[Peer]) -> String {
     let details: Vec<Value> = peers
@@ -148,6 +174,90 @@ pub(crate) fn serve_health() -> u16 {
                     line.clear();
                 }
             });
+        }
+    });
+    port
+}
+
+/// Installs a fake `netbird` that counts its runs, records the command name of
+/// its parent, and prints `status`.
+///
+/// A run is one line in `count`; the parent is one line in `parent`, which a
+/// Linux scenario reads to tell a direct spawn (`pohunek`) from a shell wrapper
+/// (`sh`). Returns the `PATH` value to run the CLI with.
+pub(crate) fn install_counting(
+    bin: &Path,
+    status: &str,
+    count: &Path,
+    parent: &Path,
+) -> std::ffi::OsString {
+    fs::create_dir_all(bin).expect("create fixture bin");
+    let netbird = bin.join("netbird");
+    let script = format!(
+        "#!/bin/sh\nprintf 'run\\n' >> '{count}'\ncat /proc/$PPID/comm >> '{parent}' 2>/dev/null || true\ncat <<'POHUNEK_EOF'\n{status}\nPOHUNEK_EOF\n",
+        count = count.display(),
+        parent = parent.display(),
+    );
+    pohunek_test_support::fs::write_file(&netbird, script).expect("write fake netbird");
+    fs::set_permissions(&netbird, fs::Permissions::from_mode(0o700))
+        .expect("make fake netbird executable");
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![PathBuf::from(bin)];
+    paths.extend(std::env::split_paths(&inherited_path));
+    std::env::join_paths(paths).expect("join PATH")
+}
+
+/// Installs a fake `netbird` that counts its runs and then hangs far beyond a
+/// read budget before it prints anything.
+///
+/// The deadline can therefore only be met by a timeout, never by the provider
+/// answering quickly on a slow machine.
+pub(crate) fn install_wedged(bin: &Path, count: &Path) -> std::ffi::OsString {
+    fs::create_dir_all(bin).expect("create fixture bin");
+    let netbird = bin.join("netbird");
+    let script = format!(
+        "#!/bin/sh\nprintf 'run\\n' >> '{count}'\nsleep 5\nprintf '{{}}'\n",
+        count = count.display(),
+    );
+    pohunek_test_support::fs::write_file(&netbird, script).expect("write wedged netbird");
+    fs::set_permissions(&netbird, fs::Permissions::from_mode(0o700))
+        .expect("make wedged netbird executable");
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![PathBuf::from(bin)];
+    paths.extend(std::env::split_paths(&inherited_path));
+    std::env::join_paths(paths).expect("join PATH")
+}
+
+/// The number of times a [`install_counting`] fake `netbird` ran.
+pub(crate) fn run_count(count: &Path) -> usize {
+    fs::read_to_string(count)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// The command names a [`install_counting`] fake `netbird` recorded as parents.
+pub(crate) fn parent_names(parent: &Path) -> Vec<String> {
+    fs::read_to_string(parent)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// A loopback daemon that accepts every connection and never answers it.
+pub(crate) fn serve_black_hole() -> u16 {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("bind the black-hole fixture");
+    let port = listener.local_addr().expect("fixture address").port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => held.push(stream),
+                Err(_) => return,
+            }
         }
     });
     port

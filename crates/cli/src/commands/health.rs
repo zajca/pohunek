@@ -22,7 +22,7 @@ pub(crate) async fn fetch(
     host: &str,
     paths: &Paths,
 ) -> Result<protocol::DaemonHealthResult, CliError> {
-    let mut client = Client::connect(host, paths).await?;
+    let mut client = Client::connect_read(host, paths).await?;
     client.call::<method::DaemonHealth>(()).await
 }
 

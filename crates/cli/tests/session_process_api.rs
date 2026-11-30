@@ -39,6 +39,35 @@ const SESSION_ID: &str = "s-fixture-1";
 const SESSION_NAME: &str = "fixture-session";
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_millis(300);
 
+/// The read connect budget the gate-held scenarios configure. The fixture
+/// provider answers only when the test releases it, so a cut is this budget
+/// expiring and never a host too slow to answer inside it.
+// timing-allowed: #2626 the gate-held provider never answers, so the cut is the budget, not a slow host.
+const READ_CONNECT_BUDGET: Duration = Duration::from_millis(100);
+
+/// The per-request read deadline paired with [`READ_CONNECT_BUDGET`]. No
+/// gate-held scenario reaches it; it only has to stay at or above the connect
+/// budget for the configuration to be valid.
+// timing-allowed: #2626 no gate-held scenario reaches this deadline, so no host speed is compared with it.
+const READ_REQUEST_BUDGET: Duration = Duration::from_millis(300);
+
+/// The read connect budget that ships, for the scenario whose provider has to
+/// answer: the host only accepts a loopback connection inside it.
+#[cfg(target_os = "linux")]
+// timing-allowed: #2626 the peer is a fixture black hole, so the lookup ends at the deadline, not a host speed.
+const SHIPPED_READ_CONNECT_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The read deadline that ships, paired with [`SHIPPED_READ_CONNECT_BUDGET`]. It
+/// stays below the client's 5 s default so the two resolve paths remain
+/// distinguishable in the error.
+#[cfg(target_os = "linux")]
+// timing-allowed: #2626 the peer is a fixture black hole, so the lookup ends at the deadline, not a host speed.
+const SHIPPED_READ_REQUEST_BUDGET: Duration = Duration::from_millis(3000);
+
+/// The overlay name and address the fixture provider reports as this machine.
+const LOCAL_OVERLAY_FQDN: &str = "pohunek-self.netbird.test";
+const LOCAL_OVERLAY_ADDRESS: &str = "100.64.0.9";
+
 #[derive(Debug, Clone, Copy)]
 enum Scenario {
     Success,
@@ -1205,6 +1234,330 @@ fn assert_json_success(output: &Output) -> Value {
     );
     assert!(document.get("err").is_none());
     document["ok"].clone()
+}
+
+/// The provider status a read-budget scenario reports: this machine's own
+/// overlay identity and no peers, so the host it names resolves as `local`.
+fn self_status() -> String {
+    json!({
+        "netbirdIp": LOCAL_OVERLAY_ADDRESS,
+        "fqdn": LOCAL_OVERLAY_FQDN,
+        "peers": {"details": []}
+    })
+    .to_string()
+}
+
+/// Writes `overlays.toml` under the fixture config home, owner-private.
+fn write_overlay_config(home: &TestHome, contents: &str) {
+    let dir = home.env.config_home().join("pohunek");
+    fs::create_dir_all(&dir).expect("create the overlay configuration directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .expect("make the configuration directory owner-private");
+    let path = dir.join("overlays.toml");
+    fs::write(&path, contents).expect("write overlays.toml");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .expect("make overlays.toml owner-private");
+}
+
+/// The `overlays.toml` a gate-held scenario uses: a short read budget and the
+/// default provider.
+fn read_budget_config() -> String {
+    read_config(READ_CONNECT_BUDGET, READ_REQUEST_BUDGET)
+}
+
+/// The `overlays.toml` the black-hole scenario uses: the budgets that ship.
+#[cfg(target_os = "linux")]
+fn shipped_read_budget_config() -> String {
+    read_config(SHIPPED_READ_CONNECT_BUDGET, SHIPPED_READ_REQUEST_BUDGET)
+}
+
+/// The `overlays.toml` with the given read budgets.
+fn read_config(connect: Duration, deadline: Duration) -> String {
+    format!(
+        "providers = [\"netbird\"]\nread_connect_timeout_ms = {}\nread_deadline_ms = {}\n",
+        connect.as_millis(),
+        deadline.as_millis(),
+    )
+}
+
+/// A fake `netbird` the test gates: every run records itself, then blocks on a
+/// FIFO until the test releases one line.
+///
+/// A scenario that never releases holds the provider forever, so only the
+/// caller's own budget can end the lookup, and a scenario that releases proves
+/// the held command was waiting on the provider rather than on a clock. The gate
+/// is a FIFO, so no polling interval and no provider delay enters the scenario.
+struct GatedProvider {
+    /// `PATH` value the CLI runs with: the fixture directory first, so the fake
+    /// provider wins over any installed one.
+    path: std::ffi::OsString,
+    /// The FIFO a held run reads one line from.
+    gate: PathBuf,
+    /// One line per started run, released or not.
+    runs: PathBuf,
+}
+
+impl GatedProvider {
+    fn install(root: &Path, status: &str) -> Self {
+        let bin = root.join("netbird-bin");
+        fs::create_dir_all(&bin).expect("create the provider bin");
+        let runs = root.join("netbird-runs");
+        let gate = root.join("netbird-gate");
+        let made = Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo the provider gate");
+        let script = format!(
+            "#!/bin/sh\nprintf 'run\\n' >> '{runs}'\n\
+             IFS= read -r released < '{gate}'\n\
+             cat <<'POHUNEK_EOF'\n{status}\nPOHUNEK_EOF\n",
+            runs = runs.display(),
+            gate = gate.display(),
+        );
+        pohunek_test_support::fs::write_executable(bin.join("netbird"), script)
+            .expect("write the gated provider");
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin];
+        paths.extend(std::env::split_paths(&inherited));
+        Self {
+            path: std::env::join_paths(paths).expect("join the provider PATH"),
+            gate,
+            runs,
+        }
+    }
+
+    /// How many runs the provider started, released or not.
+    fn runs(&self) -> usize {
+        fs::read_to_string(&self.runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// Waits until the provider has started `runs` runs, so a release cannot be
+    /// consumed by a run an earlier command left behind.
+    fn wait_for_runs(&self, runs: usize) {
+        pohunek_test_support::wait::poll_until("the gated provider to start", || {
+            (self.runs() >= runs).then_some(())
+        });
+    }
+
+    /// Releases one held run, bounded: the reader is awaited with the repo's
+    /// hang guard instead of blocking in `open`, so a lookup that ended before
+    /// its run reached the gate fails the test rather than hanging it.
+    fn release(&self) {
+        let mut gate =
+            pohunek_test_support::wait::poll_until("a held provider run to read the gate", || {
+                match self.try_open_gate(libc::O_WRONLY | libc::O_NONBLOCK) {
+                    Ok(gate) => Some(gate),
+                    // `ENXIO` is the FIFO saying that no run reads it yet.
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => None,
+                    Err(error) => panic!("open the provider gate: {error}"),
+                }
+            });
+        gate.write_all(b"release\n")
+            .expect("write the provider gate");
+    }
+
+    /// Opens the gate without blocking on a peer. A FIFO opens at once when the
+    /// runner is already there and fails with `ENXIO` when it is not.
+    fn try_open_gate(&self, flags: libc::c_int) -> std::io::Result<fs::File> {
+        let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+            self.gate.as_os_str(),
+        ))
+        .expect("the gate path has no interior NUL");
+        // SAFETY: `path` is a NUL-terminated C string that outlives the call, and
+        // `flags` carries no `O_CREAT`, so no mode argument is read.
+        let descriptor = unsafe { libc::open(path.as_ptr(), flags) };
+        if descriptor < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor comes from `open` above and this function owns
+        // it from here on.
+        Ok(unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(descriptor) })
+    }
+}
+
+/// More than any scenario leaves blocked on the gate, and far inside the FIFO
+/// buffer, so the lines of a [`Drop`] release never fill it.
+const DROP_RELEASE_LINES: usize = 16;
+
+impl Drop for GatedProvider {
+    /// Releases whatever a panicking scenario left blocked on the gate.
+    ///
+    /// A run whose command was killed mid-lookup can still be blocked in `open`,
+    /// and the CLI's group kill does not reach a provider that
+    /// `run_bounded_direct` leaves unsupervised. Opening the FIFO read-write
+    /// never blocks and makes this process a reader, so the releases below reach
+    /// those runs, and no provider outlives the test.
+    fn drop(&mut self) {
+        let Ok(mut gate) = self.try_open_gate(libc::O_RDWR | libc::O_NONBLOCK) else {
+            return;
+        };
+        let _ = gate.write_all(&b"release\n".repeat(DROP_RELEASE_LINES));
+    }
+}
+
+/// A mutation is never cut at the read connect budget: only a single-shot read
+/// spends it, and every other command resolves under the client defaults.
+///
+/// The read runs first and is never released, so only its own budget can end
+/// its lookup. The mutation then starts and is released, so its lookup outlives
+/// the read budget and still reaches the daemon.
+///
+/// The read's run may be killed before it records itself, which the budget does
+/// not wait for: the mutation is released on the run after whatever the read
+/// left behind, never on a fixed count.
+#[test]
+fn a_mutation_is_not_cut_at_the_read_connect_budget() {
+    let home = TestHome::new();
+    write_overlay_config(&home, &read_budget_config());
+    let provider = GatedProvider::install(&home.root, &self_status());
+    let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
+    let target = format!("{LOCAL_OVERLAY_FQDN}/{SESSION_ID}");
+
+    let read = home
+        .command()
+        .env("PATH", &provider.path)
+        .args(["session", "inspect", &target, "--json"])
+        .output()
+        .expect("run the read");
+    assert_json_error(&read, "netbird_state_unavailable");
+    let read_runs = provider.runs();
+    assert!(
+        read_runs <= 1,
+        "a read the budget cut leaves at most one run: {read_runs}"
+    );
+
+    let mut command = home.command();
+    command
+        .env("PATH", &provider.path)
+        .args(["session", "input", &target, "typed", "--json"]);
+    let mutation = SpawnedCli::spawn(&mut command);
+    provider.wait_for_runs(read_runs + 1);
+    provider.release();
+    let mutation = mutation.finish("session input after the read budget");
+    assert_json_success(&mutation);
+
+    let requests = fixture.finish();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method() == protocol::method::SESSION_INPUT),
+        "the mutation reached the daemon"
+    );
+}
+
+/// A read of a port-qualified host skips the name check and resolves through the
+/// client's read budget, which reports the held provider as its typed error
+/// instead of a daemon response timeout.
+#[test]
+fn a_port_qualified_read_reports_the_wedged_provider() {
+    let home = TestHome::new();
+    write_overlay_config(&home, &read_budget_config());
+    let provider = GatedProvider::install(&home.root, &self_status());
+    let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
+
+    let target = format!("{LOCAL_OVERLAY_FQDN}@18722/{SESSION_ID}");
+    let output = home
+        .command()
+        .env("PATH", &provider.path)
+        .args(["session", "inspect", &target, "--json"])
+        .output()
+        .expect("run the port-qualified read");
+    assert_json_error(&output, "netbird_state_unavailable");
+    assert!(
+        provider.runs() <= 1,
+        "a read the gate held leaves at most one run"
+    );
+    assert!(
+        fixture.finish().is_empty(),
+        "the read never reached the daemon"
+    );
+}
+
+/// A read resolves its target on the read budget too: the name lookup before the
+/// read must not fall back to the 5 s client defaults.
+///
+/// The peer is a fixture-held black hole: it accepts the connection and never
+/// answers, so the id-filtered lookup can only end at the configured read
+/// deadline, which the typed error names. The scenario runs on the budgets that
+/// ship, so the provider and the loopback connect never race a tight budget; the
+/// deadline stays below the 5 s client default, so the two paths stay apart.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_read_resolves_its_target_on_the_read_budget() {
+    let home = TestHome::new();
+    write_overlay_config(&home, &shipped_read_budget_config());
+    let peer_address = "100.64.0.42";
+    let bin = home.root.join("netbird-bin");
+    fs::create_dir_all(&bin).expect("create the provider bin");
+    pohunek_test_support::fs::write_executable(
+        bin.join("netbird"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \
+             '{{\"peers\":{{\"details\":[{{\"fqdn\":\"fixture-remote.netbird.test\",             \"netbirdIp\":\"{peer_address}\",\"publicKey\":\"a/real+netbird@key==\",             \"status\":\"Connected\"}}]}}}}'\n"
+        ),
+    )
+    .expect("write fake netbird");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&inherited));
+    let path = std::env::join_paths(paths).expect("join the provider PATH");
+    let (connect_redirect, _capture) = connect_redirect::build(&home.root);
+    let black_hole = pin_overlay::serve_black_hole();
+
+    let output = home
+        .command()
+        .env("PATH", &path)
+        .env("LD_PRELOAD", &connect_redirect)
+        .env("POHUNEK_TEST_CONNECT_REDIRECT_PORT", black_hole.to_string())
+        .args(["session", "inspect", "fixture-remote/s-remote-1", "--json"])
+        .output()
+        .expect("run the remote read");
+    let document = assert_json_error(&output, "request_timeout");
+    let message = document["err"]["msg"].as_str().expect("error message");
+    // The error renders the timeout with `Duration`'s debug form, so the shipped
+    // 3000 ms deadline reads as `3s`: below the client default's `5s` that the
+    // old resolve path reported, which is what tells the two apart.
+    let expected = format!("timed out after {SHIPPED_READ_REQUEST_BUDGET:?}");
+    assert!(
+        message.contains(&expected),
+        "the read deadline bounds the target lookup: {message}"
+    );
+}
+
+/// A local read and a local mutation never read `overlays.toml`, so an invalid
+/// file cannot break them and they keep the client defaults.
+#[test]
+fn local_reads_and_mutations_ignore_an_invalid_overlay_configuration() {
+    let home = TestHome::new();
+    write_overlay_config(&home, "providers = [\n");
+    let fixture = FixtureDaemon::start(&home.socket(), Scenario::Success);
+
+    let target = format!("local/{SESSION_ID}");
+    let read = home
+        .command()
+        .args(["session", "inspect", &target, "--json"])
+        .output()
+        .expect("run the local read");
+    assert_json_success(&read);
+
+    let mutation = home
+        .command()
+        .args(["session", "input", SESSION_ID, "typed", "--json"])
+        .output()
+        .expect("run the local mutation");
+    assert_json_success(&mutation);
+
+    let requests = fixture.finish();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method() == protocol::method::SESSION_INPUT),
+        "the local mutation reached the daemon"
+    );
 }
 
 fn assert_json_error(output: &Output, expected_code: &str) -> Value {
@@ -3087,10 +3440,16 @@ fn run_pinned(
     let fixture_port = tcp_fixture.address.port().to_string();
     let (connect_redirect, connect_capture) = connect_redirect::build(&home.root);
     let bin = home.root.join("bin");
-    if after == PIN_STALL {
+    if after == PIN_STALL || before == PIN_STALL {
         write_status_deadline(&home);
     }
-    let path = if after == PIN_STALL {
+    if before == PIN_STALL {
+        // The fake stalls once the capture is non-empty; seeding it makes the
+        // first provider read of the invocation the stalled one.
+        std::fs::write(&connect_capture, format!("{PIN_FIRST_IP}:18722\n"))
+            .expect("seed the connect capture");
+    }
+    let path = if after == PIN_STALL || before == PIN_STALL {
         pin_overlay::install_stalling(&bin, &connect_capture, before, PIN_STALL_SECONDS)
     } else {
         pin_overlay::install(&bin, &connect_capture, before, after)
@@ -3187,7 +3546,12 @@ fn session_output_and_wait_stay_on_the_peer_the_name_first_selected() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_pinned_peer_that_changes_address_is_followed_by_identity() {
+fn a_pinned_peer_that_changes_address_keeps_the_shared_snapshot() {
+    // One invocation reads the provider status once and reuses it, so a peer
+    // that moves or is renamed in the provider mid-invocation is still reached
+    // at the address of the snapshot the invocation started with. The pin still
+    // keeps the connection on the peer the name first selected: a table where
+    // `peer-a` belongs to another peer never reaches that other peer.
     let moved = pin_overlay::status(
         None,
         &[
@@ -3198,29 +3562,30 @@ fn a_pinned_peer_that_changes_address_is_followed_by_identity() {
     for command in PINNED_SESSION_COMMANDS {
         let run = run_pinned("peer-a", command, &pin_before(), &moved, None);
         assert_json_success(&run.output);
-        assert_eq!(
-            run.dialed.first().map(String::as_str),
-            Some(PIN_FIRST_IP),
-            "{command:?}"
-        );
         assert!(
-            run.dialed.iter().skip(1).all(|ip| ip == PIN_MOVED_IP),
-            "{command:?}: the later connection follows the pinned peer to its new address: {:?}",
+            run.dialed.iter().all(|ip| ip == PIN_FIRST_IP),
+            "{command:?}: every connection uses the snapshot's address: {:?}",
             run.dialed
         );
         assert!(
-            !run.dialed.iter().any(|ip| ip == PIN_SECOND_IP),
-            "{command:?}"
+            !run.dialed
+                .iter()
+                .any(|ip| ip == PIN_MOVED_IP || ip == PIN_SECOND_IP),
+            "{command:?}: the connection never follows the changed table: {:?}",
+            run.dialed
         );
     }
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_pinned_peer_that_vanishes_fails_closed_under_the_typed_name() {
-    let vanished = pin_overlay::status(None, &[pin_second_peer("peer-a.netbird.test")]);
+fn a_pinned_peer_that_vanishes_between_invocations_fails_closed_under_the_typed_name() {
+    // Within one invocation the shared provider snapshot is the view; a peer
+    // that is gone by the next invocation fails on its typed name, never as a
+    // pinned selector or as another peer.
+    let vanished = pin_overlay::status(None, &[]);
     for command in PINNED_SESSION_COMMANDS {
-        let run = run_pinned("peer-a", command, &pin_before(), &vanished, None);
+        let run = run_pinned("peer-a", command, &vanished, &vanished, None);
         let document = assert_json_error(&run.output, "host_unknown");
         let message = document["err"]["msg"].as_str().expect("error message");
         assert!(message.contains("peer-a"), "{command:?}: {message}");
@@ -3326,15 +3691,20 @@ fn pinned_operations_of_the_machines_own_overlay_name_stay_on_the_local_daemon()
 fn a_stalled_lookup_of_a_pinned_peer_fails_under_the_typed_name() {
     // timing-allowed: #1565 the one-second status deadline expiring is the behaviour under test.
     for command in PINNED_SESSION_COMMANDS {
-        let run = run_pinned("peer-a", command, &pin_before(), PIN_STALL, None);
+        let run = run_pinned("peer-a", command, PIN_STALL, PIN_STALL, None);
         let document = assert_json_error(&run.output, "netbird_state_unavailable");
         let message = document["err"]["msg"].as_str().expect("error message");
         assert!(message.contains("netbird"), "{command:?}: {message}");
         assert!(!message.contains("peer~"), "{command:?}: {message}");
         assert!(
             run.dialed.iter().all(|ip| ip == PIN_FIRST_IP),
-            "{command:?}: {:?}",
+            "{command:?}: the seeded capture is the only dial: {:?}",
             run.dialed
+        );
+        assert!(
+            run.requests.is_empty(),
+            "{command:?}: a stalled lookup reaches no daemon: {:?}",
+            run.requests
         );
     }
 }

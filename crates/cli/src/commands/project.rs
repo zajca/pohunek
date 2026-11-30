@@ -180,7 +180,7 @@ pub(crate) async fn run_list(
     filters: &[ProjectListFilter],
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client = Client::connect(host, paths).await?;
+    let mut client = Client::connect_read(host, paths).await?;
     let projects = client
         .call::<method::ProjectList>(list_params(filters))
         .await?;

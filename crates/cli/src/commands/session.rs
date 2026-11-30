@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
+use futures::StreamExt as _;
 #[cfg(test)]
 use protocol::Request;
 use protocol::{
@@ -265,6 +266,22 @@ pub(crate) async fn resolve_target_pinned(
     target: &Target,
 ) -> Result<Target, CliError> {
     let client = Client::connect_pinned(host, paths).await?;
+    resolve_target_on(client, target).await
+}
+
+/// Resolve a target on the read connection, for a single-shot read.
+///
+/// The name lookup before the read is part of the read, so it runs on the read
+/// budget too: a read whose target resolves through the 5 s client defaults
+/// would end at those defaults instead of at the configured read deadline. A
+/// local route keeps [`Client::connect_pinned_read`]'s local fast path, so a
+/// broken `overlays.toml` still cannot break it.
+pub(crate) async fn resolve_target_pinned_read(
+    host: &PinnedHost,
+    paths: &Paths,
+    target: &Target,
+) -> Result<Target, CliError> {
+    let client = Client::connect_pinned_read(host, paths).await?;
     resolve_target_on(client, target).await
 }
 
@@ -990,25 +1007,196 @@ pub(crate) fn prompt_confirm(host: &str) -> Result<bool, CliError> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-/// Run `session list` against the daemon for `host`.
+/// Run `session list` against the daemon for `host`, or against every host.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] if the daemon is unreachable, the host cannot be
 /// resolved, the daemon rejects the request, or the payload does not match the
-/// session contract.
+/// session contract. With `all_hosts`, one unreachable host is an entry in the
+/// result, never a failure of the command.
 pub(crate) async fn run_list(
     host: &str,
     paths: &Paths,
     filters: &[ListFilter],
     output_mode: ListOutputMode,
+    all_hosts: bool,
 ) -> Result<(), CliError> {
-    let mut client = Client::connect(host, paths).await?;
-    let sessions = client.session_list(list_params(filters)).await?;
+    if all_hosts {
+        return run_list_all_hosts(paths, filters, output_mode).await;
+    }
+    let params = list_params(filters);
+    let mut client = Client::connect_read(host, paths).await?;
+    let sessions = client.session_list(params).await?;
 
     print!("{}", render_list_output(&sessions, filters, output_mode)?);
 
     Ok(())
+}
+
+/// One host of a `session list --all-hosts` response.
+#[derive(Debug, serde::Serialize)]
+struct AllHostsSessionEntry {
+    host_id: String,
+    transport_target: String,
+    ok: bool,
+    elapsed_ms: u64,
+    #[serde(flatten)]
+    outcome: AllHostsSessionOutcome,
+}
+
+/// What one host answered: its sessions, or the error it reported.
+///
+/// The two shapes cannot occur together, so they are one value with two
+/// variants instead of three independent optional fields.
+#[derive(Debug, serde::Serialize)]
+#[serde(untagged)]
+enum AllHostsSessionOutcome {
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
+    Failed {
+        error_code: String,
+        last_error: String,
+    },
+}
+
+/// The `ok` payload of `session list --all-hosts --json`.
+#[derive(Debug, serde::Serialize)]
+struct AllHostsSessions {
+    hosts: Vec<AllHostsSessionEntry>,
+}
+
+impl AllHostsSessionEntry {
+    fn success(
+        host_id: String,
+        transport_target: String,
+        sessions: Vec<SessionInfo>,
+        elapsed: Duration,
+    ) -> Self {
+        Self {
+            host_id,
+            transport_target,
+            ok: true,
+            elapsed_ms: elapsed_millis(elapsed),
+            outcome: AllHostsSessionOutcome::Sessions { sessions },
+        }
+    }
+
+    fn failure(
+        host_id: String,
+        transport_target: String,
+        error: &protocol::ProtocolError,
+        elapsed: Duration,
+    ) -> Self {
+        Self {
+            host_id,
+            transport_target,
+            ok: false,
+            elapsed_ms: elapsed_millis(elapsed),
+            outcome: AllHostsSessionOutcome::Failed {
+                error_code: error.code.clone(),
+                last_error: error.msg.clone(),
+            },
+        }
+    }
+}
+
+/// Milliseconds of `elapsed`, saturating instead of wrapping on a long run.
+fn elapsed_millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Query `local` and every discovered peer concurrently and report one entry
+/// per host.
+///
+/// Each host answers under the per-request read deadline of its own connection;
+/// one silent host never holds the others and never fails the command.
+async fn run_list_all_hosts(
+    paths: &Paths,
+    filters: &[ListFilter],
+    output_mode: ListOutputMode,
+) -> Result<(), CliError> {
+    let targets = crate::commands::host_fanout::resolve_targets(
+        paths,
+        crate::commands::host_fanout::FanOutMode::AllHostsIncludingUnreachable,
+    )
+    .await?;
+    let params = list_params(filters);
+    let entries = futures::stream::iter(targets.into_iter().map(|target| {
+        let params = params.clone();
+        let host_id = target.host_id;
+        let transport_target = target.transport_target;
+        async move {
+            let started = std::time::Instant::now();
+            let outcome = async {
+                let mut client = Client::connect_read(&transport_target, paths).await?;
+                client.session_list(params).await
+            }
+            .await;
+            let elapsed = started.elapsed();
+            match outcome {
+                Ok(sessions) => {
+                    AllHostsSessionEntry::success(host_id, transport_target, sessions, elapsed)
+                }
+                Err(error) => AllHostsSessionEntry::failure(
+                    host_id,
+                    transport_target,
+                    &crate::commands::host_fanout::error_details(error),
+                    elapsed,
+                ),
+            }
+        }
+    }))
+    .buffer_unordered(crate::commands::host_fanout::FAN_OUT_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    let mut entries = entries;
+    entries.sort_by(|left, right| left.host_id.cmp(&right.host_id));
+
+    if output_mode == ListOutputMode::Json {
+        print!(
+            "{}",
+            crate::commands::render_json(&AllHostsSessions { hosts: entries })?
+        );
+        return Ok(());
+    }
+    print!("{}", render_all_hosts_list(&entries, filters, output_mode)?);
+    Ok(())
+}
+
+/// Render every host of an all-hosts read for the human output modes.
+fn render_all_hosts_list(
+    entries: &[AllHostsSessionEntry],
+    filters: &[ListFilter],
+    output_mode: ListOutputMode,
+) -> Result<String, CliError> {
+    let mut rendered = String::new();
+    for entry in entries {
+        match &entry.outcome {
+            AllHostsSessionOutcome::Sessions { sessions } => {
+                let _ = writeln!(
+                    rendered,
+                    "host {} ({} sessions, {} ms)",
+                    entry.host_id,
+                    sessions.len(),
+                    entry.elapsed_ms
+                );
+                rendered.push_str(&render_list_output(sessions, filters, output_mode)?);
+            }
+            AllHostsSessionOutcome::Failed {
+                error_code,
+                last_error,
+            } => {
+                let _ = writeln!(
+                    rendered,
+                    "host {} ({} ms)\n  error: {error_code}: {last_error}",
+                    entry.host_id, entry.elapsed_ms
+                );
+            }
+        }
+    }
+    Ok(rendered)
 }
 
 /// Run `session inspect` against the daemon for `host`.
@@ -1024,7 +1212,7 @@ pub(crate) async fn run_inspect(
     target: &Target,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client = Client::connect_pinned(host, paths).await?;
+    let mut client = Client::connect_pinned_read(host, paths).await?;
     let info = client
         .call::<method::SessionInspect>(SessionId(target.session_id.clone()))
         .await?;
@@ -1283,7 +1471,7 @@ pub(crate) async fn run_screen(
     target: &Target,
     json: bool,
 ) -> Result<(), CliError> {
-    let client = Client::connect_pinned(host, paths).await?;
+    let client = Client::connect_pinned_read(host, paths).await?;
     let result = client
         .into_sdk()
         .session_screen(SessionScreenParams::new(SessionId(
@@ -1306,7 +1494,7 @@ pub(crate) async fn run_detection(
     target: &Target,
     json: bool,
 ) -> Result<(), CliError> {
-    let client = Client::connect_pinned(host, paths).await?;
+    let client = Client::connect_pinned_read(host, paths).await?;
     let result = client
         .into_sdk()
         .session_detection(SessionDetectionParams::new(SessionId(

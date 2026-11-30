@@ -19,13 +19,19 @@ pub use discovery::{
 };
 pub use error::ClientError;
 pub use local_socket::{local_socket_path, local_socket_path_for};
+/// One provider snapshot a caller shares across resolutions of one invocation.
+pub use netbird::{MonotonicClock, SharedStatus};
 pub use overlay::{
     ConfiguredTransport, ExternalIdentity, ExternalIdentityKind, HostTarget, LocalIdentity,
     OverlayDiagnostic, OverlayRegistry, RegistryError,
 };
 pub use overlay_config::{
-    default_overlay_registry, diagnose_overlays, overlay_registry_from, OverlayConfig,
-    DEFAULT_REMOTE_PORT, OVERLAY_CONFIG_FILE, REMOTE_PORT_ENV,
+    default_overlay_registry, default_read_connect_timeout, default_read_deadline,
+    diagnose_overlays, overlay_registry_from, OverlayConfig, DEFAULT_CONNECTING_STALE,
+    DEFAULT_READ_CONNECT_TIMEOUT_MS, DEFAULT_READ_DEADLINE_MS, DEFAULT_REMOTE_PORT,
+    MAX_CONNECTING_STALE_SECS, MAX_READ_CONNECT_TIMEOUT_MS, MAX_READ_DEADLINE_MS,
+    MIN_CONNECTING_STALE_SECS, MIN_READ_CONNECT_TIMEOUT_MS, MIN_READ_DEADLINE_MS,
+    OVERLAY_CONFIG_FILE, REMOTE_PORT_ENV,
 };
 pub use pohunek_paths::{PathEnv, PathError, Platform, UnsafeEndpointReason};
 pub use protocol;
@@ -37,8 +43,9 @@ pub use transport::{
     next_request_id, pinned_host_id, remote_host_with_port, resolve_host_peer_in,
     resolve_host_target, resolve_host_target_in, session_new_request_deadline, Client,
     ClientOptions, OriginSource, RawStream, ResolvedHost, ResolvedPeer, SubscribeOptions,
-    Subscription, DEFAULT_REQUEST_TIMEOUT, LIFECYCLE_STEP_BOUND_MS, LOCAL_HOST,
-    RESUME_SWEEP_PASSES, SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS,
-    SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS,
-    SESSION_SEARCH_RESPONSE_HEADROOM_MS, SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
+    Subscription, DEFAULT_READ_CONNECT_TIMEOUT, DEFAULT_READ_DEADLINE, DEFAULT_REQUEST_TIMEOUT,
+    LIFECYCLE_STEP_BOUND_MS, LOCAL_HOST, RESUME_SWEEP_PASSES, SESSION_NEW_REQUEST_BUDGET_MS,
+    SESSION_REMOVE_REQUEST_BUDGET_MS, SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
+    SESSION_RESUME_REQUEST_BUDGET_MS, SESSION_SEARCH_RESPONSE_HEADROOM_MS,
+    SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
 };

@@ -17,6 +17,7 @@ mod commands;
 mod completion;
 mod error;
 mod hermes_integration;
+mod overlays;
 mod paths;
 mod process;
 pub mod host_setup {
@@ -1325,6 +1326,12 @@ enum SessionAction {
             conflicts_with = "top_level"
         )]
         tree: bool,
+        /// Query `local` and every discovered peer in one process, each under
+        /// the configured read deadline. One JSON entry per host; a host that
+        /// does not answer carries its `error_code` instead of failing the
+        /// command. Conflicts with `--host`, `--tree` and `--quiet`.
+        #[arg(long = "all-hosts", conflicts_with = "tree", conflicts_with = "quiet")]
+        all_hosts: bool,
     },
 
     /// Inspect one session.
@@ -1704,9 +1711,38 @@ impl Commands {
         }
     }
 
+    /// Whether the active command is a single-shot read, the only command class
+    /// the read connect budget and the read deadline belong to.
+    ///
+    /// The own-overlay-name check runs before dispatch, so it spends the read
+    /// budget only for these commands; every other command that names a host
+    /// keeps the client defaults and is never cut at the read budget.
+    fn uses_read_budget(&self) -> bool {
+        match self {
+            Commands::Health { .. } | Commands::Status { .. } => true,
+            Commands::Session { action } => action.uses_read_budget(),
+            Commands::Host { action } => action.uses_read_budget(),
+            Commands::Notifications { action } => action.uses_read_budget(),
+            Commands::Project { action } => action.uses_read_budget(),
+            Commands::Attach { .. }
+            | Commands::Completions { .. }
+            | Commands::AgentSkill { .. }
+            | Commands::Doctor { .. }
+            | Commands::Daemon { .. }
+            | Commands::Service { .. }
+            | Commands::Plugin { .. }
+            | Commands::Subscribe { .. }
+            | Commands::Integration { .. }
+            | Commands::Setup { .. }
+            | Commands::Prompt { .. }
+            | Commands::Assistant { .. } => false,
+        }
+    }
+
     fn uses_all_hosts(&self) -> bool {
         match self {
             Commands::Notifications { action } => action.uses_all_hosts(),
+            Commands::Session { action } => action.uses_all_hosts(),
             Commands::Attach { .. }
             | Commands::Completions { .. }
             | Commands::AgentSkill { .. }
@@ -1723,7 +1759,6 @@ impl Commands {
             | Commands::Prompt { .. }
             | Commands::Project { .. }
             | Commands::Assistant { .. } => false,
-            Commands::Session { action } => action.uses_all_hosts(),
         }
     }
 }
@@ -1732,13 +1767,31 @@ impl SessionAction {
     /// Whether the command targets every reachable daemon instead of one.
     fn uses_all_hosts(&self) -> bool {
         match self {
-            SessionAction::Search { all_hosts, .. } => *all_hosts,
+            SessionAction::List { all_hosts, .. } | SessionAction::Search { all_hosts, .. } => {
+                *all_hosts
+            }
             _ => false,
         }
+    }
+
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(
+            self,
+            SessionAction::List { .. }
+                | SessionAction::Inspect { .. }
+                | SessionAction::Screen { .. }
+                | SessionAction::Detection { .. }
+        )
     }
 }
 
 impl ProjectAction {
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(self, ProjectAction::List { .. })
+    }
+
     fn wants_json(&self) -> bool {
         match self {
             ProjectAction::List { json, .. }
@@ -1774,6 +1827,17 @@ impl HostAction {
             HostAction::Governance { action } => action.wants_json(),
         }
     }
+
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(
+            self,
+            HostAction::Inspect { .. }
+                | HostAction::Governance {
+                    action: HostGovernanceAction::Inspect { .. },
+                }
+        )
+    }
 }
 
 impl HostGovernanceAction {
@@ -1798,6 +1862,11 @@ impl NotificationsAction {
             NotificationsAction::List { all_hosts, .. }
             | NotificationsAction::Watch { all_hosts, .. } => *all_hosts,
         }
+    }
+
+    /// Whether the command is a single-shot read.
+    fn uses_read_budget(&self) -> bool {
+        matches!(self, NotificationsAction::List { .. })
     }
 }
 
@@ -1896,8 +1965,16 @@ pub async fn run_cli() -> ExitCode {
     // `cli`, so a failure is rendered in the same mode a success would have been.
     let json = cli.command.wants_json();
     // Resolved before any host check, so this machine's own overlay name is
-    // `local` everywhere the command looks.
-    if let Err(err) = crate::target::prime_local_aliases(command_line_hosts(&cli)).await {
+    // `local` everywhere the command looks. Only a single-shot read spends the
+    // read budget here.
+    let name_budget = if cli.command.uses_read_budget() {
+        crate::target::NameCheckBudget::Read
+    } else {
+        crate::target::NameCheckBudget::Default
+    };
+    if let Err(err) =
+        crate::target::prime_local_aliases(command_line_hosts(&cli), name_budget).await
+    {
         error::render(&err, json);
         return ExitCode::FAILURE;
     }
@@ -2061,6 +2138,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     spawned_by,
                     top_level,
                     tree,
+                    all_hosts,
                 } => {
                     filters.extend(spawned_by.map(commands::session::ListFilter::SpawnedBy));
                     filters.extend(top_level.then_some(commands::session::ListFilter::TopLevel));
@@ -2082,13 +2160,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     } else {
                         commands::session::ListOutputMode::Human
                     };
-                    commands::session::run_list(&host, &paths, &filters, output_mode).await?;
+                    commands::session::run_list(&host, &paths, &filters, output_mode, all_hosts)
+                        .await?;
                 }
                 SessionAction::Inspect { target, json } => {
                     let host = effective_host(&global_host, Some(&target));
-                    let host = client::PinnedHost::resolve(&host).await?;
+                    let host = client::PinnedHost::resolve_read(&host, &paths).await?;
                     let target =
-                        commands::session::resolve_target_pinned(&host, &paths, &target).await?;
+                        commands::session::resolve_target_pinned_read(&host, &paths, &target)
+                            .await?;
                     commands::session::run_inspect(&host, &paths, &target, json).await?;
                 }
                 SessionAction::Stop { target, json } => {
@@ -2155,16 +2235,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 SessionAction::Screen { target, json } => {
                     let host = effective_host(&global_host, Some(&target));
-                    let host = client::PinnedHost::resolve(&host).await?;
+                    let host = client::PinnedHost::resolve_read(&host, &paths).await?;
                     let target =
-                        commands::session::resolve_target_pinned(&host, &paths, &target).await?;
+                        commands::session::resolve_target_pinned_read(&host, &paths, &target)
+                            .await?;
                     commands::session::run_screen(&host, &paths, &target, json).await?;
                 }
                 SessionAction::Detection { target, json } => {
                     let host = effective_host(&global_host, Some(&target));
-                    let host = client::PinnedHost::resolve(&host).await?;
+                    let host = client::PinnedHost::resolve_read(&host, &paths).await?;
                     let target =
-                        commands::session::resolve_target_pinned(&host, &paths, &target).await?;
+                        commands::session::resolve_target_pinned_read(&host, &paths, &target)
+                            .await?;
                     commands::session::run_detection(&host, &paths, &target, json).await?;
                 }
                 SessionAction::Read {

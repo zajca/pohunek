@@ -170,6 +170,68 @@ pub async fn run_bounded(
     }
 }
 
+/// Runs `program args` directly and collects its output within `deadline`.
+///
+/// Unlike [`run_bounded`], no shell supervises the command: the program is
+/// spawned as this process' child, so `ps` shows it directly under the caller.
+/// The command gets no stdin, its own process group, and capped output.
+///
+/// The deadline and drop paths kill that group exactly as [`run_bounded`]
+/// does. The one guarantee this form does not have is the supervisor's
+/// caller-death watchdog: when the caller dies abruptly (a signal it does not
+/// handle), nothing observes its liveness pipe, so a still-running child is
+/// left to end on its own. Callers that need that guarantee, such as a
+/// long-lived daemon, keep [`run_bounded`].
+///
+/// # Errors
+///
+/// [`BoundedError::Io`] when the command cannot run, and
+/// [`BoundedError::Expired`] when it, or a process in its group that keeps its
+/// output open, outlasts `deadline`.
+pub async fn run_bounded_direct(
+    program: &Path,
+    args: &[&str],
+    deadline: Duration,
+) -> Result<Output, BoundedError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(BoundedError::Io)?;
+    // Declared after `child` so it drops first, while the child is unreaped.
+    let mut guard = GroupGuard {
+        group: child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let collected = tokio::time::timeout(deadline, async {
+        let (stdout, stderr) = tokio::join!(read_capped(stdout), read_capped(stderr));
+        let status = child.wait().await?;
+        guard.disarm();
+        Ok::<_, io::Error>(Output {
+            status,
+            stdout: stdout?,
+            stderr: stderr?,
+        })
+    })
+    .await;
+    match collected {
+        Ok(output) => output.map_err(BoundedError::Io),
+        Err(_elapsed) => {
+            terminate(&mut child).await;
+            guard.disarm();
+            Err(BoundedError::Expired(deadline))
+        }
+    }
+}
+
 /// Kills the child's process group in [`KILL_PASSES`] passes and waits for the
 /// child, for at most [`REAP_GRACE`].
 ///

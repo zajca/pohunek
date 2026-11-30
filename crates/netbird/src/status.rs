@@ -16,7 +16,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use pohunek_platform::bounded_command::BoundedError;
 use pohunek_platform::shell_env::{
@@ -25,6 +25,8 @@ use pohunek_platform::shell_env::{
 };
 use serde::de::Deserializer;
 use serde::Deserialize;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
 use crate::{is_netbird_ip, parse_addr_strip_cidr};
@@ -125,6 +127,11 @@ pub struct Peer {
     /// `connectionType`; shape B spells it `connType`.
     #[serde(rename = "connectionType", alias = "connType")]
     pub connection_type: Option<String>,
+    /// When the provider last reported this peer's state. Shape A spells this
+    /// `lastStatusUpdate`; shape B spells it `lastSeen`. It bounds how long a
+    /// `Connecting` peer may stay that way before a caller fails fast.
+    #[serde(rename = "lastStatusUpdate", alias = "lastSeen")]
+    pub last_status_update: Option<String>,
 }
 
 impl Peer {
@@ -134,6 +141,14 @@ impl Peer {
         self.public_key.as_deref().filter(|value| !value.is_empty())
     }
 
+    /// The provider's connection state as it spells it, when reported.
+    #[must_use]
+    pub fn connection_status(&self) -> Option<&str> {
+        self.connection_status
+            .as_deref()
+            .filter(|value| !value.is_empty())
+    }
+
     /// True when this peer's connection status equals `"Connected"`
     /// (case-insensitive). Absent status is treated as not connected.
     #[must_use]
@@ -141,6 +156,16 @@ impl Peer {
         self.connection_status
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("Connected"))
+    }
+
+    /// When the provider last reported this peer's state, parsed from RFC 3339.
+    ///
+    /// A timestamp the provider does not report, or one this parser does not
+    /// understand, is `None`; callers must then keep today's behaviour instead
+    /// of guessing how long a state has lasted.
+    #[must_use]
+    pub fn last_status_update_time(&self) -> Option<SystemTime> {
+        self.last_status_update.as_deref().and_then(parse_timestamp)
     }
 
     /// The peer's `NetBird` IP, parsed and with any CIDR mask stripped.
@@ -337,7 +362,40 @@ pub fn run_status() -> Result<NetbirdStatus, NetbirdError> {
 /// Returns the same errors as [`run_status`], and
 /// [`NetbirdError::StateUnavailable`] when the command outlasts `deadline`.
 pub async fn run_status_async(deadline: Duration) -> Result<NetbirdStatus, NetbirdError> {
-    run_status_async_resolving(&LOOKUP_GATE, resolve_host_program, deadline).await
+    run_status_async_resolving(
+        &LOOKUP_GATE,
+        resolve_host_program,
+        deadline,
+        ProbeRunner::Supervised,
+    )
+    .await
+}
+
+/// Like [`run_status_async`], but the probe runs as a direct child.
+///
+/// The CLI's read paths use this so one invocation costs one probe without a
+/// shell in between. The deadline and drop paths still kill the probe's process
+/// group; only the shell supervisor's abrupt-caller-death watchdog is missing
+/// (see [`pohunek_platform::bounded_command::run_bounded_direct`]). Callers with
+/// an unbounded lifetime keep the supervised form.
+pub async fn run_status_async_direct(deadline: Duration) -> Result<NetbirdStatus, NetbirdError> {
+    run_status_async_resolving(
+        &LOOKUP_GATE,
+        resolve_host_program,
+        deadline,
+        ProbeRunner::Direct,
+    )
+    .await
+}
+
+/// How the status probe is spawned.
+#[derive(Copy, Clone)]
+pub(crate) enum ProbeRunner {
+    /// Through the `/bin/sh` supervisor, which outlives an abrupt caller death
+    /// and ends the probe then.
+    Supervised,
+    /// As a direct child of this process.
+    Direct,
 }
 
 /// Admits one lookup thread at a time.
@@ -358,6 +416,7 @@ async fn run_status_async_resolving<R>(
     gate: &'static Semaphore,
     resolve: R,
     deadline: Duration,
+    runner: ProbeRunner,
 ) -> Result<NetbirdStatus, NetbirdError>
 where
     R: FnOnce() -> Result<PathBuf, NetbirdError> + Send + 'static,
@@ -381,7 +440,7 @@ where
     let program = receiver.await.map_err(|_closed| {
         NetbirdError::StateUnavailable("the netbird lookup ended without a result".to_owned())
     })??;
-    run_status_async_at(&program, deadline).await
+    run_status_async_at(&program, deadline, runner).await
 }
 
 /// Resolves the `netbird` CLI for this host's environment.
@@ -437,17 +496,36 @@ fn refused_detail(error: &ExecutableError) -> Option<String> {
 async fn run_status_async_at(
     program: &Path,
     deadline: Duration,
+    runner: ProbeRunner,
 ) -> Result<NetbirdStatus, NetbirdError> {
-    let output =
-        pohunek_platform::bounded_command::run_bounded(program, &NETBIRD_STATUS_ARGS, deadline)
+    let bounded = match runner {
+        ProbeRunner::Supervised => {
+            pohunek_platform::bounded_command::run_bounded(program, &NETBIRD_STATUS_ARGS, deadline)
+                .await
+        }
+        ProbeRunner::Direct => {
+            pohunek_platform::bounded_command::run_bounded_direct(
+                program,
+                &NETBIRD_STATUS_ARGS,
+                deadline,
+            )
             .await
-            .map_err(|err| match err {
-                BoundedError::Io(err) => command_error(program, &err),
-                BoundedError::Expired(deadline) => NetbirdError::StateUnavailable(format!(
-                    "`netbird status` did not answer within {deadline:?}"
-                )),
-            })?;
+        }
+    };
+    let output = bounded.map_err(|err| match err {
+        BoundedError::Io(err) => command_error(program, &err),
+        BoundedError::Expired(deadline) => NetbirdError::StateUnavailable(format!(
+            "`netbird status` did not answer within {deadline:?}"
+        )),
+    })?;
     status_from_output(&output)
+}
+
+/// Parse an RFC 3339 timestamp as `NetBird` reports it.
+fn parse_timestamp(value: &str) -> Option<SystemTime> {
+    let parsed = OffsetDateTime::parse(value.trim(), &Rfc3339).ok()?;
+    let seconds = u64::try_from(parsed.unix_timestamp()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, parsed.nanosecond()))
 }
 
 /// Like [`run_status`] but with an explicit program name.
@@ -559,6 +637,7 @@ mod tests {
                 },
                 // timing-allowed: #2629 the test-local DEADLINE arms the timer; DEFAULT_STATUS_DEADLINE is only an argument the early Err return never lets the callee reach.
                 overlay::DEFAULT_STATUS_DEADLINE,
+                ProbeRunner::Supervised,
             );
             tokio::time::timeout(DEADLINE, status).await
         });
@@ -572,6 +651,7 @@ mod tests {
                     || Err(NetbirdError::CliMissing { refused: None }),
                     // timing-allowed: #2629 the test-local DEADLINE arms the queued timer; DEFAULT_STATUS_DEADLINE is only an argument the early Err return never lets the callee reach.
                     overlay::DEFAULT_STATUS_DEADLINE,
+                    ProbeRunner::Supervised,
                 ),
             )
             .await

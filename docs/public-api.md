@@ -5077,6 +5077,28 @@ printf '%s' 'Redacted input.' | pohunek session input s-42 --stdin --json
 The resulting stdout remains exactly one JSON envelope. The input bytes do not
 appear in that envelope, diagnostics, or structured logs.
 
+`session list --all-hosts` queries `local` and every discovered peer in one
+process, each host under the read deadline. Every host that discovery gives an
+address and identity, reachable or not, becomes an entry; one unreachable host
+never fails the command. `--json` keeps the normal envelope and puts the entries
+in `ok.hosts`, one per host:
+
+```json
+{
+  "host_id": "netbird:peer~<identity>",
+  "transport_target": "netbird:peer~<identity>@18722",
+  "ok": false,
+  "elapsed_ms": 1002,
+  "error_code": "request_timeout",
+  "last_error": "timed out after 1s waiting for a daemon response"
+}
+```
+
+A host that answered carries `sessions` (the same array a single-host `session
+list --json` returns) instead of `error_code`/`last_error`; every entry carries
+`elapsed_ms`. Human output prints one section per host, or the host's error
+line. `--all-hosts` conflicts with `--host`, `--tree` and `--quiet` (exit 2).
+
 ### Assistant request and creation outcome
 
 `pohunek assistant` takes its free-form request either as positional words or
@@ -5509,7 +5531,32 @@ Public exports:
   `connect_raw_tcp_addr*`). Its `transport/host_unreachable` mapping names the
   overlay, the address and the port in `msg` and, when the overlay is known,
   hints in `recover` that the remote host's `overlays.toml` must list that
-  overlay.
+  overlay. The same code is raised before dialing when the provider reports the
+  peer as `Disconnected`, or as `Connecting` for longer than
+  `connecting_stale_secs`: the `msg` then names the observed state
+  (`OverlayError::PeerNotConnected`), and `host.resolve` can return it too.
+- `ClientOptions::read(read_connect_timeout, read_deadline)`: the settings of
+  one single-shot read-only call. `read_connect_timeout` bounds connection
+  setup and remote resolution and `read_deadline` bounds each daemon request
+  (a paged read spends it per page, never as one total for the command).
+  `DEFAULT_READ_CONNECT_TIMEOUT` (1500 ms) and `DEFAULT_READ_DEADLINE`
+  (3000 ms) are their defaults and derive from the same constants as the
+  `overlays.toml` defaults; the CLI takes both from `overlays.toml`. Waiting
+  and streaming calls keep the options below.
+- `ClientError::overlay_state_budget(registry, budget)`: the typed failure of
+  a read whose provider lookup outlasted the read connect budget. Every
+  configured provider is named, so one provider reports its own
+  `<provider>_state_unavailable` code (`discovery` class) and several aggregate
+  as `overlay_discovery_failed`; the detail names the budget, so a wedged
+  overlay CLI is never reported as a daemon response timeout.
+- `OverlayConfig::registry_sharing(shared)`: the same registry with one provider
+  snapshot shared across resolutions (the CLI's one read per invocation). Only
+  the CLI uses it; `registry()` and `registry_without_static_peers()` observe
+  every provider read, which is what the daemon needs.
+- `SharedStatus::with_clock(max_age, clock)` and the `MonotonicClock` type: the
+  snapshot's refresh age is judged on a monotonic clock, injectable so the
+  expiry is provable without waiting; `from_status_at` stays the seam that feeds
+  a provider state a scenario cannot produce.
 - `resolve_host_peer_in(host, connect_timeout, registry)`: for a static peer
   the returned `address` is safe to dial only behind the host-id check that
   `Client` runs when it dials the `pinned_route`; a caller that dials
@@ -5631,6 +5678,9 @@ the CLI, the daemon and external Rust clients share. It reads
 providers = ["netbird"]   # exactly one overlay provider per host: "netbird" or "tailscale"
 port = 18722              # optional; TCP port of the remote control listener
 status_timeout_secs = 10  # optional; longest a provider status probe may run, 1..=120
+read_connect_timeout_ms = 1500  # optional; read-only connection setup and resolution, 100..=10000
+read_deadline_ms = 3000         # optional; per-request deadline of one read-only call, 100..=60000
+connecting_stale_secs = 10      # optional; how long a Connecting peer stays dialable, 1..=120
 ```
 
 The file is optional. When it or its directory is absent the host works over
@@ -5648,7 +5698,40 @@ status --json`, `tailscale status --json`); it defaults to 10 and a value
 outside `1..=120` fails. A command still running at the deadline is killed and
 reaped together with any process it started, and the probe fails as `<overlay>_state_unavailable` with the message
 "did not answer within"; host listing, discovery, `--host` resolution and the
-daemon's remote-listener retry all end at that deadline (a `--host` command probes once to learn whether the name is this machine and once to resolve the peer, so a wedged provider costs it up to two deadlines): the connect timeout that bounds host resolution and the discovery deadline are raised to the status deadline plus two seconds when they would be shorter. The command is also killed, with its helpers, when the caller's operation is cancelled or the calling process exits or is interrupted. The group is sent `SIGKILL` in up to three passes on the deadline and cancel paths, and in one pass by the supervisor when the calling process dies or the command ends; on macOS a process that forks at the very instant of a signal can escape the passes. A peer address that
+daemon's remote-listener retry all end at that deadline (a `--host` command probes once to learn whether the name is this machine and once to resolve the peer, so a wedged provider costs it up to two deadlines): the connect timeout that bounds host resolution and the discovery deadline are raised to the status deadline plus two seconds when they would be shorter. The command is also killed, with its helpers, when the caller's operation is cancelled or the calling process exits or is interrupted. The group is sent `SIGKILL` in up to three passes on the
+reap paths, and in one pass by the supervisor when the calling process dies or
+the command ends; on macOS a process that forks at the very instant of a signal
+can escape the passes. The CLI runs its own `netbird status` directly, without
+the `sh` supervisor: it is bounded by the read deadline and is killed with its
+group when the call ends or is cancelled, but a CLI killed abruptly while the
+probe runs leaves that one provider process to end on its own. The daemon's
+provider probes keep the supervisor. `read_connect_timeout_ms` (default 1500,
+`100..=10000`) bounds connection setup and remote resolution of a single-shot
+read-only call, `read_deadline_ms` (default 3000, `100..=60000`, never shorter
+than `read_connect_timeout_ms`) bounds each daemon request of one read-only call
+(a paged `session list` or `notifications list` spends it per page, never as one
+total), and
+`connecting_stale_secs` (default 10, `1..=120`) is how long a `Connecting` peer
+stays dialable: a `Disconnected` peer, or a `Connecting` peer whose provider
+timestamp is older than that, fails before dialing with `host_unreachable`
+carrying the observed state. `Idle` peers are always dialable. A provider that
+outlasts `read_connect_timeout_ms` during resolution fails the read with its
+own `<provider>_state_unavailable` code naming the budget, not with a daemon
+response timeout. Only that command class spends the read budget: every other command
+that names a host keeps the 5 s client defaults, including the
+own-overlay-name check before dispatch, so a mutation or a waiting call is never
+cut at the read budget. A local command, read or mutation, never loads
+`overlays.toml`. A CLI invocation reads the provider status once and shares it
+across every host it resolves; the snapshot is stamped with the time it was
+taken, so the `Connecting`
+age is measured against that stamp (a frozen snapshot never turns a fresh peer
+stale) and a command that outlives `connecting_stale_secs` reads the provider
+again. The snapshot is CLI-only (`OverlayConfig::registry_sharing`); a registry
+built from `OverlayConfig::registry` (the daemon, the SDK) observes every
+provider read, and its transports keep the `sh` supervisor. The three keys are
+additive: a binary from an older release refuses an `overlays.toml` that sets one
+of them (`deny_unknown_fields`, `overlay_configuration_invalid`, and the daemon
+will not start), so a rollback must drop them from the file first. A peer address that
 the status lists for another peer, for this machine, or in any of the peer's
 addresses (a Tailscale node lists several) is never a route: a selector that reaches
 it fails as `overlay_host_ambiguous` naming every peer that lists it, and

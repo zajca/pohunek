@@ -322,6 +322,11 @@ async fn connect_target(paths: &Paths, target: &HostTarget) -> Result<Client, Cl
     Client::connect(&target.transport_target, paths).await
 }
 
+/// Connect for one single-shot notification read.
+async fn connect_target_read(paths: &Paths, target: &HostTarget) -> Result<Client, CliError> {
+    Client::connect_read(&target.transport_target, paths).await
+}
+
 async fn list_on_target(
     paths: &Paths,
     target: HostTarget,
@@ -349,7 +354,7 @@ async fn list_one_page(
     target: &HostTarget,
     params: NotificationListParams,
 ) -> Result<NotificationListResult, CliError> {
-    let mut sdk = connect_target(paths, target).await?.into_sdk();
+    let mut sdk = connect_target_read(paths, target).await?.into_sdk();
     Ok(sdk.list_notifications(params).await?)
 }
 
@@ -375,7 +380,7 @@ async fn list_every_page(
     target: &HostTarget,
     params: NotificationListParams,
 ) -> Result<NotificationListResult, CliError> {
-    let mut sdk = connect_target(paths, target).await?.into_sdk();
+    let mut sdk = connect_target_read(paths, target).await?.into_sdk();
     let mut page_params = params.clone();
     let mut notifications = Vec::new();
     let mut visited = std::collections::HashSet::new();
@@ -392,7 +397,7 @@ async fn list_every_page(
                 pohunek_client::ClientError::Framing(_)
                 | pohunek_client::ClientError::RemoteDaemonUnavailable { .. },
             ) if page_size > 1 => {
-                sdk = connect_target(paths, target).await?.into_sdk();
+                sdk = connect_target_read(paths, target).await?.into_sdk();
                 page_params = params.clone();
                 notifications.clear();
                 visited.clear();

@@ -28,10 +28,32 @@ impl PinnedHost {
             pohunek_client::ResolvedHost::Local
         } else {
             let timeout = pohunek_client::ClientOptions::default().connect_timeout;
-            pohunek_client::resolve_host_target(host, timeout)
+            let config_dir = crate::paths::Paths::config_dir_only()?;
+            let registry = crate::overlays::registry_at(&config_dir)?;
+            pohunek_client::resolve_host_target_in(host, timeout, &registry)
                 .await
                 .map_err(map_connect_error)?
         };
+        Ok(Self {
+            resolved,
+            label: host.to_owned(),
+        })
+    }
+
+    /// Resolve `host` once under the read connect budget.
+    ///
+    /// A provider that outlasts the budget reports its typed error instead of
+    /// letting the read fail as a daemon response timeout.
+    pub(crate) async fn resolve_read(host: &str, paths: &Paths) -> Result<Self, CliError> {
+        if crate::target::is_local_host(host) {
+            return Ok(Self {
+                resolved: pohunek_client::ResolvedHost::Local,
+                label: host.to_owned(),
+            });
+        }
+        let budget = paths.read_options()?.connect_timeout;
+        let resolved =
+            resolve_within_connect_budget(host, budget, paths.overlay_registry()?).await?;
         Ok(Self {
             resolved,
             label: host.to_owned(),
@@ -65,15 +87,81 @@ impl Client {
         Self::connect_with_options(host, paths, options_for(paths)).await
     }
 
+    /// Connect for a single-shot read-only call.
+    ///
+    /// A remote host resolves under the read connect budget and answers under
+    /// the read deadline, each request on its own. A local read never consults
+    /// `overlays.toml`, so an invalid file cannot break it, and it keeps the
+    /// client defaults. A waiting or streaming call must keep [`Self::connect`]
+    /// instead.
+    pub(crate) async fn connect_read(host: &str, paths: &Paths) -> Result<Self, CliError> {
+        if crate::target::is_local_host(host) {
+            return Self::connect_with_options(host, paths, options_for(paths)).await;
+        }
+        let options = paths.read_options()?;
+        let registry = paths.overlay_registry()?;
+        let resolved =
+            resolve_within_connect_budget(host, options.connect_timeout, registry.clone()).await?;
+        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
+            &resolved,
+            &paths.socket,
+            registry,
+            options,
+        )
+        .await
+        .map_err(map_connect_error)?;
+        Ok(Self { inner })
+    }
+
     /// Connect to a host resolved once for the whole operation.
+    ///
+    /// A local route never consults `overlays.toml`: an invalid file cannot
+    /// break a local command, and the connection keeps the client defaults.
     pub(crate) async fn connect_pinned(host: &PinnedHost, paths: &Paths) -> Result<Self, CliError> {
-        let inner = pohunek_client::Client::connect_resolved_with_options(
+        if matches!(host.resolved, pohunek_client::ResolvedHost::Local) {
+            return Self::connect_local(paths).await;
+        }
+        let registry = paths.overlay_registry()?;
+        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
             &host.resolved,
             &paths.socket,
+            registry,
             options_for(paths),
         )
         .await
         .map_err(map_connect_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Connect to a pinned host for a single-shot read-only call.
+    ///
+    /// A local route never consults `overlays.toml` and keeps the client
+    /// defaults, so a broken file cannot break a local read either.
+    pub(crate) async fn connect_pinned_read(
+        host: &PinnedHost,
+        paths: &Paths,
+    ) -> Result<Self, CliError> {
+        if matches!(host.resolved, pohunek_client::ResolvedHost::Local) {
+            return Self::connect_local(paths).await;
+        }
+        let registry = paths.overlay_registry()?;
+        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
+            &host.resolved,
+            &paths.socket,
+            registry,
+            paths.read_options()?,
+        )
+        .await
+        .map_err(map_connect_error)?;
+        Ok(Self { inner })
+    }
+
+    /// The local daemon with the client defaults, never reading `overlays.toml`.
+    async fn connect_local(paths: &Paths) -> Result<Self, CliError> {
+        let inner =
+            pohunek_client::Client::connect_local_with_options(&paths.socket, options_for(paths))
+                .await
+                .map_err(map_connect_error)?;
         Ok(Self { inner })
     }
 
@@ -98,9 +186,20 @@ impl Client {
         } else {
             host
         };
-        let inner = pohunek_client::Client::connect_with_options(host, &paths.socket, options)
+        // A local connection never consults an overlay, so a broken
+        // `overlays.toml` keeps local commands working.
+        let inner = if pohunek_client::is_local_host(host) {
+            pohunek_client::Client::connect_local_with_options(&paths.socket, options).await
+        } else {
+            pohunek_client::Client::connect_with_registry_and_options(
+                host,
+                &paths.socket,
+                paths.overlay_registry()?,
+                options,
+            )
             .await
-            .map_err(map_connect_error)?;
+        }
+        .map_err(map_connect_error)?;
         Ok(Self { inner })
     }
 
@@ -228,6 +327,29 @@ impl Client {
 /// Default transport settings with the origin source carried by `paths`.
 fn options_for(paths: &Paths) -> pohunek_client::ClientOptions {
     pohunek_client::ClientOptions::default().with_origin_source(paths.origin_source)
+}
+
+/// Resolve `host` under the read connect budget.
+///
+/// A provider that outlasts the budget reports its own typed
+/// `*_state_unavailable` error, not a daemon response timeout, which would name
+/// the wrong side of the connection.
+async fn resolve_within_connect_budget(
+    host: &str,
+    budget: Duration,
+    registry: pohunek_client::OverlayRegistry,
+) -> Result<pohunek_client::ResolvedHost, CliError> {
+    match tokio::time::timeout(
+        budget,
+        pohunek_client::resolve_host_target_in(host, budget, &registry),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(map_connect_error),
+        Err(_elapsed) => Err(CliError::Client(
+            pohunek_client::ClientError::overlay_state_budget(&registry, budget),
+        )),
+    }
 }
 
 fn map_connect_error(err: pohunek_client::ClientError) -> CliError {

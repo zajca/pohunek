@@ -38,7 +38,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
-use netbird::{NetbirdTransport, StaticPeer, StaticPeers, NETBIRD_OVERLAY_ID};
+use netbird::{
+    NetbirdTransport, PeerStatePolicy, SharedStatus, StaticPeer, StaticPeers, NETBIRD_OVERLAY_ID,
+};
+
+pub use netbird::DEFAULT_CONNECTING_STALE;
 use overlay::{
     ConfiguredTransport, OverlayDiagnostic, OverlayError, OverlayRegistry, OverlayTransport,
     DEFAULT_STATUS_DEADLINE, MAX_STATUS_DEADLINE_SECS, MIN_STATUS_DEADLINE_SECS,
@@ -83,6 +87,48 @@ const KNOWN_PROVIDER_IDS: [&str; 2] = [NETBIRD_OVERLAY_ID, TAILSCALE_OVERLAY_ID]
 /// Largest number of static peers one `overlays.toml` may list.
 const MAX_STATIC_PEERS: usize = 32;
 
+/// Default connect timeout of one read-only call, in milliseconds.
+///
+/// It matches the discovery probe timeout, so a read against a black-holed peer
+/// costs no more than one health probe.
+pub const DEFAULT_READ_CONNECT_TIMEOUT_MS: u64 = 1_500;
+
+/// Smallest accepted read connect timeout, in milliseconds.
+pub const MIN_READ_CONNECT_TIMEOUT_MS: u64 = 100;
+
+/// Largest accepted read connect timeout, in milliseconds.
+pub const MAX_READ_CONNECT_TIMEOUT_MS: u64 = 10_000;
+
+/// Default total deadline of one read-only call, in milliseconds.
+///
+/// About thirteen times the worst read measured over a 55 ms link (223 ms), and
+/// long enough for a resolution plus a connect plus a response.
+pub const DEFAULT_READ_DEADLINE_MS: u64 = 3_000;
+
+/// Smallest accepted read deadline, in milliseconds.
+pub const MIN_READ_DEADLINE_MS: u64 = 100;
+
+/// Largest accepted read deadline, in milliseconds.
+pub const MAX_READ_DEADLINE_MS: u64 = 60_000;
+
+/// Smallest accepted age of a `Connecting` peer, in seconds.
+pub const MIN_CONNECTING_STALE_SECS: u64 = 1;
+
+/// Largest accepted age of a `Connecting` peer, in seconds.
+pub const MAX_CONNECTING_STALE_SECS: u64 = 120;
+
+/// Default connect timeout of one read-only call.
+#[must_use]
+pub fn default_read_connect_timeout() -> Duration {
+    Duration::from_millis(DEFAULT_READ_CONNECT_TIMEOUT_MS)
+}
+
+/// Default total deadline of one read-only call.
+#[must_use]
+pub fn default_read_deadline() -> Duration {
+    Duration::from_millis(DEFAULT_READ_DEADLINE_MS)
+}
+
 /// The CGNAT range `NetBird` assigns addresses from, as an IPv4 network and prefix.
 const NETBIRD_CGNAT: (Ipv4Addr, u8) = (Ipv4Addr::new(100, 64, 0, 0), 10);
 
@@ -113,11 +159,15 @@ impl Provider {
         self,
         status_deadline: Duration,
         static_peers: Option<StaticPeers>,
+        shared_status: Option<&SharedStatus>,
+        peer_state: &PeerStatePolicy,
     ) -> Arc<dyn OverlayTransport> {
         match self {
-            Self::Netbird => Arc::new(NetbirdTransport::with_static_peers(
+            Self::Netbird => Arc::new(NetbirdTransport::configured(
                 status_deadline,
                 static_peers,
+                shared_status.cloned(),
+                peer_state.clone(),
             )),
             Self::Tailscale => Arc::new(TailscaleTransport::with_status_deadline(status_deadline)),
         }
@@ -146,6 +196,14 @@ struct RawConfig {
     port: Option<i64>,
     /// Wide on purpose, like `port`.
     status_timeout_secs: Option<i64>,
+    /// Wide on purpose, like `port`. Connect setup and remote resolution of one
+    /// read-only call.
+    read_connect_timeout_ms: Option<i64>,
+    /// Wide on purpose, like `port`. Total deadline of one read-only call.
+    read_deadline_ms: Option<i64>,
+    /// Wide on purpose, like `port`. Age a `Connecting` peer may reach before a
+    /// resolution fails fast.
+    connecting_stale_secs: Option<i64>,
     netbird: Option<RawNetbird>,
 }
 
@@ -167,16 +225,34 @@ struct RawStaticPeer {
 }
 
 /// The overlay providers a host works over and the shared remote port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct OverlayConfig {
     providers: Vec<Provider>,
     port: u16,
     status_deadline: Duration,
+    read_connect_timeout: Duration,
+    read_deadline: Duration,
+    connecting_stale: Duration,
     static_peers: Option<StaticPeers>,
     /// `true` when the providers came from `overlays.toml`, `false` for the
     /// `NetBird` default of an absent file.
     from_file: bool,
 }
+
+impl PartialEq for OverlayConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.providers == other.providers
+            && self.port == other.port
+            && self.status_deadline == other.status_deadline
+            && self.read_connect_timeout == other.read_connect_timeout
+            && self.read_deadline == other.read_deadline
+            && self.connecting_stale == other.connecting_stale
+            && self.static_peers == other.static_peers
+            && self.from_file == other.from_file
+    }
+}
+
+impl Eq for OverlayConfig {}
 
 impl OverlayConfig {
     /// Ids of the configured overlay providers, in file order.
@@ -211,6 +287,25 @@ impl OverlayConfig {
         self.status_deadline
     }
 
+    /// Connect setup and remote resolution budget of one read-only call.
+    #[must_use]
+    pub fn read_connect_timeout(&self) -> Duration {
+        self.read_connect_timeout
+    }
+
+    /// Total deadline of one read-only request: never shorter than the connect
+    /// timeout. A multi-page read applies it per page.
+    #[must_use]
+    pub fn read_deadline(&self) -> Duration {
+        self.read_deadline
+    }
+
+    /// Age a `Connecting` peer may reach before a resolution fails fast.
+    #[must_use]
+    pub fn connecting_stale(&self) -> Duration {
+        self.connecting_stale
+    }
+
     /// Load the configuration from the XDG config directory of this process.
     ///
     /// # Errors
@@ -243,6 +338,9 @@ impl OverlayConfig {
                 providers: vec![Provider::Netbird],
                 port: DEFAULT_REMOTE_PORT,
                 status_deadline: DEFAULT_STATUS_DEADLINE,
+                read_connect_timeout: default_read_connect_timeout(),
+                read_deadline: default_read_deadline(),
+                connecting_stale: DEFAULT_CONNECTING_STALE,
                 static_peers: None,
                 from_file: false,
             },
@@ -255,14 +353,30 @@ impl OverlayConfig {
 
     /// Build the registry of the configured providers on the configured port.
     ///
-    /// No provider is consulted: construction only wires the transports.
+    /// No provider is consulted: construction only wires the transports. The
+    /// built registry observes every provider read: a caller that wants one
+    /// probe shared across resolutions of one invocation opts in with
+    /// [`Self::registry_sharing`].
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::OverlayRegistry`] when the registry rejects an
     /// entry, which a validated configuration never does.
     pub fn registry(&self) -> Result<OverlayRegistry, ClientError> {
-        self.build_registry(true)
+        self.build_registry(true, None)
+    }
+
+    /// Build the registry with `shared` as its one provider snapshot.
+    ///
+    /// Only the CLI opts in, once per invocation; a daemon keeps
+    /// [`Self::registry`] because it must observe every provider read. The
+    /// snapshot is cloned into the transport.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::registry`].
+    pub fn registry_sharing(&self, shared: &SharedStatus) -> Result<OverlayRegistry, ClientError> {
+        self.build_registry(true, Some(shared))
     }
 
     /// Build the registry without owner-configured static peers.
@@ -274,10 +388,15 @@ impl OverlayConfig {
     ///
     /// Same as [`Self::registry`].
     pub fn registry_without_static_peers(&self) -> Result<OverlayRegistry, ClientError> {
-        self.build_registry(false)
+        self.build_registry(false, None)
     }
 
-    fn build_registry(&self, with_static_peers: bool) -> Result<OverlayRegistry, ClientError> {
+    fn build_registry(
+        &self,
+        with_static_peers: bool,
+        shared: Option<&SharedStatus>,
+    ) -> Result<OverlayRegistry, ClientError> {
+        let peer_state = PeerStatePolicy::new(self.connecting_stale);
         let entries = self
             .providers
             .iter()
@@ -285,7 +404,10 @@ impl OverlayConfig {
                 let peers = with_static_peers
                     .then(|| self.static_peers.clone())
                     .flatten();
-                ConfiguredTransport::new(provider.transport(self.status_deadline, peers), self.port)
+                ConfiguredTransport::new(
+                    provider.transport(self.status_deadline, peers, shared, &peer_state),
+                    self.port,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(OverlayRegistry::new(entries)?.with_status_budget(self.status_deadline))
@@ -443,13 +565,76 @@ fn parse(text: &str) -> Result<OverlayConfig, String> {
         None => None,
         Some(netbird) => Some(parse_static_peers(&providers, &netbird)?),
     };
+    let read_connect_timeout = parse_read_connect_timeout(raw.read_connect_timeout_ms)?;
+    let read_deadline = parse_read_deadline(raw.read_deadline_ms)?;
+    if read_deadline < read_connect_timeout {
+        return Err(format!(
+            "read_deadline_ms must be at least read_connect_timeout_ms \
+             ({MIN_READ_DEADLINE_MS}..={MAX_READ_DEADLINE_MS} and not shorter)"
+        ));
+    }
+    let connecting_stale = parse_connecting_stale(raw.connecting_stale_secs)?;
     Ok(OverlayConfig {
         providers,
         port,
         status_deadline,
+        read_connect_timeout,
+        read_deadline,
+        connecting_stale,
         static_peers,
         from_file: true,
     })
+}
+
+/// Validate `read_connect_timeout_ms`.
+fn parse_read_connect_timeout(raw: Option<i64>) -> Result<Duration, String> {
+    match raw {
+        None => Ok(default_read_connect_timeout()),
+        Some(ms) => u64::try_from(ms)
+            .ok()
+            .filter(|ms| (MIN_READ_CONNECT_TIMEOUT_MS..=MAX_READ_CONNECT_TIMEOUT_MS).contains(ms))
+            .map(Duration::from_millis)
+            .ok_or_else(|| {
+                format!(
+                    "read_connect_timeout_ms must be a number in \
+                     {MIN_READ_CONNECT_TIMEOUT_MS}..={MAX_READ_CONNECT_TIMEOUT_MS}"
+                )
+            }),
+    }
+}
+
+/// Validate `read_deadline_ms`.
+fn parse_read_deadline(raw: Option<i64>) -> Result<Duration, String> {
+    match raw {
+        None => Ok(default_read_deadline()),
+        Some(ms) => u64::try_from(ms)
+            .ok()
+            .filter(|ms| (MIN_READ_DEADLINE_MS..=MAX_READ_DEADLINE_MS).contains(ms))
+            .map(Duration::from_millis)
+            .ok_or_else(|| {
+                format!(
+                    "read_deadline_ms must be a number in \
+                     {MIN_READ_DEADLINE_MS}..={MAX_READ_DEADLINE_MS}"
+                )
+            }),
+    }
+}
+
+/// Validate `connecting_stale_secs`.
+fn parse_connecting_stale(raw: Option<i64>) -> Result<Duration, String> {
+    match raw {
+        None => Ok(DEFAULT_CONNECTING_STALE),
+        Some(secs) => u64::try_from(secs)
+            .ok()
+            .filter(|secs| (MIN_CONNECTING_STALE_SECS..=MAX_CONNECTING_STALE_SECS).contains(secs))
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                format!(
+                    "connecting_stale_secs must be a number in \
+                     {MIN_CONNECTING_STALE_SECS}..={MAX_CONNECTING_STALE_SECS}"
+                )
+            }),
+    }
 }
 
 /// Validate the `[netbird]` table and build its static peers.
