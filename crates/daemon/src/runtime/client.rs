@@ -1564,11 +1564,18 @@ impl Worker {
         resume_after: Option<u64>,
     ) -> Result<DataStream, WorkerError> {
         let attach = self.attach_start(attach).await?;
-        let resume_after = if attach.is_some() && self.supports_attach_resume().await {
-            resume_after
-        } else {
-            None
-        };
+        // Both the resume offset and the ownership role arrive with
+        // [`ATTACH_RESUME_VERSION`]: an older worker gets the snapshot attach
+        // it always served and counts every stream as an owner, which is what
+        // its query responder did before the role existed.
+        let resume_supported = attach.is_some() && self.supports_attach_resume().await;
+        let attach = attach.map(|mut start| {
+            if !resume_supported {
+                start.owner = None;
+            }
+            start
+        });
+        let resume_after = if resume_supported { resume_after } else { None };
         self.open_data_with_attach(stream_id, StreamMode::Attach, resume_after, attach)
             .await
     }
@@ -3976,7 +3983,10 @@ mod tests {
 
     #[test]
     fn v3_attach_keeps_the_snapshot_request() {
-        let attach = AttachStart { dimensions: None };
+        let attach = AttachStart {
+            dimensions: None,
+            owner: None,
+        };
         assert_eq!(
             select_attach_start(
                 ATTACH_SNAPSHOT_VERSION,
@@ -3993,7 +4003,10 @@ mod tests {
         let error = select_attach_start(
             ATTACH_SNAPSHOT_VERSION,
             &[],
-            AttachStart { dimensions: None },
+            AttachStart {
+                dimensions: None,
+                owner: None,
+            },
         )
         .expect_err("v3 workers must not receive a v2 attach frame");
         assert!(matches!(

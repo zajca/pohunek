@@ -271,6 +271,17 @@ pub enum FrameKind {
         /// Runtime-unique idempotency key.
         write_id: WriteId,
     },
+    /// Reports that this attach stream's ownership role changed.
+    ///
+    /// Only the daemon sends it, and only to a worker that negotiated
+    /// [`ATTACH_RESUME_VERSION`](crate::ATTACH_RESUME_VERSION). The worker
+    /// counts live *owner* streams, not live streams, to decide whether it
+    /// answers the basic terminal queries itself: a promoted viewer's own
+    /// terminal starts answering, so the worker must stop.
+    AttachOwnership {
+        /// Whether the stream owns the session's input and geometry now.
+        owner: bool,
+    },
     /// Acknowledges one raw attach input chunk.
     InputAck {
         /// Completed raw input operation.
@@ -438,6 +449,7 @@ fn validate_payload(kind: &FrameKind, payload: &[u8]) -> Result<(), FrameError> 
         }
         FrameKind::Open { .. }
         | FrameKind::AttachReady { .. }
+        | FrameKind::AttachOwnership { .. }
         | FrameKind::InputAck { .. }
         | FrameKind::Exit { .. }
         | FrameKind::Error { .. }
@@ -718,6 +730,7 @@ mod tests {
             after_offset: None,
             attach: Some(AttachStart {
                 dimensions: Some(Dimensions::new(120, 40).expect("valid dimensions")),
+                owner: None,
             }),
         });
 

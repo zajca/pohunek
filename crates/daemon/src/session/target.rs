@@ -1642,7 +1642,8 @@ impl SessionRegistry {
                             | FrameKind::InputAck { .. }
                             | FrameKind::Exit { .. }
                             | FrameKind::Error { .. }
-                            | FrameKind::Close { .. } => {}
+                            | FrameKind::Close { .. }
+                            | FrameKind::AttachOwnership { .. } => {}
                             FrameKind::Open { .. }
                             | FrameKind::AttachReady { .. }
                             | FrameKind::ObservationStart { .. }

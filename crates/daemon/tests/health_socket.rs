@@ -7759,6 +7759,108 @@ async fn attach_without_stream_format_stays_raw() {
     let _ = handle.await;
 }
 
+/// The worker answers the basic terminal queries exactly while no owner
+/// stream is attached: a viewer's terminal answers them as well, but the daemon
+/// drops viewer input, so without the worker the program would never see a
+/// reply. (#2622 answering + #2536 roles, review finding 2)
+#[tokio::test]
+async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
+    // The program prints one cursor-position query and dumps the first six bytes
+    // its terminal sends back (one CPR reply is exactly six bytes), then ends at
+    // a marker. The gate byte is the test's own input, so the program ignores
+    // every other buffered byte until it sees `g`.
+    let script = concat!(
+        "stty raw -echo; printf 'QUERY-READY'; ",
+        "while [ \"$(dd bs=1 count=1 2>/dev/null)\" != g ]; do :; done; ",
+        // The daemon's own input path submits with a carriage return behind
+        // the gate byte; swallow it so the dump starts at the first reply byte.
+        "head -c 1 >/dev/null; ",
+        "printf '\\033[6n'; head -c 6 | od -An -tx1 | tr -d ' \\n'; ",
+        "printf ':SIX\\n'",
+    );
+    for ownership in [
+        protocol::AttachOwnership::Viewer,
+        protocol::AttachOwnership::Auto,
+    ] {
+        let socket = temp_socket(if ownership == protocol::AttachOwnership::Viewer {
+            "attach-query-viewer"
+        } else {
+            "attach-query-owner"
+        });
+        let config = SessionRegistryConfig {
+            shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+            ..SessionRegistryConfig::default()
+        };
+        let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+        let mut control = connect(&socket).await;
+        let created = create_session(&mut control, &socket).await;
+
+        let params = SessionAttachParams {
+            session_id: created.id.clone(),
+            initial_dimensions: None,
+            origin_session_id: None,
+            origin_daemon_id: None,
+            origin_worker_id: None,
+            ownership: Some(ownership),
+            client_label: None,
+            stream_format: None,
+            resume: None,
+        };
+        let result: SessionAttachResult =
+            serde_json::from_value(ok_payload(attach_session_full(&mut control, params).await))
+                .expect("attach result");
+        assert_eq!(
+            result.is_owner,
+            Some(ownership == protocol::AttachOwnership::Auto)
+        );
+        let mut stream = open_attach_stream(&socket, &result.stream_id).await;
+
+        // The fixture program is typed into the session's shell, so it is the
+        // daemon's own input path, not the attach stream, that starts it.
+        input_session(&mut control, &created.id, script).await;
+        input_session(&mut control, &created.id, "\n").await;
+        read_until_marker(&mut stream, b"QUERY-READY").await;
+        // The gate byte releases the query. A viewer's own bytes never reach the
+        // PTY, so the viewer half drives the fixture through `session.input`
+        // (which submits with a carriage return); the owner half writes raw
+        // attach input and supplies the carriage return itself.
+        let sends_to_pty = ownership != protocol::AttachOwnership::Viewer;
+        if sends_to_pty {
+            stream.write_all(b"g\r").await.expect("send the gate byte");
+        } else {
+            input_session(&mut control, &created.id, "g").await;
+        }
+        read_until_marker(&mut stream, b"\x1b[6n").await;
+        if sends_to_pty {
+            // The program waits for exactly six bytes. Nothing answers this
+            // owner's query (its terminal is the test, which does not reply),
+            // so the filler is what the program reads.
+            stream.write_all(b"SSSSSS").await.expect("send the filler");
+        }
+        let bytes = read_until_marker(&mut stream, b":SIX").await;
+        let text = String::from_utf8_lossy(&bytes);
+        // The dump is the hex of the six bytes the program read, printed just
+        // before the end marker.
+        let end = text.rfind(":SIX").expect("the end marker was found");
+        let start = end.saturating_sub(12);
+        let dump = &text[start..end];
+        if ownership == protocol::AttachOwnership::Viewer {
+            assert!(
+                dump.starts_with("1b5b"),
+                "a viewer-only attach gets the worker's CPR reply, dump: {text}"
+            );
+        } else {
+            assert_eq!(
+                dump, "535353535353",
+                "an owner attach suppresses the worker's answer, dump: {text}"
+            );
+        }
+
+        let _ = shutdown.send(());
+        let _ = handle.await;
+    }
+}
+
 /// A framed attach with no resume echoes `framed`, opens with the runtime
 /// frame, then a complete snapshot repaint, then output frames with offsets
 /// contiguous from the snapshot watermark. (#2536 R2)

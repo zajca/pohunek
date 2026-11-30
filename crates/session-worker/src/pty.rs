@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -329,8 +328,9 @@ struct PtyShared {
     tty_name: Arc<Path>,
     held_echo: Arc<HeldEchoRelease>,
     input: WriteCoordinator,
-    /// The live attach streams; zero while the worker may answer queries.
-    attached: AttachedStreams,
+    /// The live owner attach streams; none while the worker may answer
+    /// queries.
+    attached: Arc<AttachedStreams>,
     resize: AsyncMutex<ResizeState>,
     cleanup: AsyncMutex<CleanupState>,
     reap_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -590,10 +590,11 @@ impl PtyOwner {
         let input = WriteCoordinator::new(writer, input_dedup_entries, input_stall)
             .map_err(|source| PtyError::Io(io::Error::other(source)))?;
         // Armed before the hub sees output, so no query is missed. The server
-        // raises the count for every attach stream; the answers are written
-        // between plans and attach frames, so a reply queued in the window
-        // before the first attach still lands, exactly once.
-        let attached: AttachedStreams = Arc::new(AtomicUsize::new(0));
+        // raises the owner-stream count when an attach stream that owns the
+        // session opens, and follows the role while it runs; the answers are
+        // written between plans and attach frames, so a reply queued in the
+        // window before the first owner attach still lands, exactly once.
+        let attached: Arc<AttachedStreams> = Arc::new(AttachedStreams::default());
         let output = OutputHub::new(history_bytes, subscriber_bytes, command.rows, command.cols)?;
         let probe_filter = if answers_program_status_probe || probe_foreground_programs.is_empty() {
             None
@@ -809,20 +810,21 @@ impl PtyOwner {
         self.inner.output.withheld_query_replies()
     }
 
-    /// Raises the live-attach count until the returned guard drops.
+    /// Raises the live owner-attach count until the returned guard drops.
     ///
-    /// The server holds one guard per attach stream, so the basic-query
-    /// responder stops queueing replies for exactly the lifetime of the
-    /// attached client.
+    /// The server holds one guard per attach stream and reports the role the
+    /// daemon resolved for it, so the basic-query responder answers exactly
+    /// while no owner is attached: a viewer's terminal answers the query but
+    /// its input is dropped, so the program would never see that reply.
     #[must_use]
-    pub(crate) fn attach_stream_guard(&self) -> AttachStreamGuard {
-        AttachStreamGuard::raise(Arc::clone(&self.inner.attached))
+    pub(crate) fn attach_stream_guard(&self, owner: bool) -> AttachStreamGuard {
+        AttachStreamGuard::raise(Arc::clone(&self.inner.attached), owner)
     }
 
-    /// The live-attach counter the basic-query responder gates on.
+    /// The live owner-attach counter the basic-query responder gates on.
     #[cfg(feature = "test-util")]
     #[must_use]
-    pub fn attached_streams(&self) -> AttachedStreams {
+    pub fn attached_streams(&self) -> Arc<AttachedStreams> {
         Arc::clone(&self.inner.attached)
     }
 

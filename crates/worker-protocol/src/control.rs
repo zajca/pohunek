@@ -957,6 +957,16 @@ pub struct AttachStart {
     /// Initial client terminal dimensions, when the client can determine them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<Dimensions>,
+    /// Whether this attach stream owns the session's input and geometry.
+    ///
+    /// The worker answers the basic terminal queries (DA1, DSR 5, CPR) while
+    /// no owner stream is live: a viewer's terminal answers them, but the
+    /// daemon drops viewer input, so the program would never see that reply.
+    /// Absent means owner, the behaviour a daemon that predates the field
+    /// relies on; the daemon sends it only to a worker that negotiated
+    /// [`ATTACH_RESUME_VERSION`](crate::ATTACH_RESUME_VERSION).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<bool>,
 }
 
 /// Carries an ordered terminal resize.

@@ -440,7 +440,7 @@ impl OutputHub {
     ///
     /// `conditional` marks a responder that answers only some programs; the
     /// terminal's own reply is then not the worker's to drop.
-    pub(crate) fn answer_probes(&self, attached: AttachedStreams, conditional: bool) {
+    pub(crate) fn answer_probes(&self, attached: Arc<AttachedStreams>, conditional: bool) {
         let mut state = lock(&self.inner);
         state.ensure_replies(attached);
         state.probe = Some(ProbeResponder {
@@ -450,11 +450,12 @@ impl OutputHub {
     }
 
     /// Arms the basic-query responder, which answers every DA1, DSR 5 and CPR
-    /// query of the PTY while `attached` counts no attach stream. The same
-    /// queue also carries the probe replies armed by [`Self::answer_probes`].
+    /// query of the PTY while `attached` counts no owner attach stream. The
+    /// same queue also carries the probe replies armed by
+    /// [`Self::answer_probes`].
     ///
     /// Call it before the first output is pushed, so no query is missed.
-    pub(crate) fn answer_queries(&self, attached: AttachedStreams) -> Arc<QueryReplies> {
+    pub(crate) fn answer_queries(&self, attached: Arc<AttachedStreams>) -> Arc<QueryReplies> {
         lock(&self.inner).ensure_replies(attached)
     }
 
@@ -832,7 +833,7 @@ impl HubState {
     ///
     /// The basic-query responder and the probe responder arm the same queue,
     /// so both kinds of reply are written by one task in stream order.
-    fn ensure_replies(&mut self, attached: AttachedStreams) -> Arc<QueryReplies> {
+    fn ensure_replies(&mut self, attached: Arc<AttachedStreams>) -> Arc<QueryReplies> {
         if let Some(replies) = &self.replies {
             return Arc::clone(replies);
         }

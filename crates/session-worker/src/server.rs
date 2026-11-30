@@ -67,6 +67,7 @@ use crate::journal::{
 use crate::launch::{self, LaunchClaimStatus};
 use crate::notification;
 use crate::output::{OutputCompletion, RingSearch};
+use crate::query::AttachStreamGuard;
 use crate::{
     Command, ControllerLease, Exit, InputFragment, InputPlan, Journal, LeaseError, LeaseOwner,
     OutputEvent, OutputSubscriber, ProcessIdentity, PtyError, PtyOwner, WorkerConfig, WorkerError,
@@ -3448,8 +3449,12 @@ async fn serve_data(
         .await;
     }
     // The guard lives for the whole stream, not just the attach branch: it
-    // raises the live-attach count for the basic-query responder.
-    let _attached = attach.is_some().then(|| pty.attach_stream_guard());
+    // counts the stream while it owns the session, which is what the
+    // basic-query responder gates on. Absent role means owner, the behaviour a
+    // daemon that predates the field relies on.
+    let attached = attach
+        .as_ref()
+        .map(|attach| Arc::new(pty.attach_stream_guard(attach.owner.unwrap_or(true))));
     let subscriber = if let Some(attach) = attach {
         let dimensions = attach
             .dimensions
@@ -3500,6 +3505,7 @@ async fn serve_data(
         &header.worker_instance_id,
         mode,
         subscriber,
+        attached.as_ref(),
         grant.lease_epoch,
         &mut lease_epoch,
         &peer,
@@ -3530,6 +3536,7 @@ async fn serve_stream_data<R, W>(
     worker_instance_id: &WorkerInstanceId,
     mode: StreamMode,
     subscriber: OutputSubscriber,
+    attached: Option<&Arc<AttachStreamGuard>>,
     expected_lease_epoch: u64,
     lease_epoch: &mut watch::Receiver<u64>,
     peer: &PeerContext,
@@ -3553,6 +3560,7 @@ where
         worker_instance_id,
         mode,
         subscriber,
+        attached,
         expected_lease_epoch,
         lease_epoch,
         peer,
@@ -3715,6 +3723,7 @@ async fn drive_stream<R>(
     worker_instance_id: &WorkerInstanceId,
     mode: StreamMode,
     mut subscriber: OutputSubscriber,
+    attached: Option<&Arc<AttachStreamGuard>>,
     expected_lease_epoch: u64,
     lease_epoch: &mut watch::Receiver<u64>,
     peer: &PeerContext,
@@ -3830,6 +3839,34 @@ where
                         ))).await;
                 }
                 let (input_header, bytes) = input.into_parts();
+                if input_header.worker_instance_id != *worker_instance_id || input_header.stream_id != *stream_id {
+                    return finish_stream(&items, StreamItem::Error(identity_mismatch())).await;
+                }
+                // The daemon reports the stream's ownership role when it
+                // changes mid-stream: a promoted viewer's own terminal answers
+                // the program from then on, so the worker stops answering; a
+                // demoted owner goes the other way.
+                if let FrameKind::AttachOwnership { owner } = input_header.kind {
+                    if !bytes.is_empty() {
+                        return finish_stream(&items, StreamItem::Error(control_error_message(
+                                ControlCode::InvalidRequest,
+                                "attach ownership frame carried a payload",
+                                false,
+                            ))).await;
+                    }
+                    match attached {
+                        Some(guard) => guard.set_owner(owner),
+                        None => {
+                            return finish_stream(&items, StreamItem::Error(control_error_message(
+                                    ControlCode::InvalidRequest,
+                                    "attach ownership frame outside an attach stream",
+                                    false,
+                                ))).await;
+                        }
+                    }
+                    // Not input: no write, no acknowledgement, no sequence.
+                    continue;
+                }
                 let FrameKind::Input { write_id } = input_header.kind else {
                     return finish_stream(&items, StreamItem::Error(control_error_message(
                             ControlCode::InvalidRequest,
@@ -3837,9 +3874,6 @@ where
                             false,
                         ))).await;
                 };
-                if input_header.worker_instance_id != *worker_instance_id || input_header.stream_id != *stream_id {
-                    return finish_stream(&items, StreamItem::Error(identity_mismatch())).await;
-                }
                 if let Err(error) =
                     validate_attach_write_id(&write_id, stream_id, next_input_sequence)
                 {
@@ -10691,6 +10725,7 @@ mod tests {
     fn attach_snapshot_requires_current_negotiated_capability() {
         let attach = AttachStart {
             dimensions: Some(Dimensions::new(120, 40).expect("dimensions")),
+            owner: None,
         };
         let mut current = Connection::new(std::sync::Arc::new(
             crate::identity::PeerContext::for_test(pohunek_platform::process::ProcessIdentity {
@@ -10727,6 +10762,7 @@ mod tests {
     fn attach_resume_requires_the_negotiated_capability_and_offset() {
         let attach = AttachStart {
             dimensions: Some(Dimensions::new(120, 40).expect("dimensions")),
+            owner: None,
         };
         let mut current = Connection::new(std::sync::Arc::new(
             crate::identity::PeerContext::for_test(pohunek_platform::process::ProcessIdentity {
@@ -10975,6 +11011,7 @@ mod tests {
                 &worker_instance_id,
                 StreamMode::Attach,
                 subscriber,
+                None,
                 0,
                 &mut lease_rx,
                 &owner_peer(&served_owner),
@@ -11102,6 +11139,7 @@ mod tests {
                 &served_instance,
                 StreamMode::Attach,
                 subscriber,
+                None,
                 0,
                 &mut lease_rx,
                 &owner_peer(&served_owner),
@@ -11243,6 +11281,7 @@ mod tests {
                 &served_instance,
                 StreamMode::Attach,
                 subscriber,
+                None,
                 0,
                 &mut lease_rx,
                 &owner_peer(&served_owner),

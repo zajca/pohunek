@@ -586,6 +586,26 @@ pub(crate) async fn run_attach(
     target: &Target,
     take: bool,
 ) -> Result<(), CliError> {
+    // The mode cleanup a stream that kept the terminal owes. It survives the
+    // small-terminal reset of the resume memory below, so a window that shrank
+    // during the outage still gets the cleanup, and every exit path of the
+    // loop writes it exactly once here. (#2536 R19/R20/R21, review findings 5
+    // and 12)
+    let mut cleanup_owed = false;
+    let result = run_attach_loop(host, paths, target, take, &mut cleanup_owed).await;
+    if cleanup_owed {
+        finish_kept_terminal();
+    }
+    result
+}
+
+async fn run_attach_loop(
+    host: &str,
+    paths: &Paths,
+    target: &Target,
+    take: bool,
+    cleanup_owed: &mut bool,
+) -> Result<(), CliError> {
     // Every connection of this attach, retries and menu actions included, goes
     // to the peer the name selects now.
     let host = &PinnedHost::resolve(host).await?;
@@ -613,6 +633,10 @@ pub(crate) async fn run_attach(
     // Shadow grid of the attach modal, carried across reconnects so a resumed
     // reattach keeps the screen instead of starting from an empty compositor.
     let mut shadow_compositor: Option<Compositor> = None;
+    // `--take` claims the role on the attach the user started, not on every
+    // automatic reconnect: a reconnect that repeated it would steal the role
+    // back from a client that legitimately took over during the outage.
+    let mut first_attach = true;
 
     loop {
         // A terminal too short for the menu is not tracked across reconnects:
@@ -637,9 +661,10 @@ pub(crate) async fn run_attach(
             origin_session_id.clone(),
             origin_daemon_id.clone(),
             origin_worker_id.clone(),
-            take,
+            take && first_attach,
             &mut framed_resume,
             &mut shadow_compositor,
+            cleanup_owed,
         )
         .await
         {
@@ -666,7 +691,6 @@ pub(crate) async fn run_attach(
                 if is_session_ended_refusal(&error) {
                     let ended = confirm_session_ended(host, paths, target).await?;
                     if ended {
-                        finish_kept_terminal(&framed_resume);
                         return Ok(());
                     }
                 }
@@ -674,6 +698,7 @@ pub(crate) async fn run_attach(
             }
             Err(error) => return Err(error),
         };
+        first_attach = false;
         if let AttachStreamEnd::SessionRemoved { worktrees_failed } = end {
             if worktrees_failed > 0 {
                 eprintln!(
@@ -699,13 +724,11 @@ pub(crate) async fn run_attach(
                 )
                 .await?
                 {
-                    finish_kept_terminal(&framed_resume);
                     return Ok(());
                 }
                 reattaching = true;
             }
             AttachReconnectPermit::Disabled => {
-                finish_kept_terminal(&framed_resume);
                 return Ok(());
             }
             AttachReconnectPermit::WindowExpired => {
@@ -713,7 +736,6 @@ pub(crate) async fn run_attach(
                     "[pohunek] attach reconnect window expired for session {}",
                     target.session_id
                 );
-                finish_kept_terminal(&framed_resume);
                 return Ok(());
             }
             AttachReconnectPermit::AttemptsExhausted => {
@@ -722,28 +744,25 @@ pub(crate) async fn run_attach(
                      session {}; giving up",
                     attach_config.reconnect.max_attempts, target.session_id
                 );
-                finish_kept_terminal(&framed_resume);
                 return Ok(());
             }
         }
     }
 }
 
-/// Writes the mode cleanup once when the last stream kept the terminal for a
-/// resume that never happened — the reconnect window or the attempt budget ran
-/// out — so the shell never inherits the agent's modes. (#2536 R19)
-fn finish_kept_terminal(framed_resume: &FramedResume) {
-    if framed_resume.terminal_kept {
-        use std::io::Write as _;
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(ATTACH_TERMINAL_MODE_CLEANUP);
-        let _ = stdout.flush();
-    }
+/// Writes the mode cleanup when the last stream kept the terminal for a resume
+/// that never happened — the reconnect window or the attempt budget ran out —
+/// so the shell never inherits the agent's modes. (#2536 R19)
+fn finish_kept_terminal() {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(ATTACH_TERMINAL_MODE_CLEANUP);
+    let _ = stdout.flush();
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "one attach attempt threads host, origin, take, resume memory and the carried shadow grid through a single call"
+    reason = "one attach attempt threads host, origin, take, resume memory, the carried shadow grid and the cleanup debt through a single call"
 )]
 async fn run_attach_once(
     host: &PinnedHost,
@@ -755,6 +774,7 @@ async fn run_attach_once(
     take: bool,
     framed_resume: &mut FramedResume,
     shadow_compositor: &mut Option<Compositor>,
+    cleanup_owed: &mut bool,
 ) -> Result<AttachStreamEnd, CliError> {
     let initial_dimensions = current_terminal_dimensions();
     let resume_point = framed_resume.resume_point();
@@ -800,6 +820,7 @@ async fn run_attach_once(
                 shadow_compositor,
                 framed,
                 resumed,
+                cleanup_owed,
             ))
             .await
         }
@@ -816,6 +837,7 @@ async fn run_attach_once(
                 shadow_compositor,
                 framed,
                 resumed,
+                cleanup_owed,
             ))
             .await
         }
@@ -852,6 +874,7 @@ async fn attach_over_stream<S>(
     shadow_compositor: &mut Option<Compositor>,
     framed: bool,
     resumed: bool,
+    cleanup_owed: &mut bool,
 ) -> Result<AttachStreamEnd, CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -907,6 +930,7 @@ where
         shadow_compositor,
         framed,
         resumed,
+        cleanup_owed,
     )
     .await
 }
@@ -998,10 +1022,6 @@ fn keeps_terminal_across_reconnect(framed: bool, outcome_closed: bool, resume_po
 struct FramedResume {
     runtime: Option<protocol::SessionRuntimeIdentity>,
     last_offset: Option<protocol::OutputOffset>,
-    /// Set when the last stream's teardown kept the terminal for a resumed
-    /// reconnect (no mode cleanup written). If the attach then ends without
-    /// reconnecting, the cleanup is written once at the final exit.
-    terminal_kept: bool,
 }
 
 impl FramedResume {
@@ -1044,6 +1064,12 @@ enum FramedEvent {
     },
     /// The runtime the following offsets belong to.
     Runtime(protocol::SessionRuntimeIdentity),
+    /// The stream reported an output range it no longer retains.
+    ///
+    /// The repaint that follows carries its own watermark, and the bytes below
+    /// the gap were never applied, so the resume point goes: a resume point
+    /// recorded before the gap would name an offset this client never saw.
+    Gap,
     /// The runtime's output ended; the daemon closes the stream after it.
     Exit,
 }
@@ -1066,6 +1092,14 @@ impl FramedDecoder {
     /// is malformed.
     fn feed(&mut self, input: &[u8]) -> Result<Vec<FramedEvent>, CliError> {
         self.buffer.extend_from_slice(input);
+        // A refused redeem answers the attach connection with one JSON line
+        // before any frame exists (the daemon validates the token before it
+        // streams). Reading it as a length prefix would turn the `{` into a
+        // ~2 GB frame size and report a meaningless framing error instead of
+        // the daemon's typed refusal.
+        if let Some(line_error) = self.take_refusal_line() {
+            return Err(line_error);
+        }
         let mut events = Vec::new();
         loop {
             if self.buffer.len() < 4 {
@@ -1137,11 +1171,13 @@ impl FramedDecoder {
                     });
                 }
                 // The missing range is not replayed; the snapshot that follows
-                // repaints and carries its own watermark. A frame kind this
-                // build does not know is ignored whole: its payload was never
-                // part of this client's offset contract.
-                protocol::AttachStreamFrameKind::Gap { .. }
-                | protocol::AttachStreamFrameKind::Unknown => {}
+                // repaints and carries its own watermark, and the resume point
+                // recorded before the gap would name an offset this client
+                // never applied. A frame kind this build does not know is
+                // ignored whole: its payload was never part of this client's
+                // offset contract.
+                protocol::AttachStreamFrameKind::Gap { .. } => events.push(FramedEvent::Gap),
+                protocol::AttachStreamFrameKind::Unknown => {}
                 protocol::AttachStreamFrameKind::Exit => events.push(FramedEvent::Exit),
             }
         }
@@ -1151,6 +1187,41 @@ impl FramedDecoder {
 
 fn framing_error(message: String) -> CliError {
     CliError::Io(std::io::Error::other(message))
+}
+
+impl FramedDecoder {
+    /// Consumes a one-line JSON refusal if the stream opened with one.
+    ///
+    /// Returns `None` while no complete line arrived yet and while the stream
+    /// carries frames: a frame's length prefix never starts with `{`, so the
+    /// first byte tells the two apart.
+    fn take_refusal_line(&mut self) -> Option<CliError> {
+        if self.buffer.first() != Some(&b'{') {
+            return None;
+        }
+        let newline = self.buffer.iter().position(|byte| *byte == b'\n')?;
+        let line: Vec<u8> = self.buffer.drain(..=newline).collect();
+        Some(refusal_error(&line))
+    }
+}
+
+/// Maps a refused attach's JSON line onto the daemon's typed error.
+///
+/// The line is a serialized [`protocol::Response`] carrying the error the
+/// redeem refused with (`session_not_running`, `attach_self_feedback`, ...);
+/// reporting it as such is what lets the caller decide about the session.
+fn refusal_error(line: &[u8]) -> CliError {
+    match protocol::tolerant::from_slice::<protocol::Response>(line) {
+        Ok(response) => match response.into_result() {
+            Ok(_value) => framing_error(
+                "framed attach opened with a response line that carries no error".to_owned(),
+            ),
+            Err(error) => CliError::Protocol(error),
+        },
+        Err(error) => framing_error(format!(
+            "framed attach opened with an undecodable refusal line: {error}"
+        )),
+    }
 }
 
 /// Feeds one read into the framed decoder and applies the decoded frames.
@@ -1164,8 +1235,19 @@ fn feed_framed_events(
     };
     let events = decoder.feed(input)?;
     for event in &events {
-        if let FramedEvent::Runtime(runtime) = event {
-            framed_resume.runtime = Some(runtime.clone());
+        match event {
+            FramedEvent::Runtime(runtime) => {
+                // Offsets belong to one runtime life: a restarted worker (or a
+                // recreated one) makes the remembered offset foreign, and
+                // presenting it would replay another life's range onto this
+                // screen. (#2536 R5, review finding 7)
+                if framed_resume.runtime.as_ref() != Some(runtime) {
+                    framed_resume.last_offset = None;
+                }
+                framed_resume.runtime = Some(runtime.clone());
+            }
+            FramedEvent::Gap => framed_resume.last_offset = None,
+            FramedEvent::Bytes { .. } | FramedEvent::Repaint { .. } | FramedEvent::Exit => {}
         }
     }
     Ok(events)
@@ -2338,6 +2420,7 @@ async fn forward_attached_stream<S, I, O>(
     shadow_compositor: &mut Option<Compositor>,
     framed: bool,
     resumed: bool,
+    cleanup_owed: &mut bool,
 ) -> Result<AttachStreamEnd, CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2372,6 +2455,13 @@ where
 
     let mut stream_input = PendingStreamInput::default();
     let mut framed_decoder = framed.then(FramedDecoder::new);
+    // A resume point the daemon cannot serve (it answered a raw stream, so the
+    // repaint never comes) still leaves the terminal modes of the kept stream
+    // set. Reset them before the first raw byte so the shell never inherits
+    // them. (#2536 R20)
+    if resumed && !framed {
+        restore_terminal_output_modes(&mut stdout).await?;
+    }
     let outcome: Result<AttachStreamEnd, CliError> = async {
         loop {
             if stream_input.detaching {
@@ -2441,11 +2531,32 @@ where
                         let mut repaint_reset = false;
                         for event in events {
                             match event {
-                                FramedEvent::Runtime(_) => {}
+                                FramedEvent::Runtime(_) | FramedEvent::Gap => {}
                                 FramedEvent::Exit => {
-                                    // The runtime ended; the daemon closes the
-                                    // stream, which the read path settles like
-                                    // any close.
+                                    // The runtime ended. The daemon closes the
+                                    // stream after this frame, so settle it like
+                                    // any close: a menu Remove or Kill that was
+                                    // running reports its result here.
+                                    if let Some(end) = handle_socket_read(
+                                        &[],
+                                        &mut stdout,
+                                        &mut modal,
+                                        &mut menu,
+                                        args,
+                                    )
+                                    .await?
+                                    {
+                                        let end = settle_stream_close(
+                                            end,
+                                            &control.target,
+                                            &mut menu,
+                                            &mut modal,
+                                            &mut terminal,
+                                            &mut stdout,
+                                        )
+                                        .await?;
+                                        return Ok(end);
+                                    }
                                     return Ok(AttachStreamEnd::StreamClosed);
                                 }
                                 FramedEvent::Bytes { payload, next } => {
@@ -2611,7 +2722,7 @@ where
         matches!(&outcome, Ok(AttachStreamEnd::StreamClosed)),
         framed_resume.resume_point().is_some(),
     );
-    framed_resume.terminal_kept = keep_terminal;
+    *cleanup_owed = keep_terminal;
     // Best-effort restore; do not mask the loop's real outcome with a teardown
     // write error.
     let teardown = async {
@@ -3698,6 +3809,7 @@ mod tests {
                 &mut None,
                 false,
                 false,
+                &mut false,
             )),
         )
         .await;
@@ -3869,6 +3981,7 @@ mod tests {
         let (client, _server, paths, _socket) = connect_stdin_test_client().await;
         let mut test_resume = FramedResume::default();
         let mut test_shadow = None;
+        let mut test_cleanup = false;
         let mut attach = Box::pin(forward_attached_stream(
             AttachIo {
                 stream,
@@ -3889,6 +4002,7 @@ mod tests {
             &mut test_shadow,
             framed,
             resumed,
+            &mut test_cleanup,
         ));
         tokio::select! {
             end = &mut attach => panic!("the attach loop ended: {end:?}"),

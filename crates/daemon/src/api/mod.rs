@@ -1029,6 +1029,7 @@ where
     let attach_stream_id = attach.stream_id.clone();
     let session_id = attach.session_id.clone();
     let cancel = attach.cancel.clone();
+    let ownership = attach.owner_watch.clone();
     let framed = attach
         .framed
         .then(|| attach.runtime_identity.clone())
@@ -1040,6 +1041,7 @@ where
                 &attach_stream_id,
                 &session_id,
                 is_owner,
+                ownership,
                 AttachControl {
                     cancel: &cancel,
                     stopping,
@@ -1065,6 +1067,7 @@ async fn run_worker_attach_bridge<S>(
     attach_stream_id: &str,
     session_id: &protocol::SessionId,
     is_owner: &(dyn Fn() -> bool + Sync),
+    ownership: tokio::sync::watch::Receiver<Option<String>>,
     control: AttachControl<'_>,
     data: &mut crate::runtime::DataStream,
     initial_input: Vec<u8>,
@@ -1086,6 +1089,7 @@ where
         attach_stream_id,
         session_id,
         is_owner,
+        ownership,
         control,
         initial_input,
         framed_identity,
@@ -1141,6 +1145,7 @@ async fn bridge_worker_frames<S, W>(
     attach_stream_id: &str,
     session_id: &protocol::SessionId,
     is_owner: &(dyn Fn() -> bool + Sync),
+    mut ownership: tokio::sync::watch::Receiver<Option<String>>,
     mut control: AttachControl<'_>,
     initial_input: Vec<u8>,
     framed_identity: Option<protocol::SessionRuntimeIdentity>,
@@ -1180,9 +1185,16 @@ where
         .map_err(AttachBridgeError::worker_stream)?;
         write_sequence = next_attach_sequence(write_sequence)?;
     }
-    let mut pending_send: Option<PendingWorkerSend<'_, W>> = None;
+    let mut pending_send: Option<(WorkerSendKind, PendingWorkerSend<'_, W>)> = None;
     let mut input = [0_u8; 8 * 1024];
     let framed = framed_identity.is_some();
+    // The worker counts the streams that own the session, not the plain attach
+    // streams, to decide whether it answers the basic terminal queries itself.
+    // The role arrives with the open frame and is kept right from here on; a
+    // worker below the resume version has no role and counts every stream as
+    // its owner, exactly as before.
+    let mut role_frames = identity.version >= pohunek_worker_protocol::ATTACH_RESUME_VERSION;
+    let mut owner_sent = is_owner();
     // A framed resume counts as started before its first frame: a resume at
     // the ring end sends no replay and no repaint, so the first live `output`
     // frame is the stream's start and must be accepted.
@@ -1332,7 +1344,8 @@ where
                     | FrameKind::AttachReady { .. }
                     | FrameKind::SearchHit { .. }
                     | FrameKind::SearchResult { .. }
-                    | FrameKind::Input { .. } => {
+                    | FrameKind::Input { .. }
+                    | FrameKind::AttachOwnership { .. } => {
                         return Err(AttachBridgeError::worker_message(
                             "worker sent an invalid attach frame",
                         ));
@@ -1359,13 +1372,18 @@ where
                 client_write = Some(writer);
                 written.map_err(AttachBridgeError::client_io)?;
             }
-            (writer, sent) = async {
-                pending_send.as_mut().expect("guarded pending worker send").await
+            (kind, writer, sent) = async {
+                let (kind, pending) = pending_send.as_mut().expect("guarded pending worker send");
+                let kind = *kind;
+                let (writer, sent) = pending.await;
+                (kind, writer, sent)
             }, if pending_send.is_some() => {
                 pending_send = None;
                 worker_write = Some(writer);
                 sent.map_err(AttachBridgeError::worker_stream)?;
-                write_sequence = next_attach_sequence(write_sequence)?;
+                if kind == WorkerSendKind::Input {
+                    write_sequence = next_attach_sequence(write_sequence)?;
+                }
             }
             read = client_read.read(&mut input), if pending_send.is_none() && !input_ended => {
                 let count = read.map_err(AttachBridgeError::client_io)?;
@@ -1386,12 +1404,33 @@ where
                 );
                 last_input_acked = false;
                 let writer = worker_write.take().expect("the worker writer is idle");
-                pending_send = Some(Box::pin(send_owned_attach_input(
-                    writer,
-                    identity,
-                    (write_sequence, control.on_submit),
-                    input[..count].to_vec(),
-                )));
+                pending_send = Some((
+                    WorkerSendKind::Input,
+                    Box::pin(send_owned_attach_input(
+                        writer,
+                        identity,
+                        (write_sequence, control.on_submit),
+                        input[..count].to_vec(),
+                    )),
+                ));
+            }
+            changed = ownership.changed(), if role_frames && pending_send.is_none() => {
+                if changed.is_err() {
+                    // The ownership entry is gone with the session: no further
+                    // role can arrive for this stream.
+                    role_frames = false;
+                    continue;
+                }
+                let owner = ownership.borrow().as_deref() == Some(attach_stream_id);
+                if owner == owner_sent {
+                    continue;
+                }
+                owner_sent = owner;
+                let writer = worker_write.take().expect("the worker writer is idle");
+                pending_send = Some((
+                    WorkerSendKind::Ownership,
+                    Box::pin(send_owned_attach_ownership(writer, identity, owner)),
+                ));
             }
             () = async {
                 match control.hangup.as_mut() {
@@ -1614,6 +1653,16 @@ fn public_screen_model(model: pohunek_worker_protocol::ScreenModelId) -> protoco
     }
 }
 
+/// What a pending worker send carries, so the completion arm knows whether it
+/// consumed an input sequence number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerSendKind {
+    /// One chunk of the attached client's input.
+    Input,
+    /// The stream's ownership role after a mid-stream change.
+    Ownership,
+}
+
 /// [`send_worker_attach_input`] over an owned writer, which it returns with
 /// the result so the send can stay pending across `select!` iterations.
 async fn send_owned_attach_input<'a, W>(
@@ -1626,6 +1675,38 @@ where
     W: AsyncWrite + Unpin + Send,
 {
     let sent = send_worker_attach_input(&mut writer, identity, sequence, bytes).await;
+    (writer, sent)
+}
+
+/// Sends the stream's changed ownership role over the worker attach stream.
+///
+/// The worker counts live owner streams to decide whether it answers the basic
+/// terminal queries itself, so a demoted owner stops it and a promoted viewer
+/// starts it. The frame carries no payload and no input sequence.
+async fn send_owned_attach_ownership<'a, W>(
+    mut writer: tokio::io::WriteHalf<&'a mut W>,
+    identity: &'a WorkerFrameIdentity,
+    owner: bool,
+) -> (tokio::io::WriteHalf<&'a mut W>, Result<(), io::Error>)
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    let sent = async {
+        let frame = DataFrame::new(
+            FrameHeader {
+                version: identity.version,
+                stream_id: identity.stream_id.clone(),
+                worker_instance_id: identity.worker_instance_id.clone(),
+                kind: FrameKind::AttachOwnership { owner },
+            },
+            Vec::new(),
+        )
+        .map_err(io::Error::other)?;
+        write_frame(&mut writer, &frame)
+            .await
+            .map_err(io::Error::other)
+    }
+    .await;
     (writer, sent)
 }
 
@@ -2053,6 +2134,7 @@ mod tests {
             "a-typed-error",
             &protocol::SessionId("s-typed-error".to_owned()),
             &|| true,
+            tokio::sync::watch::channel(None).1,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),
@@ -2093,6 +2175,7 @@ mod tests {
             "a-frame-error",
             &protocol::SessionId("s-frame-error".to_owned()),
             &|| true,
+            tokio::sync::watch::channel(None).1,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),
@@ -2196,6 +2279,7 @@ mod tests {
                 "a-framed",
                 &protocol::SessionId("s-framed".to_owned()),
                 &|| true,
+                tokio::sync::watch::channel(None).1,
                 AttachControl {
                     cancel: &CancellationToken::new(),
                     stopping: &CancellationToken::new(),
@@ -2314,6 +2398,7 @@ mod tests {
                 "a-resume-end",
                 &protocol::SessionId("s-resume-end".to_owned()),
                 &|| true,
+                tokio::sync::watch::channel(None).1,
                 AttachControl {
                     cancel: &CancellationToken::new(),
                     stopping: &CancellationToken::new(),
@@ -2397,6 +2482,7 @@ mod tests {
                 "a-no-resume",
                 &protocol::SessionId("s-no-resume".to_owned()),
                 &|| true,
+                tokio::sync::watch::channel(None).1,
                 AttachControl {
                     cancel: &CancellationToken::new(),
                     stopping: &CancellationToken::new(),
@@ -2465,6 +2551,7 @@ mod tests {
                 "a-viewer",
                 &protocol::SessionId("s-viewer".to_owned()),
                 &|| false,
+                tokio::sync::watch::channel(None).1,
                 AttachControl {
                     cancel: &CancellationToken::new(),
                     stopping: &CancellationToken::new(),
@@ -2580,6 +2667,7 @@ mod tests {
                 "a-partial",
                 &protocol::SessionId("s-partial".to_owned()),
                 &|| true,
+                tokio::sync::watch::channel(None).1,
                 AttachControl {
                     cancel: &CancellationToken::new(),
                     stopping: &CancellationToken::new(),
@@ -2665,6 +2753,7 @@ mod tests {
                     "a-submit",
                     &protocol::SessionId("s-submit".to_owned()),
                     &|| true,
+                    tokio::sync::watch::channel(None).1,
                     AttachControl {
                         cancel: &CancellationToken::new(),
                         stopping: &CancellationToken::new(),
@@ -2750,6 +2839,7 @@ mod tests {
             "a-replay",
             &protocol::SessionId("s-replay".to_owned()),
             &|| true,
+            tokio::sync::watch::channel(None).1,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),

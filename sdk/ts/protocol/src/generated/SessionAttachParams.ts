@@ -61,8 +61,12 @@ export type SessionAttachParams = {
   /**
    * Non-secret display label for this client, shown in `session.inspect`.
    *
-   * It is metadata only and never part of the ownership decision. Absent
-   * entries are shown without a label.
+   * The label is metadata, and it is also the returning owner's proof: an
+   * owner that disconnects keeps the session reserved for the grace window,
+   * and a later `auto` attach carrying the same label re-claims the role
+   * inside it. It is self-declared, never authenticated, so it decides
+   * nothing about a *connected* client's role and grants no `take` right.
+   * Absent entries are shown without a label.
    */
   client_label?: string;
   /**

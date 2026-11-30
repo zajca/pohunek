@@ -40,12 +40,13 @@ use crate::probe::ForegroundProbeFilter;
 /// PTY and counts only detached answering, which no attached client sees.
 const MAX_PENDING_REPLIES: usize = 16;
 
-/// The live attach streams of one PTY.
+/// The live attach streams of one PTY, by role.
 ///
-/// Zero means no client is attached and the worker answers the basic
-/// queries; a value above zero means a client's terminal is on the stream.
-/// The counter is shared between the query responder and the server, which
-/// raises it for the lifetime of each attach stream.
+/// `owners` counts the streams that own the session's input and geometry,
+/// which is what the basic-query responder reads: with no owner stream live
+/// the program has no terminal to answer it, because the daemon drops viewer
+/// input. A promoted viewer joins the count and a demoted owner leaves it, so
+/// the role follows the stream's own lifetime and updates.
 #[cfg_attr(
     not(feature = "test-util"),
     allow(
@@ -53,7 +54,25 @@ const MAX_PENDING_REPLIES: usize = 16;
         reason = "only the test-util re-export in lib.rs makes these public"
     )
 )]
-pub type AttachedStreams = Arc<AtomicUsize>;
+#[derive(Debug, Default)]
+pub struct AttachedStreams {
+    owners: AtomicUsize,
+}
+
+impl AttachedStreams {
+    /// Whether any attach stream that owns the session is live.
+    pub(crate) fn has_owner(&self) -> bool {
+        self.owners.load(Ordering::Acquire) > 0
+    }
+
+    fn add_owner(&self) {
+        self.owners.fetch_add(1, Ordering::Release);
+    }
+
+    fn remove_owner(&self) {
+        self.owners.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Raises and lowers the live-attach count of one PTY.
 ///
@@ -68,7 +87,10 @@ pub type AttachedStreams = Arc<AtomicUsize>;
         reason = "only the test-util re-export in lib.rs makes this public"
     )
 )]
-pub struct AttachStreamGuard(AttachedStreams);
+pub struct AttachStreamGuard {
+    count: Arc<AttachedStreams>,
+    owner: AtomicBool,
+}
 
 impl AttachStreamGuard {
     /// Raises the count for the lifetime of the guard.
@@ -80,15 +102,39 @@ impl AttachStreamGuard {
             reason = "only the test-util re-export in lib.rs makes this public"
         )
     )]
-    pub fn raise(count: AttachedStreams) -> Self {
-        count.fetch_add(1, Ordering::Release);
-        Self(count)
+    pub fn raise(count: Arc<AttachedStreams>, owner: bool) -> Self {
+        if owner {
+            count.add_owner();
+        }
+        Self {
+            count,
+            owner: AtomicBool::new(owner),
+        }
+    }
+
+    /// Records the role the daemon reports for this stream.
+    ///
+    /// A promoted viewer becomes the owner mid-stream: its own terminal
+    /// answers the program from then on, so the worker stops. A demoted owner
+    /// goes the other way, which is why the count follows the role and not
+    /// only the stream's lifetime.
+    pub(crate) fn set_owner(&self, owner: bool) {
+        if self.owner.swap(owner, Ordering::AcqRel) == owner {
+            return;
+        }
+        if owner {
+            self.count.add_owner();
+        } else {
+            self.count.remove_owner();
+        }
     }
 }
 
 impl Drop for AttachStreamGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        if self.owner.load(Ordering::Acquire) {
+            self.count.remove_owner();
+        }
     }
 }
 
@@ -110,7 +156,7 @@ pub(crate) struct QueryReplies {
     /// The live attach streams; zero means the worker may answer the basic
     /// queries. Probe replies are not gated on it: a session whose own
     /// runtime answers the probe does so while detached and attached alike.
-    attached: AttachedStreams,
+    attached: Arc<AttachedStreams>,
     /// Replies waiting for the writer, in stream order.
     pending: Mutex<VecDeque<PendingReply>>,
     /// Basic-query replies dropped because the queue was full.
@@ -124,7 +170,7 @@ pub(crate) struct QueryReplies {
 
 impl QueryReplies {
     /// Creates the responder of one PTY.
-    pub(crate) fn new(attached: AttachedStreams) -> Arc<Self> {
+    pub(crate) fn new(attached: Arc<AttachedStreams>) -> Arc<Self> {
         Arc::new(Self {
             attached,
             pending: Mutex::new(VecDeque::new()),
@@ -142,10 +188,10 @@ impl QueryReplies {
         self.push(PendingReply::Probe);
     }
 
-    /// Queues one basic-query reply, unless a client is attached or the
+    /// Queues one basic-query reply, unless an owner is attached or the
     /// queue is full.
     pub(crate) fn queue_query(&self, reply: Vec<u8>) {
-        if self.attached.load(Ordering::Acquire) > 0 {
+        if self.attached.has_owner() {
             return;
         }
         self.push(PendingReply::Query(reply));

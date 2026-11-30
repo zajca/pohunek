@@ -7764,6 +7764,51 @@ async fn attach_grace_lapse_promotes_the_oldest_connected_viewer() {
 
     registry.finish_attach(&redeemed_one.stream_id, None).await;
     registry.finish_attach(&redeemed_two.stream_id, None).await;
+
+    // An explicit viewer is never promoted: it asked for a role whose input the
+    // daemon drops, so promoting it would give the session an owner whose
+    // keystrokes never reach the PTY. The session stays ownerless instead.
+    // (#2533, review finding 3)
+    let viewer_session = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&viewer_session.id))
+        .await
+        .expect("owner token");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let mut explicit_viewer_params = attach_params(&viewer_session.id);
+    explicit_viewer_params.ownership = Some(protocol::AttachOwnership::Viewer);
+    let explicit_viewer = registry
+        .attach(&explicit_viewer_params)
+        .await
+        .expect("explicit viewer token");
+    let redeemed_explicit = registry
+        .redeem_attach(&explicit_viewer.stream_id)
+        .await
+        .expect("redeem explicit viewer");
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    assert!(
+        !registry.is_attach_owner(&viewer_session.id, &redeemed_explicit.stream_id),
+        "a client that attached as a viewer is never promoted"
+    );
+    let info = registry.inspect(&viewer_session.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        ownership.owner.is_none(),
+        "the session stays ownerless rather than promoting an explicit viewer"
+    );
+    registry
+        .finish_attach(&redeemed_explicit.stream_id, None)
+        .await;
+    registry
+        .stop(&viewer_session.id)
+        .await
+        .expect("stop session");
+
     registry.stop(&created.id).await.expect("stop session");
 }
 
@@ -7917,6 +7962,54 @@ async fn a_failed_take_restores_the_previous_owner() {
         registry.is_attach_owner(&created.id, &owner.stream_id),
         "the failed take restores the displaced owner"
     );
+
+    // A displaced owner that disconnected while the take was still pending must
+    // not become a phantom nobody can disconnect: its gone time is recorded
+    // when its stream ends, so restoring it still lets the role lapse and the
+    // remaining viewer take over. (review finding 4)
+    let phantom_case = registry.create(params()).await.expect("create session");
+    let displaced = registry
+        .attach(&attach_params(&phantom_case.id))
+        .await
+        .expect("owner token");
+    let redeemed_displaced = registry
+        .redeem_attach(&displaced.stream_id)
+        .await
+        .expect("redeem owner");
+    let attached_viewer = registry
+        .attach(&attach_params(&phantom_case.id))
+        .await
+        .expect("viewer token");
+    let redeemed_viewer = registry
+        .redeem_attach(&attached_viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+    let pending_take = {
+        let mut params = attach_params(&phantom_case.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        registry.attach(&params).await.expect("take token")
+    };
+    // The displaced owner's stream ends before the take redeems.
+    registry
+        .finish_attach(&redeemed_displaced.stream_id, None)
+        .await;
+    tokio::time::advance(ATTACH_TTL + TIMER_TICK).await;
+    let failure = registry
+        .redeem_attach(&pending_take.stream_id)
+        .await
+        .expect_err("the expired take token is gone");
+    assert_eq!(failure.code, "attach_not_found");
+    // The restored owner is gone, so the grace lapses and the connected viewer
+    // is promoted instead of the session staying reserved forever.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(
+        registry.is_attach_owner(&phantom_case.id, &redeemed_viewer.stream_id),
+        "a displaced owner that disconnected does not hold the role after its grace"
+    );
+    registry
+        .finish_attach(&redeemed_viewer.stream_id, None)
+        .await;
+    registry.stop(&phantom_case.id).await.expect("stop session");
     inhibitor.release().await;
     tokio::time::resume();
     registry
