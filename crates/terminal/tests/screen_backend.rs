@@ -234,6 +234,30 @@ fn new_reports_libghostty_in_its_snapshot_after_the_p3b_flip() {
     assert_eq!(snapshot.format_version, CURRENT_FORMAT_VERSION);
 }
 
+/// A cursor with a pending wrap answers the last column, not one past it:
+/// the vt100 fallback reported col == cols there and a CPR answered
+/// `cols+1`, while libghostty and a real terminal answer `cols`
+/// (review finding vt100-cpr-pending-wrap of #2622).
+#[test]
+fn a_pending_wrap_cursor_answers_the_last_column() {
+    let mut vt100 = TerminalTracker::with_model(ModelKind::Vt100, 2, 10);
+    let completed = vt100.feed_queries(b"xxxxxxxxxx\x1b[6n");
+    assert_eq!(completed.len(), 1, "one CPR query completed");
+    assert_eq!(
+        completed[0].cursor,
+        Some((0, 9)),
+        "the pending-wrap cursor is clamped to the last column"
+    );
+
+    #[cfg(feature = "libghostty")]
+    {
+        let mut ghostty = TerminalTracker::with_model(ModelKind::Libghostty, 2, 10);
+        let completed = ghostty.feed_queries(b"xxxxxxxxxx\x1b[6n");
+        assert_eq!(completed.len(), 1, "one CPR query completed");
+        assert_eq!(completed[0].cursor, Some((0, 9)), "libghostty agrees");
+    }
+}
+
 /// Fixtures whose visible text the two models are known to report
 /// differently (issue #2538 known gaps): a resize reflows the vt100 grid
 /// differently than libghostty, and the two models mark a soft wrap

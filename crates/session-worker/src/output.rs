@@ -8,10 +8,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::Notify;
 
-use pohunek_terminal::{ProbeGuard, ScreenLink, TerminalSnapshot, TerminalTracker};
+use pohunek_terminal::{
+    cursor_reply, CompletedQuery, ProbeGuard, ProbeSpan, Query, ScreenLink, TerminalSnapshot,
+    TerminalTracker, ATTRIBUTES_REPLY, STATUS_REPLY,
+};
 use pohunek_worker_protocol::MAX_DATA_PAYLOAD_BYTES;
 
-use crate::probe::ProbeReplies;
+use crate::query::{AttachedStreams, QueryReplies};
 
 /// Output-ring failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -213,6 +216,7 @@ impl OutputHub {
                 subscribers: Vec::new(),
                 completion: None,
                 probe: None,
+                replies: None,
             })),
             subscriber_limit,
             observation: Arc::new(Notify::new()),
@@ -233,13 +237,46 @@ impl OutputHub {
         if bytes.is_empty() {
             return Ok(());
         }
-        guard.terminal.feed(bytes);
         guard.terminal_snapshot = None;
+        let completed_queries = guard.terminal.feed_queries(bytes);
         let probes = guard.terminal.take_probes();
-        if let Some(responder) = guard.probe.as_mut() {
-            for span in probes {
-                if responder.guard.admit(span) {
-                    responder.replies.queue();
+        // Probe replies and basic-query replies share one queue and are
+        // queued in stream order: a program that asks a probe and a basic
+        // query in one burst reads the answers in the order it asked, like
+        // on a real terminal. The order is load-bearing — pi 1.4.0 never
+        // announces its program status when the DA1 reply overtakes the
+        // probe reply.
+        let replies = guard.replies.clone();
+        let mut probe = guard.probe.as_mut();
+        if replies.is_some() || probe.is_some() {
+            let mut queries = completed_queries.into_iter().peekable();
+            let mut spans = probes.into_iter().peekable();
+            while let Some(next) = merge_next(&mut spans, &mut queries) {
+                match next {
+                    NextReply::Probe(span) => {
+                        if let Some(responder) = probe.as_mut() {
+                            if responder.guard.admit(span) {
+                                if let Some(replies) = &replies {
+                                    replies.queue_probe();
+                                }
+                            }
+                        }
+                    }
+                    NextReply::Query(query) => {
+                        if let Some(replies) = &replies {
+                            // A failed cursor read answers nothing: a wrong
+                            // cursor is worse than no answer, and the program
+                            // falls back on its timeout.
+                            let reply = match query.query {
+                                Query::Attributes => Some(ATTRIBUTES_REPLY.to_vec()),
+                                Query::Status => Some(STATUS_REPLY.to_vec()),
+                                Query::Cursor => query.cursor.map(cursor_reply),
+                            };
+                            if let Some(reply) = reply {
+                                replies.queue_query(reply);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -294,18 +331,37 @@ impl OutputHub {
 
     /// Starts queueing a reply for every answerable OSC 7501 probe.
     ///
-    /// Call it before the first output is pushed, so no probe is missed.
+    /// Call it before the first output is pushed, so no probe is missed. The
+    /// probe replies join the shared reply queue of [`Self::answer_queries`]
+    /// in stream order.
     ///
     /// `conditional` marks a responder that answers only some programs; the
     /// terminal's own reply is then not the worker's to drop.
-    pub(crate) fn answer_probes(&self, conditional: bool) -> Arc<ProbeReplies> {
-        let replies = Arc::new(ProbeReplies::default());
-        lock(&self.inner).probe = Some(ProbeResponder {
+    pub(crate) fn answer_probes(&self, attached: AttachedStreams, conditional: bool) {
+        let mut state = lock(&self.inner);
+        state.ensure_replies(attached);
+        state.probe = Some(ProbeResponder {
             guard: ProbeGuard::default(),
-            replies: Arc::clone(&replies),
             conditional,
         });
-        replies
+    }
+
+    /// Arms the basic-query responder, which answers every DA1, DSR 5 and CPR
+    /// query of the PTY while `attached` counts no attach stream. The same
+    /// queue also carries the probe replies armed by [`Self::answer_probes`].
+    ///
+    /// Call it before the first output is pushed, so no query is missed.
+    pub(crate) fn answer_queries(&self, attached: AttachedStreams) -> Arc<QueryReplies> {
+        lock(&self.inner).ensure_replies(attached)
+    }
+
+    /// How many query replies were dropped while no writer could take them.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn withheld_query_replies(&self) -> u64 {
+        lock(&self.inner)
+            .replies
+            .as_ref()
+            .map_or(0, |replies| replies.withheld_queries())
     }
 
     /// Whether [`Self::answer_probes`] armed a responder that answers every
@@ -317,12 +373,13 @@ impl OutputHub {
             .is_some_and(|responder| !responder.conditional)
     }
 
-    /// How many probe replies the foreground filter refused so far.
+    /// How many probe replies were dropped so far: the foreground filter
+    /// refused them or the reply queue was full.
     pub(crate) fn withheld_probe_replies(&self) -> u64 {
         lock(&self.inner)
-            .probe
+            .replies
             .as_ref()
-            .map_or(0, |responder| responder.replies.withheld())
+            .map_or(0, |replies| replies.withheld_probes())
     }
 
     /// Atomically snapshots retained output and registers a live subscriber.
@@ -439,8 +496,8 @@ impl OutputHub {
             OutputCloseReason::Forced => OutputCompletion::ForcedClosed { next_offset },
         };
         state.completion = Some(completion);
-        if let Some(responder) = &state.probe {
-            responder.replies.close();
+        if let Some(replies) = &state.replies {
+            replies.close();
         }
         for weak in state.subscribers.drain(..) {
             if let Some(queue) = weak.upgrade() {
@@ -501,15 +558,45 @@ struct HubState {
     subscribers: Vec<Weak<SubscriberQueue>>,
     completion: Option<OutputCompletion>,
     probe: Option<ProbeResponder>,
+    /// The shared reply queue of the PTY: basic-query replies while no client
+    /// is attached, and probe replies, both in stream order.
+    replies: Option<Arc<QueryReplies>>,
 }
 
-/// Decides and queues the replies to OSC 7501 probes found in the output.
+/// Decides which OSC 7501 probes found in the output are answered; the
+/// replies themselves join the shared reply queue of the hub.
 #[derive(Debug)]
 struct ProbeResponder {
     guard: ProbeGuard,
-    replies: Arc<ProbeReplies>,
     /// Whether the replies are written only for listed foreground programs.
     conditional: bool,
+}
+
+/// The next reply of a feed, probe or basic query, whichever completed first.
+#[derive(Debug)]
+enum NextReply {
+    Probe(ProbeSpan),
+    Query(CompletedQuery),
+}
+
+/// Picks the reply that completed first in the stream, advancing the list
+/// it came from. Both lists arrive sorted by their end offset.
+fn merge_next(
+    spans: &mut std::iter::Peekable<std::vec::IntoIter<ProbeSpan>>,
+    queries: &mut std::iter::Peekable<std::vec::IntoIter<CompletedQuery>>,
+) -> Option<NextReply> {
+    match (spans.peek(), queries.peek()) {
+        (Some(span), Some(query)) => {
+            if span.end <= query.end {
+                spans.next().map(NextReply::Probe)
+            } else {
+                queries.next().map(NextReply::Query)
+            }
+        }
+        (Some(_), None) => spans.next().map(NextReply::Probe),
+        (None, Some(_)) => queries.next().map(NextReply::Query),
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,6 +606,19 @@ enum OutputCloseReason {
 }
 
 impl HubState {
+    /// Returns the shared reply queue, creating it on first arming.
+    ///
+    /// The basic-query responder and the probe responder arm the same queue,
+    /// so both kinds of reply are written by one task in stream order.
+    fn ensure_replies(&mut self, attached: AttachedStreams) -> Arc<QueryReplies> {
+        if let Some(replies) = &self.replies {
+            return Arc::clone(replies);
+        }
+        let replies = QueryReplies::new(attached);
+        self.replies = Some(Arc::clone(&replies));
+        replies
+    }
+
     /// Returns the terminal state at the current ring end.
     ///
     /// Builds and caches the snapshot when a feed or resize invalidated it. A

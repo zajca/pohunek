@@ -127,6 +127,7 @@ MACOS_BUCKETS = {
             "(package(=pohunek-daemon) and test(/(^|::)regenerate_[a-z0-9_]+$/))",
             "(package(=pohunek-cli) and binary(=all) and test(/^claude_package::capture_the_real_claude_/))",
             "(package(=pohunek-session-worker) and binary(=output_path_cost))",
+            "(package(=pohunek-daemon) and binary(=remote_echo_latency))",
         )),
     ),
     # Real-upstream tests of the runtime packages and of the Codex subagent

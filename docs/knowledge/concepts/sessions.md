@@ -1241,7 +1241,15 @@ Whenever an attach attempt ends (detach, session stop, typed failure, unexpected
 EOF, or reconnect) the CLI restores normal terminal output modes after replaying
 any buffered menu output. This disables mouse and focus reporting, bracketed
 paste, alternate-screen state, and TUI cursor/scroll modes before returning
-control to the parent shell.
+control to the parent shell. When the terminal sets `OSC7577_TOKEN`, the attach
+also reports itself to the terminal through OSC 7577 on attach and sends a
+`clear=1` report on a purposeful detach, so a protocol terminal can resume the
+session (issue #2541).
+
+While no client is attached, the session worker answers the basic terminal
+queries (DA1, DSR 5, CPR) of the program on its own, so the program does not
+wait out its query timeout during a detached start (issue #2535); an attached
+client's terminal answers them instead, through the documented passthrough.
 
 Attach retries automatically after an unexpected daemon stream close. The
 settings live in `<config_dir>/attach.conf` (key=value lines, `#` comments;

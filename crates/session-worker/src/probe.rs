@@ -1,81 +1,19 @@
-//! Answers the OSC 7501 program-status probe of the PTY child.
+//! The foreground filter of the OSC 7501 program-status probe.
 //!
 //! A probe-waiting program (Claude Code, Pi) enables its status reports only
-//! after the terminal echoes `ESC ] 7501 ; ? ESC \`. The output hub queues one
-//! token per answerable probe; a dedicated task writes the reply through the
-//! [`WriteCoordinator`], so the reader thread never writes and a reply never
-//! lands inside a fragment. A reply may land between the fragments of a paced
-//! input plan while the plan's delay runs.
+//! after the terminal echoes `ESC ] 7501 ; ? ESC \`. The replies themselves
+//! are queued and written by the shared reply task of
+//! [`crate::query::answer_replies`], in stream order with the basic-query
+//! replies; this module only decides which programs the worker may answer.
 
 // Rust guideline compliant 2026-06-26
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::Notify;
 use tracing::{event, Level};
 
 use pohunek_platform::process::{HostInspector, Pid, ProcessInspector, ProcessMatchers};
-use pohunek_terminal::PROBE_REPLY;
 use pohunek_worker_protocol::ProcessPatterns;
-
-use crate::input::{InputFragment, WriteCoordinator};
-
-/// One-slot queue of pending probe replies.
-///
-/// A probe that arrives while a reply is pending coalesces into it.
-#[derive(Debug, Default)]
-pub(crate) struct ProbeReplies {
-    pending: AtomicBool,
-    closed: AtomicBool,
-    /// Replies the foreground filter refused.
-    withheld: AtomicU64,
-    wake: Notify,
-}
-
-impl ProbeReplies {
-    /// Queues one reply, merging with a pending one.
-    pub(crate) fn queue(&self) {
-        self.pending.store(true, Ordering::Release);
-        self.wake.notify_one();
-    }
-
-    /// Counts one refused reply, after its decision is final.
-    pub(crate) fn note_withheld(&self) {
-        self.withheld.fetch_add(1, Ordering::Release);
-    }
-
-    /// How many replies the foreground filter refused so far.
-    pub(crate) fn withheld(&self) -> u64 {
-        self.withheld.load(Ordering::Acquire)
-    }
-
-    /// Ends the queue; a waiting task observes it and stops.
-    pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.wake.notify_one();
-    }
-
-    /// Waits until a reply is pending, or returns `false` once the queue is
-    /// closed. The pending mark stays set until [`Self::take`], so probes that
-    /// arrive while the reply waits for the input lock join it.
-    async fn wait(&self) -> bool {
-        loop {
-            if self.closed.load(Ordering::Acquire) {
-                return false;
-            }
-            if self.pending.load(Ordering::Acquire) {
-                return true;
-            }
-            self.wake.notified().await;
-        }
-    }
-
-    /// Clears the pending mark; probes queued afterwards ask for a new reply.
-    fn take(&self) {
-        self.pending.store(false, Ordering::Release);
-    }
-}
 
 /// Decides whether the program in the PTY foreground may be answered.
 ///
@@ -119,7 +57,7 @@ impl ForegroundProbeFilter {
 
     /// Whether a process of the current foreground group matches a listed
     /// program. Any failure to read the group answers no.
-    fn allows(&self) -> bool {
+    pub(crate) fn allows(&self) -> bool {
         let Some(root_pid) = self.root_pid else {
             return false;
         };
@@ -157,48 +95,5 @@ impl ForegroundProbeFilter {
             .iter()
             .filter(|member| member.pgid == group)
             .any(|member| self.programs.iter().any(|program| program.matches(member)))
-    }
-}
-
-/// Writes one reply per queued token until the queue closes.
-///
-/// A reply the PTY does not accept within the control stall bound is dropped:
-/// the program then reads "no 7501" for this process and falls back to its
-/// screen output.
-pub(crate) async fn answer_probes(
-    replies: Arc<ProbeReplies>,
-    input: WriteCoordinator,
-    filter: Option<Arc<ForegroundProbeFilter>>,
-) {
-    while replies.wait().await {
-        if let Some(filter) = &filter {
-            let checked = Arc::clone(filter);
-            let allowed = tokio::task::spawn_blocking(move || checked.allows())
-                .await
-                .unwrap_or(false);
-            if !allowed {
-                replies.take();
-                replies.note_withheld();
-                event!(
-                    name: "worker.probe.reply.withheld",
-                    Level::DEBUG,
-                    "program status probe not answered: the foreground program is not listed",
-                );
-                continue;
-            }
-        }
-        let reply = InputFragment {
-            bytes: PROBE_REPLY.to_vec(),
-            delay_after: std::time::Duration::ZERO,
-        };
-        if let Err(error) = input.execute_reply(reply, || replies.take()).await {
-            replies.take();
-            event!(
-                name: "worker.probe.reply.dropped",
-                Level::DEBUG,
-                error.message = %error,
-                "program status probe reply dropped: {{error.message}}",
-            );
-        }
     }
 }

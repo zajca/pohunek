@@ -996,6 +996,64 @@ without passwordless sudo, and the rehearsal's macOS scenario job
 so it never waits for the bundle) runs them with
 `POHUNEK_SMOKE_TESTS_REQUIRE_ISOLATED_RUN=1`, so they cannot skip there).
 
+## Benchmarks
+
+The hot paths named by the Rust guideline M-HOTPATH (`.agents/rust-guidelines/08_performance_guidelines.md`)
+are measured with Criterion harnesses under the owning crate's `benches/`
+directory. The first harness is `crates/session-worker/benches/output_push.rs`
+for `OutputHub::push`, the per-PTY-read hot path of the worker output relay
+(issue #2247). The harness was added as a Criterion `benches/` target instead
+of an `xtask` command because Criterion owns the warm-up, sampling and
+outlier-aware statistics that make a per-read cost stable and comparable
+across runs, while an `xtask` command would only re-implement them; plain
+`cargo bench` runs it with no daemon or fixture environment.
+
+```bash
+cargo bench -p pohunek-session-worker --bench output_push
+```
+
+The default build links the `libghostty` screen model, so export
+`LIBGHOSTTY_VT_DIR` for the build exactly as for a test build. The result is
+only comparable on the same machine: record the host (CPU model, core count),
+the commit and the command with every number. CI never gates on timings —
+benchmarks are local evidence.
+
+A change that touches a measured hot path attaches a before/after run of the
+relevant harness to its pull request (after `main` and after the change, same
+machine); a run the author cannot reproduce is not attached. The allocator
+and CPU-time view of the same output path stays in the ad hoc measurement
+binary `crates/session-worker/tests/output_path_cost.rs`, run by hand with
+`cargo nextest run --release -p pohunek-session-worker --test output_path_cost
+--run-ignored only --no-capture`.
+
+The keystroke echo latency of a remote attach under an output flood (issue
+#2537) is measured by a hand-run scenario in the daemon suite:
+
+```bash
+cargo nextest run --release -p pohunek-daemon --test remote_echo_latency --run-ignored only --no-capture
+```
+
+It drives the real remote-attach path of the daemon through a user-space
+throttling proxy (a token-bucket bandwidth cap plus a fixed per-chunk delay,
+the unprivileged equivalent of `tc netem`), floods one session with output,
+types into it and prints the keystroke-to-echo latency next to the idle
+baseline. It needs the built worker binary (`cargo build -p
+pohunek-session-worker --bin pohunek-sessiond`) and runs on loopback only.
+
+Recorded in three full runs at 124466eb5 on an idle AMD Ryzen 9 9900X
+(Linux 7.3.6-arch1 x86_64, rustc 1.99.0) over the 1 MiB/s-per-direction,
+20 ms-per-chunk link (30 idle and 10 flood marker keystrokes after an 8 MiB
+flood warm-up): the idle baseline echoes in 43-46 ms (per-run minimum 43-44
+ms, median 44 ms); under the flood the per-sample minimum was 7723-7781 ms,
+the per-run medians 8260-8758 ms and the per-run maxima 11232-11652 ms
+(11.2-11.7 s). Each timed keystroke is a nonce-indexed per-sample marker
+token `Q<run nonce>-<sample index>Z` matched contiguously in the bytes
+received after the send, and a sample below the 2 x LINK_DELAY floor fails
+the run, so a repaint carrying an earlier sample's echo can never end a
+sample early; earlier runs that posted 39-671 ms (or a 244 ms minimum) flood
+values matched such stale bytes and under-reported. Only a wedged attach is
+bounded (120 s); no per-keystroke latency bound is asserted.
+
 ## Conventions that matter here
 
 - **Rust guidelines are mandatory.** The Microsoft Pragmatic Rust Guidelines
