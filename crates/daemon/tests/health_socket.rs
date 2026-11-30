@@ -7606,6 +7606,616 @@ async fn reattach_starts_from_current_snapshot_after_historical_resizes() {
     let _ = handle.await;
 }
 
+/// Sends a `session.attach` with the full parameter set and returns the raw
+/// response, so framed scenarios can assert on the echo and refusal scenarios
+/// on the error.
+async fn attach_session_full(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    params: SessionAttachParams,
+) -> Response {
+    let req = Request::make(
+        "session-attach-full",
+        method::SESSION_ATTACH,
+        serde_json::to_value(params).expect("serialize attach params"),
+    );
+    exchange(framed, &req).await
+}
+
+fn framed_attach_params(
+    id: &SessionId,
+    resume: Option<protocol::AttachResumePoint>,
+) -> SessionAttachParams {
+    SessionAttachParams {
+        session_id: id.clone(),
+        initial_dimensions: None,
+        origin_session_id: None,
+        origin_daemon_id: None,
+        origin_worker_id: None,
+        ownership: None,
+        client_label: Some("test-framed".to_owned()),
+        stream_format: Some(protocol::AttachStreamFormat::Framed),
+        resume,
+    }
+}
+
+/// Reads length-prefixed attach frames until `done` accepts them, keeping any
+/// undecoded tail in `buffer`.
+async fn read_attach_frames_until(
+    stream: &mut UnixStream,
+    buffer: &mut Vec<u8>,
+    done: impl Fn(&[protocol::AttachStreamFrame]) -> bool,
+) -> Vec<protocol::AttachStreamFrame> {
+    wait::guard("framed attach frames arrive before timeout", async {
+        let mut frames = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            if done(&frames) {
+                return frames;
+            }
+            let n = stream.read(&mut buf).await.expect("read framed stream");
+            assert_ne!(n, 0, "framed stream closed before the expected frames");
+            buffer.extend_from_slice(&buf[..n]);
+            // Split off only complete frames: `decode` consumes the length
+            // prefix even when the document is still incomplete.
+            while buffer.len() >= 4 {
+                let length =
+                    u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+                assert!(
+                    length <= protocol::MAX_ATTACH_FRAME_BYTES,
+                    "framed attach frame is {length} bytes; maximum is {}",
+                    protocol::MAX_ATTACH_FRAME_BYTES
+                );
+                if buffer.len() < 4 + length {
+                    break;
+                }
+                let rest = buffer.split_off(4 + length);
+                let frame_bytes = std::mem::replace(&mut *buffer, rest);
+                frames.push(
+                    protocol::AttachStreamFrame::decode_document(&frame_bytes[4..])
+                        .unwrap_or_else(|error| panic!("invalid attach frame: {error}")),
+                );
+            }
+        }
+    })
+    .await
+}
+
+/// The runtime identity and last applied offset of a decoded frame run, as the
+/// next attach presents them.
+fn resume_point_of(frames: &[protocol::AttachStreamFrame]) -> Option<protocol::AttachResumePoint> {
+    let runtime = frames.iter().find_map(|frame| match &frame.kind {
+        protocol::AttachStreamFrameKind::Runtime { runtime } => Some(runtime.clone()),
+        _ => None,
+    })?;
+    let mut last: Option<protocol::OutputOffset> = None;
+    for frame in frames {
+        match &frame.kind {
+            protocol::AttachStreamFrameKind::Replay { offset }
+            | protocol::AttachStreamFrameKind::Output { offset } => {
+                last = Some(protocol::OutputOffset::new(
+                    offset.get() + frame.payload().len() as u64,
+                ));
+            }
+            protocol::AttachStreamFrameKind::Snapshot { snapshot, fragment } => {
+                let complete = fragment.as_ref().is_none_or(|fragment| {
+                    fragment.offset + frame.payload().len() as u64 >= fragment.total_bytes
+                });
+                if complete {
+                    last = Some(snapshot.watermark);
+                }
+            }
+            _ => {}
+        }
+    }
+    protocol::AttachResumePoint::new(
+        runtime.worker_instance_id().to_owned(),
+        runtime.runtime_generation(),
+        last?,
+    )
+    .ok()
+}
+
+fn has_marker(frames: &[protocol::AttachStreamFrame], marker: &[u8]) -> bool {
+    frames
+        .iter()
+        .any(|frame| frame.payload().windows(marker.len()).any(|w| w == marker))
+}
+
+/// An attach without `stream_format` keeps today's raw byte stream: no echo in
+/// the result, and the stream body is the repaint plus live bytes, not
+/// length-prefixed frames. (#2536 R1)
+#[tokio::test]
+async fn attach_without_stream_format_stays_raw() {
+    let socket = temp_socket("attach-raw-stays");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let result = attach_session(&mut control, &created.id).await;
+    assert_eq!(
+        result.stream_format, None,
+        "an old client gets no format echo"
+    );
+    let mut raw = open_attach_stream(&socket, &result.stream_id).await;
+    raw.write_all(b"printf 'RAW-MARK-%s\\n' OK\n")
+        .await
+        .expect("send marker input");
+    let bytes = read_until_marker(&mut raw, b"RAW-MARK-OK").await;
+    assert!(
+        bytes.windows(2).any(|w| w == b"\x1b["),
+        "the raw stream carries ANSI repaint bytes, got: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        protocol::AttachStreamFrame::decode(&mut &*bytes).is_err(),
+        "the raw stream is not a length-prefixed frame document"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A framed attach with no resume echoes `framed`, opens with the runtime
+/// frame, then a complete snapshot repaint, then output frames with offsets
+/// contiguous from the snapshot watermark. (#2536 R2)
+#[tokio::test]
+async fn framed_attach_starts_with_a_snapshot_and_contiguous_offsets() {
+    let socket = temp_socket("attach-framed-start");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let response = attach_session_full(&mut control, framed_attach_params(&created.id, None)).await;
+    let result: SessionAttachResult =
+        serde_json::from_value(ok_payload(response)).expect("attach result");
+    assert_eq!(
+        result.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "the daemon echoes the framed format"
+    );
+
+    let mut stream = open_attach_stream(&socket, &result.stream_id).await;
+    stream
+        .write_all(b"printf 'FRAMED-START-%s\\n' MARK\n")
+        .await
+        .expect("send marker input");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"FRAMED-START-MARK")
+    })
+    .await;
+
+    assert!(
+        matches!(
+            frames[0].kind,
+            protocol::AttachStreamFrameKind::Runtime { .. }
+        ),
+        "the framed stream opens with the runtime frame: {:?}",
+        frames[0].kind
+    );
+    let snapshot_count = frames
+        .iter()
+        .filter(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. }))
+        .count();
+    assert!(snapshot_count >= 1, "a fresh framed attach repaints first");
+    let watermark = match &frames[1].kind {
+        protocol::AttachStreamFrameKind::Snapshot { snapshot, .. } => snapshot.watermark,
+        other => panic!("expected a snapshot frame after runtime, got {other:?}"),
+    };
+    // The snapshot fragments carry their position inside one complete repaint.
+    let mut repaint_bytes = 0_u64;
+    let mut total = None;
+    for frame in &frames[1..=snapshot_count] {
+        let protocol::AttachStreamFrameKind::Snapshot { fragment, .. } = &frame.kind else {
+            panic!("expected a snapshot fragment");
+        };
+        let fragment = fragment.expect("v9 snapshot frames carry their repaint position");
+        assert_eq!(fragment.offset, repaint_bytes);
+        total = Some(fragment.total_bytes);
+        repaint_bytes += frame.payload().len() as u64;
+    }
+    assert_eq!(
+        total,
+        Some(repaint_bytes),
+        "the fragments tile the complete repaint"
+    );
+    // Output offsets continue contiguously from the watermark.
+    let mut expected = watermark.get();
+    for frame in &frames[1 + snapshot_count..] {
+        match &frame.kind {
+            protocol::AttachStreamFrameKind::Output { offset } => {
+                assert_eq!(
+                    offset.get(),
+                    expected,
+                    "output is contiguous from the watermark"
+                );
+                expected += frame.payload().len() as u64;
+            }
+            protocol::AttachStreamFrameKind::Replay { offset } => {
+                assert_eq!(offset.get(), expected);
+                expected += frame.payload().len() as u64;
+            }
+            _ => {}
+        }
+    }
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A framed reattach with a resume point replays exactly the missing bytes:
+/// no repaint frame, replay offsets starting at the resume point. (#2536 R3)
+#[tokio::test]
+async fn framed_reattach_replays_only_the_missing_bytes() {
+    let socket = temp_socket("attach-framed-reattach");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let first: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    let mut stream = open_attach_stream(&socket, &first.stream_id).await;
+    stream
+        .write_all(b"printf 'FIRST-%s\\n' MARK\n")
+        .await
+        .expect("send first marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"FIRST-MARK")
+    })
+    .await;
+    let point = resume_point_of(&frames).expect("resume point after the first marker");
+    drop(stream);
+
+    // During the outage the session produces more output through a second
+    // attach that carries no resume point.
+    let second: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    let mut stream_two = open_attach_stream(&socket, &second.stream_id).await;
+    stream_two
+        .write_all(b"printf 'MISSED-%s\\n' MARK\n")
+        .await
+        .expect("send missed marker");
+    let mut buffer_two = Vec::new();
+    let _ = read_attach_frames_until(&mut stream_two, &mut buffer_two, |frames| {
+        has_marker(frames, b"MISSED-MARK")
+    })
+    .await;
+    drop(stream_two);
+
+    // Reattach with the resume point: only the missing bytes replay.
+    let third: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(
+            &mut control,
+            framed_attach_params(&created.id, Some(point.clone())),
+        )
+        .await,
+    ))
+    .expect("reattach result");
+    let mut stream_three = open_attach_stream(&socket, &third.stream_id).await;
+    let mut buffer_three = Vec::new();
+    let frames = read_attach_frames_until(&mut stream_three, &mut buffer_three, |frames| {
+        has_marker(frames, b"MISSED-MARK")
+    })
+    .await;
+    assert!(
+        matches!(
+            frames[0].kind,
+            protocol::AttachStreamFrameKind::Runtime { .. }
+        ),
+        "the reattach opens with the runtime frame"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. })),
+        "a resume reattach must not repaint"
+    );
+    let replay = frames
+        .iter()
+        .find(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Replay { .. }))
+        .expect("the reattach replays the missing bytes");
+    let protocol::AttachStreamFrameKind::Replay { offset } = &replay.kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        *offset,
+        point.after_offset(),
+        "the replay starts exactly at the resume point"
+    );
+    assert!(
+        has_marker(&frames, b"MISSED-MARK"),
+        "the replay covers the bytes produced during the outage"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A resume point the ring has evicted replays a gap plus a complete snapshot
+/// instead of the lost bytes. (#2536 R4)
+#[tokio::test]
+async fn framed_reattach_after_eviction_falls_back_to_a_snapshot() {
+    let socket = temp_socket("attach-framed-evicted");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        // A tiny ring evicts the resume point as soon as the outage produces
+        // more than this many bytes.
+        output_history_limit_bytes: 1024,
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let first: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    assert_eq!(
+        first.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "first attach echoes framed"
+    );
+    let mut stream = open_attach_stream(&socket, &first.stream_id).await;
+    stream
+        .write_all(b"printf 'EVICT-FIRST-%s\\n' MARK\n")
+        .await
+        .expect("send first marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"EVICT-FIRST-MARK")
+    })
+    .await;
+    let point = resume_point_of(&frames).expect("resume point");
+    drop(stream);
+
+    // Flood the ring past its limit during the outage.
+    let second: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    assert_eq!(
+        second.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "second attach echoes framed"
+    );
+    let mut stream_two = open_attach_stream(&socket, &second.stream_id).await;
+    stream_two
+        .write_all(b"i=1; while [ $i -le 200 ]; do printf 'FLOOD-%s-' \"$i\"; i=$((i+1)); done; printf '\\n'\n")
+        .await
+        .expect("send flood");
+    let mut buffer_two = Vec::new();
+    let _ = read_attach_frames_until(&mut stream_two, &mut buffer_two, |frames| {
+        has_marker(frames, b"FLOOD-200-")
+    })
+    .await;
+    drop(stream_two);
+
+    let third: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(
+            &mut control,
+            framed_attach_params(&created.id, Some(point.clone())),
+        )
+        .await,
+    ))
+    .expect("reattach result");
+    assert_eq!(
+        third.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "evicted reattach echoes framed"
+    );
+    let mut stream_three = open_attach_stream(&socket, &third.stream_id).await;
+    let mut buffer_three = Vec::new();
+    let frames = read_attach_frames_until(&mut stream_three, &mut buffer_three, |frames| {
+        frames
+            .iter()
+            .filter(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. }))
+            .count()
+            >= 1
+            && frames
+                .iter()
+                .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Gap { .. }))
+    })
+    .await;
+    let gap = frames
+        .iter()
+        .find_map(|frame| match &frame.kind {
+            protocol::AttachStreamFrameKind::Gap {
+                missing_start,
+                missing_end,
+                ..
+            } => Some((*missing_start, *missing_end)),
+            _ => None,
+        })
+        .expect("the evicted resume point reports a gap");
+    assert_eq!(
+        gap.0,
+        point.after_offset(),
+        "the gap starts at the resume point"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. })),
+        "a complete repaint follows the gap"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A resume point naming another worker life is dropped at mint: the reattach
+/// succeeds but starts from a snapshot, never the stale offset. (#2536 R5)
+#[tokio::test]
+async fn framed_reattach_to_a_replaced_worker_rejects_the_stale_offset() {
+    let socket = temp_socket("attach-framed-stale-life");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let stale = protocol::AttachResumePoint::new(
+        "worker-from-before-the-stop",
+        protocol::RuntimeGeneration::new(99),
+        protocol::OutputOffset::new(12),
+    )
+    .expect("stale resume point");
+    let result: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, Some(stale))).await,
+    ))
+    .expect("attach result");
+    assert_eq!(
+        result.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "the echo is unaffected; the stale offset is dropped instead"
+    );
+    let mut stream = open_attach_stream(&socket, &result.stream_id).await;
+    stream
+        .write_all(b"printf 'STALE-%s\\n' MARK\n")
+        .await
+        .expect("send marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"STALE-MARK")
+    })
+    .await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. })),
+        "a stale worker life replays the snapshot, never the offset"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Replay { .. })),
+        "no replay frame carries the stale offset"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A framed reattach that applies new dimensions repaints at the new size:
+/// the attach's own geometry change forces the snapshot seed. (#2536 R8)
+#[tokio::test]
+async fn framed_reattach_with_new_dimensions_repaints() {
+    let socket = temp_socket("attach-framed-new-dims");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let first: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    let mut stream = open_attach_stream(&socket, &first.stream_id).await;
+    stream
+        .write_all(b"printf 'DIMS-%s\\n' MARK\n")
+        .await
+        .expect("send marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"DIMS-MARK")
+    })
+    .await;
+    let point = resume_point_of(&frames).expect("resume point");
+    drop(stream);
+
+    let mut params = framed_attach_params(&created.id, Some(point));
+    params.initial_dimensions = Some(TerminalDimensions::new(100, 30).expect("dimensions"));
+    let second: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, params).await))
+            .expect("reattach result");
+    let mut stream_two = open_attach_stream(&socket, &second.stream_id).await;
+    stream_two
+        .write_all(b"printf 'NEWDIMS-%s\\n' MARK\n")
+        .await
+        .expect("send marker");
+    let mut buffer_two = Vec::new();
+    let frames = read_attach_frames_until(&mut stream_two, &mut buffer_two, |frames| {
+        has_marker(frames, b"NEWDIMS-MARK")
+    })
+    .await;
+    let snapshot = frames
+        .iter()
+        .find_map(|frame| match &frame.kind {
+            protocol::AttachStreamFrameKind::Snapshot { snapshot, .. } => Some(snapshot),
+            _ => None,
+        })
+        .expect("the dimension-changing reattach repaints");
+    assert_eq!(
+        (snapshot.dimensions.cols(), snapshot.dimensions.rows()),
+        (100, 30),
+        "the repaint is at the attach's new geometry"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Replay { .. })),
+        "a geometry change never replays old-size bytes"
+    );
+    let resized = inspect_session(&mut control, &created.id).await;
+    assert_eq!((resized.cols, resized.rows), (100, 30));
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// `resume` without `stream_format: framed` is refused with `bad_request` and
+/// no stream is minted. (#2536 R16)
+#[tokio::test]
+async fn resume_without_framed_is_refused() {
+    let socket = temp_socket("attach-resume-without-framed");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let mut params = framed_attach_params(&created.id, None);
+    params.stream_format = None;
+    params.resume = Some(
+        protocol::AttachResumePoint::new(
+            "any-worker",
+            protocol::RuntimeGeneration::new(1),
+            protocol::OutputOffset::new(0),
+        )
+        .expect("resume point"),
+    );
+    let error = err_payload(attach_session_full(&mut control, params).await);
+    assert_eq!(error.code, "bad_request");
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
 #[tokio::test]
 async fn multiple_attach_clients_receive_output_and_disconnect_independently() {
     let socket = temp_socket("attach-multi");

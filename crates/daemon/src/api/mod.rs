@@ -1049,6 +1049,7 @@ where
                 data,
                 initial_input,
                 framed,
+                attach.resume_sent,
             )
             .await
         }
@@ -1068,6 +1069,7 @@ async fn run_worker_attach_bridge<S>(
     data: &mut crate::runtime::DataStream,
     initial_input: Vec<u8>,
     framed_identity: Option<protocol::SessionRuntimeIdentity>,
+    resume_sent: bool,
 ) -> Result<(), AttachBridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1087,6 +1089,7 @@ where
         control,
         initial_input,
         framed_identity,
+        resume_sent,
     )
     .await
 }
@@ -1141,6 +1144,7 @@ async fn bridge_worker_frames<S, W>(
     mut control: AttachControl<'_>,
     initial_input: Vec<u8>,
     framed_identity: Option<protocol::SessionRuntimeIdentity>,
+    resume_sent: bool,
 ) -> Result<(), AttachBridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1178,11 +1182,14 @@ where
     }
     let mut pending_send: Option<PendingWorkerSend<'_, W>> = None;
     let mut input = [0_u8; 8 * 1024];
-    let mut snapshot_started = false;
+    let framed = framed_identity.is_some();
+    // A framed resume counts as started before its first frame: a resume at
+    // the ring end sends no replay and no repaint, so the first live `output`
+    // frame is the stream's start and must be accepted.
+    let mut snapshot_started = framed && resume_sent;
     let next_frame = read_owned_frame(worker_read);
     tokio::pin!(next_frame);
 
-    let framed = framed_identity.is_some();
     // A framed stream opens with the runtime its offsets belong to, so the
     // client can build its next resume point from the frames it applies.
     if let Some(runtime) = framed_identity {
@@ -1261,11 +1268,12 @@ where
                             Some(ClientOutput::Raw(payload))
                         }
                     }
-                    FrameKind::TerminalSnapshot { snapshot } => {
+                    FrameKind::TerminalSnapshot { snapshot, fragment } => {
                         snapshot_started = true;
                         if framed {
                             Some(ClientOutput::Frame(public_attach_snapshot_frame(
                                 snapshot,
+                                fragment,
                                 payload.as_slice(),
                             )?))
                         } else {
@@ -1556,6 +1564,7 @@ fn frame_encode_to_io(error: &protocol::AttachFrameError) -> io::Error {
 /// Maps one worker terminal-snapshot frame onto a public `snapshot` frame.
 fn public_attach_snapshot_frame(
     snapshot: pohunek_worker_protocol::TerminalSnapshot,
+    fragment: Option<pohunek_worker_protocol::RepaintFragment>,
     payload: &[u8],
 ) -> Result<protocol::AttachStreamFrame, AttachBridgeError> {
     let dimensions = protocol::TerminalDimensions::new(
@@ -1585,6 +1594,10 @@ fn public_attach_snapshot_frame(
     protocol::AttachStreamFrame::with_payload(
         protocol::AttachStreamFrameKind::Snapshot {
             snapshot: Box::new(public),
+            fragment: fragment.map(|fragment| protocol::AttachRepaintFragment {
+                offset: fragment.offset,
+                total_bytes: fragment.total_bytes,
+            }),
         },
         payload,
     )
@@ -2049,6 +2062,7 @@ mod tests {
             &mut data,
             Vec::new(),
             None,
+            false,
         )
         .await
         .expect_err("worker error frame must fail the raw bridge");
@@ -2088,6 +2102,7 @@ mod tests {
             &mut data,
             Vec::new(),
             None,
+            false,
         )
         .await
         .expect_err("partial worker frame must fail the raw bridge");
@@ -2153,6 +2168,7 @@ mod tests {
                         visible_lines: Vec::new(),
                         links: Vec::new(),
                     },
+                    fragment: None,
                 },
                 b"repaint",
             ),
@@ -2188,6 +2204,7 @@ mod tests {
                 },
                 Vec::new(),
                 Some(framed_identity),
+                false,
             )
             .await
         });
@@ -2220,10 +2237,12 @@ mod tests {
                 .expect("runtime identity"),
             }
         );
-        let protocol::AttachStreamFrameKind::Snapshot { snapshot } = &frames[1].kind else {
+        let protocol::AttachStreamFrameKind::Snapshot { snapshot, fragment } = &frames[1].kind
+        else {
             panic!("expected a snapshot frame, got {:?}", frames[1].kind);
         };
         assert_eq!(snapshot.watermark, protocol::OutputOffset::new(5));
+        assert_eq!(*fragment, None, "the test worker sent no fragment");
         assert_eq!(frames[1].payload(), b"repaint".to_vec());
         assert_eq!(
             frames[2].kind,
@@ -2240,6 +2259,172 @@ mod tests {
         );
         assert_eq!(frames[3].payload(), b"live".to_vec());
         assert_eq!(frames[4].kind, protocol::AttachStreamFrameKind::Exit);
+    }
+
+    /// A framed resume at the ring end sends no replay and no repaint: the
+    /// first live `output` frame the worker sends is accepted as the stream's
+    /// start instead of failing with "live output before repaint". (#2536 R12,
+    /// review finding 1)
+    #[tokio::test]
+    async fn framed_resume_at_the_ring_end_accepts_live_output_first() {
+        let identity = WorkerFrameIdentity {
+            version: Version::new(9).expect("version"),
+            stream_id: StreamId::new("a-resume-end").expect("stream id"),
+            worker_instance_id: WorkerInstanceId::new("runtime-resume-end").expect("runtime id"),
+        };
+        let framed_identity = protocol::SessionRuntimeIdentity::new(
+            "runtime-resume-end",
+            protocol::RuntimeGeneration::new(3),
+        )
+        .expect("runtime identity");
+        let frame = |kind, payload: &[u8]| {
+            DataFrame::new(
+                FrameHeader {
+                    version: identity.version,
+                    stream_id: identity.stream_id.clone(),
+                    worker_instance_id: identity.worker_instance_id.clone(),
+                    kind,
+                },
+                payload.to_vec(),
+            )
+            .expect("worker frame")
+        };
+        let mut worker_bytes = Vec::new();
+        for worker_frame in [
+            frame(FrameKind::Output { offset: 42 }, b"live-at-end"),
+            frame(
+                FrameKind::Close {
+                    reason: CloseReason::RuntimeExited,
+                },
+                &[],
+            ),
+        ] {
+            write_frame(&mut worker_bytes, &worker_frame)
+                .await
+                .expect("encode worker frame");
+        }
+
+        let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+        let (mut public_stream, mut public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+        let bridge = tokio::spawn(async move {
+            bridge_worker_frames(
+                &mut public_stream,
+                &mut daemon_worker,
+                &identity,
+                "a-resume-end",
+                &protocol::SessionId("s-resume-end".to_owned()),
+                &|| true,
+                AttachControl {
+                    cancel: &CancellationToken::new(),
+                    stopping: &CancellationToken::new(),
+                    on_submit: &|| {},
+                    hangup: None,
+                },
+                Vec::new(),
+                Some(framed_identity),
+                true,
+            )
+            .await
+        });
+        fake_worker
+            .write_all(&worker_bytes)
+            .await
+            .expect("feed the worker frames");
+        bridge.await.expect("bridge task").expect("framed bridge");
+
+        let mut delivered = Vec::new();
+        public_peer
+            .read_to_end(&mut delivered)
+            .await
+            .expect("read public frames");
+        let mut cursor: &[u8] = &delivered;
+        let mut frames = Vec::new();
+        while !cursor.is_empty() {
+            frames.push(
+                protocol::AttachStreamFrame::decode(&mut cursor).expect("public attach frame"),
+            );
+        }
+        assert_eq!(frames.len(), 3, "runtime, output, exit");
+        assert_eq!(
+            frames[1].kind,
+            protocol::AttachStreamFrameKind::Output {
+                offset: protocol::OutputOffset::new(42),
+            }
+        );
+        assert_eq!(frames[1].payload(), b"live-at-end".to_vec());
+        assert_eq!(frames[2].kind, protocol::AttachStreamFrameKind::Exit);
+    }
+
+    /// Without a resume point, the same live-first worker stream is rejected:
+    /// a framed attach that sent no resume must still start with a repaint or
+    /// replay. (#2536 R12 control)
+    #[tokio::test]
+    async fn framed_attach_without_resume_rejects_live_output_first() {
+        let identity = WorkerFrameIdentity {
+            version: Version::new(9).expect("version"),
+            stream_id: StreamId::new("a-no-resume").expect("stream id"),
+            worker_instance_id: WorkerInstanceId::new("runtime-no-resume").expect("runtime id"),
+        };
+        let framed_identity = protocol::SessionRuntimeIdentity::new(
+            "runtime-no-resume",
+            protocol::RuntimeGeneration::new(3),
+        )
+        .expect("runtime identity");
+        let mut worker_bytes = Vec::new();
+        write_frame(
+            &mut worker_bytes,
+            &DataFrame::new(
+                FrameHeader {
+                    version: identity.version,
+                    stream_id: identity.stream_id.clone(),
+                    worker_instance_id: identity.worker_instance_id.clone(),
+                    kind: FrameKind::Output { offset: 42 },
+                },
+                b"live".to_vec(),
+            )
+            .expect("worker frame"),
+        )
+        .await
+        .expect("encode worker frame");
+
+        let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+        let (mut public_stream, _public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+        let bridge = tokio::spawn(async move {
+            bridge_worker_frames(
+                &mut public_stream,
+                &mut daemon_worker,
+                &identity,
+                "a-no-resume",
+                &protocol::SessionId("s-no-resume".to_owned()),
+                &|| true,
+                AttachControl {
+                    cancel: &CancellationToken::new(),
+                    stopping: &CancellationToken::new(),
+                    on_submit: &|| {},
+                    hangup: None,
+                },
+                Vec::new(),
+                Some(framed_identity),
+                false,
+            )
+            .await
+        });
+        fake_worker
+            .write_all(&worker_bytes)
+            .await
+            .expect("feed the worker frames");
+        let failure = bridge
+            .await
+            .expect("bridge task")
+            .expect_err("live output before a repaint must fail without a resume");
+        let protocol = failure
+            .protocol_error()
+            .expect("the refusal carries a typed protocol error");
+        assert_eq!(protocol.code, "worker_attach_stream_failed");
+        assert!(
+            format!("{protocol:?}").contains("live output before its repaint"),
+            "the refusal names the missing repaint: {protocol:?}"
+        );
     }
 
     /// A viewer's input never reaches the worker: bytes typed before the
@@ -2288,6 +2473,7 @@ mod tests {
                 },
                 b"pre-attach-input".to_vec(),
                 None,
+                false,
             )
             .await
         });
@@ -2364,6 +2550,7 @@ mod tests {
                         visible_lines: Vec::new(),
                         links: Vec::new(),
                     },
+                    fragment: None,
                 },
                 b"repaint-before-input",
             ),
@@ -2401,6 +2588,7 @@ mod tests {
                 },
                 Vec::new(),
                 None,
+                false,
             )
             .await
         });
@@ -2487,6 +2675,7 @@ mod tests {
                     },
                     Vec::new(),
                     None,
+                    false,
                 )
                 .await
             }
@@ -2570,6 +2759,7 @@ mod tests {
             &mut data,
             Vec::new(),
             None,
+            false,
         )
         .await
         .expect_err("fresh attach must reject retained history replay");

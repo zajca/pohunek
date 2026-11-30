@@ -8825,6 +8825,10 @@ impl SessionRegistry {
         let mut sessions = self.inner.sessions.lock().await;
         self.set_unpersisted(&id.0, None);
         self.inner.turns.forget(id);
+        // The ownership map must not grow with removed sessions; attach
+        // bridges exiting later find no entry and no-op. The ownership mutex
+        // is separate, so this does not deadlock under the sessions lock.
+        self.drop_ownership_entry(id);
         sessions.remove(id)
     }
 

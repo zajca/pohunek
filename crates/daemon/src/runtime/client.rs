@@ -1573,7 +1573,11 @@ impl Worker {
             .await
     }
 
-    async fn supports_attach_resume(&self) -> bool {
+    /// Whether this connection negotiated offset-based attach resume.
+    ///
+    /// A framed attach is echoed and bridged only when this holds, so a token
+    /// minted against a pre-v9 worker never silently goes raw.
+    pub async fn supports_attach_resume(&self) -> bool {
         let inner = self.inner.lock().await;
         inner.selected_version >= ATTACH_RESUME_VERSION
             && inner.capabilities.contains(&Capability::AttachResume)
