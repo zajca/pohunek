@@ -464,6 +464,15 @@ impl ProtocolError {
         )
     }
 
+    /// The canonical internal error for a daemon-side invariant that failed.
+    ///
+    /// The message names the invariant; it never carries session output or
+    /// secrets.
+    #[must_use]
+    pub fn daemon_internal_error(msg: impl Into<String>) -> Self {
+        Self::new(ErrorClass::Daemon, "daemon_internal_error", msg, None)
+    }
+
     /// The canonical rejection for input outside an agent's safe-text contract.
     #[must_use]
     pub fn session_input_rejected() -> Self {
