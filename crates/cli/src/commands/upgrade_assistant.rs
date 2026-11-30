@@ -158,8 +158,12 @@ async fn install(
     // version needs the listing to name an undo command the daemon accepts.
     // The listing is unknown before the index is read, so a revoked or
     // faulted digest that turns out not to be the listed one costs the index
-    // request, and an index that is then unreachable or lists nothing reports
-    // `failed` or `not_published` where the pre-hold code reported `held`.
+    // request; when that request then fails, the step falls back to the
+    // pre-index hold whenever it names a command that works without the
+    // listing, and otherwise reports `not_published` (nothing listed for
+    // this core) or `failed` — a revoked or faulted disabled selection and
+    // a no-selection state with no healthy installed version are the states
+    // where no such command exists.
     let gated = listed.packages.iter().any(|info| {
         info.package.id.to_string() == PACKAGE_ID && (info.revoked || info.fault.is_some())
     });
@@ -175,10 +179,8 @@ async fn install(
     let resolved = match plugin_index::resolve(&wanted, options.index_url, None).await {
         Ok(resolved) => resolved,
         Err(error) => {
-            // While gated, a resolve failure used to report `failed` or
-            // `not_published` where the pre-hold code reported `held`; fall
-            // back to the pre-index hold when it names a command that works
-            // without the listing.
+            // While gated, a resolve failure falls back to the pre-index
+            // hold when it names a command that works without the listing.
             if gated {
                 if let Some(hold) = pre_index_fallback(&listed.packages) {
                     return held_outcome(hold);
