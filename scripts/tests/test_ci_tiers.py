@@ -2134,7 +2134,10 @@ class SetupUvActionTests(unittest.TestCase):
                 continue
             sites += text.count("uses: ./.github/actions/setup-uv\n")
             self.assertNotIn("0.9.28", text, path)
-        self.assertEqual(sites, 8)
+        # The other seven sites, plus two in the offline proof's
+        # ubuntu-24.04 job: population, then the offline proof itself
+        # (issue #2576).
+        self.assertEqual(sites, 9)
 
     def test_the_composite_pins_one_version_and_a_checksum_per_target(self):
         action = self.ACTION.read_text()

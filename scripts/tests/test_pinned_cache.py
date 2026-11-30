@@ -626,7 +626,8 @@ def run_offline_script(*args):
 
 class OfflineProofGuardTests(unittest.TestCase):
     """The offline proof (#2202) runs every pinned item like its ci.yml site,
-    after every miss-path download host is offline."""
+    first online to put the entries in place (#2576), then offline after
+    every miss-path download host is refused."""
 
     def setUp(self):
         self.proof = OFFLINE_PROOF.read_text()
@@ -637,28 +638,33 @@ class OfflineProofGuardTests(unittest.TestCase):
         for item, job, _, step in item_sites(self.ci):
             ci_sites.setdefault(item, (job, step))
         proof_sites = {}
-        for item, job, _, step in item_sites(self.proof):
-            self.assertNotIn(item, proof_sites, f"{item} runs twice in the proof")
-            proof_sites[item] = (job, step)
+        for item, job, index, step in item_sites(self.proof):
+            proof_sites.setdefault(item, []).append((job, index, step))
         self.assertEqual(set(ci_sites), PINNED_ITEMS)
         self.assertEqual(set(proof_sites), PINNED_ITEMS)
         for item in sorted(PINNED_ITEMS):
             ci_job, ci_step = ci_sites[item]
-            proof_job, proof_step = proof_sites[item]
+            calls = sorted(proof_sites[item], key=lambda entry: entry[1])
             with self.subTest(item=item):
-                self.assertEqual(proof_step["uses"], ci_step["uses"])
-                ci_inputs = dict(ci_step.get("with") or {})
-                proof_inputs = dict(proof_step.get("with") or {})
-                if item == "uv":
-                    # The uv dependency cache is not a pinned item: off, so
-                    # the proof never saves one.
-                    ci_inputs.pop("enable-cache")
-                    self.assertEqual(proof_inputs.pop("enable-cache"), "false")
-                self.assertEqual(proof_inputs, ci_inputs)
+                # Population (before the offline step) and proof (after it):
+                # two calls, both with exactly the inputs of the ci.yml site.
+                self.assertEqual(len(calls), 2, item)
+                for _, _, proof_step in calls:
+                    self.assertEqual(proof_step["uses"], ci_step["uses"])
+                    ci_inputs = dict(ci_step.get("with") or {})
+                    proof_inputs = dict(proof_step.get("with") or {})
+                    if item == "uv":
+                        # The uv dependency cache is not a pinned item: off, so
+                        # the proof never saves one.
+                        ci_inputs.pop("enable-cache")
+                        self.assertEqual(proof_inputs.pop("enable-cache"), "false")
+                    self.assertEqual(proof_inputs, ci_inputs)
                 if item.startswith(IMAGE_KEYED):
-                    self.assertEqual(job_runner(self.proof, proof_job), job_runner(self.ci, ci_job))
+                    for proof_job, _, _ in calls:
+                        self.assertEqual(job_runner(self.proof, proof_job), job_runner(self.ci, ci_job))
                 else:
-                    self.assertRegex(job_runner(self.proof, proof_job), r"^ubuntu-\d")
+                    for proof_job, _, _ in calls:
+                        self.assertRegex(job_runner(self.proof, proof_job), r"^ubuntu-\d")
 
     def test_every_pin_and_retry_bound_equals_ci(self):
         proof_env = harness.workflow_env(self.proof)
@@ -671,7 +677,7 @@ class OfflineProofGuardTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(proof_env[name], ci_env[name])
 
-    def test_every_job_goes_offline_before_its_first_item(self):
+    def test_every_job_populates_online_and_proofs_offline_after_apply(self):
         jobs = workflow_job_steps(self.proof)
         self.assertTrue(jobs)
         sites = item_sites(self.proof)
@@ -681,8 +687,15 @@ class OfflineProofGuardTests(unittest.TestCase):
             with self.subTest(job=job):
                 offline = offline_step_index(steps)
                 self.assertIsNotNone(offline, "exactly one offline step")
-                first = min(index for _, site_job, index, _ in sites if site_job == job)
-                self.assertLess(offline, first)
+                indexes = sorted(index for _, site_job, index, _ in sites if site_job == job)
+                population = [index for index in indexes if index < offline]
+                proof = [index for index in indexes if index > offline]
+                # Population first: a miss installs from the real hosts and
+                # saves, so the offline restores hit under every cache state
+                # of main and the proof never depends on an evictable entry
+                # (issue #2576).
+                self.assertTrue(population, "the job restores every item online before the apply step")
+                self.assertTrue(proof, "the job restores every item offline after the apply step")
                 run = steps[offline]["run"]
                 # Without these the sinkhole takes only the apt and npm hosts
                 # offline (or writes a file no resolver reads) and the
@@ -709,7 +722,10 @@ class OfflineProofGuardTests(unittest.TestCase):
                 named = re.findall(entry, hits)
                 # Space-separated `name=<hit>` entries and nothing else.
                 self.assertEqual(re.sub(entry, "", hits).strip(" "), "", hits)
-                ids = [step.get("id") for item, site_job, _, step in sites if site_job == job]
+                offline = offline_step_index(steps)
+                # The proof ids only: the offline restores, not the
+                # population restores that may miss by design (issue #2576).
+                ids = [step.get("id") for _, site_job, index, step in sites if site_job == job and index > offline]
                 self.assertNotIn(None, ids, "every item step carries an id")
                 self.assertEqual(sorted(named), sorted(ids))
 

@@ -167,9 +167,11 @@ tarball or runs a compiler:
 - `.github/workflows/libghostty-vt.yml` (dispatch, pull requests that touch the
   build inputs, and pushes to main, which save the cache entries) runs
   `library (<target>)` for the glibc, musl and macOS targets,
-  `offline rebuild (glibc)` (after `library`, in the same run: the built
-  library restores, and a forced rebuild runs from the cached Zig and
-  tarballs with every download host refused), and
+  `offline rebuild (glibc)` (after `library`, in the same run: an online
+  forced build first restores the Zig and tarball entries or downloads and
+  saves them in the job itself, so the proof does not depend on the cache
+  state; then the built library restores, and a forced rebuild runs from
+  the cached Zig and tarballs with every download host refused), and
   `macos arm64 (link, minos, size)`, which links the spike's size probe on
   `macos-15` with the release deployment target, checks `minos 14.0` and fails
   when the stripped binary grows by more than `max_stripped_size_delta_bytes`
@@ -183,10 +185,11 @@ tarball or runs a compiler:
   `stage-macos`. `libghostty-darwin` also uploads `libghostty-vt-evidence`, the
   pin as JSON, which `release-evidence.yml` attests with the archives: the
   supply-chain record of the C library, which `cargo audit` does not see.
-- `pinned-cache-offline.yml` has a `libghostty-vt` job with the same two steps,
-  for `workflow_dispatch` after a main run (it is skipped on a pull request,
-  where the entries of main do not exist yet). `release.files.ghostty.org` is
-  one of its refused hosts.
+- `pinned-cache-offline.yml` has a `libghostty-vt` job with the same two
+  steps, for `workflow_dispatch` (it is skipped on a pull request, where
+  `libghostty-vt.yml` proves the same thing in its own run, after the job
+  that saved the entries). `release.files.ghostty.org` is one of its
+  refused hosts.
 - `scripts/tests/test_libghostty_vt.py` runs the action's miss, hit and forced
   rebuild, and keeps a list of the workflow jobs that run cargo: each one either
   uses the action or is listed as exempt (`EXEMPT_LANES`) or as the vt100
@@ -504,27 +507,31 @@ cache quota is shared with rust-cache. `scripts/tests/test_pinned_cache.py`
 runs every item's miss and hit.
 
 **Offline proof of the pinned cache.** `.github/workflows/pinned-cache-offline.yml`
-proves that a cache hit needs none of the download hosts: each of its jobs
-first runs `.github/scripts/pinned-cache-offline apply`, which points every
-miss-path host (`OFFLINE_HOSTS` in the workflow, the host of every apt
-source of the image, and the npm registry of the locked trees) at loopback
-in `/etc/hosts` and fails unless each one then refuses a connection. It then
-installs every pinned item exactly like its `ci.yml` site, on the image and
-Node its key names, and its last step requires the `hit` output of every item
-(setup-mold, setup-zig and setup-uv forward the one of their pinned restore);
-offline, a miss fails its install anyway. The `libghostty-vt` job runs the
+proves that a pinned item installs from its entry alone: each of its jobs
+first puts its entries in place online — it restores every pinned item
+exactly like its `ci.yml` site, on the image and Node its key names, and a
+miss installs from the real hosts and saves — so the proof never depends on
+an entry a previous run saved; the repository cache evicts the oldest
+entries under the shared quota, and a proof that read a main-scope entry
+went red on a correct pull request when eviction removed it (#2576). The
+job then runs `.github/scripts/pinned-cache-offline apply`, which points
+every miss-path host (`OFFLINE_HOSTS` in the workflow, the host of every
+apt source of the image, and the npm registry of the locked trees) at
+loopback in `/etc/hosts` and fails unless each one then refuses a
+connection. The items then run again, and the last step requires the `hit`
+output of every offline restore (setup-mold, setup-zig and setup-uv forward
+the one of their pinned restore); with every miss-path host refused, a miss
+fails its install anyway. The `libghostty-vt` job — `workflow_dispatch`
+only, skipped on a pull request, where `libghostty-vt.yml` proves the same
+thing in its own run — runs the
 [libghostty-vt action](#libghostty-vt-library) twice instead: a restore of the
 built library, and a forced rebuild from the cached Zig and tarballs. The cache service and `api.github.com`/`codeload.github.com`,
 through which the runner fetches the actions nested in the composites, stay
-reachable. Run it with `gh workflow run pinned-cache-offline.yml` after a
-main run has saved the entries; on a pull request it runs only when the
-workflow or the script changes, because a pin bump misses by design. A
-`systemd-oomd` miss whose key names a newer runner image than
-`gh cache list --key pinned-systemd-oomd` shows is an image rollover, not a
-regression: it hits after the next main run. The guard in
-`scripts/tests/test_pinned_cache.py` keeps the proof's items, inputs, pins,
-images, Node source, host list and required hits in step with `ci.yml` and
-the actions.
+reachable. Run it with `gh workflow run pinned-cache-offline.yml`; on a
+pull request it runs only when the workflow or the script changes. The
+guard in `scripts/tests/test_pinned_cache.py` keeps the proof's items,
+inputs, pins, images, Node source, host list and required hits in step
+with `ci.yml` and the actions.
 
 Green CI is half of the gate. The other half is the `opus-pr-review:v1` marker
 comment authored by `zajca` at the exact head (`high=0` and `medium=0`; the
@@ -988,6 +995,64 @@ without passwordless sudo, and the rehearsal's macOS scenario job
 (`release-smoke-scenarios.yml`, called by `ci.yml` before the rehearsal build,
 so it never waits for the bundle) runs them with
 `POHUNEK_SMOKE_TESTS_REQUIRE_ISOLATED_RUN=1`, so they cannot skip there).
+
+## Benchmarks
+
+The hot paths named by the Rust guideline M-HOTPATH (`.agents/rust-guidelines/08_performance_guidelines.md`)
+are measured with Criterion harnesses under the owning crate's `benches/`
+directory. The first harness is `crates/session-worker/benches/output_push.rs`
+for `OutputHub::push`, the per-PTY-read hot path of the worker output relay
+(issue #2247). The harness was added as a Criterion `benches/` target instead
+of an `xtask` command because Criterion owns the warm-up, sampling and
+outlier-aware statistics that make a per-read cost stable and comparable
+across runs, while an `xtask` command would only re-implement them; plain
+`cargo bench` runs it with no daemon or fixture environment.
+
+```bash
+cargo bench -p pohunek-session-worker --bench output_push
+```
+
+The default build links the `libghostty` screen model, so export
+`LIBGHOSTTY_VT_DIR` for the build exactly as for a test build. The result is
+only comparable on the same machine: record the host (CPU model, core count),
+the commit and the command with every number. CI never gates on timings —
+benchmarks are local evidence.
+
+A change that touches a measured hot path attaches a before/after run of the
+relevant harness to its pull request (after `main` and after the change, same
+machine); a run the author cannot reproduce is not attached. The allocator
+and CPU-time view of the same output path stays in the ad hoc measurement
+binary `crates/session-worker/tests/output_path_cost.rs`, run by hand with
+`cargo nextest run --release -p pohunek-session-worker --test output_path_cost
+--run-ignored only --no-capture`.
+
+The keystroke echo latency of a remote attach under an output flood (issue
+#2537) is measured by a hand-run scenario in the daemon suite:
+
+```bash
+cargo nextest run --release -p pohunek-daemon --test remote_echo_latency --run-ignored only --no-capture
+```
+
+It drives the real remote-attach path of the daemon through a user-space
+throttling proxy (a token-bucket bandwidth cap plus a fixed per-chunk delay,
+the unprivileged equivalent of `tc netem`), floods one session with output,
+types into it and prints the keystroke-to-echo latency next to the idle
+baseline. It needs the built worker binary (`cargo build -p
+pohunek-session-worker --bin pohunek-sessiond`) and runs on loopback only.
+
+Recorded in three full runs at 124466eb5 on an idle AMD Ryzen 9 9900X
+(Linux 7.3.6-arch1 x86_64, rustc 1.99.0) over the 1 MiB/s-per-direction,
+20 ms-per-chunk link (30 idle and 10 flood marker keystrokes after an 8 MiB
+flood warm-up): the idle baseline echoes in 43-46 ms (per-run minimum 43-44
+ms, median 44 ms); under the flood the per-sample minimum was 7723-7781 ms,
+the per-run medians 8260-8758 ms and the per-run maxima 11232-11652 ms
+(11.2-11.7 s). Each timed keystroke is a nonce-indexed per-sample marker
+token `Q<run nonce>-<sample index>Z` matched contiguously in the bytes
+received after the send, and a sample below the 2 x LINK_DELAY floor fails
+the run, so a repaint carrying an earlier sample's echo can never end a
+sample early; earlier runs that posted 39-671 ms (or a 244 ms minimum) flood
+values matched such stale bytes and under-reported. Only a wedged attach is
+bounded (120 s); no per-keystroke latency bound is asserted.
 
 ## Conventions that matter here
 

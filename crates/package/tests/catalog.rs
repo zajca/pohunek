@@ -1221,3 +1221,70 @@ fn release_collection_limits_are_enforced() {
         CatalogError::Limit(CatalogLimit::Attestations)
     );
 }
+
+/// The `runtime-catalog.json` asset of release v0.45.0, byte for byte as
+/// published. Release CI signed it with `ed25519-dalek` 2.2.0.
+const RELEASED_CATALOG: &[u8] = include_bytes!("fixtures/runtime-catalog-0.45.0.json");
+
+/// `packaging/runtime-catalog-anchor.json` at tag v0.45.0, the anchor that
+/// release shipped. A copy, so a later root rotation leaves this pin intact.
+const RELEASED_ANCHOR: &[u8] = include_bytes!("fixtures/runtime-catalog-anchor-0.45.0.json");
+
+/// The root of [`RELEASED_ANCHOR`] that signed [`RELEASED_CATALOG`].
+const RELEASED_SIGNER: &str = "e68204fe73c49ca6df7892bda5bdbb9a1694bf240e0e2d8ed80268574c8cd771";
+
+/// A Unix second inside the signer's window and before the catalog expires.
+const RELEASED_NOW: u64 = 1_800_000_000;
+
+/// A rotation-chain catalog signed from [`signing_key`] seeds, captured with
+/// `ed25519-dalek` 2.2.0. Ed25519 signing is deterministic, so the same seeds
+/// and bodies give these bytes under every signer version.
+const PINNED_CHAIN_DOCUMENT: &[u8] = include_bytes!("fixtures/catalog-chain-ed25519.json");
+
+#[test]
+fn a_catalog_published_by_an_earlier_release_still_verifies() {
+    // The verification-format guard: installed hosts hold this anchor and
+    // catalogs signed like this one, so both must keep verifying.
+    let anchor = package::parse_anchor(RELEASED_ANCHOR)
+        .expect("released anchor parses")
+        .trust_anchor()
+        .expect("released anchor is valid");
+    let verified =
+        verify_catalog(RELEASED_CATALOG, &anchor, RELEASED_NOW, None).expect("released catalog");
+    assert_eq!(verified.signer().as_str(), RELEASED_SIGNER);
+    assert_eq!(verified.release().version().to_string(), "0.45.0");
+
+    let tampered = mutate(RELEASED_CATALOG, |value| {
+        value["catalog"]["sequence"] = Value::from(47_185_921_u64);
+    });
+    assert_eq!(
+        verify_catalog(&tampered, &anchor, RELEASED_NOW, None).unwrap_err(),
+        CatalogError::BadSignature
+    );
+}
+
+#[test]
+fn signing_the_same_chain_and_catalog_gives_the_pinned_bytes() {
+    // The signing-format guard: public keys, key ids, key-record endorsements
+    // and the catalog signature from fixed seeds are pinned byte for byte.
+    // Update the pin only as a deliberate format decision.
+    let root_key = signing_key("root");
+    let first = signing_key("signer-1");
+    let second = signing_key("signer-2");
+    let chain = vec![
+        record(&root_key, &first, 2_000, 8_500),
+        record(&first, &second, 3_000, 8_400),
+    ];
+    let body = catalog(SEQUENCE);
+    let signature = sign(&second, &body);
+    let bytes = document(body, chain, vec![signature]);
+    assert_eq!(
+        String::from_utf8(bytes).expect("utf-8 document"),
+        std::str::from_utf8(PINNED_CHAIN_DOCUMENT)
+            .expect("utf-8 pin")
+            .trim_end()
+    );
+    let verified =
+        verify(PINNED_CHAIN_DOCUMENT, &anchor_for(&root_key)).expect("pinned chain verifies");
+    assert_eq!(verified.signer(), &key_id(&second));
+}

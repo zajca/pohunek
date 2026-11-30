@@ -28,6 +28,22 @@ pub mod host_setup {
         apply, plan, plan_selecting, plan_with, AssistantIndex, HostPlan, ReleasePlanner,
         ServiceStep, SetupError, SetupOptions, SetupReport, Verdict,
     };
+
+    /// The assistant package step of `pohunek setup`'s plan against the daemon
+    /// that serves the installation `base` describes, with the plugin index at
+    /// `index_url` when given.
+    pub async fn assistant_plan(
+        base: &pohunek_paths::BasePaths,
+        index_url: Option<&str>,
+    ) -> AssistantStep {
+        let paths = crate::paths::Paths::from_base(base);
+        let mut client = crate::client::Client::connect(crate::target::LOCAL_HOST, &paths)
+            .await
+            .ok();
+        crate::commands::setup_assistant::plan_with_cause(index_url, client.as_mut(), None)
+            .await
+            .0
+    }
 }
 pub mod service;
 pub mod upgrade_assistant {

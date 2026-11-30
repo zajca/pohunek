@@ -295,10 +295,12 @@ prerelease), a scheduled nightly CI run becomes the prerelease
 `nightly-YYYYMMDD-<sha12>` (nightlies older than 30 days are pruned). The
 provenance of every published bundle verifies with `gh attestation verify`
 against the `release-evidence.yml` signer workflow before the publishing
-token is minted. Until the owner has finished the setup below,
-publication stays gated and the bundles only build.
+token is minted. The job is gated on `vars.PLUGIN_KIT_APP_ID`: it skips
+while that variable is empty, and runs once the owner-side setup below
+exists (finished 2026-11-26; the first published nightly is the
+prerelease `nightly-20261127-fb689975ea89` of the kit repository).
 
-Owner setup:
+Owner setup (finished 2026-11-26):
 
 - the `plugin-kit-publish` environment's deployment branch policy allows
   `main` (the publishing job runs on the default branch even though the
