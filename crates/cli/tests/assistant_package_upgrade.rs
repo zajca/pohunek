@@ -193,21 +193,32 @@ impl Rig {
     /// the package is installed disabled and, while another version is
     /// installed, unselected.
     async fn install_archive_disabled(&self, archive: &Archive) {
+        self.install_archive(archive, true).await;
+    }
+
+    /// Installs `archive` by digest enabled and unselected, as `plugin
+    /// install` does while another version of the package is installed.
+    async fn install_archive_enabled(&self, archive: &Archive) {
+        self.install_archive(archive, false).await;
+    }
+
+    /// Installs `archive` by digest; `--no-enable` when `disabled`.
+    async fn install_archive(&self, archive: &Archive, disabled: bool) {
         let path = self
             .install
-            .write("assistant-no-enable.tar.zst", &archive.bytes);
-        let (code, document) = self
-            .install
-            .json(&[
-                "plugin",
-                "install",
-                path.to_str().expect("UTF-8 path"),
-                "--sha256",
-                archive.digest.as_str(),
-                "--yes",
-                "--no-enable",
-            ])
-            .await;
+            .write("assistant-archive.tar.zst", &archive.bytes);
+        let mut arguments = vec![
+            "plugin",
+            "install",
+            path.to_str().expect("UTF-8 path"),
+            "--sha256",
+            archive.digest.as_str(),
+            "--yes",
+        ];
+        if disabled {
+            arguments.push("--no-enable");
+        }
+        let (code, document) = self.install.json(&arguments).await;
         assert_eq!(code, 0, "{document}");
     }
 
@@ -1701,4 +1712,566 @@ async fn a_failed_upgrade_never_reaches_the_assistant_step() {
         rig.server.requests()
     );
     assert!(only_selected(&rig.listed().await, OLDER_VERSION));
+}
+
+/// The state of the selected entry in a case-table row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selected {
+    None,
+    EnabledHealthy,
+    DisabledHealthy,
+    DisabledRevoked,
+    DisabledFaulted,
+    EnabledRevoked,
+    EnabledFaulted,
+}
+
+/// The state of the listed digest in a case-table row; `SameAsSelected`
+/// means the listed digest is the selected digest itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListedAs {
+    Absent,
+    InstalledDisabled,
+    InstalledEnabled,
+    SameAsSelected,
+}
+
+/// What the setup leg does in a case-table row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupAction {
+    /// Plan `install`, the apply installs, the run exits 0.
+    Install,
+    /// Plan `present`, the run exits 0.
+    Present,
+    /// Plan `hold`, the run exits non-zero with the hold sentence.
+    Hold,
+    /// Plan `install`, the apply repairs a faulted root and then reports
+    /// the hold the repaired state reads as.
+    HoldAfterRepair,
+    /// Plan `gap` with the revoked refusal.
+    GapRevoked,
+}
+
+/// What the upgrade leg reports in a case-table row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpgradeAction {
+    Installed,
+    Held,
+    Failed,
+    Current,
+}
+
+/// The undo command a hold names in a case-table row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Undo {
+    None,
+    EnableSelected,
+    EnableSelectListed,
+    SelectListed,
+    InstallSelectListed,
+}
+
+/// One row of the case table posted on #2558: the selected entry times the
+/// listed digest, with the expected setup action, upgrade action and undo.
+struct CaseRow {
+    name: &'static str,
+    selected: Selected,
+    listed: ListedAs,
+    setup: SetupAction,
+    upgrade: UpgradeAction,
+    undo: Undo,
+}
+
+/// The case table of the shared assistant decision, posted as a comment on
+/// #2558: every row of selected entry x listed digest drives the upgrade
+/// step and the plan `pohunek assistant` makes, asserts both actions, and
+/// where a hold names a command, runs that command and asserts the
+/// assistant ends enabled and selected on a healthy digest. The listed
+/// version is newer than the selected one, except in the `SameAsSelected`
+/// rows, where the listed digest is the selected digest.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the case table is data: one row per state, each driven by the same loop"
+)]
+async fn the_case_table_of_the_shared_decision() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let rows: &[CaseRow] = &[
+        // selected: none
+        CaseRow {
+            name: "none x absent",
+            selected: Selected::None,
+            listed: ListedAs::Absent,
+            setup: SetupAction::Install,
+            upgrade: UpgradeAction::Installed,
+            undo: Undo::None,
+        },
+        CaseRow {
+            name: "none x installed disabled",
+            selected: Selected::None,
+            listed: ListedAs::InstalledDisabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelectListed,
+        },
+        CaseRow {
+            name: "none x installed enabled",
+            selected: Selected::None,
+            listed: ListedAs::InstalledEnabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelectListed,
+        },
+        // selected: enabled healthy
+        CaseRow {
+            name: "enabled healthy x absent",
+            selected: Selected::EnabledHealthy,
+            listed: ListedAs::Absent,
+            setup: SetupAction::Install,
+            upgrade: UpgradeAction::Installed,
+            undo: Undo::None,
+        },
+        CaseRow {
+            name: "enabled healthy x installed disabled",
+            selected: Selected::EnabledHealthy,
+            listed: ListedAs::InstalledDisabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelectListed,
+        },
+        CaseRow {
+            name: "enabled healthy x installed enabled",
+            selected: Selected::EnabledHealthy,
+            listed: ListedAs::InstalledEnabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::SelectListed,
+        },
+        CaseRow {
+            name: "enabled healthy x same",
+            selected: Selected::EnabledHealthy,
+            listed: ListedAs::SameAsSelected,
+            setup: SetupAction::Present,
+            upgrade: UpgradeAction::Current,
+            undo: Undo::None,
+        },
+        // selected: disabled healthy
+        CaseRow {
+            name: "disabled healthy x absent",
+            selected: Selected::DisabledHealthy,
+            listed: ListedAs::Absent,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelected,
+        },
+        CaseRow {
+            name: "disabled healthy x installed disabled",
+            selected: Selected::DisabledHealthy,
+            listed: ListedAs::InstalledDisabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelected,
+        },
+        CaseRow {
+            name: "disabled healthy x installed enabled",
+            selected: Selected::DisabledHealthy,
+            listed: ListedAs::InstalledEnabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelected,
+        },
+        CaseRow {
+            name: "disabled healthy x same",
+            selected: Selected::DisabledHealthy,
+            listed: ListedAs::SameAsSelected,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelected,
+        },
+        // selected: disabled revoked
+        CaseRow {
+            name: "disabled revoked x absent",
+            selected: Selected::DisabledRevoked,
+            listed: ListedAs::Absent,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::InstallSelectListed,
+        },
+        CaseRow {
+            name: "disabled revoked x installed disabled",
+            selected: Selected::DisabledRevoked,
+            listed: ListedAs::InstalledDisabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelectListed,
+        },
+        CaseRow {
+            name: "disabled revoked x installed enabled",
+            selected: Selected::DisabledRevoked,
+            listed: ListedAs::InstalledEnabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::SelectListed,
+        },
+        CaseRow {
+            name: "disabled revoked x same",
+            selected: Selected::DisabledRevoked,
+            listed: ListedAs::SameAsSelected,
+            setup: SetupAction::GapRevoked,
+            upgrade: UpgradeAction::Failed,
+            undo: Undo::None,
+        },
+        // selected: disabled faulted
+        CaseRow {
+            name: "disabled faulted x absent",
+            selected: Selected::DisabledFaulted,
+            listed: ListedAs::Absent,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::InstallSelectListed,
+        },
+        CaseRow {
+            name: "disabled faulted x installed disabled",
+            selected: Selected::DisabledFaulted,
+            listed: ListedAs::InstalledDisabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelectListed,
+        },
+        CaseRow {
+            name: "disabled faulted x installed enabled",
+            selected: Selected::DisabledFaulted,
+            listed: ListedAs::InstalledEnabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::SelectListed,
+        },
+        CaseRow {
+            name: "disabled faulted x same",
+            selected: Selected::DisabledFaulted,
+            listed: ListedAs::SameAsSelected,
+            setup: SetupAction::HoldAfterRepair,
+            upgrade: UpgradeAction::Failed,
+            undo: Undo::EnableSelected,
+        },
+        // selected: enabled revoked
+        CaseRow {
+            name: "enabled revoked x absent",
+            selected: Selected::EnabledRevoked,
+            listed: ListedAs::Absent,
+            setup: SetupAction::Install,
+            upgrade: UpgradeAction::Installed,
+            undo: Undo::None,
+        },
+        CaseRow {
+            name: "enabled revoked x installed disabled",
+            selected: Selected::EnabledRevoked,
+            listed: ListedAs::InstalledDisabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelectListed,
+        },
+        CaseRow {
+            name: "enabled revoked x installed enabled",
+            selected: Selected::EnabledRevoked,
+            listed: ListedAs::InstalledEnabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::SelectListed,
+        },
+        CaseRow {
+            name: "enabled revoked x same",
+            selected: Selected::EnabledRevoked,
+            listed: ListedAs::SameAsSelected,
+            setup: SetupAction::GapRevoked,
+            upgrade: UpgradeAction::Failed,
+            undo: Undo::None,
+        },
+        // selected: enabled faulted
+        CaseRow {
+            name: "enabled faulted x absent",
+            selected: Selected::EnabledFaulted,
+            listed: ListedAs::Absent,
+            setup: SetupAction::Install,
+            upgrade: UpgradeAction::Installed,
+            undo: Undo::None,
+        },
+        CaseRow {
+            name: "enabled faulted x installed disabled",
+            selected: Selected::EnabledFaulted,
+            listed: ListedAs::InstalledDisabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::EnableSelectListed,
+        },
+        CaseRow {
+            name: "enabled faulted x installed enabled",
+            selected: Selected::EnabledFaulted,
+            listed: ListedAs::InstalledEnabled,
+            setup: SetupAction::Hold,
+            upgrade: UpgradeAction::Held,
+            undo: Undo::SelectListed,
+        },
+        CaseRow {
+            name: "enabled faulted x same",
+            selected: Selected::EnabledFaulted,
+            listed: ListedAs::SameAsSelected,
+            setup: SetupAction::Install,
+            upgrade: UpgradeAction::Installed,
+            undo: Undo::None,
+        },
+    ];
+    for row in rows {
+        // Each leg drives the row's initial state on its own rig: the
+        // upgrade leg installs or repairs, which would change what the
+        // setup leg reads.
+        let (rig, selected_digest, listed_digest) = build_case(row).await;
+        let undo = undo_command(row.undo, &selected_digest, &listed_digest);
+        check_upgrade(row, &rig, &listed_digest, undo.as_deref()).await;
+
+        let (rig, selected_digest, listed_digest) = build_case(row).await;
+        let undo = undo_command(row.undo, &selected_digest, &listed_digest);
+        check_setup(row, &rig, undo.as_deref());
+        if let Some(command) = &undo {
+            rig.run_command(command).await;
+            let packages = rig.install.packages().await;
+            let selected = packages
+                .iter()
+                .find(|info| {
+                    info["package"]["id"].as_str() == Some(ASSISTANT_PACKAGE)
+                        && info["selected"].as_bool().expect("selected")
+                })
+                .expect("a version is selected after the undo");
+            assert_eq!(
+                selected["digest"].as_str().expect("digest"),
+                selected_digest_or_listed(row, &selected_digest, &listed_digest),
+                "{}: the undo ends on the expected digest: {packages:?}",
+                row.name
+            );
+            assert!(
+                selected["enabled"].as_bool().expect("enabled"),
+                "{}: the undo ends enabled: {packages:?}",
+                row.name
+            );
+            assert!(
+                selected["fault"].is_null() && !selected["revoked"].as_bool().unwrap_or(false),
+                "{}: the undo ends on a healthy digest: {packages:?}",
+                row.name
+            );
+        }
+    }
+}
+
+/// The digest the undo of `row` must end selected on.
+fn selected_digest_or_listed<'a>(row: &CaseRow, selected: &'a str, listed: &'a str) -> &'a str {
+    match row.undo {
+        Undo::EnableSelected => selected,
+        _ => listed,
+    }
+}
+
+/// The exact undo command a hold names for `row`.
+fn undo_command(undo: Undo, selected: &str, listed: &str) -> Option<String> {
+    let command = match undo {
+        Undo::None => return None,
+        Undo::EnableSelected => {
+            format!("pohunek plugin enable {ASSISTANT_PACKAGE} --digest {selected}")
+        }
+        Undo::EnableSelectListed => format!(
+            "pohunek plugin enable {ASSISTANT_PACKAGE} --digest {listed} && pohunek plugin select {ASSISTANT_PACKAGE} --digest {listed}"
+        ),
+        Undo::SelectListed => format!("pohunek plugin select {ASSISTANT_PACKAGE} --digest {listed}"),
+        Undo::InstallSelectListed => format!(
+            "pohunek plugin install {ASSISTANT_PACKAGE}@{VERSION} --yes && pohunek plugin select {ASSISTANT_PACKAGE} --digest {listed}"
+        ),
+    };
+    Some(command)
+}
+
+/// Builds the rig state of a case-table row: the selected entry with its
+/// flags and the listed digest in its state. Family A has the selected
+/// entry at `OLDER_VERSION` and the listing at `VERSION`; the
+/// `SameAsSelected` rows install the listing itself through the index as
+/// the selected entry.
+async fn build_case(row: &CaseRow) -> (Rig, String, String) {
+    let rig = Rig::start().await;
+    if row.listed == ListedAs::SameAsSelected {
+        // The selected entry is the listed digest, installed through the
+        // index so it is official and can be revoked.
+        let archive = rig.publish(VERSION);
+        let first = document_of_upgrade(&rig).await;
+        assert_eq!(install_of(&first)["result"], "installed", "{first}");
+        let digest = archive.digest.as_str().to_owned();
+        match row.selected {
+            Selected::EnabledHealthy | Selected::EnabledRevoked | Selected::EnabledFaulted => {}
+            Selected::DisabledHealthy | Selected::DisabledRevoked | Selected::DisabledFaulted => {
+                rig.disable(&digest).await;
+            }
+            Selected::None => unreachable!("same-as-selected needs a selection"),
+        }
+        if matches!(
+            row.selected,
+            Selected::EnabledRevoked | Selected::DisabledRevoked
+        ) {
+            rig.revoke(&archive.digest).await;
+        }
+        if matches!(
+            row.selected,
+            Selected::EnabledFaulted | Selected::DisabledFaulted
+        ) {
+            rig.damage_root(&archive.digest);
+        }
+        return (rig, digest.clone(), digest);
+    }
+    // Family A: the selected entry at OLDER_VERSION, the listing at VERSION.
+    let mut selected_digest;
+    if row.selected == Selected::None {
+        // A selected entry is needed to install the listed digest without
+        // selecting it; it is uninstalled again below to clear the
+        // selection.
+        selected_digest = rig.install_by_digest(OLDER_VERSION).await;
+    } else {
+        if matches!(
+            row.selected,
+            Selected::EnabledRevoked | Selected::DisabledRevoked
+        ) {
+            // Revocation only flags official packages: install the older
+            // version through the index.
+            let old = rig.publish(OLDER_VERSION);
+            let first = document_of_upgrade(&rig).await;
+            assert_eq!(install_of(&first)["result"], "installed", "{first}");
+            selected_digest = old.digest.as_str().to_owned();
+        } else {
+            selected_digest = rig.install_by_digest(OLDER_VERSION).await;
+        }
+        if matches!(
+            row.selected,
+            Selected::DisabledHealthy | Selected::DisabledRevoked | Selected::DisabledFaulted
+        ) {
+            rig.disable(&selected_digest).await;
+        }
+    }
+    let archive = rig.publish(VERSION);
+    let listed_digest = archive.digest.as_str().to_owned();
+    match row.listed {
+        ListedAs::Absent => {}
+        ListedAs::InstalledDisabled => rig.install_archive_disabled(&archive).await,
+        ListedAs::InstalledEnabled => rig.install_archive_enabled(&archive).await,
+        ListedAs::SameAsSelected => unreachable!(),
+    }
+    if row.selected == Selected::None {
+        rig.uninstall(&selected_digest).await;
+        selected_digest = String::new();
+    }
+    if matches!(
+        row.selected,
+        Selected::EnabledRevoked | Selected::DisabledRevoked
+    ) {
+        rig.revoke(&package::PackageDigest::parse(&selected_digest).expect("digest"))
+            .await;
+    }
+    if matches!(
+        row.selected,
+        Selected::EnabledFaulted | Selected::DisabledFaulted
+    ) {
+        rig.damage_root(&package::PackageDigest::parse(&selected_digest).expect("digest"));
+    }
+    (rig, selected_digest, listed_digest)
+}
+
+/// Asserts the upgrade leg of a case-table row.
+async fn check_upgrade(row: &CaseRow, rig: &Rig, listed_digest: &str, undo: Option<&str>) {
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    if row.upgrade == UpgradeAction::Current {
+        assert_eq!(
+            document["assistant"]["status"], "current",
+            "{}: {document}",
+            row.name
+        );
+        assert!(
+            document["assistant"].get("install").is_none(),
+            "{}: {document}",
+            row.name
+        );
+        return;
+    }
+    let install = install_of(&document);
+    match row.upgrade {
+        UpgradeAction::Installed => {
+            assert_eq!(install["result"], "installed", "{}: {document}", row.name);
+            assert_eq!(install["digest"], listed_digest, "{}: {document}", row.name);
+        }
+        UpgradeAction::Held => {
+            assert_eq!(install["result"], "held", "{}: {document}", row.name);
+            let command = install["command"].as_str().expect("command");
+            assert_eq!(
+                command,
+                undo.expect("held rows name a command"),
+                "{}: {document}",
+                row.name
+            );
+        }
+        UpgradeAction::Failed => {
+            assert_eq!(install["result"], "failed", "{}: {document}", row.name);
+            let detail = install["detail"].as_str().expect("detail");
+            if matches!(
+                row.selected,
+                Selected::EnabledRevoked | Selected::DisabledRevoked
+            ) {
+                assert!(detail.contains("is revoked"), "{}: {document}", row.name);
+            } else {
+                // The listed digest is the faulted selection: the daemon
+                // restored its root and kept it disabled, which the step
+                // reports as a failure.
+                assert!(
+                    detail.contains("not enabled and selected"),
+                    "{}: {document}",
+                    row.name
+                );
+            }
+        }
+        UpgradeAction::Current => unreachable!("handled above"),
+    }
+}
+
+/// Asserts the setup leg of a case-table row.
+fn check_setup(row: &CaseRow, rig: &Rig, undo: Option<&str>) {
+    let (code, setup, stderr) = rig.setup();
+    match row.setup {
+        SetupAction::Install | SetupAction::Present => {
+            assert_eq!(code, 0, "{}: {setup} / {stderr}", row.name);
+        }
+        SetupAction::Hold | SetupAction::HoldAfterRepair => {
+            assert_ne!(code, 0, "{}: {setup} / {stderr}", row.name);
+            let err = &setup["err"];
+            // A hold the plan reads is `assistant_package_missing` with the
+            // sentence in `recover`; a hold the apply reads after repairing
+            // a faulted root is `setup_incomplete` with it in `msg`.
+            let expected_code = match row.setup {
+                SetupAction::Hold => "assistant_package_missing",
+                _ => "setup_incomplete",
+            };
+            assert_eq!(
+                err["code"], expected_code,
+                "{}: {setup} / {stderr}",
+                row.name
+            );
+            let text = format!(
+                "{}{}",
+                err["msg"].as_str().unwrap_or_default(),
+                err["recover"].as_str().unwrap_or_default()
+            );
+            assert!(text.contains("leaves as it is"), "{}: {text}", row.name);
+            let command = undo.expect("held rows name a command");
+            assert!(text.contains(command), "{}: {text} / {command}", row.name);
+        }
+        SetupAction::GapRevoked => {
+            assert_ne!(code, 0, "{}: {setup} / {stderr}", row.name);
+            let recover = setup["err"]["recover"].as_str().unwrap_or_default();
+            assert!(recover.contains("is revoked"), "{}: {recover}", row.name);
+        }
+    }
 }

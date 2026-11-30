@@ -3,8 +3,8 @@
 - `pohunek setup` and `pohunek service upgrade` take one decision about the
   assistant package that also honours your hold: a version you selected and
   disabled, or an installed package with no selected version, is left as it is
-  by both, with a gap naming the `plugin enable` (and, where a selection must
-  move, `plugin select`) steps. Setup used to replace such a selection with the
+  by both, with a hold (`setup_incomplete`) naming the `plugin enable` (and,
+  where a selection must move, `plugin select`) steps. Setup used to replace such a selection with the
   version the index lists; it no longer does, so the promise of
   [the install guide](guides/setup.md) holds and a launch that finds the
   package held names the same steps instead of installing. Whether the upgrade

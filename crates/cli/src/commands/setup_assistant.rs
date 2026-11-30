@@ -335,13 +335,16 @@ pub(crate) struct OwnerHold {
 /// enabled and selected over it. The undo command must work in that state,
 /// so a revoked or faulted selection is not undone with `plugin enable` of
 /// its own digest (the daemon refuses that); when the listing `listed` is
-/// known, the hold names an install and select of that healthy digest
-/// instead. With no selection at all, the hold names the newest installed
-/// version that can be enabled — a revoked or faulted one is skipped. Both
-/// callers share this rule through [`decide`]; the service upgrade also
-/// calls it before the index is read (with no listing yet, behind a gate
-/// that yields to any revoked or faulted digest of the package), so a held
-/// package asks no index at all.
+/// known, the hold builds the undo from the listed digest's installed
+/// record — absent means install and select, installed disabled means
+/// enable and select, installed enabled means select — and a healthy
+/// selection is undone with `plugin enable` of its own digest. With no
+/// selection at all, the hold names the newest installed version that can
+/// be enabled — a revoked or faulted one is skipped. Both callers share
+/// this rule through [`decide`]; the service upgrade also calls it before
+/// the index is read (with no listing yet, behind a gate that yields to any
+/// revoked or faulted digest of the package), so a held package asks no
+/// index at all.
 pub(crate) fn owner_hold(
     packages: &[protocol::PackageInfo],
     package_id: &str,
@@ -357,15 +360,33 @@ pub(crate) fn owner_hold(
         Some(info) => {
             // The owner's disable wins even over a revoked or faulted
             // selection. The undo names `plugin enable` of the disabled
-            // digest when it is healthy, and otherwise an install and select
-            // of the healthy listed digest, because the daemon refuses to
-            // enable a revoked digest.
+            // digest when it is healthy; a revoked or faulted one is undone
+            // through the listed digest instead, because the daemon refuses
+            // to enable a revoked digest. That undo is built from the
+            // listed digest's installed record — the daemon keeps an
+            // already-installed record's flags, so a plain install would
+            // not enable it: absent means install and select, installed
+            // disabled means enable and select, installed enabled means
+            // select alone.
             let command = match listed {
-                Some(listed) if info.revoked || info.fault.is_some() => format!(
-                    "pohunek plugin install {} --yes && pohunek plugin select {package_id} --digest {}",
-                    listed.pinned(),
-                    listed.digest.as_str()
-                ),
+                Some(listed) if info.revoked || info.fault.is_some() => {
+                    let digest = listed.digest.as_str();
+                    let record = packages
+                        .iter()
+                        .find(|p| p.package.id == listed.id && p.digest == listed.digest);
+                    match record {
+                        None => format!(
+                            "pohunek plugin install {} --yes && pohunek plugin select {package_id} --digest {digest}",
+                            listed.pinned()
+                        ),
+                        Some(record) if !record.enabled => format!(
+                            "pohunek plugin enable {package_id} --digest {digest} && pohunek plugin select {package_id} --digest {digest}"
+                        ),
+                        Some(_) => {
+                            format!("pohunek plugin select {package_id} --digest {digest}")
+                        }
+                    }
+                }
                 _ => format!(
                     "pohunek plugin enable {package_id} --digest {}",
                     info.digest.as_str()
@@ -438,12 +459,6 @@ pub(crate) enum AssistantOutcome {
     Gap(String),
 }
 
-/// Applies `step` through the daemon on `client`, matching entries against
-/// `daemon_core` (this build's core version when `None`).
-///
-/// The archive is resolved again at the previewed version. A digest that
-/// differs from the previewed one is refused before anything is sent to the
-/// daemon, so what installs is what the owner saw.
 /// The complete sentence a hold renders as: what the owner set, that setup
 /// leaves it as it is, and the command that undoes it.
 fn hold_sentence(hold: &OwnerHold) -> String {
@@ -453,6 +468,12 @@ fn hold_sentence(hold: &OwnerHold) -> String {
     )
 }
 
+/// Applies `step` through the daemon on `client`, matching entries against
+/// `daemon_core` (this build's core version when `None`).
+///
+/// The archive is resolved again at the previewed version. A digest that
+/// differs from the previewed one is refused before anything is sent to the
+/// daemon, so what installs is what the owner saw.
 pub(crate) async fn apply(
     client: &mut Client,
     step: &AssistantStep,
@@ -472,31 +493,34 @@ pub(crate) async fn apply(
             ..
         } => match install(client, version, digest, index_url, daemon_core).await {
             Ok(()) => AssistantOutcome::Installed(format!("package {package_id}@{version}")),
-            Err(detail) => {
-                // An install that restored a faulted root under the owner's
-                // hold changed the daemon's state without enabling anything.
-                // Re-read it and let the one decision speak: the hold, not a
-                // gap that claims an installed, repaired package is missing.
-                let resolved = PackageId::parse(package_id)
-                    .ok()
-                    .zip(PackageVersion::parse(version).ok())
-                    .zip(PackageDigest::parse(digest).ok())
-                    .map(|((id, version), digest)| plugin_index::Resolved {
-                        id,
-                        version,
-                        digest,
-                    });
+            Err(failure) => {
+                // Only an install that restored a faulted root changed the
+                // daemon's state under the owner's hold without enabling
+                // anything; then the re-read lets the one decision speak —
+                // the hold, not a gap that claims an installed, repaired
+                // package is missing. Any other failure keeps its own gap.
                 let mut held = None;
-                if let Some(resolved) = resolved {
-                    if let Ok(listed) = plugin::list(client).await {
-                        if let Decision::Held(hold) = decide(&listed.packages, &resolved) {
-                            held = Some(hold_sentence(&hold));
+                if failure.root_restored {
+                    let resolved = PackageId::parse(package_id)
+                        .ok()
+                        .zip(PackageVersion::parse(version).ok())
+                        .zip(PackageDigest::parse(digest).ok())
+                        .map(|((id, version), digest)| plugin_index::Resolved {
+                            id,
+                            version,
+                            digest,
+                        });
+                    if let Some(resolved) = resolved {
+                        if let Ok(listed) = plugin::list(client).await {
+                            if let Decision::Held(hold) = decide(&listed.packages, &resolved) {
+                                held = Some(hold_sentence(&hold));
+                            }
                         }
                     }
                 }
                 match held {
                     Some(sentence) => AssistantOutcome::Gap(sentence),
-                    None => AssistantOutcome::Gap(describe(&detail, MANUAL_COMMAND)),
+                    None => AssistantOutcome::Gap(describe(&failure.detail, MANUAL_COMMAND)),
                 }
             }
         },
@@ -548,28 +572,42 @@ pub(crate) fn is_older(current: &str, listed: &str) -> bool {
 /// Installs the previewed package; the error is the detail of the gap.
 /// Entries match against `daemon_core` (this build's core version when
 /// `None`) so the install stages what the daemon's core can use.
+/// Why an install of the previewed package failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallFailure {
+    /// The gap detail.
+    pub(crate) detail: String,
+    /// Whether the daemon restored a faulted root (repaired the installed
+    /// record) instead of recording a new package.
+    pub(crate) root_restored: bool,
+}
+
 pub(crate) async fn install(
     client: &mut Client,
     version: &str,
     digest: &str,
     index_url: Option<&str>,
     daemon_core: Option<&semver::Version>,
-) -> Result<(), String> {
+) -> Result<(), InstallFailure> {
+    let failure = |detail: String| InstallFailure {
+        detail,
+        root_restored: false,
+    };
     require_context_install(client)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| failure(error.to_string()))?;
     let pinned = protocol::PackageVersion::parse(version)
-        .map_err(|error| format!("the previewed version is invalid: {error}"))?;
-    let wanted = request(Some(&pinned)).map_err(|error| error.to_string())?;
+        .map_err(|error| failure(format!("the previewed version is invalid: {error}")))?;
+    let wanted = request(Some(&pinned)).map_err(|error| failure(error.to_string()))?;
     let staged = plugin_index::stage(&wanted, index_url, daemon_core)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| failure(error.to_string()))?;
     if staged.resolved.digest.as_str() != digest {
-        return Err(format!(
+        return Err(failure(format!(
             "the index now lists digest {} for {}, not the previewed {digest}; nothing was installed",
             staged.resolved.digest.as_str(),
             staged.resolved.pinned()
-        ));
+        )));
     }
     let installed = client
         .call::<method::PackageInstall>(PackageInstallParams {
@@ -583,13 +621,15 @@ pub(crate) async fn install(
             accept_commands: false,
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| failure(error.to_string()))?;
     if installed.package.digest.as_str() != digest {
-        return Err("the daemon installed a digest other than the previewed one".to_owned());
+        return Err(failure(
+            "the daemon installed a digest other than the previewed one".to_owned(),
+        ));
     }
     let listed = plugin::list(client)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| failure(error.to_string()))?;
     let serving = listed
         .packages
         .iter()
@@ -597,6 +637,9 @@ pub(crate) async fn install(
     if serving {
         Ok(())
     } else {
-        Err("the package installed but is not enabled and selected".to_owned())
+        Err(InstallFailure {
+            detail: "the package installed but is not enabled and selected".to_owned(),
+            root_restored: installed.status == protocol::PackageInstallStatus::RootRestored,
+        })
     }
 }

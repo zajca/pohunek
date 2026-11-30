@@ -275,8 +275,9 @@ verification (index unreachable or without the package, a document the daemon
 refuses, a daemon without the index channel) is a gap that ends the run with
 `setup_incomplete` and the manual command of `docs/install.md`. A package whose
 selected version you disabled, or an installed one with no selected version, is
-a gap too: the run leaves your choice as it is and names the `plugin enable`
-and `plugin select` steps, the same hold `pohunek service upgrade` reports.
+a hold too: the run ends `setup_incomplete`, leaves your choice as it is and
+names the `plugin enable` and `plugin select` steps, the same hold
+`pohunek service upgrade` reports.
 The disable wins even when the selected version is revoked or faulted:
 nothing installs enabled and selected over it, and the hold names an install
 and select of the healthy listed version instead of an `plugin enable` the

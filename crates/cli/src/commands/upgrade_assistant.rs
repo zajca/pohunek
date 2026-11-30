@@ -108,8 +108,28 @@ async fn attempt(
             Some(UPDATE_COMMAND.to_owned()),
         ));
     }
-    if !moved_forward(report, options.repair) || *status == AssistantPackageStatus::Current {
+    if !moved_forward(report, options.repair) {
         return None;
+    }
+    if *status == AssistantPackageStatus::Current {
+        // A selected version that serves is current: the step has nothing to
+        // do and asks no index. One the owner disabled, or that is revoked
+        // or faulted, does not serve, so the step still runs and reports
+        // the hold, the refusal or the repair instead of staying silent.
+        let serves = match Client::connect(LOCAL_HOST, paths).await {
+            Ok(mut client) => match plugin::list(&mut client).await {
+                Ok(listed) => listed.packages.iter().any(|info| {
+                    info.package.id.to_string() == PACKAGE_ID
+                        && info.selected
+                        && setup_assistant::serves(info)
+                }),
+                Err(_) => return None,
+            },
+            Err(_) => return None,
+        };
+        if serves {
+            return None;
+        }
     }
     Some(install(&report.to_version, selected_version, paths, options).await)
 }
@@ -189,7 +209,7 @@ async fn install(
                 .await
             {
                 Ok(()) => installed_outcome(version, digest, replaces),
-                Err(detail) => failed(detail),
+                Err(failure) => failed(failure.detail),
             }
         }
     }
