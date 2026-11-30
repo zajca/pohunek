@@ -1,6 +1,7 @@
 //! `pohunek session search ... --json` prints exactly one JSON document:
-//! the plain result envelope for one target daemon, and one `{hosts: [...]}`
-//! envelope when `--session` names targets on several hosts.
+//! the plain result envelope without `--session`, and one `{hosts: [...]}`
+//! envelope with a row per host for any `--session` search (a single target
+//! on a single host included) and for `--all-hosts`.
 //!
 //! Every scenario drives the built `pohunek` binary against fixture daemons
 //! (the local daemon over its private socket, a peer over a fake overlay),
