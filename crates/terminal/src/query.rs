@@ -55,6 +55,10 @@ pub struct CompletedQuery {
     /// The tracked cursor at the query, when the query asks for the cursor
     /// and the backend read succeeded.
     pub cursor: Option<(u16, u16)>,
+    /// Stream offset just after the query's final byte. Replies are written
+    /// in this order, so a program that asks several things in one burst
+    /// reads the answers in the order it asked, like on a real terminal.
+    pub end: u64,
 }
 
 /// Composes the reply to [`Query::Cursor`]: `CSI <row> ; <col> R`.

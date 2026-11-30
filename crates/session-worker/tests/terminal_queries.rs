@@ -1,5 +1,7 @@
 //! The worker answers the basic terminal queries of its PTY child while no
-//! client is attached, and none while one is (issue #2535).
+//! client is attached, and none while one is (issue #2535). Probe replies
+//! and basic-query replies are written in stream order, so a program that
+//! asks both in one burst reads the answers in the order it asked.
 //!
 //! Each scenario runs a real shell on a real PTY. The shell switches the
 //! terminal to raw mode, prints the queries (`CSI c`, `CSI 5 n`, `CSI 6 n`)
@@ -15,9 +17,7 @@ use pohunek_session_worker::{
     AttachStreamGuard, Command, InputFragment, OutputEvent, PtyOwner, WorkerConfig,
 };
 use pohunek_test_support::tempdir;
-
-/// Upper bound for any single wait on child output.
-const OUTPUT_WAIT: Duration = Duration::from_secs(10);
+use pohunek_test_support::wait;
 
 /// The worker's DA1 reply, `CSI ?62 c`, as hex.
 const ATTRIBUTES_HEX: &str = "1b5b3f363263";
@@ -29,10 +29,18 @@ const STATUS_HEX: &str = "1b5b306e";
 const STATUS_BYTES: usize = 4;
 /// Byte length of a cursor reply, `CSI <row> ; <col> R`.
 const CURSOR_BYTES: usize = 6;
+/// The worker's OSC 7501 probe reply, `ESC ] 7501 ; ? ESC \`, as hex.
+const PROBE_HEX: &str = "1b5d373530313b3f1b5c";
+/// Byte length of the probe reply.
+const PROBE_BYTES: usize = 10;
 /// The three queries a program asks its terminal, in one line.
 const QUERIES: &str = r"\033[c\033[5n\033[6n";
+/// The probe a program-status program sends, followed by DA1 in the same
+/// burst — the order pi 1.4.0 sends at startup. The string is a `printf`
+/// format: `\\` is the backslash of the probe's ST terminator.
+const PROBE_THEN_QUERY: &str = r"\033]7501;?\033\\\033[c";
 
-fn spawn(script: &str, cwd: &Path) -> PtyOwner {
+fn spawn(script: &str, cwd: &Path, answers_probe: bool) -> PtyOwner {
     let config = WorkerConfig::new();
     PtyOwner::spawn(
         Command {
@@ -47,7 +55,7 @@ fn spawn(script: &str, cwd: &Path) -> PtyOwner {
         config.subscriber_bytes,
         config.input_dedup_entries,
         Some(Duration::from_secs(20)),
-        false,
+        answers_probe,
         &[],
     )
     .expect("spawn PTY")
@@ -57,7 +65,7 @@ fn spawn(script: &str, cwd: &Path) -> PtyOwner {
 async fn output_until(pty: &PtyOwner, needle: &str) -> String {
     let mut subscriber = pty.subscribe_output(None).expect("subscribe to output");
     let mut collected = Vec::new();
-    tokio::time::timeout(OUTPUT_WAIT, async {
+    wait::guard(&format!("output to contain {needle:?}"), async {
         while !String::from_utf8_lossy(&collected).contains(needle) {
             match subscriber.recv().await {
                 Some(OutputEvent::Replay(chunk) | OutputEvent::Output(chunk)) => {
@@ -68,13 +76,7 @@ async fn output_until(pty: &PtyOwner, needle: &str) -> String {
             }
         }
     })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "timed out waiting for {needle:?}; collected: {:?}",
-            String::from_utf8_lossy(&collected)
-        )
-    });
+    .await;
     String::from_utf8_lossy(&collected).into_owned()
 }
 
@@ -92,6 +94,14 @@ fn dump(output: &str, number: usize) -> String {
 fn read_dump(number: usize, count: usize) -> String {
     format!(
         "printf 'DUMP{number}:'; head -c {count} | od -An -v -tx1 | tr -d ' \\n'; printf ':END{number}\\n'; "
+    )
+}
+
+/// Shell fragment that reads `count` bytes with a bounded wait, so a correct
+/// product (no reply) still finishes, and prints them as `DUMP<n>:<hex>:END<n>`.
+fn read_dump_bounded(number: usize, count: usize, seconds: u64) -> String {
+    format!(
+        "printf 'DUMP{number}:'; timeout {seconds} head -c {count} | od -An -v -tx1 | tr -d ' \\n'; printf ':END{number}\\n'; "
     )
 }
 
@@ -114,7 +124,7 @@ async fn the_three_basic_queries_are_answered_once_each_while_detached() {
         read_dump(2, STATUS_BYTES),
         read_dump(3, CURSOR_BYTES),
     );
-    let pty = spawn(&script, cwd.path());
+    let pty = spawn(&script, cwd.path(), false);
 
     let output = output_until(&pty, ":END3").await;
 
@@ -127,6 +137,38 @@ async fn the_three_basic_queries_are_answered_once_each_while_detached() {
 }
 
 #[tokio::test]
+async fn da1_with_the_default_parameter_is_answered_too() {
+    let cwd = tempdir().expect("temp dir");
+    let script = format!(
+        "stty raw -echo; printf '\\033[0c'; {}",
+        read_dump(1, ATTRIBUTES_BYTES)
+    );
+    let pty = spawn(&script, cwd.path(), false);
+
+    let output = output_until(&pty, ":END1").await;
+
+    assert_eq!(dump(&output, 1), ATTRIBUTES_HEX, "the DA1(0) reply");
+}
+
+#[tokio::test]
+async fn a_query_split_across_two_writes_is_answered_once() {
+    let cwd = tempdir().expect("temp dir");
+    let script = format!(
+        "stty raw -echo; printf '\\033['; sleep 0.3; printf 'c'; {}",
+        read_dump(1, ATTRIBUTES_BYTES),
+    );
+    let pty = spawn(&script, cwd.path(), false);
+
+    let output = output_until(&pty, ":END1").await;
+
+    assert_eq!(
+        dump(&output, 1),
+        ATTRIBUTES_HEX,
+        "one DA1 reply for the split query"
+    );
+}
+
+#[tokio::test]
 async fn a_cursor_query_is_answered_from_the_tracked_cursor() {
     let cwd = tempdir().expect("temp dir");
     // The program moves the cursor to 2;5, prints one character (now at
@@ -135,7 +177,7 @@ async fn a_cursor_query_is_answered_from_the_tracked_cursor() {
         "stty raw -echo; printf '\\033[2;5Hx\\033[6n'; {}",
         read_dump(1, CURSOR_BYTES),
     );
-    let pty = spawn(&script, cwd.path());
+    let pty = spawn(&script, cwd.path(), false);
 
     let output = output_until(&pty, ":END1").await;
 
@@ -143,26 +185,51 @@ async fn a_cursor_query_is_answered_from_the_tracked_cursor() {
 }
 
 #[tokio::test]
+async fn a_probe_and_a_da1_in_one_burst_are_answered_in_stream_order() {
+    let cwd = tempdir().expect("temp dir");
+    // The probe the program-status programs send, immediately followed by
+    // DA1 in the same write: the probe reply must reach the program first.
+    // pi 1.4.0 never announces its program status when the DA1 reply
+    // overtakes the probe reply, so the order is the contract.
+    let script = format!(
+        "stty raw -echo; printf '{PROBE_THEN_QUERY}'; {}",
+        read_dump(1, PROBE_BYTES + ATTRIBUTES_BYTES),
+    );
+    let pty = spawn(&script, cwd.path(), true);
+
+    let output = output_until(&pty, ":END1").await;
+
+    assert_eq!(
+        dump(&output, 1),
+        format!("{PROBE_HEX}{ATTRIBUTES_HEX}"),
+        "the probe reply is written before the DA1 reply"
+    );
+}
+
+#[tokio::test]
 async fn no_query_is_answered_while_a_client_is_attached() {
     let cwd = tempdir().expect("temp dir");
-    // Cooked mode: the line the shell reads is whatever reached its input
-    // before the newline of the sentinel, so a stray reply would corrupt it.
+    // The queries are printed only after one input byte the test writes once
+    // the guard is raised, so the scenario cannot race its own guard. What
+    // reaches the program's input afterwards is dumped; a worker reply would
+    // show up in it.
     let script = format!(
-        "stty -echo; printf '{QUERIES}'; printf READY; IFS= read -r line; \
-         printf 'LINE:%s:ENDLINE' \"$line\""
+        "stty raw -echo; printf READY; head -c 1 >/dev/null; printf '{QUERIES}'; printf QDONE; {}",
+        read_dump_bounded(1, ATTRIBUTES_BYTES + STATUS_BYTES + CURSOR_BYTES, 2),
     );
-    let pty = spawn(&script, cwd.path());
+    let pty = spawn(&script, cwd.path(), false);
     // The guard is the attached client: no reply may be queued for the
     // queries the program prints while it is held.
     let _attached = AttachStreamGuard::raise(pty.attached_streams());
 
     output_until(&pty, "READY").await;
-    write_stream(&pty, b"SENTINEL\n").await;
-    let output = output_until(&pty, ":ENDLINE").await;
+    write_stream(&pty, b"g").await;
+    let output = output_until(&pty, ":END1").await;
 
-    assert!(
-        output.contains("LINE:SENTINEL:ENDLINE"),
-        "the worker answers nothing while a client is attached: {output:?}"
+    assert_eq!(
+        dump(&output, 1),
+        "",
+        "the worker writes no reply while a client is attached: {output:?}"
     );
     assert_eq!(pty.withheld_query_replies(), 0);
 }
@@ -174,7 +241,7 @@ async fn queries_are_answered_again_once_the_last_client_detaches() {
         "stty raw -echo; printf READY; head -c 1 >/dev/null; printf '{QUERIES}'; {}",
         read_dump(1, ATTRIBUTES_BYTES),
     );
-    let pty = spawn(&script, cwd.path());
+    let pty = spawn(&script, cwd.path(), false);
     let attached = AttachStreamGuard::raise(pty.attached_streams());
 
     output_until(&pty, "READY").await;

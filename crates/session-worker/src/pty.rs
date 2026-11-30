@@ -525,13 +525,14 @@ impl PtyOwner {
         answers_program_status_probe: bool,
         probe_foreground_programs: &[ProcessPatterns],
     ) -> Result<Self, PtyError> {
-        // The 7501 probe and the basic queries each write replies from a task
-        // of the worker's runtime; a spawn outside a runtime arms neither.
+        // The 7501 probe and the basic queries are answered from one task of
+        // the worker's runtime, so their replies keep the stream order; a
+        // spawn outside a runtime arms neither.
         let runtime = tokio::runtime::Handle::try_current().ok();
         // The 7501 probe is armed only for a session that opted in or lists
         // foreground programs, exactly as before the basic queries existed.
-        let probe_runtime = if answers_program_status_probe || !probe_foreground_programs.is_empty()
-        {
+        let probe_armed = answers_program_status_probe || !probe_foreground_programs.is_empty();
+        let probe_runtime = if probe_armed {
             Some(runtime.clone().ok_or_else(|| {
                 PtyError::Io(io::Error::other(
                     "answering the program status probe needs a tokio runtime",
@@ -606,9 +607,9 @@ impl PtyOwner {
             )
         };
         // Armed before the reader starts, so the first probe is never missed.
-        let probe_replies = probe_runtime
-            .as_ref()
-            .map(|_| output.answer_probes(!answers_program_status_probe));
+        if probe_runtime.is_some() {
+            output.answer_probes(Arc::clone(&attached), !answers_program_status_probe);
+        }
         // The basic queries are answered for every session, whatever its
         // runtime answers itself: the 7501 probe and the basic queries are
         // independent capabilities.
@@ -741,15 +742,15 @@ impl PtyOwner {
                 return Err(PtyError::Io(source));
             }
         };
-        if let (Some(runtime), Some(replies)) = (&probe_runtime, probe_replies) {
-            runtime.spawn(crate::probe::answer_probes(
-                replies,
-                input.clone(),
-                probe_filter.map(|filter| Arc::new(filter.bound_to(pid))),
-            ));
-        }
         if let (Some(runtime), Some(replies)) = (runtime.as_ref(), query_replies) {
-            runtime.spawn(crate::query::answer_queries(replies, input.clone()));
+            // One task writes every reply — probe and basic query alike — in
+            // the stream order the hub queued them.
+            let filter = if probe_armed {
+                probe_filter.map(|filter| Arc::new(filter.bound_to(pid)))
+            } else {
+                None
+            };
+            runtime.spawn(crate::query::answer_replies(replies, input.clone(), filter));
         }
         startup.commit();
         // The worker's slave descriptor closes only after the reader is released.
@@ -801,6 +802,7 @@ impl PtyOwner {
     }
 
     /// How many query replies were dropped while no writer could take them.
+    #[cfg(feature = "test-util")]
     #[must_use]
     pub fn withheld_query_replies(&self) -> u64 {
         self.inner.output.withheld_query_replies()
@@ -812,11 +814,12 @@ impl PtyOwner {
     /// responder stops queueing replies for exactly the lifetime of the
     /// attached client.
     #[must_use]
-    pub fn attach_stream_guard(&self) -> AttachStreamGuard {
-        AttachStreamGuard::raise(self.attached_streams())
+    pub(crate) fn attach_stream_guard(&self) -> AttachStreamGuard {
+        AttachStreamGuard::raise(Arc::clone(&self.inner.attached))
     }
 
     /// The live-attach counter the basic-query responder gates on.
+    #[cfg(feature = "test-util")]
     #[must_use]
     pub fn attached_streams(&self) -> AttachedStreams {
         Arc::clone(&self.inner.attached)

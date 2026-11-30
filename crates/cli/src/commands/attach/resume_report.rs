@@ -141,41 +141,8 @@ fn now() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{hex_digest, mac, token_is_shaped};
-
-    /// The specification's published test vector: the token of its examples.
-    const TOKEN: &[u8] = b"dummy-token-replace-me";
-
-    #[test]
-    fn the_mac_matches_the_specification_vectors() {
-        // The four valid reports of the spec's examples, body text verbatim.
-        let bodies = [
-            "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt",
-            "pid=74877:time=1795543200:clear=1",
-            "pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==",
-            "pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94",
-        ];
-        let expected = [
-            "9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b",
-            "c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93",
-            "35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1",
-            "e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65",
-        ];
-        for (body, expected) in bodies.iter().zip(expected) {
-            let digest = mac(body.as_bytes(), TOKEN);
-            assert_eq!(hex_digest(&digest), expected, "body {body}");
-        }
-    }
-
-    #[test]
-    fn a_token_of_another_shape_is_not_reported() {
-        assert!(token_is_shaped(TOKEN));
-        assert!(!token_is_shaped(b"short"));
-        assert!(!token_is_shaped(
-            b"has a space and is long enough for the rule"
-        ));
-        assert!(!token_is_shaped(&[b'a'; 65]));
-    }
-}
+// The specification's mac vectors and the token-shape rule are covered
+// behaviourally by `crates/cli/tests/attach_resume_report.rs`: the E2E
+// recomputes the mac of the real reports from the spec formula with the
+// spec's example token, and runs shaped, unshaped and absent tokens through
+// the real attach path.

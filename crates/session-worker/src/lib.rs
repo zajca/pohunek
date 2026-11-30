@@ -68,6 +68,9 @@ pub use output::{
 pub use pohunek_terminal::TerminalSnapshot;
 #[doc(inline)]
 pub use pty::{Command, Exit, ProcessIdentity, PtyError, PtyOwner};
+// Test-only seams for the worker's integration tests (M-TEST-UTIL); never
+// enabled by a release build.
+#[cfg(feature = "test-util")]
 pub use query::{AttachStreamGuard, AttachedStreams};
 #[cfg(feature = "test-util")]
 pub use server::TerminalCommitHold;

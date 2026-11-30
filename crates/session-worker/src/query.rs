@@ -1,16 +1,23 @@
-//! Answers the basic terminal queries of the PTY child while no client is
-//! attached (issue #2535).
+//! Answers the terminal queries of the PTY child while no client is
+//! attached: the basic queries DA1, DSR 5 and CPR (issue #2535) and the
+//! OSC 7501 program-status probe.
 //!
 //! A program started in a detached session asks its terminal for the primary
 //! device attributes, the operator status and the cursor position and waits
 //! for the reply; without an attached client nothing answers, so the program
 //! waits out its own timeout. This module queues one reply per completed
 //! query while the PTY has no attached client, and a task writes the replies
-//! through the [`WriteCoordinator`] the same way the OSC 7501 probe replies
-//! are written: between input plans and attach frames, never inside a
-//! fragment. Once a client is attached, its terminal answers the queries
-//! itself and the documented pass-through of the attach path applies, so the
-//! worker stops queueing replies immediately.
+//! through the [`WriteCoordinator`]: between input plans and attach frames,
+//! never inside a fragment. Once a client is attached, its terminal answers
+//! the basic queries itself and the documented pass-through of the attach
+//! path applies, so the worker stops queueing those replies immediately.
+//!
+//! Probe replies and basic-query replies share this one queue and this one
+//! writer task, and are queued in stream order: a program that asks a probe
+//! and a basic query in one burst reads the answers in the order it asked,
+//! the way a real terminal answers. The order is load-bearing: pi 1.4.0
+//! never announces its program status (`OSC 7501;state=idle`) when the DA1
+//! reply reaches it before the probe reply.
 
 // Rust guideline compliant 2026-11-29
 
@@ -18,10 +25,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pohunek_terminal::PROBE_REPLY;
 use tokio::sync::Notify;
 use tracing::{event, Level};
 
 use crate::input::{InputFragment, WriteCoordinator};
+use crate::probe::ForegroundProbeFilter;
 
 /// How many query replies may wait for the writer at once.
 ///
@@ -37,6 +46,7 @@ const MAX_PENDING_REPLIES: usize = 16;
 /// queries; a value above zero means a client's terminal is on the stream.
 /// The counter is shared between the query responder and the server, which
 /// raises it for the lifetime of each attach stream.
+#[cfg_attr(not(feature = "test-util"), allow(unreachable_pub))]
 pub type AttachedStreams = Arc<AtomicUsize>;
 
 /// Raises and lowers the live-attach count of one PTY.
@@ -45,11 +55,13 @@ pub type AttachedStreams = Arc<AtomicUsize>;
 /// again exactly when the last attach stream ends, however it ends. Tests of
 /// the worker hold one to act as an attached client.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "test-util"), allow(unreachable_pub))]
 pub struct AttachStreamGuard(AttachedStreams);
 
 impl AttachStreamGuard {
     /// Raises the count for the lifetime of the guard.
     #[must_use]
+    #[cfg_attr(not(feature = "test-util"), allow(unreachable_pub))]
     pub fn raise(count: AttachedStreams) -> Self {
         count.fetch_add(1, Ordering::Release);
         Self(count)
@@ -62,15 +74,31 @@ impl Drop for AttachStreamGuard {
     }
 }
 
+/// One queued reply of one PTY.
+#[derive(Debug)]
+pub(crate) enum PendingReply {
+    /// An OSC 7501 probe reply; the foreground filter decides at write time.
+    Probe,
+    /// A basic-query reply (DA1, DSR 5 or CPR), bytes ready to write.
+    Query(Vec<u8>),
+}
+
 /// The queue of pending query replies of one PTY.
+///
+/// Probe replies and basic-query replies share the queue so the single
+/// writer task writes them in the stream order they were queued in.
 #[derive(Debug)]
 pub(crate) struct QueryReplies {
-    /// The live attach streams; zero means the worker may answer.
+    /// The live attach streams; zero means the worker may answer the basic
+    /// queries. Probe replies are not gated on it: a session whose own
+    /// runtime answers the probe does so while detached and attached alike.
     attached: AttachedStreams,
-    /// Replies waiting for the writer, in query order.
-    pending: Mutex<VecDeque<Vec<u8>>>,
-    /// Replies dropped because the queue was full.
-    withheld: AtomicU64,
+    /// Replies waiting for the writer, in stream order.
+    pending: Mutex<VecDeque<PendingReply>>,
+    /// Basic-query replies dropped because the queue was full.
+    withheld_queries: AtomicU64,
+    /// Probe replies the foreground filter refused.
+    withheld_probes: AtomicU64,
     closed: AtomicBool,
     wake: Notify,
 }
@@ -81,29 +109,48 @@ impl QueryReplies {
         Arc::new(Self {
             attached,
             pending: Mutex::new(VecDeque::new()),
-            withheld: AtomicU64::new(0),
+            withheld_queries: AtomicU64::new(0),
+            withheld_probes: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             wake: Notify::new(),
         })
     }
 
-    /// Queues one reply, unless a client is attached or the queue is full.
-    pub(crate) fn queue(&self, reply: Vec<u8>) {
+    /// Queues a probe reply. Probes coalesce only in the writer's decision,
+    /// so every admitted probe keeps its place in the order.
+    pub(crate) fn queue_probe(&self) {
+        self.push(PendingReply::Probe);
+    }
+
+    /// Queues one basic-query reply, unless a client is attached or the
+    /// queue is full.
+    pub(crate) fn queue_query(&self, reply: Vec<u8>) {
         if self.attached.load(Ordering::Acquire) > 0 {
             return;
         }
+        self.push(PendingReply::Query(reply));
+    }
+
+    fn push(&self, reply: PendingReply) {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending.len() >= MAX_PENDING_REPLIES {
             drop(pending);
-            self.withheld.fetch_add(1, Ordering::Release);
-            event!(
-                name: "worker.query.reply.withheld",
-                Level::DEBUG,
-                "terminal query reply withheld: too many unanswered queries",
-            );
+            match reply {
+                PendingReply::Query(_) => {
+                    self.withheld_queries.fetch_add(1, Ordering::Release);
+                    event!(
+                        name: "worker.query.reply.withheld",
+                        Level::DEBUG,
+                        "terminal query reply withheld: too many unanswered queries",
+                    );
+                }
+                PendingReply::Probe => {
+                    self.withheld_probes.fetch_add(1, Ordering::Release);
+                }
+            }
             return;
         }
         pending.push_back(reply);
@@ -111,9 +158,21 @@ impl QueryReplies {
         self.wake.notify_one();
     }
 
-    /// How many replies were dropped because the queue was full.
-    pub(crate) fn withheld(&self) -> u64 {
-        self.withheld.load(Ordering::Acquire)
+    /// Counts one probe reply the foreground filter refused, after its
+    /// decision is final.
+    pub(crate) fn note_probe_withheld(&self) {
+        self.withheld_probes.fetch_add(1, Ordering::Release);
+    }
+
+    /// How many basic-query replies were dropped because the queue was full.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn withheld_queries(&self) -> u64 {
+        self.withheld_queries.load(Ordering::Acquire)
+    }
+
+    /// How many probe replies the foreground filter refused so far.
+    pub(crate) fn withheld_probes(&self) -> u64 {
+        self.withheld_probes.load(Ordering::Acquire)
     }
 
     /// Ends the queue; a waiting task observes it and stops.
@@ -142,7 +201,7 @@ impl QueryReplies {
     }
 
     /// Drains the pending replies in order.
-    fn take_pending(&self) -> Vec<Vec<u8>> {
+    fn take_pending(&self) -> Vec<PendingReply> {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -151,16 +210,41 @@ impl QueryReplies {
     }
 }
 
-/// Writes one reply per queued query until the queue closes.
+/// Writes the queued replies in stream order until the queue closes.
 ///
 /// A reply the PTY does not accept within the control stall bound is dropped:
 /// the program then reads no answer for that query, as before this worker
 /// answered at all.
-pub(crate) async fn answer_queries(replies: Arc<QueryReplies>, input: WriteCoordinator) {
+pub(crate) async fn answer_replies(
+    replies: Arc<QueryReplies>,
+    input: WriteCoordinator,
+    filter: Option<Arc<ForegroundProbeFilter>>,
+) {
     while replies.wait().await {
         for reply in replies.take_pending() {
+            let bytes = match reply {
+                PendingReply::Query(bytes) => bytes,
+                PendingReply::Probe => {
+                    if let Some(filter) = &filter {
+                        let checked = Arc::clone(filter);
+                        let allowed = tokio::task::spawn_blocking(move || checked.allows())
+                            .await
+                            .unwrap_or(false);
+                        if !allowed {
+                            replies.note_probe_withheld();
+                            event!(
+                                name: "worker.probe.reply.withheld",
+                                Level::DEBUG,
+                                "program status probe not answered: the foreground program is not listed",
+                            );
+                            continue;
+                        }
+                    }
+                    PROBE_REPLY.to_vec()
+                }
+            };
             let fragment = InputFragment {
-                bytes: reply,
+                bytes,
                 delay_after: std::time::Duration::ZERO,
             };
             if let Err(error) = input.execute_reply(fragment, || {}).await {

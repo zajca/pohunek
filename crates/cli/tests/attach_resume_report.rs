@@ -28,9 +28,12 @@ mod plugin_harness;
 
 use plugin_harness::Harness;
 
-/// The token of the specification's examples; 23 characters of the token
+/// The token of the specification's examples; 22 characters of the token
 /// alphabet, so the attach accepts it as shaped.
 const TOKEN: &str = "dummy-token-replace-me";
+/// A token of the wrong shape: too short for the rule, so the attach
+/// accepts no report from it.
+const UNSHAPED_TOKEN: &str = "short";
 /// The environment variable a protocol terminal sets.
 const TOKEN_VARIABLE: &str = "OSC7577_TOKEN";
 /// The opener of a report, through the command number.
@@ -293,6 +296,30 @@ async fn an_attach_without_a_token_reports_nothing() {
         find(&ended, REPORT_OPEN),
         None,
         "no report without a token: {ended:?}"
+    );
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn an_attach_with_an_unshaped_token_reports_nothing() {
+    let harness = Harness::start().await;
+    let id = session(&harness).await;
+    let (code, sent) = harness
+        .json(&["session", "input", &id, READY_COMMAND_SUFFIX])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    let attached = Attached::start(&harness, &id, Some((TOKEN_VARIABLE, UNSHAPED_TOKEN)));
+
+    attached
+        .read_until("the repaint to show the screen", READY_MARKER)
+        .await;
+    let ended = attached.detach().await;
+
+    assert_eq!(
+        find(&ended, REPORT_OPEN),
+        None,
+        "no report from an unshaped token: {ended:?}"
     );
 
     harness.stop().await;

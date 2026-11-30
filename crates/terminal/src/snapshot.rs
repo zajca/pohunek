@@ -234,7 +234,15 @@ impl ScreenBackend {
     )]
     fn cursor(&self) -> Result<(u16, u16), SnapshotError> {
         match self {
-            Self::Vt100(parser) => Ok(parser.screen().cursor_position()),
+            Self::Vt100(parser) => {
+                let screen = parser.screen();
+                let (_, cols) = screen.size();
+                let (row, col) = screen.cursor_position();
+                // A pending wrap reports col == cols; libghostty and a real
+                // terminal answer the last column there, so a CPR never
+                // claims a cell past the last one.
+                Ok((row, col.min(cols.saturating_sub(1))))
+            }
             #[cfg(feature = "libghostty")]
             Self::Ghostty(screen) => screen.cursor().map_err(SnapshotError::libghostty),
         }
@@ -393,6 +401,7 @@ impl TerminalTracker {
                     completed.push(CompletedQuery {
                         query: completed_at.query,
                         cursor,
+                        end: completed_at.end,
                     });
                 }
             }

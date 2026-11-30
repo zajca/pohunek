@@ -15,6 +15,8 @@ mod agent_presets;
 // independent of the test host's processes whose markers cannot be read.
 #[path = "health_socket/attach_detach_pump.rs"]
 mod attach_detach_pump;
+#[path = "health_socket/attach_query_guard.rs"]
+mod attach_query_guard;
 #[path = "health_socket/branch_source.rs"]
 mod branch_source;
 #[path = "health_socket/connection_shutdown.rs"]
