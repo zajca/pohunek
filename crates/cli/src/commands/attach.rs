@@ -938,11 +938,6 @@ async fn run_attach_loop(
     // automatic reconnect: a reconnect that repeated it would steal the role
     // back from a client that legitimately took over during the outage.
     let mut first_attach = true;
-    // Whether the current stream forwarded session bytes to the terminal. A
-    // stream that did proves the path works again, which gives the next outage
-    // its own reconnect window and attempt count (#2539). Each attach attempt
-    // sets it before it opens the stream.
-    let mut stream_delivered;
 
     loop {
         // A terminal too short for the menu is not tracked across reconnects:
@@ -953,7 +948,11 @@ async fn run_attach_loop(
         // Whether the next attach presents a resume point: a resumed reconnect
         // keeps the terminal (screen and modes) and prints no retry line.
         let resuming = framed_resume.resume_point().is_some();
-        stream_delivered = false;
+        // Whether this stream forwards session bytes to the terminal. A stream
+        // that does proves the path works again, which gives the next outage its
+        // own reconnect window and attempt count (#2539). The attempt sets it as
+        // soon as the stream delivers a byte.
+        let mut stream_delivered = false;
         // `run_attach_once` maps every raw stream outcome to
         // `AttachStreamEnd`, and every other request runs on the menu or
         // subscription connections, which never return here. Request errors
