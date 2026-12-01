@@ -1092,19 +1092,23 @@ any sequence that asks the terminal to answer — an OSC whose payload ends
 final byte `c` (device attributes) or `n` (the device-status and
 cursor-position report family, the DEC private `CSI ? 6 n` included), a
 DECRQM (`CSI ? Ps $ p`), the kitty keyboard-protocol query (`CSI ? u`),
-XTVERSION (`CSI > q`), the window-ops report queries (`CSI 14 t`, `CSI 18 t`)
-or a DECRQSS (`DCS $ q … ST`) or an XTGETTCAP (`DCS + q … ST`) — or a
-side-effect sequence (`OSC 52`, `OSC 9`, `OSC 777` with a payload). The mutating forms replay normally: a kitty
+XTVERSION (`CSI > q`), the window-ops report queries (`CSI 14 t`, `CSI 16 t`,
+`CSI 18 t`, `CSI 20 t`, `CSI 21 t`), a DECRQSS (`DCS $ q … ST`) or an
+XTGETTCAP (`DCS + q … ST`) — or a side-effect sequence (`OSC 52`, `OSC 9`,
+`OSC 777` with a payload). The mutating forms replay normally: a kitty
 keyboard push or pop, a title-stack push, a soft reset, an `OSC 8` hyperlink
 whose URL carries a query string. The scan also starts at the escape sequence
 that straddles the resume point — the client kept its terminal across the
 reconnect, so a query whose head it received before the disconnect completes
 from replayed tail bytes — and when the retained bytes cannot prove the
 boundary clean of a sequence head the ring evicted, the replay falls back to
-a snapshot. The scan runs over the ring bytes in place, so the hub lock never
-copies the replay range; a sequence truncated at the ring end is not flagged,
-since its tail arrives as live output and replaying the head is
-byte-identical to live delivery.
+a snapshot; the backward look is bounded, so a straddling head longer than
+the bound is the one shape that still replays. The scan runs over the ring
+bytes in place, so the hub lock never copies the replay range; a sequence
+truncated at the ring end is not flagged, since its tail arrives as live
+output and replaying the head is byte-identical to live delivery — except a
+side-effect OSC (`OSC 52`, `OSC 9`, `OSC 777`), which is flagged as soon as
+its payload starts, open-ended or not.
 
 The repaint is produced by the worker's screen model, `TerminalTracker` in
 `crates/terminal`: libghostty-vt by default through

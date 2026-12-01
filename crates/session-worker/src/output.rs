@@ -683,8 +683,7 @@ impl OutputHub {
     /// cannot prove the boundary clean of a sequence head the ring evicted,
     /// the replay falls back to a snapshot. The ring range is scanned in
     /// place, so the hub lock holds for the linear scan alone and never
-    /// copies the range, which before the scan reached up to the ring's whole
-    /// history budget.
+    /// copies the range.
     ///
     /// A range that was already evicted reports `false`: the gap path seeds a
     /// snapshot regardless. An offset at or ahead of the ring end scans an
