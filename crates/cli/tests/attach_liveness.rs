@@ -26,12 +26,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(target_os = "linux")]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use pohunek_test_support::env::TestEnv;
-use pohunek_test_support::wait::{poll_until, HANG_GUARD};
+use pohunek_test_support::wait::poll_until;
+#[cfg(target_os = "linux")]
+use pohunek_test_support::wait::HANG_GUARD;
 use protocol::{Request, Response, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
@@ -110,6 +114,7 @@ enum Behaviour {
     CloseEachStream { streams: u32 },
     /// Writes [`LINE`], then holds the connection open and silent. The session
     /// reports `stopped` once the second stream opened.
+    #[cfg(target_os = "linux")]
     Silent,
     /// Writes [`LINE`], then resets the connection for every stream it serves.
     /// The session reports `running` forever, so an attach that reset its
@@ -122,6 +127,7 @@ enum Behaviour {
     /// connection open. Once the scenario opens the drain gate the stream reads
     /// the input to its end, reports how many bytes it took and closes; the
     /// session then reports `stopped`.
+    #[cfg(target_os = "linux")]
     HoldInput,
 }
 
@@ -129,8 +135,18 @@ impl Behaviour {
     /// The state the fixture reports once `opened` raw streams were served.
     fn state_after(self, opened: u32) -> &'static str {
         match self {
-            Self::ResetAfterOutput | Self::Silent | Self::ResetForever => {
-                if opened >= 2 && self != Self::ResetForever {
+            // The session never ends here, so only the budget can end the attach.
+            Self::ResetForever => "running",
+            Self::ResetAfterOutput => {
+                if opened >= 2 {
+                    "stopped"
+                } else {
+                    "running"
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::Silent => {
+                if opened >= 2 {
                     "stopped"
                 } else {
                     "running"
@@ -143,7 +159,15 @@ impl Behaviour {
                     "running"
                 }
             }
-            Self::HoldInput | Self::ResetUnread => {
+            Self::ResetUnread => {
+                if opened >= 1 {
+                    "stopped"
+                } else {
+                    "running"
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::HoldInput => {
                 if opened >= 1 {
                     "stopped"
                 } else {
@@ -161,8 +185,11 @@ struct FixtureContext {
     streams: Arc<AtomicU32>,
     /// Bytes the holding stream had queued unread when it stopped waiting for
     /// the client, `None` until then.
+    #[cfg(target_os = "linux")]
     queued: Arc<Mutex<Option<u64>>>,
+    #[cfg(target_os = "linux")]
     drained: Arc<Mutex<Option<u64>>>,
+    #[cfg(target_os = "linux")]
     drain_gate: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -243,15 +270,18 @@ impl Fixture {
         self.context.streams.load(Ordering::SeqCst)
     }
 
+    #[cfg(target_os = "linux")]
     fn queued(&self) -> Option<u64> {
         *self.context.queued.lock().expect("queued bytes")
     }
 
+    #[cfg(target_os = "linux")]
     fn drained(&self) -> Option<u64> {
         *self.context.drained.lock().expect("drained bytes")
     }
 
     /// Lets the holding stream read its input to its end.
+    #[cfg(target_os = "linux")]
     fn open_drain_gate(&self) {
         let (open, wake) = &*self.context.drain_gate;
         *open.lock().expect("drain gate") = true;
@@ -264,8 +294,11 @@ impl FixtureContext {
         Self {
             behaviour,
             streams: Arc::new(AtomicU32::new(0)),
+            #[cfg(target_os = "linux")]
             queued: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
             drained: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
             drain_gate: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
@@ -430,6 +463,8 @@ impl Cli {
         String::from_utf8_lossy(&self.stderr.lock().expect("stderr")).into_owned()
     }
 
+    /// Whether the client still runs, which the Linux kernel rows poll.
+    #[cfg(target_os = "linux")]
     fn is_running(&mut self) -> bool {
         self.process
             .0
@@ -568,12 +603,14 @@ fn serve_attach_stream<S: FixtureStream>(reader: BufReader<S>, context: &Fixture
             stream.close_abruptly();
         }
         Behaviour::CloseEachStream { .. } => write_line(&mut stream),
+        #[cfg(target_os = "linux")]
         Behaviour::Silent => {
             write_line(&mut stream);
             // Holds the connection open and answers nothing, like an overlay
             // path that stopped forwarding.
             thread::park();
         }
+        #[cfg(target_os = "linux")]
         Behaviour::HoldInput => {
             // Waits until this end holds input it never reads. Its receive
             // buffer is a few kilobytes, so a non-empty queue means the window
