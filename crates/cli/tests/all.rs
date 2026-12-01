@@ -18,6 +18,8 @@ mod assistant;
 mod assistant_package_upgrade;
 #[path = "assistant_setup_install.rs"]
 mod assistant_setup_install;
+#[path = "attach_conf_duration.rs"]
+mod attach_conf_duration;
 #[path = "attach_ended_refused.rs"]
 mod attach_ended_refused;
 #[path = "attach_menu_keys.rs"]
