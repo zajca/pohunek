@@ -13,6 +13,9 @@ gains the `warning` severity and the tolerant codes `legacy_hooks_installed` and
 `claude_hooks_disabled`. **Upgrade note:** a host whose Claude hooks were
 installed by an earlier release keeps using them, and every launch warns, until
 you run `pohunek integration uninstall --agent claude` once per config home
-(add `--profile <name>` or `--all-profiles` for profile homes); the next launch
-then injects. Nothing is uninstalled automatically.
+(add `--profile <name>` or `--all-profiles` for profile homes) once no session
+or profile still uses an earlier Claude package, whose sessions report only
+through those hooks; the next launch then injects. Nothing is uninstalled
+automatically, and the earlier package version stays installed while a session
+or profile uses it.
 ([#2553](https://github.com/zajca/pohunek/issues/2553))

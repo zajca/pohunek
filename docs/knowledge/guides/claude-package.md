@@ -220,7 +220,9 @@ earlier installer owned, current or outdated:
 - the doctor reports `legacy_hooks_installed` (severity `warning`, `ok` stays
   true) with the same remedy.
 
-Run the uninstall once per config home. It removes only the entries and
+Run the uninstall once per config home, once no session or host profile still
+uses a Claude package version before 2.4.0: such a session reports only
+through the installed hooks, so it would report nothing after the uninstall. It removes only the entries and
 scripts the earlier installer owned (an owner-edited script is quarantined
 under the existing rules) and keeps every other key and hook byte for byte;
 the next launch injects. Nothing is uninstalled automatically.

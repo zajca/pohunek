@@ -542,7 +542,7 @@ pub fn session_hook_warning(
     Some(protocol::SessionWarning {
         kind: protocol::SessionWarningKind::Hook,
         message: format!(
-            "the installed {label} hook scripts are still registered in the agent's settings, so the launch does not inject hooks and the installed ones are used instead: run `pohunek integration uninstall --agent {label}{scope}` on the daemon host to switch to launch injection"
+            "the installed {label} hook scripts are still registered in the agent's settings, so the launch does not inject hooks and the installed ones are used instead: run `pohunek integration uninstall --agent {label}{scope}` on the daemon host to switch to launch injection, once no session or host profile still uses a Claude package version that installs its hooks (`claude-hook-v1`), whose sessions report only through them"
         ),
         detail: None,
     })

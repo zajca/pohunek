@@ -1632,7 +1632,7 @@ version whose descriptor or root cannot be read counts as incompatible.
   line for a digest, judges every installed version while one exists and names
   the command in the refusal it causes.
 - `package.bind_profile` (the wire method behind `plugin profile migrate`)
-  refuses to pin a version whose integration differs from the selected version
+  refuses to pin a version whose integration is not compatible with the selected version
   of its package or from another referenced version (the pin being replaced does not count), with the same error, because the pin would be a retained
   reference next to an incompatible selected version.
 - A launch that resolved the previously selected version just before a select

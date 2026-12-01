@@ -296,7 +296,7 @@ pub(super) fn classify_warning(
     let install =
         format!("run `pohunek integration install --agent {agent_label}` on the daemon host");
     let uninstall = format!(
-        "run `pohunek integration uninstall --agent {agent_label}` on the daemon host to switch to launch injection"
+        "run `pohunek integration uninstall --agent {agent_label}` on the daemon host to switch to launch injection, once no session or host profile still uses a Claude package version that installs its hooks (`claude-hook-v1`), whose sessions report only through them"
     );
     let repair = format!(
         "inspect and repair the file or directory the finding names by hand (owner, mode, type, contents), then {install}"
@@ -324,8 +324,9 @@ pub(super) fn classify_warning(
         );
     }
     if warning.starts_with(super::claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {
-        // The user's own switch: a choice to undo, like a still-registered
-        // earlier delivery, so it never fails the doctor.
+        // The user's own switch, which the daemon never overrides: nothing
+        // reports while it is set, but it is the user's choice to undo, so it
+        // never fails the doctor.
         return warning_finding(
             IntegrationFindingCode::ClaudeHooksDisabled,
             warning,

@@ -554,8 +554,8 @@ fn integration_agent_check(
         .findings
         .iter()
         .any(crate::integration::is_ambiguous_owner);
-    // A warning-severity finding names a state the launch still works in, so
-    // it never counts as malformed.
+    // A warning-severity finding names a state with its own fix that is not
+    // a broken install, so it never counts as malformed.
     let has_security_or_malformed_finding = diagnosis.findings.iter().any(|finding| {
         !crate::integration::is_ambiguous_owner(finding)
             && finding.severity != protocol::IntegrationFindingSeverity::Warning
@@ -622,11 +622,11 @@ fn integration_agent_check(
 
 /// The remedy of the first warning-severity finding of `diagnosis`.
 ///
-/// A warning names a state the integration still works in and that has its
-/// own fix (for a launch-injected integration: hooks an earlier install left
+/// A warning names a state with its own fix that is not a broken install
+/// (for a launch-injected integration: hooks an earlier install left
 /// registered, the user's own switch that turns hooks off, settings that cannot
 /// be inspected), so its remediation, which names no path, is the check's
-/// detail instead of an install.
+/// detail instead of an install. With several, the first is reported.
 fn warning_remedy(diagnosis: &protocol::IntegrationAgentDoctor) -> Option<&str> {
     diagnosis
         .findings
