@@ -186,6 +186,7 @@ const ALLOW_LIST: &[Entry] = &[
     (
         "crates/daemon/src/integration/doctor.rs",
         Approved::Lines(&[
+    "\"run `pohunek integration uninstall --agent {agent_label}` on the daemon host to switch to launch injection, once no session or host profile still uses a Claude package version that installs its hooks (`claude-hook-v1`), whose sessions report only through them\"",
     "(IntegrationFindingCode::CodexHooksFeatureDisabled, install)",
     "(IntegrationFindingCode::CodexTrustDrift, install)",
     "IntegrationFindingCode::ClaudeHooksDisabled,",
@@ -199,7 +200,7 @@ const ALLOW_LIST: &[Entry] = &[
     ),
     (
         "crates/daemon/src/integration/mod.rs",
-        Approved::Digest(247, "d3fede79cbde1600f4dd9bd642891587b3901c23caffb99dfcec4422de94d643"),
+        Approved::Digest(248, "de60a5a6fd9d0e1b783a1c03bee2e990f042690f768eeff68783f63c0e1c0131"),
         Owner::Handlers,
         "compiled Claude and Codex handler implementations: they own their provider ids, paths and asset code",
     ),
