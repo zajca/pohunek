@@ -200,6 +200,10 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         id: "transcripts-cline-session-v1",
         since: "0.45.0",
     },
+    RuntimeFeature {
+        id: "integration-claude-launch-hook-v1",
+        since: "0.46.0",
+    },
 ];
 
 /// The ids of [`RUNTIME_FEATURES`], in registry order: what `host.inspect`
@@ -292,6 +296,10 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
     FeatureGate {
         feature: "integration-cline-hook-v1",
         rule: GateRule::Value("integration.handler", "cline-hook-v1"),
+    },
+    FeatureGate {
+        feature: "integration-claude-launch-hook-v1",
+        rule: GateRule::Value("integration.handler", "claude-launch-hook-v1"),
     },
     FeatureGate {
         feature: "version-probe-open-range-v1",

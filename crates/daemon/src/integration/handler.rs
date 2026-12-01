@@ -171,6 +171,16 @@ pub trait DaemonHandler: Send + Sync + Debug {
         None
     }
 
+    /// Whether this handler injects the managed hooks at launch instead of
+    /// installing them into the agent's config home.
+    ///
+    /// A launch handler skips the injection while the hooks of an earlier
+    /// delivery are still registered, so its status carries the
+    /// legacy-registration warning instead of an install remedy.
+    fn injects_hooks_at_launch(&self) -> bool {
+        false
+    }
+
     /// The built-in runtime of an earlier release that used this handler and
     /// that this build does not compile in, if any.
     fn retired_builtin(&self) -> Option<&'static RetiredBuiltin> {
