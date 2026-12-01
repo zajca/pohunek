@@ -928,6 +928,23 @@ async fn reconnect_or_finish(
 /// Writes a program-status report to the outer terminal after the attach loop
 /// tore its own output down. Best effort: the report is a terminal hint, and
 /// the caller already reports the real failure on stderr.
+/// Tracks session output just queued for the terminal and queues the
+/// program-status reports that waited for it to leave a sequence.
+async fn write_ready_program_status<W>(
+    program_status: &mut ProgramStatus,
+    forwarded: &[u8],
+    stdout: &mut W,
+) -> Result<(), CliError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let report = program_status.forwarded(forwarded);
+    if !report.is_empty() {
+        stdout.write_all(&report).await?;
+    }
+    Ok(())
+}
+
 fn write_program_status_report(report: &[u8]) {
     use std::io::Write as _;
     if report.is_empty() {
@@ -2818,6 +2835,12 @@ where
                                         .await?;
                                         return Ok(end);
                                     }
+                                    write_ready_program_status(
+                                        program_status,
+                                        &payload,
+                                        &mut stdout,
+                                    )
+                                    .await?;
                                 }
                                 FramedEvent::Repaint {
                                     payload,
@@ -2863,6 +2886,12 @@ where
                                         .await?;
                                         return Ok(end);
                                     }
+                                    write_ready_program_status(
+                                        program_status,
+                                        &payload,
+                                        &mut stdout,
+                                    )
+                                    .await?;
                                 }
                             }
                         }
@@ -2882,6 +2911,7 @@ where
                     {
                         return Ok(end);
                     }
+                    write_ready_program_status(program_status, input, &mut stdout).await?;
                 }
                 event = read_stdin_event(
                     &mut stdin,
@@ -2921,7 +2951,9 @@ where
                 update = recv_status_update(&mut status_updates), if status_updates.is_some() && menu_may_paint(modal.as_ref(), &stdout) => {
                     if let Some(update) = update {
                         // Program-status records follow the same update, in
-                        // client output order, never into the attach stream.
+                        // client output order, never into the attach stream;
+                        // while the session output sits inside a sequence
+                        // they wait for it to close.
                         let report = program_status.observe(&update);
                         if !report.is_empty() {
                             stdout.write_all(&report).await?;

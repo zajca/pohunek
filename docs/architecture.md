@@ -1171,7 +1171,9 @@ readers that want it); provider subagents are reported as child records
 lifecycle, with a `title` label when the provider names one. The records are
 the attach client's own output, queued with its other terminal output and
 never written into the attach stream, so they never reach the agent's PTY
-input and do not touch the worker's probe answers or their order. They are
+input and do not touch the worker's probe answers or their order. A record
+waits until the forwarded session output is between sequences, so it never
+splits an escape sequence or UTF-8 character of the agent, and they are
 written only when the client's stdout is a terminal. The emission can be turned
 off with `attach_program_status=false` in `attach.conf` (default
 on; the records are invisible to a terminal that does not implement the

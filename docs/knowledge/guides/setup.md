@@ -311,7 +311,8 @@ changed while the preview was shown stops the run before any change.
 The subcommands are:
 
 - `pohunek setup config` writes a default `attach.conf` (the `pohunek attach`
-  reconnect settings, every key commented at its default) and the
+  reconnect settings and the `attach_program_status` switch for its OSC 7501
+  records, every key commented at its default) and the
   `prompts/issue.tmpl` and `prompts/pr.tmpl` templates the daemon resolves for
   project actions. Existing files are never overwritten unless `--force` is
   given.

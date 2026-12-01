@@ -15,7 +15,12 @@
 - The records are the attach client's own output: they are queued with its
   other terminal output and never written into the attach stream, so they
   cannot reach the session's PTY input, and they do not touch the worker's
-  OSC 7501 probe answers or the reply order of #2622. The state source is the
+  OSC 7501 probe answers or the reply order of #2622. A record waits until
+  the forwarded session output is between sequences (no escape sequence or
+  UTF-8 character left open), so it never splits one of the agent's own
+  sequences; only the newest pending body per record is kept. Records are
+  written only when the client's stdout is a terminal, and a runtime id
+  outside the worker identifier grammar is left out of the record. The state source is the
   control-plane subscription the client already holds (`agent_state`,
   `subagent_state`, `session_*` events) plus the first `session.inspect`
   snapshot — the client never reads the screen.
@@ -24,9 +29,15 @@
   protocol ignores unknown OSCs; the off switch exists for terminals that
   misbehave.
 - Regression coverage: `crates/cli/tests/attach_program_status.rs` runs a real
-  shell session behind the real daemon and a real attach client on a pseudo
-  terminal, drives `working → blocked → idle` through the terminal title, and
-  asserts the exact record bytes on the client side plus `state=clear` on
-  detach; a second scenario starts a raw-mode recorder inside the session and
-  proves the typed bytes arrive exactly and no 7501 opener reaches the
-  session's PTY input while the records flow.
+  session behind the real daemon and a real attach client on a pseudo
+  terminal. One scenario starts from an idle shell, drives
+  `working → blocked → idle` through the terminal title and checks the whole
+  record stream (exact bytes, `idle` first, the driven states in order, no
+  repeated record, `state=clear` on detach last); one starts a raw-mode
+  recorder inside the session and proves the typed bytes arrive exactly and
+  no 7501 opener reaches the session's PTY input while the records flow; one
+  runs a fake agent that reports its own records, so a reported blocked kind
+  rides onto the record and a missing one stays off; one stops the session
+  while attached and expects exactly one `state=error`, last; one sets
+  `attach_program_status=false` and sees no record at all. Subagent child
+  records have no end-to-end scenario yet (#2646).

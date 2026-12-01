@@ -10,6 +10,12 @@
 //! session's PTY input, and they do not touch the worker's probe/answer path
 //! or the reply ordering of #2622.
 //!
+//! The session's output reaches the terminal in arbitrary chunks, so a chunk
+//! can end inside an escape sequence or a UTF-8 character. A record written
+//! there would break the agent's sequence, so records wait until the
+//! forwarded output is back at the parser's ground state; for each record id
+//! only the newest pending body is kept.
+//!
 //! Record shape (protocol rev 0.4):
 //!
 //! - the root record carries no `id` key, so `state=clear` removes it together
@@ -19,13 +25,15 @@
 //!   as the custom pair `runtime=<id>`. The protocol's record keys have no
 //!   slot for it — an `id` segment is capped at 32 bytes, a runtime id is not —
 //!   and unknown pairs are ignored by terminals, so the pair is a forward
-//!   compatible extension, not a compatibility risk;
+//!   compatible extension, not a compatibility risk. An id outside the worker
+//!   identifier grammar is left out, so the pair never breaks the report;
 //! - subagent child records are addressed `id=sub/<subagent-id>` below the
 //!   root record, with a `title` label when the provider reports one.
 
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
+use pohunek_worker_protocol::WorkerInstanceId;
 use protocol::{AgentActivity, BlockedKind, SubagentLifecycle};
 
 use super::AttachStatusSnapshot;
@@ -42,6 +50,8 @@ const RUNTIME_PAIR_KEY: &str = "runtime=";
 const SUBAGENT_ID_PREFIX: &str = "sub/";
 /// Longest `id` segment the protocol accepts.
 const MAX_ID_SEGMENT_BYTES: usize = 32;
+/// The body of a child report that removes the child.
+const CLEAR_BODY: &str = "state=clear";
 
 /// One subagent child record the snapshot carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +71,11 @@ pub(super) struct SubagentStatus {
 enum Phase {
     /// Activity events emit records.
     Live,
-    /// The session ended or was lost: activity events no longer emit.
+    /// A session snapshot reports the lifecycle ended; a later snapshot of a
+    /// live session (a resume that raced the stop) returns to `Live`.
     Ended,
+    /// The attach lost the session for good: nothing returns it to `Live`.
+    Lost,
     /// The user detached: the `clear` is the last record this attach writes.
     Detached,
 }
@@ -79,10 +92,14 @@ pub(super) struct ProgramStatus {
     /// The attach saw a turn (`working` or `blocked`): a later idle maps to
     /// `done`, the first idle maps to `idle`.
     worked: bool,
-    /// Where the attach stands: live, session ended, or detached.
+    /// Where the attach stands: live, session ended or lost, or detached.
     phase: Phase,
-    /// Last emitted report body per record id (`""` is the root record).
+    /// Last staged report body per record id (`""` is the root record).
     last: BTreeMap<String, String>,
+    /// Report bodies staged but not written yet, newest per record id.
+    pending: BTreeMap<String, String>,
+    /// Parser state of the session output forwarded to the terminal.
+    output: OutputParser,
 }
 
 impl ProgramStatus {
@@ -93,6 +110,8 @@ impl ProgramStatus {
             worked: false,
             phase: Phase::Live,
             last: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            output: OutputParser::default(),
         }
     }
 
@@ -101,59 +120,89 @@ impl ProgramStatus {
         self.enabled
     }
 
-    /// Applies one status snapshot and returns the report bytes to queue.
+    /// Applies one status snapshot and returns the report bytes that may be
+    /// queued now.
     ///
-    /// The root record is emitted when the mapped state changed; subagent
+    /// The root record changes when the mapped state changed; subagent
     /// children follow the same change rule per id, and a child the snapshot
-    /// no longer carries is cleared.
+    /// no longer carries is cleared. While the forwarded output is inside a
+    /// sequence the reports stay pending (see [`Self::forwarded`]).
     pub(super) fn observe(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
-        if !self.enabled || self.phase == Phase::Detached {
+        if !self.enabled || matches!(self.phase, Phase::Detached | Phase::Lost) {
             return Vec::new();
         }
-        if status.runtime_id.is_some() {
-            self.runtime_id.clone_from(&status.runtime_id);
+        if let Some(runtime_id) = &status.runtime_id {
+            self.runtime_id = WorkerInstanceId::new(runtime_id)
+                .is_ok()
+                .then(|| runtime_id.clone());
         }
-        let mut out = self.root_record(status);
-        out.extend_from_slice(&self.children(status));
-        out
+        self.root_record(status);
+        self.children(status);
+        self.ready()
+    }
+
+    /// Tracks session output just queued for the terminal and returns the
+    /// pending report bytes once that output is back at ground state.
+    pub(super) fn forwarded(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.output.feed(bytes);
+        self.ready()
     }
 
     /// The report of a purposeful detach: clears the root record and every
-    /// child.
+    /// child. Pending reports are dropped: the clear supersedes them.
     pub(super) fn detach_report(&mut self) -> Vec<u8> {
-        let out = self.clear_all();
+        if !self.enabled {
+            return Vec::new();
+        }
         self.phase = Phase::Detached;
+        self.last.clear();
+        self.pending.clear();
+        let mut out = REPORT_OPEN.to_vec();
+        out.extend_from_slice(CLEAR_BODY.as_bytes());
+        out.extend_from_slice(REPORT_ST);
         out
     }
 
     /// The report of a session that exited or was lost for good: the root
     /// record turns to `error` unless it already shows it, every child record
-    /// is cleared. After a detach the attach writes nothing more: an `error`
+    /// is cleared, and everything pending is written now, since the stream
+    /// is over. After a detach the attach writes nothing more: an `error`
     /// would recreate the record the detach cleared.
     pub(super) fn lost_report(&mut self) -> Vec<u8> {
         if !self.enabled || self.phase == Phase::Detached {
             return Vec::new();
         }
-        self.phase = Phase::Ended;
+        self.phase = Phase::Lost;
         let body = self.body("error", None);
-        let mut out = match self.changed("", body) {
-            Some(body) => self.record("", &body),
-            None => Vec::new(),
-        };
-        out.extend_from_slice(&self.clear_children());
-        out
+        self.stage("", body);
+        let children: Vec<String> = self
+            .last
+            .keys()
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .collect();
+        for id in children {
+            self.stage(&id, CLEAR_BODY.to_owned());
+            self.last.remove(&id);
+        }
+        self.render_pending()
     }
 
-    /// Builds, dedups and writes the root record of `status`.
-    fn root_record(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
-        if status.ended {
-            self.phase = Phase::Ended;
-        }
+    /// Stages the root record of `status` when its mapped state changed.
+    fn root_record(&mut self, status: &AttachStatusSnapshot) {
+        self.phase = if status.ended {
+            Phase::Ended
+        } else {
+            Phase::Live
+        };
         let body = if self.phase == Phase::Ended {
             self.body("error", None)
         } else {
             let Some(activity) = status.activity_state else {
-                return Vec::new();
+                return;
             };
             let (state, kind) = match activity {
                 AgentActivity::Working => {
@@ -174,19 +223,15 @@ impl ProgramStatus {
                 }
                 // A value a newer daemon sent maps to no record until its
                 // meaning is known.
-                AgentActivity::Unknown => return Vec::new(),
+                AgentActivity::Unknown => return,
             };
             self.body(state, kind)
         };
-        let Some(body) = self.changed("", body) else {
-            return Vec::new();
-        };
-        self.record("", &body)
+        self.stage("", body);
     }
 
-    /// Builds, dedups and clears the child records of `status`.
-    fn children(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
-        let mut out = Vec::new();
+    /// Stages the changed child records of `status` and clears dropped ones.
+    fn children(&mut self, status: &AttachStatusSnapshot) {
         let mut seen: Vec<String> = Vec::new();
         for (raw_id, subagent) in &status.subagents {
             let Some(record_id) = subagent_record_id(raw_id) else {
@@ -203,8 +248,8 @@ impl ProgramStatus {
                 continue;
             }
             seen.push(record_id.clone());
-            if let Some(body) = self.child_body(&record_id, subagent) {
-                out.extend_from_slice(&self.record(&record_id, &body));
+            if let Some(body) = self.child_body(subagent) {
+                self.stage(&record_id, body);
             }
         }
         // A child the snapshot dropped is gone: clear its record.
@@ -215,14 +260,13 @@ impl ProgramStatus {
             .cloned()
             .collect();
         for id in dropped {
-            out.extend_from_slice(&self.record(&id, "state=clear"));
+            self.stage(&id, CLEAR_BODY.to_owned());
             self.last.remove(&id);
         }
-        out
     }
 
-    /// Builds and dedups one child report; `None` means no change.
-    fn child_body(&mut self, record_id: &str, subagent: &SubagentStatus) -> Option<String> {
+    /// The report body of one child; `None` keeps the record as it is.
+    fn child_body(&self, subagent: &SubagentStatus) -> Option<String> {
         let (state, kind) = match subagent.lifecycle {
             SubagentLifecycle::Running => match subagent.activity {
                 Some(AgentActivity::Working | AgentActivity::Unknown) | None => ("working", None),
@@ -241,37 +285,7 @@ impl ProgramStatus {
             body.push_str(":title=");
             body.push_str(&base64::engine::general_purpose::STANDARD.encode(label));
         }
-        self.changed(record_id, body)
-    }
-
-    /// Clears every known child record, dropping their last-emitted bodies.
-    fn clear_children(&mut self) -> Vec<u8> {
-        let ids: Vec<String> = self
-            .last
-            .keys()
-            .filter(|id| !id.is_empty())
-            .cloned()
-            .collect();
-        let mut out = Vec::new();
-        for id in ids {
-            out.extend_from_slice(&self.record(&id, "state=clear"));
-            self.last.remove(&id);
-        }
-        out
-    }
-
-    /// Clears the root record and every child, dropping the remembered
-    /// bodies; the attach ends after a detach, so nothing is re-reported.
-    fn clear_all(&mut self) -> Vec<u8> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        self.last.clear();
-        let mut out = Vec::new();
-        out.extend_from_slice(REPORT_OPEN);
-        out.extend_from_slice(b"state=clear");
-        out.extend_from_slice(REPORT_ST);
-        out
+        Some(body)
     }
 
     /// The report body of `state` with the identity pairs, without `id`.
@@ -291,28 +305,131 @@ impl ProgramStatus {
         body
     }
 
-    /// The full report of `record_id` (`""` is the root) for `body`, recorded
-    /// as the last emitted body.
-    fn record(&mut self, record_id: &str, body: &str) -> Vec<u8> {
-        self.last.insert(record_id.to_owned(), body.to_owned());
-        let mut out = Vec::with_capacity(REPORT_OPEN.len() + body.len() + REPORT_ST.len() + 8);
-        out.extend_from_slice(REPORT_OPEN);
-        if !record_id.is_empty() {
-            out.extend_from_slice(b"id=");
-            out.extend_from_slice(record_id.as_bytes());
-            out.push(b':');
+    /// Stages `body` for `record_id` (`""` is the root) when it differs from
+    /// the record's last staged body.
+    fn stage(&mut self, record_id: &str, body: String) {
+        if self.last.get(record_id) == Some(&body) {
+            return;
         }
-        out.extend_from_slice(body.as_bytes());
-        out.extend_from_slice(REPORT_ST);
-        out
+        self.last.insert(record_id.to_owned(), body.clone());
+        self.pending.insert(record_id.to_owned(), body);
     }
 
-    /// `body` when it differs from the record's last emitted body.
-    fn changed(&mut self, record_id: &str, body: String) -> Option<String> {
-        if self.last.get(record_id).map(String::as_str) == Some(body.as_str()) {
-            return None;
+    /// The pending reports when the forwarded output is at ground state.
+    fn ready(&mut self) -> Vec<u8> {
+        if !self.output.at_ground() {
+            return Vec::new();
         }
-        Some(body)
+        self.render_pending()
+    }
+
+    /// Writes out every pending report, the root record first.
+    fn render_pending(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (record_id, body) in std::mem::take(&mut self.pending) {
+            out.extend_from_slice(REPORT_OPEN);
+            if !record_id.is_empty() {
+                out.extend_from_slice(b"id=");
+                out.extend_from_slice(record_id.as_bytes());
+                out.push(b':');
+            }
+            out.extend_from_slice(body.as_bytes());
+            out.extend_from_slice(REPORT_ST);
+        }
+        out
+    }
+}
+
+/// The part of a terminal's input parser that decides whether a byte stream
+/// sits between sequences: escape sequences (ESC, CSI, the string sequences
+/// OSC, DCS, SOS, PM and APC) and UTF-8 characters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OutputParser {
+    /// Between sequences: a record may be written here.
+    #[default]
+    Ground,
+    /// After `ESC`.
+    Escape,
+    /// After `ESC` and an intermediate byte, before the final byte.
+    EscapeIntermediate,
+    /// Inside a CSI sequence, before its final byte.
+    Csi,
+    /// Inside a string sequence, before its terminator.
+    String,
+    /// Inside a string sequence, after an `ESC` that may start `ST`.
+    StringEscape,
+    /// Inside a UTF-8 character, with this many continuation bytes to go.
+    Utf8(u8),
+}
+
+impl OutputParser {
+    fn at_ground(self) -> bool {
+        self == Self::Ground
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            *self = self.next(byte);
+        }
+    }
+
+    fn next(self, byte: u8) -> Self {
+        const ESC: u8 = 0x1b;
+        const BEL: u8 = 0x07;
+        // CAN and SUB abort any sequence in progress.
+        if matches!(byte, 0x18 | 0x1a) {
+            return Self::Ground;
+        }
+        match self {
+            Self::Ground => Self::lead(byte),
+            Self::Escape => match byte {
+                b'[' => Self::Csi,
+                b']' | b'P' | b'X' | b'^' | b'_' => Self::String,
+                ESC => Self::Escape,
+                0x20..=0x2f => Self::EscapeIntermediate,
+                // A control byte inside a sequence is executed in place.
+                0x00..=0x1f => Self::Escape,
+                _ => Self::Ground,
+            },
+            Self::EscapeIntermediate => match byte {
+                ESC => Self::Escape,
+                0x00..=0x2f => Self::EscapeIntermediate,
+                _ => Self::Ground,
+            },
+            Self::Csi => match byte {
+                ESC => Self::Escape,
+                0x40..=0x7e => Self::Ground,
+                _ => Self::Csi,
+            },
+            Self::String => match byte {
+                BEL => Self::Ground,
+                ESC => Self::StringEscape,
+                _ => Self::String,
+            },
+            Self::StringEscape => match byte {
+                b'\\' => Self::Ground,
+                // Any other byte after ESC ends the string and starts a new
+                // escape sequence with it.
+                other => Self::Escape.next(other),
+            },
+            Self::Utf8(remaining) => match byte {
+                0x80..=0xbf if remaining > 1 => Self::Utf8(remaining - 1),
+                0x80..=0xbf => Self::Ground,
+                // A broken character: the byte starts over at ground.
+                other => Self::lead(other),
+            },
+        }
+    }
+
+    /// The state after `byte` at ground.
+    fn lead(byte: u8) -> Self {
+        match byte {
+            0x1b => Self::Escape,
+            0xc2..=0xdf => Self::Utf8(1),
+            0xe0..=0xef => Self::Utf8(2),
+            0xf0..=0xf4 => Self::Utf8(3),
+            _ => Self::Ground,
+        }
     }
 }
 
@@ -333,8 +450,8 @@ fn blocked_kind_value(kind: BlockedKind) -> Option<&'static str> {
 /// A provider-native id may hold bytes the protocol's `id` grammar refuses or
 /// exceed the 32-byte segment cap, so every refused byte becomes `-` and the
 /// segment is truncated; two ids that sanitise alike then share one record,
-/// owned by the first in id order. An id with no acceptable byte yields `None` and the child
-/// is never reported.
+/// owned by the first in id order. An id with no acceptable byte yields `None`
+/// and the child is never reported.
 fn subagent_record_id(raw_id: &str) -> Option<String> {
     let mut segment = String::new();
     for byte in raw_id.bytes().take(MAX_ID_SEGMENT_BYTES) {
