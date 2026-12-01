@@ -81,8 +81,9 @@ const LIVENESS_INTERVAL_SECONDS: &str = "1";
 /// unanswered before the socket fails.
 const LIVENESS_TIMEOUT_SECONDS: &str = "3";
 
-/// Bytes pasted into a stream that reads none of them: more than the client
-/// queues, so it holds input the peer never acknowledges.
+/// Bytes pasted into a stream that reads none of them: more than the sockets
+/// between the client and the peer hold, so bytes stay unacknowledged in the
+/// kernel's send buffer after the client has read its own input queue away.
 #[cfg(target_os = "linux")]
 const UNREAD_PASTE_BYTES: usize = 256 * 1024;
 
