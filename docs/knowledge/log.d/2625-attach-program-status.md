@@ -29,8 +29,8 @@
   `subagent_state`, `session_*` events) plus a `session.inspect` snapshot
   taken after the subscription is up (an `agent_state` older than the newest
   applied activity is skipped; session events carry no activity cursor, so
-  once the client has one the activity of that runtime comes only from
-  `agent_state`; a lagged subscription re-inspects) — the client never reads the
+  once the client has one the activity of that runtime, while it is live,
+  comes only from `agent_state`; a lagged subscription re-inspects) — the client never reads the
   screen. The worker does not strip OSC 7501 reports the agent itself prints:
   they pass through to the outer terminal next to the attach client's
   records.

@@ -594,8 +594,8 @@ impl AttachStatusSnapshot {
         }
     }
 
-    /// Restores the agent activity of `before`: an update whose activity is
-    /// older than the one shown keeps the shown activity.
+    /// Restores the agent activity of `before`: an update whose activity
+    /// cannot be ordered against the shown one keeps the shown activity.
     fn keep_activity_of(&mut self, before: &Self) {
         self.activity.clone_from(&before.activity);
         self.activity_state = before.activity_state;
@@ -1710,11 +1710,11 @@ async fn run_status_updates(
             Some(event::SESSION_CREATED | event::SESSION_UPDATED | event::SESSION_STOPPED) => {
                 snapshot.update_from_event_value(&event);
                 // A session event carries no activity cursor, so its activity
-                // cannot be ordered; every activity change of a runtime is
-                // also published as an ordered `agent_state`. Once a cursor
+                // cannot be ordered; every activity change of a live runtime
+                // is also published as an ordered `agent_state`. Once a cursor
                 // exists, the lifecycle and the rest of the session apply and
-                // the activity of the cursor's runtime stays as shown.
-                if ActivityCursor::same_runtime(cursor.as_ref(), event.get("session")) {
+                // the activity of the cursor's live runtime stays as shown.
+                if ActivityCursor::same_live_runtime(cursor.as_ref(), event.get("session")) {
                     snapshot.keep_activity_of(&before);
                 }
             }
@@ -1776,17 +1776,22 @@ impl ActivityCursor {
         )
     }
 
-    /// Whether `session` belongs to the runtime of `current`; `false`
-    /// without a cursor.
-    fn same_runtime(current: Option<&Self>, session: Option<&serde_json::Value>) -> bool {
+    /// Whether `session` reports the runtime of `current` as live; `false`
+    /// without a cursor. Only a live runtime publishes every activity change
+    /// as an `agent_state`: a report while it reconnects reaches subscribers
+    /// as a session event alone.
+    fn same_live_runtime(current: Option<&Self>, session: Option<&serde_json::Value>) -> bool {
         let Some(current) = current else {
             return false;
         };
-        let runtime = session
-            .and_then(|session| session.get("runtime"))
-            .and_then(|runtime| runtime.get("worker_instance_id"))
-            .and_then(serde_json::Value::as_str);
-        runtime == current.runtime.as_deref()
+        let Some(runtime) = session.and_then(|session| session.get("runtime")) else {
+            return false;
+        };
+        runtime.get("state").and_then(serde_json::Value::as_str) == Some("live")
+            && runtime
+                .get("worker_instance_id")
+                .and_then(serde_json::Value::as_str)
+                == current.runtime.as_deref()
     }
 
     /// The cursor of a `session.inspect` result; session events carry none.
