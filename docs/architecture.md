@@ -1106,10 +1106,13 @@ The local Unix-socket transport has no kernel keepalive and its behavior is
 unchanged.
 
 A reattach proves the path works again by delivering session output, which
-starts a fresh reconnect window and attempt count; one attach takes at most
-eight such resets, because the daemon answers every reattach with a repaint
-and a path that delivers the repaint and dies at once would otherwise reset
-the budget forever.
+starts a fresh reconnect window and attempt count. The resets that follow each
+other are capped at eight, because the daemon answers every reattach with a
+repaint and a path that delivers the repaint and dies at once would otherwise
+reset the budget forever; a stream that outlived the liveness timeout (or the
+reconnect window, when the detection is off) proves the path forwards traffic
+and clears that count, so a long-running attach which sees its outages hours
+apart reconnects for as long as it runs.
 
 The worker scans the replay range before it seeds the replay, because a range
 whose bytes would answer a terminal query or fire a side effect a second time

@@ -22,10 +22,13 @@
   stay the fatal errors they were.
 - A reattach that delivered session output starts a fresh reconnect window and
   attempt count, so a second outage later in the same attach is retried on its
-  own budget instead of ending at the leftover count of the first one. One
-  attach takes at most eight such resets: the daemon answers every reattach
+  own budget instead of ending at the leftover count of the first one. At most
+  eight such resets may follow each other: the daemon answers every reattach
   with a repaint, so a path that delivers the repaint and dies at once would
-  otherwise reset the budget forever.
+  otherwise reset the budget forever. A stream that outlived the liveness
+  timeout (the reconnect window when the detection is off) proves the path
+  forwards traffic and clears the count, so a long-running attach reconnects
+  for as long as it runs instead of ending at its ninth outage.
 - The client deliberately sets no Linux `TCP_USER_TIMEOUT`: it also aborts a
   peer that only advertises a zero window, which a program that does not read
   its input produces, so it would tear down a live session. The bound covers an
@@ -33,12 +36,15 @@
   only when the kernel stops retransmitting (roughly fifteen minutes). The
   local unix-socket attach has no keepalive and is unchanged.
 - Regression coverage: `crates/cli/tests/attach_liveness.rs` runs the built CLI
-  over the overlay transport against a loopback fixture daemon. One scenario
-  resets the stream instead of closing it and expects a reconnect, one gives a
-  reattached stream a fresh budget under a one-attempt cap and expects both
-  outages retried, one delivers the repaint and resets every stream and expects
-  the attach to end at `giving up` instead of reconnecting forever, one runs a
-  local Unix-socket attach whose stream resets and expects the plain I/O error
+  over the overlay transport against a loopback fixture daemon; the module is
+  Linux-only, because every overlay row needs the `LD_PRELOAD` interposer. One
+  scenario resets the stream instead of closing it and expects a reconnect, one
+  gives a reattached stream a fresh budget under a one-attempt cap and expects
+  both outages retried, one delivers the repaint and resets every stream and
+  expects the attach to end at `giving up` instead of reconnecting forever, one
+  spends the cap with nine flaps and then keeps the stream up past the recovery
+  bound and expects the attach to reconnect past it, one runs a local
+  Unix-socket attach whose stream resets and expects the plain I/O error
   without a reconnect, one validates the keys (the pair, the whole-second rule
   and the `0` off switch), one keeps a receive window closed past the timeout
   and expects no teardown, and one runs in a network namespace with a packet

@@ -5670,6 +5670,23 @@ mod tests {
     }
 
     #[test]
+    fn attach_liveness_recovery_bound_is_the_timeout_or_the_window() {
+        let liveness = |interval, timeout| AttachLivenessConfig {
+            interval: Duration::from_secs(interval),
+            timeout: Duration::from_secs(timeout),
+        };
+        let window = Duration::from_secs(60);
+
+        // With the detection on, the timeout bounds a healthy stream.
+        assert_eq!(
+            liveness(1, 3).recovery_bound(window),
+            Duration::from_secs(3)
+        );
+        // With it off there is no timeout to measure against.
+        assert_eq!(liveness(0, 0).recovery_bound(window), window);
+    }
+
+    #[test]
     fn attach_config_rejects_liveness_values_the_kernel_cannot_take() {
         let guard = pohunek_test_support::tempdir().expect("create config dir");
         let root = guard.path().to_path_buf();

@@ -1316,9 +1316,11 @@ ends the attach with the I/O error it always reported. The kernel sends no
 keepalive probe while the client holds typed input the daemon has not
 acknowledged, so a stall in that state is reported only when the kernel gives
 up retransmitting, not at the liveness timeout. A reattach that delivered
-output starts a fresh reconnect window and attempt count; one attach takes at
-most eight such resets, so a path that delivers the repaint and dies at once
-still ends at `giving up`.
+output starts a fresh reconnect window and attempt count; at most eight such
+resets may follow each other, so a path that delivers the repaint and dies at
+once still ends at `giving up`, while a stream that outlived the liveness
+timeout (or the reconnect window, when the detection is off) clears that count
+and the attach keeps reconnecting.
 
 The replacement daemon reconciles with the existing per-session worker, so
 Codex, Claude, Hermes, and plain shell sessions retain the same PTY, child PID,
