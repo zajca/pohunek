@@ -11,8 +11,6 @@
 
 // Rust guideline compliant 2026-10-27
 
-use std::os::unix::fs::PermissionsExt as _;
-
 use protocol::{
     IntegrationDoctorParams, IntegrationFindingCode, IntegrationFindingSeverity,
     IntegrationInstallState, IntegrationStatusParams, PackageDigest, ProtocolError,
@@ -64,7 +62,7 @@ fn claude_host(program: &Path, script: &Path) -> RuntimeHost {
 id = "pohunek.runtime.claude"
 version = "1.0.0"
 runtime_api = 1
-requires = ["integration-claude-launch-hook-v1"]
+requires = ["integration-claude-launch-hook-v1", "agent-skill-v1"]
 
 [runtime]
 id = "claude"
@@ -97,6 +95,10 @@ hook_schema = "identity-subagent-v1"
 [config_home]
 env = "CLAUDE_CONFIG_DIR"
 default = ".claude"
+
+[agent_skill]
+root = "config_home"
+dir = "skills"
 "#
     );
     let definition = RuntimeDefinition::from_toml(
@@ -200,7 +202,15 @@ impl Rig {
                 crate::agent::host::fixture::PACKAGE_DIGEST,
                 program.display().to_string(),
             );
-            config.agents_dir = Some(temp_agents_dir_with(tag, "claudeprofile", &body));
+            // Pinned to this rig's descriptor, not to the official fixture
+            // package `temp_agents_dir_with` would pin it to.
+            let agents = temp_store_path(tag)
+                .parent()
+                .expect("store parent")
+                .join("agents");
+            fs::create_dir_all(&agents).expect("create the agents directory");
+            fs::write(agents.join("claudeprofile.toml"), body).expect("write the profile");
+            config.agents_dir = Some(agents);
             agent = "claudeprofile".to_owned();
         }
         let (runtime_root, state_root) = test_worker_roots(&config);

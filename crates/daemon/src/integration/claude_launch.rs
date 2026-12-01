@@ -312,6 +312,19 @@ fn registered_commands(settings: &Value, home: &Path) -> bool {
         .any(|hook| super::is_owned_command(hook, &owned))
 }
 
+/// The reporter scripts a v1 install left in `home`, registered or not.
+///
+/// The launch ignores them; status lists them so the upgrade planner and the
+/// operator still see a home that holds hooks `integration uninstall` removes.
+fn legacy_scripts(home: &Path) -> Vec<String> {
+    [super::STATE_HOOK_INSTALL_NAME, super::NOTIFY_HOOK_INSTALL_NAME]
+        .into_iter()
+        .map(|name| super::managed_hook_path(home, StatusAgent::Claude, name))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .map(|path| super::path_text(&path))
+        .collect()
+}
+
 /// A staged update that changes nothing: the hooks are injected per launch.
 #[derive(Debug)]
 struct StagedClaudeLaunch {
@@ -388,13 +401,21 @@ impl DaemonHandler for ClaudeLaunchHook {
             | HomeInspection::LegacyRegisteredAndDisabled) => {
                 // A still-registered v1 install and a user-disabled hook
                 // switch are choices to undo, not failures: the status stays
-                // current and the warnings name the undo.
-                status(
+                // current and the warnings name the undo. Only a v1
+                // registration names `settings.json`, which tells the
+                // upgrade planner that the home still holds installed hooks.
+                let mut report = status(
                     true,
                     IntegrationInstallState::Current,
                     IntegrationRecovery::None,
                     inspection.warnings(),
-                )
+                );
+                if inspection.legacy_registered() {
+                    report.registration_paths =
+                        vec![super::path_text(&dir.join("settings.json"))];
+                }
+                report.present_asset_paths = legacy_scripts(dir);
+                report
             }
             HomeInspection::Undecided(detail) => status(
                 true,

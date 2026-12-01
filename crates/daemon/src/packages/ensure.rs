@@ -906,7 +906,16 @@ fn inspect_home(
     };
     match crate::integration::status_in(homes, params) {
         Ok(result) => match result.agents.into_iter().next() {
-            Some(agent) if agent.state != IntegrationInstallState::NotInstalled => {
+            // A handler that injects its hooks per launch expects no asset in
+            // the home and names a registration or an asset only while an
+            // earlier install left one there, so a home without any holds no
+            // hooks to keep.
+            Some(agent)
+                if agent.state != IntegrationInstallState::NotInstalled
+                    && (!agent.expected_asset_paths.is_empty()
+                        || !agent.registration_paths.is_empty()
+                        || !agent.present_asset_paths.is_empty()) =>
+            {
                 Inspection::Installed(agent.expected_asset_paths)
             }
             Some(agent) => Inspection::NotInstalled(agent.expected_asset_paths),
