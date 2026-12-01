@@ -1708,14 +1708,14 @@ async fn run_status_updates(
                 }
             }
             Some(event::SESSION_CREATED | event::SESSION_UPDATED | event::SESSION_STOPPED) => {
-                let at = event.get("session").and_then(ActivityCursor::of_session);
                 snapshot.update_from_event_value(&event);
-                if ActivityCursor::is_older(at.as_ref(), cursor.as_ref()) {
-                    // The lifecycle and the rest of the session apply; the
-                    // activity it carries is older than the one shown.
+                // A session event carries no activity cursor, so its activity
+                // cannot be ordered; every activity change of a runtime is
+                // also published as an ordered `agent_state`. Once a cursor
+                // exists, the lifecycle and the rest of the session apply and
+                // the activity of the cursor's runtime stays as shown.
+                if ActivityCursor::same_runtime(cursor.as_ref(), event.get("session")) {
                     snapshot.keep_activity_of(&before);
-                } else {
-                    ActivityCursor::advance(&mut cursor, at);
                 }
             }
             _ => snapshot.update_from_event_value(&event),
@@ -1776,7 +1776,20 @@ impl ActivityCursor {
         )
     }
 
-    /// The cursor of a session value.
+    /// Whether `session` belongs to the runtime of `current`; `false`
+    /// without a cursor.
+    fn same_runtime(current: Option<&Self>, session: Option<&serde_json::Value>) -> bool {
+        let Some(current) = current else {
+            return false;
+        };
+        let runtime = session
+            .and_then(|session| session.get("runtime"))
+            .and_then(|runtime| runtime.get("worker_instance_id"))
+            .and_then(serde_json::Value::as_str);
+        runtime == current.runtime.as_deref()
+    }
+
+    /// The cursor of a `session.inspect` result; session events carry none.
     fn of_session(session: &serde_json::Value) -> Option<Self> {
         Self::from_parts(
             session.get("activity_epoch"),
