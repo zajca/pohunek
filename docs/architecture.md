@@ -1151,6 +1151,31 @@ never leaves the environment: only the mac proves it was read. Pohunek's own
 resume binding stays the source of truth for sessions; the report only brings
 the attach client back.
 
+The attach client also reports the attached session's live agent state to its
+own (outer) terminal as OSC 7501 program-status records (#2625), so terminals
+that implement the protocol (Rex and its panels and dashboards) can show what
+the attached agent is doing even when the agent itself never emits a record.
+The source of state is the control plane the client already reads —
+`session.inspect` for the first snapshot, then the `agent_state` and
+`subagent_state` events of its subscription — never screen scraping in the
+client. The mapping: `working` → `state=working`; `blocked` with a reported
+wait → `state=blocked:kind=permission|question|auth` (a blocked without a
+reported wait sends no `kind`); the first idle → `state=idle`; an idle after a
+turn → `state=done`; a session that exited or was lost for good (the lifecycle
+ended, the runtime reported exit, or the reconnect gave up) → `state=error`; a
+purposeful detach → `state=clear` without an `id`, which removes the record and
+every child. Every record carries `app=pohunek` and the runtime id as a
+`runtime=<worker-instance-id>` pair (an unknown pair terminals ignore, kept for
+readers that want it); provider subagents are reported as child records
+`id=sub/<subagent-id>` below the root record, mapped from the provider's
+lifecycle, with a `title` label when the provider names one. The records are
+the attach client's own output, queued with its other terminal output and
+never written into the attach stream, so they never reach the agent's PTY
+input and do not touch the worker's probe answers or their order. The emission
+can be turned off with `attach_program_status=false` in `attach.conf` (default
+on; the records are invisible to a terminal that does not implement the
+protocol).
+
 If the private worker stream reports a typed failure, the daemon closes the raw
 pipe and retains that sanitized failure in a short-lived bounded result mailbox.
 The client consumes it once through `session.detach` and stops reconnecting that

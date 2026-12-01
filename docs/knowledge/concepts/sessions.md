@@ -1257,6 +1257,20 @@ also reports itself to the terminal through OSC 7577 on attach and sends a
 `clear=1` report on a purposeful detach, so a protocol terminal can resume the
 session (issue #2541).
 
+While a session is attached, the client also emits the session's live agent
+state to its own terminal as OSC 7501 program-status records (Rex and other
+terminals that implement the protocol render them, #2625): `working` →
+`state=working`, `blocked` with a reported wait → `state=blocked:kind=…`, the
+first idle → `state=idle`, an idle after a turn → `state=done`, a session that
+exited or was lost for good → `state=error`, and a purposeful detach →
+`state=clear`. Every record carries `app=pohunek` and the runtime id as a
+`runtime=<worker-instance-id>` pair; provider subagents are reported as child
+records `id=sub/<subagent-id>`. The records are the attach client's own output
+and never enter the attach stream, so the agent never sees them, and the
+worker's probe answers (above) are untouched. The state comes from the
+daemon's live detection (`agent_state` events, `session.inspect`) — the client
+never reads the screen.
+
 While no owner client is attached, the session worker answers the basic terminal
 queries (DA1, DSR 5, CPR) of the program on its own, so the program does not
 wait out its query timeout during a detached start or while only viewers are
@@ -1273,6 +1287,8 @@ default):
   (default 0.5).
 - `attach_reconnect_max_attempts` caps consecutive attempts within the window
   (default 3), including failures where inspect still reports a running session.
+- `attach_program_status` turns the OSC 7501 program-status emission off when
+  set to `false` (default `true`).
 
 The replacement daemon reconciles with the existing per-session worker, so
 Codex, Claude, Hermes, and plain shell sessions retain the same PTY, child PID,

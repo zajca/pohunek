@@ -33,7 +33,11 @@ positioning; [architecture.md](architecture.md) is the authoritative design.
 - **Live agent state detection** — `working` / `blocked` / `idle` — derived
   from OSC terminal titles, screen-content pattern matching, and PTY activity.
   Detection rules are TOML manifests, so new agents can be added without
-  recompiling.
+  recompiling. `pohunek attach` re-emits the attached session's state to its
+  own terminal as OSC 7501 program-status records (`app=pohunek`, subagents as
+  child records), so every runtime shows its state in terminals and panels
+  that implement the protocol, whether or not the agent emits records itself;
+  the emission is off-switchable in `attach.conf`.
 - **Native recovery**: hooks capture the launch agent's own session id, so a
   lost or terminal runtime can be recovered explicitly. Recovery creates a new
   PTY generation; ordinary daemon restart reconnects to the existing worker and

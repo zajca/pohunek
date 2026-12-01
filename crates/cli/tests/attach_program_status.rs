@@ -1,0 +1,324 @@
+//! `pohunek attach` emits the attached session's agent state as OSC 7501
+//! program-status records to its own terminal (issue #2625, protocol rev 0.4).
+//!
+//! The scenarios run the real binaries: a hermetic daemon launches a shell
+//! session, and the attach client runs on a real pseudo terminal of its own.
+//! The state is driven through the daemon's live detection — the session
+//! shell changes its terminal title, the generic shell manifest maps the
+//! title to `working` / `blocked` / `idle`, and the client translates the
+//! `agent_state` events it subscribes to into records. The expected record
+//! bytes are built here from the protocol text, never read back from the
+//! code under test. The session-side PTY input is captured, so a scenario
+//! can also prove that no record reaches the agent.
+
+#![cfg(unix)]
+
+// Rust guideline compliant 2026-12-01
+
+use std::fmt::Write as _;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use pohunek_test_support::wait::{guard, wait_until};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+#[path = "support/plugin_harness.rs"]
+mod plugin_harness;
+
+use plugin_harness::Harness;
+
+/// The opener of a program-status report.
+const REPORT_OPEN: &[u8] = b"\x1b]7501;";
+/// The string terminator of a program-status report.
+const REPORT_ST: &[u8] = b"\x1b\\";
+/// Detach shortcut byte of the attach client.
+const DETACH_BYTE: u8 = 0x1d;
+/// Output the shell produces once the session is up.
+const READY_COMMAND_SUFFIX: &str = "echo ready-$((6*7))";
+/// The marker the shell prints for `READY_COMMAND_SUFFIX`.
+const READY_MARKER: &[u8] = b"ready-42";
+/// Byte length of the input the recorder scenario feeds through the client.
+const RECORDER_INPUT_BYTES: usize = 16;
+/// The input bytes the recorder scenario types through the client.
+const RECORDER_INPUT: &[u8; RECORDER_INPUT_BYTES] = b"abcdefgh12345678";
+
+/// The title a driver command sets, split so the echoed command text holds no
+/// keyword of the shell manifest (`working`, `action required`, `ready`) as a
+/// contiguous string: only the terminal title may drive the state.
+fn title_command(keyword_head: &str, keyword_tail: &str) -> String {
+    format!("t={keyword_head}; t=$t'{keyword_tail}'; printf '\\033]2;%s\\007' \"$t\"")
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// One attached client on its own pseudo terminal.
+struct Attached {
+    seen: Arc<Mutex<Vec<u8>>>,
+    transcript: std::thread::JoinHandle<()>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+impl Attached {
+    /// Starts `pohunek attach <id>` on a pseudo terminal.
+    fn start(harness: &Harness, id: &str) -> Self {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open a pty");
+        let std_command = harness
+            .env
+            .command(pohunek_test_support::bin_exe("pohunek"));
+        let mut command = CommandBuilder::new(std_command.get_program());
+        command.env_clear();
+        for (name, value) in std_command.get_envs() {
+            if let Some(value) = value {
+                command.env(name, value);
+            }
+        }
+        command.args(["attach", id]);
+        command.cwd(harness.env.cwd());
+        let child = pair.slave.spawn_command(command).expect("start the attach");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let writer = pair.master.take_writer().expect("pty writer");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let transcript = std::thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            // The read fails with EIO once the client has closed the terminal.
+            while let Ok(read) = reader.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                sink.lock()
+                    .expect("transcript lock")
+                    .extend_from_slice(&chunk[..read]);
+            }
+        });
+        Self {
+            seen,
+            transcript,
+            writer,
+            child,
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.seen.lock().expect("transcript lock").clone()
+    }
+
+    /// Waits until the transcript contains `needle`.
+    async fn read_until(&self, what: &str, needle: &[u8]) {
+        wait_until(what, || async {
+            find(&self.snapshot(), needle).map(|_| ())
+        })
+        .await;
+    }
+
+    /// Types raw bytes through the attach stream.
+    fn type_bytes(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).expect("type into the attach");
+        self.writer.flush().expect("flush the typed bytes");
+    }
+
+    /// Types the detach shortcut and returns the ended transcript.
+    async fn detach(mut self) -> Vec<u8> {
+        self.type_bytes(&[DETACH_BYTE]);
+        let status = guard(
+            "the client to exit",
+            tokio::task::spawn_blocking(move || self.child.wait()),
+        )
+        .await
+        .expect("join the wait")
+        .expect("wait for the client");
+        assert!(status.success(), "the client exits cleanly: {status:?}");
+        drop(self.writer);
+        self.transcript.join().expect("transcript thread");
+        self.seen.lock().expect("transcript lock").clone()
+    }
+}
+
+/// The runtime id the session's worker instance reports, when known.
+async fn runtime_id(harness: &Harness, id: &str) -> Option<String> {
+    let (code, inspected) = harness.json(&["session", "inspect", id]).await;
+    assert_eq!(code, 0, "{inspected}");
+    inspected["ok"]["runtime"]["worker_instance_id"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The exact bytes of the root record the protocol prescribes for `state`,
+/// with the identity pairs the emitter adds. A `clear` report carries no
+/// pairs at all: it removes the root record and every child.
+fn record(state: &str, runtime_id: Option<&str>) -> Vec<u8> {
+    let mut out = REPORT_OPEN.to_vec();
+    if state == "clear" {
+        out.extend_from_slice(b"state=clear");
+    } else {
+        out.extend_from_slice(format!("state={state}:app=pohunek").as_bytes());
+        if let Some(runtime_id) = runtime_id {
+            out.extend_from_slice(format!(":runtime={runtime_id}").as_bytes());
+        }
+    }
+    out.extend_from_slice(REPORT_ST);
+    out
+}
+
+/// A shell session with its readiness marker already queued.
+async fn session(harness: &Harness) -> String {
+    let (code, created) = harness
+        .json(&["session", "new", "--agent", "shell", "--name", "status"])
+        .await;
+    assert_eq!(code, 0, "{created}");
+    let id = created["ok"]["session"]["id"]
+        .as_str()
+        .or_else(|| created["ok"]["id"].as_str())
+        .expect("created session id")
+        .to_owned();
+    let (code, sent) = harness
+        .json(&["session", "input", &id, READY_COMMAND_SUFFIX])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    id
+}
+
+/// Drives the shell through `working -> blocked -> idle` and asserts the exact
+/// record bytes the client terminal receives, then the `clear` of a detach.
+#[tokio::test]
+async fn the_attached_session_state_reaches_the_client_terminal_as_records() {
+    let harness = Harness::start().await;
+    let id = session(&harness).await;
+    let runtime_id = runtime_id(&harness, &id).await;
+    let attached = Attached::start(&harness, &id);
+
+    // The attach is up and has painted the session screen.
+    attached
+        .read_until("the repaint to show the screen", READY_MARKER)
+        .await;
+
+    // working -> blocked -> idle after work. Each record must be exact, in
+    // this order, and built from the protocol text, not from the emitter.
+    for (head, tail, state) in [
+        ("wor", "king", "working"),
+        ("action", " required", "blocked"),
+        ("rea", "dy", "done"),
+    ] {
+        let (code, sent) = harness
+            .json(&["session", "input", &id, &title_command(head, tail)])
+            .await;
+        assert_eq!(code, 0, "{sent}");
+        attached
+            .read_until(
+                &format!("the {state} record"),
+                &record(state, runtime_id.as_deref()),
+            )
+            .await;
+    }
+
+    let ended = attached.detach().await;
+    assert!(
+        find(&ended, &record("clear", None)).is_some(),
+        "the detach clears the records: {}",
+        String::from_utf8_lossy(&ended)
+    );
+
+    harness.stop().await;
+}
+
+/// Types through the client while a recorder in the session captures its PTY
+/// input: the records the client emits never reach the agent, and the typed
+/// bytes arrive exactly as sent.
+#[tokio::test]
+async fn no_program_status_record_reaches_the_session_input() {
+    let harness = Harness::start().await;
+    let id = session(&harness).await;
+    let runtime_id = runtime_id(&harness, &id).await;
+    let mut attached = Attached::start(&harness, &id);
+    attached
+        .read_until("the repaint to show the screen", READY_MARKER)
+        .await;
+
+    // The emission side must be live at all: the working state of the session
+    // reaches the client terminal as the exact record.
+    let (code, sent) = harness
+        .json(&["session", "input", &id, &title_command("wor", "king")])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    attached
+        .read_until(
+            "the working record",
+            &record("working", runtime_id.as_deref()),
+        )
+        .await;
+
+    // Start a recorder inside the session: raw mode, sixteen bytes, hex dump.
+    // The echoed line proves the shell read the whole command, so the bytes
+    // typed next can only be read by the recorder.
+    let input_path: PathBuf = harness.env.cwd().join("pty-input.hex");
+    let input_marker = input_path.display().to_string();
+    let (code, sent) = harness
+        .json(&[
+            "session",
+            "input",
+            &id,
+            &format!(
+                "stty raw -echo; head -c {RECORDER_INPUT_BYTES} | od -An -v -tx1 | \
+                 tr -d ' \\n' > {input_marker}; stty sane # rec-arm"
+            ),
+        ])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    attached.read_until("the recorder to arm", b"rec-arm").await;
+
+    // Type the recorder's bytes through the client and wait for the dump.
+    attached.type_bytes(RECORDER_INPUT);
+    wait_until("the recorder to write the input dump", || async {
+        std::fs::read_to_string(&input_marker)
+            .ok()
+            .filter(|dump| !dump.trim().is_empty())
+            .map(|dump| dump.trim().to_owned())
+    })
+    .await;
+    let dump = std::fs::read_to_string(&input_marker).expect("read the input dump");
+    let mut expected = String::new();
+    for byte in RECORDER_INPUT {
+        let _ = write!(expected, "{byte:02x}");
+    }
+    assert_eq!(
+        dump.trim(),
+        expected,
+        "the agent received exactly the typed bytes"
+    );
+    assert!(
+        !dump.contains("1b5d37353031"),
+        "no OSC 7501 opener reaches the session input: {dump}"
+    );
+
+    // The records keep flowing while the recorder holds the input side.
+    let (code, sent) = harness
+        .json(&["session", "input", &id, &title_command("rea", "dy")])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    attached
+        .read_until("the done record", &record("done", runtime_id.as_deref()))
+        .await;
+
+    let ended = attached.detach().await;
+    assert!(
+        find(&ended, &record("clear", None)).is_some(),
+        "the detach clears the records: {}",
+        String::from_utf8_lossy(&ended)
+    );
+
+    harness.stop().await;
+}

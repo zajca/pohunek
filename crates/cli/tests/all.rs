@@ -22,6 +22,8 @@ mod assistant_setup_install;
 mod attach_ended_refused;
 #[path = "attach_menu_keys.rs"]
 mod attach_menu_keys;
+#[path = "attach_program_status.rs"]
+mod attach_program_status;
 #[path = "attach_stream_input.rs"]
 mod attach_stream_input;
 #[path = "attach_synchronized_repaint.rs"]

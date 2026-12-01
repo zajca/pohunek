@@ -7,19 +7,22 @@
 //! stopping the PTY process.
 
 mod buffered_output;
+mod program_status;
 mod resume_report;
 mod shortcut;
 
+use std::collections::BTreeMap;
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::time::Duration;
 
 use pohunek_terminal::{step, Compositor, MenuEffect, MenuEvent, MenuKey, MenuOutcome, MenuState};
 use protocol::{
-    event, method, Request, SessionAttachParams, SessionAttachResult, SessionDetachParams,
-    SessionDetachResult, SessionId, SessionInfo, SessionNewParams, SessionNewResult,
-    SessionRemoveResult, SessionRenameParams, SessionRenameResult, SessionResizeParams,
-    SessionState, TerminalDimensions, ENV_DAEMON_ID, ENV_SESSION_ID, ENV_WORKER_ID,
+    event, method, AgentActivity, BlockedKind, Request, SessionAttachParams, SessionAttachResult,
+    SessionDetachParams, SessionDetachResult, SessionId, SessionInfo, SessionNewParams,
+    SessionNewResult, SessionRemoveResult, SessionRenameParams, SessionRenameResult,
+    SessionResizeParams, SessionState, SubagentLifecycle, SubagentRevision, TerminalDimensions,
+    ENV_DAEMON_ID, ENV_SESSION_ID, ENV_WORKER_ID,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::signal::unix::{signal, SignalKind};
@@ -28,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use self::buffered_output::{BufferedOutput, OUTPUT_QUEUE_BYTES};
+use self::program_status::{ProgramStatus, SubagentStatus};
 use self::shortcut::{arrow_event, MenuInputMode, Shortcut, ShortcutDecoder};
 use crate::client::{Client, PinnedHost, RawStream};
 use crate::commands::{request_id, request_with_params};
@@ -237,12 +241,18 @@ impl AttachReconnectBudget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttachConfig {
     reconnect: AttachReconnectConfig,
+    /// Whether the attach emits the attached session's agent state as OSC 7501
+    /// program-status records to its own terminal (#2625). Default on: the
+    /// records are invisible to a terminal that does not implement the
+    /// protocol, so the off switch exists for terminals that misbehave.
+    program_status: bool,
 }
 
 impl AttachConfig {
     fn defaults() -> Self {
         Self {
             reconnect: AttachReconnectConfig::default(),
+            program_status: true,
         }
     }
 
@@ -291,6 +301,10 @@ impl AttachConfig {
                         number + 1,
                     )?;
                 }
+                "attach_program_status" => {
+                    config.program_status =
+                        parse_switch("attach_program_status", value.trim(), &path, number + 1)?;
+                }
                 _ => {}
             }
         }
@@ -316,6 +330,37 @@ struct AttachStatusSnapshot {
     agent: String,
     state: String,
     activity: String,
+    /// Typed agent activity behind `activity`, as the program-status emitter
+    /// maps it (#2625).
+    activity_state: Option<AgentActivity>,
+    /// What a `blocked` activity waits for, when the daemon reported one.
+    blocked_kind: Option<BlockedKind>,
+    /// Runtime id (worker instance id) of the session, when known.
+    runtime_id: Option<String>,
+    /// Whether the session lifecycle ended (`stopped`, `done` or `failed`).
+    ended: bool,
+    /// Current subagent child records, by provider-native id.
+    subagents: BTreeMap<String, SubagentStatus>,
+}
+
+impl AttachStatusSnapshot {
+    fn unknown(host: &str, id: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+            id: id.to_owned(),
+            name: id.to_owned(),
+            project: "-".to_owned(),
+            branch: None,
+            agent: "<unknown>".to_owned(),
+            state: "<unknown>".to_owned(),
+            activity: "-".to_owned(),
+            activity_state: None,
+            blocked_kind: None,
+            runtime_id: None,
+            ended: false,
+            subagents: BTreeMap::new(),
+        }
+    }
 }
 
 /// Transient attach-modal state driving the [`Compositor`].
@@ -480,19 +525,6 @@ enum StdinEvent {
 }
 
 impl AttachStatusSnapshot {
-    fn unknown(host: &str, id: &str) -> Self {
-        Self {
-            host: host.to_owned(),
-            id: id.to_owned(),
-            name: id.to_owned(),
-            project: "-".to_owned(),
-            branch: None,
-            agent: "<unknown>".to_owned(),
-            state: "<unknown>".to_owned(),
-            activity: "-".to_owned(),
-        }
-    }
-
     fn update_from_session_value(&mut self, value: &serde_json::Value) {
         if value.get("id").and_then(serde_json::Value::as_str) != Some(self.id.as_str()) {
             return;
@@ -526,6 +558,33 @@ impl AttachStatusSnapshot {
         if let Some(activity) = value.get("activity").and_then(serde_json::Value::as_str) {
             replace_string(&mut self.activity, activity);
         }
+        // The typed activity and the wait it may name: a session value is a
+        // whole SessionInfo, so an absent field means the value is absent.
+        self.activity_state = value
+            .get("activity")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        self.blocked_kind = if matches!(self.activity_state, Some(AgentActivity::Blocked)) {
+            value
+                .get("blocked_kind")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+        } else {
+            None
+        };
+        self.runtime_id = value
+            .get("runtime")
+            .and_then(|runtime| runtime.get("worker_instance_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or(self.runtime_id.take());
+        self.ended = matches!(self.state.as_str(), "stopped" | "done" | "failed");
+        if let Some(subagents) = value.get("subagents").and_then(serde_json::Value::as_array) {
+            self.subagents = subagents
+                .iter()
+                .filter_map(|subagent| {
+                    parse_subagent_value(subagent).map(|parsed| (parsed.id, parsed.status))
+                })
+                .collect();
+        }
     }
 
     fn update_from_event_value(&mut self, value: &serde_json::Value) {
@@ -539,6 +598,46 @@ impl AttachStatusSnapshot {
                 if let Some(activity) = value.get("activity").and_then(serde_json::Value::as_str) {
                     replace_string(&mut self.activity, activity);
                 }
+                // An agent_state event is a whole AgentStateEvent: an absent
+                // activity field means the payload is one this build does not
+                // fully know, so the typed state stays as it was.
+                self.activity_state = value
+                    .get("activity")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .or(self.activity_state.take());
+                self.blocked_kind = if matches!(self.activity_state, Some(AgentActivity::Blocked)) {
+                    value
+                        .get("blocked_kind")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok())
+                } else {
+                    None
+                };
+                if let Some(runtime) = value.get("runtime") {
+                    self.runtime_id = runtime
+                        .get("worker_instance_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .or(self.runtime_id.take());
+                }
+            }
+            Some(event::SUBAGENT_STATE) => {
+                if value.get("session_id").and_then(serde_json::Value::as_str)
+                    != Some(self.id.as_str())
+                {
+                    return;
+                }
+                if let Some(subagent) = value.get("subagent").and_then(parse_subagent_value) {
+                    // A stale event regresses the child's state; the map keeps
+                    // the newest revision per id, so a replayed subscription
+                    // never un-completes a subagent.
+                    let fresh = self
+                        .subagents
+                        .get(&subagent.id)
+                        .is_none_or(|current| subagent.status.revision > current.revision);
+                    if fresh {
+                        self.subagents.insert(subagent.id.clone(), subagent.status);
+                    }
+                }
             }
             Some(event::SESSION_CREATED | event::SESSION_UPDATED | event::SESSION_STOPPED) => {
                 if let Some(session) = value.get("session") {
@@ -548,6 +647,41 @@ impl AttachStatusSnapshot {
             _ => {}
         }
     }
+}
+
+/// One parsed subagent of a session value or `subagent_state` event.
+struct ParsedSubagent {
+    id: String,
+    status: SubagentStatus,
+}
+
+/// Parses one `subagent` object; `None` when the id or lifecycle is missing.
+fn parse_subagent_value(value: &serde_json::Value) -> Option<ParsedSubagent> {
+    let id = value.get("id").and_then(serde_json::Value::as_str)?;
+    let lifecycle: SubagentLifecycle = serde_json::from_value(value["lifecycle"].clone()).ok()?;
+    let activity = value
+        .get("activity")
+        .and_then(|value| serde_json::from_value::<AgentActivity>(value.clone()).ok());
+    let label = value
+        .get("agent_type")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("provider").and_then(serde_json::Value::as_str))
+        .map(str::to_owned);
+    let revision = value
+        .get("revision")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|revision| SubagentRevision::parse(revision).ok())
+        .map(SubagentRevision::get)
+        .unwrap_or_default();
+    Some(ParsedSubagent {
+        id: id.to_owned(),
+        status: SubagentStatus {
+            lifecycle,
+            activity,
+            label,
+            revision,
+        },
+    })
 }
 
 fn replace_string(target: &mut String, value: &str) {
@@ -616,6 +750,10 @@ async fn run_attach_loop(
     // different daemon that reuses the same session-id string.
     let (origin_session_id, origin_daemon_id, origin_worker_id) = self_feedback_origin();
     let attach_config = AttachConfig::load(paths)?;
+    // Program-status emitter of the whole attach: reconnects carry it over, so
+    // a resumed stream re-reports the mapped state instead of downgrading a
+    // `done` record to `idle` (#2625).
+    let mut program_status = ProgramStatus::new(attach_config.program_status);
     let mut reconnect = AttachReconnectBudget::default();
     // Set once `wait_for_attach_reconnect` returns `true`: the next attach
     // follows a `Reattach` probe, so only then may a `session_not_found` or
@@ -664,6 +802,7 @@ async fn run_attach_loop(
             take && first_attach,
             &mut framed_resume,
             &mut shadow_compositor,
+            &mut program_status,
             cleanup_owed,
         )
         .await
@@ -691,6 +830,7 @@ async fn run_attach_loop(
                 if is_session_ended_refusal(&error) {
                     let ended = confirm_session_ended(host, paths, target).await?;
                     if ended {
+                        write_program_status_report(&program_status.lost_report());
                         return Ok(());
                     }
                 }
@@ -711,43 +851,81 @@ async fn run_attach_loop(
         if end != AttachStreamEnd::StreamClosed {
             return Ok(());
         }
-        match reconnect.next(&attach_config.reconnect, time::Instant::now()) {
-            AttachReconnectPermit::Retry { deadline, attempt } => {
-                if !wait_for_attach_reconnect(
-                    host,
-                    paths,
-                    target,
-                    &attach_config.reconnect,
-                    deadline,
-                    attempt,
-                    resuming,
-                )
+        let permit = reconnect.next(&attach_config.reconnect, time::Instant::now());
+        if !reconnect_or_finish(
+            host,
+            paths,
+            target,
+            &attach_config.reconnect,
+            permit,
+            resuming,
+            &mut program_status,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        reattaching = true;
+    }
+}
+
+/// Spends one reconnect permit: retries after the probe saw the session
+/// running, or ends the attach when the session is gone or lost. `false` ends
+/// the loop; the attach then reports the session lost to the panel.
+async fn reconnect_or_finish(
+    host: &PinnedHost,
+    paths: &Paths,
+    target: &Target,
+    config: &AttachReconnectConfig,
+    permit: AttachReconnectPermit,
+    resuming: bool,
+    program_status: &mut ProgramStatus,
+) -> Result<bool, CliError> {
+    match permit {
+        AttachReconnectPermit::Retry { deadline, attempt } => {
+            if !wait_for_attach_reconnect(host, paths, target, config, deadline, attempt, resuming)
                 .await?
-                {
-                    return Ok(());
-                }
-                reattaching = true;
+            {
+                write_program_status_report(&program_status.lost_report());
+                return Ok(false);
             }
-            AttachReconnectPermit::Disabled => {
-                return Ok(());
-            }
-            AttachReconnectPermit::WindowExpired => {
-                eprintln!(
-                    "[pohunek] attach reconnect window expired for session {}",
-                    target.session_id
-                );
-                return Ok(());
-            }
-            AttachReconnectPermit::AttemptsExhausted => {
-                eprintln!(
-                    "[pohunek] attach stream closed after {} automatic reattach attempts for \
-                     session {}; giving up",
-                    attach_config.reconnect.max_attempts, target.session_id
-                );
-                return Ok(());
-            }
+            Ok(true)
+        }
+        AttachReconnectPermit::Disabled => {
+            write_program_status_report(&program_status.lost_report());
+            Ok(false)
+        }
+        AttachReconnectPermit::WindowExpired => {
+            eprintln!(
+                "[pohunek] attach reconnect window expired for session {}",
+                target.session_id
+            );
+            write_program_status_report(&program_status.lost_report());
+            Ok(false)
+        }
+        AttachReconnectPermit::AttemptsExhausted => {
+            eprintln!(
+                "[pohunek] attach stream closed after {} automatic reattach attempts for \
+                 session {}; giving up",
+                config.max_attempts, target.session_id
+            );
+            write_program_status_report(&program_status.lost_report());
+            Ok(false)
         }
     }
+}
+
+/// Writes a program-status report to the outer terminal after the attach loop
+/// tore its own output down. Best effort: the report is a terminal hint, and
+/// the caller already reports the real failure on stderr.
+fn write_program_status_report(report: &[u8]) {
+    use std::io::Write as _;
+    if report.is_empty() {
+        return;
+    }
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(report);
+    let _ = stdout.flush();
 }
 
 /// Writes the mode cleanup when the last stream kept the terminal for a resume
@@ -774,6 +952,7 @@ async fn run_attach_once(
     take: bool,
     framed_resume: &mut FramedResume,
     shadow_compositor: &mut Option<Compositor>,
+    program_status: &mut ProgramStatus,
     cleanup_owed: &mut bool,
 ) -> Result<AttachStreamEnd, CliError> {
     let initial_dimensions = current_terminal_dimensions();
@@ -818,6 +997,7 @@ async fn run_attach_once(
                 initial_dimensions,
                 framed_resume,
                 shadow_compositor,
+                program_status,
                 framed,
                 resumed,
                 cleanup_owed,
@@ -835,6 +1015,7 @@ async fn run_attach_once(
                 initial_dimensions,
                 framed_resume,
                 shadow_compositor,
+                program_status,
                 framed,
                 resumed,
                 cleanup_owed,
@@ -872,6 +1053,7 @@ async fn attach_over_stream<S>(
     initial_dimensions: Option<TerminalDimensions>,
     framed_resume: &mut FramedResume,
     shadow_compositor: &mut Option<Compositor>,
+    program_status: &mut ProgramStatus,
     framed: bool,
     resumed: bool,
     cleanup_owed: &mut bool,
@@ -879,9 +1061,12 @@ async fn attach_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (modal, status_updates) = if let Some((cols, rows)) =
-        terminal_size(libc::STDOUT_FILENO).filter(|&(_, rows)| rows >= MIN_ROWS_FOR_MENU)
-    {
+    // A terminal large enough for the menu tracks status for its dialog; an
+    // emitting attach tracks status for the program-status records at every
+    // terminal size (#2625).
+    let menu_size =
+        terminal_size(libc::STDOUT_FILENO).filter(|&(_, rows)| rows >= MIN_ROWS_FOR_MENU);
+    let (modal, status_updates) = if menu_size.is_some() || program_status.is_enabled() {
         let snapshot =
             load_initial_status_snapshot(&mut client, host.label(), &target.session_id).await;
         // Best-effort live status updates keep the transient modal current. A
@@ -896,16 +1081,21 @@ where
         // A resumed reconnect keeps the shadow grid the previous stream fed,
         // so the menu background and the screen survive the gap; a repaint
         // resets it when it arrives.
-        let compositor = shadow_compositor
-            .take()
-            .unwrap_or_else(|| Compositor::new(cols, rows));
-        let state = ModalState {
-            compositor,
-            snapshot,
-            pending_output: Vec::new(),
-            active: false,
-        };
-        (Some(state), Some(updates))
+        let modal = menu_size.map(|(cols, rows)| {
+            // A resumed reconnect keeps the shadow grid the previous stream
+            // fed, so the menu background and the screen survive the gap; a
+            // repaint resets it when it arrives.
+            let compositor = shadow_compositor
+                .take()
+                .unwrap_or_else(|| Compositor::new(cols, rows));
+            ModalState {
+                compositor,
+                snapshot: snapshot.clone(),
+                pending_output: Vec::new(),
+                active: false,
+            }
+        });
+        (modal, Some(updates))
     } else {
         (None, None)
     };
@@ -925,6 +1115,7 @@ where
         },
         modal,
         status_updates,
+        program_status,
         initial_dimensions,
         framed_resume,
         shadow_compositor,
@@ -2109,6 +2300,19 @@ fn handle_status_update(snapshot: AttachStatusSnapshot, modal: &mut Option<Modal
     false
 }
 
+/// Parses an on/off switch value; only `true` and `false` are accepted, so a
+/// typo fails fast instead of silently keeping the default.
+fn parse_switch(key: &str, value: &str, path: &Path, number: usize) -> Result<bool, CliError> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(config_error(format!(
+            "{}:{number}: {key} must be true or false, not {value:?}",
+            path.display()
+        ))),
+    }
+}
+
 fn parse_positive_duration_seconds(
     key: &str,
     value: &str,
@@ -2432,6 +2636,7 @@ async fn forward_attached_stream<S, I, O>(
     control: AttachControlContext,
     mut modal: Option<ModalState>,
     mut status_updates: Option<StatusUpdates>,
+    program_status: &mut ProgramStatus,
     initial_dimensions: Option<TerminalDimensions>,
     framed_resume: &mut FramedResume,
     shadow_compositor: &mut Option<Compositor>,
@@ -2490,6 +2695,13 @@ where
                 // goes too; the flush below carries it to the terminal while
                 // the terminal is still in raw mode.
                 if let Some(report) = resume_report::detach_report() {
+                    let _ = stdout.write_all(&report).await;
+                }
+                // A purposeful detach clears the program-status records, the
+                // child records included, so the panel stops showing an agent
+                // this terminal stopped showing.
+                let report = program_status.detach_report();
+                if !report.is_empty() {
                     let _ = stdout.write_all(&report).await;
                 }
                 flush_output_before_restore(&mut stdout).await;
@@ -2701,6 +2913,12 @@ where
                 }
                 update = recv_status_update(&mut status_updates), if status_updates.is_some() && menu_may_paint(modal.as_ref(), &stdout) => {
                     if let Some(update) = update {
+                        // Program-status records follow the same update, in
+                        // client output order, never into the attach stream.
+                        let report = program_status.observe(&update);
+                        if !report.is_empty() {
+                            stdout.write_all(&report).await?;
+                        }
                         if handle_status_update(update, &mut modal) {
                             paint_modal(
                                 &mut stdout,
@@ -2728,6 +2946,24 @@ where
         }
     }
     .await;
+
+    // A session the attach definitively lost turns its program-status record
+    // to `error` before the terminal leaves raw mode, so the panel does not
+    // keep claiming the agent is working (#2625). A plain close may reconnect,
+    // a detach already emitted its `clear`, and an input close leaves the
+    // records to the terminal (it drops `working`/`blocked` when the client
+    // process ends).
+    let end_report = match &outcome {
+        Ok(AttachStreamEnd::SessionStopped | AttachStreamEnd::SessionRemoved { .. }) => {
+            program_status.lost_report()
+        }
+        Ok(_) => Vec::new(),
+        Err(error) if reconnectable_attach_error(error) => Vec::new(),
+        Err(_) => program_status.lost_report(),
+    };
+    if !end_report.is_empty() {
+        let _ = stdout.write_all(&end_report).await;
+    }
 
     // A framed stream that ends closed with a resume point reconnects with
     // that point: the terminal (screen and modes) is kept across the resumed
@@ -2788,6 +3024,17 @@ async fn finish_attach_outcome(
 
 fn stream_error_from_detach(detach: SessionDetachResult) -> Option<CliError> {
     detach.error.map(CliError::Protocol)
+}
+
+/// Whether an attach error may be followed by an automatic reconnect, so the
+/// program-status record must not claim the session is lost yet: the reconnect
+/// that follows either resumes the session or emits the `error` record itself
+/// (#2625).
+fn reconnectable_attach_error(error: &CliError) -> bool {
+    matches!(
+        reconnect_decision_from_error(error),
+        AttachReconnectDecision::Retry | AttachReconnectDecision::Reattach
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3821,6 +4068,7 @@ mod tests {
                 control_context,
                 None,
                 None,
+                &mut ProgramStatus::new(false),
                 None,
                 &mut FramedResume::default(),
                 &mut None,
@@ -3999,6 +4247,7 @@ mod tests {
         let mut test_resume = FramedResume::default();
         let mut test_shadow = None;
         let mut test_cleanup = false;
+        let mut test_program_status = ProgramStatus::new(false);
         let mut attach = Box::pin(forward_attached_stream(
             AttachIo {
                 stream,
@@ -4014,6 +4263,7 @@ mod tests {
             },
             modal,
             None,
+            &mut test_program_status,
             None,
             &mut test_resume,
             &mut test_shadow,

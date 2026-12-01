@@ -39,6 +39,11 @@ pub(crate) const ATTACH_CONF: &str = "# pohunek attach configuration.
 #attach_reconnect_seconds=20
 #attach_reconnect_interval_seconds=0.5
 #attach_reconnect_max_attempts=3
+
+# Program status: emit the attached session's agent state as OSC 7501 records
+# to the attach's own terminal. Set to false for a terminal that renders the
+# records wrongly.
+#attach_program_status=true
 ";
 
 /// Default `prompts/issue.tmpl`. May only reference the variables
@@ -261,6 +266,7 @@ mod tests {
             "attach_reconnect_seconds=20",
             "attach_reconnect_interval_seconds=0.5",
             "attach_reconnect_max_attempts=3",
+            "attach_program_status=true",
         ] {
             assert!(
                 ATTACH_CONF.contains(&format!("#{key}")),

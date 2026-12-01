@@ -1,0 +1,319 @@
+//! OSC 7501 program-status records the attach client writes to its own
+//! terminal (issue #2625, Rex Program Status Protocol).
+//!
+//! The daemon's live agent-state detection already knows `working`, `blocked`
+//! and `idle` for every runtime (`agent_state` events, `session.inspect`).
+//! The attach client translates that state into OSC 7501 reports and queues
+//! them like any other client output, so a terminal that implements the
+//! protocol can show what the attached agent is doing. The records are client
+//! output only: they never enter the attach stream, so they cannot reach the
+//! session's PTY input, and they do not touch the worker's probe/answer path
+//! or the reply ordering of #2622.
+//!
+//! Record shape (protocol rev 0.4):
+//!
+//! - the root record carries no `id` key, so `state=clear` removes it together
+//!   with every child;
+//! - `app=pohunek` identifies the emitting program; panels group on it;
+//! - the runtime id (the session's worker instance id) rides on every record
+//!   as the custom pair `runtime=<id>`. The protocol's record keys have no
+//!   slot for it — an `id` segment is capped at 32 bytes, a runtime id is not —
+//!   and unknown pairs are ignored by terminals, so the pair is a forward
+//!   compatible extension, not a compatibility risk;
+//! - subagent child records are addressed `id=sub/<subagent-id>` below the
+//!   root record, with a `title` label when the provider reports one.
+
+use std::collections::BTreeMap;
+
+use base64::Engine as _;
+use protocol::{AgentActivity, BlockedKind, SubagentLifecycle};
+
+use super::AttachStatusSnapshot;
+
+/// `ESC ] 7501 ;`, the opener of a program-status report.
+const REPORT_OPEN: &[u8] = b"\x1b]7501;";
+/// `ESC \`, the string terminator of a program-status report.
+const REPORT_ST: &[u8] = b"\x1b\\";
+/// The `app` pair of every record: the emitting program.
+const APP_PAIR: &str = "app=pohunek";
+/// The custom pair that carries the runtime id on every record.
+const RUNTIME_PAIR_KEY: &str = "runtime=";
+/// Prefix of a subagent child record id.
+const SUBAGENT_ID_PREFIX: &str = "sub/";
+/// Longest `id` segment the protocol accepts.
+const MAX_ID_SEGMENT_BYTES: usize = 32;
+
+/// One subagent child record the snapshot carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SubagentStatus {
+    /// Provider lifecycle of the subagent.
+    pub(super) lifecycle: SubagentLifecycle,
+    /// Coarse activity while the subagent is running.
+    pub(super) activity: Option<AgentActivity>,
+    /// Human label of the child: the provider type, else the provider name.
+    pub(super) label: Option<String>,
+    /// Provider revision of the state, for stale-event rejection.
+    pub(super) revision: u64,
+}
+
+/// Emitter state of one attach: the records written so far.
+///
+/// A reconnect of the same attach carries the emitter over, so a resumed
+/// stream re-reports the mapped state instead of downgrading a `done` record
+/// to `idle`.
+#[derive(Debug)]
+pub(super) struct ProgramStatus {
+    enabled: bool,
+    runtime_id: Option<String>,
+    /// The attach saw a turn (`working` or `blocked`): a later idle maps to
+    /// `done`, the first idle maps to `idle`.
+    worked: bool,
+    /// The session ended or was lost: activity events no longer emit.
+    ended: bool,
+    /// Last emitted report body per record id (`""` is the root record).
+    last: BTreeMap<String, String>,
+}
+
+impl ProgramStatus {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            runtime_id: None,
+            worked: false,
+            ended: false,
+            last: BTreeMap::new(),
+        }
+    }
+
+    /// Whether this attach emits program-status records at all.
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Applies one status snapshot and returns the report bytes to queue.
+    ///
+    /// The root record is emitted when the mapped state changed; subagent
+    /// children follow the same change rule per id, and a child the snapshot
+    /// no longer carries is cleared.
+    pub(super) fn observe(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        if status.runtime_id.is_some() {
+            self.runtime_id.clone_from(&status.runtime_id);
+        }
+        let mut out = self.root_record(status);
+        out.extend_from_slice(&self.children(status));
+        out
+    }
+
+    /// The report of a purposeful detach: clears the root record and every
+    /// child.
+    pub(super) fn detach_report(&mut self) -> Vec<u8> {
+        self.clear_all()
+    }
+
+    /// The report of a session that exited or was lost for good: the root
+    /// record turns to `error`, every child record is cleared.
+    pub(super) fn lost_report(&mut self) -> Vec<u8> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.ended = true;
+        let body = self.body("error", None);
+        let mut out = self.record("", &body);
+        out.extend_from_slice(&self.clear_children());
+        out
+    }
+
+    /// Builds, dedups and writes the root record of `status`.
+    fn root_record(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
+        if status.ended {
+            self.ended = true;
+        }
+        let body = if self.ended {
+            self.body("error", None)
+        } else {
+            let Some(activity) = status.activity_state else {
+                return Vec::new();
+            };
+            let (state, kind) = match activity {
+                AgentActivity::Working => {
+                    self.worked = true;
+                    ("working", None)
+                }
+                AgentActivity::Blocked => {
+                    self.worked = true;
+                    let kind = status.blocked_kind.and_then(blocked_kind_value);
+                    ("blocked", kind)
+                }
+                AgentActivity::Idle => {
+                    if self.worked {
+                        ("done", None)
+                    } else {
+                        ("idle", None)
+                    }
+                }
+                // A value a newer daemon sent maps to no record until its
+                // meaning is known.
+                AgentActivity::Unknown => return Vec::new(),
+            };
+            self.body(state, kind)
+        };
+        let Some(body) = self.changed("", body) else {
+            return Vec::new();
+        };
+        self.record("", &body)
+    }
+
+    /// Builds, dedups and clears the child records of `status`.
+    fn children(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for (raw_id, subagent) in &status.subagents {
+            let Some(record_id) = subagent_record_id(raw_id) else {
+                continue;
+            };
+            seen.push(record_id.clone());
+            if let Some(body) = self.child_body(&record_id, subagent) {
+                out.extend_from_slice(&self.record(&record_id, &body));
+            }
+        }
+        // A child the snapshot dropped is gone: clear its record.
+        let dropped: Vec<String> = self
+            .last
+            .keys()
+            .filter(|id| !id.is_empty() && !seen.contains(id))
+            .cloned()
+            .collect();
+        for id in dropped {
+            out.extend_from_slice(&self.record(&id, "state=clear"));
+            self.last.remove(&id);
+        }
+        out
+    }
+
+    /// Builds and dedups one child report; `None` means no change.
+    fn child_body(&mut self, record_id: &str, subagent: &SubagentStatus) -> Option<String> {
+        let (state, kind) = match subagent.lifecycle {
+            SubagentLifecycle::Running => match subagent.activity {
+                Some(AgentActivity::Working | AgentActivity::Unknown) | None => ("working", None),
+                Some(AgentActivity::Blocked) => ("blocked", None),
+                Some(AgentActivity::Idle) => ("idle", None),
+            },
+            SubagentLifecycle::Completed => ("done", None),
+            SubagentLifecycle::Failed | SubagentLifecycle::Lost => ("error", None),
+            // An explicitly cancelled subagent is gone by choice; a value a
+            // newer daemon sent maps to no record until its meaning is known.
+            SubagentLifecycle::Cancelled | SubagentLifecycle::Unknown => return None,
+        };
+        let mut body = self.body(state, kind);
+        if let Some(label) = subagent.label.as_deref() {
+            body.push_str(":title=");
+            body.push_str(&base64::engine::general_purpose::STANDARD.encode(label));
+        }
+        self.changed(record_id, body)
+    }
+
+    /// Clears every known child record, dropping their last-emitted bodies.
+    fn clear_children(&mut self) -> Vec<u8> {
+        let ids: Vec<String> = self
+            .last
+            .keys()
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend_from_slice(&self.record(&id, "state=clear"));
+            self.last.remove(&id);
+        }
+        out
+    }
+
+    /// Clears the root record and every child, dropping the remembered
+    /// bodies; the attach ends after a detach, so nothing is re-reported.
+    fn clear_all(&mut self) -> Vec<u8> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.last.clear();
+        let mut out = Vec::new();
+        out.extend_from_slice(REPORT_OPEN);
+        out.extend_from_slice(b"state=clear");
+        out.extend_from_slice(REPORT_ST);
+        out
+    }
+
+    /// The report body of `state` with the identity pairs, without `id`.
+    fn body(&self, state: &str, kind: Option<&str>) -> String {
+        let mut body = format!("state={state}");
+        if let Some(kind) = kind {
+            body.push_str(":kind=");
+            body.push_str(kind);
+        }
+        body.push(':');
+        body.push_str(APP_PAIR);
+        if let Some(runtime_id) = &self.runtime_id {
+            body.push(':');
+            body.push_str(RUNTIME_PAIR_KEY);
+            body.push_str(runtime_id);
+        }
+        body
+    }
+
+    /// The full report of `record_id` (`""` is the root) for `body`, recorded
+    /// as the last emitted body.
+    fn record(&mut self, record_id: &str, body: &str) -> Vec<u8> {
+        self.last.insert(record_id.to_owned(), body.to_owned());
+        let mut out = Vec::with_capacity(REPORT_OPEN.len() + body.len() + REPORT_ST.len() + 8);
+        out.extend_from_slice(REPORT_OPEN);
+        if !record_id.is_empty() {
+            out.extend_from_slice(b"id=");
+            out.extend_from_slice(record_id.as_bytes());
+            out.push(b':');
+        }
+        out.extend_from_slice(body.as_bytes());
+        out.extend_from_slice(REPORT_ST);
+        out
+    }
+
+    /// `body` when it differs from the record's last emitted body.
+    fn changed(&mut self, record_id: &str, body: String) -> Option<String> {
+        if self.last.get(record_id).map(String::as_str) == Some(body.as_str()) {
+            return None;
+        }
+        Some(body)
+    }
+}
+
+/// The `kind` value the protocol accepts for a blocked state; `None` when the
+/// daemon reported no kind or one the protocol does not know (`unspecified`,
+/// an unknown value).
+fn blocked_kind_value(kind: BlockedKind) -> Option<&'static str> {
+    match kind {
+        BlockedKind::Permission => Some("permission"),
+        BlockedKind::Question => Some("question"),
+        BlockedKind::Auth => Some("auth"),
+        BlockedKind::Unspecified | BlockedKind::Unknown => None,
+    }
+}
+
+/// The record id of a subagent: `sub/<sanitised id>`.
+///
+/// A provider-native id may hold bytes the protocol's `id` grammar refuses or
+/// exceed the 32-byte segment cap, so every refused byte becomes `-` and the
+/// segment is truncated; two long ids that agree on their first 32 bytes then
+/// share one record. An id with no acceptable byte yields `None` and the child
+/// is never reported.
+fn subagent_record_id(raw_id: &str) -> Option<String> {
+    let mut segment = String::new();
+    for byte in raw_id.bytes().take(MAX_ID_SEGMENT_BYTES) {
+        let acceptable = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-' | b'_');
+        segment.push(if acceptable { byte as char } else { '-' });
+    }
+    if segment.is_empty() {
+        return None;
+    }
+    Some(format!("{SUBAGENT_ID_PREFIX}{segment}"))
+}
