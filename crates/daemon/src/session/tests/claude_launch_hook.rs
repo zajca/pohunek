@@ -179,7 +179,6 @@ impl Rig {
         let host = claude_host(&program, &script);
         let mut config = SessionRegistryConfig {
             shell_command: hermetic_shell(),
-            stop_grace: Duration::from_millis(50),
             store_path: Some(temp_store_path(tag)),
             ..SessionRegistryConfig::default()
         };
