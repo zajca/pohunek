@@ -380,7 +380,8 @@ async fn record_agent_session(harness: &Harness) -> String {
     use std::os::unix::fs::PermissionsExt as _;
 
     let script = harness.env.cwd().join("fake-record-agent.sh");
-    std::fs::write(&script, record_agent_script(harness.env.cwd())).expect("write the fake agent script");
+    std::fs::write(&script, record_agent_script(harness.env.cwd()))
+        .expect("write the fake agent script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("script mode");
     let manifest_dir = harness.env.config_home().join("pohunek/agents/manifests");
     std::fs::create_dir_all(&manifest_dir).expect("create the manifests directory");
