@@ -499,6 +499,35 @@ fn a_buffered_event_older_than_the_inspect_changes_nothing() {
     client.detach();
 }
 
+/// A `session_updated` event the subscription buffered before the inspect
+/// carries an activity older than the inspected one: the record keeps the
+/// inspected state.
+#[test]
+fn a_buffered_session_update_older_than_the_inspect_keeps_the_record() {
+    let (fixture, client) = start(State {
+        session: session("blocked", 2),
+        after_subscribe: vec![
+            json!({
+                "v": PROTOCOL_VERSION.get(),
+                "event": "session_updated",
+                "session": session("working", 1),
+            }),
+            agent_state("blocked", None, 2),
+        ],
+        ..State::default()
+    });
+    wait_seeded(&fixture);
+    client.read_until("the blocked record", &root_state("blocked"));
+    fixture.publish(&agent_state("blocked", Some("question"), 3));
+    client.read_until("the blocked question record", &root_blocked("question"));
+    assert_eq!(
+        shown(&client.reports()),
+        shown(&[root_state("blocked"), root_blocked("question")]),
+        "the older session update wrote no record"
+    );
+    client.detach();
+}
+
 /// Provider subagents become child records below the root: ids the protocol
 /// refuses are sanitised (refused bytes to `-`, truncated to 32 bytes), an
 /// id with no acceptable byte is never reported, the provider type is the
