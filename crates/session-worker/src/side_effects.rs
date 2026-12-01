@@ -2,12 +2,12 @@
 //! query or fire a side effect from stale bytes.
 //!
 //! A framed resume replays the ring range the client missed. When that range
-//! holds a query-shaped sequence (one that asks the terminal to answer — the
-//! device-attribute, device-status and cursor-position reports, the mode and
-//! keyboard-protocol queries, the window-ops report queries, the color and
-//! palette queries, XTVERSION, DECRQSS, the OSC 7501 probe) or a side-effect
-//! sequence (`OSC 52` clipboard set, `OSC 9`/`OSC 777` notifications), replaying
-//! it would make the program answer from a stale point or the terminal act on
+//! holds one of the listed query shapes (sequences that ask the terminal to
+//! answer — the device-attribute, device-status and cursor-position reports,
+//! the mode and keyboard-protocol queries, the XTWINOPS report queries, the
+//! color and palette queries, XTVERSION, DECRQSS, the OSC 7501 probe) or a
+//! side-effect sequence (`OSC 52` clipboard set, `OSC 9`/`OSC 777`
+//! notifications), replaying it would make the program answer from a stale point or the terminal act on
 //! stale state, so the attach falls back to a full snapshot instead. The scan
 //! runs over one contiguous ring range, so a sequence split across two PTY
 //! reads is still seen whole.
@@ -15,6 +15,11 @@
 //! The scan starts one sequence earlier than the resume point: the client kept
 //! its terminal across the reconnect, so a query whose head it received before
 //! the disconnect completes from replayed tail bytes and answers a second time.
+//! The backward look for that head reaches back to the ring start, so a
+//! straddling head of any length is found; when the retained bytes before the
+//! resume point hold no escape byte and the ring start is not the stream
+//! origin, the head may have been evicted and the attach falls back to a
+//! snapshot.
 //! A sequence truncated at the end of the scanned range is not flagged: its
 //! tail arrives as live output, so replaying the head is byte-identical to live
 //! delivery and cannot produce a stale reply. The side-effect OSCs are the
@@ -28,16 +33,6 @@
 //! continuation bytes on the UTF-8 PTYs the product runs: neither the
 //! worker's responder nor a UTF-8 client terminal answers them, so flagging
 //! them would misparse multi-byte text into phantom queries.
-
-/// How far the origin scan looks back before a resume boundary to find the
-/// start of an escape sequence that straddles it.
-///
-/// A straddling sequence head longer than this is not caught: the scan treats
-/// the boundary as clean and the replay proceeds. Real query heads are a few
-/// dozen bytes, so the residual is pathological output (an escape sequence
-/// whose head exceeds 64 KiB); the bound keeps the backward scan negligible
-/// beside the forward scan of the replay range, which is at least as long.
-const SEQUENCE_BACKSCAN_BYTES: usize = 64 * 1024;
 
 /// The retained ring bytes as at most two contiguous slices.
 ///
@@ -77,6 +72,21 @@ impl<'a> RingBytes<'a> {
         } else {
             self.tail.get(index - self.head.len()).copied()
         }
+    }
+
+    /// The index of the last `ESC` byte before `end`, searching back to the
+    /// view start.
+    ///
+    /// The search reads the two slices in place: one linear pass over at most
+    /// `end` bytes, with no allocation.
+    #[must_use]
+    fn last_escape_before(&self, end: usize) -> Option<usize> {
+        let in_tail = end.saturating_sub(self.head.len()).min(self.tail.len());
+        if let Some(index) = self.tail[..in_tail].iter().rposition(|&byte| byte == 0x1b) {
+            return Some(self.head.len() + index);
+        }
+        let in_head = end.min(self.head.len());
+        self.head[..in_head].iter().rposition(|&byte| byte == 0x1b)
     }
 
     /// The view from `from` to its end.
@@ -120,25 +130,17 @@ pub(crate) fn replay_scan_origin(
     boundary: usize,
     reaches_origin: bool,
 ) -> ReplayScanOrigin {
-    let window = boundary.min(SEQUENCE_BACKSCAN_BYTES);
-    let Some(escape) = (boundary - window..boundary)
-        .rev()
-        .find(|&index| bytes.get(index) == Some(0x1b))
-    else {
-        // No escape byte before the boundary. When the scan reached the ring
-        // start without reaching the stream origin, a sequence head the ring
-        // evicted could still be open at the boundary (the client holds it),
-        // so the replay is not decidable from the retained bytes. When the
-        // lookback bound cut the scan short, an open head further back is
-        // pathological and treated as clean.
-        if window == boundary {
-            return if reaches_origin {
-                ReplayScanOrigin::From(boundary)
-            } else {
-                ReplayScanOrigin::Undecidable
-            };
-        }
-        return ReplayScanOrigin::From(boundary);
+    let Some(escape) = bytes.last_escape_before(boundary) else {
+        // No escape byte in the retained bytes before the boundary. When they
+        // reach the stream origin nothing precedes them, so the boundary is
+        // clean. Otherwise a sequence head the ring evicted could still be
+        // open at the boundary (the client holds it), so the replay is not
+        // decidable from the retained bytes.
+        return if reaches_origin {
+            ReplayScanOrigin::From(boundary)
+        } else {
+            ReplayScanOrigin::Undecidable
+        };
     };
     // A sequence still open at the view end spans the boundary too: the
     // boundary lies before the view's end and nothing completed before it.
@@ -156,8 +158,11 @@ pub(crate) fn replay_scan_origin(
 /// Whether the retained bytes from `from` hold a terminal-query or
 /// side-effect sequence.
 ///
-/// A sequence is **query-shaped** when it asks the terminal to answer; the
-/// conservative rule flags every such shape instead of a literal list:
+/// The scan flags the query shapes listed below, each matched structurally
+/// (any parameters, any payload) rather than as a literal byte string.
+/// Answerable shapes outside this list (DECID `ESC Z`, DECRQTSR, DECRQPSR,
+/// XTQMODKEYS, XTSMGRAPHICS reads, DECRQCRA, a kitty graphics `a=q` APC)
+/// replay:
 ///
 /// - an OSC whose payload ends `?` — the color and palette queries (`OSC
 ///   4;…;?`, `OSC 10;?`, `OSC 11;?`, `OSC 12;?`) and the `OSC 7501;?`
@@ -181,10 +186,11 @@ pub(crate) fn replay_scan_origin(
 ///   (`CSI > n u`, `CSI < n u`) replay normally.
 /// - a CSI whose parameters start `>` or `?` and whose final byte is `q` —
 ///   XTVERSION (`CSI > q`) and the DEC private `?q` query.
-/// - a CSI with final byte `t` and a leading parameter of 14, 16, 18, 20 or
-///   21 — the window-ops report queries (text-area size, cell size, icon and
-///   title label). The mutating subcommands (title stack `22`/`23`, resize)
-///   replay normally.
+/// - a CSI with final byte `t` and a leading parameter of 11, 13, 14, 15,
+///   16, 18, 19, 20 or 21 — the XTWINOPS report queries (window state,
+///   window position, text-area and screen size in pixels, cell size,
+///   text-area and screen size in characters, icon and title label). The
+///   mutating subcommands (title stack `22`/`23`, resize) replay normally.
 /// - a DCS whose final byte is `q` — DECRQSS (`DCS $ q … ST`) and XTGETTCAP
 ///   (`DCS + q … ST`).
 ///
@@ -257,8 +263,8 @@ fn csi_is_query(bytes: &RingBytes<'_>, final_byte: &CsiFinal) -> bool {
         b'u' => params.starts_with(b'?'),
         // XTVERSION (`CSI > q`) and the DEC private `?q` query.
         b'q' => params.starts_with(b'>') || params.starts_with(b'?'),
-        // The window-ops report queries; the mutating subcommands replay.
-        b't' => params.leading_number_in(&[14, 16, 18, 20, 21]),
+        // The XTWINOPS report queries; the mutating subcommands replay.
+        b't' => params.leading_number_in(&[11, 13, 14, 15, 16, 18, 19, 20, 21]),
         _ => false,
     }
 }
@@ -533,7 +539,7 @@ mod tests {
         assert!(side_effects(b"\x1b[0n"));
         assert!(side_effects(b"\x1b[3n"));
         // DECRQM, the kitty keyboard query, XTVERSION with its DEC private
-        // form, the window-ops report queries and DECRQSS.
+        // form, the XTWINOPS report queries and DECRQSS.
         assert!(side_effects(b"\x1b[?2004$p"));
         assert!(side_effects(b"\x1b[?1$p"));
         assert!(side_effects(b"\x1b[?u"));
@@ -542,6 +548,10 @@ mod tests {
         assert!(side_effects(b"\x1b[14t"));
         assert!(side_effects(b"\x1b[18t"));
         assert!(side_effects(b"\x1b[16t"));
+        assert!(side_effects(b"\x1b[11t"));
+        assert!(side_effects(b"\x1b[13t"));
+        assert!(side_effects(b"\x1b[15t"));
+        assert!(side_effects(b"\x1b[19t"));
         assert!(side_effects(b"\x1b[20t"));
         assert!(side_effects(b"\x1b[21t"));
         assert!(side_effects(b"\x1bP$qm\x1b\\"));

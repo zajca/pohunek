@@ -2958,9 +2958,11 @@ mod tests {
         await_resume_snapshot(&mut resumed).await;
         drop(resumed);
 
-        // Control: a resume point past the sequence replays the range
-        // normally.
-        let after = pty.output().next_offset();
+        // Control: a resume point past the sequence, inside the clean ack
+        // that follows it, replays the range normally: the scan classifies
+        // the non-empty range clean.
+        let ack_len = u64::try_from(b"query-ack".len()).expect("ack length");
+        let after = pty.output().next_offset() - ack_len;
         let (mut control, _) = attach_pty(&pty, None, Some(after)).await;
         let event = pohunek_test_support::wait::guard("the output event", control.recv())
             .await
@@ -3027,11 +3029,17 @@ mod tests {
         a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1b[?6n").await;
     }
 
-    /// A resume whose replay range holds a window size query (`CSI 14 t`,
-    /// `CSI 18 t`) falls back to a snapshot. (#2630 R6)
+    /// A resume whose replay range holds an XTWINOPS size report query
+    /// (`CSI 14 t`, `CSI 15 t`, `CSI 18 t`, `CSI 19 t`) falls back to a
+    /// snapshot. (#2630 R6)
     #[tokio::test]
     async fn resume_over_a_window_size_query_falls_back_to_a_snapshot() {
-        for sequence in [b"\x1b[14t".as_slice(), b"\x1b[18t"] {
+        for sequence in [
+            b"\x1b[14t".as_slice(),
+            b"\x1b[15t",
+            b"\x1b[18t",
+            b"\x1b[19t",
+        ] {
             a_resume_over_the_sequence_falls_back_to_a_snapshot(sequence).await;
         }
     }
@@ -3117,6 +3125,95 @@ mod tests {
 
         let _ = pty
             .stop("cleanup-straddle", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// A clipboard set whose head lies far behind the resume point falls back
+    /// to a snapshot: the child prints an `OSC 52` head with a 70 000-byte
+    /// payload before the boundary and the rest of the payload with its `ST`
+    /// after it, so the backward look must reach the head across a long run
+    /// of bytes with no escape byte. (#2630 R11)
+    #[tokio::test]
+    async fn a_long_clipboard_set_straddling_the_resume_point_falls_back_to_a_snapshot() {
+        const PAYLOAD_BEFORE: u64 = 70_000;
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        // Echo off keeps the input lines out of the payload; the child blocks
+        // on its second read after the head, so the boundary is stable.
+        let pty = PtyOwner::spawn(
+            shell(
+                &format!(
+                    "stty -echo; while read line; do printf '\\033]52;c;'; \
+                     head -c {PAYLOAD_BEFORE} /dev/zero | tr '\\000' A; read sub; \
+                     printf 'AAAA\\033\\\\'; printf 'clip-ack'; done"
+                ),
+                cwd.path(),
+            ),
+            256 * 1024,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let _watermark = snapshot_watermark(&pty).await;
+        let start = pty.output().next_offset();
+
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"go\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input");
+        let head_len = u64::try_from(b"\x1b]52;c;".len()).expect("head length") + PAYLOAD_BEFORE;
+        pohunek_test_support::wait::wait_until("the clipboard head in the ring", || async {
+            (pty.output().next_offset() >= start + head_len).then_some(())
+        })
+        .await;
+        let boundary = pty.output().next_offset();
+
+        // The payload tail and the `ST` complete the clipboard set after the
+        // boundary.
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"go2\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"clip-ack").await;
+        assert!(
+            pty.output().history_start_offset() <= start,
+            "the ring retains the clipboard head"
+        );
+
+        let (mut resumed, _) = attach_pty(&pty, None, Some(boundary)).await;
+        await_resume_snapshot(&mut resumed).await;
+        drop(resumed);
+
+        // Control: a resume point inside the clean ack after the `ST`
+        // replays normally.
+        let ack_len = u64::try_from(b"clip-ack".len()).expect("ack length");
+        let after = pty.output().next_offset() - ack_len;
+        let (mut control, _) = attach_pty(&pty, None, Some(after)).await;
+        let event = pohunek_test_support::wait::guard("the output event", control.recv())
+            .await
+            .expect("event");
+        assert!(
+            matches!(event, OutputEvent::Replay(_)),
+            "a resume past the clipboard set replays, got {event:?}"
+        );
+        drop(control);
+
+        let _ = pty
+            .stop("cleanup-long-clipboard", stop_grace(), kill_reap())
             .await
             .expect("cleanup");
     }
