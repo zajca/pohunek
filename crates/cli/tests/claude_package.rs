@@ -835,10 +835,26 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     assert_eq!(agent_skill["dir"].as_str(), Some("skills"));
     assert_eq!(
         package["requires"].as_array().map(Vec::len),
-        Some(6),
-        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness and setup features"
+        Some(7),
+        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness, setup and launch-hook features"
     );
     package.remove("requires");
+    // The package delivers the built-in's hooks per launch instead of
+    // installing them; the rest of `[integration]` stays the built-in's.
+    let integration = package
+        .get_mut("integration")
+        .and_then(toml::Value::as_table_mut)
+        .expect("an [integration] table");
+    assert_eq!(
+        integration
+            .insert(
+                "handler".to_owned(),
+                toml::Value::String("claude-hook-v1".to_owned())
+            )
+            .as_ref()
+            .and_then(toml::Value::as_str),
+        Some("claude-launch-hook-v1")
+    );
     // The account setup entry exists only in the package.
     let setup = package.remove("setup").expect("a [setup] table");
     assert_eq!(
@@ -5506,9 +5522,13 @@ async fn an_unresolvable_claude_profile_is_reached_by_all_profiles_while_the_pac
         .profile("work", &claude_profile(&profile_home, Some(&digest)));
     let all_profiles =
         |action: &'static str| ["integration", action, "--agent", "claude", "--all-profiles"];
-    let (code, installed) = host.harness.json(&all_profiles("install")).await;
-    assert_eq!(code, 0, "{installed}");
     let homes = [own_home.as_path(), profile_home.as_path()];
+    // The package injects its hooks per launch, so the hooks an earlier
+    // release installed are seeded through the v1 installer it used.
+    for home in homes {
+        pohunek_daemon::integration::install_claude(home).expect("seed the v1 install");
+    }
+    let installed = Value::String("seeded through the v1 installer".to_owned());
     assert_hooks(&homes, true, &installed);
     host.harness
         .profile("work", &claude_profile(&profile_home, None));
@@ -5565,6 +5585,9 @@ async fn a_home_shared_with_an_unresolvable_profile_is_addressed_through_the_res
     // resolve while the package serves `claude`.
     host.harness
         .profile("work-old", &claude_profile(&shared_home, None));
+    // Hooks an earlier release installed give the doctor a finding whose
+    // recovery command names the profile.
+    pohunek_daemon::integration::install_claude(&shared_home).expect("seed the v1 install");
 
     for action in ["status", "doctor"] {
         let (code, report) = host
@@ -5608,11 +5631,8 @@ async fn a_malformed_claude_profile_is_refused_without_the_official_package() {
     fs::create_dir_all(&own_home).expect("create the Claude home");
     fs::create_dir_all(&profile_home).expect("create the profile's Claude home");
     install_package(&host.harness, &host.key).await;
-    let (code, installed) = host
-        .harness
-        .json(&["integration", "install", "--agent", "claude"])
-        .await;
-    assert_eq!(code, 0, "{installed}");
+    // The hooks an earlier release installed, through the v1 installer it used.
+    pohunek_daemon::integration::install_claude(&own_home).expect("seed the v1 install");
     let (code, removed) = host
         .harness
         .json(&["plugin", "uninstall", PACKAGE_ID, "--yes"])
@@ -5664,12 +5684,12 @@ struct HandlerRuntime {
     default: &'static str,
 }
 
-/// A runtime that names the Claude handler and the config home `claude`
-/// declares; its id orders before `claude`.
+/// A runtime that names the handler of the official Claude package and the
+/// config home `claude` declares; its id orders before `claude`.
 const SHARED_CLAUDE_HOME: HandlerRuntime = HandlerRuntime {
     package: "acme.runtime.aclaude",
     runtime: "aclaude",
-    handler: "claude-hook-v1",
+    handler: "claude-launch-hook-v1",
     env: "CLAUDE_CONFIG_DIR",
     default: ".claude",
 };
@@ -5687,12 +5707,18 @@ const OWN_CODEX_HOME: HandlerRuntime = HandlerRuntime {
 
 /// Installs the package of `spec`, trusted by its digest.
 async fn install_handler_runtime(harness: &Harness, spec: &HandlerRuntime) {
+    // A handler newer than the descriptor schema is gated by its feature.
+    let requires = if spec.handler == "claude-launch-hook-v1" {
+        "requires = [\"integration-claude-launch-hook-v1\"]\n"
+    } else {
+        ""
+    };
     let document = format!(
         r#"schema = 1
 id = "{package}"
 version = "1.0.0"
 runtime_api = 1
-
+{requires}
 [runtime]
 id = "{runtime}"
 name = "Third-party runtime"
@@ -5872,10 +5898,10 @@ async fn a_config_home_two_runtimes_reach_through_the_claude_handler_has_no_owne
         installed["ok"]["installed"][0]["agent"], "claude",
         "{installed}"
     );
-    assert!(claude_home
-        .join("hooks")
-        .join("pohunek-agent-state.sh")
-        .is_file());
+    assert!(
+        !claude_home.join("hooks").exists(),
+        "the launch-injected integration installs no asset: {installed}"
+    );
 
     host.stop().await;
 }
