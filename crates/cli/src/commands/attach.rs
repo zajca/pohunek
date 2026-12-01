@@ -594,6 +594,14 @@ impl AttachStatusSnapshot {
         }
     }
 
+    /// Restores the agent activity of `before`: an update whose activity is
+    /// older than the one shown keeps the shown activity.
+    fn keep_activity_of(&mut self, before: &Self) {
+        self.activity.clone_from(&before.activity);
+        self.activity_state = before.activity_state;
+        self.blocked_kind = before.blocked_kind;
+    }
+
     fn update_from_event_value(&mut self, value: &serde_json::Value) {
         match value.get("event").and_then(serde_json::Value::as_str) {
             Some(event::AGENT_STATE) => {
@@ -1677,7 +1685,7 @@ async fn run_status_updates(
     let Ok(mut subscription) = subscriber.into_sdk().subscribe(&request).await else {
         return;
     };
-    let mut seed = inspect_status(&mut client, &session_id, &mut snapshot).await;
+    let mut cursor = inspect_status(&mut client, &session_id, &mut snapshot).await;
     if tx.send(snapshot.clone()).is_err() {
         return;
     }
@@ -1690,9 +1698,26 @@ async fn run_status_updates(
             // The daemon dropped events for this subscriber: re-seed from a
             // fresh inspect, which carries every transition it missed.
             Some(event::SUBSCRIPTION_LAGGED) => {
-                seed = inspect_status(&mut client, &session_id, &mut snapshot).await;
+                cursor = inspect_status(&mut client, &session_id, &mut snapshot).await;
             }
-            Some(event::AGENT_STATE) if agent_state_is_stale(seed.as_ref(), &event) => {}
+            Some(event::AGENT_STATE) => {
+                let at = ActivityCursor::of_agent_state(&event);
+                if !ActivityCursor::is_older(at.as_ref(), cursor.as_ref()) {
+                    snapshot.update_from_event_value(&event);
+                    ActivityCursor::advance(&mut cursor, at);
+                }
+            }
+            Some(event::SESSION_CREATED | event::SESSION_UPDATED | event::SESSION_STOPPED) => {
+                let at = event.get("session").and_then(ActivityCursor::of_session);
+                snapshot.update_from_event_value(&event);
+                if ActivityCursor::is_older(at.as_ref(), cursor.as_ref()) {
+                    // The lifecycle and the rest of the session apply; the
+                    // activity it carries is older than the one shown.
+                    snapshot.keep_activity_of(&before);
+                } else {
+                    ActivityCursor::advance(&mut cursor, at);
+                }
+            }
             _ => snapshot.update_from_event_value(&event),
         }
         if snapshot != before && tx.send(snapshot.clone()).is_err() {
@@ -1701,31 +1726,84 @@ async fn run_status_updates(
     }
 }
 
-/// Applies a fresh `session.inspect` to `snapshot` and returns the typed
-/// session, the cursor later `agent_state` events are ordered against;
-/// `None` when the inspect failed or did not decode.
+/// Applies a fresh `session.inspect` to `snapshot` and returns its activity
+/// cursor, the position later activity updates are ordered against; `None`
+/// when the inspect failed or carried no cursor.
 async fn inspect_status(
     client: &mut Client,
     session_id: &str,
     snapshot: &mut AttachStatusSnapshot,
-) -> Option<SessionInfo> {
+) -> Option<ActivityCursor> {
     let request =
         request_with_params(method::SESSION_INSPECT, &SessionId(session_id.to_owned())).ok()?;
     let info = client.request(&request).await.ok()?;
     snapshot.update_from_session_value(&info);
-    protocol::tolerant::from_value(info).ok()
+    ActivityCursor::of_session(&info)
 }
 
-/// Whether an `agent_state` event is older than the inspected `seed`; an
-/// event the seed cannot order is applied.
-fn agent_state_is_stale(seed: Option<&SessionInfo>, event: &serde_json::Value) -> bool {
-    let Some(seed) = seed else {
-        return false;
-    };
-    protocol::tolerant::from_value::<protocol::AgentStateEvent>(event.clone())
-        .ok()
-        .and_then(|event| seed.agent_state_is_stale(&event))
-        .unwrap_or(false)
+/// Position of an activity value in the daemon's order: the activity epoch,
+/// the revision within it, and the runtime it belongs to. Two cursors are
+/// ordered only within one epoch and one runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivityCursor {
+    epoch: String,
+    revision: protocol::ActivityRevision,
+    runtime: Option<String>,
+}
+
+impl ActivityCursor {
+    fn from_parts(
+        epoch: Option<&serde_json::Value>,
+        revision: Option<&serde_json::Value>,
+        runtime: Option<&serde_json::Value>,
+    ) -> Option<Self> {
+        Some(Self {
+            epoch: epoch?.as_str()?.to_owned(),
+            revision: protocol::tolerant::from_value(revision?.clone()).ok()?,
+            runtime: runtime
+                .and_then(|runtime| runtime.get("worker_instance_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+
+    /// The cursor of an `agent_state` event.
+    fn of_agent_state(event: &serde_json::Value) -> Option<Self> {
+        Self::from_parts(
+            event.get("activity_epoch"),
+            event.get("revision"),
+            event.get("runtime"),
+        )
+    }
+
+    /// The cursor of a session value.
+    fn of_session(session: &serde_json::Value) -> Option<Self> {
+        Self::from_parts(
+            session.get("activity_epoch"),
+            session.get("activity_revision"),
+            session.get("runtime"),
+        )
+    }
+
+    /// Whether `at` is strictly older than `current`; an update either side
+    /// cannot order is not older.
+    fn is_older(at: Option<&Self>, current: Option<&Self>) -> bool {
+        match (at, current) {
+            (Some(at), Some(current)) => {
+                at.epoch == current.epoch
+                    && at.runtime == current.runtime
+                    && at.revision < current.revision
+            }
+            _ => false,
+        }
+    }
+
+    /// Moves `current` to `at` once an update at `at` was applied.
+    fn advance(current: &mut Option<Self>, at: Option<Self>) {
+        if at.is_some() {
+            *current = at;
+        }
+    }
 }
 
 impl StatusUpdates {
@@ -4632,8 +4710,10 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let task_active = Arc::clone(&active);
         let task = tokio::spawn(async move {
-            let mut connections = Vec::with_capacity(connection_count);
-            for _ in 0..connection_count {
+            // Every status task opens a subscription and an inspect connection.
+            let accepts = connection_count * 2;
+            let mut connections = Vec::with_capacity(accepts);
+            for _ in 0..accepts {
                 let (stream, _) = listener.accept().await.expect("accept status client");
                 let tx = controls_tx.clone();
                 let active = Arc::clone(&task_active);
@@ -4672,20 +4752,48 @@ mod tests {
         active: Arc<AtomicUsize>,
     ) {
         let mut stream = BufReader::new(stream);
-        let inspect = read_status_test_request(&mut stream).await;
-        write_status_test_response(
-            &mut stream,
-            &inspect,
-            json!({
-                "id": "s-42",
-                "name": "test",
-                "agent": "claude",
-                "state": "running",
-                "activity": "idle"
-            }),
-        )
-        .await;
-        let subscribe = read_status_test_request(&mut stream).await;
+        // A status task shut down right after it connected sends nothing.
+        let mut first_line = String::new();
+        if stream.read_line(&mut first_line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let first: Request = serde_json::from_str(&first_line).expect("decode status request");
+        if first.method() == method::SESSION_INSPECT {
+            // The inspect connection answers until the status task closes it;
+            // a task shut down mid-request closes it before the answer.
+            let mut request = first;
+            loop {
+                let line = serde_json::to_string(
+                    &Response::ok(
+                        request.version_range().maximum(),
+                        request.id().to_owned(),
+                        json!({
+                            "id": "s-42",
+                            "name": "test",
+                            "agent": "claude",
+                            "state": "running",
+                            "activity": "idle"
+                        }),
+                    )
+                    .expect("valid status response"),
+                )
+                .expect("serialize status response");
+                if stream
+                    .get_mut()
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                request = serde_json::from_str(&line).expect("decode status request");
+            }
+        }
+        let subscribe = first;
         write_status_test_response(&mut stream, &subscribe, json!({"subscribed": true})).await;
 
         let (release_event, release_rx) = oneshot::channel();

@@ -1179,9 +1179,10 @@ since no more session output follows (its leading `ESC` ends an open escape
 sequence, a UTF-8 character left open stays broken). While the attach menu is
 open the session output is held back for the menu, and records are written
 ahead of it. Records are written only when the client's stdout is a terminal.
-The client subscribes before it inspects the session, drops buffered
-`agent_state` events the inspect already covers, and re-inspects when the
-daemon reports the subscription lagged. The emission can be turned
+The client subscribes before it inspects the session, ignores the activity of
+an `agent_state` or `session_*` event older than the newest activity it has
+applied (same activity epoch and runtime, lower revision), and re-inspects when
+the daemon reports the subscription lagged. The emission can be turned
 off with `attach_program_status=false` in `attach.conf` (default
 on; the records are invisible to a terminal that does not implement the
 protocol).

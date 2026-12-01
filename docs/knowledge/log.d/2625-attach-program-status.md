@@ -27,8 +27,9 @@
   outside the worker identifier grammar is left out of the record. The state source is the
   control-plane subscription the client already holds (`agent_state`,
   `subagent_state`, `session_*` events) plus a `session.inspect` snapshot
-  taken after the subscription is up (events the snapshot already covers are
-  dropped; a lagged subscription re-inspects) — the client never reads the
+  taken after the subscription is up (the activity of an `agent_state` or
+  `session_*` event older than the newest applied one is ignored; a lagged
+  subscription re-inspects) — the client never reads the
   screen. The worker does not strip OSC 7501 reports the agent itself prints:
   they pass through to the outer terminal next to the attach client's
   records.
