@@ -11,7 +11,8 @@ outage on stderr and reconnects inside the existing reconnect budget; a stream
 the path resets reconnects the same way, while a reset of the local
 unix-socket attach stays the fatal error it was. A reattach that delivered
 output starts a fresh reconnect window and attempt count (at most eight such
-resets may follow each other, and a stream that outlived the liveness timeout
-clears that count), so a later outage in the same attach is retried on its own
-budget. The local unix-socket attach is unchanged.
+resets may follow each other, and a stream that outlived the liveness timeout,
+or the reconnect window when the detection is off, clears that count), so a
+later outage in the same attach is retried on its own budget. The local
+unix-socket attach is unchanged.
 ([#2539](https://github.com/zajca/pohunek/issues/2539))

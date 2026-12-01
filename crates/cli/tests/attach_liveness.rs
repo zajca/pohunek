@@ -15,7 +15,7 @@
 //!   keepalive and reconnected (row 3, in a network namespace);
 //! - a path that delivers the repaint and dies at once reconnects at most
 //!   eight times in a row, and a stream that outlived the recovery bound
-//!   clears that cap (row 20);
+//!   clears that cap (rows 20 and 22);
 //! - a reset of the local Unix socket ends the attach with the I/O error it
 //!   always reported, because the classification covers the overlay transport
 //!   only (row 21, no `--host`).
@@ -86,7 +86,10 @@ const RECONNECT_WINDOW_SECONDS: &str = "60";
 const RECONNECT_INTERVAL_SECONDS: &str = "0.05";
 
 /// How long a [`StreamStep::Hold`] stream stays open before it resets.
-const HOLD_STREAM_MILLIS: u64 = 700;
+///
+/// Longer than the liveness timeout of every scenario, so the stream outlived
+/// the recovery bound with a second to spare.
+const HOLD_STREAM_MILLIS: u64 = 4000;
 
 /// Liveness interval of every scenario: short, so the kernel keepalive fires
 /// within a test run.
@@ -850,8 +853,7 @@ fn a_long_lived_stream_clears_the_consecutive_reset_cap() {
     // so on the old lifetime-wide counter the outage after them ended the
     // attach. A stream that outlives the recovery bound proves the path
     // forwards traffic again and clears the count, so the attach reconnects
-    // after it and only the stopped session ends it. The detection is off, so
-    // the reconnect window is the recovery bound.
+    // after it and only the stopped session ends it.
     static PLAN: [StreamStep; 12] = [
         StreamStep::Flap,
         StreamStep::Flap,
@@ -868,14 +870,19 @@ fn a_long_lived_stream_clears_the_consecutive_reset_cap() {
     ];
     let scene = Scene::new(
         Behaviour::Scripted { steps: &PLAN },
-        // The window is the recovery bound below, so a Hold stream outlives it.
+        // The detection is on, so the liveness timeout is the recovery bound and
+        // a Hold stream outlives it by a second. Every budget keeps the wide
+        // window of the other scenarios: a flap, its backoff and its probe run
+        // on whatever the host gives them, and nothing here may depend on that.
         // Two attempts per outage: nine flaps then leave one attempt of the
         // spent budget, which a cleared cap has to grant again.
-        "attach_reconnect_seconds = 0.5\n\
-         attach_reconnect_interval_seconds = 0.05\n\
-         attach_reconnect_max_attempts = 2\n\
-         attach_liveness_interval_seconds = 0\n\
-         attach_liveness_timeout_seconds = 0\n",
+        &format!(
+            "attach_reconnect_seconds = {RECONNECT_WINDOW_SECONDS}\n\
+             attach_reconnect_interval_seconds = {RECONNECT_INTERVAL_SECONDS}\n\
+             attach_reconnect_max_attempts = 2\n\
+             attach_liveness_interval_seconds = {LIVENESS_INTERVAL_SECONDS}\n\
+             attach_liveness_timeout_seconds = {LIVENESS_TIMEOUT_SECONDS}\n"
+        ),
         None,
     );
     let mut cli = Cli::start(&scene);

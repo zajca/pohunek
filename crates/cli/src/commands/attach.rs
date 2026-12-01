@@ -1017,13 +1017,11 @@ async fn run_attach_loop(
         // Whether the next attach presents a resume point: a resumed reconnect
         // keeps the terminal (screen and modes) and prints no retry line.
         let resuming = framed_resume.resume_point().is_some();
-        // Whether this stream forwards session bytes to the terminal. A stream
-        // that does proves the path works again, which gives the next outage its
-        // own reconnect window and attempt count (#2539). The attempt sets it as
-        // soon as the stream delivers a byte.
-        let mut stream_delivered = false;
-        // Start of the attempt, for the recovery bound below.
-        let attempt_started = Instant::now();
+        // When this stream first forwarded session bytes to the terminal. A
+        // stream that does proves the path works again, which gives the next
+        // outage its own reconnect window and attempt count (#2539), and its
+        // lifetime from that byte bounds the consecutive-reset cap.
+        let mut first_output_at: Option<Instant> = None;
         // `run_attach_once` maps every raw stream outcome to
         // `AttachStreamEnd`, and every other request runs on the menu or
         // subscription connections, which never return here. Request errors
@@ -1044,7 +1042,7 @@ async fn run_attach_loop(
             &mut shadow_compositor,
             &mut program_status,
             cleanup_owed,
-            &mut stream_delivered,
+            &mut first_output_at,
         )
         .await
         {
@@ -1089,7 +1087,7 @@ async fn run_attach_loop(
                 );
             }
         }
-        if stream_delivered {
+        if let Some(delivered_at) = first_output_at {
             // The reattached stream carried session output, so the outage is
             // over. A stream that outlived the recovery bound also clears the
             // cap, because it forwarded traffic instead of dying at once: the
@@ -1097,7 +1095,7 @@ async fn run_attach_loop(
             // spends one of the consecutive resets only, so a path that
             // delivers the daemon's repaint and dies at once stays finite.
             reset_reconnect_budget(
-                attempt_started.elapsed(),
+                delivered_at.elapsed(),
                 &attach_config,
                 &mut budget_resets,
                 &mut reconnect,
@@ -1303,7 +1301,7 @@ async fn run_attach_once(
     shadow_compositor: &mut Option<Compositor>,
     program_status: &mut ProgramStatus,
     cleanup_owed: &mut bool,
-    stream_delivered: &mut bool,
+    first_output_at: &mut Option<Instant>,
 ) -> Result<AttachStreamEnd, CliError> {
     let initial_dimensions = current_terminal_dimensions();
     let resume_point = framed_resume.resume_point();
@@ -1359,7 +1357,7 @@ async fn run_attach_once(
                 framed,
                 resumed,
                 cleanup_owed,
-                stream_delivered,
+                first_output_at,
                 AttachStreamTransport::Local,
             ))
             .await
@@ -1379,7 +1377,7 @@ async fn run_attach_once(
                 framed,
                 resumed,
                 cleanup_owed,
-                stream_delivered,
+                first_output_at,
                 AttachStreamTransport::Remote,
             ))
             .await
@@ -1490,7 +1488,7 @@ async fn attach_over_stream<S>(
     framed: bool,
     resumed: bool,
     cleanup_owed: &mut bool,
-    stream_delivered: &mut bool,
+    first_output_at: &mut Option<Instant>,
     transport: AttachStreamTransport,
 ) -> Result<AttachStreamEnd, CliError>
 where
@@ -1555,7 +1553,7 @@ where
         framed,
         resumed,
         cleanup_owed,
-        stream_delivered,
+        first_output_at,
     )
     .await
 }
@@ -3254,7 +3252,7 @@ async fn forward_attached_stream<S, I, O>(
     framed: bool,
     resumed: bool,
     cleanup_owed: &mut bool,
-    stream_delivered: &mut bool,
+    first_output_at: &mut Option<Instant>,
 ) -> Result<AttachStreamEnd, CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -3362,8 +3360,8 @@ where
                             None => return Err(CliError::Io(error)),
                         },
                     };
-                    if read > 0 {
-                        *stream_delivered = true;
+                    if read > 0 && first_output_at.is_none() {
+                        *first_output_at = Some(Instant::now());
                     }
                     if read == 0 && stream_input.shut_down {
                         // The raw stream cannot carry a typed failure, so the
@@ -4749,7 +4747,7 @@ mod tests {
                 false,
                 false,
                 &mut false,
-                &mut false,
+                &mut None,
             )),
         )
         .await;
@@ -4922,7 +4920,7 @@ mod tests {
         let mut test_resume = FramedResume::default();
         let mut test_shadow = None;
         let mut test_cleanup = false;
-        let mut test_delivered = false;
+        let mut test_delivered: Option<Instant> = None;
         let mut test_program_status = ProgramStatus::new(false);
         let mut attach = Box::pin(forward_attached_stream(
             AttachIo {
@@ -5684,6 +5682,114 @@ mod tests {
         );
         // With it off there is no timeout to measure against.
         assert_eq!(liveness(0, 0).recovery_bound(window), window);
+    }
+
+    #[test]
+    fn reset_reconnect_budget_caps_consecutive_short_streams() {
+        let config = AttachConfig {
+            reconnect: AttachReconnectConfig {
+                window: Duration::from_secs(60),
+                interval: Duration::from_millis(50),
+                max_attempts: 1,
+            },
+            liveness: AttachLivenessConfig {
+                interval: Duration::from_secs(1),
+                timeout: Duration::from_secs(3),
+            },
+            program_status: false,
+        };
+        let mut budget_resets = 0;
+        let mut reconnect = AttachReconnectBudget::default();
+
+        // Short-lived streams spend one reset each, and every one of them starts
+        // a fresh budget, so the attempt cap never sees the spent attempt.
+        for spent in 1..=MAX_RECONNECT_BUDGET_RESETS {
+            reset_reconnect_budget(
+                Duration::from_millis(10),
+                &config,
+                &mut budget_resets,
+                &mut reconnect,
+            );
+            assert_eq!(budget_resets, spent);
+            assert!(matches!(
+                reconnect.next(&config.reconnect, time::Instant::now()),
+                AttachReconnectPermit::Retry { attempt: 1, .. }
+            ));
+        }
+
+        // A further short-lived stream leaves the count alone: the budget it was
+        // handed stays spent, which is what ends a repaint-then-die path.
+        let mut spent = AttachReconnectBudget::default();
+        assert!(matches!(
+            spent.next(&config.reconnect, time::Instant::now()),
+            AttachReconnectPermit::Retry { attempt: 1, .. }
+        ));
+        let mut reconnect = spent;
+        reset_reconnect_budget(
+            Duration::from_millis(10),
+            &config,
+            &mut budget_resets,
+            &mut reconnect,
+        );
+        assert_eq!(budget_resets, MAX_RECONNECT_BUDGET_RESETS);
+        assert!(matches!(
+            reconnect.next(&config.reconnect, time::Instant::now()),
+            AttachReconnectPermit::AttemptsExhausted
+        ));
+    }
+
+    #[test]
+    fn reset_reconnect_budget_clears_the_cap_after_a_long_stream() {
+        let config = AttachConfig {
+            reconnect: AttachReconnectConfig {
+                window: Duration::from_secs(60),
+                interval: Duration::from_millis(50),
+                max_attempts: 1,
+            },
+            liveness: AttachLivenessConfig {
+                interval: Duration::from_secs(1),
+                timeout: Duration::from_secs(3),
+            },
+            program_status: false,
+        };
+        let mut budget_resets = 0;
+        let mut reconnect = AttachReconnectBudget::default();
+        for _ in 0..MAX_RECONNECT_BUDGET_RESETS {
+            reset_reconnect_budget(
+                Duration::from_millis(10),
+                &config,
+                &mut budget_resets,
+                &mut reconnect,
+            );
+        }
+        assert_eq!(budget_resets, MAX_RECONNECT_BUDGET_RESETS);
+
+        // A stream that outlived the recovery bound clears the count, and the
+        // attempt it spends starts a budget that grants again.
+        reset_reconnect_budget(
+            Duration::from_secs(3),
+            &config,
+            &mut budget_resets,
+            &mut reconnect,
+        );
+        assert_eq!(budget_resets, 1);
+        assert!(matches!(
+            reconnect.next(&config.reconnect, time::Instant::now()),
+            AttachReconnectPermit::Retry { attempt: 1, .. }
+        ));
+
+        // One millisecond short of the bound is still a short-lived stream.
+        assert_eq!(
+            config.liveness.recovery_bound(config.reconnect.window),
+            Duration::from_secs(3)
+        );
+        reset_reconnect_budget(
+            Duration::from_millis(2_999),
+            &config,
+            &mut budget_resets,
+            &mut reconnect,
+        );
+        assert_eq!(budget_resets, 2);
     }
 
     #[test]
