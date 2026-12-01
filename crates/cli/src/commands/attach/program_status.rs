@@ -385,9 +385,9 @@ impl OutputParser {
             Self::Escape => match byte {
                 b'[' => Self::Csi,
                 b']' | b'P' | b'X' | b'^' | b'_' => Self::String,
-                ESC => Self::Escape,
                 0x20..=0x2f => Self::EscapeIntermediate,
-                // A control byte inside a sequence is executed in place.
+                // A control byte inside a sequence is executed in place; a
+                // second ESC starts the sequence over.
                 0x00..=0x1f => Self::Escape,
                 _ => Self::Ground,
             },
