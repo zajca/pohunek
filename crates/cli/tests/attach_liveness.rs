@@ -18,10 +18,12 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -90,6 +92,9 @@ const DRAINED_LINE: &[u8] = b"paste-drained\n";
 const NARROW_RECEIVE_BUFFER_BYTES: i32 = 2048;
 
 /// Environment variable that marks the inner run of a network-namespace row.
+///
+/// It is set on the inner command line itself, so it reaches the child even
+/// through `sudo`, which resets the environment by default.
 #[cfg(target_os = "linux")]
 const NETNS_ENV: &str = "POHUNEK_TEST_ATTACH_LIVENESS_NETNS";
 
@@ -106,6 +111,13 @@ enum Behaviour {
     /// Writes [`LINE`], then holds the connection open and silent. The session
     /// reports `stopped` once the second stream opened.
     Silent,
+    /// Writes [`LINE`], then resets the connection for every stream it serves.
+    /// The session reports `running` forever, so an attach that reset its
+    /// budget on every delivered stream could reconnect without end.
+    ResetForever,
+    /// Writes [`LINE`], then closes once the client has written bytes this end
+    /// never reads, which a Unix socket reports to the reader as a reset.
+    ResetUnread,
     /// Writes nothing, reads none of the client's input and keeps the
     /// connection open. Once the scenario opens the drain gate the stream reads
     /// the input to its end, reports how many bytes it took and closes; the
@@ -117,8 +129,8 @@ impl Behaviour {
     /// The state the fixture reports once `opened` raw streams were served.
     fn state_after(self, opened: u32) -> &'static str {
         match self {
-            Self::ResetAfterOutput | Self::Silent => {
-                if opened >= 2 {
+            Self::ResetAfterOutput | Self::Silent | Self::ResetForever => {
+                if opened >= 2 && self != Self::ResetForever {
                     "stopped"
                 } else {
                     "running"
@@ -131,7 +143,7 @@ impl Behaviour {
                     "running"
                 }
             }
-            Self::HoldInput => {
+            Self::HoldInput | Self::ResetUnread => {
                 if opened >= 1 {
                     "stopped"
                 } else {
@@ -156,8 +168,32 @@ struct FixtureContext {
 
 /// The fixture daemon: control requests and raw attach streams on one port.
 struct Fixture {
+    /// Loopback port of the remote fixture, `0` when it serves a Unix socket.
     port: u16,
     context: FixtureContext,
+}
+
+/// A stream the fixture serves, on either transport the attach client uses.
+trait FixtureStream: Read + Write + AsFd + Send + 'static {
+    /// Makes the close of this stream abrupt for the reader.
+    ///
+    /// An overlay TCP peer resets the connection instead of closing it, as a
+    /// resumed half-open connection answers. A local Unix socket needs no
+    /// option: the kernel reports `ECONNRESET` to a reader whose bytes the
+    /// closer never read.
+    fn close_abruptly(&self);
+}
+
+impl FixtureStream for TcpStream {
+    fn close_abruptly(&self) {
+        socket2::SockRef::from(self)
+            .set_linger(Some(Duration::ZERO))
+            .expect("set the linger time");
+    }
+}
+
+impl FixtureStream for UnixStream {
+    fn close_abruptly(&self) {}
 }
 
 impl Fixture {
@@ -172,13 +208,7 @@ impl Fixture {
                 .set_recv_buffer_size(usize::try_from(bytes).expect("positive size"))
                 .expect("shrink the fixture receive buffer");
         }
-        let context = FixtureContext {
-            behaviour,
-            streams: Arc::new(AtomicU32::new(0)),
-            queued: Arc::new(Mutex::new(None)),
-            drained: Arc::new(Mutex::new(None)),
-            drain_gate: Arc::new((Mutex::new(false), Condvar::new())),
-        };
+        let context = FixtureContext::new(behaviour);
         let shared = context.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -190,6 +220,23 @@ impl Fixture {
             }
         });
         Self { port, context }
+    }
+
+    /// Serves `behaviour` on the local daemon socket at `socket`.
+    fn start_local(socket: &Path, behaviour: Behaviour) -> Self {
+        let listener = UnixListener::bind(socket).expect("bind the fixture daemon socket");
+        let context = FixtureContext::new(behaviour);
+        let shared = context.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    return;
+                };
+                let context = shared.clone();
+                thread::spawn(move || serve_connection(stream, &context));
+            }
+        });
+        Self { port: 0, context }
     }
 
     fn streams(&self) -> u32 {
@@ -212,6 +259,18 @@ impl Fixture {
     }
 }
 
+impl FixtureContext {
+    fn new(behaviour: Behaviour) -> Self {
+        Self {
+            behaviour,
+            streams: Arc::new(AtomicU32::new(0)),
+            queued: Arc::new(Mutex::new(None)),
+            drained: Arc::new(Mutex::new(None)),
+            drain_gate: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+}
+
 /// A hermetic home, the fake overlay and the fixture daemon.
 struct Scene {
     env: TestEnv,
@@ -219,6 +278,9 @@ struct Scene {
     library: PathBuf,
     capture: PathBuf,
     port: u16,
+    /// Whether the fixture serves the local Unix socket instead of the overlay
+    /// transport.
+    local: bool,
     fixture: Fixture,
 }
 
@@ -255,6 +317,41 @@ impl Scene {
             library,
             capture,
             port: fixture.port,
+            local: false,
+            fixture,
+        }
+    }
+
+    /// Builds the scene with the fixture serving the local daemon socket.
+    ///
+    /// The client attaches as it does on the host it runs on: no overlay peer,
+    /// no `--host`, and the stream is the local Unix socket.
+    fn local(behaviour: Behaviour, attach_conf: &str) -> Self {
+        let env = TestEnv::new().expect("create the hermetic test environment");
+        let root = env.root().to_path_buf();
+        for directory in ["run/pohunek", "state/pohunek", "home"] {
+            fs::create_dir_all(root.join(directory)).expect("create the test directory");
+        }
+        for directory in ["run/pohunek", "state/pohunek"] {
+            fs::set_permissions(
+                root.join(directory),
+                fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+            )
+            .expect("make the directory owner-private");
+        }
+        let config_dir = env.config_home().join("pohunek");
+        fs::create_dir_all(&config_dir).expect("create the config directory");
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(CONFIG_DIR_MODE))
+            .expect("make the config directory owner-private");
+        fs::write(config_dir.join("attach.conf"), attach_conf).expect("write attach.conf");
+        let fixture = Fixture::start_local(&root.join("run/pohunek/daemon.sock"), behaviour);
+        Self {
+            env,
+            path: std::env::var_os("PATH").unwrap_or_default(),
+            library: PathBuf::new(),
+            capture: PathBuf::new(),
+            port: fixture.port,
+            local: true,
             fixture,
         }
     }
@@ -272,12 +369,17 @@ impl Scene {
 
     fn command(&self) -> std::process::Command {
         let mut command = self.env.command(pohunek_test_support::bin_exe("pohunek"));
+        command.env("PATH", &self.path);
+        if self.local {
+            command.args(["attach", SESSION_ID]);
+        } else {
+            command
+                .env("LD_PRELOAD", &self.library)
+                .env("POHUNEK_TEST_CONNECT_CAPTURE", &self.capture)
+                .env("POHUNEK_TEST_CONNECT_REDIRECT_PORT", self.port.to_string())
+                .args(["--host", PEER_NAME, "attach", SESSION_ID]);
+        }
         command
-            .env("PATH", &self.path)
-            .env("LD_PRELOAD", &self.library)
-            .env("POHUNEK_TEST_CONNECT_CAPTURE", &self.capture)
-            .env("POHUNEK_TEST_CONNECT_REDIRECT_PORT", self.port.to_string())
-            .args(["--host", PEER_NAME, "attach", SESSION_ID])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -400,7 +502,7 @@ fn served_session_state(behaviour: Behaviour, opened: u32) -> Value {
 }
 
 /// Serves one accepted connection: the raw attach stream, or control requests.
-fn serve_connection(stream: TcpStream, context: &FixtureContext) {
+fn serve_connection<S: FixtureStream>(stream: S, context: &FixtureContext) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
@@ -443,16 +545,27 @@ fn serve_connection(stream: TcpStream, context: &FixtureContext) {
 }
 
 /// Serves one raw attach stream the way the scene's behaviour says.
-fn serve_attach_stream(reader: BufReader<TcpStream>, context: &FixtureContext) {
+fn serve_attach_stream<S: FixtureStream>(reader: BufReader<S>, context: &FixtureContext) {
     let mut stream = reader.into_inner();
     match context.behaviour {
-        Behaviour::ResetAfterOutput => {
+        Behaviour::ResetAfterOutput | Behaviour::ResetForever => {
             write_line(&mut stream);
             // A reset, not a FIN: the client's pending read fails with
             // `ECONNRESET`, as it does after a resumed half-open connection.
-            socket2::SockRef::from(&stream)
-                .set_linger(Some(Duration::ZERO))
-                .expect("set the linger time");
+            stream.close_abruptly();
+        }
+        Behaviour::ResetUnread => {
+            write_line(&mut stream);
+            // Waits until this end holds input it never reads, then closes:
+            // the reader's next read fails with `ECONNRESET` on a Unix socket.
+            poll_until("the client's input to reach the never-reading peer", || {
+                let queued = usize::try_from(
+                    rustix::io::ioctl_fionread(&stream).expect("count the queued bytes"),
+                )
+                .expect("queued byte count");
+                (queued > 0).then_some(())
+            });
+            stream.close_abruptly();
         }
         Behaviour::CloseEachStream { .. } => write_line(&mut stream),
         Behaviour::Silent => {
@@ -495,7 +608,7 @@ fn serve_attach_stream(reader: BufReader<TcpStream>, context: &FixtureContext) {
     }
 }
 
-fn write_line(stream: &mut TcpStream) {
+fn write_line(stream: &mut impl Write) {
     stream
         .write_all(LINE)
         .expect("write the fixture line to the stream");
@@ -617,6 +730,103 @@ fn attach_liveness_config_is_validated_and_zero_disables_it() {
         0,
         "an invalid liveness pair never attaches: {errors:?}"
     );
+
+    // A fractional value would be truncated to whole seconds before it reaches
+    // the kernel, where a zero idle time is refused: the attach refuses the
+    // file instead.
+    let fractional = Scene::new(
+        Behaviour::CloseEachStream { streams: 1 },
+        "attach_liveness_interval_seconds = 0.5\n\
+         attach_liveness_timeout_seconds = 30\n",
+        None,
+    );
+    let mut cli = Cli::start(&fractional);
+    let (success, errors) = cli.wait();
+    assert!(
+        !success,
+        "a fractional liveness interval ends the attach with an error: {errors:?}"
+    );
+    assert!(
+        errors.contains("must be a whole number of seconds"),
+        "the refusal names the rule: {errors:?}"
+    );
+    assert_eq!(
+        fractional.fixture.streams(),
+        0,
+        "a fractional liveness interval never attaches: {errors:?}"
+    );
+}
+
+#[test]
+fn a_stream_that_delivers_output_and_dies_never_reconnects_forever() {
+    // The daemon answers every reattach with a repaint, so a path that
+    // delivers it and dies at once would reset the budget on every stream and
+    // never reach the attempt cap. The reset cap keeps the attach finite.
+    let scene = Scene::new(
+        Behaviour::ResetForever,
+        &format!(
+            "attach_reconnect_seconds = {RECONNECT_WINDOW_SECONDS}\n\
+             attach_reconnect_interval_seconds = {RECONNECT_INTERVAL_SECONDS}\n\
+             attach_reconnect_max_attempts = 1\n\
+             attach_liveness_interval_seconds = {LIVENESS_INTERVAL_SECONDS}\n\
+             attach_liveness_timeout_seconds = {LIVENESS_TIMEOUT_SECONDS}\n"
+        ),
+        None,
+    );
+    let mut cli = Cli::start(&scene);
+    let (success, errors) = cli.wait();
+    assert!(
+        success,
+        "the attach ends instead of reconnecting without end: {errors:?}"
+    );
+    assert!(
+        errors.contains("giving up"),
+        "the attach reports the exhausted budget: {errors:?}"
+    );
+    // One stream for the first attach and one per fresh budget: the cap allows
+    // eight resets, and the ninth stream's outage finds the attempt spent.
+    assert_eq!(
+        scene.fixture.streams(),
+        9,
+        "the resets of the budget are capped: {errors:?}"
+    );
+}
+
+#[test]
+fn a_local_reset_ends_the_attach_instead_of_reconnecting() {
+    // Row 15: the local Unix socket has no keepalive and no liveness loss. A
+    // reset there is the failure of the daemon it talks to, so the attach
+    // reports the I/O error and ends as it always did.
+    let scene = Scene::local(Behaviour::ResetUnread, &Scene::liveness_conf());
+    let mut cli = Cli::start(&scene);
+    wait_for_output(
+        "the attach client to show the first stream's output",
+        &cli.stdout,
+        "attach-liveness-line",
+    );
+    // Typing gives the stream bytes it holds unread; the fixture's close then
+    // reaches the client as `ECONNRESET`.
+    let mut stdin = cli.take_stdin();
+    stdin.write_all(b"x").expect("type into the attach");
+    let (success, errors) = cli.wait();
+    assert!(
+        !success,
+        "a reset local stream ends the attach with an error: {errors:?}"
+    );
+    assert!(
+        errors.contains("Connection reset by peer"),
+        "the attach reports the reset it received: {errors:?}"
+    );
+    assert!(
+        !errors.contains("was reset"),
+        "the local stream is not classified as a lost path: {errors:?}"
+    );
+    assert_eq!(
+        scene.fixture.streams(),
+        1,
+        "the local attach never reconnected: {errors:?}"
+    );
+    drop(stdin);
 }
 
 #[cfg(target_os = "linux")]
@@ -745,12 +955,6 @@ fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
 }
 
 /// Runs this test binary's `leaf` scenario in a private network namespace.
-///
-/// The kernel rows need packet-level drop, which a userspace proxy cannot
-/// produce: its own kernel keeps acknowledging. The namespace is entered
-/// through unprivileged user namespaces when the host allows them and through
-/// `sudo -n` otherwise (the policy `scripts/release-workflow/probe-isolation`
-/// uses). A host with neither fails loudly instead of skipping the row.
 #[cfg(target_os = "linux")]
 fn run_in_network_namespace(module: &str, leaf: &str) {
     use std::process::Command as _Command;
@@ -780,12 +984,21 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
         command.args(["-n", "unshare", "-n"]);
         command
     };
+    // Both branches hand the environment over through `env`, because `sudo`
+    // resets it by default: the marker and the temporary directory the inner
+    // run creates its fixtures in must not depend on inheritance.
+    command.arg("env");
+    command.arg(format!("{NETNS_ENV}=1"));
+    if let Some(tmp) = std::env::var_os("TMPDIR") {
+        let mut pair = OsString::from("TMPDIR=");
+        pair.push(&tmp);
+        command.arg(pair);
+    }
     let output = command
         .arg(&exe)
         .arg(&exact)
         .arg(&filter)
         .args(["--nocapture", "--test-threads=1"])
-        .env(NETNS_ENV, "1")
         .env("PATH", path)
         .output()
         .expect("start the network-namespace scenario");
@@ -797,7 +1010,7 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
     );
 }
 
-/// Brings loopback up inside the fresh network namespace.
+/// Whether this process already runs in a network namespace of its own.
 #[cfg(target_os = "linux")]
 fn set_loopback_up() {
     use std::process::Command as _Command;
