@@ -1303,16 +1303,22 @@ default):
 - `attach_program_status` turns the OSC 7501 program-status emission off when
   set to `false` (default `true`).
 - `attach_liveness_interval_seconds` is the silence before the keepalive probes
-  of a remote attach stream and the delay between them (default 10).
+  of a remote attach stream and the delay between them (default 10; a whole
+  number of seconds, at most 32767).
 - `attach_liveness_timeout_seconds` is the time within which a remote peer has
   to answer before the attach stream fails and the attach reconnects (default
-  30; at least twice the interval, and `0` turns the detection off).
+  30; at least twice the interval, a whole number of seconds of at most 32767,
+  at most 127 keepalive probes, and `0` turns the detection off).
 
 The liveness bounds cover the overlay (TCP) transport only: the local
-unix-socket attach has no kernel keepalive and behaves as before. The kernel
-sends no keepalive probe while the client holds typed input the daemon has not
+unix-socket attach has no kernel keepalive, and a reset or a broken pipe there
+ends the attach with the I/O error it always reported. The kernel sends no
+keepalive probe while the client holds typed input the daemon has not
 acknowledged, so a stall in that state is reported only when the kernel gives
-up retransmitting, not at the liveness timeout.
+up retransmitting, not at the liveness timeout. A reattach that delivered
+output starts a fresh reconnect window and attempt count; one attach takes at
+most eight such resets, so a path that delivers the repaint and dies at once
+still ends at `giving up`.
 
 The replacement daemon reconciles with the existing per-session worker, so
 Codex, Claude, Hermes, and plain shell sessions retain the same PTY, child PID,

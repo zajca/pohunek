@@ -7,18 +7,25 @@
   a close fails the socket after about the timeout. Two new `attach.conf` keys
   carry the bounds (defaults 10 s and 30 s; the file is the one the reconnect
   settings already live in, and `pohunek setup config` installs them commented
-  at their defaults). The timeout must be at least twice the interval, and `0`
-  turns the detection off.
+  at their defaults). The timeout must be at least twice the interval, both are
+  whole seconds of at most 32767, the pair may not ask for more than 127
+  keepalive probes, and `0` turns the detection off.
 - A transport failure of the attach stream now reconnects instead of ending the
   attach with an I/O error: a timeout prints
   `[pohunek] attach connection for session <id> stopped responding; reconnecting`
   on stderr, a reset or an unreachable route prints
   `[pohunek] attach connection for session <id> was reset; reconnecting`. The
   reconnect uses the existing window, interval and attempt cap, and it skips
-  the detach query, which would travel the same dead path.
+  the detach query, which would travel the same dead path. The classification
+  is scoped to the overlay transport's stream read and write errors: a framing
+  or stdout failure, and a reset or a broken pipe of the local Unix socket,
+  stay the fatal errors they were.
 - A reattach that delivered session output starts a fresh reconnect window and
   attempt count, so a second outage later in the same attach is retried on its
-  own budget instead of ending at the leftover count of the first one.
+  own budget instead of ending at the leftover count of the first one. One
+  attach takes at most eight such resets: the daemon answers every reattach
+  with a repaint, so a path that delivers the repaint and dies at once would
+  otherwise reset the budget forever.
 - The client deliberately sets no Linux `TCP_USER_TIMEOUT`: it also aborts a
   peer that only advertises a zero window, which a program that does not read
   its input produces, so it would tear down a live session. The bound covers an
@@ -29,7 +36,11 @@
   over the overlay transport against a loopback fixture daemon. One scenario
   resets the stream instead of closing it and expects a reconnect, one gives a
   reattached stream a fresh budget under a one-attempt cap and expects both
-  outages retried, one validates the keys and the `0` off switch, one keeps a
-  receive window closed past the timeout and expects no teardown, and one runs
-  in a network namespace with a packet drop on loopback and expects the kernel
-  keepalive to report the loss and the attach to reattach.
+  outages retried, one delivers the repaint and resets every stream and expects
+  the attach to end at `giving up` instead of reconnecting forever, one runs a
+  local Unix-socket attach whose stream resets and expects the plain I/O error
+  without a reconnect, one validates the keys (the pair, the whole-second rule
+  and the `0` off switch), one keeps a receive window closed past the timeout
+  and expects no teardown, and one runs in a network namespace with a packet
+  drop on loopback and expects the kernel keepalive to report the loss and the
+  attach to reattach.

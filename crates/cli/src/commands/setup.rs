@@ -44,8 +44,9 @@ pub(crate) const ATTACH_CONF: &str = "# pohunek attach configuration.
 # peer that stops answering without closing the connection (a suspended
 # laptop, a lost overlay path) fails the connection after the timeout and the
 # attach reconnects instead of hanging in a read. The interval is also the
-# silence before the first probe; the timeout must be at least twice the
-# interval, and 0 turns the detection off. The local (unix-socket) attach is
+# silence before the first probe; both are whole seconds, the timeout must be
+# at least twice the interval and the pair may not ask for more than 127
+# probes, and 0 turns the detection off. The local (unix-socket) attach is
 # not affected.
 #attach_liveness_interval_seconds=10
 #attach_liveness_timeout_seconds=30
