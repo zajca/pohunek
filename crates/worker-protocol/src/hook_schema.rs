@@ -419,7 +419,11 @@ impl HookSchema {
 /// Provider ids whose hooks may report identity inside any session that has
 /// an identity schema: the session's own runtime and the agents a session can
 /// host in the foreground.
-const HOOKED_PROVIDERS: &[&str] = &["shell", "codex", "claude", "hermes", "muse", "cline", "pi"];
+///
+/// A schema that admits a different set declares its own list. Widening this
+/// one widens every schema that reads it, so a schema added for one runtime
+/// takes its own lists instead of adding the runtime here.
+const HOOKED_PROVIDERS: &[&str] = &["shell", "codex", "claude", "hermes", "muse", "cline"];
 
 /// Provider ids whose hooks report provider-managed subagents.
 const SUBAGENT_PROVIDERS: &[&str] = &["codex", "claude", "muse", "cline"];
@@ -440,7 +444,23 @@ const STOP_REQUIRES_START_PROVIDERS: &[&str] = &["claude", "muse"];
 const TURN_STOP_PROVIDERS: &[&str] = &["codex"];
 
 /// Provider ids whose hooks report prompt acceptance.
-const PROMPT_PROVIDERS: &[&str] = &["claude", "pi"];
+const PROMPT_PROVIDERS: &[&str] = &["claude"];
+
+/// Provider ids the identity-and-prompt schema admits as a nested active
+/// identity: the agents a `pi` session may host in the foreground.
+///
+/// It repeats [`HOOKED_PROVIDERS`] on purpose. A schema owns the list it
+/// admits, so a later change for one schema cannot silently widen another.
+const IDENTITY_PROMPT_NESTED_PROVIDERS: &[&str] =
+    &["shell", "codex", "claude", "hermes", "muse", "cline"];
+
+/// Provider ids the identity-and-prompt schema admits for prompt acceptance.
+///
+/// Only the session's own launch runtime may report acceptance, and this
+/// schema serves `pi`, so the list names `pi` alone. The runtime never needs a
+/// nested-identity entry: a schema always admits the provider the session was
+/// launched as.
+const IDENTITY_PROMPT_PROMPT_PROVIDERS: &[&str] = &["pi"];
 
 /// Hook operations of a runtime that reports identity and notifications only.
 const IDENTITY_ACTIONS: &[HookAction] = &[
@@ -529,12 +549,17 @@ const IDENTITY_SUBAGENT_V1: HookSchema = HookSchema {
 /// names a handler it does not compile. A runtime definition may still name
 /// this schema without a handler (`[integration] hook_schema`), which is how a
 /// runtime reports hooks core runs for it.
+///
+/// Both provider lists are the schema's own
+/// ([`IDENTITY_PROMPT_NESTED_PROVIDERS`], [`IDENTITY_PROMPT_PROMPT_PROVIDERS`]).
+/// It shares none with `identity-v1` or `identity-subagent-v1`, because a shared
+/// list admits a provider to every schema that reads it.
 const IDENTITY_PROMPT_V1: HookSchema = HookSchema {
     id: "identity-prompt-v1",
     handlers: &[],
-    identity_providers: HOOKED_PROVIDERS,
+    identity_providers: IDENTITY_PROMPT_NESTED_PROVIDERS,
     subagent_providers: &[],
-    prompt_providers: PROMPT_PROVIDERS,
+    prompt_providers: IDENTITY_PROMPT_PROMPT_PROVIDERS,
     actions: IDENTITY_PROMPT_ACTIONS,
     reference_kinds: REFERENCE_KINDS,
     ancestry: AncestryMatcher::ManagedPtyDescendant,
@@ -591,7 +616,7 @@ pub fn is_known_hook_handler(handler: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        hook_schema, hook_schemas, is_known_hook_handler, AncestryMatcher, HookAction,
+        hook_schema, hook_schemas, is_known_hook_handler, AncestryMatcher, HookAction, HookSchema,
         LaunchProcess, PtyRelation, ReferenceKind, SubagentField, SubagentSequence,
     };
 
@@ -681,9 +706,77 @@ mod tests {
         assert!(schema.admits_prompt_provider("pi", Some("pi")));
         assert!(!schema.admits_prompt_provider("codex", Some("codex")));
         assert!(!schema.admits_prompt_provider("pi", Some("claude")));
+        // The runtime is admitted as the session's launch runtime, not through
+        // the nested list, which names the agents a `pi` session may host.
         assert!(schema.admits_identity_provider("pi", Some("pi")));
-        assert!(schema.admits_identity_provider("pi", Some("claude")));
+        assert!(!schema.admits_identity_provider("pi", Some("claude")));
+        assert!(schema.admits_identity_provider("claude", Some("pi")));
         assert!(!schema.admits_identity_provider("acme", Some("pi")));
+    }
+
+    /// One line naming everything `schema` grants, for the snapshot below.
+    fn schema_snapshot(schema: &HookSchema) -> String {
+        let actions: Vec<&str> = schema
+            .actions
+            .iter()
+            .map(|action| action.as_str())
+            .collect();
+        format!(
+            "{} handlers={:?} identity={:?} subagent={:?} prompt={:?} actions={actions:?} \
+             launch={:?} ancestry={:?} nested_active={}",
+            schema.id,
+            schema.handlers,
+            schema.identity_providers,
+            schema.subagent_providers,
+            schema.prompt_providers,
+            schema.launch_process,
+            schema.ancestry,
+            schema.nested_active,
+        )
+    }
+
+    /// Provider lists, actions and rule of every schema, pinned one by one.
+    ///
+    /// The lists were shared constants once, and a provider added for one
+    /// schema silently widened every schema that read the same list: adding
+    /// `pi` for the identity-and-prompt schema made `identity-v1` and
+    /// `identity-subagent-v1` admit `pi` as a nested active identity, and made
+    /// `identity-subagent-v1` accept `pi` prompt acceptance under the
+    /// named-for-provider rule. Each schema owns its lists now, and this
+    /// snapshot fails on any change to one of them, so a widening is a
+    /// deliberate edit here and not a side effect of another schema.
+    #[test]
+    fn every_schema_pins_its_provider_lists_and_actions() {
+        let snapshot: Vec<String> = hook_schemas()
+            .iter()
+            .map(|schema| schema_snapshot(schema))
+            .collect();
+        assert_eq!(
+            snapshot,
+            [
+                "identity-v1 handlers=[\"hermes-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[] prompt=[] actions=[\"identity_report\", \"identity_release\", \"notification_create\"] launch=FrozenRootEntrypoint ancestry=ManagedPtyDescendant nested_active=true",
+                "identity-subagent-v1 handlers=[\"codex-hook-v1\", \"claude-hook-v1\", \"muse-hook-v1\", \"cline-hook-v1\", \"claude-launch-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[\"codex\", \"claude\", \"muse\", \"cline\"] prompt=[\"claude\"] actions=[\"identity_report\", \"identity_release\", \"subagent_start\", \"subagent_stop\", \"subagent_snapshot\", \"prompt_accepted\", \"notification_create\"] launch=NamedForProvider ancestry=ManagedPtyDescendant nested_active=true",
+                "identity-prompt-v1 handlers=[] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[] prompt=[\"pi\"] actions=[\"identity_report\", \"identity_release\", \"prompt_accepted\"] launch=RootInProcess ancestry=ManagedPtyDescendant nested_active=true",
+            ]
+        );
+    }
+
+    /// The admission the shared lists caused before each schema owned its
+    /// lists: `pi` as a nested active identity of both existing schemas, and
+    /// `pi` prompt acceptance under the named-for-provider rule.
+    #[test]
+    fn the_existing_schemas_do_not_admit_pi() {
+        for id in ["identity-v1", "identity-subagent-v1"] {
+            let schema = hook_schema(id).expect("registered");
+            assert!(
+                !schema.admits_identity_provider("pi", Some("claude")),
+                "{id} must not admit pi as a nested active identity"
+            );
+            assert!(
+                !schema.admits_prompt_provider("pi", Some("pi")),
+                "{id} must not admit pi prompt acceptance"
+            );
+        }
     }
 
     #[test]
@@ -745,7 +838,7 @@ mod tests {
     #[test]
     fn identity_provider_set_is_exact() {
         for schema in hook_schemas() {
-            for provider in ["shell", "codex", "claude", "hermes", "muse", "cline", "pi"] {
+            for provider in ["shell", "codex", "claude", "hermes", "muse", "cline"] {
                 assert!(
                     schema.admits_identity_provider(provider, Some("codex")),
                     "{} must admit {provider}",

@@ -4620,6 +4620,15 @@ where
 /// filled from a peer that may be a child of the process it names. The field is
 /// resolved before admission, and the answer is the same generic refusal either
 /// way.
+///
+/// Filling from the peer covers a report for any `pid`, not only the root's, so
+/// the fill stays safe because of two checks that follow. `validate_hook_process`
+/// compares the fill with the live kernel start of the `pid` the report names,
+/// so a report that names another process is refused unless that process
+/// shares the peer's start; and the root rules then require the report's kernel
+/// peer to be the root itself, which refuses a descendant that names the root
+/// (`root_report_from_root`). Identity, release and prompt acceptance all pass
+/// through the same pair.
 fn reported_start_identity(
     shared: &Shared,
     peer: &PeerContext,
@@ -5606,12 +5615,15 @@ struct PromptAcceptedClaim<'a> {
 ///
 /// A report is applied only for the current running runtime, from the process
 /// the worker journaled as the session's launch process, with a sequence ahead
-/// of the last applied one. It changes no journal field, identity or subagent
-/// row: the daemon reads the sequence from the next inspect snapshot as
-/// delivery evidence for a submitted prompt. The stored sequence is clamped to
-/// the worker clock, so a forged future reading cannot outrank later reports.
-/// Returns whether the report was applied; a rejected report is logged and
-/// answered `ok: false`.
+/// of the last applied one. Under a root rule the report must also come from
+/// the kernel peer that is the root itself: an accepted sequence is delivery
+/// evidence for `session input`, and a descendant naming the root would
+/// otherwise report acceptance the root never gave. It changes no journal
+/// field, identity or subagent row: the daemon reads the sequence from the next
+/// inspect snapshot as delivery evidence for a submitted prompt. The stored
+/// sequence is clamped to the worker clock, so a forged future reading cannot
+/// outrank later reports. Returns whether the report was applied; a rejected
+/// report is logged and answered `ok: false`.
 async fn apply_prompt_accepted(
     shared: &Shared,
     claim: PromptAcceptedClaim<'_>,
@@ -5638,6 +5650,7 @@ async fn apply_prompt_accepted(
     }
     let process_valid = admitted.is_ok_and(|schema| {
         state.pty.as_ref().is_some_and(|pty| {
+            let root = pty.identity().clone();
             hook_claim_valid(
                 shared,
                 "prompt_accepted",
@@ -5645,8 +5658,8 @@ async fn apply_prompt_accepted(
                 schema.ancestry,
                 claim.reporter.pid,
                 claim.reporter.start_identity,
-                pty.identity().pid,
-            )
+                root.pid,
+            ) && root_report_from_root(shared, peer, claim.reporter.pid, &root)
         })
     });
     if !process_valid {
@@ -6767,17 +6780,18 @@ fn verify_root_in_process_claim(
         return Ok(Err(LaunchRefusal::NotRootProcess));
     }
     // The generation is rechecked last, so a root that exited and whose PID
-    // was reused during inspection fails closed.
-    Ok(
-        match inspector
-            .identity(root.pid)
-            .map_err(|error| WorkerError::Protocol(error.to_string()))?
-        {
-            Some(current) if current == root => Ok(()),
-            Some(_) => Err(LaunchRefusal::GenerationChanged),
-            None => Err(LaunchRefusal::ProcessGone),
-        },
-    )
+    // was reused during inspection fails closed. A probe the kernel cannot
+    // answer is the same generation change `live_claim_processes` reports, so
+    // both halves of the rule give one reason.
+    let verdict = match inspector.identity(root.pid) {
+        Ok(Some(current)) if current == root => Ok(()),
+        Ok(Some(_)) | Err(pohunek_platform::process::Error::Race { .. }) => {
+            Err(LaunchRefusal::GenerationChanged)
+        }
+        Ok(None) => Err(LaunchRefusal::ProcessGone),
+        Err(error) => return Err(WorkerError::Protocol(error.to_string())),
+    };
+    Ok(verdict)
 }
 
 async fn retry_launch_claims(
@@ -9701,7 +9715,7 @@ mod tests {
         let (server, pty, _directory) = launch_claim_fixture().await;
         server.shared.state.lock().await.hook_schema = protocol::hook_schema("identity-v1");
         for (sequence, provider) in
-            (1_u64..).zip(["shell", "codex", "claude", "hermes", "muse", "cline", "pi"])
+            (1_u64..).zip(["shell", "codex", "claude", "hermes", "muse", "cline"])
         {
             let claim = serde_json::json!({
                 "type": "identity_report", "provider": provider, "sequence": sequence,
@@ -9710,7 +9724,7 @@ mod tests {
             assert!(send_hook(&server, &pty, claim).await, "{provider}");
         }
         let unknown = serde_json::json!({
-            "type": "identity_report", "provider": "acme", "sequence": 9,
+            "type": "identity_report", "provider": "pi", "sequence": 9,
             "expires_at": expiry(), "reference_kind": null, "native_reference": null,
         });
         assert!(!send_hook(&server, &pty, unknown).await);

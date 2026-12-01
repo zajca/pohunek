@@ -81,6 +81,14 @@ fn report_with_identity(pty: &PtyOwner, sequence: u64, reference: &str) -> serde
     claim
 }
 
+/// A PTY root that forks its long-lived child only after a delay.
+///
+/// The Linux start identity has the granularity of a clock tick, so a child the
+/// root forks immediately shares the root's generation. The delay makes a
+/// descendant of another generation available, which is what the omitted-start
+/// scenario needs to stay deterministic.
+const ROOT_WITH_LATER_CHILD: &str = "sleep 0.2; sleep 600 & wait";
+
 /// The PTY root's first live descendant, as a peer of its own.
 ///
 /// A descendant inherits the worker socket path, so it can file a report; the
@@ -98,6 +106,34 @@ async fn descendant_peer(pty: &PtyOwner) -> PeerContext {
             .and_then(|children| children.into_iter().next())
     })
     .await;
+    PeerContext::for_test(child)
+}
+
+/// The PTY root's first live descendant that has a generation of its own.
+///
+/// [`descendant_peer`] may return a child forked in the root's own clock tick,
+/// which then shares the root's kernel start identity. A scenario that needs the
+/// peer's generation to differ from the root's waits for one the root started
+/// later, so the report it files cannot be refused by a coincidence of the
+/// generation it carries.
+async fn descendant_peer_of_another_generation(pty: &PtyOwner) -> PeerContext {
+    let inspector = HostInspector::new();
+    let root = OsProcessIdentity {
+        pid: pty.identity().pid,
+        start_identity: StartIdentity::new(start_identity(pty)),
+    };
+    let child =
+        pohunek_test_support::wait::wait_until("a descendant of another generation", || async {
+            inspector
+                .descendant_identities(root)
+                .ok()
+                .and_then(|children| {
+                    children
+                        .into_iter()
+                        .find(|child| child.start_identity != root.start_identity)
+                })
+        })
+        .await;
     PeerContext::for_test(child)
 }
 
@@ -196,7 +232,7 @@ async fn a_descendant_naming_the_root_is_refused() {
 }
 
 #[tokio::test]
-async fn a_report_of_another_root_generation_is_refused() {
+async fn a_report_of_another_start_identity_than_the_roots_is_refused() {
     let (capture, _subscriber) = super::capture_warnings();
     let (server, pty, _directory) = fixture("read -r line").await;
     let mut claim = report_with_identity(&pty, FIRST_SEQUENCE, REFERENCE);
@@ -209,6 +245,9 @@ async fn a_report_of_another_root_generation_is_refused() {
         launch_identity(&server).await.is_none(),
         "the root no longer has the generation the report claims"
     );
+    // The refusal happens at the reported-process check, which compares the
+    // claimed generation with the live start of the pid the report names, so
+    // the claim never reaches the rule's own generation recheck.
     let logged = String::from_utf8_lossy(&capture.0.lock().expect("event capture")).into_owned();
     assert!(
         logged.contains("identity.reason=\"reported_process_invalid\""),
@@ -219,6 +258,7 @@ async fn a_report_of_another_root_generation_is_refused() {
 
 #[tokio::test]
 async fn a_report_naming_another_process_than_its_peer_is_refused() {
+    let (capture, _subscriber) = super::capture_warnings();
     let (server, pty, _directory) = fixture("sleep 600 & wait").await;
     let child = descendant_peer(&pty).await.identity();
     let mut claim = report(&pty, FIRST_SEQUENCE, REFERENCE);
@@ -231,6 +271,38 @@ async fn a_report_naming_another_process_than_its_peer_is_refused() {
     assert!(
         launch_identity(&server).await.is_none(),
         "the root cannot report for the process it started"
+    );
+    // The root is not a descendant of the process it names, so the peer cannot
+    // vouch for it and the report is refused before any process inspection.
+    let logged = String::from_utf8_lossy(&capture.0.lock().expect("event capture")).into_owned();
+    assert!(
+        logged.contains("identity.reason=\"peer_outside_subject\""),
+        "{logged}"
+    );
+    stop(&server, &pty).await;
+}
+
+/// A report that omits the start identity takes the kernel peer's, which is the
+/// generation of the peer and not of the process the report names. The
+/// reported-process check compares the filled value with the named pid's live
+/// start, so a descendant naming the root is refused there.
+#[tokio::test]
+async fn a_report_without_a_start_identity_naming_another_process_is_refused() {
+    let (capture, _subscriber) = super::capture_warnings();
+    let (server, pty, _directory) = fixture(ROOT_WITH_LATER_CHILD).await;
+    let peer = descendant_peer_of_another_generation(&pty).await;
+
+    let response = send(&server, &peer, report(&pty, FIRST_SEQUENCE, REFERENCE)).await;
+
+    assert_eq!(response["ok"], serde_json::json!(false));
+    assert!(
+        launch_identity(&server).await.is_none(),
+        "the peer's generation is not the root's"
+    );
+    let logged = String::from_utf8_lossy(&capture.0.lock().expect("event capture")).into_owned();
+    assert!(
+        logged.contains("identity.reason=\"reported_process_invalid\""),
+        "{logged}"
     );
     stop(&server, &pty).await;
 }
@@ -307,6 +379,75 @@ async fn the_root_report_makes_the_session_advertise_prompt_acceptance() {
     assert_eq!(
         snapshot(&server).await.prompt_accepted_sequence,
         Some(FIRST_SEQUENCE + 1)
+    );
+    stop(&server, &pty).await;
+}
+
+/// One prompt-acceptance report of the fixture's root, as the hook sends it.
+///
+/// `with_identity` adds the root's own kernel start identity, which is the shape
+/// that reached the launch-reporter comparison before the rule also bound this
+/// report to the root's kernel peer.
+fn accepted(pty: &PtyOwner, sequence: u64, with_identity: bool) -> serde_json::Value {
+    let mut claim = serde_json::json!({
+        "type": "prompt_accepted", "runtime_id": "runtime-claim", "provider": "pi",
+        "pid": pty.identity().pid, "sequence": sequence,
+        "expires_at": expiry(),
+    });
+    if with_identity {
+        claim["start_identity"] = serde_json::json!(start_identity(pty));
+    }
+    claim
+}
+
+/// A prompt acceptance is delivery evidence for `session input`, so a
+/// descendant may never report it for the root: it passes the reported-process
+/// check and the launch-reporter comparison when it names the root with the
+/// root's own generation, and only the rule's kernel-peer binding refuses it.
+/// The root's own report of the same event still applies.
+#[tokio::test]
+async fn a_descendant_naming_the_root_cannot_report_prompt_acceptance() {
+    let (capture, _subscriber) = super::capture_warnings();
+    let (server, pty, _directory) = fixture("sleep 600 & wait").await;
+    let peer = descendant_peer(&pty).await;
+    assert_ne!(peer.identity().pid, pty.identity().pid, "a real child");
+    let established = send(
+        &server,
+        &subject_peer(&pty),
+        report_with_identity(&pty, FIRST_SEQUENCE, REFERENCE),
+    )
+    .await;
+    assert_eq!(established["ok"], serde_json::json!(true));
+
+    let forged = send(&server, &peer, accepted(&pty, FIRST_SEQUENCE + 1, true)).await;
+
+    assert_eq!(forged["ok"], serde_json::json!(false));
+    assert!(
+        snapshot(&server).await.prompt_accepted_sequence.is_none(),
+        "a descendant never supplies delivery evidence for the root"
+    );
+    let logged = String::from_utf8_lossy(&capture.0.lock().expect("event capture")).into_owned();
+    assert!(
+        logged.contains("launch.reason=\"not_root_peer\""),
+        "{logged}"
+    );
+    assert!(
+        logged.contains("launch.rule=\"root_in_process\""),
+        "{logged}"
+    );
+
+    let own = send(
+        &server,
+        &subject_peer(&pty),
+        accepted(&pty, FIRST_SEQUENCE + 2, false),
+    )
+    .await;
+
+    assert_eq!(own["ok"], serde_json::json!(true));
+    assert_eq!(
+        snapshot(&server).await.prompt_accepted_sequence,
+        Some(FIRST_SEQUENCE + 2),
+        "the root's own acceptance still applies"
     );
     stop(&server, &pty).await;
 }
