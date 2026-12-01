@@ -904,18 +904,24 @@ fn inspect_home(
         profile: profile.map(str::to_owned),
         all_profiles: false,
     };
+    let injects = crate::integration::injects_hooks_at_launch(
+        homes,
+        &RuntimeRef::from(runtime.clone()),
+        profile.map(str::to_owned),
+    );
     match crate::integration::status_in(homes, params) {
         Ok(result) => match result.agents.into_iter().next() {
-            // A handler that injects its hooks per launch expects no asset in
-            // the home and names a registration or an asset only while an
-            // earlier install left one there, so a home without any holds no
-            // hooks to keep.
+            // A handler that injects its hooks per launch names a registration
+            // or an asset only while an earlier install left one in the home,
+            // so such a home without either holds no hooks to keep.
             Some(agent)
-                if agent.state != IntegrationInstallState::NotInstalled
-                    && (!agent.expected_asset_paths.is_empty()
-                        || !agent.registration_paths.is_empty()
-                        || !agent.present_asset_paths.is_empty()) =>
+                if injects
+                    && agent.registration_paths.is_empty()
+                    && agent.present_asset_paths.is_empty() =>
             {
+                Inspection::NotInstalled(agent.expected_asset_paths)
+            }
+            Some(agent) if agent.state != IntegrationInstallState::NotInstalled => {
                 Inspection::Installed(agent.expected_asset_paths)
             }
             Some(agent) => Inspection::NotInstalled(agent.expected_asset_paths),

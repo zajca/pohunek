@@ -438,6 +438,16 @@ pub fn outdated_assets_warning(
         all_profiles: false,
     };
     let status = status_in(homes, params).ok()?.agents.into_iter().next()?;
+    outdated_warning_from(&status, &label, profile)
+}
+
+/// The outdated-asset warning of an install-delivery `status` of `label`
+/// under `profile`.
+fn outdated_warning_from(
+    status: &protocol::IntegrationAgentStatus,
+    label: &str,
+    profile: Option<String>,
+) -> Option<protocol::SessionWarning> {
     if !status.available || status.state != IntegrationInstallState::Outdated {
         return None;
     }
@@ -451,6 +461,22 @@ pub fn outdated_assets_warning(
     })
 }
 
+/// Whether the handler that acts on `agent`'s home under `profile` injects
+/// its hooks per launch; `false` when the home does not resolve.
+pub(crate) fn injects_hooks_at_launch(
+    homes: &ConfigHomes,
+    agent: &RuntimeRef,
+    profile: Option<String>,
+) -> bool {
+    HomeSelection::from_params(profile, false)
+        .and_then(|selection| homes.existing_targets(Some(agent), &selection))
+        .is_ok_and(|targets| {
+            targets
+                .first()
+                .is_some_and(|target| target.resolved.handler.injects_hooks_at_launch())
+        })
+}
+
 /// The launch warning of `agent`'s runtime: the outdated-asset warning of a
 /// v1 handler, or the legacy-registration warning of a launch handler.
 ///
@@ -459,33 +485,25 @@ pub fn outdated_assets_warning(
 /// its warning names the uninstall that switches the runtime to launch
 /// injection instead of an install.
 ///
-/// The inspection reads a few small files off the async runtime and is best
-/// effort: a home that cannot be resolved or a panicked inspection yields no
-/// warning and never fails the launch.
-///
-/// # Panics
-///
-/// Never panics; a handler resolution that fails yields no warning.
+/// The branch follows the handler of the definition the launch's home
+/// resolves through (a profile's pinned package, else the runtime's selected
+/// one), the same one status inspects with. The inspection reads a few small
+/// files off the async runtime and is best effort: a home that cannot be
+/// resolved yields no warning and never fails the launch.
 #[must_use]
 pub fn session_hook_warning(
     homes: &ConfigHomes,
     agent: RuntimeRef,
     profile: Option<String>,
 ) -> Option<protocol::SessionWarning> {
-    let resolved = match handler::resolve(homes.host(), &agent) {
-        Ok(resolved) => resolved,
-        Err(_error) => return None,
-    };
-    if !resolved.handler.injects_hooks_at_launch() {
-        return outdated_assets_warning(homes, agent, profile);
-    }
     let label = agent.as_wire().to_owned();
-    let params = protocol::IntegrationStatusParams {
-        agent: Some(agent),
-        profile: profile.clone(),
-        all_profiles: false,
-    };
-    let status = status_in(homes, params).ok()?.agents.into_iter().next()?;
+    let selection = HomeSelection::from_params(profile.clone(), false).ok()?;
+    let targets = homes.existing_targets(Some(&agent), &selection).ok()?;
+    let target = targets.first()?;
+    let status = handler::inspect_target(target);
+    if !target.resolved.handler.injects_hooks_at_launch() {
+        return outdated_warning_from(&status, &label, profile);
+    }
     let warning = status.warnings.iter().find(|warning| {
         warning.starts_with(claude_launch::LEGACY_HOOKS_WARNING_PREFIX)
             || warning.starts_with(claude_launch::HOOKS_DISABLED_WARNING_PREFIX)
@@ -513,7 +531,7 @@ pub fn session_hook_warning(
     Some(protocol::SessionWarning {
         kind: protocol::SessionWarningKind::Hook,
         message: format!(
-            "the installed {label} hook scripts are still registered in the agent's settings, so the launch does not inject hooks and the installed hooks keep reporting: run `pohunek integration uninstall --agent {label}{scope}` on the daemon host to switch to launch injection"
+            "the installed {label} hook scripts are still registered in the agent's settings, so the launch does not inject hooks and the installed ones are used instead: run `pohunek integration uninstall --agent {label}{scope}` on the daemon host to switch to launch injection"
         ),
         detail: None,
     })

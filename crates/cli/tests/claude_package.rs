@@ -2824,7 +2824,6 @@ async fn assert_screen_alone_reads(
     );
 }
 
-/// The command line of `pid`, read from `/proc`.
 /// Every directory and file below `root`, relative to it, with the bytes of
 /// each file; a directory maps to `None`.
 fn tree_bytes(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -2849,6 +2848,7 @@ fn tree_bytes(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>
     tree
 }
 
+/// The command line of `pid`, read from `/proc`.
 fn command_line(pid: u64) -> Vec<String> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).expect("read the command line");
     bytes

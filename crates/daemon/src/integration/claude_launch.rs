@@ -121,7 +121,7 @@ impl HomeInspection {
         let mut warnings = Vec::new();
         if self.legacy_registered() {
             warnings.push(format!(
-                "{LEGACY_HOOKS_WARNING_PREFIX}, so the launch does not inject hooks and the installed hooks keep reporting until they are uninstalled"
+                "{LEGACY_HOOKS_WARNING_PREFIX}, so the launch does not inject hooks and the installed ones are used instead until they are uninstalled"
             ));
         }
         if self.hooks_disabled() {
@@ -145,15 +145,20 @@ impl LaunchContributor for ClaudeLaunchHook {
         refuse_conflicting_args(ctx.args)?;
         let inspection = ctx.config_home.map_or(HomeInspection::Clean, inspect_home);
         if inspection.legacy_registered() {
-            // The v1 hooks keep reporting; injection would fire every event
+            // The v1 hooks are used instead; injection would fire every event
             // twice.
             return Ok(LaunchInput::default());
         }
-        // An undecided inspection still injects: the v1 installer never
-        // writes a settings file the inspection refuses (a symlink, a foreign
-        // owner, a group- or world-writable mode), Claude ignores a malformed
-        // one, and a launch without hooks would report nothing. The launch
-        // carries the status warning that names the file.
+        // An undecided inspection cannot rule out a v1 registration in a file
+        // Claude still reads, so it injects only while no v1 script is left
+        // in the home: without one, a registration it cannot see would run
+        // nothing, and a launch without hooks would report nothing. The launch
+        // carries the status warning that names the file either way.
+        if let (HomeInspection::Undecided(_), Some(home)) = (&inspection, ctx.config_home) {
+            if !legacy_scripts(home).is_empty() {
+                return Ok(LaunchInput::default());
+            }
+        }
         let state_path = ctx.file_path(STATE_FILE);
         let notify_path = ctx.file_path(NOTIFY_FILE);
         let document = hooks_document(&state_path, &notify_path)?;
@@ -409,20 +414,29 @@ impl DaemonHandler for ClaudeLaunchHook {
                     inspection.warnings(),
                 );
                 if inspection.legacy_registered() {
-                    report.registration_paths =
-                        vec![super::path_text(&dir.join("settings.json"))];
+                    report.registration_paths = vec![super::path_text(&dir.join("settings.json"))];
                 }
                 report.present_asset_paths = legacy_scripts(dir);
                 report
             }
-            HomeInspection::Undecided(detail) => status(
-                true,
-                IntegrationInstallState::Outdated,
-                IntegrationRecovery::RepairConfiguration,
-                vec![format!(
-                    "{UNINSPECTED_WARNING_PREFIX} ({detail}), so the launch injects its hooks without knowing whether an earlier install still registers them there"
-                )],
-            ),
+            HomeInspection::Undecided(detail) => {
+                let leftovers = legacy_scripts(dir);
+                let consequence = if leftovers.is_empty() {
+                    "so the launch injects its hooks"
+                } else {
+                    "and an earlier install left its scripts in the home, so the launch does not inject hooks"
+                };
+                let mut report = status(
+                    true,
+                    IntegrationInstallState::Outdated,
+                    IntegrationRecovery::RepairConfiguration,
+                    vec![format!(
+                        "{UNINSPECTED_WARNING_PREFIX} ({detail}), {consequence}"
+                    )],
+                );
+                report.present_asset_paths = leftovers;
+                report
+            }
         }
     }
 

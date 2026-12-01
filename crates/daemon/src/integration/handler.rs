@@ -911,7 +911,7 @@ pub fn status_in(
 
 /// The read-only status of the home of `target`, with the recovery commands in
 /// its warnings addressing that home.
-fn inspect_target(target: &Target) -> IntegrationAgentStatus {
+pub(super) fn inspect_target(target: &Target) -> IntegrationAgentStatus {
     let mut status = target
         .resolved
         .handler

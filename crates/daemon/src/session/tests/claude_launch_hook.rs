@@ -12,8 +12,8 @@
 // Rust guideline compliant 2026-10-27
 
 use protocol::{
-    IntegrationDoctorParams, IntegrationFindingCode, IntegrationFindingSeverity,
-    IntegrationInstallState, IntegrationStatusParams, PackageDigest, ProtocolError,
+    IntegrationDoctorParams, IntegrationInstallState, IntegrationStatusParams, PackageDigest,
+    ProtocolError,
 };
 
 use std::fmt::Write as _;
@@ -341,6 +341,15 @@ impl Rig {
     }
 }
 
+/// The wire name of a finding code or severity, so a scenario names the
+/// values clients see.
+fn wire(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .expect("a finding enum serializes as a string")
+}
+
 /// The hook warnings `session` carries.
 fn hook_warnings(session: &SessionInfo) -> Vec<String> {
     session
@@ -484,7 +493,9 @@ async fn a_fresh_home_launch_injects_private_hooks_and_leaves_the_home_untouched
 
 /// C5, S2: a resume rebuilds the private files from the running daemon's
 /// assets, removes a stale launch-input file and keeps `--settings` ahead of
-/// the native resume arguments.
+/// the native resume arguments. A placed file another process swapped for a
+/// link into the config home refuses the next resume; nothing is written
+/// through the link.
 #[tokio::test]
 async fn a_resume_rebuilds_the_private_files_and_keeps_the_resume_arguments_last() {
     let rig = Rig::new("claude-launch-resume", &Launch::default());
@@ -523,7 +534,29 @@ async fn a_resume_rebuilds_the_private_files_and_keeps_the_resume_arguments_last
     assert_eq!(registered(&rebuilt).len(), 8, "{rebuilt}");
     assert!(!leftover.exists(), "the stale launch-input file is removed");
 
-    rig.remove(&session).await;
+    // Another process swaps the document for a link into the config home.
+    rig.stop(&session).await;
+    let decoy = rig.home.join("settings.json");
+    fs::write(&decoy, "{\"theme\": \"dark\"}").expect("write the user's settings");
+    fs::remove_file(&document).expect("remove the document");
+    std::os::unix::fs::symlink(&decoy, &document).expect("link the document");
+    let refused = rig
+        .registry
+        .resume(&session.id)
+        .await
+        .expect_err("a linked launch-input file refuses the resume");
+    assert_eq!(refused.code, "launch_input_unavailable", "{refused:?}");
+    assert_eq!(
+        fs::read_to_string(&decoy).expect("read the user's settings"),
+        "{\"theme\": \"dark\"}",
+        "nothing is written through the link"
+    );
+    assert_eq!(rig.argv_lines().len(), 2, "no agent started");
+
+    rig.registry
+        .remove(&session.id)
+        .await
+        .expect("retire the fixture worker");
 }
 
 /// C7: profile arguments that already set `--settings`, in the pair or the
@@ -711,19 +744,20 @@ async fn a_user_disable_all_hooks_is_not_overridden_and_is_reported() {
         None,
     )
     .expect("doctor");
-    let codes: Vec<IntegrationFindingCode> = doctor.agents[0]
+    let codes: Vec<String> = doctor.agents[0]
         .findings
         .iter()
-        .map(|finding| finding.code)
+        .map(|finding| wire(&finding.code))
         .collect();
     assert!(
-        codes.contains(&IntegrationFindingCode::ClaudeHooksDisabled),
+        codes.iter().any(|code| code == "claude_hooks_disabled"),
         "{doctor:?}"
     );
 }
 
-/// A `settings.json` the bounded inspection cannot parse does not block the
-/// launch: the hooks are injected and the launch warns with the file to repair.
+/// U1: a `settings.json` the bounded inspection cannot parse does not block
+/// the launch: the hooks are injected, the launch warns with the file to
+/// repair, and the doctor reports a repair, never an install.
 #[tokio::test]
 async fn an_uninspectable_settings_file_still_injects_and_warns() {
     let rig = Rig::new("claude-launch-malformed", &Launch::default());
@@ -739,6 +773,59 @@ async fn an_uninspectable_settings_file_still_injects_and_warns() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
         warnings[0].starts_with("the Claude settings could not be inspected"),
+        "{warnings:?}"
+    );
+    rig.remove(&session).await;
+
+    let doctor = crate::integration::doctor_in(
+        &rig.homes(),
+        IntegrationDoctorParams {
+            agent: Some(protocol::RuntimeRef::claude()),
+            ..IntegrationDoctorParams::default()
+        },
+        None,
+    )
+    .expect("doctor");
+    let finding = doctor.agents[0]
+        .findings
+        .iter()
+        .find(|finding| {
+            finding
+                .summary
+                .starts_with("the Claude settings could not be inspected")
+        })
+        .unwrap_or_else(|| panic!("a finding names the file: {doctor:?}"));
+    assert_eq!(
+        wire(&finding.code),
+        "provider_config_invalid",
+        "{finding:?}"
+    );
+    assert_eq!(wire(&finding.severity), "warning", "{finding:?}");
+    assert!(
+        doctor.agents[0].findings.iter().all(|finding| finding
+            .remediation
+            .as_deref()
+            .is_none_or(|remedy| !remedy.contains("integration install"))),
+        "{doctor:?}"
+    );
+}
+
+/// U2: an uninspectable `settings.json` beside the scripts of an earlier
+/// install may still register them for Claude, so the launch injects nothing
+/// and its warning says so.
+#[tokio::test]
+async fn an_uninspectable_settings_file_beside_v1_scripts_suppresses_the_injection() {
+    let rig = Rig::new("claude-launch-malformed-legacy", &Launch::default());
+    Rig::install_v1(&rig.home);
+    rig.settings("{ not json");
+
+    let session = rig.create().await.expect("create the session");
+    assert_eq!(rig.argv_lines()[0], "", "no injected argument");
+    let warnings = hook_warnings(&session);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("the Claude settings could not be inspected")
+            && warnings[0].contains("does not inject hooks"),
         "{warnings:?}"
     );
     rig.remove(&session).await;
@@ -806,8 +893,8 @@ async fn install_status_and_doctor_of_the_launch_handler_need_no_hook_install() 
     let findings = &doctor.agents[0].findings;
     assert!(
         findings.iter().all(|finding| !matches!(
-            finding.code,
-            IntegrationFindingCode::HooksNotInstalled | IntegrationFindingCode::InstallDrift
+            wire(&finding.code).as_str(),
+            "hooks_not_installed" | "install_drift"
         )),
         "{findings:?}"
     );
@@ -830,13 +917,17 @@ async fn the_doctor_reports_a_registered_v1_install_as_a_legacy_warning() {
         None,
     )
     .expect("doctor");
+    assert!(
+        doctor.agents[0].ok,
+        "a legacy registration never fails the doctor: {doctor:?}"
+    );
     let legacy: Vec<_> = doctor.agents[0]
         .findings
         .iter()
-        .filter(|finding| finding.code == IntegrationFindingCode::LegacyHooksInstalled)
+        .filter(|finding| wire(&finding.code) == "legacy_hooks_installed")
         .collect();
     assert_eq!(legacy.len(), 1, "{doctor:?}");
-    assert_eq!(legacy[0].severity, IntegrationFindingSeverity::Warning);
+    assert_eq!(wire(&legacy[0].severity), "warning");
     assert!(
         legacy[0]
             .remediation
@@ -846,8 +937,8 @@ async fn the_doctor_reports_a_registered_v1_install_as_a_legacy_warning() {
     );
     assert!(
         doctor.agents[0].findings.iter().all(|finding| !matches!(
-            finding.code,
-            IntegrationFindingCode::HooksNotInstalled | IntegrationFindingCode::InstallDrift
+            wire(&finding.code).as_str(),
+            "hooks_not_installed" | "install_drift"
         )),
         "{doctor:?}"
     );

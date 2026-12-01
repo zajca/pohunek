@@ -21,8 +21,10 @@
   doctor reports `legacy_hooks_installed` with the new severity `warning`,
   which never makes `ok` false. A user's `disableAllHooks: true` is never
   overridden: the launch warns and the doctor reports `claude_hooks_disabled`
-  (error). A `settings.json` the bounded inspection cannot read or parse still
-  gets the injection and a warning naming the file.
+  (error). A `settings.json` the bounded inspection cannot read or parse gets a
+  warning naming the file (doctor: `provider_config_invalid`, severity
+  `warning`) and the injection, unless the earlier installer's scripts are
+  still in `hooks/`, in which case the launch injects nothing.
 - Profile arguments `--settings x` or `--settings=x` refuse the launch with the
   existing `runtime/integration_launch_arg_conflict` before a worker starts.
 - `IntegrationFindingSeverity::Warning`, `IntegrationFindingCode::LegacyHooksInstalled`

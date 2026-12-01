@@ -670,7 +670,7 @@ pub enum IntegrationFindingCode {
     InstallDrift,
     /// Hooks an earlier delivery installed are still registered in the
     /// runtime's config home, so the daemon does not inject hooks at launch.
-    /// Not a failure: the installed hooks keep reporting until they are
+    /// Not a failure: the installed hooks are used instead until they are
     /// uninstalled.
     LegacyHooksInstalled,
     /// A value a newer daemon sent that this build does not know. Only the

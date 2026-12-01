@@ -307,12 +307,20 @@ pub(super) fn classify_warning(
         install.clone()
     };
     if warning.starts_with(super::claude_launch::LEGACY_HOOKS_WARNING_PREFIX) {
-        // The installed hooks keep reporting, so a still-registered earlier
+        // The installed hooks are used instead, so a still-registered earlier
         // delivery is a choice to undo, not a failure.
         return warning_finding(
             IntegrationFindingCode::LegacyHooksInstalled,
             warning,
             uninstall,
+        );
+    }
+    if warning.starts_with(super::claude_launch::UNINSPECTED_WARNING_PREFIX) {
+        // The launch still injects, so the file is a repair, never an install.
+        return warning_finding(
+            IntegrationFindingCode::ProviderConfigInvalid,
+            warning,
+            "inspect and repair the agent's settings.json by hand (owner, mode, type, contents), then re-run the doctor",
         );
     }
     if warning.starts_with(super::claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {

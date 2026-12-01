@@ -213,7 +213,8 @@ reach the daemon twice. So while `settings.json` of the launch's config home
 (the profile's `CLAUDE_CONFIG_DIR` for a profile) registers any command the
 earlier installer owned, current or outdated:
 
-- the launch injects nothing, and the installed hooks keep reporting;
+- the launch injects nothing, and the installed hooks are used instead
+  (if their scripts are missing or broken, nothing reports);
 - the session carries a `hook` warning naming `pohunek integration uninstall
   --agent claude` (with `--profile <name>` for a profile);
 - the doctor reports `legacy_hooks_installed` (severity `warning`, `ok` stays
@@ -226,8 +227,11 @@ the next launch injects. Nothing is uninstalled automatically.
 
 A `settings.json` the bounded inspection cannot read or parse (a symlink, a
 foreign owner, a group- or world-writable mode, malformed JSON) does not block
-the launch: the hooks are injected, because the earlier installer never wrote
-such a file, and the launch carries a `hook` warning naming the file to repair.
+the launch, and the launch carries a `hook` warning naming the file to repair
+(the doctor reports it as a `provider_config_invalid` warning). The hooks are
+injected unless the earlier installer's scripts are still in `hooks/`: then the
+file may still register them for Claude, so the launch injects nothing until
+the file is repaired and `integration uninstall` has run.
 
 ## One Claude subscription per session
 
