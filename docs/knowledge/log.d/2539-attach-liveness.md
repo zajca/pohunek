@@ -47,6 +47,12 @@
   Unix-socket attach whose stream resets and expects the plain I/O error
   without a reconnect, one validates the keys (the pair, the whole-second rule
   and the `0` off switch), one keeps a receive window closed past the timeout
-  and expects no teardown, and one runs in a network namespace with a packet
-  drop on loopback and expects the kernel keepalive to report the loss and the
-  attach to reattach.
+  and expects no teardown, and one runs in a user and network namespace with a
+  packet drop on loopback and expects the kernel keepalive to report the loss
+  and the attach to reattach. The namespace row takes the unprivileged
+  `unshare -rn` route and escalates the same shape with `sudo -n unshare -rn`
+  where `AppArmor` blocks unprivileged user namespaces, so the inner run keeps
+  its filesystem identity and holds `CAP_NET_ADMIN` in its namespace; its
+  prerequisites (iproute2, `nftables`, the capability, loopback) and the first
+  session byte each assert with the step that did not happen instead of waiting
+  for the hang guard.

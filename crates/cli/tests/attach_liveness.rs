@@ -99,6 +99,14 @@ const LIVENESS_INTERVAL_SECONDS: &str = "1";
 /// unanswered before the socket fails.
 const LIVENESS_TIMEOUT_SECONDS: &str = "3";
 
+/// How long the attach client gets to show its first session byte.
+///
+/// Derived from the hang guard rather than written as a literal: a client that
+/// cannot reach the fixture inside its private network namespace has a broken
+/// prerequisite, so the scenario reports that (with the client's own output)
+/// well before the generic guard would fire.
+const FIRST_OUTPUT_WITHIN: Duration = Duration::from_secs(HANG_GUARD.as_secs() / 4);
+
 /// Bytes pasted into a stream that reads none of them: more than the sockets
 /// between the client and the peer hold, so bytes stay unacknowledged in the
 /// kernel's send buffer after the client has read its own input queue away.
@@ -462,6 +470,16 @@ impl Cli {
         String::from_utf8_lossy(&self.stderr.lock().expect("stderr")).into_owned()
     }
 
+    /// Everything the client wrote to its stdout so far, as text.
+    fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout.lock().expect("stdout")).into_owned()
+    }
+
+    /// The client's exit status, `None` while it runs.
+    fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.process.0.try_wait().expect("poll the attach client")
+    }
+
     /// Whether the client still runs, which the Linux kernel rows poll.
     fn is_running(&mut self) -> bool {
         self.process
@@ -510,13 +528,48 @@ fn read_in_background(
 
 /// Waits until the accumulated output holds `needle`.
 fn wait_for_output(what: &str, output: &Arc<Mutex<Vec<u8>>>, needle: &str) {
+    poll_until(what, || output_holds(output, needle).then_some(()));
+}
+
+/// Whether the accumulated output holds `needle`.
+fn output_holds(output: &Arc<Mutex<Vec<u8>>>, needle: &str) -> bool {
+    output
+        .lock()
+        .expect("output buffer")
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// Waits for the client's first session byte, bounded and diagnosable.
+///
+/// The first byte travels through the overlay interposer, the fixture daemon
+/// and the attach handshake. A client that cannot get it inside the private
+/// network namespace therefore has a broken prerequisite, not a slow host, so
+/// the wait has its own ceiling and names what did not happen together with the
+/// client's own output instead of letting the generic hang guard fire.
+fn wait_for_first_output(cli: &mut Cli, what: &str, needle: &str) {
+    let ceiling = FIRST_OUTPUT_WITHIN;
+    let start = std::time::Instant::now();
     poll_until(what, || {
-        output
-            .lock()
-            .expect("output buffer")
-            .windows(needle.len())
-            .any(|window| window == needle.as_bytes())
-            .then_some(())
+        if output_holds(&cli.stdout, needle) {
+            return Some(());
+        }
+        if let Some(status) = cli.exit_status() {
+            panic!(
+                "{what}: the attach client ended ({status}) before it showed {needle:?}; \
+                 stderr: {}\nstdout: {}",
+                cli.stderr(),
+                cli.stdout_text(),
+            );
+        }
+        assert!(
+            start.elapsed() < ceiling,
+            "{what}: after {ceiling:?} the attach client showed no {needle:?} and kept running; \
+             stderr: {}\nstdout: {}",
+            cli.stderr(),
+            cli.stdout_text(),
+        );
+        None
     });
 }
 
@@ -1026,12 +1079,13 @@ fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
     }
     // Inside the namespace: the fixture daemon and the client share loopback,
     // which the scenario takes down packet by packet below.
+    assert_namespace_tools();
     set_loopback_up();
     let scene = Scene::new(Behaviour::Silent, &Scene::liveness_conf(), None);
     let mut cli = Cli::start(&scene);
-    wait_for_output(
+    wait_for_first_output(
+        &mut cli,
         "the attach client to show the first stream's output",
-        &cli.stdout,
         "attach-liveness-line",
     );
     drop_packets_to(scene.fixture.port);
@@ -1065,14 +1119,22 @@ fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
 
 /// Runs this test binary's `leaf` scenario in a private network namespace.
 ///
-/// Tries an unprivileged user and network namespace first (`unshare -rn`) and
-/// falls back to `sudo -n unshare -n`. Neither route working is a hard failure:
-/// the scenario needs a namespace of its own to drop its fixture's packets, so it
-/// refuses to skip silently. The inner run receives the environment it needs on
-/// its own command line (`env`), because `sudo` resets the environment: the
-/// namespace marker, the temporary directory the fixtures are created in, the
-/// attach binary Cargo points the tests at, and, when the harness sets it, the
-/// daemon binary.
+/// Both routes ask for a **user and network namespace** (`unshare -rn`), so the
+/// inner run owns its network namespace and holds `CAP_NET_ADMIN` in it, which
+/// `ip` and `nft` need. The route is chosen once: the unprivileged one first, and
+/// `sudo -n unshare -rn` when the kernel or `AppArmor` blocks unprivileged user
+/// namespaces (Ubuntu 24.04 does by default). Escalating the same namespace
+/// shape instead of creating a bare `sudo unshare -n` keeps the inner run's
+/// filesystem identity the one it has without a namespace: a net namespace
+/// created as real root would run the whole scenario as root, where the fixture,
+/// its files and the client's own layout are no longer the user's.
+///
+/// Neither route working is a hard failure: the scenario needs a namespace of its
+/// own to drop its fixture's packets, so it refuses to skip silently. The inner
+/// run receives the environment it needs on its own command line (`env`), because
+/// `sudo` resets the environment: the namespace marker, the temporary directory
+/// the fixtures are created in, the attach binary Cargo points the tests at, and,
+/// when the harness sets it, the daemon binary.
 fn run_in_network_namespace(module: &str, leaf: &str) {
     use std::process::Command as _Command;
     let exe = std::env::current_exe().expect("path of the running test binary");
@@ -1087,18 +1149,20 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
         command.args(["-r", "-n"]);
         command
     } else {
-        let privileged = _Command::new("sudo")
-            .args(["-n", "unshare", "-n", "true"])
+        let escalated = _Command::new("sudo")
+            .args(["-n", "unshare", "-r", "-n", "true"])
             .status()
             .is_ok_and(|status| status.success());
         assert!(
-            privileged,
+            escalated,
             "the attach liveness kernel scenario needs a private network namespace: neither \
-             `unshare -rn` (unprivileged user namespaces) nor `sudo -n unshare -n` works on this \
-             host; the scenario refuses to skip"
+             `unshare -rn` (unprivileged user namespaces) nor `sudo -n unshare -rn` works on this \
+             host; the scenario refuses to skip. On Ubuntu 24.04 unprivileged user namespaces are \
+             blocked by `AppArmor` (`kernel.apparmor_restrict_unprivileged_userns`), so the \
+             escalated route needs passwordless sudo"
         );
         let mut command = _Command::new("sudo");
-        command.args(["-n", "unshare", "-n"]);
+        command.args(["-n", "unshare", "-r", "-n"]);
         command
     };
     // Both branches hand the environment over through `env`, because `sudo`
@@ -1153,13 +1217,63 @@ fn inherited_for_namespace() -> Vec<(String, OsString)> {
 }
 
 /// Brings loopback up inside the private network namespace of the row.
+/// Asserts the tools the network-namespace rows drive, each with the step it
+/// serves.
+///
+/// Every one of them is a prerequisite of the scenario rather than of the
+/// behaviour under test, so a missing tool must name itself here instead of
+/// surfacing later as a wait that times out.
+fn assert_namespace_tools() {
+    use std::process::Command as _Command;
+    assert!(
+        tool_on_path("ip"),
+        "the attach liveness kernel scenario needs iproute2 (`ip`) on PATH to raise loopback \
+         inside its network namespace; it is not installed"
+    );
+    assert!(
+        tool_on_path("nft"),
+        "the attach liveness kernel scenario needs nftables (`nft`) on PATH to drop and restore \
+         the fixture's packets inside its network namespace; it is not installed"
+    );
+    // The rules need `CAP_NET_ADMIN` in this namespace, which both routes grant
+    // to the owner of the user namespace they create.
+    let listed = _Command::new("nft")
+        .arg("list")
+        .arg("ruleset")
+        .output()
+        .expect("run `nft list ruleset` to check the namespace capability");
+    assert!(
+        listed.status.success(),
+        "the attach liveness kernel scenario has no CAP_NET_ADMIN in its network namespace, so \
+         it cannot drop the fixture's packets: `nft list ruleset` failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+}
+
+/// Whether `tool` is an executable file in a `PATH` directory.
+fn tool_on_path(tool: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = path.to_string_lossy();
+    path.split(':').any(|directory| {
+        let candidate = Path::new(directory).join(tool);
+        candidate.is_file()
+            && fs::metadata(&candidate)
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// Brings loopback up inside the private network namespace of the row.
 fn set_loopback_up() {
     use std::process::Command as _Command;
-    let status = _Command::new("ip")
+    let output = _Command::new("ip")
         .args(["link", "set", "lo", "up"])
-        .status()
+        .output()
         .expect("run `ip link set lo up`; the attach liveness kernel scenario needs iproute2");
-    assert!(status.success(), "bring loopback up in the namespace");
+    assert!(
+        output.status.success(),
+        "bringing loopback up inside the network namespace failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Drops every packet of the fixture's port in both directions.
