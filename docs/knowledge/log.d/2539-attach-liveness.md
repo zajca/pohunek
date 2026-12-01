@@ -49,10 +49,16 @@
   and the `0` off switch), one keeps a receive window closed past the timeout
   and expects no teardown, and one runs in a user and network namespace with a
   packet drop on loopback and expects the kernel keepalive to report the loss
-  and the attach to reattach. The namespace row takes the unprivileged
-  `unshare -rn` route and escalates the same shape with `sudo -n unshare -rn`
-  where `AppArmor` blocks unprivileged user namespaces, so the inner run keeps
-  its filesystem identity and holds `CAP_NET_ADMIN` in its namespace; its
-  prerequisites (iproute2, `nftables`, the capability, loopback) and the first
-  session byte each assert with the step that did not happen instead of waiting
-  for the hang guard.
+  and the attach to reattach. The row takes the unprivileged `unshare -rn`
+  route, where the mapped uid keeps the run's own filesystem identity and owns
+  the user namespace that grants `CAP_NET_ADMIN`, so `ip` and `nft` work and the
+  hermetic fixtures stay in the runner-owned `TMPDIR` base. Ubuntu 24.04 and
+  later, including the 26.04 CI runner, default to
+  `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses that call with
+  `write failed /proc/self/uid_map: Operation not permitted`, so the CI workflow
+  lifts the knob for its ephemeral runner before the shard runs; a host where
+  neither that route nor `sudo -n unshare -n` works fails the row instead of
+  skipping it, with a message naming both commands and the sysctl. The
+  prerequisites (iproute2, `nftables`, the capability, loopback) and the wait for
+  the client's first session byte each assert with the step that did not happen
+  instead of waiting for the hang guard.

@@ -1447,6 +1447,22 @@ jobs:
             echo "sparse tree of $(wc -l < "$sparse") files"
           fi
 
+      # The attach liveness kernel scenario enters its private user and network
+      # namespace with `unshare -rn` and expects the run's own filesystem
+      # identity inside it: its hermetic fixtures live in the runner-owned
+      # `TMPDIR` base, and a namespace without that identity would fail to
+      # create them. Ubuntu 24.04 and later, this runner included, ship
+      # `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses the call
+      # with `write failed /proc/self/uid_map: Operation not permitted`. The
+      # runner is ephemeral and the knob is per boot, so it is lifted here
+      # instead of escalating the scenario to real root.
+      - name: Allow unprivileged user namespaces (attach liveness kernel row)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+
       # No dependency on Clippy, PostgreSQL, PTYs, or the release build.
       - name: Run fast shard
         shell: bash

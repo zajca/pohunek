@@ -1119,22 +1119,31 @@ fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
 
 /// Runs this test binary's `leaf` scenario in a private network namespace.
 ///
-/// Both routes ask for a **user and network namespace** (`unshare -rn`), so the
-/// inner run owns its network namespace and holds `CAP_NET_ADMIN` in it, which
-/// `ip` and `nft` need. The route is chosen once: the unprivileged one first, and
-/// `sudo -n unshare -rn` when the kernel or `AppArmor` blocks unprivileged user
-/// namespaces (Ubuntu 24.04 does by default). Escalating the same namespace
-/// shape instead of creating a bare `sudo unshare -n` keeps the inner run's
-/// filesystem identity the one it has without a namespace: a net namespace
-/// created as real root would run the whole scenario as root, where the fixture,
-/// its files and the client's own layout are no longer the user's.
+/// The row needs a namespace of its own to drop its fixture's packets, and both
+/// routes ask for a **user and network namespace** (`unshare -rn`), so the inner
+/// run owns the namespace and holds `CAP_NET_ADMIN` in it, which `ip` and `nft`
+/// need. The unprivileged route is the one that also keeps the run's own
+/// filesystem identity: the mapped uid still owns the fixture directories and the
+/// runner-owned `TMPDIR` base the hermetic environment is created in. Ubuntu
+/// 24.04 and later, including the 26.04 CI runner, refuse unprivileged user
+/// namespaces through `AppArmor`, which fails the call with `write failed
+/// /proc/self/uid_map: Operation not permitted`; `kernel.apparmor_restrict_unprivileged_userns`
+/// has to be `0` for the route to work, and the `fast-tests` job of the CI
+/// workflow lifts it for its ephemeral runner before the shard runs.
+///
+/// The fallback is `sudo -n unshare -n`, a network namespace owned by the initial
+/// user namespace with the scenario running as real root. It is a last resort and
+/// not a substitute: the fixture, its directories and the client's layout then
+/// belong to root rather than to the user who started the run, which is nothing a
+/// developer host ever exercises.
 ///
 /// Neither route working is a hard failure: the scenario needs a namespace of its
-/// own to drop its fixture's packets, so it refuses to skip silently. The inner
-/// run receives the environment it needs on its own command line (`env`), because
-/// `sudo` resets the environment: the namespace marker, the temporary directory
-/// the fixtures are created in, the attach binary Cargo points the tests at, and,
-/// when the harness sets it, the daemon binary.
+/// own to drop its fixture's packets, so it refuses to skip silently, and the
+/// message names both commands and the sysctl. The inner run receives the
+/// environment it needs on its own command line (`env`), because `sudo` resets the
+/// environment: the namespace marker, the temporary directory the fixtures are
+/// created in, the attach binary Cargo points the tests at, and, when the harness
+/// sets it, the daemon binary.
 fn run_in_network_namespace(module: &str, leaf: &str) {
     use std::process::Command as _Command;
     let exe = std::env::current_exe().expect("path of the running test binary");
@@ -1150,19 +1159,21 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
         command
     } else {
         let escalated = _Command::new("sudo")
-            .args(["-n", "unshare", "-r", "-n", "true"])
+            .args(["-n", "unshare", "-n", "true"])
             .status()
             .is_ok_and(|status| status.success());
         assert!(
             escalated,
             "the attach liveness kernel scenario needs a private network namespace: neither \
-             `unshare -rn` (unprivileged user namespaces) nor `sudo -n unshare -rn` works on this \
-             host; the scenario refuses to skip. On Ubuntu 24.04 unprivileged user namespaces are \
-             blocked by `AppArmor` (`kernel.apparmor_restrict_unprivileged_userns`), so the \
-             escalated route needs passwordless sudo"
+             `unshare -rn` (unprivileged user namespaces) nor `sudo -n unshare -n` works on this \
+             host, and the scenario refuses to skip. The unprivileged route is the one a developer \
+             host runs: `AppArmor` refuses it with `write failed /proc/self/uid_map: Operation not \
+             permitted` until `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows \
+             it, and Ubuntu 24.04 and later, including the 26.04 CI runner, default to the \
+             restriction; the escalated route needs passwordless sudo"
         );
         let mut command = _Command::new("sudo");
-        command.args(["-n", "unshare", "-r", "-n"]);
+        command.args(["-n", "unshare", "-n"]);
         command
     };
     // Both branches hand the environment over through `env`, because `sudo`
@@ -1216,7 +1227,6 @@ fn inherited_for_namespace() -> Vec<(String, OsString)> {
     inherited
 }
 
-/// Brings loopback up inside the private network namespace of the row.
 /// Asserts the tools the network-namespace rows drive, each with the step it
 /// serves.
 ///
@@ -1262,6 +1272,7 @@ fn tool_on_path(tool: &str) -> bool {
     })
 }
 
+/// Brings loopback up inside the private network namespace of the row.
 /// Brings loopback up inside the private network namespace of the row.
 fn set_loopback_up() {
     use std::process::Command as _Command;
