@@ -93,6 +93,25 @@ impl Fixture {
     fn publish(&self, event: &Value) {
         self.with(|state| publish_to(&state.subscribers, event));
     }
+
+    /// Writes `bytes` as session output on the newest open attach stream.
+    fn output(&self, bytes: &[u8]) {
+        self.with(|state| {
+            let mut stream = state.streams.last().expect("an open attach stream");
+            stream.write_all(bytes).expect("write session output");
+        });
+    }
+}
+
+/// A `subscription_lagged` event: the daemon dropped session events for this
+/// subscriber.
+fn subscription_lagged() -> Value {
+    json!({
+        "v": PROTOCOL_VERSION.get(),
+        "event": "subscription_lagged",
+        "channel": "session",
+        "skipped": 3,
+    })
 }
 
 fn publish_to(subscribers: &[UnixStream], event: &Value) {
@@ -645,4 +664,64 @@ fn a_reconnectable_stream_loss_writes_no_error_record() {
         shown(&[root_state("working"), root_blocked("question")]),
         "no error record and no restated record across the reattach"
     );
+}
+
+/// The daemon dropped events for this subscriber while the session turned
+/// blocked: the client re-inspects on `subscription_lagged` and the record
+/// follows the inspected state.
+#[test]
+fn a_lagged_subscription_re_inspects_the_session() {
+    let (fixture, client) = start(State {
+        session: session("working", 1),
+        ..State::default()
+    });
+    wait_seeded(&fixture);
+    client.read_until("the working record", &root_state("working"));
+
+    // The transition happened, but its event was among the dropped ones.
+    fixture.with(|state| state.session = session("blocked", 2));
+    fixture.publish(&subscription_lagged());
+    client.read_until("the blocked record", &root_state("blocked"));
+    assert_eq!(
+        shown(&client.reports()),
+        shown(&[root_state("working"), root_state("blocked")])
+    );
+    client.detach();
+}
+
+/// A CSI sequence the session output leaves open while the state goes
+/// `working -> blocked -> working`: the records wait, the newest pending body
+/// equals the one already written, and nothing is written when the sequence
+/// closes.
+#[test]
+fn a_held_record_back_at_the_written_state_is_not_written_again() {
+    let (fixture, client) = start(State {
+        session: session("working", 1),
+        ..State::default()
+    });
+    wait_seeded(&fixture);
+    client.read_until("the working record", &root_state("working"));
+
+    let open = b"\x1b[1;2;3;4;5;";
+    fixture.output(open);
+    client.read_until("the open sequence to reach the client", open);
+    fixture.publish(&agent_state("blocked", None, 2));
+    fixture.publish(&agent_state("working", None, 3));
+    // The client reads its subscription in order: once it re-inspects on the
+    // lag event, both transitions before it have been handled.
+    let inspects = fixture.count(protocol::method::SESSION_INSPECT);
+    fixture.with(|state| state.session = session("working", 3));
+    fixture.publish(&subscription_lagged());
+    poll_until("the client to handle the transitions", || {
+        (fixture.count(protocol::method::SESSION_INSPECT) > inspects).then_some(())
+    });
+
+    fixture.output(b"m sequence-closed");
+    client.read_until("the closed sequence", b"sequence-closed");
+    assert_eq!(
+        shown(&client.reports()),
+        shown(&[root_state("working")]),
+        "no record repeats the written one"
+    );
+    client.detach();
 }
