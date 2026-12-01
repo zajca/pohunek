@@ -26,7 +26,15 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
 
+#[path = "support/process_guard.rs"]
+mod process_guard;
+
 use plugin_harness::Harness;
+// The in-process daemon's workers are children of the test process, so the
+// environment's worker guard leaves them to the registry, which a panicking
+// test never drops; the process guard ends every process below the fixture
+// root while the test unwinds.
+use process_guard::ProcessGuard;
 
 /// The opener of a program-status report.
 const REPORT_OPEN: &[u8] = b"\x1b]7501;";
@@ -35,9 +43,11 @@ const REPORT_ST: &[u8] = b"\x1b\\";
 /// Detach shortcut byte of the attach client.
 const DETACH_BYTE: u8 = 0x1d;
 /// Output the shell produces once the session is up.
-const READY_COMMAND_SUFFIX: &str = "echo ready-$((6*7))";
+/// It holds no keyword of the shell manifest: the screen rules would otherwise
+/// keep reporting a state the terminal title no longer drives.
+const READY_COMMAND_SUFFIX: &str = "echo marker-$((6*7))";
 /// The marker the shell prints for `READY_COMMAND_SUFFIX`.
-const READY_MARKER: &[u8] = b"ready-42";
+const READY_MARKER: &[u8] = b"marker-42";
 /// Byte length of the input the recorder scenario feeds through the client.
 const RECORDER_INPUT_BYTES: usize = 16;
 /// The input bytes the recorder scenario types through the client.
@@ -54,6 +64,29 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// Every whole program-status report of `transcript`, in order.
+fn reports(transcript: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = transcript;
+    while let Some(start) = find(rest, REPORT_OPEN) {
+        let Some(len) = find(&rest[start..], REPORT_ST) else {
+            break;
+        };
+        let end = start + len + REPORT_ST.len();
+        out.push(rest[start..end].to_vec());
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// Readable form of a report list for assertion messages.
+fn shown(reports: &[Vec<u8>]) -> Vec<String> {
+    reports
+        .iter()
+        .map(|report| String::from_utf8_lossy(report).escape_debug().to_string())
+        .collect()
 }
 
 /// One attached client on its own pseudo terminal.
@@ -197,13 +230,30 @@ async fn session(harness: &Harness) -> String {
 #[tokio::test]
 async fn the_attached_session_state_reaches_the_client_terminal_as_records() {
     let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
     let id = session(&harness).await;
     let runtime_id = runtime_id(&harness, &id).await;
+
+    // The session is idle before the attach, so the attach's first record is
+    // `idle`: no turn was seen yet.
+    let (code, sent) = harness
+        .json(&["session", "input", &id, &title_command("rea", "dy")])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    wait_until("the daemon to publish idle", || async {
+        let (code, inspected) = harness.json(&["session", "inspect", &id]).await;
+        assert_eq!(code, 0, "{inspected}");
+        (inspected["ok"]["activity"] == "idle").then_some(())
+    })
+    .await;
     let attached = Attached::start(&harness, &id);
 
     // The attach is up and has painted the session screen.
     attached
         .read_until("the repaint to show the screen", READY_MARKER)
+        .await;
+    attached
+        .read_until("the idle record", &record("idle", runtime_id.as_deref()))
         .await;
 
     // working -> blocked -> idle after work. Each record must be exact, in
@@ -225,11 +275,96 @@ async fn the_attached_session_state_reaches_the_client_terminal_as_records() {
             .await;
     }
 
+    // The whole record stream: `idle` first, the driven states in order, the
+    // detach's `clear` last, and never the same record twice in a row (a
+    // restated state writes nothing). The daemon may publish a passing
+    // `working` while the shell runs a driver command, so the driven states
+    // are a subsequence, not the whole list.
     let ended = attached.detach().await;
+    let got = reports(&ended);
+    let expected = [
+        record("idle", runtime_id.as_deref()),
+        record("working", runtime_id.as_deref()),
+        record("blocked", runtime_id.as_deref()),
+        record("done", runtime_id.as_deref()),
+        record("clear", None),
+    ];
+    assert_eq!(got.first(), expected.first(), "{:?}", shown(&got));
+    assert_eq!(got.last(), expected.last(), "{:?}", shown(&got));
     assert!(
-        find(&ended, &record("clear", None)).is_some(),
-        "the detach clears the records: {}",
-        String::from_utf8_lossy(&ended)
+        got.windows(2).all(|pair| pair[0] != pair[1]),
+        "no record repeats its predecessor: {:?}",
+        shown(&got)
+    );
+    let mut rest = got.iter();
+    assert!(
+        expected
+            .iter()
+            .all(|wanted| rest.any(|report| report == wanted)),
+        "the driven records arrive in order: {:?}",
+        shown(&got)
+    );
+
+    harness.stop().await;
+}
+
+/// A session stopped while attached ends the attach with exactly one `error`
+/// record, and the attach writes no `clear` after it: the terminal keeps
+/// showing that the session ended.
+#[tokio::test]
+async fn a_stopped_session_ends_with_one_error_record() {
+    let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
+    let id = session(&harness).await;
+    let runtime_id = runtime_id(&harness, &id).await;
+    let attached = Attached::start(&harness, &id);
+    attached
+        .read_until("the repaint to show the screen", READY_MARKER)
+        .await;
+    let (code, sent) = harness
+        .json(&["session", "input", &id, &title_command("wor", "king")])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    attached
+        .read_until(
+            "the working record",
+            &record("working", runtime_id.as_deref()),
+        )
+        .await;
+
+    let (code, stopped) = harness.json(&["session", "stop", &id]).await;
+    assert_eq!(code, 0, "{stopped}");
+    let Attached {
+        seen,
+        transcript,
+        writer,
+        mut child,
+    } = attached;
+    let status = guard(
+        "the client to exit after the stop",
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .expect("join the wait")
+    .expect("wait for the client");
+    assert!(status.success(), "the attach ends with exit 0: {status:?}");
+    drop(writer);
+    transcript.join().expect("transcript thread");
+    let ended = seen.lock().expect("transcript lock").clone();
+
+    let reports = reports(&ended);
+    let error = record("error", runtime_id.as_deref());
+    assert_eq!(
+        reports.iter().filter(|report| **report == error).count(),
+        1,
+        "exactly one error record: {:?}",
+        shown(&reports)
+    );
+    assert_eq!(
+        reports.last(),
+        Some(&error),
+        "the error record is the last: {:?}",
+        shown(&reports)
     );
 
     harness.stop().await;
@@ -241,6 +376,7 @@ async fn the_attached_session_state_reaches_the_client_terminal_as_records() {
 #[tokio::test]
 async fn no_program_status_record_reaches_the_session_input() {
     let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
     let id = session(&harness).await;
     let runtime_id = runtime_id(&harness, &id).await;
     let mut attached = Attached::start(&harness, &id);
@@ -420,6 +556,7 @@ async fn record_agent_session(harness: &Harness) -> String {
 #[tokio::test]
 async fn a_reported_blocked_kind_rides_and_a_missing_one_stays_off() {
     let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
     let id = record_agent_session(&harness).await;
     let runtime_id = runtime_id(&harness, &id).await;
     let attached = Attached::start(&harness, &id);
@@ -461,6 +598,7 @@ async fn a_reported_blocked_kind_rides_and_a_missing_one_stays_off() {
 #[tokio::test]
 async fn the_off_switch_keeps_every_record_off() {
     let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
     let config_dir = harness.env.config_home().join("pohunek");
     std::fs::create_dir_all(&config_dir).expect("create the config directory");
     std::fs::write(
