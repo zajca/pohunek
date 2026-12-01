@@ -100,6 +100,16 @@ struct Attached {
 impl Attached {
     /// Starts `pohunek attach <id>` on a pseudo terminal.
     fn start(harness: &Harness, id: &str) -> Self {
+        Self::spawn(harness, id, None)
+    }
+
+    /// Starts `pohunek attach <id>` with stdin on a pseudo terminal and stdout
+    /// redirected into `stdout_file`, as a shell redirection does.
+    fn start_redirected(harness: &Harness, id: &str, stdout_file: &std::path::Path) -> Self {
+        Self::spawn(harness, id, Some(stdout_file))
+    }
+
+    fn spawn(harness: &Harness, id: &str, stdout_file: Option<&std::path::Path>) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -111,14 +121,28 @@ impl Attached {
         let std_command = harness
             .env
             .command(pohunek_test_support::bin_exe("pohunek"));
-        let mut command = CommandBuilder::new(std_command.get_program());
+        let mut command = match stdout_file {
+            None => {
+                let mut command = CommandBuilder::new(std_command.get_program());
+                command.args(["attach", id]);
+                command
+            }
+            Some(stdout_file) => {
+                let mut command = CommandBuilder::new("/bin/sh");
+                command.arg("-c");
+                command.arg("exec \"$0\" attach \"$1\" > \"$2\"");
+                command.arg(std_command.get_program());
+                command.arg(id);
+                command.arg(stdout_file);
+                command
+            }
+        };
         command.env_clear();
         for (name, value) in std_command.get_envs() {
             if let Some(value) = value {
                 command.env(name, value);
             }
         }
-        command.args(["attach", id]);
         command.cwd(harness.env.cwd());
         let child = pair.slave.spawn_command(command).expect("start the attach");
         drop(pair.slave);
@@ -730,6 +754,53 @@ async fn a_record_never_splits_an_open_sequence_of_the_agent() {
         String::from_utf8_lossy(&ended)
     );
     advance(&harness, SPLIT_AGENT_STEPS[2]);
+
+    harness.stop().await;
+}
+
+/// An attach whose stdout is redirected to a file writes the session output
+/// there but no program-status record: not for a published state, not on
+/// detach.
+#[tokio::test]
+async fn a_redirected_stdout_receives_no_record() {
+    let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
+    let id = session(&harness).await;
+    let stdout_file = harness.env.cwd().join("attach-stdout.bin");
+    let attached = Attached::start_redirected(&harness, &id, &stdout_file);
+    let read_stdout = || std::fs::read(&stdout_file).unwrap_or_default();
+    wait_until(
+        "the session output to reach the redirected stdout",
+        || async { find(&read_stdout(), READY_MARKER).map(|_| ()) },
+    )
+    .await;
+
+    // The daemon publishes working while the client is attached.
+    let (code, sent) = harness
+        .json(&["session", "input", &id, &title_command("wor", "king")])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    wait_until("the daemon to publish working", || async {
+        let (code, inspected) = harness.json(&["session", "inspect", &id]).await;
+        assert_eq!(code, 0, "{inspected}");
+        (inspected["ok"]["activity"] == "working").then_some(())
+    })
+    .await;
+
+    // A terminal stdout always gets `state=clear` on detach, so a file that
+    // holds no opener after the detach proves the stdout check held.
+    attached.detach().await;
+    let written = read_stdout();
+    assert!(
+        find(&written, READY_MARKER).is_some(),
+        "the session output reaches the redirected stdout: {}",
+        String::from_utf8_lossy(&written)
+    );
+    assert!(
+        find(&written, REPORT_OPEN).is_none(),
+        "no program-status record reaches a redirected stdout: {}",
+        String::from_utf8_lossy(&written).escape_debug()
+    );
 
     harness.stop().await;
 }

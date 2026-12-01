@@ -24,6 +24,8 @@ mod attach_ended_refused;
 mod attach_menu_keys;
 #[path = "attach_program_status.rs"]
 mod attach_program_status;
+#[path = "attach_program_status_fixture.rs"]
+mod attach_program_status_fixture;
 #[path = "attach_stream_input.rs"]
 mod attach_stream_input;
 #[path = "attach_synchronized_repaint.rs"]
