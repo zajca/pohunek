@@ -1,0 +1,34 @@
+## Unreleased (2026-12-01, remote attach detects a half-open overlay connection, #2539)
+
+- A remote `pohunek attach` no longer hangs when the overlay connection dies
+  silently. The client sets TCP keepalive on the raw attach stream: idle and
+  probe interval come from `attach_liveness_interval_seconds` and the probe
+  count from `attach_liveness_timeout_seconds`, so a peer that vanished without
+  a close fails the socket after about the timeout. Two new `attach.conf` keys
+  carry the bounds (defaults 10 s and 30 s; the file is the one the reconnect
+  settings already live in, and `pohunek setup config` installs them commented
+  at their defaults). The timeout must be at least twice the interval, and `0`
+  turns the detection off.
+- A transport failure of the attach stream now reconnects instead of ending the
+  attach with an I/O error: a timeout prints
+  `[pohunek] attach connection for session <id> stopped responding;
+  reconnecting`, a reset or an unreachable route prints the same line with
+  `was reset`. The reconnect uses the existing window, interval and attempt
+  cap, and it skips the detach query, which would travel the same dead path.
+- A reattach that delivered session output starts a fresh reconnect window and
+  attempt count, so a second outage later in the same attach is retried on its
+  own budget instead of ending at the leftover count of the first one.
+- The client deliberately sets no Linux `TCP_USER_TIMEOUT`: it also aborts a
+  peer that only advertises a zero window, which a program that does not read
+  its input produces, so it would tear down a live session. The bound covers an
+  idle stream; a stream whose input the daemon has not acknowledged is reported
+  only when the kernel stops retransmitting (roughly fifteen minutes). The
+  local unix-socket attach has no keepalive and is unchanged.
+- Regression coverage: `crates/cli/tests/attach_liveness.rs` runs the built CLI
+  over the overlay transport against a loopback fixture daemon. One scenario
+  resets the stream instead of closing it and expects a reconnect, one gives a
+  reattached stream a fresh budget under a one-attempt cap and expects both
+  outages retried, one validates the keys and the `0` off switch, one keeps a
+  receive window closed past the timeout and expects no teardown, and one runs
+  in a network namespace with a packet drop on loopback and expects the kernel
+  keepalive to report the loss and the attach to reattach.

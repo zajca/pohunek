@@ -22,6 +22,8 @@ mod assistant_setup_install;
 mod attach_conf_duration;
 #[path = "attach_ended_refused.rs"]
 mod attach_ended_refused;
+#[path = "attach_liveness.rs"]
+mod attach_liveness;
 #[path = "attach_menu_keys.rs"]
 mod attach_menu_keys;
 #[path = "attach_program_status.rs"]

@@ -1083,6 +1083,23 @@ repainting when the offset is still retained, and falls back to the gap plus
 snapshot repaint when it is not. The frame contract is additive and opt-in; a
 client that never asks for framing keeps the raw opaque byte stream.
 
+A client that attaches over the overlay transport also sets TCP keepalive on
+its raw stream (#2539): the idle time and the probe interval are
+`attach_liveness_interval_seconds` and the probe count follows from
+`attach_liveness_timeout_seconds` (`ceil((T - I) / I)`), so a peer that
+vanished without a close — a suspended laptop, a changed overlay route, a
+dropped NAT mapping — fails the socket with `ETIMEDOUT` after about the
+timeout instead of leaving the client blocked in a read. A reset or an
+unreachable route surfaces the same way, and every such failure reconnects
+inside the existing budget instead of ending the attach. The client
+deliberately sets no Linux `TCP_USER_TIMEOUT`: that option also aborts a peer
+which only advertises a zero window, and an attached program that does not
+read its input produces exactly that, so the option would tear down a live
+session. The bound covers an idle stream; a stream whose input the daemon has
+not acknowledged is reported only when the kernel stops retransmitting
+(roughly fifteen minutes). The local Unix-socket transport has no kernel
+keepalive and its behavior is unchanged.
+
 The worker scans the replay range before it seeds the replay, because a range
 whose bytes would answer a terminal query or fire a side effect a second time
 falls back to the snapshot repaint (#2630). The scan matches a listed set of
