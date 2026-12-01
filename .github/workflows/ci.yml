@@ -1447,21 +1447,26 @@ jobs:
             echo "sparse tree of $(wc -l < "$sparse") files"
           fi
 
-      # The attach liveness kernel scenario enters its private user and network
-      # namespace with `unshare -rn` and expects the run's own filesystem
-      # identity inside it: its hermetic fixtures live in the runner-owned
-      # `TMPDIR` base, and a namespace without that identity would fail to
-      # create them. Ubuntu 24.04 and later, this runner included, ship
+      # The attach liveness kernel scenario enters its private network namespace
+      # with `unshare -rn` as the user who runs the shard: its hermetic fixtures
+      # live in the runner-owned `0700` `TMPDIR` base, so the route has to keep
+      # that identity, which the mapped user namespace does. Ubuntu 24.04 and
+      # later, this runner included, ship
       # `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses the call
       # with `write failed /proc/self/uid_map: Operation not permitted`. The
       # runner is ephemeral and the knob is per boot, so it is lifted here
-      # instead of escalating the scenario to real root.
+      # rather than letting the row fall back to a root-run namespace; the row
+      # refuses that fallback under CI, so a lost step fails instead of passing.
       - name: Allow unprivileged user namespaces (attach liveness kernel row)
         shell: bash
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          sysctl kernel.apparmor_restrict_unprivileged_userns
+          value="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
+          if [ "$value" != 0 ]; then
+            echo "::error::kernel.apparmor_restrict_unprivileged_userns is $value after the write; the attach liveness kernel row needs unprivileged user namespaces"
+            exit 1
+          fi
 
       # No dependency on Clippy, PostgreSQL, PTYs, or the release build.
       - name: Run fast shard

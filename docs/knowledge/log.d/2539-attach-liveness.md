@@ -55,10 +55,15 @@
   hermetic fixtures stay in the runner-owned `TMPDIR` base. Ubuntu 24.04 and
   later, including the 26.04 CI runner, default to
   `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses that call with
-  `write failed /proc/self/uid_map: Operation not permitted`, so the CI workflow
-  lifts the knob for its ephemeral runner before the shard runs; a host where
-  neither that route nor `sudo -n unshare -n` works fails the row instead of
-  skipping it, with a message naming both commands and the sysctl. The
-  prerequisites (iproute2, `nftables`, the capability, loopback) and the wait for
-  the client's first session byte each assert with the step that did not happen
-  instead of waiting for the hang guard.
+  `write failed /proc/self/uid_map: Operation not permitted`, so both workflows
+  that run the shard lift the knob for their ephemeral runner before it runs;
+  the `fast-tests` job of `ci.yml` and the `tests` job of `gate-tests.yml`,
+  because the release gate runs the same shard. A CI run refuses the
+  `sudo -n unshare -n` fallback, which runs the scenario as real root and is
+  nothing a developer host exercises, so a workflow that loses the step fails
+  naming it; on a developer host that fallback stays available, and a host where
+  neither route works fails the row instead of skipping it, with a message
+  naming both commands and the sysctl. The prerequisites (iproute2, `nftables`,
+  the capability, loopback) and the wait for the client's first session byte
+  each assert with the step that did not happen instead of waiting for the hang
+  guard.

@@ -1119,23 +1119,24 @@ fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
 
 /// Runs this test binary's `leaf` scenario in a private network namespace.
 ///
-/// The row needs a namespace of its own to drop its fixture's packets, and both
-/// routes ask for a **user and network namespace** (`unshare -rn`), so the inner
-/// run owns the namespace and holds `CAP_NET_ADMIN` in it, which `ip` and `nft`
-/// need. The unprivileged route is the one that also keeps the run's own
-/// filesystem identity: the mapped uid still owns the fixture directories and the
-/// runner-owned `TMPDIR` base the hermetic environment is created in. Ubuntu
-/// 24.04 and later, including the 26.04 CI runner, refuse unprivileged user
-/// namespaces through `AppArmor`, which fails the call with `write failed
-/// /proc/self/uid_map: Operation not permitted`; `kernel.apparmor_restrict_unprivileged_userns`
-/// has to be `0` for the route to work, and the `fast-tests` job of the CI
-/// workflow lifts it for its ephemeral runner before the shard runs.
+/// The row needs a namespace of its own to drop its fixture's packets. The
+/// unprivileged route (`unshare -rn`) creates a **user and network namespace**:
+/// the inner run owns the network namespace, so it holds `CAP_NET_ADMIN` in it,
+/// which `ip` and `nft` need, and the mapped uid keeps the run's own filesystem
+/// identity, so the fixture directories and the `TMPDIR` base the hermetic
+/// environment is created in stay writable. Ubuntu 24.04 and later, including the
+/// 26.04 CI runner, refuse unprivileged user namespaces through `AppArmor`, which
+/// fails the call with `write failed /proc/self/uid_map: Operation not permitted`;
+/// `kernel.apparmor_restrict_unprivileged_userns` has to be `0` for the route to
+/// work, and both workflows that run this shard lift it for their ephemeral
+/// runner before the shard runs.
 ///
 /// The fallback is `sudo -n unshare -n`, a network namespace owned by the initial
-/// user namespace with the scenario running as real root. It is a last resort and
-/// not a substitute: the fixture, its directories and the client's layout then
-/// belong to root rather than to the user who started the run, which is nothing a
-/// developer host ever exercises.
+/// user namespace with the scenario running as real root: the fixture, its
+/// directories and the client's layout belong to root rather than to the user who
+/// started the run. That is nothing a developer host exercises, so a CI run never
+/// takes it: a workflow that forgets the sysctl step has to fail here instead of
+/// passing on the weaker route.
 ///
 /// Neither route working is a hard failure: the scenario needs a namespace of its
 /// own to drop its fixture's packets, so it refuses to skip silently, and the
@@ -1158,6 +1159,19 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
         command.args(["-r", "-n"]);
         command
     } else {
+        // A CI run must not take the root route: both workflows that run this
+        // shard lift the AppArmor restriction so the unprivileged route works,
+        // and a workflow that loses that step has to fail here instead of
+        // running a scenario nothing else validates.
+        assert!(
+            std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true"),
+            "the attach liveness kernel scenario needs the unprivileged user and network \
+             namespace, and `unshare -rn` fails on this CI runner. The workflows that run this \
+             shard lift `kernel.apparmor_restrict_unprivileged_userns` before it, so either the \
+             step is missing or it did not take effect. Refusing the `sudo -n unshare -n` \
+             fallback: it runs the scenario as real root, a route no developer host and no other \
+             CI job exercises"
+        );
         let escalated = _Command::new("sudo")
             .args(["-n", "unshare", "-n", "true"])
             .status()
@@ -1245,8 +1259,9 @@ fn assert_namespace_tools() {
         "the attach liveness kernel scenario needs nftables (`nft`) on PATH to drop and restore \
          the fixture's packets inside its network namespace; it is not installed"
     );
-    // The rules need `CAP_NET_ADMIN` in this namespace, which both routes grant
-    // to the owner of the user namespace they create.
+    // The rules need `CAP_NET_ADMIN` in this network namespace: the unprivileged
+    // route holds it through the user namespace it owns, the escalated fallback
+    // as real root.
     let listed = _Command::new("nft")
         .arg("list")
         .arg("ruleset")
@@ -1272,7 +1287,6 @@ fn tool_on_path(tool: &str) -> bool {
     })
 }
 
-/// Brings loopback up inside the private network namespace of the row.
 /// Brings loopback up inside the private network namespace of the row.
 fn set_loopback_up() {
     use std::process::Command as _Command;

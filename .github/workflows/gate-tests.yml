@@ -191,6 +191,26 @@ jobs:
       - name: Verify exhaustive disjoint test partitions
         run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst" check
 
+      # The cli shard holds the attach liveness kernel row, which enters its
+      # private network namespace with `unshare -rn` as the user who runs the
+      # gate: its hermetic fixtures live in the runner-owned `0700` `TMPDIR` base,
+      # so the route has to keep that identity. `ubuntu-24.04` ships
+      # `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses the call
+      # with `write failed /proc/self/uid_map: Operation not permitted`, and the
+      # row refuses the root fallback under CI. The runner is ephemeral and the
+      # knob is per boot, so it is lifted here; `ci.yml` lifts it in
+      # `fast-tests` for the same reason.
+      - name: Allow unprivileged user namespaces (attach liveness kernel row)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          value="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
+          if [ "$value" != 0 ]; then
+            echo "::error::kernel.apparmor_restrict_unprivileged_userns is $value after the write; the attach liveness kernel row needs unprivileged user namespaces"
+            exit 1
+          fi
+
       # Every shard runs before the step fails, so one red shard does not hide
       # another.
       - name: Test
