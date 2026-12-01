@@ -4,7 +4,7 @@
   holds any query-shaped sequence — a sequence that asks the terminal to
   answer. The conservative shape rule (an OSC payload ending `?`, a CSI final
   byte `c` or `n`, a DECRQM `$p`, the kitty `?u` query, XTVERSION `>q`, the
-  window-ops report queries `14`/`16`/`18`/`20`/`21` t, a DECRQSS `$q`,
+  window-ops report queries `14`/`16`/`18`/`20`/`21` t, a DECRQSS `$q` or an XTGETTCAP `+q`,
   beside the side-effect OSCs `52`/`9`/`777`) replaces the literal scan list
   of #2617, so the OSC color and palette queries, the `OSC 7501;?` probe,
   `CSI ? 6 n`, `CSI 14 t`/`CSI 18 t` and the DCS queries are caught without

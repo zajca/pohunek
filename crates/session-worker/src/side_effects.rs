@@ -17,16 +17,20 @@
 //! the disconnect completes from replayed tail bytes and answers a second time.
 //! A sequence truncated at the end of the scanned range is not flagged: its
 //! tail arrives as live output, so replaying the head is byte-identical to live
-//! delivery and cannot produce a stale reply.
+//! delivery and cannot produce a stale reply. The side-effect OSCs are the
+//! deliberate exception: they are flagged as soon as their payload starts,
+//! open-ended or not, because replaying a clipboard set or a notification
+//! from stale bytes is the side effect the scan exists for.
 
 /// How far the origin scan looks back before a resume boundary to find the
 /// start of an escape sequence that straddles it.
 ///
 /// A straddling sequence head longer than this is not caught: the scan treats
-/// the boundary as clean and the replay proceeds, so the bound costs replay
-/// coverage only on pathological output (an escape sequence whose head exceeds
-/// 4 KiB), never correctness of the sequences the scan does see.
-const SEQUENCE_BACKSCAN_BYTES: usize = 4096;
+/// the boundary as clean and the replay proceeds. Real query heads are a few
+/// dozen bytes, so the residual is pathological output (an escape sequence
+/// whose head exceeds 64 KiB); the bound keeps the backward scan negligible
+/// beside the forward scan of the replay range, which is at least as long.
+const SEQUENCE_BACKSCAN_BYTES: usize = 64 * 1024;
 
 /// The retained ring bytes as at most two contiguous slices.
 ///
@@ -153,7 +157,11 @@ pub(crate) fn replay_scan_origin(
 ///   program-status probe. A payload that merely contains `?` (a query string
 ///   of an `OSC 8` hyperlink URL) is not a terminal query.
 /// - an `OSC 52;…`, `OSC 9;…` or `OSC 777;…` with a payload — clipboard set
-///   and notifications, the side-effect set.
+///   and notifications, the side-effect set. These are flagged as soon as
+///   the payload starts, even while it is still open at the end of `bytes`:
+///   replaying a clipboard set or a notification from stale bytes is the
+///   side effect the scan exists for, and an open payload's tail is the
+///   program's own continuation.
 /// - a CSI with final byte `c` — device attributes, any parameter form
 ///   (primary, secondary, tertiary, DEC private).
 /// - a CSI with final byte `n` — the device-status/cursor-position report
@@ -170,11 +178,13 @@ pub(crate) fn replay_scan_origin(
 ///   21 — the window-ops report queries (text-area size, cell size, icon and
 ///   title label). The mutating subcommands (title stack `22`/`23`, resize)
 ///   replay normally.
-/// - a DCS whose parameter byte is `$` and whose final byte is `q` — DECRQSS.
+/// - a DCS whose final byte is `q` — DECRQSS (`DCS $ q … ST`) and XTGETTCAP
+///   (`DCS + q … ST`).
 ///
 /// A sequence truncated at the end of `bytes` is not flagged: its tail
 /// arrives as live output, so replaying the head is byte-identical to live
-/// delivery and cannot produce a stale reply.
+/// delivery and cannot produce a stale reply. The side-effect OSCs are the
+/// deliberate exception (they flag as soon as their payload starts).
 #[must_use]
 pub(crate) fn contains_terminal_side_effects(bytes: &RingBytes<'_>) -> bool {
     let mut index = 0;
@@ -300,9 +310,17 @@ fn osc_payload_end(bytes: &RingBytes<'_>, from: usize) -> Option<(bool, usize)> 
     None
 }
 
-/// Whether the DCS starting at `from` is a DECRQSS query.
+/// Whether the DCS starting at `from` asks the terminal for a report.
+///
+/// A DCS whose final byte is `q` requests a response — DECRQSS (`DCS $ q`)
+/// and XTGETTCAP (`DCS + q`); the tmux passthrough (`DCS tmux;…`) ends in a
+/// different final byte and replays normally.
 fn dcs_is_query(bytes: &RingBytes<'_>, from: usize) -> bool {
-    bytes.get(from) == Some(b'$') && bytes.get(from + 1) == Some(b'q')
+    let mut index = from;
+    while index < bytes.len() && (0x20..=0x3f).contains(&bytes.get(index).unwrap_or(0)) {
+        index += 1;
+    }
+    bytes.get(index) == Some(b'q')
 }
 
 /// One parsed CSI: the parameter bytes and the final byte.
@@ -520,6 +538,7 @@ mod tests {
         assert!(side_effects(b"\x1b[20t"));
         assert!(side_effects(b"\x1b[21t"));
         assert!(side_effects(b"\x1bP$qm\x1b\\"));
+        assert!(side_effects(b"\x1bP+q(dec)\x1b\\"));
     }
 
     #[test]

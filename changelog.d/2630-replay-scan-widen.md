@@ -9,7 +9,8 @@ with the known set: the OSC color and palette queries (`OSC 10;?` and every
 other payload ending `?`, including the `OSC 7501;?` probe), DECRQM
 (`CSI ? Ps $ p`), the kitty keyboard-protocol query (`CSI ? u`), XTVERSION
 (`CSI > q`), the DEC device-status query (`CSI ? 6 n`), the window size
-queries (`CSI 14 t`, `CSI 18 t`) and DECRQSS (`DCS $ q … ST`). The scan now
+queries (`CSI 14 t`, `CSI 18 t`) and the DCS queries (DECRQSS `DCS $ q … ST`,
+XTGETTCAP `DCS + q … ST`). The scan now
 starts at the escape sequence that straddles the resume point, so a query
 whose head the reattaching client received before the disconnect is never
 completed from replayed tail bytes, and a boundary the retained ring bytes

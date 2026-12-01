@@ -3036,11 +3036,14 @@ mod tests {
         }
     }
 
-    /// A resume whose replay range holds a DECRQSS request falls back to a
-    /// snapshot. (#2630 R7)
+    /// A resume whose replay range holds a DCS query falls back to a
+    /// snapshot: DECRQSS (`$q`) and XTGETTCAP (`+q`) both ask the terminal
+    /// for a report. (#2630 R7)
     #[tokio::test]
-    async fn resume_over_a_decrqss_request_falls_back_to_a_snapshot() {
-        a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1bP$qm\x1b\\").await;
+    async fn resume_over_a_dcs_query_falls_back_to_a_snapshot() {
+        for sequence in [b"\x1bP$qm\x1b\\".as_slice(), b"\x1bP+q(dec)\x1b\\"] {
+            a_resume_over_the_sequence_falls_back_to_a_snapshot(sequence).await;
+        }
     }
 
     /// A query whose head precedes the resume point and whose tail is the

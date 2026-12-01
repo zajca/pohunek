@@ -26,7 +26,7 @@ the whole screen; a replay range that would answer a terminal query or fire
 a side effect again falls back to the repaint instead (any query-shaped
 sequence: an OSC whose payload ends `?`, a CSI `c` or `n` final, a DECRQM,
 the kitty `?u` query, XTVERSION, the `14`/`18` window size queries, a
-DECRQSS, or an `OSC 52`/`OSC 9`/`OSC 777` payload), as does a boundary the
+DECRQSS or XTGETTCAP, or an `OSC 52`/`OSC 9`/`OSC 777` payload), as does a boundary the
 retained bytes cannot prove clean of an evicted sequence head.
 
 Automation can observe a managed terminal without attaching. Use

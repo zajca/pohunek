@@ -1093,8 +1093,8 @@ final byte `c` (device attributes) or `n` (the device-status and
 cursor-position report family, the DEC private `CSI ? 6 n` included), a
 DECRQM (`CSI ? Ps $ p`), the kitty keyboard-protocol query (`CSI ? u`),
 XTVERSION (`CSI > q`), the window-ops report queries (`CSI 14 t`, `CSI 18 t`)
-or a DECRQSS (`DCS $ q … ST`) — or a side-effect sequence (`OSC 52`, `OSC 9`,
-`OSC 777` with a payload). The mutating forms replay normally: a kitty
+or a DECRQSS (`DCS $ q … ST`) or an XTGETTCAP (`DCS + q … ST`) — or a
+side-effect sequence (`OSC 52`, `OSC 9`, `OSC 777` with a payload). The mutating forms replay normally: a kitty
 keyboard push or pop, a title-stack push, a soft reset, an `OSC 8` hyperlink
 whose URL carries a query string. The scan also starts at the escape sequence
 that straddles the resume point — the client kept its terminal across the
