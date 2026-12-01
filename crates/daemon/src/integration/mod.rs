@@ -493,12 +493,12 @@ pub(crate) fn injects_hooks_at_launch(
 #[must_use]
 pub fn session_hook_warning(
     homes: &ConfigHomes,
-    agent: RuntimeRef,
+    agent: &RuntimeRef,
     profile: Option<String>,
 ) -> Option<protocol::SessionWarning> {
     let label = agent.as_wire().to_owned();
     let selection = HomeSelection::from_params(profile.clone(), false).ok()?;
-    let targets = homes.existing_targets(Some(&agent), &selection).ok()?;
+    let targets = homes.existing_targets(Some(agent), &selection).ok()?;
     let target = targets.first()?;
     let status = handler::inspect_target(target);
     if !target.resolved.handler.injects_hooks_at_launch() {

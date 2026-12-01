@@ -5054,7 +5054,7 @@ impl SessionRegistry {
             }
         };
         match tokio::task::spawn_blocking(move || {
-            crate::integration::session_hook_warning(&homes, agent, profile)
+            crate::integration::session_hook_warning(&homes, &agent, profile)
         })
         .await
         {
