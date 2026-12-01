@@ -673,8 +673,17 @@ impl OutputHub {
         lock(&self.inner).resize_offset
     }
 
-    /// Whether the retained ring range `[after_offset, next)` holds a
-    /// terminal-query or side-effect sequence.
+    /// Whether replaying the retained ring range `[after_offset, next)` would
+    /// answer a terminal query or fire a side effect from stale bytes.
+    ///
+    /// The scan starts at the beginning of the escape sequence that contains
+    /// `after_offset`: the client kept its terminal across the reconnect, so a
+    /// query whose head it received before the disconnect completes from
+    /// replayed tail bytes and answers a second time. When the retained bytes
+    /// cannot prove the boundary clean of a sequence head the ring evicted,
+    /// the replay falls back to a snapshot. The ring range is scanned in
+    /// place, so the hub lock holds for the linear scan alone and never
+    /// copies the range.
     ///
     /// A range that was already evicted reports `false`: the gap path seeds a
     /// snapshot regardless. An offset at or ahead of the ring end scans an
@@ -682,12 +691,24 @@ impl OutputHub {
     #[must_use]
     pub fn replay_has_terminal_side_effects(&self, after_offset: u64) -> bool {
         let state = lock(&self.inner);
-        let next = state.ring.next_offset;
-        if after_offset < state.ring.start_offset || after_offset >= next {
+        let ring = &state.ring;
+        let next = ring.next_offset;
+        if after_offset < ring.start_offset || after_offset >= next {
             return false;
         }
-        let bytes = state.ring.bytes_from_limited(after_offset, usize::MAX);
-        crate::side_effects::contains_terminal_side_effects(&bytes)
+        let boundary =
+            usize::try_from(after_offset - ring.start_offset).unwrap_or(ring.bytes.len());
+        // At most two contiguous slices of the deque: the scan below reads
+        // them in place, so the lock holds for the linear scan alone.
+        let (head, tail) = ring.bytes.as_slices();
+        let retained = crate::side_effects::RingBytes::new(head, tail);
+        let origin =
+            crate::side_effects::replay_scan_origin(&retained, boundary, ring.start_offset == 0);
+        let from = match origin {
+            crate::side_effects::ReplayScanOrigin::From(from) => from,
+            crate::side_effects::ReplayScanOrigin::Undecidable => return true,
+        };
+        crate::side_effects::contains_terminal_side_effects(&retained.tail_from(from))
     }
 
     /// Marks output EOF and wakes every subscriber.

@@ -21,8 +21,15 @@ Exactly one attached client owns a session's PTY size and input; other attached
 clients are viewers whose input is dropped and whose resize is refused. The
 owner and the attached clients are visible on `pohunek session inspect`
 (`attach_ownership`). A viewer attach prints a notice in the CLI. A reattach
-after a short outage replays only the missing output instead of repainting the
-whole screen.
+after a short outage replays only the missing output instead of repainting
+the whole screen; a replay range that would answer a terminal query or fire
+a side effect again falls back to the repaint instead (the listed query
+shapes: an OSC whose payload ends `?`, a CSI `c` or `n` final, a DECRQM, the
+kitty `?u` query, XTVERSION, the XTWINOPS report queries
+`11`/`13`/`14`/`15`/`16`/`18`/`19`/`20`/`21` t, a DECRQSS or XTGETTCAP, or an
+`OSC 52`/`OSC 9`/`OSC 777` payload), as does a sequence straddling the resume
+point however far back its head starts, and a boundary the retained bytes
+cannot prove clean of an evicted sequence head.
 
 Automation can observe a managed terminal without attaching. Use
 `pohunek session screen <target> --json` for one rendered snapshot (its optional
