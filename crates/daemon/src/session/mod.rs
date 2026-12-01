@@ -5490,7 +5490,9 @@ impl SessionRegistry {
         // so the durable record written ahead of the spawn already holds it.
         let assigned = match native.as_ref().and_then(NativeSessionLaunch::assigned) {
             Some(assigned) => {
-                let reference = crate::agent::generate_assigned_reference()?;
+                let reference = crate::agent::generate_assigned_reference(
+                    resolved.definition.assigned_prefix(),
+                )?;
                 let argv = assigned.launch_argv(&reference);
                 Some((reference, argv))
             }

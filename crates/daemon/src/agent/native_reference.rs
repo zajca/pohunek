@@ -140,6 +140,12 @@ pub enum NativeReferenceError {
     /// Strategy `assigned` has no explicit existence declaration.
     #[error("strategy `assigned` requires native_reference.existence")]
     AssignedRequiresExistence,
+    /// The assigned-reference prefix is invalid.
+    #[error("native_reference.assigned_prefix: {reason}")]
+    AssignedPrefix {
+        /// Fixed description of the violated rule.
+        reason: &'static str,
+    },
     /// A strategy that does not use this field carries it.
     #[error("native_reference.{field} is not accepted by this strategy")]
     UnexpectedField {
@@ -232,18 +238,83 @@ impl AssignedReference {
     }
 }
 
-/// Generates a fresh assigned reference.
+/// Longest accepted `[native_reference] assigned_prefix`, in bytes.
+pub const MAX_ASSIGNED_PREFIX_BYTES: usize = 8;
+
+/// The literal core puts in front of the generated tail of an assigned
+/// reference, from `[native_reference] assigned_prefix`.
 ///
-/// The value is a hyphenated lowercase UUID: valid for agents that insist on a
-/// UUID session id and for those that accept any id. It is produced by core
-/// only; no wire or user input reaches it.
+/// An agent that only accepts its own id shape (`OpenCode` accepts a session id
+/// starting `ses`) needs the prefix before the value it resumes with, so core
+/// generates `<prefix><hyphenated UUID>`. The prefix is a declaration of the
+/// runtime, never of a caller, and only `[a-z_]` is accepted so the value stays
+/// a plain id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignedPrefix(String);
+
+impl AssignedPrefix {
+    /// Validates a declared prefix.
+    ///
+    /// # Errors
+    ///
+    /// [`NativeReferenceError::AssignedPrefix`] for an empty prefix, one longer
+    /// than [`MAX_ASSIGNED_PREFIX_BYTES`], or one with a byte outside
+    /// `[a-z_]`.
+    pub fn parse(value: &str) -> Result<Self, NativeReferenceError> {
+        if value.is_empty() {
+            return Err(NativeReferenceError::AssignedPrefix {
+                reason: "must hold 1..=8 bytes of [a-z_]",
+            });
+        }
+        if value.len() > MAX_ASSIGNED_PREFIX_BYTES {
+            return Err(NativeReferenceError::AssignedPrefix {
+                reason: "must hold at most 8 bytes",
+            });
+        }
+        if !value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        {
+            return Err(NativeReferenceError::AssignedPrefix {
+                reason: "must hold only [a-z_]",
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// The declared prefix.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        &self.0
+    }
+
+    /// The generated reference value for a UUID tail.
+    #[must_use]
+    pub fn render(&self, tail: &Uuid) -> String {
+        format!("{}{tail}", self.0)
+    }
+}
+
+/// Generates a fresh assigned reference, optionally behind `prefix`.
+///
+/// The value is a hyphenated lowercase UUID, valid for agents that insist on a
+/// UUID session id and for those that accept any id, with the runtime's own
+/// prefix in front when it declares one. It is produced by core only; no wire
+/// or user input reaches it.
 ///
 /// # Errors
 ///
 /// Returns `invalid_session_ref` if the generated value fails the id-kind
-/// guard, which a UUID never does.
-pub fn generate_assigned_reference() -> Result<SessionRef, ProtocolError> {
-    SessionRef::id(Uuid::now_v7().to_string())
+/// guard, which a prefixed UUID never does.
+pub fn generate_assigned_reference(
+    prefix: Option<&AssignedPrefix>,
+) -> Result<SessionRef, ProtocolError> {
+    let tail = Uuid::now_v7();
+    let value = match prefix {
+        Some(prefix) => prefix.render(&tail),
+        None => tail.to_string(),
+    };
+    SessionRef::id(value)
 }
 
 /// What a recovery verifies about an assigned reference before relaunch.
@@ -1475,8 +1546,8 @@ mod tests {
 
     #[test]
     fn generated_references_are_distinct_uuids_valid_as_id_references() {
-        let first = generate_assigned_reference().expect("reference");
-        let second = generate_assigned_reference().expect("reference");
+        let first = generate_assigned_reference(None).expect("reference");
+        let second = generate_assigned_reference(None).expect("reference");
         assert_ne!(first.value(), second.value());
         assert_eq!(first.kind(), super::super::SessionRefKind::Id);
         let parsed = Uuid::parse_str(first.value()).expect("a UUID");

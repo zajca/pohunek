@@ -204,6 +204,14 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         id: "integration-claude-launch-hook-v1",
         since: "0.46.0",
     },
+    RuntimeFeature {
+        id: "placement-owned-helper-v1",
+        since: "0.46.0",
+    },
+    RuntimeFeature {
+        id: "assigned-reference-prefix-v1",
+        since: "0.46.0",
+    },
 ];
 
 /// The ids of [`RUNTIME_FEATURES`], in registry order: what `host.inspect`
@@ -284,6 +292,14 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
     FeatureGate {
         feature: "placement-v1",
         rule: GateRule::Key("placement"),
+    },
+    FeatureGate {
+        feature: "placement-owned-helper-v1",
+        rule: GateRule::Key("placement.owned_helpers"),
+    },
+    FeatureGate {
+        feature: "assigned-reference-prefix-v1",
+        rule: GateRule::Key("native_reference.assigned_prefix"),
     },
     FeatureGate {
         feature: "checkout-trust-args-v1",

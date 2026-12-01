@@ -1507,6 +1507,41 @@ fn stop_deadlines(policy: protocol::StopPolicy, fallback: Duration) -> (Duration
     (grace, kill_reap)
 }
 
+/// The answer to an initialize of a worker that is already initialized by
+/// `initialize`'s transaction, `None` for a worker that may still start.
+///
+/// # Errors
+///
+/// [`ControlCode::InvalidState`] when another transaction initialized the
+/// worker, and the identity encoding failure of the PTY child.
+async fn existing_initialization(
+    shared: &Arc<Shared>,
+    initialize: &Initialize,
+) -> Result<Option<ResponseKind>, ControlError> {
+    let state = shared.state.lock().await;
+    if let (Some(transaction), Some(worker_instance_id), Some(pty)) = (
+        state.initialize_transaction.as_ref(),
+        state.worker_instance_id.as_ref(),
+        state.pty.as_ref(),
+    ) {
+        if transaction == &initialize.transaction_id {
+            return Ok(Some(ResponseKind::Initialized {
+                worker_instance_id: worker_instance_id.clone(),
+                child_process: wire_identity(pty.identity())?,
+            }));
+        }
+        return Err(control_error_message(
+            ControlCode::InvalidState,
+            "worker was already initialized by another transaction",
+            false,
+        ));
+    }
+    if state.phase != WireRuntimePhase::Uninitialized {
+        return Err(invalid_state("worker is not uninitialized"));
+    }
+    Ok(None)
+}
+
 async fn initialize_request(
     shared: &Arc<Shared>,
     connection: &Connection,
@@ -1521,32 +1556,12 @@ async fn initialize_request(
     }
     connection.selected_version.ok_or_else(identity_mismatch)?;
     let hook_schema = resolve_hook_schema(&initialize)?;
-
-    {
-        let state = shared.state.lock().await;
-        if let (Some(transaction), Some(worker_instance_id), Some(pty)) = (
-            state.initialize_transaction.as_ref(),
-            state.worker_instance_id.as_ref(),
-            state.pty.as_ref(),
-        ) {
-            if transaction == &initialize.transaction_id {
-                return Ok(ResponseKind::Initialized {
-                    worker_instance_id: worker_instance_id.clone(),
-                    child_process: wire_identity(pty.identity())?,
-                });
-            }
-            return Err(control_error_message(
-                ControlCode::InvalidState,
-                "worker was already initialized by another transaction",
-                false,
-            ));
-        }
-        if state.phase != WireRuntimePhase::Uninitialized {
-            return Err(invalid_state("worker is not uninitialized"));
-        }
+    if let Some(initialized) = existing_initialization(shared, &initialize).await? {
+        return Ok(initialized);
     }
 
     let placement_interval = placement_interval(initialize.placement_check_interval_ms)?;
+    let owned_helpers = owned_helpers(&initialize.placement_owned_helpers)?;
     let runtime_value = random_value("runtime")
         .map_err(|error| control_error(ControlCode::RuntimeFault, error, true))?;
     let worker_instance_id = WorkerInstanceId::new(runtime_value)
@@ -1602,7 +1617,14 @@ async fn initialize_request(
         &initialize.dimensions,
     )
     .await?;
-    arm_placement_check(shared, &pty, &worker_instance_id, placement_interval).await;
+    arm_placement_check(
+        shared,
+        &pty,
+        &worker_instance_id,
+        placement_interval,
+        owned_helpers,
+    )
+    .await;
     shared.initialized_tx.send_replace(true);
     shared.emit(EventKind::RuntimeStarted {
         worker_instance_id: worker_instance_id.clone(),
@@ -2433,6 +2455,31 @@ fn placement_interval(millis: Option<u64>) -> Result<Option<Duration>, ControlEr
     Ok(Some(interval))
 }
 
+/// The declared helper processes of a placement check request, empty for none.
+fn owned_helpers(
+    declarations: &[pohunek_worker_protocol::PlacementOwnedHelper],
+) -> Result<Vec<crate::placement::OwnedHelper>, ControlError> {
+    if declarations.len() > pohunek_worker_protocol::MAX_PLACEMENT_OWNED_HELPERS {
+        return Err(control_error_message(
+            ControlCode::InvalidRequest,
+            "initialize declares more placement helpers than the protocol bounds",
+            false,
+        ));
+    }
+    declarations
+        .iter()
+        .map(|declaration| {
+            crate::placement::OwnedHelper::from_declaration(declaration).ok_or_else(|| {
+                control_error_message(
+                    ControlCode::InvalidRequest,
+                    "initialize declares a placement helper outside the protocol bounds",
+                    false,
+                )
+            })
+        })
+        .collect()
+}
+
 /// Arms the placement escape check for the runtime whose PTY child `pty` is
 /// and starts its periodic run every `interval`; `None` arms nothing.
 ///
@@ -2444,6 +2491,7 @@ async fn arm_placement_check(
     pty: &PtyOwner,
     worker_instance_id: &WorkerInstanceId,
     interval: Option<Duration>,
+    owned_helpers: Vec<crate::placement::OwnedHelper>,
 ) {
     let Some(interval) = interval else {
         return;
@@ -2464,6 +2512,7 @@ async fn arm_placement_check(
         pty_session,
         worker_instance_id: worker_instance_id.to_string(),
         worker_pid: std::process::id(),
+        owned_helpers,
     });
     let checking = Arc::clone(shared);
     shared.spawn_task(async move {
@@ -12304,6 +12353,7 @@ mod tests {
             answers_program_status_probe: false,
             probe_foreground_programs: Vec::new(),
             placement_check_interval_ms: None,
+            placement_owned_helpers: Vec::new(),
             handshake_file: None,
             input_policy: protocol::InputPolicy::new(500).expect("input policy"),
         }

@@ -1052,6 +1052,21 @@ impl SessionRegistry {
             .as_deref()
             .is_some_and(|definition| definition.placement().is_some())
             .then_some(self.inner.config.placement_check_interval);
+        // A runtime that declares owned helpers gets them on the worker's
+        // placement check, which only runs when the check is armed.
+        let owned_helpers = pinned
+            .as_deref()
+            .and_then(|definition| definition.placement())
+            .map_or_else(Vec::new, |placement| {
+                placement
+                    .owned_helpers()
+                    .iter()
+                    .map(|helper| pohunek_worker_protocol::PlacementOwnedHelper {
+                        executable: helper.executable().to_owned(),
+                        argv1: helper.argv1().to_owned(),
+                    })
+                    .collect()
+            });
         // Held until this function returns: the entry is installed by then,
         // or the launch failed.
         let _launch_reservation = self.reserve_launch(&id, agent_base.clone(), hook_schema);
@@ -1065,6 +1080,7 @@ impl SessionRegistry {
                 hook_schema,
                 answers_program_status_probe,
                 placement_check,
+                owned_helpers,
                 snapshot.native_ref_kind(),
                 command,
                 &transaction_id,
@@ -1351,6 +1367,7 @@ impl SessionRegistry {
         hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
         answers_program_status_probe: bool,
         placement_check: Option<std::time::Duration>,
+        owned_helpers: Vec<pohunek_worker_protocol::PlacementOwnedHelper>,
         reference_kind: Option<SessionRefKind>,
         command: LaunchCommand,
         transaction_id: &str,
@@ -1387,6 +1404,7 @@ impl SessionRegistry {
                 hook_schema,
                 answers_program_status_probe,
                 placement_check,
+                owned_helpers,
                 reference_kind,
                 command,
                 transaction_id,
@@ -1465,6 +1483,7 @@ impl SessionRegistry {
         hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
         answers_program_status_probe: bool,
         placement_check: Option<std::time::Duration>,
+        owned_helpers: Vec<pohunek_worker_protocol::PlacementOwnedHelper>,
         reference_kind: Option<SessionRefKind>,
         command: LaunchCommand,
         transaction_id: &str,
@@ -1545,6 +1564,7 @@ impl SessionRegistry {
                     .map_err(|error| {
                         runtime_error("worker_initialize_invalid", error.to_string())
                     })?,
+                placement_owned_helpers: owned_helpers,
                 handshake_file: command.worker_file,
             })
             .await

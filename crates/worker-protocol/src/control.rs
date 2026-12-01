@@ -690,6 +690,61 @@ impl ProcessPatterns {
     }
 }
 
+/// Most helper processes one launch plan may list in
+/// [`Initialize::placement_owned_helpers`].
+pub const MAX_PLACEMENT_OWNED_HELPERS: usize = 4;
+
+/// Longest executable file name of a [`PlacementOwnedHelper`], in bytes.
+pub const MAX_OWNED_HELPER_EXECUTABLE_BYTES: usize = 64;
+
+/// Longest first argument of a [`PlacementOwnedHelper`], in bytes.
+pub const MAX_OWNED_HELPER_ARGV1_BYTES: usize = 256;
+
+/// A helper process the runtime's placement declaration owns.
+///
+/// The placement escape check leaves a marked process that left the PTY's
+/// POSIX session unreported when it is this helper, or descends from it, and
+/// its parent chain still reaches the PTY's POSIX session: the helper belongs
+/// to the generation through its own parent, and a process below it runs inside
+/// the generation's tree. A helper whose parent chain no longer reaches the
+/// session was reparented away from the generation and stays a finding.
+///
+/// The worker matches a running process only when the kernel started it as this
+/// program and put the declared argument at `argv[1]`: the executable is the
+/// file name of the process's `argv[0]`, or its kernel task name, and the
+/// argument is the element after it. A helper the runtime runs through an
+/// interpreter (`[interpreter, script, argument, ...]`, as a shebang produces)
+/// is not matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementOwnedHelper {
+    /// Exact file name of the helper's executable image.
+    pub executable: String,
+    /// Exact `argv[1]` of the helper, the argument after the program name.
+    pub argv1: String,
+}
+
+impl PlacementOwnedHelper {
+    /// Whether both fields stay within the wire bounds: a plain file name of
+    /// 1 to 64 bytes and a printable first argument of 1 to 256 bytes, neither
+    /// with a control character.
+    #[must_use]
+    pub fn within_bounds(&self) -> bool {
+        let executable = &self.executable;
+        let plain_name = !executable.is_empty()
+            && executable.len() <= MAX_OWNED_HELPER_EXECUTABLE_BYTES
+            && executable != "."
+            && executable != ".."
+            && executable
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        plain_name
+            && !self.argv1.is_empty()
+            && self.argv1.len() <= MAX_OWNED_HELPER_ARGV1_BYTES
+            && !self.argv1.chars().any(char::is_control)
+    }
+}
+
 /// Supplies the one-shot worker launch plan.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Initialize {
@@ -762,6 +817,14 @@ pub struct Initialize {
     /// A peer that predates the field ignores it and never checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_check_interval_ms: Option<u64>,
+    /// Helper processes the runtime's descriptor declares as owned by its
+    /// placement, and absent to declare none.
+    ///
+    /// The daemon sets it from the resolved launch's `[placement]
+    /// owned_helpers`. A peer that predates the field ignores it and reports
+    /// every helper as an escape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_owned_helpers: Vec<PlacementOwnedHelper>,
     /// Absolute path of the handshake file the worker writes for the agent's
     /// hooks before it starts the agent, or absent to write none.
     ///
@@ -813,6 +876,10 @@ impl Debug for Initialize {
             .field(
                 "placement_check_interval_ms",
                 &self.placement_check_interval_ms,
+            )
+            .field(
+                "placement_owned_helpers",
+                &self.placement_owned_helpers.len(),
             )
             .field("handshake_file", &self.handshake_file.is_some())
             .finish()
@@ -1829,6 +1896,7 @@ mod tests {
             answers_program_status_probe: false,
             probe_foreground_programs: Vec::new(),
             placement_check_interval_ms: None,
+            placement_owned_helpers: Vec::new(),
             handshake_file: None,
         }
     }

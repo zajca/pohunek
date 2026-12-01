@@ -17,8 +17,8 @@ use pohunek_platform::process::{HostInspector, ProcessInspector as _};
 use pohunek_test_support::hold;
 use pohunek_test_support::wait::{poll_until, wait_until, HANG_GUARD};
 use pohunek_worker_protocol::{
-    PlacementOutcome, PlacementReport, ResponseKind, RuntimeScope, SessionId, StopPolicy,
-    TransactionId, WorkerId,
+    PlacementOutcome, PlacementOwnedHelper, PlacementReport, ResponseKind, RuntimeScope, SessionId,
+    StopPolicy, TransactionId, WorkerId,
 };
 
 use crate::placement::Armed;
@@ -66,6 +66,7 @@ async fn arm(server: &Server, pty: &crate::PtyOwner, scenario: &str) {
         pty_session,
         worker_instance_id: marker(scenario),
         worker_pid: std::process::id(),
+        owned_helpers: Vec::new(),
     });
 }
 
@@ -211,6 +212,7 @@ async fn a_check_that_cannot_read_the_ptys_session_is_unobservable_not_clean() {
         pty_session: None,
         worker_instance_id: marker(scenario),
         worker_pid: std::process::id(),
+        owned_helpers: Vec::new(),
     });
 
     let found = report(&server).await;
@@ -278,12 +280,33 @@ async fn initialized_runtime_with_grace(
     after: &str,
     stop_grace: Option<std::time::Duration>,
 ) -> StartedRuntime {
+    started_runtime(
+        |images| {
+            format!(
+                "until [ -e go ]; do sleep 0.02; done\n{}{after}\n",
+                prewarm_daemon(&install_image(images, INITIALIZED_DAEMON))
+            )
+        },
+        Vec::new(),
+        stop_grace,
+    )
+    .await
+}
+
+/// Starts a runtime whose root runs `script_for(images)` once the scenario
+/// writes the `go` file, declaring `helpers` as its owned placement helpers.
+///
+/// Returns once the immediate check ran and found nothing, so a later
+/// `Escaped` result can only come from a check made after `script_for`'s
+/// processes exist.
+async fn started_runtime(
+    script_for: impl FnOnce(&Path) -> String,
+    helpers: Vec<PlacementOwnedHelper>,
+    stop_grace: Option<std::time::Duration>,
+) -> StartedRuntime {
     let images = pohunek_test_support::tempdir().expect("image directory");
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
-    let script = format!(
-        "until [ -e go ]; do sleep 0.02; done\n{}{after}\n",
-        prewarm_daemon(&install_image(images.path(), INITIALIZED_DAEMON))
-    );
+    let script = script_for(images.path());
     let server = super::environment_fixture(directory.path(), "abcd2345")
         .await
         .expect("bind worker");
@@ -301,6 +324,7 @@ async fn initialized_runtime_with_grace(
     initialize.placement_check_interval_ms = Some(
         u64::try_from(MAX_PLACEMENT_CHECK_INTERVAL.as_millis()).expect("an interval in millis"),
     );
+    initialize.placement_owned_helpers = helpers;
     let (connection, lease_id) = super::controller_connection(&server);
     let initialized =
         crate::server::initialize_request(&server.shared, &connection, &lease_id, initialize)
@@ -340,6 +364,11 @@ impl StartedRuntime {
         pid_of_image(self.directory.path(), "daemon.pid", INITIALIZED_DAEMON)
     }
 
+    /// Lets the root run the rest of its script.
+    fn release(&self) {
+        std::fs::write(self.directory.path().join("go"), b"").expect("release the root");
+    }
+
     async fn stop(&self) -> ResponseKind {
         stop_request(
             &self.server.shared,
@@ -353,7 +382,6 @@ impl StartedRuntime {
 }
 
 use super::capture_warnings;
-
 fn escape_warnings(capture: &super::EventCapture) -> usize {
     String::from_utf8_lossy(&capture.0.lock().expect("event capture"))
         .matches(ESCAPE_WARNING)
@@ -439,4 +467,333 @@ async fn a_daemon_left_after_the_root_exits_is_reported_when_the_runtime_ends() 
     assert_eq!(found.processes.len(), 1);
     assert_eq!(found.processes[0].pid, daemon);
     assert_eq!(escape_warnings(&capture), 1);
+}
+
+/// File name of the declared helper image of the helper scenarios, named for
+/// the `codex` provider of [`super::environment_initialize`].
+const HELPER_IMAGE: &str = "codex-pty";
+
+/// First argument of the declared helper image.
+///
+/// The holding image is a libtest binary, whose first argument is always
+/// `--exact`.
+const HELPER_ARGV1: &str = "--exact";
+
+/// File name of the provider-named image the helper starts below itself.
+const HELPER_CHILD_IMAGE: &str = "codex-pty-worker";
+
+/// The `owned_helpers` declaration both helper scenarios start with.
+fn declared_helper() -> Vec<PlacementOwnedHelper> {
+    vec![PlacementOwnedHelper {
+        executable: HELPER_IMAGE.to_owned(),
+        argv1: HELPER_ARGV1.to_owned(),
+    }]
+}
+
+/// Installs the declared helper image and the provider-named image it starts,
+/// and returns the shell words that run the helper, without a session of its
+/// own: the caller prefixes `setsid`.
+///
+/// The starting shell becomes the declared image through `exec`, so the helper
+/// runs under the declared file name and first argument with the
+/// provider-named image it started below it: a check then sees a marked
+/// process of the generation outside the PTY session that descends from a
+/// declared helper.
+fn install_helper(images: &Path) -> String {
+    let child = images.join(HELPER_CHILD_IMAGE);
+    hold::install_at(&child).expect("install the helper's child image");
+    let child_words = hold::shell_words_for(&child);
+    let helper = images.join(HELPER_IMAGE);
+    hold::install_at(&helper).expect("install the helper image");
+    let helper_words = hold::shell_words_for(&helper);
+    format!(
+        "sh -c \"echo \\$\\$ > helper.pid; \\\n         {child_words} & echo \\$! > helper-child.pid; exec {helper_words}\" \\\n         </dev/null >/dev/null 2>&1"
+    )
+}
+
+/// The script a helper scenario's root runs: `spawn` starts the declared
+/// helper, then `before_clean` (the provider-named daemon of
+/// [`prewarm_daemon`], or nothing), then `after`.
+fn helper_script(spawn: &str, before_clean: &str, after: &str) -> String {
+    format!(
+        "until [ -e go ]; do sleep 0.02; done\n\
+         {spawn}\n\
+         until [ -e helper.pid ] && [ -e helper-child.pid ]; do sleep 0.02; done\n\
+         {before_clean}{after}\n"
+    )
+}
+
+/// File name of the script the interpreter-run helper is told to run.
+const INTERPRETER_SCRIPT: &str = "codex-pty-script";
+
+/// Installs a helper the runtime starts through an interpreter, and returns the
+/// shell words that run it, without a session of its own: the caller prefixes
+/// `setsid`.
+///
+/// The declared helper image stands in for the interpreter, because only an
+/// image whose environment the kernel exposes can carry the generation marker
+/// (a package that ships a script names `node` or `bun` there), and the script
+/// path is its first argument, so the process shows the argument vector a
+/// shebang produces: `[interpreter, script, argument, ..]`. Its argument vector
+/// names no holding test, so the declared argument follows the script path and
+/// selects the holding test beside it.
+fn install_interpreter_run_helper(images: &Path) -> String {
+    let interpreter = images.join(HELPER_IMAGE);
+    hold::install_at(&interpreter).expect("install the interpreter image");
+    let script = images.join(INTERPRETER_SCRIPT);
+    std::fs::write(&script, "# a script an interpreter would run\n")
+        .expect("write the script the interpreter runs");
+    format!(
+        "sh -c \"echo \\$\\$ > script.pid; exec {} {} {} {} {} {}\" \\\n         </dev/null >/dev/null 2>&1",
+        interpreter.display(),
+        script.display(),
+        hold::ARGUMENTS[0],
+        hold::HOLD_TEST,
+        hold::ARGUMENTS[2],
+        hold::HOLD_MARKER,
+    )
+}
+
+/// The provider-named daemon [`prewarm_daemon`] starts.
+fn undeclared_daemon(images: &Path) -> String {
+    prewarm_daemon(&install_image(images, INITIALIZED_DAEMON))
+}
+
+#[tokio::test]
+async fn a_declared_helper_below_the_session_reads_clean() {
+    let runtime = started_runtime(
+        |images| {
+            let helper = install_helper(images);
+            helper_script(
+                &format!("setsid {helper} &"),
+                "",
+                "echo ready > ready\nwait",
+            )
+        },
+        declared_helper(),
+        None,
+    )
+    .await;
+    runtime.release();
+    let helper = pid_of_image(runtime.directory.path(), "helper.pid", HELPER_IMAGE);
+    let child = pid_of_image(
+        runtime.directory.path(),
+        "helper-child.pid",
+        HELPER_CHILD_IMAGE,
+    );
+    poll_until("the helper fixture to settle", || {
+        runtime
+            .directory
+            .path()
+            .join("ready")
+            .exists()
+            .then_some(())
+    });
+
+    // The helper runs in a session of its own and its child below it, so this
+    // check sees both as marked processes of the generation outside the PTY
+    // session that the declaration excuses.
+    let found = report(&runtime.server).await;
+    end(helper);
+    end(child);
+
+    assert_eq!(found.outcome, PlacementOutcome::Clean, "{found:?}");
+    assert!(found.processes.is_empty(), "{found:?}");
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn a_declared_helper_below_the_session_excuses_only_its_own_processes() {
+    let runtime = started_runtime(
+        |images| {
+            let helper = install_helper(images);
+            helper_script(
+                &format!("setsid {helper} &"),
+                &undeclared_daemon(images),
+                "echo ready > ready\nwait",
+            )
+        },
+        declared_helper(),
+        None,
+    )
+    .await;
+    runtime.release();
+    let daemon = pid_of_image(runtime.directory.path(), "daemon.pid", INITIALIZED_DAEMON);
+    let helper = pid_of_image(runtime.directory.path(), "helper.pid", HELPER_IMAGE);
+    let child = pid_of_image(
+        runtime.directory.path(),
+        "helper-child.pid",
+        HELPER_CHILD_IMAGE,
+    );
+    poll_until("the helper fixture to settle", || {
+        runtime
+            .directory
+            .path()
+            .join("ready")
+            .exists()
+            .then_some(())
+    });
+
+    let found = report(&runtime.server).await;
+    end(helper);
+    end(child);
+    end(daemon);
+
+    // The declared helper and the process below it belong to the generation;
+    // the undeclared provider-named daemon does not.
+    assert_eq!(found.outcome, PlacementOutcome::Escaped, "{found:?}");
+    assert_eq!(found.processes.len(), 1, "{found:?}");
+    assert_eq!(found.processes[0].pid, daemon, "{found:?}");
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn a_declared_helper_whose_owner_ends_is_reported_again() {
+    // The helper is started by an owner shell that stays alive, so the first
+    // check excuses it. Killing the owner reparents the helper away from the
+    // generation, and the next check reports it and the process below it.
+    let runtime = started_runtime(
+        |images| {
+            let helper = install_helper(images);
+            helper_script(
+                &format!("sh -c 'setsid {helper} & wait' & echo $! > owner.pid"),
+                "",
+                "echo ready > ready\nread -r line",
+            )
+        },
+        declared_helper(),
+        None,
+    )
+    .await;
+    runtime.release();
+    let helper = pid_of_image(runtime.directory.path(), "helper.pid", HELPER_IMAGE);
+    let child = pid_of_image(
+        runtime.directory.path(),
+        "helper-child.pid",
+        HELPER_CHILD_IMAGE,
+    );
+    let owner = pid_in(runtime.directory.path(), "owner.pid");
+    poll_until("the helper fixture to settle", || {
+        runtime
+            .directory
+            .path()
+            .join("ready")
+            .exists()
+            .then_some(())
+    });
+
+    let excused = report(&runtime.server).await;
+    end(owner);
+    let reported = wait_until("the helper of the dead owner to be reported", || async {
+        let found = report(&runtime.server).await;
+        let pids: Vec<u32> = found.processes.iter().map(|process| process.pid).collect();
+        (found.outcome == PlacementOutcome::Escaped
+            && pids.contains(&helper)
+            && pids.contains(&child))
+        .then_some(found)
+    })
+    .await;
+    end(helper);
+    end(child);
+
+    assert_eq!(excused.outcome, PlacementOutcome::Clean, "{excused:?}");
+    assert_eq!(reported.outcome, PlacementOutcome::Escaped, "{reported:?}");
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn an_interpreter_run_helper_is_reported() {
+    // The runtime starts its helper through an interpreter, so the process
+    // shows `[interpreter, script, argument, ..]`: its program is the declared
+    // one, but the declared argument sits behind the script. The declaration
+    // matches a program the kernel started itself and gave the declared
+    // argument at `argv[1]`, so this process stays reported while the declared
+    // helper beside it is excused with the process below it.
+    let runtime = started_runtime(
+        |images| {
+            let helper = install_helper(images);
+            let script = install_interpreter_run_helper(images);
+            helper_script(
+                &format!("setsid {helper} &\nsetsid {script} &"),
+                "",
+                "until [ -e script.pid ]; do sleep 0.02; done\necho ready > ready\nwait",
+            )
+        },
+        declared_helper(),
+        None,
+    )
+    .await;
+    runtime.release();
+    let helper = pid_of_image(runtime.directory.path(), "helper.pid", HELPER_IMAGE);
+    let child = pid_of_image(
+        runtime.directory.path(),
+        "helper-child.pid",
+        HELPER_CHILD_IMAGE,
+    );
+    let script = pid_of_image(runtime.directory.path(), "script.pid", HELPER_IMAGE);
+    poll_until("the helper fixture to settle", || {
+        runtime
+            .directory
+            .path()
+            .join("ready")
+            .exists()
+            .then_some(())
+    });
+
+    let found = report(&runtime.server).await;
+    end(helper);
+    end(child);
+    end(script);
+
+    assert_eq!(found.outcome, PlacementOutcome::Escaped, "{found:?}");
+    let reported: Vec<u32> = found.processes.iter().map(|process| process.pid).collect();
+    assert_eq!(reported, vec![script], "{found:?}");
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn a_declared_helper_reparented_away_from_the_session_is_reported() {
+    // The helper's spawning shell exits at once, so the helper is reparented
+    // away from the generation although it still runs the declared image.
+    let runtime = started_runtime(
+        |images| {
+            let helper = install_helper(images);
+            helper_script(
+                &format!("( setsid {helper} & )"),
+                &undeclared_daemon(images),
+                "echo ready > ready\nread -r line",
+            )
+        },
+        declared_helper(),
+        None,
+    )
+    .await;
+    runtime.release();
+    let daemon = pid_of_image(runtime.directory.path(), "daemon.pid", INITIALIZED_DAEMON);
+    let helper = pid_of_image(runtime.directory.path(), "helper.pid", HELPER_IMAGE);
+    let child = pid_of_image(
+        runtime.directory.path(),
+        "helper-child.pid",
+        HELPER_CHILD_IMAGE,
+    );
+    poll_until("the helper fixture to settle", || {
+        runtime
+            .directory
+            .path()
+            .join("ready")
+            .exists()
+            .then_some(())
+    });
+
+    let found = report(&runtime.server).await;
+    end(helper);
+    end(child);
+
+    let mut reported: Vec<u32> = found.processes.iter().map(|process| process.pid).collect();
+    reported.sort_unstable();
+    let mut expected = vec![helper, child, daemon];
+    expected.sort_unstable();
+    assert_eq!(found.outcome, PlacementOutcome::Escaped, "{found:?}");
+    assert_eq!(reported, expected, "{found:?}");
+    runtime.stop().await;
 }

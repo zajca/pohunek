@@ -1973,6 +1973,25 @@ daemon. `mode = "owned_server"` is refused until a backend that can honour it
 exists. A descriptor that lists `placement-v1` without the table is refused;
 one that does not list the feature is unaffected.
 
+An agent may also start a per-instance helper that puts itself in a session of
+its own (OpenCode's `opencode-pty` daemon). The descriptor names it under
+`[placement] owned_helpers` (runtime feature `placement-owned-helper-v1`): the
+exact file name of the program and the exact argument it receives at `argv[1]`,
+1 to 4 entries. The worker matches a process only when the kernel started it as
+that program — the file name of its `argv[0]` or its kernel task name — and put
+that argument at `argv[1]`; a helper the runtime runs through an interpreter
+shows `[interpreter, script, argument, ...]`, so it never matches and stays
+reported.
+The helper is not a shared daemon — the agent starts one per instance and it
+ends with its owner — so the escape check judges it by its parent chain rather
+than by its POSIX session: a declared helper, or a process below one, is not
+reported while that chain still reaches the PTY child's session, and the check
+re-reads the start identity of the candidate, the helper and the process that
+anchored the chain in the session, so a reused process id never excuses
+anything. A helper that outlives its owner is reparented away from the
+generation and is then reported, and the stop and the removal sweep end it with
+every other marked process.
+
 The worker of a runtime that declares `[placement]` runs an escape check at the
 interval `placement_check_interval` of the daemon's session registry
 configuration (30 s by default) and once more before a stop and after the PTY

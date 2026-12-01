@@ -127,6 +127,8 @@ The features this core implements:
 | `package-setup-v1` | 0.45.0 | `[setup.<name>]` (see [Declaring package setup entries](#declaring-package-setup-entries)) |
 | `transcripts-cline-session-v1` | 0.45.0 | `[transcripts] parser = "cline-session-v1"` (see [Cline session manifests](#cline-session-manifests)) |
 | `integration-claude-launch-hook-v1` | 0.46.0 | `integration.handler = "claude-launch-hook-v1"` |
+| `placement-owned-helper-v1` | 0.46.0 | `[placement] owned_helpers` |
+| `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -226,6 +228,30 @@ runtime declares at most one of:
   none is `descriptor_invalid`.
 - neither: the agent has no daemon to keep out (Claude Code, Pi, Hermes).
 
+`owned_helpers` declares helper processes the agent starts that leave the PTY's
+POSIX session on their own, behind the feature `placement-owned-helper-v1`:
+
+```toml
+requires = ["placement-v1", "placement-owned-helper-v1"]
+
+[placement]
+mode = "in_process"
+owned_helpers = [{ executable = "opencode-pty", argv1 = "daemon" }]
+```
+
+The list holds 1 to 4 entries, each the exact file name of the program the
+runtime starts (`[A-Za-z0-9._-]`, 1 to 64 bytes, not `.` or `..`) and the
+exact argument that program receives at `argv[1]` (1 to 256 bytes without
+control characters, not a pattern and not a prefix). The worker matches a
+process only when the kernel started it as that program — the file name of its
+`argv[0]` or its kernel task name — and put that argument at `argv[1]`. A
+helper the runtime runs through an interpreter shows
+`[interpreter, script, argument, ...]`, so its `argv[1]` is the script: the
+declaration never matches it, the process stays reported, and the descriptor
+has to declare the program that actually runs. A descriptor that
+repeats an entry is `descriptor_invalid`, as is the key without its feature's
+entry in `requires` (`runtime_feature_unsupported`).
+
 A descriptor that lists `placement-v1` must declare the table; a descriptor
 that does not list the feature is unaffected, and a `[placement]` table without
 the feature is `runtime_feature_unsupported`.
@@ -233,8 +259,16 @@ the feature is `runtime_feature_unsupported`.
 The worker checks a runtime that declares `[placement]`: a process of the
 generation that left the PTY's POSIX session and is named for the provider or
 listens is reported as `placement_escape` in `session inspect` and
-`pohunek doctor`. The check kills nothing. The report is `unobservable`, never
-clean, when the host withholds the PTY child's session or the process table, or
+`pohunek doctor`. The check kills nothing. A declared `owned_helpers` entry is
+not reported while its parent chain still reaches the PTY's session, and
+neither is a process below it; a helper whose owner ended is reparented away
+from the generation and is then reported. Every other process of the
+generation is judged as before, and the check re-reads the start identity of the
+candidate, the matched helper and the process that anchored the chain in the
+session, so a reused process id never excuses a process. The
+report is `unobservable`, never
+clean, when the host withholds the PTY child's session or the process table, when
+the parent chain of a marked process cannot be read, or
 when a process that carries the generation's marker cannot be classified (its
 listening sockets cannot be read); a process whose facts the host withholds
 cannot be attributed to the generation and is skipped.
@@ -273,8 +307,37 @@ to `default`, unlike the XDG specification. Two runtimes are ambiguous owners of
 a home by its resolved path, so the same variable with different `subdir` values
 is not.
 
-## Launch environment
+## Generated session references
 
+A runtime that accepts a caller-chosen session id resumes through
+`[native_reference] strategy = "assigned"`: core generates the reference before
+the launch and passes it through the declared `launch_args`. An agent that only
+accepts its own id shape needs the generated value to start with its own
+literal, which `assigned_prefix` declares (`requires =
+["assigned-reference-prefix-v1"]`):
+
+```toml
+requires = ["assigned-reference-prefix-v1"]
+
+[native_reference]
+strategy = "assigned"
+assigned_prefix = "ses_"          # 1 to 8 bytes of [a-z_]
+launch_args = ["--session-id", "{reference}"]
+
+[native_reference.existence]
+check = "none"                   # an agent without a per-session file
+```
+
+Core generates `<prefix><hyphenated uuid>`, for example
+`ses_0199d0a2-7f3a-7c1e-9b02-1c2d3e4f5a6b`, stores the whole value, and passes
+it as one argv token on create and on resume. An empty prefix, one longer than
+eight bytes or one with a byte outside `[a-z_]` is `descriptor_invalid`, as is
+the key next to a strategy that generates nothing (`hook`, `none`); without the
+feature in `requires` it is `runtime_feature_unsupported`. `check = "none"`
+skips verification before a resume, so a conversation the agent dropped is
+relaunched as a fresh one under the same id: degraded, and never destructive.
+
+## Launch environment
 A descriptor sets flag environment variables for its launches and its
 version probe with `[launch_env]` (`requires = ["launch-env-v1"]`):
 
