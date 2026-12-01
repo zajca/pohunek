@@ -324,10 +324,6 @@ impl Cli {
         self.stdin.take().expect("the client's stdin is taken once")
     }
 
-    fn stdout(&self) -> String {
-        String::from_utf8_lossy(&self.stdout.lock().expect("stdout")).into_owned()
-    }
-
     fn stderr(&self) -> String {
         String::from_utf8_lossy(&self.stderr.lock().expect("stderr")).into_owned()
     }
@@ -688,10 +684,10 @@ fn a_peer_that_stops_reading_is_never_torn_down() {
         "the attach never reconnected: {}",
         cli.stderr()
     );
-    assert!(
-        cli.stdout().contains("paste-drained"),
-        "the client shows what the peer sent after the stall: {}",
-        cli.stdout()
+    wait_for_output(
+        "the client to show what the peer sent after the stall",
+        &cli.stdout,
+        "paste-drained",
     );
 }
 
