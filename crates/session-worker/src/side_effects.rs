@@ -21,6 +21,13 @@
 //! deliberate exception: they are flagged as soon as their payload starts,
 //! open-ended or not, because replaying a clipboard set or a notification
 //! from stale bytes is the side effect the scan exists for.
+//!
+//! The scan dispatches on the 7-bit `ESC` forms only, matching the worker's
+//! own query and probe detection, which answers the `ESC` forms too. The
+//! 8-bit C1 introducers (`CSI` 0x9b, `DCS` 0x90, `OSC` 0x9d) are UTF-8
+//! continuation bytes on the UTF-8 PTYs the product runs: neither the
+//! worker's responder nor a UTF-8 client terminal answers them, so flagging
+//! them would misparse multi-byte text into phantom queries.
 
 /// How far the origin scan looks back before a resume boundary to find the
 /// start of an escape sequence that straddles it.
