@@ -219,6 +219,22 @@ const DEFAULT_ATTACH_LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// probes than this has a timeout far above any attach that should wait that
 /// long, and the setup warning names the failure.
 const MAX_KEEPALIVE_PROBES: u32 = 127;
+/// Largest value `attach.conf` may name for either liveness key.
+///
+/// Both are handed to the kernel as whole seconds, and Linux accepts
+/// `TCP_KEEPIDLE`/`TCP_KEEPCNT` values up to this bound; a larger timeout or
+/// interval would be truncated or refused by the socket option, so the
+/// configuration is refused at load instead of reaching the kernel.
+const MAX_LIVENESS_SECONDS: u64 = 32_767;
+/// How many times one attach may start a fresh reconnect budget after a
+/// stream delivered session output (#2539).
+///
+/// A daemon answers every reattach with its repaint, so a path that delivers
+/// the repaint and dies at once would reset the budget forever and the attempt
+/// cap would never be reached. The cap keeps such an attach finite while an
+/// ordinary attach, which sees an outage hours apart, still gets a fresh
+/// window and attempt count each time.
+const MAX_RECONNECT_BUDGET_RESETS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AttachReconnectConfig {
@@ -287,17 +303,19 @@ impl AttachLivenessConfig {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "the value is bounded by MAX_KEEPALIVE_PROBES and at least one"
+            reason = "validation bounds the value by MAX_KEEPALIVE_PROBES and at least one"
         )]
         let probes = probes as u32;
-        probes.clamp(1, MAX_KEEPALIVE_PROBES)
+        probes
     }
 
-    /// Checks the pair against the rule the docs state: a timeout is at least
-    /// two intervals, so at least one probe goes unanswered before the socket
-    /// fails, and a zero timeout turns the detection off whatever the interval
-    /// says.
+    /// Checks the shapes and the pair against the rules the docs state: both
+    /// values are whole seconds within the kernel's range, a timeout is at
+    /// least two intervals, at least one probe fits before the timeout, and a
+    /// zero timeout turns the detection off whatever the interval says.
     fn validate(self, path: &Path) -> Result<(), CliError> {
+        check_liveness_seconds(path, "attach_liveness_interval_seconds", self.interval)?;
+        check_liveness_seconds(path, "attach_liveness_timeout_seconds", self.timeout)?;
         if !self.is_enabled() {
             return Ok(());
         }
@@ -316,8 +334,38 @@ impl AttachLivenessConfig {
                 path.display()
             )));
         }
+        if self.probe_count() > MAX_KEEPALIVE_PROBES {
+            return Err(config_error(format!(
+                "{}: attach_liveness_timeout_seconds and attach_liveness_interval_seconds ask \
+                 for more than {MAX_KEEPALIVE_PROBES} keepalive probes, which the kernel refuses; \
+                 raise the interval or lower the timeout",
+                path.display()
+            )));
+        }
         Ok(())
     }
+}
+
+/// Refuses a liveness value that is not a whole number of seconds within the
+/// kernel's range.
+///
+/// The values reach the kernel as `u32` seconds, and a fractional one would be
+/// truncated before it does: `0.5` would set a zero idle time, which the
+/// kernel refuses, so the detection would silently be off.
+fn check_liveness_seconds(path: &Path, key: &str, value: Duration) -> Result<(), CliError> {
+    if value.subsec_nanos() != 0 {
+        return Err(config_error(format!(
+            "{}: {key} must be a whole number of seconds",
+            path.display()
+        )));
+    }
+    if value.as_secs() > MAX_LIVENESS_SECONDS {
+        return Err(config_error(format!(
+            "{}: {key} must not ask for more than {MAX_LIVENESS_SECONDS} seconds",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -938,6 +986,8 @@ async fn run_attach_loop(
     // automatic reconnect: a reconnect that repeated it would steal the role
     // back from a client that legitimately took over during the outage.
     let mut first_attach = true;
+    // How many times this attach started a fresh reconnect budget (#2539).
+    let mut budget_resets = 0_usize;
 
     loop {
         // A terminal too short for the menu is not tracked across reconnects:
@@ -1018,37 +1068,30 @@ async fn run_attach_loop(
                 );
             }
         }
-        if stream_delivered {
+        if stream_delivered && budget_resets < MAX_RECONNECT_BUDGET_RESETS {
             // The reattached stream carried session output, so the outage is
             // over: the next one starts with a fresh window and attempt count
             // instead of spending the budget of an outage that ended hours ago.
+            // The cap keeps a path that delivers the daemon's repaint and dies
+            // at once from resetting the budget forever.
             reconnect = AttachReconnectBudget::default();
+            budget_resets += 1;
         }
-        match end {
-            AttachStreamEnd::StreamClosed => {}
-            AttachStreamEnd::LivenessLost(loss) => {
-                // The outage line: the stream failed without a close, so the
-                // user learns why the reconnect started even when it resumes
-                // at once and prints no retry line.
-                let what = match loss {
-                    AttachTransportLoss::Silent => "stopped responding",
-                    AttachTransportLoss::Reset => "was reset",
-                };
-                eprintln!(
-                    "[pohunek] attach connection for session {} {what}; reconnecting",
-                    target.session_id
-                );
-            }
-            _ => return Ok(()),
-        }
-        let permit = reconnect.next(&attach_config.reconnect, time::Instant::now());
+        let Some(call) = next_reconnect_call(
+            &target.session_id,
+            end,
+            &mut reconnect,
+            &attach_config,
+            resuming,
+        ) else {
+            return Ok(());
+        };
         if !reconnect_or_finish(
             host,
             paths,
             target,
             &attach_config.reconnect,
-            permit,
-            resuming,
+            call,
             &mut program_status,
         )
         .await?
@@ -1059,6 +1102,54 @@ async fn run_attach_loop(
     }
 }
 
+/// Reports a lost stream and spends the next reconnect permit (#2539).
+///
+/// Returns `None` when the stream ended through a purposeful detach, a session
+/// end or a closed input, which end the attach without a reconnect.
+fn next_reconnect_call(
+    session_id: &str,
+    end: AttachStreamEnd,
+    reconnect: &mut AttachReconnectBudget,
+    config: &AttachConfig,
+    resuming: bool,
+) -> Option<AttachReconnectCall> {
+    let outage = match end {
+        AttachStreamEnd::StreamClosed => AttachOutage::Closed,
+        AttachStreamEnd::LivenessLost(AttachTransportLoss::Silent) => AttachOutage::Silent,
+        AttachStreamEnd::LivenessLost(AttachTransportLoss::Reset) => AttachOutage::Reset,
+        _ => return None,
+    };
+    let permit = reconnect.next(&config.reconnect, time::Instant::now());
+    if outage.is_transport_loss() {
+        // The outage line names the loss even when the budget grants no retry,
+        // but it claims a reconnect only when one was granted.
+        let claim = match permit {
+            AttachReconnectPermit::Retry { .. } => "; reconnecting",
+            _ => "",
+        };
+        eprintln!(
+            "[pohunek] attach connection for session {session_id} {}{claim}",
+            outage.phrase()
+        );
+    }
+    Some(AttachReconnectCall {
+        permit,
+        outage,
+        resuming,
+    })
+}
+
+/// One spent reconnect permit with the context its lines and retry need.
+#[derive(Debug, Clone, Copy)]
+struct AttachReconnectCall {
+    permit: AttachReconnectPermit,
+    /// Why the stream ended, which the retry and give-up lines phrase.
+    outage: AttachOutage,
+    /// Whether the next attach presents a resume point, which keeps the retry
+    /// line off a terminal that carried its modes across the gap.
+    resuming: bool,
+}
+
 /// Spends one reconnect permit: retries after the probe saw the session
 /// running, or ends the attach when the session is gone or lost. `false` ends
 /// the loop; the attach then reports the session lost to the panel.
@@ -1067,13 +1158,12 @@ async fn reconnect_or_finish(
     paths: &Paths,
     target: &Target,
     config: &AttachReconnectConfig,
-    permit: AttachReconnectPermit,
-    resuming: bool,
+    call: AttachReconnectCall,
     program_status: &mut ProgramStatus,
 ) -> Result<bool, CliError> {
-    match permit {
+    match call.permit {
         AttachReconnectPermit::Retry { deadline, attempt } => {
-            if !wait_for_attach_reconnect(host, paths, target, config, deadline, attempt, resuming)
+            if !wait_for_attach_reconnect(host, paths, target, config, deadline, attempt, call)
                 .await?
             {
                 write_program_status_report(&program_status.lost_report());
@@ -1095,9 +1185,11 @@ async fn reconnect_or_finish(
         }
         AttachReconnectPermit::AttemptsExhausted => {
             eprintln!(
-                "[pohunek] attach stream closed after {} automatic reattach attempts for \
+                "[pohunek] attach stream {} after {} automatic reattach attempts for \
                  session {}; giving up",
-                config.max_attempts, target.session_id
+                call.outage.phrase(),
+                config.max_attempts,
+                target.session_id
             );
             write_program_status_report(&program_status.lost_report());
             Ok(false)
@@ -1219,6 +1311,7 @@ async fn run_attach_once(
                 resumed,
                 cleanup_owed,
                 stream_delivered,
+                AttachStreamTransport::Local,
             ))
             .await
         }
@@ -1238,6 +1331,7 @@ async fn run_attach_once(
                 resumed,
                 cleanup_owed,
                 stream_delivered,
+                AttachStreamTransport::Remote,
             ))
             .await
         }
@@ -1300,6 +1394,34 @@ enum AttachTransportLoss {
     Reset,
 }
 
+/// Why the attach stream ended, as the reconnect lines phrase it (#2539).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachOutage {
+    /// The daemon closed the stream with a FIN: the ordinary reconnect.
+    Closed,
+    /// The transport stopped answering (see [`AttachTransportLoss::Silent`]).
+    Silent,
+    /// The transport was reset (see [`AttachTransportLoss::Reset`]).
+    Reset,
+}
+
+impl AttachOutage {
+    /// The phrase the outage and retry lines use for this outage.
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Silent => "stopped responding",
+            Self::Reset => "was reset",
+        }
+    }
+
+    /// Whether the stream was lost rather than closed, which the client
+    /// reports on its own line because no close explains it.
+    fn is_transport_loss(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+}
+
 /// Bridges the terminal and stream after attach negotiation.
 #[expect(
     clippy::too_many_arguments,
@@ -1320,6 +1442,7 @@ async fn attach_over_stream<S>(
     resumed: bool,
     cleanup_owed: &mut bool,
     stream_delivered: &mut bool,
+    transport: AttachStreamTransport,
 ) -> Result<AttachStreamEnd, CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1365,6 +1488,7 @@ where
             stream,
             stdin: tokio::io::stdin(),
             stdout: tokio::io::stdout(),
+            transport,
         },
         client,
         stream_id.to_owned(),
@@ -3026,6 +3150,31 @@ struct AttachIo<S, I, O> {
     stream: S,
     stdin: I,
     stdout: O,
+    /// Where the stream goes, which decides whether a transport error is a
+    /// liveness loss or an ordinary failure (#2539).
+    transport: AttachStreamTransport,
+}
+
+/// Where the raw attach stream reaches the daemon (#2539).
+///
+/// Only the overlay TCP path can stop forwarding without a FIN, and only there
+/// is a transport failure a reason to reattach: the local Unix socket fails
+/// when the daemon fails, and the attach keeps reporting that as the fatal
+/// error it always was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachStreamTransport {
+    /// The local Unix socket of a same-host daemon.
+    Local,
+    /// The overlay TCP path to a remote daemon.
+    Remote,
+}
+
+impl AttachStreamTransport {
+    /// Whether a transport error of the stream means the path died rather than
+    /// the daemon refusing the stream.
+    fn reconnects_on_loss(self) -> bool {
+        matches!(self, Self::Remote)
+    }
 }
 
 /// Bidirectionally bridge the terminal and the attach byte stream until detach
@@ -3145,7 +3294,7 @@ where
                 written = socket_write.write(&stream_input.bytes), if !stream_input.bytes.is_empty() => {
                     let taken = match written {
                         Ok(written) => Ok(written),
-                        Err(error) => match attach_transport_loss(&error) {
+                        Err(error) => match attach_transport_loss(&error, io.transport) {
                             Some(loss) => return Ok(AttachStreamEnd::LivenessLost(loss)),
                             None => Err(CliError::Io(error)),
                         },
@@ -3159,7 +3308,7 @@ where
                 read = socket_read.read(&mut socket_buf), if stdout.queued() < OUTPUT_QUEUE_BYTES => {
                     let read = match read {
                         Ok(read) => read,
-                        Err(error) => match attach_transport_loss(&error) {
+                        Err(error) => match attach_transport_loss(&error, io.transport) {
                             Some(loss) => return Ok(AttachStreamEnd::LivenessLost(loss)),
                             None => return Err(CliError::Io(error)),
                         },
@@ -3484,14 +3633,21 @@ fn reconnectable_attach_error(error: &CliError) -> bool {
 }
 
 /// What the raw attach stream's I/O error says about the transport, if it says
-/// anything about it at all (#2539).
+/// anything at all (#2539).
 ///
 /// The kernel reports a peer that stopped answering — an exhausted keepalive, a
 /// reset, a vanished path — as one of these kinds on the stream's read or
-/// write. The check is applied at those two sites only: the same
-/// [`CliError::Io`] variant also carries framing and stdout failures, which
-/// must stay fatal.
-fn attach_transport_loss(error: &std::io::Error) -> Option<AttachTransportLoss> {
+/// write. The check is applied at those two sites only, and only for the
+/// overlay TCP path: the same [`CliError::Io`] variant also carries framing and
+/// stdout failures, which must stay fatal, and a local Unix socket that resets
+/// reports the failure of the daemon it talks to rather than a lost path.
+fn attach_transport_loss(
+    error: &std::io::Error,
+    transport: AttachStreamTransport,
+) -> Option<AttachTransportLoss> {
+    if !transport.reconnects_on_loss() {
+        return None;
+    }
     match error.kind() {
         std::io::ErrorKind::TimedOut => Some(AttachTransportLoss::Silent),
         std::io::ErrorKind::ConnectionReset
@@ -3519,7 +3675,7 @@ async fn wait_for_attach_reconnect(
     config: &AttachReconnectConfig,
     deadline: time::Instant,
     attempt: usize,
-    resuming: bool,
+    call: AttachReconnectCall,
 ) -> Result<bool, CliError> {
     let now = time::Instant::now();
     if now >= deadline {
@@ -3528,10 +3684,11 @@ async fn wait_for_attach_reconnect(
     let delay = reconnect_attempt_delay(config.interval, attempt, deadline - now);
     // A resumed reconnect keeps the terminal untouched between the streams,
     // so no retry line is written to the tty either.
-    if !resuming {
+    if !call.resuming {
         eprintln!(
-            "[pohunek] attach stream closed; retrying session {} in {:.1}s \
+            "[pohunek] attach stream {}; retrying session {} in {:.1}s \
              (attempt {} of {}, {:.1}s window remaining)",
+            call.outage.phrase(),
             target.session_id,
             delay.as_secs_f64(),
             attempt,
@@ -4529,6 +4686,7 @@ mod tests {
                     stream,
                     stdin,
                     stdout: tokio::io::sink(),
+                    transport: AttachStreamTransport::Remote,
                 },
                 client,
                 "stream-test".to_owned(),
@@ -4722,6 +4880,7 @@ mod tests {
                 stream,
                 stdin: terminal_input,
                 stdout,
+                transport: AttachStreamTransport::Remote,
             },
             client,
             "stream-test".to_owned(),
@@ -5458,9 +5617,56 @@ mod tests {
         assert_eq!(liveness(1, 3).probe_count(), 2);
         assert_eq!(liveness(10, 20).probe_count(), 1);
         assert_eq!(liveness(5, 60).probe_count(), 11);
-        // Beyond the kernel ceiling the count stays at the largest accepted
-        // value instead of failing the setup.
-        assert_eq!(liveness(1, 1000).probe_count(), MAX_KEEPALIVE_PROBES);
+        assert_eq!(liveness(1, 128).probe_count(), MAX_KEEPALIVE_PROBES);
+    }
+
+    #[test]
+    fn attach_config_rejects_liveness_values_the_kernel_cannot_take() {
+        let guard = pohunek_test_support::tempdir().expect("create config dir");
+        let root = guard.path().to_path_buf();
+        // A fractional value would be truncated before it reaches the kernel:
+        // an idle time of 0.5 s sets TCP_KEEPIDLE=0, which Linux refuses.
+        std::fs::write(
+            root.join(ATTACH_CONF_FILE),
+            "attach_liveness_interval_seconds=0.5\nattach_liveness_timeout_seconds=30\n",
+        )
+        .expect("write config");
+        let err = AttachConfig::load_from_config_dir(&root)
+            .expect_err("a fractional interval must fail validation");
+        assert!(
+            err.to_string()
+                .contains("attach_liveness_interval_seconds must be a whole number of seconds"),
+            "err: {err}"
+        );
+
+        // The kernel's range is 1..=32767 whole seconds.
+        std::fs::write(
+            root.join(ATTACH_CONF_FILE),
+            "attach_liveness_interval_seconds=10\nattach_liveness_timeout_seconds=40000\n",
+        )
+        .expect("write config");
+        let err = AttachConfig::load_from_config_dir(&root)
+            .expect_err("a timeout above the kernel range must fail validation");
+        assert!(
+            err.to_string()
+                .contains("attach_liveness_timeout_seconds must not ask for more than 32767"),
+            "err: {err}"
+        );
+
+        // One keepalive setup carries at most 127 probes; asking for more is
+        // refused instead of silently shortening the bound.
+        std::fs::write(
+            root.join(ATTACH_CONF_FILE),
+            "attach_liveness_interval_seconds=1\nattach_liveness_timeout_seconds=1000\n",
+        )
+        .expect("write config");
+        let err = AttachConfig::load_from_config_dir(&root)
+            .expect_err("a probe count above the kernel ceiling must fail validation");
+        assert!(
+            err.to_string()
+                .contains("for more than 127 keepalive probes"),
+            "err: {err}"
+        );
     }
 
     #[test]
