@@ -519,8 +519,12 @@ fn a_reset_stream_reconnects_instead_of_ending_the_attach() {
         "a reset stream reconnects instead of ending the attach: {errors:?}"
     );
     assert!(
-        errors.contains("stopped responding") || errors.contains("was reset"),
-        "the attach reports why it reconnected: {errors:?}"
+        errors.contains("was reset"),
+        "the attach reports the reset it reconnected from: {errors:?}"
+    );
+    assert!(
+        !errors.contains("stopped responding"),
+        "a reset is not reported as a silent loss: {errors:?}"
     );
     assert_eq!(
         scene.fixture.streams(),
@@ -715,7 +719,10 @@ fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
 
     // The kernel keepalive of the stream socket runs out, which the client
     // reports as a peer that stopped responding, and the attach then
-    // reconnects instead of ending.
+    // reconnects instead of ending. The message names the classification the
+    // kernel error produced (`stopped responding` is `ETIMEDOUT`); the row
+    // asserts that and the reattach rather than a wall-clock bound, because a
+    // duration assertion would race the host.
     wait_for_output(
         "the attach to report the silent loss",
         &cli.stderr,
