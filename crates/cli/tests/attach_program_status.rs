@@ -637,6 +637,8 @@ async fn the_off_switch_keeps_every_record_off() {
 
 /// Text the split-sequence agent prints once it runs, before any record.
 const SPLIT_AGENT_UP: &str = "agent-up";
+/// Text the split-sequence agent prints right after it closes its sequence.
+const SPLIT_AGENT_DONE: &str = "agent-closed";
 /// The CSI sequence the split-sequence agent leaves open (SGR, no final byte).
 /// Its parameters make it unique in the transcript: a repaint never writes it.
 const SPLIT_CSI_OPEN: &[u8] = b"\x1b[1;2;3;4;5;";
@@ -659,7 +661,7 @@ printf '\033]7501;state=idle:app=fake\033\\{SPLIT_AGENT_UP}'
 step '{open}'
 printf '\033]7501;state=working:app=fake\033\\\033[1;2;3;4;5;'
 step '{close}'
-printf 'm'
+printf 'm{SPLIT_AGENT_DONE}'
 step '{end}'
 "#
     )
@@ -700,22 +702,24 @@ async fn a_record_never_splits_an_open_sequence_of_the_agent() {
     })
     .await;
 
-    // The agent closes the sequence; the record follows it.
+    // The agent closes the sequence. The daemon's event can reach the client
+    // before or after the agent's bytes; either way the record never lands
+    // inside the open sequence, so the sequence reaches the terminal whole.
     advance(&harness, SPLIT_AGENT_STEPS[1]);
     let working = record("working", runtime_id.as_deref());
     attached.read_until("the working record", &working).await;
-    let seen = attached.snapshot();
     let mut closed = SPLIT_CSI_OPEN.to_vec();
     closed.extend_from_slice(SPLIT_CSI_FINAL);
-    let closed_at = find(&seen, &closed);
+    attached
+        .read_until(
+            "the agent to close its sequence",
+            SPLIT_AGENT_DONE.as_bytes(),
+        )
+        .await;
+    let seen = attached.snapshot();
     assert!(
-        closed_at.is_some(),
+        find(&seen, &closed).is_some(),
         "the agent's sequence reaches the terminal whole: {}",
-        String::from_utf8_lossy(&seen).escape_debug()
-    );
-    assert!(
-        find(&seen, &working) > closed_at,
-        "the record follows the closed sequence: {}",
         String::from_utf8_lossy(&seen).escape_debug()
     );
 

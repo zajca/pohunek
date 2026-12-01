@@ -41,5 +41,5 @@
   while attached and expects exactly one `state=error`, last; one sets
   `attach_program_status=false` and sees no record at all; one runs a fake
   agent that reports working and leaves a CSI sequence open in the same
-  write, and the record lands only after the sequence closes. Subagent child
+  write, and the record never lands inside that sequence. Subagent child
   records have no end-to-end scenario yet (#2646).
