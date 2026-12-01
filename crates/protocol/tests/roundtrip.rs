@@ -6005,6 +6005,7 @@ fn integration_finding_enums_are_tolerant_only_on_the_client() {
         known: vec![
             ("info", IntegrationFindingSeverity::Info),
             ("error", IntegrationFindingSeverity::Error),
+            ("warning", IntegrationFindingSeverity::Warning),
         ],
         unknown: IntegrationFindingSeverity::Unknown,
         unknown_wire: "unknown",
@@ -6073,6 +6074,14 @@ fn integration_finding_enums_are_tolerant_only_on_the_client() {
                 IntegrationFindingCode::QuarantineScanIncomplete,
             ),
             ("install_drift", IntegrationFindingCode::InstallDrift),
+            (
+                "legacy_hooks_installed",
+                IntegrationFindingCode::LegacyHooksInstalled,
+            ),
+            (
+                "claude_hooks_disabled",
+                IntegrationFindingCode::ClaudeHooksDisabled,
+            ),
         ],
         unknown: IntegrationFindingCode::Unknown,
         unknown_wire: "unknown",

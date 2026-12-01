@@ -1634,6 +1634,7 @@ fn render_doctor_human(result: &IntegrationDoctorResult) -> String {
         for finding in &agent.findings {
             let severity = match finding.severity {
                 IntegrationFindingSeverity::Info => "info",
+                IntegrationFindingSeverity::Warning => "warning",
                 IntegrationFindingSeverity::Error => "error",
                 IntegrationFindingSeverity::Unknown => "unknown",
             };
