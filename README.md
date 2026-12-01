@@ -212,10 +212,9 @@ projects, agent profiles, and remote hosts.
 pohunek doctor                              # environment check
 pohunek service status && pohunek health    # daemon installed and answering
 # Claude Code is served only by its official package: install it from the
-# extracted daemon archive (Linux or Apple Silicon), then its hooks (session ids
-# + notifications).
+# extracted daemon archive (Linux or Apple Silicon). Every launch injects its
+# hooks (session ids + notifications); nothing is written into ~/.claude.
 pohunek plugin install runtime/packages/claude.tar.zst --catalog runtime/runtime-catalog.json --yes
-pohunek integration install --agent claude
 pohunek session new --agent claude --name "fix-login-bug"
 pohunek attach <session-id>                 # Ctrl-] detaches, the agent keeps running
 ```

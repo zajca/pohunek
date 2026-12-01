@@ -1754,6 +1754,12 @@ daemon's embedded script) carries a `hook` warning on the session: its hooks may
 report nothing, so `message` names the `pohunek integration install --agent
 <agent>` command (with `--profile <name>` for a host profile's home). The
 session starts normally and an agent without installed hooks carries no warning.
+For a runtime whose handler injects its hooks per launch (the Claude package
+2.4.0), the `hook` warning instead names `pohunek integration uninstall --agent
+claude` while the home still registers hooks an earlier install wrote (the
+launch then injects nothing), says that the user's `disableAllHooks` turns
+every hook off, or names a `settings.json` the daemon could not inspect; it
+never names `integration install`.
 
 For project-aware work, prefer a registered project or repository target over an
 ad hoc directory. See [projects](projects.md) and [worktrees](worktrees.md).

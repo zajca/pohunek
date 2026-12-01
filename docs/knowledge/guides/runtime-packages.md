@@ -126,6 +126,7 @@ The features this core implements:
 | `prompt-arg-word-paste-v1` | 0.44.0 | `[runtime] prompt_arg` (no new key; a package that needs the bare-word rule below before it sets `prompt_arg = true` lists the feature so an older core refuses it) |
 | `package-setup-v1` | 0.45.0 | `[setup.<name>]` (see [Declaring package setup entries](#declaring-package-setup-entries)) |
 | `transcripts-cline-session-v1` | 0.45.0 | `[transcripts] parser = "cline-session-v1"` (see [Cline session manifests](#cline-session-manifests)) |
+| `integration-claude-launch-hook-v1` | 0.46.0 | `integration.handler = "claude-launch-hook-v1"` |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -817,6 +818,20 @@ resumed or relaunched. A worker binary that predates the handshake ignores the
 newer daemon traces `handshake_missing` after each `/clear`, and a relaunch on that
 same worker binary does not change it. The payload fields, the hooks file layout and the `-c` spelling are
 unverified against a real Muse run.
+`claude-launch-hook-v1` (feature `integration-claude-launch-hook-v1`, hook
+schema `identity-subagent-v1`) delivers the hooks of `claude-hook-v1` per
+launch instead of installing them: every create and resume places the two
+Claude reporter scripts and a hooks-only settings document as launch-input
+files and passes the document with `--settings`, which Claude merges with the
+user's own settings layers. `install` writes no hooks (`--skill` still
+installs the skill), `status` reports `current` with no asset paths, and
+`uninstall` removes a `claude-hook-v1` install through its own removal rules.
+While the launch's config home still registers a command the `claude-hook-v1`
+installer owns, the launch injects nothing and carries a `hook` warning naming
+that uninstall, and the doctor reports `legacy_hooks_installed` (severity
+`warning`). Profile arguments that already set `--settings` are refused with
+`integration_launch_arg_conflict`. The details are in
+[Claude package: hook delivery](claude-package.md#hook-delivery).
 `cline-hook-v1` (feature `integration-cline-hook-v1`, hook schema
 `identity-subagent-v1`, reference kind `id`) keeps a Cline session in the TUI's
 process tree and reports its identity and subagents. Without sandbox mode Cline

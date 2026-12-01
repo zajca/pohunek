@@ -28,9 +28,10 @@ with `package_runtime_not_claimable`. Since release 0.34.2 every Linux daemon
 archive ships the package as `runtime/packages/claude.tar.zst` with a signed
 `runtime/runtime-catalog.json` whose signer matches the shipped trust anchor;
 [installing official packages](runtime-packages.md#install-official-packages-from-a-release)
-has the procedure. The Claude hook handler (`claude-hook-v1`) and its reporter
-template stay compiled into core; the descriptor and detection manifest come
-only from the package.
+has the procedure. The Claude hook handlers (`claude-launch-hook-v1`, which
+package 2.4.0 names, and `claude-hook-v1` for earlier package versions) and
+their reporter templates stay compiled into core; the descriptor and detection
+manifest come only from the package.
 
 The release catalog lists the package for the Linux x86_64 and aarch64 glibc
 and musl targets, and for Apple Silicon (aarch64-apple-darwin).
@@ -41,8 +42,9 @@ On a host without the package nothing serves `claude`:
   and `pohunek integration install --agent claude` with `runtime_not_installed`;
   both hints name `pohunek plugin install runtime/packages/claude.tar.zst
   --catalog runtime/runtime-catalog.json` (run from the extracted release
-  archive). Install the package first, then the hooks with `pohunek integration
-  install --agent claude`; the package takes the native session id from them.
+  archive). Install the package; every launch then injects the hooks
+  ([Hook delivery](#hook-delivery)), so no `pohunek integration install` is
+  needed, and the package takes the native session id from them.
 - `pohunek integration status|doctor|uninstall --agent claude` still work: the
   core-owned Claude hook handler keeps the config home of the earlier built-in
   (`CLAUDE_CONFIG_DIR`, else `~/.claude`), so hooks pohunek installed there are
@@ -84,11 +86,12 @@ On a host without the package nothing serves `claude`:
 
 ## What the package declares
 
-The package is version `2.3.1`. Every descriptor fact below equals the
+The package is version `2.4.0`. Every descriptor fact below equals the
 built-in Claude descriptor release 0.34.2 shipped (package version `1.0.0`),
 except the version probe, the transcript tree (`[transcripts]`), the input
 readiness (`[input] ready`) and the session name arguments (`[naming]`), which
-that descriptor does not declare. The
+that descriptor does not declare, and the integration handler, which delivers
+the same hooks per launch instead of installing them. The
 detection manifest is the v0.34.2 built-in one
 plus the rules of #613 and without the rules that the OSC 7501 records make
 redundant ([below](#detection-beyond-the-built-in-manifest)). The package tests
@@ -136,7 +139,9 @@ dropped rules.
   runs `claude … --name=<name>` ([below](#session-name)); a core older than 0.39
   refuses the package.
 - Native reference: `strategy = "hook"`; resume is `claude --resume <id>`.
-- Integration: handler `claude-hook-v1` with hook schema
+- Integration: handler `claude-launch-hook-v1` (runtime feature
+  `integration-claude-launch-hook-v1`, daemon 0.46.0 or newer; an older daemon
+  refuses the package as an unknown feature) with hook schema
   `identity-subagent-v1`. The package names the compiled handler and schema; the
   hook reporter scripts stay core-owned, so the archive carries no asset.
 - Config home: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -163,6 +168,66 @@ dropped rules.
   first-run theme picker, API-key approval and login method list, and the
   folder trust dialog mean `blocked`. The package declares no terminal title
   rules.
+
+## Hook delivery
+
+Every launch of the package's `claude`, create and resume alike, gets the
+hooks without writing anything into the Claude config home:
+
+- The daemon places three files in the session's private state directory
+  (`<worker state>/<session>/`, mode 0700): the state and notify reporter
+  scripts (`launch-input.claude-state.sh`, `launch-input.claude-notify.sh`,
+  mode 0500) and `launch-input.claude-hooks.json` (mode 0600), a settings
+  document whose only key is `hooks`, registering the eight managed hooks
+  (`SessionStart`, `SessionEnd`, `SubagentStart`, `SubagentStop`, two `Stop`,
+  `UserPromptSubmit`, `StopFailure`) against those private scripts. The files
+  are rebuilt from the running daemon on every launch, a stale
+  `launch-input.*` file is removed, and they are deleted with the session.
+- Claude starts with `--settings <that document>` after the profile's own
+  arguments and before `--resume`. Claude merges hook entries across its
+  settings layers, so a hook the user defined in `settings.json` keeps running
+  beside the injected ones (verified with 2.1.309 in an interactive, trusted
+  session: `a_real_claude_runs_the_user_hooks_beside_the_injected_ones`).
+- The document never sets `disableAllHooks` or any other key. A user's own
+  `disableAllHooks: true` stays in charge: the launch carries a `hook` warning
+  and the doctor reports `claude_hooks_disabled`.
+- Profile arguments that already pass `--settings` (`--settings x` or
+  `--settings=x`) refuse the launch with `integration_launch_arg_conflict`
+  before a worker starts; `--setting-sources` is not affected. Put extra
+  settings into the user's `settings.json` instead.
+- Nothing secret is rendered: the files hold fixed code, the private paths and
+  the hook timeouts; the hooks find the session through the daemon's
+  `POHUNEK_*` handshake environment.
+
+`pohunek integration install --agent claude` writes no hooks for this handler
+and reports success; with `--skill` it installs only the agent skill. `status`
+reports `current` with no asset paths, and the doctor reports neither
+`hooks_not_installed` nor `install_drift`.
+
+### Hooks an earlier install left behind
+
+A host that ran `pohunek integration install --agent claude` before 0.46 still
+has those hooks registered in `settings.json`. Because the injected commands
+name session-private paths, Claude would run both sets and every event would
+reach the daemon twice. So while `settings.json` of the launch's config home
+(the profile's `CLAUDE_CONFIG_DIR` for a profile) registers any command the
+earlier installer owned, current or outdated:
+
+- the launch injects nothing, and the installed hooks keep reporting;
+- the session carries a `hook` warning naming `pohunek integration uninstall
+  --agent claude` (with `--profile <name>` for a profile);
+- the doctor reports `legacy_hooks_installed` (severity `warning`, `ok` stays
+  true) with the same remedy.
+
+Run the uninstall once per config home. It removes only the entries and
+scripts the earlier installer owned (an owner-edited script is quarantined
+under the existing rules) and keeps every other key and hook byte for byte;
+the next launch injects. Nothing is uninstalled automatically.
+
+A `settings.json` the bounded inspection cannot read or parse (a symlink, a
+foreign owner, a group- or world-writable mode, malformed JSON) does not block
+the launch: the hooks are injected, because the earlier installer never wrote
+such a file, and the launch carries a `hook` warning naming the file to repair.
 
 ## One Claude subscription per session
 
@@ -616,8 +681,8 @@ captured screen through the package manifest.
 - The main-agent Stop input carries `background_tasks`, the backgrounded tasks
   still running or pending (Claude Code 2.1.296). A background subagent's task
   id is its `agent_id`; teammates, synchronous children and workflow agents are
-  not listed by agent id. The installer registers two Stop hooks in
-  `settings.json`: the notify hook (`turn_completed`, which the daemon turns into a wait event, not a record) and the state hook
+  not listed by agent id. The integration registers two Stop hooks: the
+  notify hook (`turn_completed`, which the daemon turns into a wait event, not a record) and the state hook
   (`stop`), which sends each task's `id`, `type` and `status` as a
   `subagent_snapshot` claim to the worker, with three optional fields sanitized
   in the hook: `label` (from `description`, for every type; control and format
@@ -643,7 +708,7 @@ captured screen through the package manifest.
   omits, and leaves listed rows to their own start and stop (see
   [sessions](../concepts/sessions.md); evidence in
   [#883](https://github.com/zajca/pohunek/issues/883)).
-- The installer registers the state hook for `UserPromptSubmit` (action
+- The integration registers the state hook for `UserPromptSubmit` (action
   `prompt-submit`). The hook runs before every prompt, its standard output
   would be injected into the model context and its exit code can block the
   prompt, so it drains the prompt input without decoding it, prints nothing,
@@ -949,15 +1014,16 @@ owner checks need real subscription tokens and are not verified yet:
   integration and an unpinned `base = "claude"` profile are refused with the
   install hint (and the migration for the profile), and after the catalog
   install the bare runtime launches pinned to the package and the migrated
-  profile launches. Others install the hooks into the hermetic `~/.claude` (and
-  into two host profiles' own `CLAUDE_CONFIG_DIR`) through the package,
-  uninstall the package, and check that `integration status`, `doctor` and
+  profile launches. Others seed the hooks an earlier release installed into the
+  hermetic `~/.claude` (and into two host profiles' own `CLAUDE_CONFIG_DIR`)
+  through the v1 installer, uninstall the package, and check that `integration status`, `doctor` and
   `uninstall --agent claude` (with `--profile` and `--all-profiles`) still
   report and remove them while `integration install` is refused, that a
   malformed profile is refused instead of being read with an empty
   environment, and that the assistant answers `no_capable_agent` on such a
-  host. One more installs the hooks and checks that the installed reporter
-  scripts equal the recorded renderings
+  host. One more launches a recording `claude` and checks that the reporter
+  scripts the launch places beside its `--settings` document equal the
+  recorded renderings
   (`crates/daemon/src/integration/reporter_golden/claude-*.sh`) byte for byte.
 - The test daemon observes the host through the test-host process view
   (`crates/daemon/src/procwatch/readable_host.rs`, via
@@ -995,9 +1061,11 @@ owner checks need real subscription tokens and are not verified yet:
   `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=1` in the session profile, because
   without it Claude reads the helper's enablement from a remote feature flag
   that a hermetic run never fetches.
-  Hooks come from `pohunek integration install --agent claude --profile …`,
-  which resolves the profile's `CLAUDE_CONFIG_DIR` so the real home is never
-  touched. Run them with `POHUNEK_CLAUDE_E2E=1 cargo test -p pohunek-cli --test
+  Hooks are injected per launch; `pohunek integration install --agent claude
+  --profile …` runs too and must leave the profile's `CLAUDE_CONFIG_DIR`
+  byte-identical, so the real home is never touched. A test that needs an
+  event without pohunek's hook launches Claude through a wrapper that drops it
+  from a copy of the injected document. Run them with `POHUNEK_CLAUDE_E2E=1 cargo test -p pohunek-cli --test
   claude_package -- --include-ignored --test-threads 1`; without the variable and
   a `claude` on `PATH` they fail by name instead of skipping. Never point a
   manual run at `~/.claude`, and do not run it from inside a Claude Code session

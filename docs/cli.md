@@ -869,8 +869,14 @@ A Codex or Claude agent reads its settings and hook registration from a config
 home: the runtime's declared variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) as the
 launched agent sees it, else `~/.claude` / `~/.codex`. A host profile can point
 that variable somewhere else in its `[env]`, which is how one machine keeps
-separate subscriptions. The hooks must be installed into each home an agent can
-run with:
+separate subscriptions. A runtime whose handler installs hooks (Codex, and
+Claude packages before 2.4.0) needs them in each home an agent can run with.
+The Claude package 2.4.0 injects its hooks per launch instead
+([Claude package: hook delivery](knowledge/guides/claude-package.md#hook-delivery)):
+`integration install --agent claude` writes no hooks for it (`--skill` still
+installs the skill), and `integration uninstall --agent claude` removes hooks an
+earlier release installed, which every Claude launch warns about until they are
+gone. The commands below address homes the same way for both kinds:
 
 ```bash
 # The runtime's own home (no profile).

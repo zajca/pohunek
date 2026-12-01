@@ -305,16 +305,21 @@ Code and Hermes in, so each is available only once its package is installed:
 
 ```bash
 pohunek plugin install runtime/packages/claude.tar.zst --catalog runtime/runtime-catalog.json --yes
-pohunek integration install --agent claude
 pohunek plugin install runtime/packages/codex.tar.zst --catalog runtime/runtime-catalog.json --yes
 pohunek integration install --agent codex
 pohunek plugin install runtime/packages/hermes.tar.zst --catalog runtime/runtime-catalog.json --yes
 ```
 
-Each `integration install` installs that runtime's hooks into its config home
-(`CLAUDE_CONFIG_DIR`, else `~/.claude`; `CODEX_HOME`, else `~/.codex`; the
-directory must exist); the package takes the native session id from them, so a
-session without them cannot be resumed. A bare `pohunek integration install`
+The Claude package injects its hooks into every launch and writes nothing into
+the Claude config home, so it needs no `integration install`
+([Claude package: hook delivery](knowledge/guides/claude-package.md#hook-delivery)).
+A host whose Claude hooks an earlier release installed keeps using them, and
+every Claude launch warns, until `pohunek integration uninstall --agent claude`
+runs once per config home (`--all-profiles` covers the profile homes too).
+`integration install --agent codex` installs the Codex hooks into its config
+home (`CODEX_HOME`, else `~/.codex`; the directory must exist); the package
+takes the native session id from them, so a session without them cannot be
+resumed. A bare `pohunek integration install`
 run before a package was installed did not cover its runtime. Until the package
 is installed `pohunek session new --agent claude` (or `codex`) fails with
 `agent_profile_not_found`, a host profile with `base = "claude"` (or `codex`)
