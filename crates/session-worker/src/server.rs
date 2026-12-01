@@ -9361,7 +9361,9 @@ mod tests {
 
     /// Subscribes this thread to the worker's warnings; the events a scenario's
     /// tasks emit on its current-thread runtime land in the returned capture.
-    #[cfg(target_os = "linux")]
+    ///
+    /// The subscriber writes to a shared buffer and reaches no platform API, so
+    /// the portable scenarios use it on every target.
     fn capture_warnings() -> (EventCapture, tracing::subscriber::DefaultGuard) {
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::fmt()
