@@ -21,10 +21,14 @@
   doctor reports `legacy_hooks_installed` with the new severity `warning`,
   which never makes `ok` false. A user's `disableAllHooks: true` is never
   overridden: the launch warns and the doctor reports `claude_hooks_disabled`
-  (error). A `settings.json` the bounded inspection cannot read or parse gets a
+  (warning: the user's choice to undo). A `settings.json` the bounded inspection cannot read or parse gets a
   warning naming the file (doctor: `provider_config_invalid`, severity
   `warning`) and the injection, unless the earlier installer's scripts are
   still in `hooks/`, in which case the launch injects nothing.
+- `daemon.doctor` (`pohunek doctor`) reports those three states in
+  `agent_integration_claude` as `warn` with their own remedy (the uninstall,
+  removing `disableAllHooks`, repairing `settings.json`), never as `ok`
+  "current" or with an `integration install` remedy.
 - Profile arguments `--settings x` or `--settings=x` refuse the launch with the
   existing `runtime/integration_launch_arg_conflict` before a worker starts.
 - `IntegrationFindingSeverity::Warning`, `IntegrationFindingCode::LegacyHooksInstalled`

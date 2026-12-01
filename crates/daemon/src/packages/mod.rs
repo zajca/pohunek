@@ -624,9 +624,9 @@ impl PackageService {
 
     /// Makes a package the one bare requests of its package id resolve to.
     ///
-    /// A package whose integration handler or hook schema differs from a
-    /// version of the same package that a live, lost or resumable session or a
-    /// host profile still references is refused with
+    /// A package whose integration handler or hook schema cannot be served
+    /// beside a version of the same package that a live, lost or resumable
+    /// session or a host profile still references is refused with
     /// [`PackageErrorKind::IntegrationIncompatible`]; it stays installed and the
     /// selection is unchanged.
     ///

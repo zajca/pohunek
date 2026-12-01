@@ -409,6 +409,119 @@ async fn integration_status_accepts_null_at_daemon_boundary() {
     server.await.expect("integration status server task");
 }
 
+/// The `agent_integration_claude` check of `daemon.doctor` over the official
+/// Claude package, whose hooks are injected per launch (issue #2553): hooks an
+/// earlier `integration install` left registered (M1), the user's
+/// `disableAllHooks` (C4) and a `settings.json` the daemon cannot parse (U1)
+/// are each a warning that names its own remedy, never `integration install`,
+/// and a clean home is ok.
+#[tokio::test]
+async fn the_daemon_doctor_names_the_remedy_of_each_launch_handler_state() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    // A short tag keeps the worker socket paths below the platform limit.
+    let xdg = XdgGuard::set_all_after("doc-lh", |_env| {});
+    let claude = xdg.home().join(".claude");
+    std::fs::create_dir_all(&claude).expect("create the Claude home");
+    let socket = temp_socket("doc-lh");
+    let (shutdown, server, _) = spawn_server_serving_official_runtimes_in(
+        &socket,
+        "test",
+        support::hermetic_registry_config(),
+        EnvironmentSource::Process,
+    )
+    .await;
+    let mut framed = connect(&socket).await;
+
+    std::fs::write(claude.join("settings.json"), "{}\n").expect("write a clean settings.json");
+    let clean = claude_doctor_check(&mut framed, "doctor-clean").await;
+    if clean.status != protocol::DoctorStatus::Ok {
+        let findings = ok_payload(
+            exchange(
+                &mut framed,
+                &Request::make(
+                    "doctor-clean-findings",
+                    method::INTEGRATION_DOCTOR,
+                    Value::Null,
+                ),
+            )
+            .await,
+        );
+        panic!("a clean home is ok: {clean:?}; integration findings: {findings}");
+    }
+
+    // M1: the hooks an earlier release installed are still registered.
+    pohunek_daemon::integration::install_claude(&claude).expect("seed the v1 install");
+    let legacy = claude_doctor_check(&mut framed, "doctor-legacy").await;
+    assert_eq!(legacy.status, protocol::DoctorStatus::Warn, "{legacy:?}");
+    assert!(
+        legacy
+            .detail
+            .contains("pohunek integration uninstall --agent claude")
+            && !legacy.detail.contains("current")
+            && !legacy.detail.contains("integration install"),
+        "{legacy:?}"
+    );
+    pohunek_daemon::integration::uninstall_claude(&claude).expect("remove the v1 install");
+
+    // C4: the user's own switch turns every hook off.
+    std::fs::write(
+        claude.join("settings.json"),
+        "{\"disableAllHooks\": true}\n",
+    )
+    .expect("write disableAllHooks");
+    let disabled = claude_doctor_check(&mut framed, "doctor-disabled").await;
+    assert_eq!(
+        disabled.status,
+        protocol::DoctorStatus::Warn,
+        "{disabled:?}"
+    );
+    assert!(
+        disabled.detail.contains("disableAllHooks")
+            && !disabled.detail.contains("integration install"),
+        "{disabled:?}"
+    );
+
+    // U1: a settings.json the daemon cannot parse; launches still inject.
+    std::fs::write(claude.join("settings.json"), "{ not json").expect("write malformed settings");
+    let malformed = claude_doctor_check(&mut framed, "doctor-malformed").await;
+    assert_eq!(
+        malformed.status,
+        protocol::DoctorStatus::Warn,
+        "{malformed:?}"
+    );
+    assert!(
+        malformed.detail.contains("settings.json")
+            && !malformed.detail.contains("integration install"),
+        "{malformed:?}"
+    );
+
+    framed.get_mut().shutdown().await.expect("close client");
+    shutdown.send(()).expect("send doctor shutdown");
+    server.await.expect("doctor server task");
+}
+
+/// The `agent_integration_claude` check of one `daemon.doctor` call.
+async fn claude_doctor_check(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    label: &str,
+) -> protocol::DoctorCheck {
+    let response = exchange(
+        framed,
+        &Request::make(label, method::DAEMON_DOCTOR, Value::Null),
+    )
+    .await;
+    let doctor: protocol::DaemonDoctorResult =
+        serde_json::from_value(ok_payload(response)).expect("typed daemon doctor report");
+    doctor
+        .report
+        .checks
+        .into_iter()
+        .find(|check| check.name == "agent_integration_claude")
+        .unwrap_or_else(|| panic!("{label}: the doctor reports the Claude integration"))
+}
+
 #[tokio::test]
 async fn session_read_refuses_an_unknown_source_in_params() {
     let socket = temp_socket("session-read-unknown-source");

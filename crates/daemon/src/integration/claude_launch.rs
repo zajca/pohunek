@@ -42,6 +42,12 @@ use crate::integration::commit::StepGate;
 /// Registry id of the handler.
 pub(super) const HANDLER_ID: &str = "claude-launch-hook-v1";
 
+/// The install-delivery handler whose package versions may stay retained
+/// beside this one's: both speak the same hook schema, and a launch injects
+/// nothing while that handler's hooks are registered, so a session of either
+/// version reports exactly once.
+pub(super) const COEXISTING_HANDLER_ID: &str = "claude-hook-v1";
+
 /// Runtime id the handler reports for.
 const RUNTIME_ID: &str = "claude";
 

@@ -921,6 +921,15 @@ fn inspect_home(
             {
                 Inspection::NotInstalled(agent.expected_asset_paths)
             }
+            // Such a home expects no asset, so the leftovers it names identify
+            // it: a profile reaching the default home is then deduplicated.
+            Some(agent) if injects => Inspection::Installed(
+                agent
+                    .registration_paths
+                    .into_iter()
+                    .chain(agent.present_asset_paths)
+                    .collect(),
+            ),
             Some(agent) if agent.state != IntegrationInstallState::NotInstalled => {
                 Inspection::Installed(agent.expected_asset_paths)
             }

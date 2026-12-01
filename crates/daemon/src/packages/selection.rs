@@ -8,9 +8,10 @@
 //! but is never selected until the last such reference is gone.
 //!
 //! The integration of a package is the pair of its handler id and hook schema
-//! id, or none. Two packages are compatible when their integrations are equal:
-//! every compiled handler drives exactly one schema, and the registry declares
-//! no coexistence between different pairs, so any difference (including a
+//! id, or none. Two packages are compatible when their integrations are equal,
+//! or when they share the hook schema and their handlers coexist
+//! ([`crate::integration::handlers_coexist`]: the Claude install and launch
+//! deliveries, which never fire both). Any other difference (including a
 //! missing integration on one side) is incompatible. A retained version whose
 //! integration cannot be determined is incompatible as well.
 //!
@@ -60,6 +61,16 @@ pub(super) fn declared_by(definition: &RuntimeDefinition) -> Integration {
                 schema,
             }),
     )
+}
+
+/// Whether package versions declaring `a` and `b` may be served side by side.
+pub(super) fn compatible(a: &Integration, b: &Integration) -> bool {
+    match (a, b) {
+        (Integration::Known(Some(a)), Integration::Known(Some(b))) => {
+            a.schema == b.schema && crate::integration::handlers_coexist(&a.handler, &b.handler)
+        }
+        _ => a == b,
+    }
 }
 
 /// Memoized integrations of installed packages.
@@ -143,7 +154,7 @@ pub(super) fn conflict(
         .filter(|digest| *digest != candidate_digest)
         .filter_map(|digest| state.package(digest))
         .filter(|record| record.identity().id == *package)
-        .find(|record| integrations.of(context, record) != *integration)
+        .find(|record| !compatible(&integrations.of(context, record), integration))
         .map(|record| record.digest().clone())
 }
 
@@ -181,7 +192,7 @@ pub(super) fn integration_of(context: &Context, record: &PackageRecord) -> Integ
 }
 
 /// Whether the installed package `candidate` and the installed package
-/// `other` declare different integrations.
+/// `other` declare integrations that cannot be served side by side.
 ///
 /// Used when a new pin would make `other`, the selected version, coexist with
 /// the pinned `candidate`.
@@ -190,7 +201,10 @@ pub(super) fn differs(context: &Context, candidate: &PackageRecord, other: &Pack
         .integrations
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    integrations.of(context, candidate) != integrations.of(context, other)
+    !compatible(
+        &integrations.of(context, candidate),
+        &integrations.of(context, other),
+    )
 }
 
 /// Collects the schemas that retained, installed package versions of the

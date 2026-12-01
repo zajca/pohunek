@@ -1578,8 +1578,11 @@ integration differs cannot become the selected one while something still
 references the old version. The integration of a version is the pair of its
 `[integration]` handler id and hook schema id, or none; versions of one package
 are compatible only when the pairs are equal (adding or dropping an integration
-is a difference too), and a retained version whose descriptor or root cannot be
-read counts as incompatible.
+is a difference too), with one exception: `claude-hook-v1` and
+`claude-launch-hook-v1` with the same hook schema are compatible, because a
+launch of the launch delivery injects nothing while the install delivery's hooks
+are registered, so a session of either version reports exactly once. A retained
+version whose descriptor or root cannot be read counts as incompatible.
 
 - A version is *held back* while a live, lost or resumable session or a host
   profile pin (the references that block `uninstall`) uses another version of

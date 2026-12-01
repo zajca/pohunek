@@ -554,8 +554,11 @@ fn integration_agent_check(
         .findings
         .iter()
         .any(crate::integration::is_ambiguous_owner);
+    // A warning-severity finding names a state the launch still works in, so
+    // it never counts as malformed.
     let has_security_or_malformed_finding = diagnosis.findings.iter().any(|finding| {
         !crate::integration::is_ambiguous_owner(finding)
+            && finding.severity != protocol::IntegrationFindingSeverity::Warning
             && matches!(
                 finding.code,
                 IntegrationFindingCode::ConfigRootInvalid
@@ -567,6 +570,14 @@ fn integration_agent_check(
             )
             || (finding.code == IntegrationFindingCode::AssetUnsafe && repair_required)
     });
+    // Below a busy inspection, a shared home and a malformed or unsafe one, a
+    // warning is reported with its own remedy.
+    if diagnosis.status.is_some() && !ambiguous_owner && !has_security_or_malformed_finding {
+        if let Some(remedy) = warning_remedy(diagnosis) {
+            let detail = format!("Managed integration needs attention: {remedy}.");
+            return DoctorCheck::new(name, DoctorStatus::Warn, &detail);
+        }
+    }
     let (status, detail) = match &diagnosis.status {
         None => (
             DoctorStatus::Warn,
@@ -607,6 +618,21 @@ fn integration_agent_check(
         }
     };
     DoctorCheck::new(name, status, &detail)
+}
+
+/// The remedy of the first warning-severity finding of `diagnosis`.
+///
+/// A warning names a state the integration still works in and that has its
+/// own fix (for a launch-injected integration: hooks an earlier install left
+/// registered, the user's own switch that turns hooks off, settings that cannot
+/// be inspected), so its remediation, which names no path, is the check's
+/// detail instead of an install.
+fn warning_remedy(diagnosis: &protocol::IntegrationAgentDoctor) -> Option<&str> {
+    diagnosis
+        .findings
+        .iter()
+        .filter(|finding| finding.severity == protocol::IntegrationFindingSeverity::Warning)
+        .find_map(|finding| finding.remediation.as_deref())
 }
 
 /// Validate the canonical embedded manifest sources without invoking their panic-on-error loaders.

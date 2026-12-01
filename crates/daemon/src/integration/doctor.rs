@@ -324,7 +324,9 @@ pub(super) fn classify_warning(
         );
     }
     if warning.starts_with(super::claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {
-        return error_finding(
+        // The user's own switch: a choice to undo, like a still-registered
+        // earlier delivery, so it never fails the doctor.
+        return warning_finding(
             IntegrationFindingCode::ClaudeHooksDisabled,
             warning,
             "remove the user's `disableAllHooks` from the agent's settings.json, then re-run the doctor",

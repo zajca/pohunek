@@ -461,6 +461,17 @@ fn outdated_warning_from(
     })
 }
 
+/// Whether package versions naming handler `a` and handler `b` may be served
+/// side by side: the same handler, or the Claude install and launch
+/// deliveries, which share their hooks' schema and never fire both.
+pub(crate) fn handlers_coexist(a: &str, b: &str) -> bool {
+    let launch = (
+        claude_launch::HANDLER_ID,
+        claude_launch::COEXISTING_HANDLER_ID,
+    );
+    a == b || (a, b) == launch || (b, a) == launch
+}
+
 /// Whether the handler that acts on `agent`'s home under `profile` injects
 /// its hooks per launch; `false` when the home does not resolve.
 pub(crate) fn injects_hooks_at_launch(
