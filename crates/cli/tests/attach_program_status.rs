@@ -512,12 +512,11 @@ fn record_blocked_kind(kind: &str, runtime_id: Option<&str>) -> Vec<u8> {
 
 /// A record-reporting session: its profile, override manifest and program are
 /// installed, and the session is created.
-async fn record_agent_session(harness: &Harness) -> String {
+async fn record_agent_session(harness: &Harness, script_text: &str) -> String {
     use std::os::unix::fs::PermissionsExt as _;
 
     let script = harness.env.cwd().join("fake-record-agent.sh");
-    std::fs::write(&script, record_agent_script(harness.env.cwd()))
-        .expect("write the fake agent script");
+    std::fs::write(&script, script_text).expect("write the fake agent script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("script mode");
     let manifest_dir = harness.env.config_home().join("pohunek/agents/manifests");
     std::fs::create_dir_all(&manifest_dir).expect("create the manifests directory");
@@ -557,7 +556,7 @@ async fn record_agent_session(harness: &Harness) -> String {
 async fn a_reported_blocked_kind_rides_and_a_missing_one_stays_off() {
     let harness = Harness::start().await;
     let _processes = ProcessGuard::new(harness.env.root());
-    let id = record_agent_session(&harness).await;
+    let id = record_agent_session(&harness, &record_agent_script(harness.env.cwd())).await;
     let runtime_id = runtime_id(&harness, &id).await;
     let attached = Attached::start(&harness, &id);
 
@@ -632,6 +631,101 @@ async fn the_off_switch_keeps_every_record_off() {
         "no program-status record reaches the client terminal: {}",
         String::from_utf8_lossy(&ended)
     );
+
+    harness.stop().await;
+}
+
+/// Text the split-sequence agent prints once it runs, before any record.
+const SPLIT_AGENT_UP: &str = "agent-up";
+/// The CSI sequence the split-sequence agent leaves open (SGR, no final byte).
+/// Its parameters make it unique in the transcript: a repaint never writes it.
+const SPLIT_CSI_OPEN: &[u8] = b"\x1b[1;2;3;4;5;";
+/// The final byte that closes `SPLIT_CSI_OPEN`.
+const SPLIT_CSI_FINAL: &[u8] = b"m";
+/// The step files of the split-sequence agent.
+const SPLIT_AGENT_STEPS: [&str; 3] = ["step-split-open", "step-split-close", "step-split-end"];
+
+/// The script of an agent that reports `working` and, in the same write,
+/// opens a CSI sequence it closes only when the test creates the next step
+/// file: the session output sits inside a sequence while the state changes.
+fn split_agent_script(step_dir: &std::path::Path) -> String {
+    let [open, close, end] =
+        SPLIT_AGENT_STEPS.map(|step| step_dir.join(step).display().to_string());
+    format!(
+        r#"#!/bin/sh
+stty raw -echo 2>/dev/null
+step() {{ while [ ! -e "$1" ]; do sleep 0.05; done; }}
+printf '\033]7501;state=idle:app=fake\033\\{SPLIT_AGENT_UP}'
+step '{open}'
+printf '\033]7501;state=working:app=fake\033\\\033[1;2;3;4;5;'
+step '{close}'
+printf 'm'
+step '{end}'
+"#
+    )
+}
+
+/// A state change that arrives while the session output is inside an escape
+/// sequence waits for the sequence to close: the record never splits it.
+#[tokio::test]
+async fn a_record_never_splits_an_open_sequence_of_the_agent() {
+    let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
+    let id = record_agent_session(&harness, &split_agent_script(harness.env.cwd())).await;
+    let runtime_id = runtime_id(&harness, &id).await;
+    wait_until("the daemon to publish idle", || async {
+        let (code, inspected) = harness.json(&["session", "inspect", &id]).await;
+        assert_eq!(code, 0, "{inspected}");
+        (inspected["ok"]["activity"] == "idle").then_some(())
+    })
+    .await;
+    let attached = Attached::start(&harness, &id);
+    attached
+        .read_until("the agent to run", SPLIT_AGENT_UP.as_bytes())
+        .await;
+    attached
+        .read_until("the idle record", &record("idle", runtime_id.as_deref()))
+        .await;
+
+    // The agent reports working and leaves a CSI sequence open; the daemon
+    // publishes working while the client's output sits inside it.
+    advance(&harness, SPLIT_AGENT_STEPS[0]);
+    attached
+        .read_until("the open sequence to reach the client", SPLIT_CSI_OPEN)
+        .await;
+    wait_until("the daemon to publish working", || async {
+        let (code, inspected) = harness.json(&["session", "inspect", &id]).await;
+        assert_eq!(code, 0, "{inspected}");
+        (inspected["ok"]["activity"] == "working").then_some(())
+    })
+    .await;
+
+    // The agent closes the sequence; the record follows it.
+    advance(&harness, SPLIT_AGENT_STEPS[1]);
+    let working = record("working", runtime_id.as_deref());
+    attached.read_until("the working record", &working).await;
+    let seen = attached.snapshot();
+    let mut closed = SPLIT_CSI_OPEN.to_vec();
+    closed.extend_from_slice(SPLIT_CSI_FINAL);
+    let closed_at = find(&seen, &closed);
+    assert!(
+        closed_at.is_some(),
+        "the agent's sequence reaches the terminal whole: {}",
+        String::from_utf8_lossy(&seen).escape_debug()
+    );
+    assert!(
+        find(&seen, &working) > closed_at,
+        "the record follows the closed sequence: {}",
+        String::from_utf8_lossy(&seen).escape_debug()
+    );
+
+    let ended = attached.detach().await;
+    assert!(
+        find(&ended, &record("clear", None)).is_some(),
+        "the detach clears the records: {}",
+        String::from_utf8_lossy(&ended)
+    );
+    advance(&harness, SPLIT_AGENT_STEPS[2]);
 
     harness.stop().await;
 }
