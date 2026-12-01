@@ -1209,9 +1209,47 @@ without `[placement]` is `descriptor_invalid`; `[placement]` without the feature
 in `requires` is `runtime_feature_unsupported`; a descriptor that does not list
 the feature keeps its digest and its behavior.
 
+A runtime whose agent starts helper processes that leave the PTY's POSIX session
+declares them under the feature `placement-owned-helper-v1` (listed in
+`requires` beside `placement-v1`):
+
+```toml
+requires = ["placement-v1", "placement-owned-helper-v1"]
+
+[placement]
+mode = "in_process"
+owned_helpers = [{ executable = "opencode-pty", argv1 = "daemon" }]
+```
+
+`owned_helpers` holds 1 to 4 entries. `executable` is an exact file name of 1 to
+64 bytes of `[A-Za-z0-9._-]` other than `.` and `..`, and `argv1` is the exact
+`argv[1]` of the helper, the argument that follows the program name, of 1 to 256
+bytes without control characters. Both are literals: no pattern, no prefix, no
+path. The worker matches only a process the kernel started as that program and
+gave that argument at `argv[1]`: the executable is the file name of the
+process's `argv[0]` or its kernel task name, and nothing past `argv[1]` is read.
+A helper the runtime runs through an interpreter shows
+`[interpreter, script, argument, ...]`, so its `argv[1]` is the script and the
+declaration never matches it; such a process stays reported, and the descriptor
+must declare the program that actually runs. An empty list, more than four
+entries, a repeated
+entry or an entry outside those bounds is `descriptor_invalid`; the key without
+`placement-owned-helper-v1` in `requires` is `runtime_feature_unsupported`. The
+declaration takes part in the descriptor digest of a built-in runtime and is
+never persisted in a session record.
+
 The worker of a runtime that declares `[placement]` reports a process of the
 session's generation that left the PTY's POSIX session and is named for the
-provider or holds a listening socket. `session.inspect` of a live session
+provider or holds a listening socket. A process that is a declared helper, or
+that descends from one, is not reported while its parent chain still reaches the
+PTY child's session: the helper belongs to the generation through its own parent
+and ends with it. A helper whose owner ended is reparented away from the session
+and is reported again, so the declaration cannot excuse a daemon that outlives
+the session. The check re-reads the start identity of every process its walk
+rested on — the candidate, the matched helper and the process that anchored the
+chain in the session — and reports the process when one of them changed, so a
+reused process id never excuses it. `session.inspect` of a
+live session
 carries it as `placement` (`SessionPlacement`: `outcome`, an open string with
 the documented values `clean`, `escaped` and `unobservable`, and `processes`,
 `{pid, comm}` ordered by pid and bounded at 8, empty unless `escaped`); the field
@@ -1627,6 +1665,7 @@ below).
 [native_reference]
 strategy = "assigned"
 launch_args = ["--session-id", "{reference}"]   # passed at launch
+assigned_prefix = "ses_"                        # optional; feature-gated
 
 [native_reference.existence]                     # required, explicit
 check = "file"                                   # or "none"
@@ -1652,6 +1691,20 @@ relocating_settings = [                          # optional; refused at launch
   the reference in the session and its recovery binding before the agent starts.
   Resume uses the declared `[resume]` argv with that
   reference; the start flag is never repeated on resume.
+- `assigned_prefix` (runtime feature `assigned-reference-prefix-v1`, listed in
+  `requires`) puts a literal in front of the generated tail, for an agent that
+  accepts only its own id shape: 1 to 8 bytes of `[a-z_]`. Core then generates
+  `<prefix><hyphenated uuid>`, for example
+  `ses_0199d0a2-7f3a-7c1e-9b02-1c2d3e4f5a6b`, and stores, passes and resumes that
+  whole value, which stays one argv token. An empty prefix, one over eight bytes
+  or one with a byte outside `[a-z_]` is `descriptor_invalid`, as is the key
+  next to a strategy that generates nothing (`hook`, `none`); the key without
+  `assigned-reference-prefix-v1` is `runtime_feature_unsupported`. A runtime
+  without the key generates a bare hyphenated UUID, as before.
+- `check = "none"` skips the existence check before a resume, so a conversation
+  the agent dropped is relaunched as a fresh one under the same id: degraded,
+  never destructive. It is the check to declare for an agent that keeps its
+  conversations in a database rather than in files of their own.
 - The binding records a provenance: `assigned` for a generated reference,
   `reported` for one a validated report delivered (also the value for records
   written before the field existed). An assigned reference is not identity

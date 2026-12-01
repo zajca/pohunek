@@ -3176,6 +3176,171 @@ async fn naming_args_follow_the_name_each_launch_uses() {
     servers.stop().await;
 }
 
+// ---------------------------------------------------------------------------
+// `[native_reference] assigned_prefix`: the literal core puts before the id.
+// ---------------------------------------------------------------------------
+
+const ASSIGNED_PREFIX_FEATURE: &str = "\"assigned-reference-prefix-v1\"";
+
+/// The `fixture` descriptor launching `program` with `assigned_prefix` set to
+/// `prefix` and `requires` as its TOML array body.
+fn assigned_prefix_descriptor(program: &Path, requires: &str, prefix: &str) -> String {
+    descriptor_requiring(requires, "")
+        .replace(
+            "program = \"/bin/sh\"",
+            &format!("program = \"{}\"", program.display()),
+        )
+        .replace(
+            "launch_args = [\"--session-id\", \"{reference}\"]\n",
+            &format!("launch_args = [\"--session-id\", \"{{reference}}\"]\nassigned_prefix = \"{prefix}\"\n"),
+        )
+}
+
+/// Whether `value` is the hyphenated lowercase UUID tail core generates.
+fn is_hyphenated_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.chars().enumerate().all(|(index, character)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                character == '-'
+            } else {
+                matches!(character, '0'..='9' | 'a'..='f')
+            }
+        })
+}
+
+#[tokio::test]
+async fn an_assigned_prefix_shapes_the_generated_id_and_survives_resume() {
+    let servers = spawn_servers_over("pkg-assigned-prefix", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let cwd = servers
+        .plugins
+        .parent()
+        .expect("the socket directory")
+        .to_path_buf();
+    let program = argv_program(&servers.plugins);
+    let document = assigned_prefix_descriptor(&program, ASSIGNED_PREFIX_FEATURE, "ses_");
+    let (_digest, installed) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "agent-assigned-prefix",
+        &document,
+        false,
+    )
+    .await;
+    installed.expect("the package installs");
+
+    let created = start_named_session(&mut local, RUNTIME, &cwd, None).await;
+    let info: protocol::SessionInfo =
+        call(&mut local, method::SESSION_INSPECT, json!(created)).await;
+    let reference = info
+        .native_session_id
+        .expect("an assigned runtime records its reference");
+    let tail = reference
+        .strip_prefix("ses_")
+        .unwrap_or_else(|| panic!("the declared prefix is in the id: {reference}"));
+    assert!(is_hyphenated_uuid(tail), "the tail is a UUID: {reference}");
+
+    // The reference crosses the launch as one argv token, on create and on
+    // resume alike.
+    let argv = printed_argv(&mut local, &created).await;
+    let flag = argv
+        .iter()
+        .position(|argument| argument == "--session-id")
+        .expect("the create launch passes the reference");
+    assert_eq!(argv.get(flag + 1), Some(&reference), "{argv:?}");
+
+    let _: protocol::SessionStopResult =
+        call(&mut local, method::SESSION_STOP, json!(created)).await;
+    let resumed: protocol::SessionResumeResult =
+        call(&mut local, method::SESSION_RESUME, json!(created)).await;
+    let argv = printed_argv(&mut local, &resumed.session.id).await;
+    let flag = argv
+        .iter()
+        .position(|argument| argument == "--session")
+        .expect("the resume launch passes the reference");
+    assert_eq!(argv.get(flag + 1), Some(&reference), "{argv:?}");
+
+    // The durable record holds the value the launch passed.
+    assert!(
+        store_text(&servers).contains(&reference),
+        "the store holds the generated reference"
+    );
+
+    let _: protocol::SessionStopResult =
+        call(&mut local, method::SESSION_STOP, json!(resumed.session.id)).await;
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
+async fn an_assigned_prefix_installs_only_as_a_short_plain_literal() {
+    let servers = spawn_servers("pkg-assigned-prefix-forms").await;
+    let mut local = connect_unix(&servers.socket).await;
+    let program = argv_program(&servers.plugins);
+
+    for prefix in ["ses_", "x", "a_b_c", "________"] {
+        let (_digest, result) = install_descriptor(
+            &mut local,
+            &servers.plugins,
+            "accepted",
+            &assigned_prefix_descriptor(&program, ASSIGNED_PREFIX_FEATURE, prefix),
+            true,
+        )
+        .await;
+        result.unwrap_or_else(|error| panic!("{prefix:?} is accepted: {error:?}"));
+    }
+
+    for prefix in ["", "ses-", "Ses_", "ses_1", "_________", "ses_é"] {
+        let (_digest, result) = install_descriptor(
+            &mut local,
+            &servers.plugins,
+            "refused",
+            &assigned_prefix_descriptor(&program, ASSIGNED_PREFIX_FEATURE, prefix),
+            true,
+        )
+        .await;
+        assert_eq!(
+            result.expect_err(prefix).code,
+            "package_descriptor_invalid",
+            "{prefix:?}"
+        );
+    }
+
+    // The key belongs to its feature.
+    let (_digest, result) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "without-its-feature",
+        &assigned_prefix_descriptor(&program, "", "ses_"),
+        true,
+    )
+    .await;
+    assert_eq!(
+        result.expect_err("a prefix needs its feature").code,
+        "runtime_feature_unsupported"
+    );
+
+    // Only an assigned strategy generates a reference core can prefix.
+    let hook = assigned_prefix_descriptor(&program, ASSIGNED_PREFIX_FEATURE, "ses_")
+        .replace(
+            "strategy = \"assigned\"\nlaunch_args = [\"--session-id\", \"{reference}\"]\nassigned_prefix = \"ses_\"",
+            "strategy = \"hook\"\nassigned_prefix = \"ses_\"",
+        );
+    assert!(
+        !hook.contains("launch_args"),
+        "the hook form carries no template"
+    );
+    let (_digest, result) =
+        install_descriptor(&mut local, &servers.plugins, "hook-strategy", &hook, true).await;
+    assert_eq!(
+        result.expect_err("a hook runtime generates nothing").code,
+        "package_descriptor_invalid"
+    );
+
+    drop(local);
+    servers.stop().await;
+}
+
 #[tokio::test]
 async fn a_profile_backed_launch_gets_the_naming_args() {
     let servers = spawn_servers("pkg-naming-profile").await;
@@ -3614,6 +3779,9 @@ async fn the_index_trust_kind_is_served_only_with_a_loaded_channel() {
 
 const PLACEMENT_FEATURE: &str = "\"placement-v1\"";
 
+/// The feature that owns `[placement] owned_helpers`.
+const PLACEMENT_HELPER_FEATURE: &str = "\"placement-owned-helper-v1\"";
+
 /// A `[placement]` table with `body` lines.
 fn placement_table(body: &str) -> String {
     format!("\n[placement]\n{body}\n")
@@ -3753,6 +3921,120 @@ async fn placement_declarations_the_core_cannot_honour_are_refused() {
         result.expect_err("an unlisted feature").code,
         "runtime_feature_unsupported"
     );
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// The `fixture` descriptor declaring `owned_helpers = body` and both placement
+/// features in `requires`.
+fn owned_helper_descriptor(body: &str) -> String {
+    let table = placement_table(&format!("mode = \"in_process\"\nowned_helpers = {body}"));
+    placement_descriptor(Path::new("/bin/sh"), false, &table).replace(
+        "requires = []",
+        &format!("requires = [{PLACEMENT_FEATURE}, {PLACEMENT_HELPER_FEATURE}]"),
+    )
+}
+
+#[tokio::test]
+async fn owned_helper_declarations_install_only_in_their_valid_forms() {
+    let servers = spawn_servers("pkg-owned-helpers").await;
+    let mut local = connect_unix(&servers.socket).await;
+
+    for (name, body) in [
+        "[{ executable = \"pi-pty\", argv1 = \"daemon\" }]",
+        "[\n  { executable = \"a-pty\", argv1 = \"daemon\" },\n  \
+         { executable = \"b-pty\", argv1 = \"daemon\" },\n  \
+         { executable = \"c-pty\", argv1 = \"serve\" },\n  \
+         { executable = \"d.pty\", argv1 = \"--daemon\" },\n]",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("accepted-{name}");
+        let (_digest, result) = install_descriptor(
+            &mut local,
+            &servers.plugins,
+            &name,
+            &owned_helper_descriptor(body),
+            true,
+        )
+        .await;
+        result.unwrap_or_else(|error| panic!("{name} is accepted: {error:?}"));
+    }
+
+    // The key belongs to its feature, so a descriptor that lists only
+    // `placement-v1` cannot declare helpers.
+    let table = placement_table(
+        "mode = \"in_process\"\nowned_helpers = [{ executable = \"pi-pty\", argv1 = \"daemon\" }]",
+    );
+    let (_digest, result) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "without-its-feature",
+        &placement_descriptor(Path::new("/bin/sh"), true, &table),
+        true,
+    )
+    .await;
+    assert_eq!(
+        result.expect_err("a helper needs its feature").code,
+        "runtime_feature_unsupported"
+    );
+
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
+async fn owned_helper_declarations_the_core_cannot_honour_are_refused() {
+    let servers = spawn_servers("pkg-owned-helpers-refused").await;
+    let mut local = connect_unix(&servers.socket).await;
+    let refused = [
+        ("empty", "[]"),
+        (
+            "five",
+            "[\n  { executable = \"a\", argv1 = \"x\" },\n  \
+                 { executable = \"b\", argv1 = \"x\" },\n  \
+                 { executable = \"c\", argv1 = \"x\" },\n  \
+                 { executable = \"d\", argv1 = \"x\" },\n  \
+                 { executable = \"e\", argv1 = \"x\" },\n]",
+        ),
+        (
+            "twice",
+            "[\n  { executable = \"pi-pty\", argv1 = \"daemon\" },\n  \
+                 { executable = \"pi-pty\", argv1 = \"daemon\" },\n]",
+        ),
+        (
+            "path",
+            "[{ executable = \"/usr/bin/pi-pty\", argv1 = \"daemon\" }]",
+        ),
+        ("dot-dot", "[{ executable = \"..\", argv1 = \"daemon\" }]"),
+        ("space", "[{ executable = \"pi pty\", argv1 = \"daemon\" }]"),
+        ("empty-argv1", "[{ executable = \"pi-pty\", argv1 = \"\" }]"),
+        (
+            "control-argv1",
+            "[{ executable = \"pi-pty\", argv1 = \"da\\u0007emon\" }]",
+        ),
+        (
+            "unknown-key",
+            "[{ executable = \"pi-pty\", argv1 = \"daemon\", owner = \"me\" }]",
+        ),
+    ];
+    for (name, body) in refused {
+        let (_digest, result) = install_descriptor(
+            &mut local,
+            &servers.plugins,
+            name,
+            &owned_helper_descriptor(body),
+            true,
+        )
+        .await;
+        assert_eq!(
+            result.expect_err(name).code,
+            "package_descriptor_invalid",
+            "{name}"
+        );
+    }
 
     drop(local);
     servers.stop().await;
@@ -4052,9 +4334,113 @@ async fn a_session_that_stays_in_its_tree_leaves_the_doctor_placement_check_ok()
 }
 
 // ---------------------------------------------------------------------------
-// `[runtime] trusted_checkout_args`: the arguments a trusted checkout adds.
+// `[placement] owned_helpers`: helper processes the agent owns.
 // ---------------------------------------------------------------------------
 
+/// File name of the declared helper image of the owned-helper scenario, named
+/// for the `pi` provider of the fixture runtime.
+#[cfg(target_os = "linux")]
+const OWNED_HELPER_IMAGE: &str = "pi-pty";
+
+/// File name of an undeclared provider-named daemon of the same scenario.
+#[cfg(target_os = "linux")]
+const UNDECLARED_DAEMON_IMAGE: &str = "pi-hub";
+
+/// A runtime whose agent starts the declared helper and an undeclared daemon,
+/// both in a session of their own, and holds.
+#[cfg(target_os = "linux")]
+fn owned_helper_script(directory: &Path) -> String {
+    format!(
+        "#!/bin/sh\n\
+         cd {dir}\n\
+         /usr/bin/setsid '{helper}' {args} &\n\
+         echo $! > helper.pid\n\
+         /usr/bin/setsid '{daemon}' {args} &\n\
+         echo $! > daemon.pid\n\
+         printf '\\033[?2004h'\n\
+         while IFS= read -r line; do :; done\n",
+        dir = directory.display(),
+        helper = directory.join(OWNED_HELPER_IMAGE).display(),
+        daemon = directory.join(UNDECLARED_DAEMON_IMAGE).display(),
+        args = pohunek_test_support::hold::shell_arguments(),
+    )
+}
+
+/// A session of a runtime that declares its helper reports the undeclared
+/// daemon beside it and leaves the declared helper alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_declared_owned_helper_is_not_reported_beside_an_undeclared_daemon() {
+    let servers = spawn_servers_configured("pkg-owned-helper", Some(""), |config| {
+        config.placement_check_interval = std::time::Duration::from_millis(50);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = servers
+        .plugins
+        .parent()
+        .expect("the socket directory")
+        .to_path_buf();
+    let cleanup = EscapeCleanup {
+        barrier: directory.join("barrier"),
+        pids: std::cell::RefCell::default(),
+    };
+    for image in [OWNED_HELPER_IMAGE, UNDECLARED_DAEMON_IMAGE] {
+        let path = directory.join(image);
+        pohunek_test_support::hold::install_at(&path).expect("install the holding image");
+    }
+    let program = write_program(
+        &servers.plugins,
+        "agent-owned-helper",
+        &owned_helper_script(&directory),
+    );
+    let table = placement_table(&format!(
+        "mode = \"in_process\"\nowned_helpers = [{{ executable = \"{OWNED_HELPER_IMAGE}\", argv1 = \"{}\" }}]",
+        pohunek_test_support::hold::ARGUMENTS[0]
+    ));
+    let document = placement_descriptor(&program, false, &table).replace(
+        "requires = []",
+        &format!("requires = [{PLACEMENT_FEATURE}, {PLACEMENT_HELPER_FEATURE}]"),
+    );
+    let (_digest, installed) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "agent-owned-helper",
+        &document,
+        false,
+    )
+    .await;
+    installed.expect("the package installs");
+
+    let id = start_named_session(&mut local, RUNTIME, &directory, None).await;
+    let helper = published_pid(&directory, "helper.pid", &cleanup);
+    let daemon = published_pid(&directory, "daemon.pid", &cleanup);
+
+    let shared = tokio::sync::Mutex::new(&mut local);
+    let shared = &shared;
+    let session = &id;
+    let found = pohunek_test_support::wait::wait_until(
+        "the worker to report the undeclared daemon beside the helper",
+        || async move {
+            let mut framed = shared.lock().await;
+            let placement = placement_of(&mut **framed, session).await?;
+            (placement.outcome == "escaped" && placement.processes.len() == 1).then_some(placement)
+        },
+    )
+    .await;
+
+    assert_eq!(
+        found.processes[0].pid, daemon,
+        "{found:?} (declared helper {helper})"
+    );
+    let _: protocol::SessionStopResult = call(&mut local, method::SESSION_STOP, json!(id)).await;
+    drop(local);
+    servers.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// `[runtime] trusted_checkout_args`: the arguments a trusted checkout adds.
+// ---------------------------------------------------------------------------
 const CHECKOUT_TRUST_FEATURE: &str = "\"checkout-trust-args-v1\"";
 
 /// Largest declared file the predicate compares, in bytes.

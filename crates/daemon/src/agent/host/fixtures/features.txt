@@ -21,3 +21,5 @@ prompt-arg-word-paste-v1 0.44.0
 package-setup-v1 0.45.0
 transcripts-cline-session-v1 0.45.0
 integration-claude-launch-hook-v1 0.46.0
+placement-owned-helper-v1 0.46.0
+assigned-reference-prefix-v1 0.46.0

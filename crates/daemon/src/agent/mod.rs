@@ -31,12 +31,12 @@ pub use native_launch::{
 pub(crate) use native_reference::StoreRoot;
 pub(crate) use native_reference::{env_name_problem, is_plain_relative_path};
 pub use native_reference::{
-    generate_assigned_reference, AssignedReference, DirNameExistence, ExistenceCheckKind,
-    ExistenceDecl, ExistenceError, ExistenceSpec, FileExistence, LaunchView, NameMatch,
-    NativeReferenceError, NativeReferenceProvenance, NativeReferenceStrategy,
+    generate_assigned_reference, AssignedPrefix, AssignedReference, DirNameExistence,
+    ExistenceCheckKind, ExistenceDecl, ExistenceError, ExistenceSpec, FileExistence, LaunchView,
+    NameMatch, NativeReferenceError, NativeReferenceProvenance, NativeReferenceStrategy,
     ReferenceCheckFailure, ReferenceExistence, RefusalPhase, RelocatingSetting, SettingsBase,
-    MAX_EXISTENCE_DEPTH, MAX_EXISTENCE_ENTRIES, MAX_EXISTENCE_PATH_COMPONENTS,
-    MAX_EXISTENCE_TEXT_BYTES, MAX_RELOCATING_ENTRIES,
+    MAX_ASSIGNED_PREFIX_BYTES, MAX_EXISTENCE_DEPTH, MAX_EXISTENCE_ENTRIES,
+    MAX_EXISTENCE_PATH_COMPONENTS, MAX_EXISTENCE_TEXT_BYTES, MAX_RELOCATING_ENTRIES,
 };
 pub(crate) use profile::MAX_PROFILE_BYTES;
 pub(crate) use profile::{

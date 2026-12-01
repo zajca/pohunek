@@ -1191,6 +1191,7 @@ impl Fixture {
             answers_program_status_probe: false,
             probe_foreground_programs: Vec::new(),
             placement_check_interval_ms: None,
+            placement_owned_helpers: Vec::new(),
             handshake_file: None,
         }
     }

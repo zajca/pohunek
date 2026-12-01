@@ -33,9 +33,9 @@ use super::naming::{NamingLaunchArgs, SESSION_NAME_PLACEHOLDER};
 use super::placement::{Placement, RawPlacement};
 use super::transcripts::Transcripts;
 use crate::agent::{
-    AssignedReference, ExistenceDecl, InputRules, InputTextPolicy, NativeArgs, NativeLaunchError,
-    NativeReferenceError, NativeReferenceStrategy, NativeSessionLaunch, ReferenceExistence,
-    SessionRefKind,
+    AssignedPrefix, AssignedReference, ExistenceDecl, InputRules, InputTextPolicy, NativeArgs,
+    NativeLaunchError, NativeReferenceError, NativeReferenceStrategy, NativeSessionLaunch,
+    ReferenceExistence, SessionRefKind,
 };
 use crate::detect::Manifest;
 use package::version_probe::{
@@ -459,6 +459,10 @@ pub struct RuntimeDefinition {
     /// reference, as declared by `[native_reference.existence]`; `None` for a
     /// hook runtime that leaves the check undeclared.
     hook_existence: Option<ReferenceExistence>,
+    /// The literal core puts in front of the generated tail of an assigned
+    /// reference, from `[native_reference] assigned_prefix`; `None` for a
+    /// runtime that generates a bare UUID.
+    assigned_prefix: Option<AssignedPrefix>,
     /// The shortest wait for initial-input readiness this runtime needs to
     /// start, as declared by `[input] startup_grace_ms`; `None` leaves the
     /// host's grace alone.
@@ -489,7 +493,14 @@ impl RuntimeDefinition {
         parts: DefinitionParts,
         launch_env: DescriptorLaunchEnv,
     ) -> Result<Self, DefinitionError> {
-        Self::new_declared(parts, launch_env, NamingLaunchArgs::default(), None, None)
+        Self::new_declared(
+            parts,
+            launch_env,
+            NamingLaunchArgs::default(),
+            None,
+            None,
+            None,
+        )
     }
 
     /// [`Self::new_with_env`] with the validated `[naming]` arguments the
@@ -504,6 +515,7 @@ impl RuntimeDefinition {
         naming: NamingLaunchArgs,
         placement: Option<Placement>,
         checkout_trust: Option<CheckoutTrust>,
+        assigned_prefix: Option<AssignedPrefix>,
     ) -> Result<Self, DefinitionError> {
         let DefinitionParts {
             runtime_id,
@@ -532,6 +544,7 @@ impl RuntimeDefinition {
         if let Some(native) = &native {
             validate_native(native)?;
         }
+        validate_assigned_prefix(assigned_prefix.as_ref(), native.as_ref())?;
         if default_args.len() > MAX_LAUNCH_ARGS {
             return Err(DefinitionError::Field {
                 field: "runtime.args",
@@ -561,6 +574,7 @@ impl RuntimeDefinition {
                     launch_env: launch_env.as_slice(),
                     naming: naming.as_slice(),
                     placement: placement.as_ref().map(PlacementFacts::of),
+                    assigned_prefix: assigned_prefix.as_ref().map(AssignedPrefix::value),
                     checkout_trust: checkout_trust.as_ref(),
                 });
                 BindingProvenance::Builtin {
@@ -598,6 +612,7 @@ impl RuntimeDefinition {
             agent_skill: None,
             transcripts: None,
             hook_existence: None,
+            assigned_prefix,
             startup_grace: None,
         })
     }
@@ -718,18 +733,7 @@ impl RuntimeDefinition {
         origin: impl FnOnce(PackageIdentity) -> DefinitionOrigin,
         manifest: impl FnOnce(&str) -> Result<Arc<Manifest>, DefinitionError>,
     ) -> Result<Self, DefinitionError> {
-        if source.len() > MAX_DEFINITION_BYTES {
-            return Err(DefinitionError::TooLarge);
-        }
-        let (document, raw) = parse_document(source, features)?;
-        if raw.schema != SUPPORTED_SCHEMA {
-            return Err(DefinitionError::UnsupportedSchema { found: raw.schema });
-        }
-        if raw.runtime_api != SUPPORTED_RUNTIME_API {
-            return Err(DefinitionError::UnsupportedRuntimeApi {
-                found: raw.runtime_api,
-            });
-        }
+        let (document, raw) = parse_checked_document(source, features)?;
         check_gates(&document, features)?;
         check_required_keys(&document)?;
         let package = PackageIdentity {
@@ -759,7 +763,11 @@ impl RuntimeDefinition {
             input_rules = input_rules.refusing_while_blocked(true);
         }
         let input_readiness = raw.input.ready.into_readiness();
-        let (native, hook_existence) = raw.native_and_existence()?;
+        let NativeDeclaration {
+            native,
+            hook_existence,
+            assigned_prefix,
+        } = raw.native_and_existence()?;
         let config_home = raw
             .config_home
             .as_ref()
@@ -810,6 +818,7 @@ impl RuntimeDefinition {
             naming,
             placement,
             checkout_trust,
+            assigned_prefix,
         )?;
         validate_placement_handler(&definition)?;
         let definition = match hook_existence {
@@ -824,6 +833,13 @@ impl RuntimeDefinition {
     #[must_use]
     pub fn placement(&self) -> Option<&Placement> {
         self.placement.as_ref()
+    }
+
+    /// The literal core puts in front of the generated tail of an assigned
+    /// reference, `None` for a runtime that generates a bare UUID.
+    #[must_use]
+    pub fn assigned_prefix(&self) -> Option<&AssignedPrefix> {
+        self.assigned_prefix.as_ref()
     }
 
     /// The runtime identity.
@@ -1256,6 +1272,25 @@ fn validate_native(native: &NativeSessionLaunch) -> Result<(), DefinitionError> 
     Ok(())
 }
 
+/// Checks that a declared generated-reference prefix belongs to an assigned
+/// reference.
+///
+/// Only `strategy = "assigned"` generates a reference core names, so a prefix
+/// next to any other strategy would never reach a launch.
+fn validate_assigned_prefix(
+    prefix: Option<&AssignedPrefix>,
+    native: Option<&NativeSessionLaunch>,
+) -> Result<(), DefinitionError> {
+    if prefix.is_none() || native.is_some_and(|native| native.assigned().is_some()) {
+        return Ok(());
+    }
+    Err(DefinitionError::NativeReference(
+        NativeReferenceError::UnexpectedField {
+            field: "assigned_prefix",
+        },
+    ))
+}
+
 fn text_policy_name(policy: InputTextPolicy) -> &'static str {
     match policy {
         InputTextPolicy::Unrestricted => "unrestricted",
@@ -1292,6 +1327,10 @@ struct DescriptorFacts<'a> {
     /// the value persisted sessions record.
     #[serde(skip_serializing_if = "Option::is_none")]
     placement: Option<PlacementFacts<'a>>,
+    /// Omitted while absent, so a descriptor without a generated-reference
+    /// prefix hashes to the value persisted sessions record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assigned_prefix: Option<&'a str>,
     /// Omitted while absent, so a descriptor without trusted-checkout
     /// arguments hashes to the value persisted sessions record.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1302,6 +1341,10 @@ struct DescriptorFacts<'a> {
 struct PlacementFacts<'a> {
     keep_local_args: &'a [String],
     keep_local_handler: bool,
+    /// Omitted while empty, so a descriptor that declares no helper hashes to
+    /// the value persisted sessions record.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    owned_helpers: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> PlacementFacts<'a> {
@@ -1309,6 +1352,11 @@ impl<'a> PlacementFacts<'a> {
         Self {
             keep_local_args: placement.keep_local_args(),
             keep_local_handler: placement.keeps_local_by_handler(),
+            owned_helpers: placement
+                .owned_helpers()
+                .iter()
+                .map(|helper| (helper.executable(), helper.argv1()))
+                .collect(),
         }
     }
 }
@@ -1617,6 +1665,9 @@ struct RawNativeReference {
     /// Argv that passes the generated reference at launch; `assigned` only.
     #[serde(default)]
     launch_args: Option<Vec<String>>,
+    /// Literal in front of the generated tail; `assigned` only.
+    #[serde(default)]
+    assigned_prefix: Option<String>,
     /// `assign_fork` of a descriptor written by an earlier release; read,
     /// warned about and dropped.
     #[serde(default)]
@@ -1699,16 +1750,14 @@ impl RawTranscripts {
 }
 
 impl RawDefinition {
-    /// Resolves `[resume]` and `[native_reference]` into the native
-    /// launch spec plus the hook existence check, or `None` for a runtime that
-    /// does not recover natively.
+    /// Resolves `[resume]` and `[native_reference]` into what a session needs
+    /// to launch and recover the agent's conversation.
     ///
-    /// A hook runtime declares its conversation-existence check only next to a
-    /// supported resume; the returned existence is `None` for a hook runtime
-    /// that leaves the check undeclared.
-    fn native_and_existence(
-        &self,
-    ) -> Result<(Option<NativeSessionLaunch>, Option<ReferenceExistence>), DefinitionError> {
+    /// # Errors
+    ///
+    /// [`DefinitionError::NativeReference`] for a declaration the strategy does
+    /// not accept.
+    fn native_and_existence(&self) -> Result<NativeDeclaration, DefinitionError> {
         let native = self.resume_launch()?;
         self.apply_strategy(native)
     }
@@ -1718,12 +1767,13 @@ impl RawDefinition {
     ///
     /// `none` freezes recovery off, so it must sit next to `resume.supported =
     /// false`; `hook` and `assigned` both need a supported resume; only
-    /// `assigned` carries a launch template, and only `assigned`, or `hook` with an id-kind
+    /// `assigned` carries a launch template and a generated-reference prefix,
+    /// and only `assigned`, or `hook` with an id-kind
     /// reference, carries an explicit existence check.
     fn apply_strategy(
         &self,
         native: Option<NativeSessionLaunch>,
-    ) -> Result<(Option<NativeSessionLaunch>, Option<ReferenceExistence>), DefinitionError> {
+    ) -> Result<NativeDeclaration, DefinitionError> {
         let declaration = &self.native_reference;
         let invalid = |error| DefinitionError::NativeReference(error);
         let reject_launch_args = || {
@@ -1734,15 +1784,24 @@ impl RawDefinition {
             }
             Ok(())
         };
+        let reject_assigned_prefix = || {
+            if declaration.assigned_prefix.is_some() {
+                return Err(invalid(NativeReferenceError::UnexpectedField {
+                    field: "assigned_prefix",
+                }));
+            }
+            Ok(())
+        };
         match (declaration.strategy, native) {
             (RawStrategy::None, None) => {
                 reject_launch_args()?;
+                reject_assigned_prefix()?;
                 if declaration.existence.is_some() {
                     return Err(invalid(NativeReferenceError::UnexpectedField {
                         field: "existence",
                     }));
                 }
-                Ok((None, None))
+                Ok(NativeDeclaration::default())
             }
             (RawStrategy::None, Some(_)) => {
                 Err(invalid(NativeReferenceError::NoneRequiresNoResume))
@@ -1750,13 +1809,17 @@ impl RawDefinition {
             (RawStrategy::Hook, None) => Err(invalid(NativeReferenceError::HookRequiresResume)),
             (RawStrategy::Hook, Some(native)) => {
                 reject_launch_args()?;
+                reject_assigned_prefix()?;
                 if native.reference_kind() != SessionRefKind::Id {
                     if declaration.existence.is_some() {
                         return Err(invalid(NativeReferenceError::UnexpectedField {
                             field: "existence",
                         }));
                     }
-                    return Ok((Some(native), None));
+                    return Ok(NativeDeclaration {
+                        native: Some(native),
+                        ..NativeDeclaration::default()
+                    });
                 }
                 let existence = declaration
                     .existence
@@ -1767,7 +1830,11 @@ impl RawDefinition {
                             .map_err(|source| invalid(NativeReferenceError::Existence(source)))
                     })
                     .transpose()?;
-                Ok((Some(native), existence))
+                Ok(NativeDeclaration {
+                    native: Some(native),
+                    hook_existence: existence,
+                    ..NativeDeclaration::default()
+                })
             }
             (RawStrategy::Assigned, None) => {
                 Err(invalid(NativeReferenceError::AssignedRequiresResume))
@@ -1779,6 +1846,12 @@ impl RawDefinition {
                     .ok_or(invalid(NativeReferenceError::AssignedRequiresLaunchArgs))?;
                 let launch_args = NativeArgs::from_template(tokens)
                     .map_err(|source| invalid(NativeReferenceError::LaunchArgs(source)))?;
+                let prefix = declaration
+                    .assigned_prefix
+                    .as_deref()
+                    .map(AssignedPrefix::parse)
+                    .transpose()
+                    .map_err(invalid)?;
                 let existence = declaration
                     .existence
                     .clone()
@@ -1790,7 +1863,11 @@ impl RawDefinition {
                 let native = native.with_assigned(assigned).map_err(|_source| {
                     invalid(NativeReferenceError::AssignedRequiresIdReference)
                 })?;
-                Ok((Some(native), None))
+                Ok(NativeDeclaration {
+                    native: Some(native),
+                    assigned_prefix: prefix,
+                    ..NativeDeclaration::default()
+                })
             }
         }
     }
@@ -1835,4 +1912,45 @@ impl RawDefinition {
 
 fn template(field: &'static str, tokens: &[String]) -> Result<NativeArgs, DefinitionError> {
     NativeArgs::from_template(tokens).map_err(|source| DefinitionError::Native { field, source })
+}
+
+/// What a descriptor's `[resume]` and `[native_reference]` tables resolve to.
+#[derive(Debug, Default)]
+struct NativeDeclaration {
+    /// The native launch spec, or `None` for an explicitly non-resumable
+    /// runtime.
+    native: Option<NativeSessionLaunch>,
+    /// The existence check recovery runs on a hook runtime's id-kind
+    /// reference; `None` for a hook runtime that leaves the check undeclared.
+    hook_existence: Option<ReferenceExistence>,
+    /// The literal core puts in front of a generated reference's tail; `None`
+    /// for a runtime that generates a bare UUID.
+    assigned_prefix: Option<AssignedPrefix>,
+}
+
+/// Parses and version-checks `source`, returning the document table with the
+/// typed definition.
+///
+/// # Errors
+///
+/// [`DefinitionError::TooLarge`], [`DefinitionError::Malformed`],
+/// [`DefinitionError::UnsupportedSchema`] and
+/// [`DefinitionError::UnsupportedRuntimeApi`].
+fn parse_checked_document(
+    source: &str,
+    features: &FeatureTables<'_>,
+) -> Result<(toml::Table, RawDefinition), DefinitionError> {
+    if source.len() > MAX_DEFINITION_BYTES {
+        return Err(DefinitionError::TooLarge);
+    }
+    let (document, raw) = parse_document(source, features)?;
+    if raw.schema != SUPPORTED_SCHEMA {
+        return Err(DefinitionError::UnsupportedSchema { found: raw.schema });
+    }
+    if raw.runtime_api != SUPPORTED_RUNTIME_API {
+        return Err(DefinitionError::UnsupportedRuntimeApi {
+            found: raw.runtime_api,
+        });
+    }
+    Ok((document, raw))
 }
