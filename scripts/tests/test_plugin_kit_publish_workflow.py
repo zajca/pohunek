@@ -24,14 +24,18 @@ security model:
   prerelease `nightly-YYYYMMDD-<sha12>`;
 - the two kit bundles must agree on one X.Y.Z version, which a tag release
   must match; the release is created as a draft, uploaded, then undrafted;
-- nightlies older than 30 days are pruned.
+- nightlies older than 30 days are pruned, selected by the date in the
+  `nightly-YYYYMMDD-` tag, never by a release's `createdAt` (the date of
+  the release's target commit, which never moves in the kit repository,
+  #2619); the prune never deletes the release the same run published.
 
-The `run:` bodies of the tag selection and the bundle check also run
-against fixtures, so a shell regression fails here instead of at publish
-time. Fixtures fake `gh` and `date` on `PATH`; the bodies under test may
-call only those two plus the standard POSIX tools.
+The `run:` bodies of the tag selection, the bundle check and the prune
+also run against fixtures, so a shell regression fails here instead of
+at publish time. Fixtures fake `gh` and `date` on `PATH`; the bodies
+under test may call only those two plus the standard POSIX tools.
 """
 
+import json
 import os
 import re
 import shutil
@@ -372,13 +376,20 @@ class PluginKitPublishWorkflowTests(unittest.TestCase):
     def test_the_prune_keeps_a_bounded_nightly_history(self):
         prune = self.text.partition("- name: Prune nightlies older than 30 days")[2]
         self.assertIn("30 days ago", prune)
-        self.assertIn('startswith(\\"nightly-\\")', prune)
         self.assertIn("gh release delete", prune)
         self.assertIn("--cleanup-tag", prune)
-        # The cutoff is interpolated into the --jq string after
-        # format validation; an uninterpolated $cutoff reaches jq.
-        self.assertIn('.createdAt < \\"$cutoff\\")', prune)
-        self.assertNotIn("$cutoff-", prune.replace('\\"$cutoff\\"', ""))
+        # A release's createdAt is the date of its target commit, and the
+        # kit repository's main never moves (#2619): the selection must
+        # never read createdAt. The cutoff is a YYYYMMDD day, interpolated
+        # into the --jq string after format validation.
+        self.assertIn("+%Y%m%d", prune)
+        self.assertNotIn(".createdAt", prune)
+        self.assertIn("--json tagName,isPrerelease", prune)
+        self.assertIn('test(\\"^nightly-[0-9]{8}-[0-9a-f]{12}\\$\\")', prune)
+        self.assertIn('.tagName[8:16] < \\"$cutoff\\")', prune)
+        # The release this run just published is never in the delete set.
+        self.assertIn('.tagName != \\"$TAG\\")', prune)
+        self.assertIn("TAG: ${{ steps.select.outputs.tag }}", prune)
         condition = re.search(r"(?m)^      - name: Prune nightlies older than 30 days\n        if: (.+)$", self.text)
         self.assertIsNotNone(condition, "the prune step runs for nightlies only")
         assert condition is not None
@@ -451,6 +462,68 @@ case "$*" in
     exit 99
     ;;
 esac
+"""
+
+
+FAKE_GH_PRUNE = """\
+# The real gh refuses to run in Actions without a token:
+# "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN
+# environment variable" (exit 4). The fake fails the same way so the
+# prune step without the App token cannot regress to green.
+if [ -z "${GH_TOKEN:-}" ]; then
+  echo "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable" >&2
+  exit 4
+fi
+# The prune asks only for the two fields it selects on: tagName and
+# isPrerelease. Asking for createdAt would regress to #2619, where the
+# fixed target-commit date of the kit repository deleted every nightly.
+# The canned releases run through the real `jq` with the --jq program
+# the step passes, so the test exercises the actual selection.
+if [ "$1 $2" = "release list" ]; then
+  fields=""
+  program=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --json) fields="$2"; shift 2 ;;
+      --jq) program="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [ "$fields" != "tagName,isPrerelease" ]; then
+    echo "unexpected --json fields: $fields" >&2
+    exit 99
+  fi
+  if [ -z "$program" ]; then
+    echo "the release list call carries no --jq program" >&2
+    exit 99
+  fi
+  printf '%s\n' "release list $fields" >> "${GH_CALL_LOG:?the prune harness sets GH_CALL_LOG}"
+  # gh prints a top-level string result raw, like jq's -r flag.
+  printf '%s' "$PLUGIN_KIT_RELEASES" | jq -r "$program"
+  exit $?
+fi
+case "$1 $2" in
+  "release delete")
+    printf '%s\n' "release delete $3" >> "${GH_CALL_LOG:?the prune harness sets GH_CALL_LOG}"
+    exit 0
+    ;;
+esac
+echo "unexpected gh call: $*" >&2
+exit 99
+"""
+
+
+FAKE_DATE_PRUNE = """\
+# The paused clock: the prune body computes the cutoff from `now - 30
+# days`, so the fixture answers that one invocation with the fixed
+# cutoff day from the environment. A real clock would age the fixture
+# releases and flip the expected delete set.
+if [ "$*" = "-u -d 30 days ago +%Y%m%d" ]; then
+  printf '%s\n' "$PLUGIN_KIT_CUTOFF"
+  exit 0
+fi
+echo "unexpected date call: $*" >&2
+exit 99
 """
 
 
@@ -728,6 +801,112 @@ class PluginKitPublishShellTests(unittest.TestCase):
             capture_output=True, text=True, timeout=60,
         )
         self.assertNotEqual(completed.returncode, 0)
+
+    # The release fixture the prune tests share. Every `createdAt` carries
+    # the date of the kit repository's one fixed `main` commit, the exact
+    # shape that made the createdAt-based prune delete every nightly from
+    # 2026-12-26 on (#2619). The expected delete set must therefore depend
+    # on the date in the nightly tag alone. The paused clock answers the
+    # cutoff with 20261126, so: nightly-20261225 is recent, nightly-20261126
+    # is exactly 30 days old (kept: the step prunes tags *older* than 30
+    # days), nightly-20261125 and nightly-20261119 are older, and two tags
+    # with old dates carry a malformed shape the selection must not touch.
+    PRUNE_RELEASES = [
+        {"tagName": "core-v0.44.0", "isPrerelease": False, "createdAt": "2026-11-26T11:43:47Z"},
+        {"tagName": "nightly-20261225-1a2b3c4d5e6f", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+        {"tagName": "nightly-20261126-2b3c4d5e6f70", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+        {"tagName": "nightly-20261125-3c4d5e6f7081", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+        {"tagName": "nightly-20261119-4d5e6f708192", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+        {"tagName": "nightly-20261125-5e6f7081", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+        {"tagName": "nightly-20261125-x", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+        {"tagName": "nightly-20261110-6f708192a3b4", "isPrerelease": False, "createdAt": "2026-11-26T11:43:47Z"},
+    ]
+
+    def run_prune(self, tag, cutoff="20261126", releases=PRUNE_RELEASES, gh_token="fixture"):
+        root = Path(tempfile.mkdtemp(prefix="plugin-kit-prune-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        call_log = root / "gh-calls.log"
+        call_log.write_text("")
+        bindir = root / "bin"
+        bindir.mkdir()
+        for name, body in (("gh", FAKE_GH_PRUNE), ("date", FAKE_DATE_PRUNE)):
+            path = bindir / name
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o755)
+        env = {
+            "PATH": f"{bindir}:/usr/bin:/bin",
+            "HOME": str(root),
+            "GH_TOKEN": gh_token,
+            "GH_CALL_LOG": str(call_log),
+            "KIT_REPO": "pohunekd/pohunek-plugin-kit",
+            "TAG": tag,
+            "PLUGIN_KIT_CUTOFF": cutoff,
+            "PLUGIN_KIT_RELEASES": json.dumps(releases),
+        }
+        completed = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", self.step("Prune nightlies older than 30 days")],
+            cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        )
+        deletions = [
+            line.split()[2]
+            for line in call_log.read_text().splitlines()
+            if line.startswith("release delete ")
+        ]
+        return completed, deletions, call_log.read_text().splitlines()
+
+    def test_the_prune_selects_by_the_tag_date_not_createdat(self):
+        # The defect (#2619): with a createdAt-based selection and the kit
+        # repository's fixed main-commit date, every nightly including the
+        # one this run just published would be deleted once the wall clock
+        # passed 2026-12-26. Here every createdAt is that old date, yet
+        # only the two nightlies whose tag dates are older than the cutoff
+        # are deleted.
+        completed, deletions, calls = self.run_prune(
+            "nightly-20261226-9a8b7c6d5e4f",
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            deletions,
+            ["nightly-20261125-3c4d5e6f7081", "nightly-20261119-4d5e6f708192"],
+        )
+        list_calls = [line for line in calls if line.startswith("release list")]
+        self.assertEqual(list_calls, ["release list tagName,isPrerelease"])
+
+    def test_the_prune_never_deletes_the_release_the_same_run_published(self):
+        # Even a just-published tag whose date is older than the cutoff
+        # stays: the exclusion is the tag, not the date.
+        published = "nightly-20261125-3c4d5e6f7081"
+        completed, deletions, _ = self.run_prune(published)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(deletions, ["nightly-20261119-4d5e6f708192"])
+
+    def test_the_prune_refuses_to_run_without_a_token(self):
+        # An unset secret or variable gives the step an empty `GH_TOKEN`,
+        # which gh refuses (exit 4) instead of pruning anything.
+        completed, deletions, _ = self.run_prune(
+            "nightly-20261226-9a8b7c6d5e4f", gh_token="",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("GH_TOKEN", completed.stderr)
+        self.assertEqual(deletions, [])
+
+    def test_the_prune_keeps_malformed_nightly_tags(self):
+        # Only a well-shaped nightly-YYYYMMDD-<sha12> tag is a prune
+        # candidate; anything else in the kit repository is left alone.
+        releases = [
+            {"tagName": "nightly-20261125-3c4d5e6f7081", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+            {"tagName": "nightly-20261125-5e6f7081", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+            {"tagName": "nightly-20261125-x", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+            {"tagName": "nightly-20261119-4d5e6f708192", "isPrerelease": True, "createdAt": "2026-11-26T11:43:47Z"},
+        ]
+        completed, deletions, _ = self.run_prune(
+            "nightly-20261226-9a8b7c6d5e4f", releases=releases,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            deletions,
+            ["nightly-20261125-3c4d5e6f7081", "nightly-20261119-4d5e6f708192"],
+        )
 
 
 if __name__ == "__main__":
