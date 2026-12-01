@@ -1133,11 +1133,19 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
 /// `bin_exe` of the test support reads `CARGO_BIN_EXE_pohunek` when the fixture
 /// spawns the client, so the value has to reach the inner run explicitly; the
 /// daemon binary is handed over the same way when the harness sets it. `sudo`
-/// drops all of them.
+/// drops all of them. Each name is spelled at its own lookup, so the repository's
+/// affected-CI guard sees which binary the scenario may run.
 fn inherited_for_namespace() -> Vec<(String, OsString)> {
     let mut inherited = Vec::new();
-    for name in ["TMPDIR", "CARGO_BIN_EXE_pohunek", "POHUNEK_WORKER_BIN"] {
-        if let Some(value) = std::env::var_os(name) {
+    for (name, value) in [
+        ("TMPDIR", std::env::var_os("TMPDIR")),
+        (
+            "CARGO_BIN_EXE_pohunek",
+            std::env::var_os("CARGO_BIN_EXE_pohunek"),
+        ),
+        ("POHUNEK_WORKER_BIN", std::env::var_os("POHUNEK_WORKER_BIN")),
+    ] {
+        if let Some(value) = value {
             inherited.push((name.to_owned(), value));
         }
     }
