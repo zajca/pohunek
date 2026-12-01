@@ -14,7 +14,7 @@ mod shortcut;
 use std::collections::BTreeMap;
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pohunek_terminal::{step, Compositor, MenuEffect, MenuEvent, MenuKey, MenuOutcome, MenuState};
 use protocol::{
@@ -222,18 +222,20 @@ const MAX_KEEPALIVE_PROBES: u32 = 127;
 /// Largest value `attach.conf` may name for either liveness key.
 ///
 /// Both are handed to the kernel as whole seconds, and Linux accepts
-/// `TCP_KEEPIDLE`/`TCP_KEEPCNT` values up to this bound; a larger timeout or
-/// interval would be truncated or refused by the socket option, so the
+/// `TCP_KEEPIDLE` and `TCP_KEEPINTVL` values up to this bound; a larger timeout
+/// or interval would be truncated or refused by the socket option, so the
 /// configuration is refused at load instead of reaching the kernel.
 const MAX_LIVENESS_SECONDS: u64 = 32_767;
-/// How many times one attach may start a fresh reconnect budget after a
-/// stream delivered session output (#2539).
+/// How many consecutive short-lived reattaches one attach may reconnect (#2539).
 ///
 /// A daemon answers every reattach with its repaint, so a path that delivers
 /// the repaint and dies at once would reset the budget forever and the attempt
-/// cap would never be reached. The cap keeps such an attach finite while an
-/// ordinary attach, which sees an outage hours apart, still gets a fresh
-/// window and attempt count each time.
+/// cap would never be reached. The cap keeps such a path finite, but it counts
+/// consecutive short-lived streams only: a stream that outlived the recovery
+/// bound (see `AttachLivenessConfig::recovery_bound`) proves the path works
+/// again, clears the count, and gives the attach a fresh cap. An ordinary
+/// attach, which sees an outage hours apart, therefore reconnects for as long
+/// as it runs.
 const MAX_RECONNECT_BUDGET_RESETS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +290,21 @@ impl AttachLivenessConfig {
         !self.timeout.is_zero()
     }
 
+    /// How long a stream has to stay up for its outage to count as a new one.
+    ///
+    /// The consecutive-reset cap of the reconnect budget clears once a stream
+    /// outlived this bound, because such a stream proves the path forwarded
+    /// traffic rather than answered a reattach and died. Without the detection
+    /// there is no timeout to measure against, so the reconnect window bounds
+    /// it instead.
+    fn recovery_bound(self, window: Duration) -> Duration {
+        if self.is_enabled() {
+            self.timeout
+        } else {
+            window
+        }
+    }
+
     /// Unanswered probes between the first probe and `timeout`.
     ///
     /// The first probe goes out after `interval` of silence and each further
@@ -312,7 +329,8 @@ impl AttachLivenessConfig {
     /// Checks the shapes and the pair against the rules the docs state: both
     /// values are whole seconds within the kernel's range, a timeout is at
     /// least two intervals, at least one probe fits before the timeout, and a
-    /// zero timeout turns the detection off whatever the interval says.
+    /// timeout of zero turns the detection off. The shape checks run first, so a
+    /// fractional interval is refused even next to a zero timeout.
     fn validate(self, path: &Path) -> Result<(), CliError> {
         check_liveness_seconds(path, "attach_liveness_interval_seconds", self.interval)?;
         check_liveness_seconds(path, "attach_liveness_timeout_seconds", self.timeout)?;
@@ -986,7 +1004,8 @@ async fn run_attach_loop(
     // automatic reconnect: a reconnect that repeated it would steal the role
     // back from a client that legitimately took over during the outage.
     let mut first_attach = true;
-    // How many times this attach started a fresh reconnect budget (#2539).
+    // Short-lived streams this attach started a fresh budget for, counted from
+    // the last stream that outlived the recovery bound (#2539).
     let mut budget_resets = 0_usize;
 
     loop {
@@ -1003,6 +1022,8 @@ async fn run_attach_loop(
         // own reconnect window and attempt count (#2539). The attempt sets it as
         // soon as the stream delivers a byte.
         let mut stream_delivered = false;
+        // Start of the attempt, for the recovery bound below.
+        let attempt_started = Instant::now();
         // `run_attach_once` maps every raw stream outcome to
         // `AttachStreamEnd`, and every other request runs on the menu or
         // subscription connections, which never return here. Request errors
@@ -1068,14 +1089,19 @@ async fn run_attach_loop(
                 );
             }
         }
-        if stream_delivered && budget_resets < MAX_RECONNECT_BUDGET_RESETS {
+        if stream_delivered {
             // The reattached stream carried session output, so the outage is
-            // over: the next one starts with a fresh window and attempt count
-            // instead of spending the budget of an outage that ended hours ago.
-            // The cap keeps a path that delivers the daemon's repaint and dies
-            // at once from resetting the budget forever.
-            reconnect = AttachReconnectBudget::default();
-            budget_resets += 1;
+            // over. A stream that outlived the recovery bound also clears the
+            // cap, because it forwarded traffic instead of dying at once: the
+            // attach reconnects for as long as it runs. A short-lived stream
+            // spends one of the consecutive resets only, so a path that
+            // delivers the daemon's repaint and dies at once stays finite.
+            reset_reconnect_budget(
+                attempt_started.elapsed(),
+                &attach_config,
+                &mut budget_resets,
+                &mut reconnect,
+            );
         }
         let Some(call) = next_reconnect_call(
             &target.session_id,
@@ -1099,6 +1125,29 @@ async fn run_attach_loop(
             return Ok(());
         }
         reattaching = true;
+    }
+}
+
+/// Starts a fresh reconnect budget after a stream that delivered output (#2539).
+///
+/// The outage is over, so the next one gets its own window and attempt count. A
+/// stream that outlived the recovery bound proves the path forwards traffic
+/// again, which also clears the cap of consecutive short-lived streams; a
+/// short-lived stream spends one of that cap only, so a path that delivers the
+/// daemon's repaint and dies at once stays finite.
+fn reset_reconnect_budget(
+    stream_lifetime: Duration,
+    config: &AttachConfig,
+    budget_resets: &mut usize,
+    reconnect: &mut AttachReconnectBudget,
+) {
+    let recovery_bound = config.liveness.recovery_bound(config.reconnect.window);
+    if stream_lifetime >= recovery_bound {
+        *budget_resets = 0;
+    }
+    if *budget_resets < MAX_RECONNECT_BUDGET_RESETS {
+        *reconnect = AttachReconnectBudget::default();
+        *budget_resets += 1;
     }
 }
 

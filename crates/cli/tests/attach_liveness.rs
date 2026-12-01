@@ -12,9 +12,23 @@
 //!   (row 16);
 //! - a peer that keeps advertising a zero window is not torn down (row 10) and
 //!   a peer that stops answering without closing is detected by the kernel
-//!   keepalive and reconnected (row 3, Linux, in a network namespace).
+//!   keepalive and reconnected (row 3, in a network namespace);
+//! - a path that delivers the repaint and dies at once reconnects at most
+//!   eight times in a row, and a stream that outlived the recovery bound
+//!   clears that cap (row 20);
+//! - a reset of the local Unix socket ends the attach with the I/O error it
+//!   always reported, because the classification covers the overlay transport
+//!   only (row 21, no `--host`).
+//!
+//! The module is Linux-only. Every overlay row reaches the fixture through an
+//! `LD_PRELOAD` interposer whose dial times out with `host_unreachable` on
+//! macOS, and the keepalive, zero-window and reset rows assert Linux socket
+//! behaviour, so the module is gated as a whole instead of row by row. The
+//! Linux-only `host_pin_attach.rs` is gated for the same reason; the portable
+//! part of this change (the config rules and the probe count) is covered by the
+//! unit tests in `commands/attach.rs`.
 
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 use std::ffi::OsString;
 use std::fs;
@@ -26,7 +40,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-#[cfg(target_os = "linux")]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -34,7 +47,6 @@ use std::time::Duration;
 
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::wait::poll_until;
-#[cfg(target_os = "linux")]
 use pohunek_test_support::wait::HANG_GUARD;
 use protocol::{Request, Response, PROTOCOL_VERSION};
 use serde_json::{json, Value};
@@ -73,6 +85,9 @@ const RECONNECT_WINDOW_SECONDS: &str = "60";
 /// Delay between two reconnect attempts.
 const RECONNECT_INTERVAL_SECONDS: &str = "0.05";
 
+/// How long a [`StreamStep::Hold`] stream stays open before it resets.
+const HOLD_STREAM_MILLIS: u64 = 700;
+
 /// Liveness interval of every scenario: short, so the kernel keepalive fires
 /// within a test run.
 const LIVENESS_INTERVAL_SECONDS: &str = "1";
@@ -84,23 +99,19 @@ const LIVENESS_TIMEOUT_SECONDS: &str = "3";
 /// Bytes pasted into a stream that reads none of them: more than the sockets
 /// between the client and the peer hold, so bytes stay unacknowledged in the
 /// kernel's send buffer after the client has read its own input queue away.
-#[cfg(target_os = "linux")]
 const UNREAD_PASTE_BYTES: usize = 256 * 1024;
 
 /// Line the holding stream sends once it read a paste to its end.
-#[cfg(target_os = "linux")]
 const DRAINED_LINE: &[u8] = b"paste-drained\n";
 
 /// Receive buffer of the fixture's accepted sockets in the zero-window row:
 /// small enough that the peer's window closes while the client still writes.
-#[cfg(target_os = "linux")]
 const NARROW_RECEIVE_BUFFER_BYTES: i32 = 2048;
 
 /// Environment variable that marks the inner run of a network-namespace row.
 ///
 /// It is set on the inner command line itself, so it reaches the child even
 /// through `sudo`, which resets the environment by default.
-#[cfg(target_os = "linux")]
 const NETNS_ENV: &str = "POHUNEK_TEST_ATTACH_LIVENESS_NETNS";
 
 /// How the fixture's raw attach streams behave.
@@ -115,7 +126,6 @@ enum Behaviour {
     CloseEachStream { streams: u32 },
     /// Writes [`LINE`], then holds the connection open and silent. The session
     /// reports `stopped` once the second stream opened.
-    #[cfg(target_os = "linux")]
     Silent,
     /// Writes [`LINE`], then resets the connection for every stream it serves.
     /// The session reports `running` forever, so an attach that reset its
@@ -124,57 +134,45 @@ enum Behaviour {
     /// Writes [`LINE`], then closes once the client has written bytes this end
     /// never reads, which a Unix socket reports to the reader as a reset.
     ResetUnread,
+    /// Serves one scripted stream per [`StreamStep`] and reports the session
+    /// `stopped` once the script is used up, so the attach can only end through
+    /// a decision of its own.
+    Scripted { steps: &'static [StreamStep] },
     /// Writes nothing, reads none of the client's input and keeps the
     /// connection open. Once the scenario opens the drain gate the stream reads
     /// the input to its end, reports how many bytes it took and closes; the
     /// session then reports `stopped`.
-    #[cfg(target_os = "linux")]
     HoldInput,
+}
+
+/// One raw stream of a [`Behaviour::Scripted`] scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamStep {
+    /// Writes [`LINE`] and resets at once: a reattach that only carried the
+    /// daemon's repaint before the path failed again.
+    Flap,
+    /// Writes [`LINE`], stays open for [`HOLD_STREAM_MILLIS`] and then resets:
+    /// a stream that outlived the recovery bound.
+    Hold,
 }
 
 impl Behaviour {
     /// The state the fixture reports once `opened` raw streams were served.
     fn state_after(self, opened: u32) -> &'static str {
-        match self {
+        let stopped = match self {
             // The session never ends here, so only the budget can end the attach.
-            Self::ResetForever => "running",
-            Self::ResetAfterOutput => {
-                if opened >= 2 {
-                    "stopped"
-                } else {
-                    "running"
-                }
+            Self::ResetForever => false,
+            Self::ResetAfterOutput | Self::Silent => opened >= 2,
+            Self::CloseEachStream { streams } => opened >= streams,
+            Self::ResetUnread | Self::HoldInput => opened >= 1,
+            Self::Scripted { steps } => {
+                usize::try_from(opened).unwrap_or(usize::MAX) >= steps.len()
             }
-            #[cfg(target_os = "linux")]
-            Self::Silent => {
-                if opened >= 2 {
-                    "stopped"
-                } else {
-                    "running"
-                }
-            }
-            Self::CloseEachStream { streams } => {
-                if opened >= streams {
-                    "stopped"
-                } else {
-                    "running"
-                }
-            }
-            Self::ResetUnread => {
-                if opened >= 1 {
-                    "stopped"
-                } else {
-                    "running"
-                }
-            }
-            #[cfg(target_os = "linux")]
-            Self::HoldInput => {
-                if opened >= 1 {
-                    "stopped"
-                } else {
-                    "running"
-                }
-            }
+        };
+        if stopped {
+            "stopped"
+        } else {
+            "running"
         }
     }
 }
@@ -186,11 +184,8 @@ struct FixtureContext {
     streams: Arc<AtomicU32>,
     /// Bytes the holding stream had queued unread when it stopped waiting for
     /// the client, `None` until then.
-    #[cfg(target_os = "linux")]
     queued: Arc<Mutex<Option<u64>>>,
-    #[cfg(target_os = "linux")]
     drained: Arc<Mutex<Option<u64>>>,
-    #[cfg(target_os = "linux")]
     drain_gate: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -271,18 +266,15 @@ impl Fixture {
         self.context.streams.load(Ordering::SeqCst)
     }
 
-    #[cfg(target_os = "linux")]
     fn queued(&self) -> Option<u64> {
         *self.context.queued.lock().expect("queued bytes")
     }
 
-    #[cfg(target_os = "linux")]
     fn drained(&self) -> Option<u64> {
         *self.context.drained.lock().expect("drained bytes")
     }
 
     /// Lets the holding stream read its input to its end.
-    #[cfg(target_os = "linux")]
     fn open_drain_gate(&self) {
         let (open, wake) = &*self.context.drain_gate;
         *open.lock().expect("drain gate") = true;
@@ -295,11 +287,8 @@ impl FixtureContext {
         Self {
             behaviour,
             streams: Arc::new(AtomicU32::new(0)),
-            #[cfg(target_os = "linux")]
             queued: Arc::new(Mutex::new(None)),
-            #[cfg(target_os = "linux")]
             drained: Arc::new(Mutex::new(None)),
-            #[cfg(target_os = "linux")]
             drain_gate: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
@@ -437,6 +426,9 @@ struct Cli {
     stdin: Option<std::process::ChildStdin>,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// Readers of the client's pipes, joined once it exited so `wait` never
+    /// reads a buffer the client has not finished filling.
+    readers: Vec<thread::JoinHandle<()>>,
 }
 
 impl Cli {
@@ -445,13 +437,16 @@ impl Cli {
         let mut command = scene.command();
         let mut child = command.spawn().expect("spawn pohunek attach");
         let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = read_in_background(child.stdout.take().expect("piped stdout"));
-        let stderr = read_in_background(child.stderr.take().expect("piped stderr"));
+        let (stdout, stdout_reader) =
+            read_in_background(child.stdout.take().expect("piped stdout"));
+        let (stderr, stderr_reader) =
+            read_in_background(child.stderr.take().expect("piped stderr"));
         Self {
             process: CliProcess(child),
             stdin: Some(stdin),
             stdout,
             stderr,
+            readers: vec![stdout_reader, stderr_reader],
         }
     }
 
@@ -465,7 +460,6 @@ impl Cli {
     }
 
     /// Whether the client still runs, which the Linux kernel rows poll.
-    #[cfg(target_os = "linux")]
     fn is_running(&mut self) -> bool {
         self.process
             .0
@@ -480,16 +474,26 @@ impl Cli {
         let status = poll_until("the attach client to end", || {
             self.process.0.try_wait().expect("poll the attach client")
         });
+        // The client's pipes close with it, so the readers end here and the
+        // buffers are complete before the scenario looks at them.
+        for reader in self.readers.drain(..) {
+            reader.join().expect("the reader of the client's output");
+        }
         let errors = self.stderr();
         (status.success(), errors)
     }
 }
 
 /// Reads `reader` to its end into a shared buffer.
-fn read_in_background(mut reader: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+///
+/// The handle is returned so a scenario that waits for the client to exit can
+/// join the reader before it reads the buffer.
+fn read_in_background(
+    mut reader: impl Read + Send + 'static,
+) -> (Arc<Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&buffer);
-    thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let mut chunk = [0_u8; 8192];
         while let Ok(read) = reader.read(&mut chunk) {
             if read == 0 {
@@ -498,7 +502,7 @@ fn read_in_background(mut reader: impl Read + Send + 'static) -> Arc<Mutex<Vec<u
             sink.lock().expect("output buffer").extend(&chunk[..read]);
         }
     });
-    buffer
+    (buffer, reader)
 }
 
 /// Waits until the accumulated output holds `needle`.
@@ -604,14 +608,24 @@ fn serve_attach_stream<S: FixtureStream>(reader: BufReader<S>, context: &Fixture
             stream.close_abruptly();
         }
         Behaviour::CloseEachStream { .. } => write_line(&mut stream),
-        #[cfg(target_os = "linux")]
+        Behaviour::Scripted { steps } => {
+            let served = usize::try_from(context.streams.load(Ordering::SeqCst).saturating_sub(1))
+                .unwrap_or(usize::MAX);
+            let step = steps.get(served).copied().unwrap_or(StreamStep::Flap);
+            write_line(&mut stream);
+            if step == StreamStep::Hold {
+                // timing-allowed: #2539 a stream that outlives the recovery
+                // bound is the behaviour under test
+                thread::sleep(Duration::from_millis(HOLD_STREAM_MILLIS));
+            }
+            stream.close_abruptly();
+        }
         Behaviour::Silent => {
             write_line(&mut stream);
             // Holds the connection open and answers nothing, like an overlay
             // path that stopped forwarding.
             thread::park();
         }
-        #[cfg(target_os = "linux")]
         Behaviour::HoldInput => {
             // Waits until this end holds input it never reads. Its receive
             // buffer is a few kilobytes, so a non-empty queue means the window
@@ -831,6 +845,57 @@ fn a_stream_that_delivers_output_and_dies_never_reconnects_forever() {
 }
 
 #[test]
+fn a_long_lived_stream_clears_the_consecutive_reset_cap() {
+    // The cap counts consecutive short-lived reattaches. Nine of them spend it,
+    // so on the old lifetime-wide counter the outage after them ended the
+    // attach. A stream that outlives the recovery bound proves the path
+    // forwards traffic again and clears the count, so the attach reconnects
+    // after it and only the stopped session ends it. The detection is off, so
+    // the reconnect window is the recovery bound.
+    static PLAN: [StreamStep; 12] = [
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Flap,
+        StreamStep::Hold,
+        StreamStep::Flap,
+        StreamStep::Hold,
+    ];
+    let scene = Scene::new(
+        Behaviour::Scripted { steps: &PLAN },
+        // The window is the recovery bound below, so a Hold stream outlives it.
+        // Two attempts per outage: nine flaps then leave one attempt of the
+        // spent budget, which a cleared cap has to grant again.
+        "attach_reconnect_seconds = 0.5\n\
+         attach_reconnect_interval_seconds = 0.05\n\
+         attach_reconnect_max_attempts = 2\n\
+         attach_liveness_interval_seconds = 0\n\
+         attach_liveness_timeout_seconds = 0\n",
+        None,
+    );
+    let mut cli = Cli::start(&scene);
+    let (success, errors) = cli.wait();
+    assert!(
+        success,
+        "the attach ends on the stopped session: {errors:?}"
+    );
+    assert!(
+        !errors.contains("giving up"),
+        "the long-lived stream cleared the consecutive reset cap: {errors:?}"
+    );
+    assert_eq!(
+        scene.fixture.streams(),
+        12,
+        "the outage after the cap was reached still reconnected: {errors:?}"
+    );
+}
+
+#[test]
 fn a_local_reset_ends_the_attach_instead_of_reconnecting() {
     // Row 15: the local Unix socket has no keepalive and no liveness loss. A
     // reset there is the failure of the daemon it talks to, so the attach
@@ -867,7 +932,6 @@ fn a_local_reset_ends_the_attach_instead_of_reconnecting() {
     drop(stdin);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_peer_that_stops_reading_is_never_torn_down() {
     let scene = Scene::new(
@@ -943,7 +1007,6 @@ fn a_peer_that_stops_reading_is_never_torn_down() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
     if std::env::var_os(NETNS_ENV).is_none() {
@@ -993,7 +1056,15 @@ fn a_silently_lost_peer_fails_the_kernel_keepalive_and_reconnects() {
 }
 
 /// Runs this test binary's `leaf` scenario in a private network namespace.
-#[cfg(target_os = "linux")]
+///
+/// Tries an unprivileged user and network namespace first (`unshare -rn`) and
+/// falls back to `sudo -n unshare -n`. Neither route working is a hard failure:
+/// the scenario needs a namespace of its own to drop its fixture's packets, so it
+/// refuses to skip silently. The inner run receives the environment it needs on
+/// its own command line (`env`), because `sudo` resets the environment: the
+/// namespace marker, the temporary directory the fixtures are created in, the
+/// attach binary Cargo points the tests at, and, when the harness sets it, the
+/// daemon binary.
 fn run_in_network_namespace(module: &str, leaf: &str) {
     use std::process::Command as _Command;
     let exe = std::env::current_exe().expect("path of the running test binary");
@@ -1023,13 +1094,14 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
         command
     };
     // Both branches hand the environment over through `env`, because `sudo`
-    // resets it by default: the marker and the temporary directory the inner
-    // run creates its fixtures in must not depend on inheritance.
+    // resets it by default: the marker, the temporary directory the inner run
+    // creates its fixtures in and the binaries the harness points the tests at
+    // must not depend on inheritance.
     command.arg("env");
     command.arg(format!("{NETNS_ENV}=1"));
-    if let Some(tmp) = std::env::var_os("TMPDIR") {
-        let mut pair = OsString::from("TMPDIR=");
-        pair.push(&tmp);
+    for (name, value) in inherited_for_namespace() {
+        let mut pair = OsString::from(format!("{name}="));
+        pair.push(&value);
         command.arg(pair);
     }
     let output = command
@@ -1048,8 +1120,23 @@ fn run_in_network_namespace(module: &str, leaf: &str) {
     );
 }
 
-/// Whether this process already runs in a network namespace of its own.
-#[cfg(target_os = "linux")]
+/// Environment of this run that the inner network-namespace run needs.
+///
+/// `bin_exe` of the test support reads `CARGO_BIN_EXE_pohunek` when the fixture
+/// spawns the client, so the value has to reach the inner run explicitly; the
+/// daemon binary is handed over the same way when the harness sets it. `sudo`
+/// drops all of them.
+fn inherited_for_namespace() -> Vec<(String, OsString)> {
+    let mut inherited = Vec::new();
+    for name in ["TMPDIR", "CARGO_BIN_EXE_pohunek", "POHUNEK_WORKER_BIN"] {
+        if let Some(value) = std::env::var_os(name) {
+            inherited.push((name.to_owned(), value));
+        }
+    }
+    inherited
+}
+
+/// Brings loopback up inside the private network namespace of the row.
 fn set_loopback_up() {
     use std::process::Command as _Command;
     let status = _Command::new("ip")
@@ -1063,7 +1150,6 @@ fn set_loopback_up() {
 ///
 /// The peer's kernel acknowledges nothing, which is what a vanished overlay
 /// peer looks like: neither a reset nor a FIN arrives.
-#[cfg(target_os = "linux")]
 fn drop_packets_to(port: u16) {
     let port = port.to_string();
     nft(&["add", "table", "inet", "attach-liveness"]);
@@ -1108,13 +1194,11 @@ fn drop_packets_to(port: u16) {
 }
 
 /// Lets the fixture's port carry packets again.
-#[cfg(target_os = "linux")]
 fn restore_packets() {
     nft(&["flush", "table", "inet", "attach-liveness"]);
 }
 
 /// Runs one `nft` command and fails loudly when the tool is missing.
-#[cfg(target_os = "linux")]
 fn nft(args: &[&str]) {
     use std::process::Command as _Command;
     let output = _Command::new("nft")
