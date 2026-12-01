@@ -98,6 +98,9 @@ pub(super) struct ProgramStatus {
     last: BTreeMap<String, String>,
     /// Report bodies staged but not written yet, newest per record id.
     pending: BTreeMap<String, String>,
+    /// Last report body written to the terminal per record id: a pending
+    /// body that returns to it is dropped instead of written twice.
+    written: BTreeMap<String, String>,
     /// Parser state of the session output forwarded to the terminal.
     output: OutputParser,
 }
@@ -111,6 +114,7 @@ impl ProgramStatus {
             phase: Phase::Live,
             last: BTreeMap::new(),
             pending: BTreeMap::new(),
+            written: BTreeMap::new(),
             output: OutputParser::default(),
         }
     }
@@ -160,6 +164,7 @@ impl ProgramStatus {
         self.phase = Phase::Detached;
         self.last.clear();
         self.pending.clear();
+        self.written.clear();
         let mut out = REPORT_OPEN.to_vec();
         out.extend_from_slice(CLEAR_BODY.as_bytes());
         out.extend_from_slice(REPORT_ST);
@@ -323,10 +328,15 @@ impl ProgramStatus {
         self.render_pending()
     }
 
-    /// Writes out every pending report, the root record first.
+    /// Writes out every pending report, the root record first; a body equal
+    /// to the record's last written one is dropped.
     fn render_pending(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         for (record_id, body) in std::mem::take(&mut self.pending) {
+            if self.written.get(&record_id) == Some(&body) {
+                continue;
+            }
+            self.written.insert(record_id.clone(), body.clone());
             out.extend_from_slice(REPORT_OPEN);
             if !record_id.is_empty() {
                 out.extend_from_slice(b"id=");
@@ -458,15 +468,17 @@ fn blocked_kind_value(kind: BlockedKind) -> Option<&'static str> {
 /// A provider-native id may hold bytes the protocol's `id` grammar refuses or
 /// exceed the 32-byte segment cap, so every refused byte becomes `-` and the
 /// segment is truncated; two ids that sanitise alike then share one record,
-/// owned by the first in id order. An id with no acceptable byte yields `None`
-/// and the child is never reported.
+/// owned by the first in id order. An id with no acceptable byte in its first
+/// 32 bytes yields `None` and the child is never reported.
 fn subagent_record_id(raw_id: &str) -> Option<String> {
     let mut segment = String::new();
+    let mut any_acceptable = false;
     for byte in raw_id.bytes().take(MAX_ID_SEGMENT_BYTES) {
         let acceptable = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-' | b'_');
+        any_acceptable |= acceptable;
         segment.push(if acceptable { byte as char } else { '-' });
     }
-    if segment.is_empty() {
+    if !any_acceptable {
         return None;
     }
     Some(format!("{SUBAGENT_ID_PREFIX}{segment}"))

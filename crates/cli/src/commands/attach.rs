@@ -1655,21 +1655,17 @@ async fn run_status_updates(
     mut snapshot: AttachStatusSnapshot,
     tx: mpsc::UnboundedSender<AttachStatusSnapshot>,
 ) {
+    // Subscribe before the inspect: the daemon replays nothing to a new
+    // subscriber, so a transition published between an inspect and a later
+    // subscribe would be lost. Events the subscription buffers while the
+    // inspect runs are read afterwards, and those the inspect already covers
+    // are dropped as stale.
+    let Ok(subscriber) = Client::connect_pinned(&host, &paths).await else {
+        return;
+    };
     let Ok(mut client) = Client::connect_pinned(&host, &paths).await else {
         return;
     };
-
-    if let Ok(request) =
-        request_with_params(method::SESSION_INSPECT, &SessionId(session_id.clone()))
-    {
-        if let Ok(info) = client.request(&request).await {
-            snapshot.update_from_session_value(&info);
-            if tx.send(snapshot.clone()).is_err() {
-                return;
-            }
-        }
-    }
-
     let request = Request::new(
         request_id(method::SUBSCRIBE),
         method::SUBSCRIBE,
@@ -1678,19 +1674,58 @@ async fn run_status_updates(
     let Ok(request) = request else {
         return;
     };
-    let Ok(mut subscription) = client.into_sdk().subscribe(&request).await else {
+    let Ok(mut subscription) = subscriber.into_sdk().subscribe(&request).await else {
         return;
     };
+    let mut seed = inspect_status(&mut client, &session_id, &mut snapshot).await;
+    if tx.send(snapshot.clone()).is_err() {
+        return;
+    }
     while let Ok(Some(line)) = subscription.next_line().await {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         let before = snapshot.clone();
-        snapshot.update_from_event_value(&event);
+        match event.get("event").and_then(serde_json::Value::as_str) {
+            // The daemon dropped events for this subscriber: re-seed from a
+            // fresh inspect, which carries every transition it missed.
+            Some(event::SUBSCRIPTION_LAGGED) => {
+                seed = inspect_status(&mut client, &session_id, &mut snapshot).await;
+            }
+            Some(event::AGENT_STATE) if agent_state_is_stale(seed.as_ref(), &event) => {}
+            _ => snapshot.update_from_event_value(&event),
+        }
         if snapshot != before && tx.send(snapshot.clone()).is_err() {
             return;
         }
     }
+}
+
+/// Applies a fresh `session.inspect` to `snapshot` and returns the typed
+/// session, the cursor later `agent_state` events are ordered against;
+/// `None` when the inspect failed or did not decode.
+async fn inspect_status(
+    client: &mut Client,
+    session_id: &str,
+    snapshot: &mut AttachStatusSnapshot,
+) -> Option<SessionInfo> {
+    let request =
+        request_with_params(method::SESSION_INSPECT, &SessionId(session_id.to_owned())).ok()?;
+    let info = client.request(&request).await.ok()?;
+    snapshot.update_from_session_value(&info);
+    protocol::tolerant::from_value(info).ok()
+}
+
+/// Whether an `agent_state` event is older than the inspected `seed`; an
+/// event the seed cannot order is applied.
+fn agent_state_is_stale(seed: Option<&SessionInfo>, event: &serde_json::Value) -> bool {
+    let Some(seed) = seed else {
+        return false;
+    };
+    protocol::tolerant::from_value::<protocol::AgentStateEvent>(event.clone())
+        .ok()
+        .and_then(|event| seed.agent_state_is_stale(&event))
+        .unwrap_or(false)
 }
 
 impl StatusUpdates {

@@ -15,15 +15,23 @@
 - The records are the attach client's own output: they are queued with its
   other terminal output and never written into the attach stream, so they
   cannot reach the session's PTY input, and they do not touch the worker's
-  OSC 7501 probe answers or the reply order of #2622. A record waits until
-  the forwarded session output is between sequences (no escape sequence or
-  UTF-8 character left open), so it never splits one of the agent's own
-  sequences; only the newest pending body per record is kept. Records are
+  OSC 7501 probe answers or the reply order of #2622. While the session
+  runs, a record waits until the forwarded session output is between
+  sequences (no escape sequence or UTF-8 character left open), so it never
+  splits one of the agent's own sequences; only the newest pending body per
+  record is kept, and one that returns to the last written body is dropped.
+  The final `error` or `clear` of an ending attach is written at once. While
+  the attach menu is open, records go out ahead of the session output the
+  menu holds back. Records are
   written only when the client's stdout is a terminal, and a runtime id
   outside the worker identifier grammar is left out of the record. The state source is the
   control-plane subscription the client already holds (`agent_state`,
-  `subagent_state`, `session_*` events) plus the first `session.inspect`
-  snapshot — the client never reads the screen.
+  `subagent_state`, `session_*` events) plus a `session.inspect` snapshot
+  taken after the subscription is up (events the snapshot already covers are
+  dropped; a lagged subscription re-inspects) — the client never reads the
+  screen. The worker does not strip OSC 7501 reports the agent itself prints:
+  they pass through to the outer terminal next to the attach client's
+  records.
 - The emission is on by default (`attach_program_status=false` in
   `attach.conf` turns it off) because a terminal that does not implement the
   protocol ignores unknown OSCs; the off switch exists for terminals that
