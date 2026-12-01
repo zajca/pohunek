@@ -56,6 +56,17 @@ pub(super) struct SubagentStatus {
     pub(super) revision: u64,
 }
 
+/// Where an attach stands for the emitter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Activity events emit records.
+    Live,
+    /// The session ended or was lost: activity events no longer emit.
+    Ended,
+    /// The user detached: the `clear` is the last record this attach writes.
+    Detached,
+}
+
 /// Emitter state of one attach: the records written so far.
 ///
 /// A reconnect of the same attach carries the emitter over, so a resumed
@@ -68,8 +79,8 @@ pub(super) struct ProgramStatus {
     /// The attach saw a turn (`working` or `blocked`): a later idle maps to
     /// `done`, the first idle maps to `idle`.
     worked: bool,
-    /// The session ended or was lost: activity events no longer emit.
-    ended: bool,
+    /// Where the attach stands: live, session ended, or detached.
+    phase: Phase,
     /// Last emitted report body per record id (`""` is the root record).
     last: BTreeMap<String, String>,
 }
@@ -80,7 +91,7 @@ impl ProgramStatus {
             enabled,
             runtime_id: None,
             worked: false,
-            ended: false,
+            phase: Phase::Live,
             last: BTreeMap::new(),
         }
     }
@@ -96,7 +107,7 @@ impl ProgramStatus {
     /// children follow the same change rule per id, and a child the snapshot
     /// no longer carries is cleared.
     pub(super) fn observe(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
-        if !self.enabled {
+        if !self.enabled || self.phase == Phase::Detached {
             return Vec::new();
         }
         if status.runtime_id.is_some() {
@@ -110,18 +121,25 @@ impl ProgramStatus {
     /// The report of a purposeful detach: clears the root record and every
     /// child.
     pub(super) fn detach_report(&mut self) -> Vec<u8> {
-        self.clear_all()
+        let out = self.clear_all();
+        self.phase = Phase::Detached;
+        out
     }
 
     /// The report of a session that exited or was lost for good: the root
-    /// record turns to `error`, every child record is cleared.
+    /// record turns to `error` unless it already shows it, every child record
+    /// is cleared. After a detach the attach writes nothing more: an `error`
+    /// would recreate the record the detach cleared.
     pub(super) fn lost_report(&mut self) -> Vec<u8> {
-        if !self.enabled {
+        if !self.enabled || self.phase == Phase::Detached {
             return Vec::new();
         }
-        self.ended = true;
+        self.phase = Phase::Ended;
         let body = self.body("error", None);
-        let mut out = self.record("", &body);
+        let mut out = match self.changed("", body) {
+            Some(body) => self.record("", &body),
+            None => Vec::new(),
+        };
         out.extend_from_slice(&self.clear_children());
         out
     }
@@ -129,9 +147,9 @@ impl ProgramStatus {
     /// Builds, dedups and writes the root record of `status`.
     fn root_record(&mut self, status: &AttachStatusSnapshot) -> Vec<u8> {
         if status.ended {
-            self.ended = true;
+            self.phase = Phase::Ended;
         }
-        let body = if self.ended {
+        let body = if self.phase == Phase::Ended {
             self.body("error", None)
         } else {
             let Some(activity) = status.activity_state else {
@@ -174,6 +192,16 @@ impl ProgramStatus {
             let Some(record_id) = subagent_record_id(raw_id) else {
                 continue;
             };
+            // Two raw ids that sanitise alike share one record: the first in
+            // id order owns it, so the record does not flip between them.
+            if seen.contains(&record_id) {
+                continue;
+            }
+            // A cancelled subagent is gone by choice: leaving it unseen
+            // clears its record below.
+            if subagent.lifecycle == SubagentLifecycle::Cancelled {
+                continue;
+            }
             seen.push(record_id.clone());
             if let Some(body) = self.child_body(&record_id, subagent) {
                 out.extend_from_slice(&self.record(&record_id, &body));
@@ -203,8 +231,9 @@ impl ProgramStatus {
             },
             SubagentLifecycle::Completed => ("done", None),
             SubagentLifecycle::Failed | SubagentLifecycle::Lost => ("error", None),
-            // An explicitly cancelled subagent is gone by choice; a value a
-            // newer daemon sent maps to no record until its meaning is known.
+            // `children` clears a cancelled subagent before it gets here; a
+            // value a newer daemon sent keeps the record as it is until its
+            // meaning is known.
             SubagentLifecycle::Cancelled | SubagentLifecycle::Unknown => return None,
         };
         let mut body = self.body(state, kind);
@@ -303,8 +332,8 @@ fn blocked_kind_value(kind: BlockedKind) -> Option<&'static str> {
 ///
 /// A provider-native id may hold bytes the protocol's `id` grammar refuses or
 /// exceed the 32-byte segment cap, so every refused byte becomes `-` and the
-/// segment is truncated; two long ids that agree on their first 32 bytes then
-/// share one record. An id with no acceptable byte yields `None` and the child
+/// segment is truncated; two ids that sanitise alike then share one record,
+/// owned by the first in id order. An id with no acceptable byte yields `None` and the child
 /// is never reported.
 fn subagent_record_id(raw_id: &str) -> Option<String> {
     let mut segment = String::new();

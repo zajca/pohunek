@@ -562,11 +562,11 @@ impl AttachStatusSnapshot {
         // whole SessionInfo, so an absent field means the value is absent.
         self.activity_state = value
             .get("activity")
-            .and_then(|value| serde_json::from_value(value.clone()).ok());
+            .and_then(|value| protocol::tolerant::from_value(value.clone()).ok());
         self.blocked_kind = if matches!(self.activity_state, Some(AgentActivity::Blocked)) {
             value
                 .get("blocked_kind")
-                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .and_then(|value| protocol::tolerant::from_value(value.clone()).ok())
         } else {
             None
         };
@@ -577,13 +577,20 @@ impl AttachStatusSnapshot {
             .map(str::to_owned)
             .or(self.runtime_id.take());
         self.ended = matches!(self.state.as_str(), "stopped" | "done" | "failed");
+        // A session value also lists a bounded history of finished subagents;
+        // only running ones, or ones this attach already reports, become
+        // children, so an attach never shows old results as fresh `done`.
         if let Some(subagents) = value.get("subagents").and_then(serde_json::Value::as_array) {
-            self.subagents = subagents
+            let subagents = subagents
                 .iter()
-                .filter_map(|subagent| {
-                    parse_subagent_value(subagent).map(|parsed| (parsed.id, parsed.status))
+                .filter_map(parse_subagent_value)
+                .filter(|parsed| {
+                    parsed.status.lifecycle == SubagentLifecycle::Running
+                        || self.subagents.contains_key(&parsed.id)
                 })
+                .map(|parsed| (parsed.id, parsed.status))
                 .collect();
+            self.subagents = subagents;
         }
     }
 
@@ -603,12 +610,12 @@ impl AttachStatusSnapshot {
                 // fully know, so the typed state stays as it was.
                 self.activity_state = value
                     .get("activity")
-                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .and_then(|value| protocol::tolerant::from_value(value.clone()).ok())
                     .or(self.activity_state.take());
                 self.blocked_kind = if matches!(self.activity_state, Some(AgentActivity::Blocked)) {
                     value
                         .get("blocked_kind")
-                        .and_then(|value| serde_json::from_value(value.clone()).ok())
+                        .and_then(|value| protocol::tolerant::from_value(value.clone()).ok())
                 } else {
                     None
                 };
@@ -658,10 +665,11 @@ struct ParsedSubagent {
 /// Parses one `subagent` object; `None` when the id or lifecycle is missing.
 fn parse_subagent_value(value: &serde_json::Value) -> Option<ParsedSubagent> {
     let id = value.get("id").and_then(serde_json::Value::as_str)?;
-    let lifecycle: SubagentLifecycle = serde_json::from_value(value["lifecycle"].clone()).ok()?;
+    let lifecycle: SubagentLifecycle =
+        protocol::tolerant::from_value(value["lifecycle"].clone()).ok()?;
     let activity = value
         .get("activity")
-        .and_then(|value| serde_json::from_value::<AgentActivity>(value.clone()).ok());
+        .and_then(|value| protocol::tolerant::from_value::<AgentActivity>(value.clone()).ok());
     let label = value
         .get("agent_type")
         .and_then(serde_json::Value::as_str)
@@ -752,8 +760,10 @@ async fn run_attach_loop(
     let attach_config = AttachConfig::load(paths)?;
     // Program-status emitter of the whole attach: reconnects carry it over, so
     // a resumed stream re-reports the mapped state instead of downgrading a
-    // `done` record to `idle` (#2625).
-    let mut program_status = ProgramStatus::new(attach_config.program_status);
+    // `done` record to `idle` (#2625). The records are terminal control
+    // sequences, so a redirected or piped stdout never receives them.
+    let mut program_status =
+        ProgramStatus::new(attach_config.program_status && is_tty(libc::STDOUT_FILENO));
     let mut reconnect = AttachReconnectBudget::default();
     // Set once `wait_for_attach_reconnect` returns `true`: the next attach
     // follows a `Reattach` probe, so only then may a `session_not_found` or
@@ -1082,9 +1092,6 @@ where
         // so the menu background and the screen survive the gap; a repaint
         // resets it when it arrives.
         let modal = menu_size.map(|(cols, rows)| {
-            // A resumed reconnect keeps the shadow grid the previous stream
-            // fed, so the menu background and the screen survive the gap; a
-            // repaint resets it when it arrives.
             let compositor = shadow_compositor
                 .take()
                 .unwrap_or_else(|| Compositor::new(cols, rows));
