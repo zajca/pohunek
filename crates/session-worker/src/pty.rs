@@ -2890,6 +2890,296 @@ mod tests {
         }
     }
 
+    /// Attaches a fresh client, waits out the complete snapshot repaint and
+    /// returns the client's watermark, the resume point of a later reattach.
+    async fn snapshot_watermark(pty: &PtyOwner) -> u64 {
+        let (mut first, _) = attach_pty(pty, None, None).await;
+        let mut watermark = None;
+        pohunek_test_support::wait::guard("the snapshot seed", async {
+            loop {
+                match first.recv().await {
+                    Some(OutputEvent::TerminalSnapshot(chunk)) => {
+                        watermark = Some(chunk.terminal().watermark);
+                        if chunk.offset + chunk.bytes.len() == chunk.total_bytes {
+                            break;
+                        }
+                    }
+                    Some(OutputEvent::Replay(_)) => panic!("fresh attach must not replay"),
+                    Some(OutputEvent::Output(_) | OutputEvent::Gap { .. }) => {}
+                    other => panic!("snapshot attach ended early: {other:?}"),
+                }
+            }
+        })
+        .await;
+        let watermark = watermark.expect("watermark");
+        drop(first);
+        watermark
+    }
+
+    /// One resume-over-a-query class: the child prints `sequence` verbatim
+    /// into the range after the resume point, so the reattach falls back to a
+    /// snapshot; a resume point past the sequence replays the range normally.
+    async fn a_resume_over_the_sequence_falls_back_to_a_snapshot(sequence: &[u8]) {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        // The child prints the sequence bytes verbatim (the ring keeps them
+        // contiguous even when the PTY read them split), then an ack.
+        let pty = PtyOwner::spawn(
+            shell(
+                &format!(
+                    "while read line; do printf '{}'; printf 'query-ack'; done",
+                    octal(sequence)
+                ),
+                cwd.path(),
+            ),
+            4096,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let watermark = snapshot_watermark(&pty).await;
+
+        // The sequence lands in the missing range after the resume point.
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"q\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"query-ack").await;
+
+        let (mut resumed, _) = attach_pty(&pty, None, Some(watermark)).await;
+        await_resume_snapshot(&mut resumed).await;
+        drop(resumed);
+
+        // Control: a resume point past the sequence replays the range
+        // normally.
+        let after = pty.output().next_offset();
+        let (mut control, _) = attach_pty(&pty, None, Some(after)).await;
+        let event = pohunek_test_support::wait::guard("the output event", control.recv())
+            .await
+            .expect("event");
+        assert!(
+            matches!(event, OutputEvent::Replay(_)),
+            "a resume past the sequence replays, got {event:?}"
+        );
+        drop(control);
+
+        let _ = pty
+            .stop("cleanup-sequence", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// A resume whose replay range holds an OSC color query other than the
+    /// background query falls back to a snapshot: the foreground, palette and
+    /// cursor color queries are query-shaped like `OSC 11;?`. (#2630 R1)
+    #[tokio::test]
+    async fn resume_over_an_osc_color_query_falls_back_to_a_snapshot() {
+        for sequence in [
+            b"\x1b]10;?\x07".as_slice(),
+            b"\x1b]4;255;?\x07",
+            b"\x1b]12;?\x1b\\",
+        ] {
+            a_resume_over_the_sequence_falls_back_to_a_snapshot(sequence).await;
+        }
+    }
+
+    /// A resume whose replay range holds the `OSC 7501;?` program-status
+    /// probe falls back to a snapshot: the worker answered the probe while
+    /// detached, so replaying it must not ask again. (#2630 R8)
+    #[tokio::test]
+    async fn resume_over_the_program_status_probe_falls_back_to_a_snapshot() {
+        a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1b]7501;?\x1b\\").await;
+    }
+
+    /// A resume whose replay range holds a DECRQM mode query falls back to a
+    /// snapshot. (#2630 R2)
+    #[tokio::test]
+    async fn resume_over_a_decrqm_query_falls_back_to_a_snapshot() {
+        a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1b[?2004$p").await;
+    }
+
+    /// A resume whose replay range holds the kitty keyboard-protocol query
+    /// falls back to a snapshot. (#2630 R3)
+    #[tokio::test]
+    async fn resume_over_the_kitty_keyboard_query_falls_back_to_a_snapshot() {
+        a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1b[?u").await;
+    }
+
+    /// A resume whose replay range holds an XTVERSION request falls back to a
+    /// snapshot. (#2630 R4)
+    #[tokio::test]
+    async fn resume_over_an_xtversion_request_falls_back_to_a_snapshot() {
+        a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1b[>q").await;
+    }
+
+    /// A resume whose replay range holds the DEC device-status query
+    /// (`CSI ? 6 n`) falls back to a snapshot. (#2630 R5)
+    #[tokio::test]
+    async fn resume_over_a_dec_device_status_query_falls_back_to_a_snapshot() {
+        a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1b[?6n").await;
+    }
+
+    /// A resume whose replay range holds a window size query (`CSI 14 t`,
+    /// `CSI 18 t`) falls back to a snapshot. (#2630 R6)
+    #[tokio::test]
+    async fn resume_over_a_window_size_query_falls_back_to_a_snapshot() {
+        for sequence in [b"\x1b[14t".as_slice(), b"\x1b[18t"] {
+            a_resume_over_the_sequence_falls_back_to_a_snapshot(sequence).await;
+        }
+    }
+
+    /// A resume whose replay range holds a DECRQSS request falls back to a
+    /// snapshot. (#2630 R7)
+    #[tokio::test]
+    async fn resume_over_a_decrqss_request_falls_back_to_a_snapshot() {
+        a_resume_over_the_sequence_falls_back_to_a_snapshot(b"\x1bP$qm\x1b\\").await;
+    }
+
+    /// A query whose head precedes the resume point and whose tail is the
+    /// replay range falls back to a snapshot: the client kept its terminal
+    /// across the reconnect, so the replayed tail completes the query it
+    /// already holds the head of and answers a second time. (#2630 R9)
+    #[tokio::test]
+    async fn a_query_straddling_the_resume_point_falls_back_to_a_snapshot() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        // The child turns the line discipline echo off, so the input lines
+        // never land between the query head and its tail, and prints the
+        // head on the first input line and the tail on the second.
+        let pty = PtyOwner::spawn(
+            shell(
+                "stty -echo; while read line; do printf '\\033[6'; read sub; printf 'n'; printf 'straddle-ack'; done",
+                cwd.path(),
+            ),
+            4096,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let _watermark = snapshot_watermark(&pty).await;
+
+        // The head lands in the ring and the child blocks on its second
+        // read, so the offset after the head is stable.
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"go\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"\x1b[6").await;
+        let boundary = pty.output().next_offset();
+
+        // The tail completes the query after the boundary.
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"go2\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input");
+        let _seen = await_ring_marker(&pty, b"straddle-ack").await;
+
+        let (mut resumed, _) = attach_pty(&pty, None, Some(boundary)).await;
+        await_resume_snapshot(&mut resumed).await;
+        drop(resumed);
+
+        // Control: a resume point past the query completes it exactly at the
+        // boundary, so the range after it replays normally.
+        let after = boundary + 1;
+        let (mut control, _) = attach_pty(&pty, None, Some(after)).await;
+        let event = pohunek_test_support::wait::guard("the output event", control.recv())
+            .await
+            .expect("event");
+        assert!(
+            matches!(event, OutputEvent::Replay(_)),
+            "a resume past the query replays, got {event:?}"
+        );
+        drop(control);
+
+        let _ = pty
+            .stop("cleanup-straddle", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
+    /// A resume boundary the retained bytes cannot prove clean falls back to
+    /// a snapshot: the child floods an unterminated OSC payload of plain
+    /// text (no escape byte), a small ring evicts the OSC head, and the
+    /// resume point between the markers leaves the boundary provable only by
+    /// bytes the ring lost — the client may hold an open sequence head, so
+    /// the replay is not decidable. (#2630 R10)
+    #[tokio::test]
+    async fn an_unprovable_boundary_falls_back_to_a_snapshot() {
+        let config = WorkerConfig::new();
+        let cwd = crate::test_support::child_cwd();
+        let pty = PtyOwner::spawn(
+            shell(
+                "while read line; do printf '\\033]0;'; i=0; while [ $i -lt 3000 ]; do printf 'a'; i=$((i+1)); done; printf 'marker-one'; printf 'marker-two'; done",
+                cwd.path(),
+            ),
+            1024,
+            config.subscriber_bytes,
+            config.input_dedup_entries,
+            config.input_stall,
+            config.answer_program_status_probe,
+            &config.probe_foreground_programs,
+        )
+        .expect("spawn PTY");
+        let _watermark = snapshot_watermark(&pty).await;
+
+        // The flood evicts the ring start; the end marker is only reachable
+        // through the ring's retained tail.
+        pohunek_test_support::wait::guard(
+            "the input write to finish",
+            pty.input().execute_stream(vec![InputFragment {
+                bytes: b"g\n".to_vec(),
+                delay_after: Duration::ZERO,
+            }]),
+        )
+        .await
+        .expect("input");
+        pohunek_test_support::wait::wait_until("the ring to end at the marker", || async {
+            let start = pty.output().history_start_offset();
+            match pty.output().snapshot(Some(start)) {
+                Ok(OutputSnapshot::Replay { chunk, .. }) => chunk
+                    .bytes
+                    .ends_with(b"marker-two".as_slice())
+                    .then_some(()),
+                Ok(OutputSnapshot::Gap { .. }) | Err(_) => None,
+            }
+        })
+        .await;
+
+        // The resume point sits where `marker-one` starts: the retained
+        // bytes before it are flood text with no escape byte, and the ring
+        // start is not the stream origin, so the boundary is not provable.
+        let boundary = pty.output().next_offset()
+            - u64::try_from(b"marker-onemarker-two".len()).expect("marker length");
+        let (mut resumed, _) = attach_pty(&pty, None, Some(boundary)).await;
+        await_resume_snapshot(&mut resumed).await;
+
+        let _ = pty
+            .stop("cleanup-unprovable", stop_grace(), kill_reap())
+            .await
+            .expect("cleanup");
+    }
+
     /// A query sequence the PTY delivered split across two reads (`ESC [ 6`
     /// then `n`) is still seen whole: the scan runs over the contiguous ring
     /// range, so the resume falls back to a snapshot. (#2536 R11)
