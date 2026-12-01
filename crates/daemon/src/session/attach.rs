@@ -58,9 +58,17 @@ pub(super) struct OwnershipState {
     owner_gone_at: Option<tokio::time::Instant>,
     /// Redeemed (connected) attach streams of this session, by stream id.
     clients: std::collections::HashMap<String, ClientRecord>,
-    /// The owner a `take` displaced, kept so a take whose token never redeems
-    /// restores it instead of silently demoting a still-connected owner.
-    displaced_owner: Option<DisplacedOwner>,
+    /// The owners `take` displaced, oldest first.
+    ///
+    /// A take can replace a take whose token has not redeemed yet, so this is a
+    /// chain rather than a single slot: the pending token it replaced is one
+    /// more displaced owner, and the owner the first take displaced must stay
+    /// restorable. A `take` whose token never redeems restores the newest entry
+    /// left in the chain, and every released token removes its own entry, so a
+    /// restore never hands the role to a stream with neither a client nor a
+    /// pending token. The chain holds at most one entry per takeover token that
+    /// has not been released, so the pending tokens of the session bound it.
+    displaced_owners: Vec<DisplacedOwner>,
     /// Registration order of the next recorded client. The promotion after a
     /// lapsed grace picks the lowest one, so "oldest" is the connection order
     /// and never depends on the wall clock's resolution.
@@ -78,7 +86,7 @@ impl Default for OwnershipState {
             owner: None,
             owner_gone_at: None,
             clients: std::collections::HashMap::new(),
-            displaced_owner: None,
+            displaced_owners: Vec::new(),
             next_client_seq: 0,
             owner_watch: tokio::sync::watch::channel(None).0,
         }
@@ -557,7 +565,7 @@ impl SessionRegistry {
             .as_ref()
             .is_some_and(|owner| owner.stream_id == stream_id);
         let empty =
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none();
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty();
         if empty {
             map.remove(session_id);
         }
@@ -575,7 +583,7 @@ impl SessionRegistry {
         let state = map.get_mut(session_id)?;
         expire_lapsed_owner(state, now, grace);
         let empty =
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none();
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty();
         if empty {
             map.remove(session_id);
             return None;
@@ -656,10 +664,14 @@ impl SessionRegistry {
         if wants_owner {
             if let Some(previous) = state.owner.take() {
                 // Keep the displaced owner so a take whose token never redeems
-                // restores it instead of silently demoting it.
-                state.displaced_owner = Some(DisplacedOwner {
+                // restores it instead of silently demoting it. Replacing a take
+                // whose token is still pending pushes that token on top of the
+                // owner the earlier take displaced, so the second take cannot
+                // forget the still-connected owner the first one displaced.
+                let gone_at = state.owner_gone_at.take();
+                state.displaced_owners.push(DisplacedOwner {
                     owner: previous,
-                    gone_at: state.owner_gone_at.take(),
+                    gone_at,
                 });
                 debug!(
                     session_id = %session_id.0,
@@ -680,9 +692,11 @@ impl SessionRegistry {
 
     /// Release the claim of a token whose client never connected.
     ///
-    /// When the released claim holds the owner role, the owner displaced by the
-    /// take that claimed it is restored, so a still-connected previous owner is
-    /// never silently demoted by a token that never redeemed.
+    /// When the released claim holds the owner role, the newest displaced owner
+    /// is restored, so a still-connected previous owner is never silently
+    /// demoted by a token that never redeemed. A released token that another
+    /// take had already displaced drops its own chain entry instead, so a later
+    /// restore never revives a stream that cannot have a client.
     fn release_attach_claim(&self, stream_id: &str, session_id: &SessionId) {
         let mut map = self.lock_ownership();
         let empty = if let Some(state) = map.get_mut(session_id) {
@@ -692,16 +706,27 @@ impl SessionRegistry {
                 .as_ref()
                 .is_some_and(|owner| owner.stream_id == stream_id)
             {
-                if let Some(displaced) = state.displaced_owner.take() {
+                // Restore the newest displaced owner: the released claim was the
+                // one on top of the chain, so nothing newer can still claim the
+                // role.
+                if let Some(displaced) = state.displaced_owners.pop() {
                     state.owner = Some(displaced.owner);
                     state.owner_gone_at = displaced.gone_at;
                 } else {
                     state.owner = None;
                     state.owner_gone_at = None;
                 }
+            } else {
+                // A token that a later take displaced and that never redeemed
+                // releases its own claim here. Drop its entry: the stream can
+                // no longer have a client, so a later restore must not make it
+                // the owner.
+                state
+                    .displaced_owners
+                    .retain(|displaced| displaced.owner.stream_id != stream_id);
             }
             state.publish_owner();
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none()
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty()
         } else {
             false
         };
@@ -725,22 +750,20 @@ impl SessionRegistry {
                 state.owner_gone_at = Some(now);
                 // The take that displaced an earlier owner is established once
                 // its stream ran; a later lapse promotes a connected viewer.
-                state.displaced_owner = None;
-            } else if state
-                .displaced_owner
-                .as_ref()
-                .is_some_and(|displaced| displaced.owner.stream_id == stream_id)
+                state.displaced_owners.clear();
+            } else if let Some(displaced) = state
+                .displaced_owners
+                .iter_mut()
+                .find(|displaced| displaced.owner.stream_id == stream_id)
             {
                 // The displaced owner's stream ended while the take that
                 // displaced it was still pending: record when it went, so the
                 // owner restored by a failed take lapses instead of holding
                 // the role as a phantom nobody can disconnect.
-                if let Some(displaced) = state.displaced_owner.as_mut() {
-                    displaced.gone_at = Some(now);
-                }
+                displaced.gone_at = Some(now);
             }
             state.publish_owner();
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none()
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty()
         } else {
             false
         };
@@ -880,7 +903,7 @@ fn expire_lapsed_owner(
     {
         state.owner = None;
         state.owner_gone_at = None;
-        state.displaced_owner = None;
+        state.displaced_owners.clear();
         // Every entry in `clients` belongs to a redeemed, still-connected
         // stream; promote the first-registered (oldest connected) one that
         // asked for more than `viewer`. A client that explicitly attached as

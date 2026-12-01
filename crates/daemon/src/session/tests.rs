@@ -8019,6 +8019,132 @@ async fn a_failed_take_restores_the_previous_owner() {
     registry.stop(&created.id).await.expect("stop session");
 }
 
+/// Drive the pending-attach prune explicitly without touching ownership:
+/// redeeming a stream id that was never minted runs the same prune the mint and
+/// the redeem paths run and then answers `attach_not_found`. The prune itself is
+/// private, and the token TTL is a config value, so this is the only daemon-API
+/// way to force a release order instead of waiting for wall-clock expiry.
+/// (#2661)
+async fn prune_expired_attach_tokens(registry: &SessionRegistry) {
+    let failure = registry
+        .redeem_attach("a-prune-probe")
+        .await
+        .expect_err("an unminted stream id is not pending");
+    assert_eq!(failure.code, "attach_not_found");
+}
+
+/// Two `take` tokens minted before either redeems must not leave a phantom
+/// owner. One displaced-owner slot would lose the still-connected owner behind
+/// the pending T1 when T2 is minted; when both tokens then expire, the prune
+/// releases T1 (no change, T2 holds the role) and then T2, and a restored T1 has
+/// never had a client and no longer has a pending token, so nothing can
+/// disconnect it or let its grace lapse. (#2661)
+#[tokio::test]
+async fn a_double_take_that_never_redeems_leaves_no_phantom_owner() {
+    const ATTACH_TTL: Duration = Duration::from_secs(10);
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        attach_token_ttl: ATTACH_TTL,
+        // timing-allowed: #2661 the token TTL is the release being forced
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let lasting_owner = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-lasting-owner".to_owned());
+        let token = registry.attach(&params).await.expect("owner token");
+        registry
+            .redeem_attach(&token.stream_id)
+            .await
+            .expect("redeem owner")
+    };
+
+    let inhibitor = AutoAdvanceInhibitor::new();
+    tokio::time::pause();
+    let first_take = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        params.client_label = Some("cli-take-1".to_owned());
+        registry.attach(&params).await.expect("first take token")
+    };
+    assert_eq!(first_take.is_owner, Some(true));
+    // The second take is minted while the first one's token is still pending:
+    // it displaces T1 rather than the connected owner. T1 expires first, T2 half
+    // a TTL later, so the release order below is fixed and never a `HashMap`
+    // iteration accident.
+    tokio::time::advance(ATTACH_TTL / 2).await;
+    let second_take = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        params.client_label = Some("cli-take-2".to_owned());
+        registry.attach(&params).await.expect("second take token")
+    };
+    assert_eq!(second_take.is_owner, Some(true));
+    assert!(
+        registry.is_attach_owner(&created.id, &second_take.stream_id),
+        "the second take holds the role while both tokens are pending"
+    );
+
+    // Step 1 of the release order: T1 has expired, T2 has not.
+    tokio::time::advance(ATTACH_TTL / 2 + TIMER_TICK).await;
+    prune_expired_attach_tokens(&registry).await;
+    {
+        let pending = registry.inner.pending_attaches.lock().await;
+        assert!(
+            !pending.contains_key(&first_take.stream_id),
+            "the first take token is released"
+        );
+        assert!(
+            pending.contains_key(&second_take.stream_id),
+            "the second take token is still pending"
+        );
+    };
+    assert!(
+        registry.is_attach_owner(&created.id, &second_take.stream_id),
+        "releasing T1 changes nothing while T2 holds the role"
+    );
+
+    // Step 2: T2 expires as well; nothing is pending for this session now.
+    tokio::time::advance(ATTACH_TTL / 2 + TIMER_TICK).await;
+    prune_expired_attach_tokens(&registry).await;
+
+    // The invariant: the owner is none, a live client, a client with a pending
+    // token, or marked gone. T1 never redeemed and its token is pruned, so it
+    // cannot come back as a connected owner.
+    let ownership = registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect")
+        .attach_ownership
+        .expect("ownership view");
+    let client_labels: Vec<Option<String>> = ownership
+        .clients
+        .iter()
+        .map(|client| client.client_label.clone())
+        .collect();
+    assert!(
+        client_labels.contains(&Some("cli-lasting-owner".to_owned())),
+        "the owner that was displaced by the takes is still connected: {client_labels:?}"
+    );
+    if registry.is_attach_owner(&created.id, &first_take.stream_id) {
+        let owner = ownership
+            .owner
+            .as_ref()
+            .expect("the owning stream is in the view");
+        assert!(
+            !owner.connected,
+            "the first take never redeemed and its token is pruned, so it must not own the \
+             session as a connected owner; clients={client_labels:?}"
+        );
+    }
+
+    inhibitor.release().await;
+    tokio::time::resume();
+    registry.finish_attach(&lasting_owner.stream_id, None).await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
 /// A resume point that matched at mint but whose worker life was replaced
 /// before redeem is re-checked and dropped at redeem, so the stale offset is
 /// never sent to the worker. (#2536 R27, review LOW)
