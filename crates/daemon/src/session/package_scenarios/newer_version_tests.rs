@@ -467,6 +467,63 @@ async fn a_newer_package_version_adopts_a_stopped_claude_session_whose_profile_m
     assert_resume_adopted("newer-adopts-claude", &CLAUDE).await;
 }
 
+/// A stopped Claude session launched from a package version that installs its
+/// hooks (`claude-hook-v1`) is adopted by the newer version that injects them
+/// per launch (`claude-launch-hook-v1`, issue #2553): the two deliveries share
+/// the hook schema and never fire both, so the upgrade preflight names the
+/// adoption and the resume runs through the newer version.
+#[tokio::test]
+async fn a_launch_delivery_claude_version_adopts_a_session_of_the_install_delivery() {
+    let kind = &CLAUDE;
+    let old = kind.package(kind.old_version, kind.old_below, |text| {
+        text.replace(
+            "handler = \"claude-launch-hook-v1\"",
+            "handler = \"claude-hook-v1\"",
+        )
+        .replace(", \"integration-claude-launch-hook-v1\"", "")
+    });
+    let new = kind.newer();
+    let session = stopped_on_shaped(
+        "newer-adopts-launch",
+        kind,
+        &old,
+        kind.old_version,
+        Shape::Plain,
+    )
+    .await;
+    kind.write_agent(&session.agent, kind.only_new);
+    install(&session.fixture, kind, &new, kind.new_version, 6).await;
+    pin_profile(&session.fixture.registry, &new.digest).await;
+    let restarted = restart(&session.fixture).await;
+    assert_eq!(
+        stopped_verdict(&restarted, &session.store_path, &session.id),
+        (
+            Verdict::Adoptable,
+            CODE_ADOPTABLE_BY_NEWER_PACKAGE.to_owned()
+        ),
+        "the preflight names the adoption by the launch delivery"
+    );
+    let resumed = restarted
+        .registry
+        .resume_with(&session.id, ProfileChange::Refuse)
+        .await
+        .expect("the launch delivery adopts the session without a profile change");
+    assert_eq!(
+        resumed.runtime.as_ref().map(|runtime| runtime.state),
+        Some(protocol::RuntimeState::Live)
+    );
+    assert_eq!(
+        pinned_digest(&session.store_path, &session.id),
+        new.digest,
+        "the relaunch records the adopting digest"
+    );
+    restarted
+        .registry
+        .remove(&session.id)
+        .await
+        .expect("remove the resumed session");
+}
+
 /// A labelled profile adopts the same way: the `display_name` line is
 /// presentation only, so the preflight judges the session adoptable and the
 /// resume runs through the newer version without a profile change.

@@ -3,4 +3,4 @@
 /**
  * Severity of one doctor finding.
  */
-export type IntegrationFindingSeverity = "info" | "error";
+export type IntegrationFindingSeverity = "info" | "error" | "warning";

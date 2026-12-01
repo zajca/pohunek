@@ -557,7 +557,18 @@ impl RuntimeHost {
                 return None;
             }
         };
-        let same_integration = frozen.integration_handler() == candidate.integration_handler()
+        // Handlers that coexist (the Claude install and launch deliveries)
+        // keep one schema and never fire both, so the newer one may adopt.
+        let handlers_coexist = match (
+            frozen.integration_handler(),
+            candidate.integration_handler(),
+        ) {
+            (Some(frozen), Some(candidate)) => {
+                crate::integration::handlers_coexist(frozen.as_str(), candidate.as_str())
+            }
+            (frozen, candidate) => frozen == candidate,
+        };
+        let same_integration = handlers_coexist
             && frozen.hook_schema() == candidate.hook_schema()
             && frozen.hook_existence() == candidate.hook_existence();
         if !same_integration {

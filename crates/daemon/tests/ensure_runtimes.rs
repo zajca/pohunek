@@ -875,6 +875,55 @@ fn an_unpinned_profile_is_refused_when_a_retained_older_version_is_damaged() {
     assert_eq!(fs::read(&second).expect("the unpinned profile"), profile);
 }
 
+/// The upgrade from a release whose Claude package installs its hooks
+/// (`claude-hook-v1`) to the shipped package that injects them per launch
+/// (`claude-launch-hook-v1`, issue #2553): a session launched from the earlier
+/// version keeps it retained, and the upgrade still installs and selects the
+/// shipped version beside it, keeping the earlier one installed for the session
+/// and a rollback. Both deliveries speak the same hook schema, and a launch
+/// injects nothing while the earlier install's hooks are registered.
+#[test]
+fn a_retained_install_delivery_claude_does_not_block_the_launch_delivery_upgrade() {
+    let host = Host::new();
+    let (older_bytes, older) = official_runtimes::install_delivery_claude_archive("2.3.1");
+    host.publish_archives(1, &[("claude", &older_bytes, &older)]);
+    host.write_claude_profile();
+    let first = host.step(false);
+    assert!(first.refusals.is_empty(), "{first:?}");
+    assert_eq!(first.packages[0].digest, older.as_str(), "{first:?}");
+    host.write_store(&session_store(Some(&older), None));
+    host.publish_at(&["claude"], 2);
+
+    let plan = host.step(true);
+    let applied = host.step(false);
+
+    for report in [&plan, &applied] {
+        assert!(report.refusals.is_empty(), "{report:?}");
+    }
+    let shipped = applied
+        .packages
+        .iter()
+        .find(|package| package.runtime == "claude")
+        .unwrap_or_else(|| panic!("the upgrade plans claude: {applied:?}"));
+    assert_eq!(shipped.status, PackageStatus::Installed, "{applied:?}");
+    assert_ne!(shipped.digest, older.as_str(), "{applied:?}");
+    let state = pohunek_daemon::agent::host::PackageStore::open(&host.plugins_dir())
+        .expect("the package store")
+        .registry()
+        .state()
+        .expect("the registry state");
+    let older_record = state
+        .package(&older)
+        .expect("the earlier version stays installed for its session and a rollback");
+    assert_eq!(
+        state
+            .selected(&older_record.identity().id)
+            .map(PackageDigest::as_str),
+        Some(shipped.digest.as_str()),
+        "the shipped version is selected"
+    );
+}
+
 /// A current-schema store line of `kind` that no loader accepts, as a record of
 /// a newer or damaged daemon leaves behind.
 fn unreadable_store_line(kind: &str) -> String {
@@ -1960,7 +2009,7 @@ fn detect_without_dry_run_is_a_usage_error_and_changes_nothing() {
 
 /// A Claude package version one patch above the official package, for the
 /// scenarios that need a newer retained or pinned version.
-const OFFICIAL_NEXT_PATCH: &str = "2.3.2";
+const OFFICIAL_NEXT_PATCH: &str = "2.4.1";
 
 /// The older and the newer version the repin scenarios publish as the release
 /// package of `claude`.

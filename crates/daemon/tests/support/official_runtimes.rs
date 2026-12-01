@@ -482,6 +482,34 @@ pub(crate) fn variant_archive(runtime: &str, version: &str) -> (Vec<u8>, Package
     })
 }
 
+/// The Claude package at `version` as a release before 0.46 shipped it: the
+/// hooks are installed into the config home by `claude-hook-v1` instead of
+/// being injected per launch.
+pub(crate) fn install_delivery_claude_archive(version: &str) -> (Vec<u8>, PackageDigest) {
+    edited_archive("claude", &|name, text| {
+        if name != "runtime.toml" {
+            return text;
+        }
+        let mut version_set = false;
+        text.lines()
+            .map(|line| {
+                if !version_set && line.starts_with("version = ") {
+                    version_set = true;
+                    format!("version = \"{version}\"")
+                } else if line == "handler = \"claude-launch-hook-v1\"" {
+                    "handler = \"claude-hook-v1\"".to_owned()
+                } else if line.starts_with("requires = ") {
+                    line.replace(", \"integration-claude-launch-hook-v1\"", "")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    })
+}
+
 /// [`variant_archive`] whose descriptor also names `program` as the agent
 /// program the runtime launches.
 pub(crate) fn variant_archive_with_program(

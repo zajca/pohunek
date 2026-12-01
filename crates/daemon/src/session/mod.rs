@@ -5042,8 +5042,9 @@ impl SessionRegistry {
             .collect()
     }
 
-    /// The warning a launch of `agent` (under host profile `profile`) carries when its agent's managed hook
-    /// assets are outdated.
+    /// The warning a launch of `agent` (under host profile `profile`) carries
+    /// about its agent's hook integration: the outdated-asset warning of a v1
+    /// handler, or the legacy-registration warning of a launch handler.
     ///
     /// The inspection reads a few small files off the async runtime and is best
     /// effort: a home that cannot be resolved or a panicked inspection yields no
@@ -5066,7 +5067,7 @@ impl SessionRegistry {
             }
         };
         match tokio::task::spawn_blocking(move || {
-            crate::integration::outdated_assets_warning(&homes, agent, profile)
+            crate::integration::session_hook_warning(&homes, &agent, profile)
         })
         .await
         {

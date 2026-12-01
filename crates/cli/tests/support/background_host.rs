@@ -47,9 +47,6 @@ const SHELL: &str = "/bin/sh";
 /// Name of the daemon binary beside the CLI binary.
 const DAEMON_NAME: &str = "pohunekd";
 
-/// Name of the installed Claude state hook, as `integration install` writes it.
-const STATE_HOOK: &str = "pohunek-agent-state.sh";
-
 /// Subdirectory of the Claude config home that holds the installed hooks.
 const HOOKS_DIR: &str = "hooks";
 
@@ -59,7 +56,9 @@ const DAEMON_EXIT_TIMEOUT: Duration = HANG_GUARD;
 /// Number of trailing daemon output bytes printed when a run fails.
 const LOG_TAIL_BYTES: usize = 4096;
 
-/// The fake agent: runs one installed state hook per `hook:<action> <file>` line
+/// The fake agent: runs the state hook the launch placed beside the document
+/// it passed with `--settings` (else the installed one under
+/// `FAKE_AGENT_HOOKS`) once per `hook:<action> <file>` line
 /// and exits on `quit`. Hook inputs are read from the test's input directory,
 /// not from the terminal, so the terminal never carries a payload.
 ///
@@ -67,6 +66,14 @@ const LOG_TAIL_BYTES: usize = 4096;
 const FAKE_AGENT: &str = r#"# Fake Claude agent for the #890 background-work scenarios.
 set -u
 : "${FAKE_AGENT_HOOKS:?}" "${FAKE_AGENT_INPUTS:?}"
+state_hook="$FAKE_AGENT_HOOKS/pohunek-agent-state.sh"
+previous=''
+for argument do
+    if [ "$previous" = --settings ]; then
+        state_hook="${argument%/*}/launch-input.claude-state.sh"
+    fi
+    previous=$argument
+done
 printf 'fake-agent ready\n'
 while IFS= read -r line; do
     case "$line" in
@@ -74,7 +81,7 @@ while IFS= read -r line; do
             request="${line#hook:}"
             action="${request%% *}"
             input="${request#* }"
-            "$FAKE_AGENT_HOOKS/pohunek-agent-state.sh" "$action" <"$FAKE_AGENT_INPUTS/$input"
+            "$state_hook" "$action" <"$FAKE_AGENT_INPUTS/$input"
             printf 'fake-agent ran %s\n' "$action"
             ;;
         quit)
@@ -122,8 +129,9 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    /// Writes the fake agent and its profile, starts the daemon, and installs
-    /// the Claude state hooks for the profile.
+    /// Writes the fake agent and its profile, starts the daemon, and runs the
+    /// Claude integration install for the profile, which writes no hook: every
+    /// launch injects them.
     ///
     /// # Panics
     ///
@@ -216,8 +224,8 @@ impl Host {
             "the Claude hooks install: {installed}"
         );
         assert!(
-            claude_home.join(HOOKS_DIR).join(STATE_HOOK).is_file(),
-            "the state hook is installed under CLAUDE_CONFIG_DIR"
+            !claude_home.join(HOOKS_DIR).exists(),
+            "the launch-injected integration writes no hook under CLAUDE_CONFIG_DIR"
         );
         host
     }

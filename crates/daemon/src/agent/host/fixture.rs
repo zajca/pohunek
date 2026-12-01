@@ -229,6 +229,20 @@ const INSTALLED_AT_UNIX_SECONDS: u64 = 1_700_000_000;
 /// Key of the descriptor line [`OfficialFixtureSource`] drops.
 const VERSION_PROBE_KEY: &str = "version_probe =";
 
+/// The `[integration] handler` line the Claude package ships.
+const CLAUDE_SHIPPED_HANDLER: &str = "handler = \"claude-launch-hook-v1\"";
+
+/// The `[integration] handler` line the in-crate daemon tests drive installs
+/// with for Claude.
+///
+/// The launch delivery writes nothing under a config home, so the many
+/// daemon-run scenarios that install hooks and then inspect or remove them
+/// have no subject under it. Those scenarios keep testing the v1 delivery,
+/// which stays registered for pinned package versions, while the launch
+/// delivery has its own session scenarios in `session/tests/claude_launch_hook.rs`
+/// and its real-agent rows in the `claude-package` CI job.
+const CLAUDE_FIXTURE_HANDLER: &str = "handler = \"claude-hook-v1\"";
+
 /// The official Codex, Claude and Hermes packages as a catalog-authorized
 /// source.
 ///
@@ -273,6 +287,36 @@ fn probeless_descriptor(official: &OfficialPackage) -> String {
     kept.join("\n")
 }
 
+/// The `[integration] handler` line of `descriptor` swapped to the handler
+/// the in-crate daemon tests can drive installs with, for the runtimes whose
+/// shipped delivery is launch injection.
+///
+/// # Panics
+///
+/// Panics unless the swapped runtime's descriptor declares the shipped
+/// handler line exactly once, which would be a defect of the fixture or of
+/// the package.
+fn fixture_handler(descriptor: &str, runtime: &str) -> String {
+    if runtime != "claude" {
+        return descriptor.to_owned();
+    }
+    let mut lines: Vec<&str> = descriptor.lines().collect();
+    let shipped = lines
+        .iter()
+        .filter(|line| line.trim_start() == CLAUDE_SHIPPED_HANDLER)
+        .count();
+    assert_eq!(
+        shipped, 1,
+        "the {runtime} package declares the shipped launch handler line exactly once"
+    );
+    for line in &mut lines {
+        if line.trim_start() == CLAUDE_SHIPPED_HANDLER {
+            *line = CLAUDE_FIXTURE_HANDLER;
+        }
+    }
+    lines.join("\n")
+}
+
 /// The archive entries of `official`, with its version probe dropped unless
 /// the fixture keeps it ([`OfficialPackage::keeps_probe`]).
 ///
@@ -287,6 +331,7 @@ fn official_entries(official: &OfficialPackage) -> Vec<package::ArchiveEntry> {
     } else {
         probeless_descriptor(official)
     };
+    let descriptor = fixture_handler(&descriptor, official.runtime);
     let mut entries = setup_stand_ins(&descriptor);
     entries.insert(
         0,

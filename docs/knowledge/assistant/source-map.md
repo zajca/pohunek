@@ -609,6 +609,7 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/integration/handler.rs`
 - `crates/daemon/src/integration/homes.rs`
 - `crates/daemon/src/integration/provider_handlers.rs`
+- `crates/daemon/src/integration/claude_launch.rs` — `claude-launch-hook-v1`: the per-launch Claude hook document passed with `--settings`, the `--settings` conflict refusal, and the legacy-registration and `disableAllHooks` inspection behind `legacy_hooks_installed` and `claude_hooks_disabled`.
 - `crates/daemon/src/integration/reporter.rs`
 - `crates/daemon/src/integration/uninstall.rs`
 - `crates/daemon/src/integration/assets/codex/pohunek-agent-state.sh`

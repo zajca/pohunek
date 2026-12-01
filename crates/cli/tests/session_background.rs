@@ -74,13 +74,23 @@ fn forget_stored_background(root: &Path, id: &str) {
 /// Event name of the marker a collector appends when its stream ends.
 const STREAM_ENDED: &str = "stream_ended";
 
-/// The fake agent. It runs the installed state hook as its direct child for
+/// The fake agent. It runs the state hook the launch placed beside the
+/// document it passed with `--settings` (else the installed one under
+/// `FAKE_AGENT_HOOKS`) as its direct child for
 /// each `hook:<action>:<fixture>` line, feeding it the named fixture file, and
 /// exits on `quit`. The hook's `$PPID` is therefore this agent. The answer to
 /// the package's version probe precedes it.
 const FAKE_AGENT: &str = r#"set -u
 : "${FAKE_AGENT_DIR:?}" "${FAKE_AGENT_HOOKS:?}"
 umask 077
+state_hook="$FAKE_AGENT_HOOKS/pohunek-agent-state.sh"
+previous=''
+for argument do
+    if [ "$previous" = --settings ]; then
+        state_hook="${argument%/*}/launch-input.claude-state.sh"
+    fi
+    previous=$argument
+done
 hook_input="$FAKE_AGENT_DIR/hook-input.json"
 while IFS= read -r line; do
     case "$line" in
@@ -89,7 +99,7 @@ while IFS= read -r line; do
             action="${rest%%:*}"
             fixture="${rest#*:}"
             cp "$FAKE_AGENT_DIR/$fixture.json" "$hook_input" || exit 1
-            "$FAKE_AGENT_HOOKS/pohunek-agent-state.sh" "$action" <"$hook_input"
+            "$state_hook" "$action" <"$hook_input"
             printf 'fake-agent hooked %s\n' "$action"
             ;;
         quit)
@@ -137,8 +147,9 @@ async fn start_serving_claude(durable: bool) -> Harness {
 }
 
 /// Writes the fake agent, its interpreter copy and its fixtures under the
-/// hermetic root, installs the Claude state hook into the profile's config
-/// home, and starts a session of the profile that has reported its identity.
+/// hermetic root, runs the Claude integration install for the profile (which
+/// writes no hook: every launch injects them), and starts a session of the
+/// profile that has reported its identity.
 async fn start_agent_session(harness: &Harness) -> (String, PathBuf) {
     let agent_dir = harness.env.root().join("fake-agent");
     let config_dir = harness.env.root().join("claude-config");
@@ -197,8 +208,8 @@ async fn start_agent_session(harness: &Harness) -> (String, PathBuf) {
         .await;
     assert_eq!(code, 0, "{installed}");
     assert!(
-        hooks_dir.join("pohunek-agent-state.sh").is_file(),
-        "the Claude state hook is installed beside the profile's config home"
+        !hooks_dir.exists(),
+        "the launch-injected integration writes no hook into the profile's config home"
     );
 
     let agent_dir_text = agent_dir.display().to_string();

@@ -59,6 +59,7 @@ use super::{
 };
 use crate::events::{EventOrigin, ProducedEvent};
 
+mod claude_launch_hook;
 mod cline_hook;
 mod codex_no_daemon;
 mod conflict_cleanup;

@@ -478,6 +478,7 @@ const IDENTITY_SUBAGENT_V1: HookSchema = HookSchema {
         "claude-hook-v1",
         "muse-hook-v1",
         "cline-hook-v1",
+        "claude-launch-hook-v1",
     ],
     identity_providers: HOOKED_PROVIDERS,
     subagent_providers: SUBAGENT_PROVIDERS,

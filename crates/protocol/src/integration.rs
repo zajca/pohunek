@@ -639,6 +639,9 @@ pub enum IntegrationFindingCode {
     ProviderConfigInvalid,
     /// Codex hooks are not enabled in `config.toml`.
     CodexHooksFeatureDisabled,
+    /// The user's Claude settings disable all hooks (`disableAllHooks`), so
+    /// neither the injected hooks nor any other hook reports to the daemon.
+    ClaudeHooksDisabled,
     /// A Codex managed trust record is missing, modified, or stale.
     CodexTrustDrift,
     /// Informational: the first `python3` on the daemon's `PATH` and where it is.
@@ -665,6 +668,11 @@ pub enum IntegrationFindingCode {
     QuarantineScanIncomplete,
     /// Drift that no more specific finding describes.
     InstallDrift,
+    /// Hooks an earlier delivery installed are still registered in the
+    /// runtime's config home, so the daemon does not inject hooks at launch.
+    /// Not a failure: the installed hooks are used instead until they are
+    /// uninstalled.
+    LegacyHooksInstalled,
     /// A value a newer daemon sent that this build does not know. Only the
     /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
     /// rejects the value and the daemon never holds or emits one.
@@ -689,6 +697,9 @@ pub enum IntegrationFindingSeverity {
     Info,
     /// The integration cannot work until the finding is remediated.
     Error,
+    /// A setup step would change what the integration does; it is never a
+    /// failure and never changes `ok`.
+    Warning,
     /// A value a newer daemon sent that this build does not know. Only the
     /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
     /// rejects the value and the daemon never holds or emits one.

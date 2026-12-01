@@ -99,7 +99,7 @@ const GOLDEN_MANIFEST_NAME: &str = "claude";
 const PACKAGE_ID: &str = "pohunek.runtime.claude";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "2.3.1";
+const PACKAGE_VERSION: &str = "2.4.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -694,7 +694,8 @@ fn the_descriptor_declares_the_verified_claude_launch_contract() {
 
     assert_eq!(
         definition.integration_handler().map(HandlerId::as_str),
-        Some("claude-hook-v1")
+        Some("claude-launch-hook-v1"),
+        "the hooks are injected per launch, never installed into the config home"
     );
     assert_eq!(
         definition.hook_schema().map(|schema| schema.id),
@@ -716,7 +717,9 @@ fn the_descriptor_declares_the_verified_claude_launch_contract() {
 
 /// The package keeps every fact the built-in Claude descriptor of release
 /// v0.34.2 carries; only the manifest source, the version probe, the transcript
-/// tree and the input readiness, which that descriptor does not declare, differ.
+/// tree and the input readiness, which that descriptor does not declare, differ,
+/// and the integration handler, which delivers the same hooks per launch
+/// instead of installing them.
 #[test]
 fn the_package_descriptor_preserves_every_builtin_claude_fact() {
     let package = installed_definition();
@@ -737,7 +740,15 @@ fn the_package_descriptor_preserves_every_builtin_claude_fact() {
         package.native_reference_strategy(),
         golden.native_reference_strategy()
     );
-    assert_eq!(package.integration_handler(), golden.integration_handler());
+    assert_eq!(
+        golden.integration_handler().map(HandlerId::as_str),
+        Some("claude-hook-v1")
+    );
+    assert_eq!(
+        package.integration_handler().map(HandlerId::as_str),
+        Some("claude-launch-hook-v1"),
+        "the package delivers the same hooks by launch injection"
+    );
     assert_eq!(package.hook_schema(), golden.hook_schema());
     assert_eq!(package.config_home(), golden.config_home());
     assert!(
@@ -760,6 +771,10 @@ fn the_package_descriptor_preserves_every_builtin_claude_fact() {
 /// the golden's because the package manifest carries the #613 rules (see
 /// [`the_package_manifest_file_is_the_golden_manifest_with_the_613_rules`]).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each by-design difference is removed and asserted in one place before the one table comparison"
+)]
 fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     let strip = |mut table: toml::Table, version: &str| {
         assert_eq!(
@@ -824,10 +839,26 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     assert_eq!(agent_skill["dir"].as_str(), Some("skills"));
     assert_eq!(
         package["requires"].as_array().map(Vec::len),
-        Some(6),
-        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness and setup features"
+        Some(7),
+        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness, setup and launch-hook features"
     );
     package.remove("requires");
+    // The package delivers the built-in's hooks per launch instead of
+    // installing them; the rest of `[integration]` stays the built-in's.
+    let integration = package
+        .get_mut("integration")
+        .and_then(toml::Value::as_table_mut)
+        .expect("an [integration] table");
+    assert_eq!(
+        integration
+            .insert(
+                "handler".to_owned(),
+                toml::Value::String("claude-hook-v1".to_owned())
+            )
+            .as_ref()
+            .and_then(toml::Value::as_str),
+        Some("claude-launch-hook-v1")
+    );
     // The account setup entry exists only in the package.
     let setup = package.remove("setup").expect("a [setup] table");
     assert_eq!(
@@ -1956,10 +1987,12 @@ impl Fixture {
         );
     }
 
-    /// Installs the hook integration into the fixture's Claude home through the
-    /// profile selector, the way an owner installs it: the daemon resolves the
-    /// home exactly as a launch does, so the real home is never touched.
+    /// Runs the owner's `integration install` against the fixture's Claude
+    /// home through the profile selector, the way an owner would after an
+    /// upgrade: the package injects its hooks per launch, so the install
+    /// succeeds and leaves the home byte-identical, with no `hooks/` directory.
     async fn install_integration(&self) {
+        let before = tree_bytes(&self.claude_home);
         let (code, installed) = self
             .harness
             .json(&[
@@ -1978,33 +2011,52 @@ impl Fixture {
                 .is_none_or(Vec::is_empty),
             "{installed}"
         );
-        let settings =
-            fs::read_to_string(self.claude_home.join("settings.json")).expect("settings.json");
-        assert!(
-            settings.contains("SessionStart") && settings.contains("SubagentStart"),
-            "pohunek registered its hooks in the fixture home: {settings}"
+        assert_eq!(
+            tree_bytes(&self.claude_home),
+            before,
+            "the launch-injected integration writes nothing into the Claude home: {installed}"
         );
+        assert!(!self.claude_home.join("hooks").exists(), "{installed}");
     }
 
-    /// Removes every `event` hook from the fixture's Claude settings, so Claude
-    /// reports that event to no hook.
+    /// Makes `PROFILE` launch Claude through a wrapper that drops every `event`
+    /// hook from the hook document the launch injects, so Claude reports that
+    /// event to no hook.
+    ///
+    /// The wrapper writes the reduced copy into the harness root and passes it
+    /// in place of the injected path; the session's own launch-input file is
+    /// never changed.
     fn remove_hooks(&self, event: &str) {
-        let path = self.claude_home.join("settings.json");
-        let mut settings: Value =
-            serde_json::from_slice(&fs::read(&path).expect("read settings.json"))
-                .expect("settings.json is JSON");
-        let removed = settings["hooks"]
-            .as_object_mut()
-            .and_then(|hooks| hooks.remove(event));
-        assert!(
-            removed.is_some(),
-            "the integration registered {event}: {settings}"
-        );
-        fs::write(
-            &path,
-            serde_json::to_vec_pretty(&settings).expect("settings JSON"),
+        let claude = find_on_path("claude").expect("a real `claude` on PATH");
+        let root = self.harness.env.root();
+        let reduced = root.join(format!("hooks-without-{event}.json"));
+        let wrapper = root.join(format!("claude-without-{event}"));
+        write_executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 previous=''\n\
+                 for argument do\n\
+                 \x20 shift\n\
+                 \x20 if [ \"$previous\" = --settings ]; then\n\
+                 \x20   python3 -I -c 'import json, sys\n\
+                 document = json.load(open(sys.argv[1]))\n\
+                 del document[\"hooks\"][sys.argv[3]]\n\
+                 json.dump(document, open(sys.argv[2], \"w\"))' \"$argument\" '{reduced}' '{event}'\n\
+                 \x20   set -- \"$@\" '{reduced}'\n\
+                 \x20 else\n\
+                 \x20   set -- \"$@\" \"$argument\"\n\
+                 \x20 fi\n\
+                 \x20 previous=\"$argument\"\n\
+                 done\n\
+                 exec '{claude}' \"$@\"\n",
+                reduced = path_str(&reduced),
+                claude = path_str(&claude),
+            ),
         )
-        .expect("write settings.json");
+        .expect("write the hook-dropping wrapper");
+        self.write_profile(PROFILE, Some(&wrapper));
     }
 
     /// Lets Claude run `Bash` without an approval prompt, by adding the tool to
@@ -2372,7 +2424,8 @@ impl Fixture {
             .collect()
     }
 
-    /// Adds a second `SubagentStop` hook to the fixture's Claude settings that
+    /// Adds a user `SubagentStop` hook to the fixture's Claude settings, beside
+    /// the injected one, that
     /// blocks each invocation until [`StopHold::release`]; Claude keeps the
     /// stopping agent running in its task registry until its hooks return.
     fn hold_subagent_stops(&self) -> StopHold {
@@ -2400,16 +2453,14 @@ impl Fixture {
         let mut settings: Value =
             serde_json::from_slice(&fs::read(&path).expect("read settings.json"))
                 .expect("settings.json is JSON");
-        settings["hooks"]["SubagentStop"]
-            .as_array_mut()
-            .expect("the integration registered SubagentStop")
-            .push(serde_json::json!({
-                "hooks": [{
-                    "type": "command",
-                    "command": path_str(&script),
-                    "timeout": HELD_HOOK_TIMEOUT_SECS,
-                }],
-            }));
+        // A user hook beside the injected one: Claude merges both.
+        settings["hooks"]["SubagentStop"] = serde_json::json!([{
+            "hooks": [{
+                "type": "command",
+                "command": path_str(&script),
+                "timeout": HELD_HOOK_TIMEOUT_SECS,
+            }],
+        }]);
         fs::write(
             &path,
             serde_json::to_vec_pretty(&settings).expect("settings JSON"),
@@ -2771,6 +2822,30 @@ async fn assert_screen_alone_reads(
         Some(expected),
         "the package manifest on the live screen alone: {rows:#?}"
     );
+}
+
+/// Every directory and file below `root`, relative to it, with the bytes of
+/// each file; a directory maps to `None`.
+fn tree_bytes(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut tree = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).expect("read a directory of the tree") {
+            let path = entry.expect("a directory entry").path();
+            let relative = path
+                .strip_prefix(root)
+                .expect("an entry below the root")
+                .to_path_buf();
+            let kind = fs::symlink_metadata(&path).expect("entry metadata");
+            if kind.is_dir() {
+                tree.insert(relative, None);
+                pending.push(path);
+            } else {
+                tree.insert(relative, Some(fs::read(&path).expect("read a file")));
+            }
+        }
+    }
+    tree
 }
 
 /// The command line of `pid`, read from `/proc`.
@@ -3460,6 +3535,117 @@ async fn a_real_claude_session_start_hook_reports_the_native_reference() {
     fixture.finish().await;
 }
 
+/// The hooks the launch injects through `--settings` run beside the user's own
+/// hooks in the Claude home's `settings.json`: in an interactive session in a
+/// trusted folder, the user's `UserPromptSubmit` and `Stop` hooks and the
+/// injected ones each run once per event, and the launch leaves the home's
+/// `settings.json` byte-identical (issue #2553, rows C2 and C3).
+///
+/// The injected document lives in the session's private state directory, not in
+/// the config home, and registers nothing but hooks.
+#[tokio::test]
+#[ignore = "needs a real `claude` on PATH; run with POHUNEK_CLAUDE_E2E=1 and --ignored"]
+async fn a_real_claude_runs_the_user_hooks_beside_the_injected_ones() {
+    require_real_claude();
+    let fixture = Fixture::start(Seed::Trusted).await;
+    let log = fixture.harness.env.root().join("user-hooks.log");
+    fixture.add_user_hook(
+        "UserPromptSubmit",
+        "user-prompt",
+        &format!("cat >/dev/null\necho prompt >>'{}'", path_str(&log)),
+    );
+    fixture.add_user_hook(
+        "Stop",
+        "user-stop",
+        &format!("cat >/dev/null\necho stop >>'{}'", path_str(&log)),
+    );
+    let settings_path = fixture.claude_home.join("settings.json");
+    let settings_before = fs::read(&settings_path).expect("read settings.json");
+
+    let id = fixture.new_session_id("merge").await;
+    fixture.wait_activity(&id, "idle").await;
+    let argv = session_argv(&fixture, &id).await;
+    let flag = argv
+        .iter()
+        .position(|argument| argument == "--settings")
+        .unwrap_or_else(|| panic!("the launch injects --settings: {argv:?}"));
+    assert_eq!(
+        argv.iter()
+            .filter(|argument| argument.starts_with("--settings"))
+            .count(),
+        1,
+        "{argv:?}"
+    );
+    let injected = PathBuf::from(&argv[flag + 1]);
+    assert_eq!(
+        injected.file_name().and_then(|name| name.to_str()),
+        Some("launch-input.claude-hooks.json"),
+        "{argv:?}"
+    );
+    assert!(
+        !injected.starts_with(&fixture.claude_home),
+        "the hook document is not in the config home: {}",
+        injected.display()
+    );
+    let mode = fs::metadata(&injected)
+        .expect("the injected document")
+        .permissions();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+        0o600
+    );
+    let document: Value =
+        serde_json::from_slice(&fs::read(&injected).expect("read the injected document"))
+            .expect("the injected document is JSON");
+    let keys: Vec<&String> = document
+        .as_object()
+        .expect("a settings object")
+        .keys()
+        .collect();
+    assert_eq!(keys, ["hooks"], "{document}");
+
+    fixture.input(&id, PROMPT).await;
+    fixture
+        .wait_screen_line(&id, messages_stub::SECOND_CHUNK)
+        .await;
+    wait_until("both user hooks ran", || async {
+        let recorded = fs::read_to_string(&log).unwrap_or_default();
+        recorded.contains("stop").then_some(())
+    })
+    .await;
+    wait_until("the injected Stop hook's snapshot", || async {
+        (!fixture.snapshots(&id).is_empty()).then_some(())
+    })
+    .await;
+    fixture.wait_activity(&id, "idle").await;
+    fixture.wait_reported_conversation(&id).await;
+
+    assert_eq!(
+        fs::read_to_string(&log).expect("the user hook log"),
+        "prompt\nstop\n",
+        "each user hook ran once"
+    );
+    assert_eq!(
+        fixture.prompt_reports(&id),
+        1,
+        "the injected UserPromptSubmit hook reported once"
+    );
+    assert_eq!(
+        fixture.snapshots(&id).len(),
+        1,
+        "the injected Stop hook reported once"
+    );
+    assert_eq!(
+        fs::read(&settings_path).expect("read settings.json"),
+        settings_before,
+        "the launch leaves the user's settings.json byte-identical"
+    );
+    assert!(!fixture.claude_home.join("hooks").exists());
+
+    fixture.stop(&id).await;
+    fixture.finish().await;
+}
+
 /// The arguments of the Claude process behind session `id`.
 async fn session_argv(fixture: &Fixture, id: &str) -> Vec<String> {
     let pid = fixture.inspect(id).await["pid"]
@@ -3845,7 +4031,8 @@ fn prompts(inputs: &[Value]) -> Vec<String> {
 ///   shows Claude injects hook output into the context and the managed hook's
 ///   own empty output adds none;
 /// - a second hook runs a nested `claude -p` that inherits the session's
-///   environment: its hook fires with the nested process and is refused;
+///   environment but not the launch's `--settings`: only the user's hook
+///   fires in it, and no report reaches the worker;
 /// - a Task subagent does not fire the hook for its own prompt, while the
 ///   notification Claude starts a turn with when the subagent finishes does,
 ///   and the worker accepts that report from the launch process.
@@ -3862,12 +4049,6 @@ async fn a_real_claude_prompt_submit_hook_reports_once_per_prompt_from_the_launc
     require_real_claude();
     let fixture = Fixture::start(Seed::Trusted).await;
     fixture.install_integration().await;
-    let settings =
-        fs::read_to_string(fixture.claude_home.join("settings.json")).expect("settings.json");
-    assert!(
-        settings.contains("UserPromptSubmit") && settings.contains("prompt-submit"),
-        "the integration registered the prompt-submit hook: {settings}"
-    );
     let root = fixture.harness.env.root().to_path_buf();
     let recorded = fixture.record_hook_inputs("UserPromptSubmit");
     let flags = root.join("flags");
@@ -3955,7 +4136,9 @@ async fn a_real_claude_prompt_submit_hook_reports_once_per_prompt_from_the_launc
     fs::remove_file(flags.join("canary")).expect("stop printing");
     assert_eq!(fixture.prompt_reports(&id), 2);
 
-    // A nested `claude -p` fires with its own process and is refused.
+    // A nested `claude -p` inherits the session's environment but not the
+    // launch's `--settings`, so only the user's own hook fires in it and no
+    // report reaches the worker.
     fs::write(flags.join("nested"), b"").expect("run a nested Claude");
     let before = recorded_inputs(&recorded, "UserPromptSubmit").len();
     fixture.input(&id, FOLLOW_UP_PROMPTS[1]).await;
@@ -3969,8 +4152,8 @@ async fn a_real_claude_prompt_submit_hook_reports_once_per_prompt_from_the_launc
     assert_eq!(nested.len(), before + 2, "the outer and the nested prompt");
     assert_eq!(
         fixture.rejections(&id, "prompt_reporter_not_launch"),
-        1,
-        "the nested process's report named another process than the launch process"
+        0,
+        "the nested process runs no injected hook, so nothing reaches the worker to refuse"
     );
     assert_eq!(fixture.prompt_reports(&id), 3, "only the launch process's");
 
@@ -4670,44 +4853,89 @@ async fn the_signed_catalog_install_serves_claude_with_official_provenance() {
 /// byte.
 const REPORTER_GOLDEN_DIR: &str = "crates/daemon/src/integration/reporter_golden";
 
-/// File names of the Claude reporter scripts in the hook directory.
-const REPORTER_SCRIPTS: [&str; 2] = ["pohunek-agent-state.sh", "pohunek-agent-notify.sh"];
+/// The recorded Claude reporter scripts and the launch-input file each is
+/// placed as.
+const REPORTER_SCRIPTS: [(&str, &str); 2] = [
+    ("pohunek-agent-state.sh", "launch-input.claude-state.sh"),
+    ("pohunek-agent-notify.sh", "launch-input.claude-notify.sh"),
+];
 
 /// The Claude handler renders its reporter scripts from the core-owned
-/// template: `integration install --agent claude` writes the recorded scripts
-/// byte for byte, and status and doctor report them as the current assets.
+/// template: a launch places the recorded scripts byte for byte beside the
+/// hook document it passes with `--settings`, and status and doctor report the
+/// launch-injected integration as current with no asset to install.
 #[tokio::test]
-async fn the_claude_integration_installs_the_recorded_reporter_scripts() {
-    let key = test_key();
-    let anchor = HostTrustAnchor::new(vec![root_of(&key, WINDOW_START, WINDOW_END)], Vec::new())
-        .expect("the test trust anchor");
-    let harness = Harness::start_with_trust(CatalogTrust::Loaded(anchor)).await;
-    install_package(&harness, &key).await;
-    let claude_home = harness.env.home().join(".claude");
-    fs::create_dir_all(&claude_home).expect("create the Claude home");
+async fn the_claude_launch_places_the_recorded_reporter_scripts() {
+    let fixture = Fixture::start(Seed::Trusted).await;
+    let root = fixture.harness.env.root().to_path_buf();
+    let argv_log = root.join("recording-claude.argv");
+    let program = root.join("recording").join("claude");
+    fs::create_dir_all(root.join("recording")).expect("create the recording directory");
+    write_executable(
+        &program,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '{}'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > '{}'\nexec sleep 600\n",
+            banner_of(&locked_release()).trim_end(),
+            path_str(&argv_log)
+        ),
+    )
+    .expect("write the recording claude");
+    fixture.write_profile(PROFILE, Some(&program));
 
-    let (code, installed) = harness
-        .json(&["integration", "install", "--agent", "claude"])
-        .await;
-    assert_eq!(code, 0, "{installed}");
-    for script in REPORTER_SCRIPTS {
+    let id = fixture.new_session_id("golden").await;
+    let argv = wait_until("the launch to record its arguments", || async {
+        let argv: Vec<String> = fs::read_to_string(&argv_log)
+            .ok()?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        argv.iter()
+            .any(|argument| argument == "--settings")
+            .then_some(argv)
+    })
+    .await;
+    let flag = argv
+        .iter()
+        .position(|argument| argument == "--settings")
+        .expect("the launch passes --settings");
+    let private = Path::new(&argv[flag + 1])
+        .parent()
+        .expect("the hook document has a directory")
+        .to_path_buf();
+    for (script, placed) in REPORTER_SCRIPTS {
         let golden = workspace_root()
             .join(REPORTER_GOLDEN_DIR)
             .join(format!("claude-{script}"));
         assert_eq!(
-            fs::read(claude_home.join("hooks").join(script)).expect("read the installed script"),
+            fs::read(private.join(placed)).expect("read the placed script"),
             fs::read(&golden).expect("read the recorded script"),
-            "{script} differs from {}",
+            "{placed} differs from {}",
             golden.display()
         );
     }
+    fixture.stop(&id).await;
+    let harness = &fixture.harness;
     let (code, status) = harness
-        .json(&["integration", "status", "--agent", "claude"])
+        .json(&[
+            "integration",
+            "status",
+            "--agent",
+            "claude",
+            "--profile",
+            PROFILE,
+        ])
         .await;
     assert_eq!(code, 0, "{status}");
     assert_eq!(status["ok"]["agents"][0]["state"], "current", "{status}");
     let (code, doctor) = harness
-        .json(&["integration", "doctor", "--agent", "claude"])
+        .json(&[
+            "integration",
+            "doctor",
+            "--agent",
+            "claude",
+            "--profile",
+            PROFILE,
+        ])
         .await;
     assert_eq!(code, 0, "{doctor}");
     let diagnosis = &doctor["ok"]["agents"][0];
@@ -4725,7 +4953,7 @@ async fn the_claude_integration_installs_the_recorded_reporter_scripts() {
         "only informational findings: {doctor}"
     );
 
-    harness.stop().await;
+    fixture.finish().await;
 }
 
 /// Writes an executable `claude` into a directory of its own below `root` that
@@ -5105,18 +5333,13 @@ async fn claude_hooks_stay_removable_without_the_official_package() {
     let claude_home = host.claude_home();
     fs::create_dir_all(&claude_home).expect("create the Claude home");
     install_package(&host.harness, &host.key).await;
-    let (code, installed) = host
-        .harness
-        .json(&["integration", "install", "--agent", "claude"])
-        .await;
-    assert_eq!(code, 0, "{installed}");
-    assert!(
-        claude_home
-            .join("hooks")
-            .join("pohunek-agent-state.sh")
-            .is_file(),
-        "{installed}"
-    );
+    // The package injects its hooks per launch, so the hooks an earlier
+    // release installed are seeded through the v1 installer it used.
+    pohunek_daemon::integration::install_claude(&claude_home).expect("seed the v1 install");
+    assert!(claude_home
+        .join("hooks")
+        .join("pohunek-agent-state.sh")
+        .is_file());
     let (code, removed) = host
         .harness
         .json(&["plugin", "uninstall", PACKAGE_ID, "--yes"])
@@ -5225,20 +5448,15 @@ async fn claude_profile_hooks_stay_removable_without_the_official_package() {
         host.harness
             .profile(name, &claude_profile(home, Some(&digest)));
     }
-    let (code, installed) = host
-        .harness
-        .json(&[
-            "integration",
-            "install",
-            "--agent",
-            "claude",
-            "--all-profiles",
-        ])
-        .await;
-    assert_eq!(code, 0, "{installed}");
     let all_homes: Vec<&Path> = std::iter::once(own_home.as_path())
         .chain(homes.iter().map(|(_name, home)| home.as_path()))
         .collect();
+    // The package injects its hooks per launch, so the hooks an earlier
+    // release installed are seeded through the v1 installer it used.
+    for home in &all_homes {
+        pohunek_daemon::integration::install_claude(home).expect("seed the v1 install");
+    }
+    let installed = Value::String("seeded through the v1 installer".to_owned());
     assert_hooks(&all_homes, true, &installed);
     // The profiles as a release with the built-in Claude wrote them: no pin.
     for (name, home) in &homes {
@@ -5333,9 +5551,13 @@ async fn an_unresolvable_claude_profile_is_reached_by_all_profiles_while_the_pac
         .profile("work", &claude_profile(&profile_home, Some(&digest)));
     let all_profiles =
         |action: &'static str| ["integration", action, "--agent", "claude", "--all-profiles"];
-    let (code, installed) = host.harness.json(&all_profiles("install")).await;
-    assert_eq!(code, 0, "{installed}");
     let homes = [own_home.as_path(), profile_home.as_path()];
+    // The package injects its hooks per launch, so the hooks an earlier
+    // release installed are seeded through the v1 installer it used.
+    for home in homes {
+        pohunek_daemon::integration::install_claude(home).expect("seed the v1 install");
+    }
+    let installed = Value::String("seeded through the v1 installer".to_owned());
     assert_hooks(&homes, true, &installed);
     host.harness
         .profile("work", &claude_profile(&profile_home, None));
@@ -5392,6 +5614,9 @@ async fn a_home_shared_with_an_unresolvable_profile_is_addressed_through_the_res
     // resolve while the package serves `claude`.
     host.harness
         .profile("work-old", &claude_profile(&shared_home, None));
+    // Hooks an earlier release installed give the doctor a finding whose
+    // recovery command names the profile.
+    pohunek_daemon::integration::install_claude(&shared_home).expect("seed the v1 install");
 
     for action in ["status", "doctor"] {
         let (code, report) = host
@@ -5435,11 +5660,8 @@ async fn a_malformed_claude_profile_is_refused_without_the_official_package() {
     fs::create_dir_all(&own_home).expect("create the Claude home");
     fs::create_dir_all(&profile_home).expect("create the profile's Claude home");
     install_package(&host.harness, &host.key).await;
-    let (code, installed) = host
-        .harness
-        .json(&["integration", "install", "--agent", "claude"])
-        .await;
-    assert_eq!(code, 0, "{installed}");
+    // The hooks an earlier release installed, through the v1 installer it used.
+    pohunek_daemon::integration::install_claude(&own_home).expect("seed the v1 install");
     let (code, removed) = host
         .harness
         .json(&["plugin", "uninstall", PACKAGE_ID, "--yes"])
@@ -5491,12 +5713,12 @@ struct HandlerRuntime {
     default: &'static str,
 }
 
-/// A runtime that names the Claude handler and the config home `claude`
-/// declares; its id orders before `claude`.
+/// A runtime that names the handler of the official Claude package and the
+/// config home `claude` declares; its id orders before `claude`.
 const SHARED_CLAUDE_HOME: HandlerRuntime = HandlerRuntime {
     package: "acme.runtime.aclaude",
     runtime: "aclaude",
-    handler: "claude-hook-v1",
+    handler: "claude-launch-hook-v1",
     env: "CLAUDE_CONFIG_DIR",
     default: ".claude",
 };
@@ -5514,12 +5736,18 @@ const OWN_CODEX_HOME: HandlerRuntime = HandlerRuntime {
 
 /// Installs the package of `spec`, trusted by its digest.
 async fn install_handler_runtime(harness: &Harness, spec: &HandlerRuntime) {
+    // A handler newer than the descriptor schema is gated by its feature.
+    let requires = if spec.handler == "claude-launch-hook-v1" {
+        "requires = [\"integration-claude-launch-hook-v1\"]\n"
+    } else {
+        ""
+    };
     let document = format!(
         r#"schema = 1
 id = "{package}"
 version = "1.0.0"
 runtime_api = 1
-
+{requires}
 [runtime]
 id = "{runtime}"
 name = "Third-party runtime"
@@ -5699,10 +5927,10 @@ async fn a_config_home_two_runtimes_reach_through_the_claude_handler_has_no_owne
         installed["ok"]["installed"][0]["agent"], "claude",
         "{installed}"
     );
-    assert!(claude_home
-        .join("hooks")
-        .join("pohunek-agent-state.sh")
-        .is_file());
+    assert!(
+        !claude_home.join("hooks").exists(),
+        "the launch-injected integration installs no asset: {installed}"
+    );
 
     host.stop().await;
 }

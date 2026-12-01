@@ -274,6 +274,19 @@ pub(crate) fn is_ambiguous_owner(finding: &IntegrationFinding) -> bool {
         && super::is_ambiguous_owner_warning(&finding.summary)
 }
 
+fn warning_finding(
+    code: IntegrationFindingCode,
+    summary: impl Into<String>,
+    remediation: impl Into<String>,
+) -> IntegrationFinding {
+    IntegrationFinding {
+        code,
+        severity: IntegrationFindingSeverity::Warning,
+        summary: summary.into(),
+        remediation: Some(remediation.into()),
+    }
+}
+
 /// Maps one status warning to its cause and remediation.
 pub(super) fn classify_warning(
     warning: &str,
@@ -282,6 +295,9 @@ pub(super) fn classify_warning(
 ) -> IntegrationFinding {
     let install =
         format!("run `pohunek integration install --agent {agent_label}` on the daemon host");
+    let uninstall = format!(
+        "run `pohunek integration uninstall --agent {agent_label}` on the daemon host to switch to launch injection, once no session or host profile still uses a Claude package version that installs its hooks (`claude-hook-v1`), whose sessions report only through them"
+    );
     let repair = format!(
         "inspect and repair the file or directory the finding names by hand (owner, mode, type, contents), then {install}"
     );
@@ -290,6 +306,33 @@ pub(super) fn classify_warning(
     } else {
         install.clone()
     };
+    if warning.starts_with(super::claude_launch::LEGACY_HOOKS_WARNING_PREFIX) {
+        // The installed hooks are used instead, so a still-registered earlier
+        // delivery is a choice to undo, not a failure.
+        return warning_finding(
+            IntegrationFindingCode::LegacyHooksInstalled,
+            warning,
+            uninstall,
+        );
+    }
+    if warning.starts_with(super::claude_launch::UNINSPECTED_WARNING_PREFIX) {
+        // The launch still injects, so the file is a repair, never an install.
+        return warning_finding(
+            IntegrationFindingCode::ProviderConfigInvalid,
+            warning,
+            "inspect and repair the agent's settings.json by hand (owner, mode, type, contents), then re-run the doctor",
+        );
+    }
+    if warning.starts_with(super::claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {
+        // The user's own switch, which the daemon never overrides: nothing
+        // reports while it is set, but it is the user's choice to undo, so it
+        // never fails the doctor.
+        return warning_finding(
+            IntegrationFindingCode::ClaudeHooksDisabled,
+            warning,
+            "remove the user's `disableAllHooks` from the agent's settings.json, then re-run the doctor",
+        );
+    }
     let (code, remediation) = if super::is_ambiguous_owner_warning(warning) {
         (
             IntegrationFindingCode::ConfigRootInvalid,
@@ -379,8 +422,27 @@ pub(super) fn diagnose_as(
     label: &str,
     runtime: &[IntegrationFinding],
 ) -> IntegrationAgentDoctor {
+    diagnose_as_with(status, label, runtime, false)
+}
+
+/// [`diagnose_as`] for a handler whose
+/// [`DaemonHandler::injects_hooks_at_launch`] answer is `injects`: a launch
+/// handler's delivery needs no install, so the doctor never reports the
+/// not-installed or drifted findings an install remedy would follow.
+pub(super) fn diagnose_as_with(
+    status: IntegrationAgentStatus,
+    label: &str,
+    runtime: &[IntegrationFinding],
+    injects: bool,
+) -> IntegrationAgentDoctor {
     let mut findings = Vec::new();
     if status.state == IntegrationInstallState::NotInstalled {
+        if injects {
+            // Nothing to install for a launch handler; the absence of hooks
+            // in the home is its normal state.
+            findings.extend(runtime.iter().cloned());
+            return finish_diagnosis(status, findings);
+        }
         findings.push(if status.available {
             info_finding(
                 IntegrationFindingCode::HooksNotInstalled,
@@ -412,7 +474,7 @@ pub(super) fn diagnose_as(
         for warning in &status.warnings {
             findings.push(classify_warning(warning, label, status.recovery));
         }
-        if status.state == IntegrationInstallState::Outdated && findings.is_empty() {
+        if status.state == IntegrationInstallState::Outdated && findings.is_empty() && !injects {
             findings.push(error_finding(
                 IntegrationFindingCode::InstallDrift,
                 "the installed integration does not match the installer's contract",
@@ -421,6 +483,14 @@ pub(super) fn diagnose_as(
         }
         findings.extend(runtime.iter().cloned());
     }
+    finish_diagnosis(status, findings)
+}
+
+/// Assembles the diagnosis from `status` and its classified `findings`.
+fn finish_diagnosis(
+    status: IntegrationAgentStatus,
+    findings: Vec<IntegrationFinding>,
+) -> IntegrationAgentDoctor {
     let ok = findings
         .iter()
         .all(|finding| finding.severity != IntegrationFindingSeverity::Error);
@@ -749,11 +819,12 @@ fn diagnose_target(target: &Target, runtime: &[IntegrationFinding]) -> Integrati
         return operation_in_progress(agent.runtime.clone());
     }
     super::commit::race_point("doctor.inspecting", agent.runtime.as_wire());
-    let mut diagnosis = diagnose_as(
-        agent.handler.inspect_provider(target.dir_ref()),
-        agent.runtime.as_wire(),
-        runtime,
-    );
+    let status = agent.handler.inspect_provider(target.dir_ref());
+    let mut diagnosis = if agent.handler.injects_hooks_at_launch() {
+        diagnose_as_with(status, agent.runtime.as_wire(), runtime, true)
+    } else {
+        diagnose_as(status, agent.runtime.as_wire(), runtime)
+    };
     retarget_diagnosis(&mut diagnosis, &agent.runtime);
     scope_diagnosis(&mut diagnosis, target);
     if let Some(dir) = config_dir {

@@ -34,6 +34,7 @@ use pohunek_platform::filesystem::{
 };
 
 mod agent_skill;
+mod claude_launch;
 mod cline;
 #[cfg(unix)]
 mod commit;
@@ -437,6 +438,16 @@ pub fn outdated_assets_warning(
         all_profiles: false,
     };
     let status = status_in(homes, params).ok()?.agents.into_iter().next()?;
+    outdated_warning_from(&status, &label, profile)
+}
+
+/// The outdated-asset warning of an install-delivery `status` of `label`
+/// under `profile`.
+fn outdated_warning_from(
+    status: &protocol::IntegrationAgentStatus,
+    label: &str,
+    profile: Option<String>,
+) -> Option<protocol::SessionWarning> {
     if !status.available || status.state != IntegrationInstallState::Outdated {
         return None;
     }
@@ -447,6 +458,93 @@ pub fn outdated_assets_warning(
             "the installed {label} hook assets do not match this daemon, so the agent's hooks may report nothing: run `pohunek integration install --agent {label}{scope}` on the daemon host"
         ),
         detail: (!status.warnings.is_empty()).then(|| status.warnings.join("; ")),
+    })
+}
+
+/// Whether package versions naming handler `a` and handler `b` may be served
+/// side by side: the same handler, or the Claude install and launch
+/// deliveries, which share their hooks' schema and never fire both.
+pub(crate) fn handlers_coexist(a: &str, b: &str) -> bool {
+    let launch = (
+        claude_launch::HANDLER_ID,
+        claude_launch::COEXISTING_HANDLER_ID,
+    );
+    a == b || (a, b) == launch || (b, a) == launch
+}
+
+/// Whether the handler that acts on `agent`'s home under `profile` injects
+/// its hooks per launch; `false` when the home does not resolve.
+pub(crate) fn injects_hooks_at_launch(
+    homes: &ConfigHomes,
+    agent: &RuntimeRef,
+    profile: Option<String>,
+) -> bool {
+    HomeSelection::from_params(profile, false)
+        .and_then(|selection| homes.existing_targets(Some(agent), &selection))
+        .is_ok_and(|targets| {
+            targets
+                .first()
+                .is_some_and(|target| target.resolved.handler.injects_hooks_at_launch())
+        })
+}
+
+/// The launch warning of `agent`'s runtime: the outdated-asset warning of a
+/// v1 handler, or the legacy-registration warning of a launch handler.
+///
+/// A launch handler must not inject while an earlier delivery's hooks are
+/// still registered, because the agent would then fire every event twice, so
+/// its warning names the uninstall that switches the runtime to launch
+/// injection instead of an install.
+///
+/// The branch follows the handler of the definition the launch's home
+/// resolves through (a profile's pinned package, else the runtime's selected
+/// one), the same one status inspects with. The inspection reads a few small
+/// files off the async runtime and is best effort: a home that cannot be
+/// resolved yields no warning and never fails the launch.
+#[must_use]
+pub fn session_hook_warning(
+    homes: &ConfigHomes,
+    agent: &RuntimeRef,
+    profile: Option<String>,
+) -> Option<protocol::SessionWarning> {
+    let label = agent.as_wire().to_owned();
+    let selection = HomeSelection::from_params(profile.clone(), false).ok()?;
+    let targets = homes.existing_targets(Some(agent), &selection).ok()?;
+    let target = targets.first()?;
+    let status = handler::inspect_target(target);
+    if !target.resolved.handler.injects_hooks_at_launch() {
+        return outdated_warning_from(&status, &label, profile);
+    }
+    let warning = status.warnings.iter().find(|warning| {
+        warning.starts_with(claude_launch::LEGACY_HOOKS_WARNING_PREFIX)
+            || warning.starts_with(claude_launch::HOOKS_DISABLED_WARNING_PREFIX)
+            || warning.starts_with(claude_launch::UNINSPECTED_WARNING_PREFIX)
+    })?;
+    if warning.starts_with(claude_launch::UNINSPECTED_WARNING_PREFIX) {
+        return Some(protocol::SessionWarning {
+            kind: protocol::SessionWarningKind::Hook,
+            message: format!(
+                "{warning}: repair the agent's settings.json by hand (owner, mode, type, contents)"
+            ),
+            detail: None,
+        });
+    }
+    if warning.starts_with(claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {
+        return Some(protocol::SessionWarning {
+            kind: protocol::SessionWarningKind::Hook,
+            message: String::from(
+                "the user's Claude settings disable all hooks (`disableAllHooks`), so the agent reports nothing: remove the key from the agent's settings.json",
+            ),
+            detail: None,
+        });
+    }
+    let scope = profile.map_or_else(String::new, |name| format!(" --profile {name}"));
+    Some(protocol::SessionWarning {
+        kind: protocol::SessionWarningKind::Hook,
+        message: format!(
+            "the installed {label} hook scripts are still registered in the agent's settings, so the launch does not inject hooks and the installed ones are used instead: run `pohunek integration uninstall --agent {label}{scope}` on the daemon host to switch to launch injection, once no session or host profile still uses a Claude package version that installs its hooks (`claude-hook-v1`), whose sessions report only through them"
+        ),
+        detail: None,
     })
 }
 
@@ -2033,6 +2131,19 @@ fn merge_claude_hooks(
     let hooks = ensure_hooks_object(settings, settings_path)?;
     remove_owned_command_hooks(hooks, &claude_state_hook_commands(hook_path));
     remove_owned_command_hooks(hooks, &claude_notify_hook_commands(notify_hook_path));
+    add_claude_hook_registrations(hooks, hook_path, notify_hook_path)
+}
+
+/// Adds the managed Claude hook registrations to `hooks`, deduped.
+///
+/// Both delivery modes share this one rendering: the install path adds it to
+/// the user's settings object, the launch path builds a fresh document from an
+/// empty one, so the registered commands never drift between the two.
+fn add_claude_hook_registrations(
+    hooks: &mut Map<String, Value>,
+    hook_path: &Path,
+    notify_hook_path: &Path,
+) -> Result<(), ProtocolError> {
     for (event, action) in CLAUDE_STATE_HOOKS {
         ensure_command_hook(hooks, event, &hook_command(hook_path, action), Some("*"))?;
     }

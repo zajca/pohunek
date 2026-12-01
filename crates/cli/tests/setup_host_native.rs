@@ -1605,12 +1605,15 @@ async fn first_run_sets_up_claude_and_codex(host: &FreshHost) {
         version_dir.join(RUNTIME_DIR).join(CATALOG_FILE).is_file(),
         "the release catalog is installed with the version"
     );
+    // Claude's hooks are injected per launch, so setup registers none in its
+    // home; the launch below still reports through them.
     let claude_home = host.home.join(".claude");
+    assert!(!claude_home.join("hooks").exists());
     assert!(
-        fs::read_to_string(claude_home.join("settings.json"))
-            .expect("claude settings")
+        !fs::read_to_string(claude_home.join("settings.json"))
+            .unwrap_or_default()
             .contains(STATE_HOOK),
-        "claude's settings register the hook"
+        "claude's settings register no hook"
     );
     assert!(host.home.join(".codex").join(STATE_HOOK).is_file());
 
@@ -1687,9 +1690,9 @@ async fn a_fresh_host_is_set_up_by_one_run_and_a_rerun_changes_nothing() {
     );
 }
 
-/// A positive selection changes only the selected home: with `claude` selected
-/// the Claude hook is installed and the Codex home, which holds a hook on a
-/// default run, stays byte-identical.
+/// A positive selection changes only the selected home: with `codex` selected
+/// the Codex hook is installed and the Claude home stays byte-identical
+/// (Claude's hooks are injected per launch, so no run writes there).
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(
     target_os = "linux",
@@ -1697,9 +1700,10 @@ async fn a_fresh_host_is_set_up_by_one_run_and_a_rerun_changes_nothing() {
 )]
 async fn a_positive_hook_selection_installs_only_the_selected_home() {
     let host = FreshHost::new();
+    let claude_home = host.home.join(".claude");
     let codex_home = host.home.join(".codex");
-    let codex_before = state_of(std::slice::from_ref(&codex_home));
-    let selection: HookSelection = "claude".parse().expect("a valid selection");
+    let claude_before = state_of(std::slice::from_ref(&claude_home));
+    let selection: HookSelection = "codex".parse().expect("a valid selection");
 
     let planned = plan_selecting(
         &host.installation.context,
@@ -1709,7 +1713,7 @@ async fn a_positive_hook_selection_installs_only_the_selected_home() {
     )
     .await
     .expect("plan the selection");
-    assert_eq!(previewed_homes(&planned), ["claude"]);
+    assert_eq!(previewed_homes(&planned), ["codex"]);
     let outcome = apply(&host.installation.context, planned, &host.planner)
         .await
         .expect("the selection applies");
@@ -1719,20 +1723,17 @@ async fn a_positive_hook_selection_installs_only_the_selected_home() {
         .iter()
         .map(|hook| hook.integration.as_str())
         .collect();
-    assert_eq!(attempted, ["claude"], "{:?}", outcome.hooks);
+    assert_eq!(attempted, ["codex"], "{:?}", outcome.hooks);
     assert!(outcome.verdict.hooks_failed.is_empty());
     assert!(
-        fs::read_to_string(host.home.join(".claude").join("settings.json"))
-            .expect("claude settings")
-            .contains(STATE_HOOK),
-        "claude's settings register the hook"
+        codex_home.join(STATE_HOOK).is_file(),
+        "the Codex hook is installed"
     );
     assert_eq!(
-        state_of(std::slice::from_ref(&codex_home)),
-        codex_before,
-        "the Codex home is byte-identical"
+        state_of(std::slice::from_ref(&claude_home)),
+        claude_before,
+        "the Claude home is byte-identical"
     );
-    assert!(!codex_home.join(STATE_HOOK).exists());
 }
 
 /// A planner report that serves Hermes and lists the Claude default home and a
