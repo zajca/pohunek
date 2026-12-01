@@ -407,17 +407,26 @@ pub(super) fn diagnose(
     runtime: &[IntegrationFinding],
 ) -> IntegrationAgentDoctor {
     let label = status.agent.as_wire().to_owned();
-    diagnose_as(status, &label, runtime, false)
+    diagnose_as(status, &label, runtime)
 }
 
 /// [`diagnose`] naming `label` in recovery commands and prose.
 ///
 /// The warnings are classified exactly as the handler worded them, so the label
-/// never takes part in classification. `injects` is the handler's
-/// [`DaemonHandler::injects_hooks_at_launch`] answer: a launch handler's
-/// delivery needs no install, so the doctor never reports the not-installed
-/// or drifted findings an install remedy would follow.
+/// never takes part in classification.
 pub(super) fn diagnose_as(
+    status: IntegrationAgentStatus,
+    label: &str,
+    runtime: &[IntegrationFinding],
+) -> IntegrationAgentDoctor {
+    diagnose_as_with(status, label, runtime, false)
+}
+
+/// [`diagnose_as`] for a handler whose
+/// [`DaemonHandler::injects_hooks_at_launch`] answer is `injects`: a launch
+/// handler's delivery needs no install, so the doctor never reports the
+/// not-installed or drifted findings an install remedy would follow.
+pub(super) fn diagnose_as_with(
     status: IntegrationAgentStatus,
     label: &str,
     runtime: &[IntegrationFinding],
@@ -807,12 +816,12 @@ fn diagnose_target(target: &Target, runtime: &[IntegrationFinding]) -> Integrati
         return operation_in_progress(agent.runtime.clone());
     }
     super::commit::race_point("doctor.inspecting", agent.runtime.as_wire());
-    let mut diagnosis = diagnose_as(
-        agent.handler.inspect_provider(target.dir_ref()),
-        agent.runtime.as_wire(),
-        runtime,
-        agent.handler.injects_hooks_at_launch(),
-    );
+    let status = agent.handler.inspect_provider(target.dir_ref());
+    let mut diagnosis = if agent.handler.injects_hooks_at_launch() {
+        diagnose_as_with(status, agent.runtime.as_wire(), runtime, true)
+    } else {
+        diagnose_as(status, agent.runtime.as_wire(), runtime)
+    };
     retarget_diagnosis(&mut diagnosis, &agent.runtime);
     scope_diagnosis(&mut diagnosis, target);
     if let Some(dir) = config_dir {
