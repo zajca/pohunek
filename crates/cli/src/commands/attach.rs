@@ -179,6 +179,13 @@ const DEFAULT_ATTACH_RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
 /// deterministic stream failure reopen control and subscription sockets
 /// indefinitely. Operators can override the cap in `attach.conf`.
 const DEFAULT_ATTACH_RECONNECT_MAX_ATTEMPTS: usize = 3;
+/// Largest whole-seconds value `attach.conf` can represent as a [`Duration`].
+///
+/// `Duration::try_from_secs_f64` refuses the next representable `f64`
+/// (2^64 seconds), which is already past `Duration::MAX`; this is the last
+/// `f64` below it. The ceiling only gives an overflowing value a range to
+/// report: no attach can last this long.
+const MAX_ATTACH_CONF_SECONDS: u64 = 18_446_744_073_709_549_568;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AttachReconnectConfig {
@@ -2486,7 +2493,7 @@ fn parse_positive_duration_seconds(
             path.display()
         )));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    duration_from_seconds(key, value, seconds, path, number)
 }
 
 fn parse_nonnegative_duration_seconds(
@@ -2507,7 +2514,27 @@ fn parse_nonnegative_duration_seconds(
             path.display()
         )));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    duration_from_seconds(key, value, seconds, path, number)
+}
+
+/// Converts parsed seconds, refusing a value [`Duration`] cannot hold.
+///
+/// `value` is the text read from the file, quoted unchanged so the diagnostic
+/// names the offending input as the operator wrote it.
+fn duration_from_seconds(
+    key: &str,
+    value: &str,
+    seconds: f64,
+    path: &Path,
+    number: usize,
+) -> Result<Duration, CliError> {
+    Duration::try_from_secs_f64(seconds).map_err(|error| {
+        config_error(format!(
+            "{}:{number}: {key} must be at most {MAX_ATTACH_CONF_SECONDS} seconds, not {value:?}: \
+             {error}",
+            path.display()
+        ))
+    })
 }
 
 fn parse_positive_usize(
