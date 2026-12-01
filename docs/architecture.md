@@ -1183,6 +1183,45 @@ never leaves the environment: only the mac proves it was read. Pohunek's own
 resume binding stays the source of truth for sessions; the report only brings
 the attach client back.
 
+The attach client also reports the attached session's live agent state to its
+own (outer) terminal as OSC 7501 program-status records (#2625), so terminals
+that implement the protocol (Rex and its panels and dashboards) can show what
+the attached agent is doing even when the agent itself never emits a record.
+The source of state is the control plane the client already reads —
+`session.inspect` for the first snapshot, then the `agent_state` and
+`subagent_state` events of its subscription — never screen scraping in the
+client. The mapping: `working` → `state=working`; `blocked` with a reported
+wait → `state=blocked:kind=permission|question|auth` (a blocked without a
+reported wait sends no `kind`); the first idle → `state=idle`; an idle after a
+turn → `state=done`; a session that exited or was lost for good (the lifecycle
+ended, the runtime reported exit, or the reconnect gave up) → `state=error`; a
+purposeful detach → `state=clear` without an `id`, which removes the record and
+every child. Every record carries `app=pohunek` and the runtime id as a
+`runtime=<worker-instance-id>` pair (an unknown pair terminals ignore, kept for
+readers that want it); provider subagents are reported as child records
+`id=sub/<subagent-id>` below the root record, mapped from the provider's
+lifecycle, with a `title` label when the provider names one. The records are
+the attach client's own output, queued with its other terminal output and
+never written into the attach stream, so they never reach the agent's PTY
+input and do not touch the worker's probe answers or their order. While the
+session runs, a record waits until the forwarded session output is between
+sequences, so it never splits an escape sequence or UTF-8 character of the
+agent; the final `error` or `clear` of an ending attach is written at once,
+since no more session output follows (its leading `ESC` ends an open escape
+sequence, a UTF-8 character left open stays broken). While the attach menu is
+open the session output is held back for the menu, and records are written
+ahead of it. Records are written only when the client's stdout is a terminal.
+The client subscribes before it inspects the session, skips an `agent_state`
+older than the newest activity it has applied (same activity epoch and
+runtime, lower revision), takes the activity of a live runtime it has a cursor
+for only from `agent_state` (session events carry no activity cursor; their
+lifecycle still applies, and a runtime that is not live publishes its activity
+through session events alone), and re-inspects when the daemon reports the
+subscription lagged. The emission can be turned
+off with `attach_program_status=false` in `attach.conf` (default
+on; the records are invisible to a terminal that does not implement the
+protocol).
+
 If the private worker stream reports a typed failure, the daemon closes the raw
 pipe and retains that sanitized failure in a short-lived bounded result mailbox.
 The client consumes it once through `session.detach` and stops reconnecting that

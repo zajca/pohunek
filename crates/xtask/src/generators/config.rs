@@ -59,7 +59,10 @@ static CONFIGS: &[ConfigDescriptor] = &[
                    existing files are never overwritten without `--force`.",
         format: "Key-value text file. Lines beginning with `#` are comments. Recognised keys: \
                  `attach_reconnect_seconds`, `attach_reconnect_interval_seconds`, \
-                 `attach_reconnect_max_attempts`.",
+                 `attach_reconnect_max_attempts`, and `attach_program_status` \
+                 (true by default; false stops `pohunek attach` from emitting the \
+                 attached session's agent state as OSC 7501 records to its own \
+                 terminal).",
         intents: &["setup", "help"],
     },
     ConfigDescriptor {
