@@ -617,8 +617,9 @@ fn serve_attach_stream<S: FixtureStream>(reader: BufReader<S>, context: &Fixture
             let step = steps.get(served).copied().unwrap_or(StreamStep::Flap);
             write_line(&mut stream);
             if step == StreamStep::Hold {
-                // timing-allowed: #2539 a stream that outlives the recovery
-                // bound is the behaviour under test
+                // The hold exists to outlast the recovery bound, which is the
+                // behaviour under test.
+                // timing-allowed: #2539 the hold must outlast the recovery bound
                 thread::sleep(Duration::from_millis(HOLD_STREAM_MILLIS));
             }
             stream.close_abruptly();

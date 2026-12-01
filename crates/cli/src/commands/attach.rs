@@ -5684,20 +5684,26 @@ mod tests {
         assert_eq!(liveness(0, 0).recovery_bound(window), window);
     }
 
+    /// Attach settings of the reset-cap tests.
+    ///
+    /// The production defaults keep every budget wide enough that nothing here
+    /// races the host, and they make the default liveness timeout the recovery
+    /// bound the tests compare against.
+    fn cap_test_config(max_attempts: usize) -> AttachConfig {
+        AttachConfig {
+            reconnect: AttachReconnectConfig {
+                window: DEFAULT_ATTACH_RECONNECT_WINDOW,
+                interval: DEFAULT_ATTACH_RECONNECT_INTERVAL,
+                max_attempts,
+            },
+            liveness: AttachLivenessConfig::default(),
+            program_status: false,
+        }
+    }
+
     #[test]
     fn reset_reconnect_budget_caps_consecutive_short_streams() {
-        let config = AttachConfig {
-            reconnect: AttachReconnectConfig {
-                window: Duration::from_secs(60),
-                interval: Duration::from_millis(50),
-                max_attempts: 1,
-            },
-            liveness: AttachLivenessConfig {
-                interval: Duration::from_secs(1),
-                timeout: Duration::from_secs(3),
-            },
-            program_status: false,
-        };
+        let config = cap_test_config(1);
         let mut budget_resets = 0;
         let mut reconnect = AttachReconnectBudget::default();
 
@@ -5740,18 +5746,7 @@ mod tests {
 
     #[test]
     fn reset_reconnect_budget_clears_the_cap_after_a_long_stream() {
-        let config = AttachConfig {
-            reconnect: AttachReconnectConfig {
-                window: Duration::from_secs(60),
-                interval: Duration::from_millis(50),
-                max_attempts: 1,
-            },
-            liveness: AttachLivenessConfig {
-                interval: Duration::from_secs(1),
-                timeout: Duration::from_secs(3),
-            },
-            program_status: false,
-        };
+        let config = cap_test_config(1);
         let mut budget_resets = 0;
         let mut reconnect = AttachReconnectBudget::default();
         for _ in 0..MAX_RECONNECT_BUDGET_RESETS {
@@ -5767,7 +5762,7 @@ mod tests {
         // A stream that outlived the recovery bound clears the count, and the
         // attempt it spends starts a budget that grants again.
         reset_reconnect_budget(
-            Duration::from_secs(3),
+            DEFAULT_ATTACH_LIVENESS_TIMEOUT,
             &config,
             &mut budget_resets,
             &mut reconnect,
@@ -5779,16 +5774,14 @@ mod tests {
         ));
 
         // One millisecond short of the bound is still a short-lived stream.
+        let just_short = DEFAULT_ATTACH_LIVENESS_TIMEOUT
+            .checked_sub(Duration::from_millis(1))
+            .expect("the default timeout is longer than a millisecond");
         assert_eq!(
             config.liveness.recovery_bound(config.reconnect.window),
-            Duration::from_secs(3)
+            DEFAULT_ATTACH_LIVENESS_TIMEOUT
         );
-        reset_reconnect_budget(
-            Duration::from_millis(2_999),
-            &config,
-            &mut budget_resets,
-            &mut reconnect,
-        );
+        reset_reconnect_budget(just_short, &config, &mut budget_resets, &mut reconnect);
         assert_eq!(budget_resets, 2);
     }
 
