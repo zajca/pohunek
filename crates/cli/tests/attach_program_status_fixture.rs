@@ -137,7 +137,13 @@ fn session(activity: &str, revision: u64) -> Value {
 /// A `session_updated` event with `activity`: like the daemon's, its session
 /// carries no activity cursor (only `session.inspect` and `session.list` do).
 fn session_updated(activity: &str) -> Value {
+    session_updated_with_runtime(activity, "live")
+}
+
+/// A `session_updated` event whose runtime is in `runtime_state`.
+fn session_updated_with_runtime(activity: &str, runtime_state: &str) -> Value {
     let mut published = session(activity, 0);
+    published["runtime"]["state"] = json!(runtime_state);
     let fields = published.as_object_mut().expect("the session is an object");
     fields.remove("activity_epoch");
     fields.remove("activity_revision");
@@ -532,6 +538,25 @@ fn a_buffered_session_update_older_than_the_inspect_keeps_the_record() {
         shown(&client.reports()),
         shown(&[root_state("blocked"), root_blocked("question")]),
         "the older session update wrote no record"
+    );
+    client.detach();
+}
+
+/// A runtime that is not live reports its activity through a session event
+/// alone (no `agent_state` follows), so that activity reaches the record.
+#[test]
+fn a_reconnecting_runtime_reports_its_activity_through_the_session_event() {
+    let (fixture, client) = start(State {
+        session: session("working", 1),
+        ..State::default()
+    });
+    wait_seeded(&fixture);
+    client.read_until("the working record", &root_state("working"));
+    fixture.publish(&session_updated_with_runtime("blocked", "reconnecting"));
+    client.read_until("the blocked record", &root_state("blocked"));
+    assert_eq!(
+        shown(&client.reports()),
+        shown(&[root_state("working"), root_state("blocked")])
     );
     client.detach();
 }
