@@ -333,23 +333,34 @@ fn record_agent_profile(program: &str) -> String {
 /// The override manifest of the record-reporting fake agent.
 const RECORD_AGENT_MANIFEST: &str = "[program_status]\napp = \"fake\"\nanswer_probe = true\n";
 
-/// The script of the record-reporting fake agent: it holds each record long
-/// enough for the daemon's debounced state machine to publish it, then keeps
-/// the PTY open for the attach.
-fn record_agent_script() -> String {
-    r#"#!/bin/sh
+/// The step files the test creates to advance the record-reporting fake agent.
+const RECORD_AGENT_STEPS: [&str; 3] = ["step-blocked-kind", "step-blocked-bare", "step-end"];
+
+/// The script of the record-reporting fake agent: it reports one record and
+/// holds it until the test creates the next step file, so the daemon publishes
+/// every reported state whatever its debounce, and the PTY stays open for the
+/// attach until the last step.
+fn record_agent_script(step_dir: &std::path::Path) -> String {
+    let [kind, bare, end] =
+        RECORD_AGENT_STEPS.map(|step| step_dir.join(step).display().to_string());
+    format!(
+        r#"#!/bin/sh
 stty raw -echo 2>/dev/null
-emit() { printf '\033]7501;%s\033\\' "$1"; }
+emit() {{ printf '\033]7501;%s\033\\' "$1"; }}
+step() {{ while [ ! -e "$1" ]; do sleep 0.05; done; }}
 emit 'state=working:app=fake'
-sleep 2
+step '{kind}'
 emit 'state=blocked:kind=permission:app=fake'
-sleep 4
+step '{bare}'
 emit 'state=blocked:app=fake'
-sleep 4
-emit 'state=done:app=fake'
-sleep 30
+step '{end}'
 "#
-    .to_owned()
+    )
+}
+
+/// Advances the record-reporting fake agent past `step`.
+fn advance(harness: &Harness, step: &str) {
+    std::fs::write(harness.env.cwd().join(step), b"").expect("create the step file");
 }
 
 /// The exact bytes of the blocked root record when the daemon reports a kind.
@@ -369,7 +380,7 @@ async fn record_agent_session(harness: &Harness) -> String {
     use std::os::unix::fs::PermissionsExt as _;
 
     let script = harness.env.cwd().join("fake-record-agent.sh");
-    std::fs::write(&script, record_agent_script()).expect("write the fake agent script");
+    std::fs::write(&script, record_agent_script(harness.env.cwd())).expect("write the fake agent script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("script mode");
     let manifest_dir = harness.env.config_home().join("pohunek/agents/manifests");
     std::fs::create_dir_all(&manifest_dir).expect("create the manifests directory");
@@ -414,16 +425,74 @@ async fn a_reported_blocked_kind_rides_and_a_missing_one_stays_off() {
 
     attached
         .read_until(
+            "the working record",
+            &record("working", runtime_id.as_deref()),
+        )
+        .await;
+    advance(&harness, RECORD_AGENT_STEPS[0]);
+    attached
+        .read_until(
             "the blocked record with the reported kind",
             &record_blocked_kind("permission", runtime_id.as_deref()),
         )
         .await;
+    advance(&harness, RECORD_AGENT_STEPS[1]);
     attached
         .read_until(
             "the blocked record without a kind",
             &record("blocked", runtime_id.as_deref()),
         )
         .await;
+
+    let ended = attached.detach().await;
+    assert!(
+        find(&ended, &record("clear", None)).is_some(),
+        "the detach clears the records: {}",
+        String::from_utf8_lossy(&ended)
+    );
+    advance(&harness, RECORD_AGENT_STEPS[2]);
+
+    harness.stop().await;
+}
+
+/// With `attach_program_status = false` in `attach.conf` the client emits no
+/// record at all: not for a state the daemon has published, not on detach.
+#[tokio::test]
+async fn the_off_switch_keeps_every_record_off() {
+    let harness = Harness::start().await;
+    let config_dir = harness.env.config_home().join("pohunek");
+    std::fs::create_dir_all(&config_dir).expect("create the config directory");
+    std::fs::write(
+        config_dir.join("attach.conf"),
+        "attach_program_status = false\n",
+    )
+    .expect("write attach.conf");
+    let id = session(&harness).await;
+    let attached = Attached::start(&harness, &id);
+    attached
+        .read_until("the repaint to show the screen", READY_MARKER)
+        .await;
+
+    // The daemon publishes working while the client is attached.
+    let (code, sent) = harness
+        .json(&["session", "input", &id, &title_command("wor", "king")])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    wait_until("the daemon to publish working", || async {
+        let (code, inspected) = harness.json(&["session", "inspect", &id]).await;
+        assert_eq!(code, 0, "{inspected}");
+        (inspected["ok"]["activity"] == "working").then_some(())
+    })
+    .await;
+
+    // An enabled client always writes `state=clear` on detach, so a transcript
+    // that ends without any opener proves the switch held.
+    let ended = attached.detach().await;
+    assert!(
+        find(&ended, REPORT_OPEN).is_none(),
+        "no program-status record reaches the client terminal: {}",
+        String::from_utf8_lossy(&ended)
+    );
 
     harness.stop().await;
 }
