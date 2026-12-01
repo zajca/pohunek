@@ -179,13 +179,22 @@ const DEFAULT_ATTACH_RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
 /// deterministic stream failure reopen control and subscription sockets
 /// indefinitely. Operators can override the cap in `attach.conf`.
 const DEFAULT_ATTACH_RECONNECT_MAX_ATTEMPTS: usize = 3;
-/// Largest whole-seconds value `attach.conf` can represent as a [`Duration`].
+/// Largest duration `attach.conf` accepts.
 ///
-/// `Duration::try_from_secs_f64` refuses the next representable `f64`
-/// (2^64 seconds), which is already past `Duration::MAX`; this is the last
-/// `f64` below it. The ceiling only gives an overflowing value a range to
-/// report: no attach can last this long.
-const MAX_ATTACH_CONF_SECONDS: u64 = 18_446_744_073_709_549_568;
+/// The bound comes from the deadline a reconnect window turns into, not from
+/// [`Duration`]: [`AttachReconnectBudget::next`] computes `now + window`, and
+/// that `Instant + Duration` panics once the sum passes the monotonic clock's
+/// `i64` seconds (`i64::MAX` seconds, about 9.22e18). The clock is an `i64`
+/// nanosecond count, so its own seconds never exceed `2^63` ns (about 9.22e9
+/// s), and `2^53 - 1` seconds sits 1024 times below the room that leaves, so
+/// every accepted window is safe to add to an `Instant` on every platform.
+/// `2^53 - 1` is also the largest whole second an `f64` holds exactly, so the
+/// comparison and the diagnostic name the number the operator wrote and the
+/// next whole second is refused literally.
+///
+/// No reconnect grace is meant to last that long (about 285 million years);
+/// the value only bounds what the deadline arithmetic can carry.
+const MAX_ATTACH_CONF_DURATION: Duration = Duration::from_secs(9_007_199_254_740_991);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AttachReconnectConfig {
@@ -2487,7 +2496,7 @@ fn parse_positive_duration_seconds(
             path.display()
         ))
     })?;
-    if !seconds.is_finite() || seconds <= 0.0 {
+    if seconds.is_nan() || seconds <= 0.0 {
         return Err(config_error(format!(
             "{}:{number}: {key} must be greater than zero",
             path.display()
@@ -2508,7 +2517,7 @@ fn parse_nonnegative_duration_seconds(
             path.display()
         ))
     })?;
-    if !seconds.is_finite() || seconds < 0.0 {
+    if seconds.is_nan() || seconds < 0.0 {
         return Err(config_error(format!(
             "{}:{number}: {key} must be zero or greater",
             path.display()
@@ -2517,7 +2526,11 @@ fn parse_nonnegative_duration_seconds(
     duration_from_seconds(key, value, seconds, path, number)
 }
 
-/// Converts parsed seconds, refusing a value [`Duration`] cannot hold.
+/// Converts parsed seconds, refusing a value above [`MAX_ATTACH_CONF_DURATION`].
+///
+/// The caller has already refused `NaN` and everything on the wrong side of
+/// zero, so an infinite value such as `1e400` or `inf` reaches this ceiling and
+/// gets a real range to compare against instead of a bare "greater than zero".
 ///
 /// `value` is the text read from the file, quoted unchanged so the diagnostic
 /// names the offending input as the operator wrote it.
@@ -2528,13 +2541,18 @@ fn duration_from_seconds(
     path: &Path,
     number: usize,
 ) -> Result<Duration, CliError> {
-    Duration::try_from_secs_f64(seconds).map_err(|error| {
-        config_error(format!(
-            "{}:{number}: {key} must be at most {MAX_ATTACH_CONF_SECONDS} seconds, not {value:?}: \
-             {error}",
-            path.display()
-        ))
-    })
+    let ceiling = MAX_ATTACH_CONF_DURATION.as_secs();
+    // An infinite value fails the conversion too, so one diagnostic covers both
+    // the past-`Duration` text and the product ceiling.
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|duration| *duration <= MAX_ATTACH_CONF_DURATION)
+        .ok_or_else(|| {
+            config_error(format!(
+                "{}:{number}: {key} must be at most {ceiling} seconds, not {value:?}",
+                path.display()
+            ))
+        })
 }
 
 fn parse_positive_usize(

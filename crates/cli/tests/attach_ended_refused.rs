@@ -51,9 +51,15 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 /// Mode of the config directory the client reads attach settings from.
 const CONFIG_DIR_MODE: u32 = 0o700;
 
-/// How long the reconnect path may keep retrying: long enough that a fixed
-/// run can only finish through a decision, never through expiry.
-const RECONNECT_WINDOW_SECONDS: &str = "600";
+/// How long the reconnect path may keep retrying: the largest window
+/// `attach.conf` accepts, so no fixed run can finish through expiry and every
+/// reconnect adds that window to the deadline `Instant`.
+///
+/// The ceiling is the reconnect deadline arithmetic's own bound (see
+/// `MAX_ATTACH_CONF_DURATION` in `crates/cli/src/commands/attach.rs`); a ceiling
+/// raised past the `Instant` second count would abort this suite here instead
+/// of in an operator's terminal.
+const RECONNECT_WINDOW_SECONDS: &str = "9007199254740991";
 
 /// Delay between reconnect probe attempts.
 const RECONNECT_INTERVAL_SECONDS: &str = "0.1";

@@ -1292,9 +1292,12 @@ default):
 - `attach_reconnect_seconds` is the retry window (default 20; `0` disables retry).
 - `attach_reconnect_interval_seconds` is the minimum delay between attempts
   (default 0.5).
-- Both duration keys accept every value a duration can hold; a larger value is
-  refused with a diagnostic naming the key, the offending text and the accepted
-  ceiling.
+- Both duration keys accept at most 9007199254740991 seconds; a larger value,
+  including an infinite one such as `1e400`, is refused with a diagnostic
+  naming the key, the offending text and the accepted ceiling. The bound is a
+  product bound, not a `Duration` limit: the retry window becomes the reconnect
+  deadline with `now + window`, so a value past it would abort the attach at
+  its first unexpected stream close instead of retrying.
 - `attach_reconnect_max_attempts` caps consecutive attempts within the window
   (default 3), including failures where inspect still reports a running session.
 - `attach_program_status` turns the OSC 7501 program-status emission off when
