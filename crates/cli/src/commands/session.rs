@@ -2259,6 +2259,7 @@ pub(crate) async fn run_resize(
             session_id: SessionId(target.session_id.clone()),
             cols,
             rows,
+            attach: None,
         })
         .await?;
     if json {
@@ -3844,6 +3845,7 @@ mod tests {
             runtime: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            attach_ownership: None,
         }
     }
 

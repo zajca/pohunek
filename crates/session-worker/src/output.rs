@@ -319,6 +319,7 @@ impl OutputHub {
                 completion: None,
                 probe: None,
                 replies: None,
+                resize_offset: None,
             })),
             subscriber_limit,
             observation: Arc::new(Notify::new()),
@@ -439,7 +440,7 @@ impl OutputHub {
     ///
     /// `conditional` marks a responder that answers only some programs; the
     /// terminal's own reply is then not the worker's to drop.
-    pub(crate) fn answer_probes(&self, attached: AttachedStreams, conditional: bool) {
+    pub(crate) fn answer_probes(&self, attached: Arc<AttachedStreams>, conditional: bool) {
         let mut state = lock(&self.inner);
         state.ensure_replies(attached);
         state.probe = Some(ProbeResponder {
@@ -449,11 +450,12 @@ impl OutputHub {
     }
 
     /// Arms the basic-query responder, which answers every DA1, DSR 5 and CPR
-    /// query of the PTY while `attached` counts no attach stream. The same
-    /// queue also carries the probe replies armed by [`Self::answer_probes`].
+    /// query of the PTY while `attached` counts no owner attach stream. The
+    /// same queue also carries the probe replies armed by
+    /// [`Self::answer_probes`].
     ///
     /// Call it before the first output is pushed, so no query is missed.
-    pub(crate) fn answer_queries(&self, attached: AttachedStreams) -> Arc<QueryReplies> {
+    pub(crate) fn answer_queries(&self, attached: Arc<AttachedStreams>) -> Arc<QueryReplies> {
         lock(&self.inner).ensure_replies(attached)
     }
 
@@ -652,10 +654,40 @@ impl OutputHub {
     }
 
     /// Resizes the terminal model after a successful PTY resize.
+    ///
+    /// Records the ring offset the geometry change happened at: output below
+    /// it was produced at the old size, so a resume whose replay range reaches
+    /// below it cannot replay and must fall back to a snapshot.
     pub fn resize(&self, rows: u16, cols: u16) {
         let mut state = lock(&self.inner);
         state.terminal.resize(rows, cols);
         state.terminal_snapshot = None;
+        state.resize_offset = Some(state.ring.next_offset);
+    }
+
+    /// The ring offset the most recent geometry change happened at, if any.
+    ///
+    /// Output below the returned offset was produced at the previous size.
+    #[must_use]
+    pub fn last_resize_offset(&self) -> Option<u64> {
+        lock(&self.inner).resize_offset
+    }
+
+    /// Whether the retained ring range `[after_offset, next)` holds a
+    /// terminal-query or side-effect sequence.
+    ///
+    /// A range that was already evicted reports `false`: the gap path seeds a
+    /// snapshot regardless. An offset at or ahead of the ring end scans an
+    /// empty range and reports `false`.
+    #[must_use]
+    pub fn replay_has_terminal_side_effects(&self, after_offset: u64) -> bool {
+        let state = lock(&self.inner);
+        let next = state.ring.next_offset;
+        if after_offset < state.ring.start_offset || after_offset >= next {
+            return false;
+        }
+        let bytes = state.ring.bytes_from_limited(after_offset, usize::MAX);
+        crate::side_effects::contains_terminal_side_effects(&bytes)
     }
 
     /// Marks output EOF and wakes every subscriber.
@@ -749,6 +781,9 @@ struct HubState {
     /// The shared reply queue of the PTY: basic-query replies while no client
     /// is attached, and probe replies, both in stream order.
     replies: Option<Arc<QueryReplies>>,
+    /// Ring offset the last `resize` happened at; output below it is old
+    /// geometry. `None` until the first resize.
+    resize_offset: Option<u64>,
 }
 
 /// Decides which OSC 7501 probes found in the output are answered; the
@@ -798,7 +833,7 @@ impl HubState {
     ///
     /// The basic-query responder and the probe responder arm the same queue,
     /// so both kinds of reply are written by one task in stream order.
-    fn ensure_replies(&mut self, attached: AttachedStreams) -> Arc<QueryReplies> {
+    fn ensure_replies(&mut self, attached: Arc<AttachedStreams>) -> Arc<QueryReplies> {
         if let Some(replies) = &self.replies {
             return Arc::clone(replies);
         }

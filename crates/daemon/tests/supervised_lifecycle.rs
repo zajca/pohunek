@@ -552,6 +552,7 @@ async fn two_workers_survive_graceful_restart_and_sigkill() {
                     session_id: SessionId(session.clone()),
                     cols,
                     rows: 30,
+                    attach: None,
                 })
                 .await
                 .expect("resize before the first restart");
@@ -601,6 +602,7 @@ async fn two_workers_survive_graceful_restart_and_sigkill() {
                 session_id: SessionId(session.clone()),
                 cols,
                 rows: 30,
+                attach: None,
             })
             .await
             .expect("resize after the daemon returned");

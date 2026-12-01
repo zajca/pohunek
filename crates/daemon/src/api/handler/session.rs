@@ -342,10 +342,19 @@ pub(super) async fn handle_session_resize(
         Ok(params) => params,
         Err(err) => return error_value(request, err),
     };
-    match sessions
-        .resize(&params.session_id, params.cols, params.rows)
-        .await
-    {
+    let result = match params.attach.as_deref() {
+        Some(attach) => {
+            sessions
+                .resize_from_attach(&params.session_id, params.cols, params.rows, attach)
+                .await
+        }
+        None => {
+            sessions
+                .resize(&params.session_id, params.cols, params.rows)
+                .await
+        }
+    };
+    match result {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

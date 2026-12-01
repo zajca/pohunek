@@ -1,16 +1,18 @@
-//! Answers the terminal queries of the PTY child while no client is
+//! Answers the terminal queries of the PTY child while no owner stream is
 //! attached: the basic queries DA1, DSR 5 and CPR (issue #2535) and the
 //! OSC 7501 program-status probe.
 //!
 //! A program started in a detached session asks its terminal for the primary
 //! device attributes, the operator status and the cursor position and waits
-//! for the reply; without an attached client nothing answers, so the program
+//! for the reply; without an owner stream nothing answers, so the program
 //! waits out its own timeout. This module queues one reply per completed
-//! query while the PTY has no attached client, and a task writes the replies
+//! query while the PTY has no owner stream, and a task writes the replies
 //! through the [`WriteCoordinator`]: between input plans and attach frames,
-//! never inside a fragment. Once a client is attached, its terminal answers
-//! the basic queries itself and the documented pass-through of the attach
-//! path applies, so the worker stops queueing those replies immediately.
+//! never inside a fragment. While an owner stream is attached, that client's
+//! terminal answers the basic queries itself and the documented pass-through
+//! of the attach path applies, so the worker stops queueing those replies
+//! immediately. A viewer-only session is answered here: a viewer has no
+//! terminal that could own the reply it would have to write into the tty.
 //!
 //! Probe replies and basic-query replies share this one queue and this one
 //! writer task, and are queued in stream order: a program that asks a probe
@@ -40,12 +42,13 @@ use crate::probe::ForegroundProbeFilter;
 /// PTY and counts only detached answering, which no attached client sees.
 const MAX_PENDING_REPLIES: usize = 16;
 
-/// The live attach streams of one PTY.
+/// The live attach streams of one PTY, by role.
 ///
-/// Zero means no client is attached and the worker answers the basic
-/// queries; a value above zero means a client's terminal is on the stream.
-/// The counter is shared between the query responder and the server, which
-/// raises it for the lifetime of each attach stream.
+/// `owners` counts the streams that own the session's input and geometry,
+/// which is what the basic-query responder reads: with no owner stream live
+/// the program has no terminal to answer it, because the daemon drops viewer
+/// input. A promoted viewer joins the count and a demoted owner leaves it, so
+/// the role follows the stream's own lifetime and updates.
 #[cfg_attr(
     not(feature = "test-util"),
     allow(
@@ -53,13 +56,33 @@ const MAX_PENDING_REPLIES: usize = 16;
         reason = "only the test-util re-export in lib.rs makes these public"
     )
 )]
-pub type AttachedStreams = Arc<AtomicUsize>;
+#[derive(Debug, Default)]
+pub struct AttachedStreams {
+    owners: AtomicUsize,
+}
 
-/// Raises and lowers the live-attach count of one PTY.
+impl AttachedStreams {
+    /// Whether any attach stream that owns the session is live.
+    pub(crate) fn has_owner(&self) -> bool {
+        self.owners.load(Ordering::Acquire) > 0
+    }
+
+    fn add_owner(&self) {
+        self.owners.fetch_add(1, Ordering::Release);
+    }
+
+    fn remove_owner(&self) {
+        self.owners.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Raises and lowers the owner count of one PTY.
 ///
-/// The server holds one guard per attach stream, so the count reaches zero
-/// again exactly when the last attach stream ends, however it ends. Tests of
-/// the worker hold one to act as an attached client.
+/// The server holds one guard per attach stream, so the count is the number
+/// of live streams whose current role owns the session: it is raised when
+/// such a stream opens, follows a midstream role change, and is lowered when
+/// the stream ends, however it ends. Tests of the worker hold one to act as
+/// an owning attached client.
 #[derive(Debug)]
 #[cfg_attr(
     not(feature = "test-util"),
@@ -68,7 +91,10 @@ pub type AttachedStreams = Arc<AtomicUsize>;
         reason = "only the test-util re-export in lib.rs makes this public"
     )
 )]
-pub struct AttachStreamGuard(AttachedStreams);
+pub struct AttachStreamGuard {
+    count: Arc<AttachedStreams>,
+    owner: AtomicBool,
+}
 
 impl AttachStreamGuard {
     /// Raises the count for the lifetime of the guard.
@@ -80,15 +106,39 @@ impl AttachStreamGuard {
             reason = "only the test-util re-export in lib.rs makes this public"
         )
     )]
-    pub fn raise(count: AttachedStreams) -> Self {
-        count.fetch_add(1, Ordering::Release);
-        Self(count)
+    pub fn raise(count: Arc<AttachedStreams>, owner: bool) -> Self {
+        if owner {
+            count.add_owner();
+        }
+        Self {
+            count,
+            owner: AtomicBool::new(owner),
+        }
+    }
+
+    /// Records the role the daemon reports for this stream.
+    ///
+    /// A promoted viewer becomes the owner mid-stream: its own terminal
+    /// answers the program from then on, so the worker stops. A demoted owner
+    /// goes the other way, which is why the count follows the role and not
+    /// only the stream's lifetime.
+    pub(crate) fn set_owner(&self, owner: bool) {
+        if self.owner.swap(owner, Ordering::AcqRel) == owner {
+            return;
+        }
+        if owner {
+            self.count.add_owner();
+        } else {
+            self.count.remove_owner();
+        }
     }
 }
 
 impl Drop for AttachStreamGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        if self.owner.load(Ordering::Acquire) {
+            self.count.remove_owner();
+        }
     }
 }
 
@@ -110,7 +160,7 @@ pub(crate) struct QueryReplies {
     /// The live attach streams; zero means the worker may answer the basic
     /// queries. Probe replies are not gated on it: a session whose own
     /// runtime answers the probe does so while detached and attached alike.
-    attached: AttachedStreams,
+    attached: Arc<AttachedStreams>,
     /// Replies waiting for the writer, in stream order.
     pending: Mutex<VecDeque<PendingReply>>,
     /// Basic-query replies dropped because the queue was full.
@@ -124,7 +174,7 @@ pub(crate) struct QueryReplies {
 
 impl QueryReplies {
     /// Creates the responder of one PTY.
-    pub(crate) fn new(attached: AttachedStreams) -> Arc<Self> {
+    pub(crate) fn new(attached: Arc<AttachedStreams>) -> Arc<Self> {
         Arc::new(Self {
             attached,
             pending: Mutex::new(VecDeque::new()),
@@ -142,10 +192,10 @@ impl QueryReplies {
         self.push(PendingReply::Probe);
     }
 
-    /// Queues one basic-query reply, unless a client is attached or the
+    /// Queues one basic-query reply, unless an owner is attached or the
     /// queue is full.
     pub(crate) fn queue_query(&self, reply: Vec<u8>) {
-        if self.attached.load(Ordering::Acquire) > 0 {
+        if self.attached.has_owner() {
             return;
         }
         self.push(PendingReply::Query(reply));

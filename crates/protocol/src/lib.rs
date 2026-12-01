@@ -23,6 +23,7 @@
 
 mod agent_options;
 mod assistant;
+mod attach_stream;
 mod capabilities;
 mod command;
 pub mod compat;
@@ -56,6 +57,11 @@ pub use agent_options::{AgentOption, AgentOptionChoice, AgentOptionUnavailable};
 pub use assistant::{
     AssistantMaterializeParams, AssistantMaterializeResult, ConceptDeprecation, ConceptIntent,
     ConceptMeta, ConceptType, ASSISTANT_CONTEXT_PACKAGE_ID,
+};
+#[doc(inline)]
+pub use attach_stream::{
+    AttachFrameError, AttachRepaintFragment, AttachSnapshot, AttachStreamFrame,
+    AttachStreamFrameKind, MAX_ATTACH_FRAME_BYTES, MAX_ATTACH_FRAME_PAYLOAD_BYTES,
 };
 #[doc(inline)]
 pub use capabilities::{
@@ -188,34 +194,36 @@ pub use secret_env::{
 #[doc(inline)]
 pub use session::{
     is_valid_client_request_id, AgentActivity, AgentStateEvent, AttachEvent, AttachHeader,
-    AuthorityGate, AuthorityGateReason, BackgroundItem, BackgroundKind, BackgroundStateEvent,
-    BackgroundStatus, BlockedKind, BranchSource, CwdSource, DetectionRegionKind,
-    DetectionRegionPreview, DetectionStatus, FetchRefRequest, FetchedRef, ObservationParamsError,
-    OnDiverged, ProgramStatusFallback, RuntimeExit, RuntimeInventoryEntry, RuntimeInventoryEvent,
-    RuntimeInventoryStatus, RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId,
-    SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
-    SessionBackground, SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams,
-    SessionDetachResult, SessionDetectionParams, SessionDetectionResult, SessionDiffParams,
-    SessionDiffResult, SessionEvent, SessionId, SessionInfo, SessionInitialInput,
-    SessionInitialInputDrop, SessionInitialInputState, SessionInputParams, SessionInputResult,
-    SessionInputWait, SessionListFilter, SessionListParams, SessionNativeRecoveredEvent,
-    SessionNewParams, SessionNewResult, SessionOutputGap, SessionOutputParams, SessionOutputResult,
-    SessionPlacement, SessionPlacementProcess, SessionReadFormat, SessionReadParams,
-    SessionReadResult, SessionReadSource, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
-    SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
-    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
-    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionCandidate,
-    SessionRetentionHold, SessionRetentionParams, SessionRetentionPolicy, SessionRetentionReason,
-    SessionRetentionResult, SessionRuntime, SessionRuntimeIdentity, SessionScreenParams,
-    SessionScreenResult, SessionSearchHit, SessionSearchParams, SessionSearchResult,
-    SessionSearchSkip, SessionSearchSkipReason, SessionSetMetadataParams, SessionSetMetadataResult,
-    SessionState, SessionStopResult, SessionTreeKeepReason, SessionTreeOutcome, SessionTreeRemoval,
-    SessionWaitParams, SessionWaitReason, SessionWaitResult, SessionWarning, SessionWarningKind,
-    SpawnedBy, SubagentInfo, SubagentLifecycle, SubagentStateEvent, TerminalCursor,
-    TerminalDimensions, TerminalDimensionsError, UnconfirmedProcess, WorktreeSource,
-    ATTENTION_CHILDREN_ISOLATE, ATTENTION_CHILDREN_METADATA_KEY, MAX_CLIENT_REQUEST_ID_BYTES,
-    MAX_RETENTION_SELECTOR_IDS, MAX_SESSION_REMOVE_TREE_SESSIONS,
+    AttachOwnership, AttachResumePoint, AttachStreamFormat, AuthorityGate, AuthorityGateReason,
+    BackgroundItem, BackgroundKind, BackgroundStateEvent, BackgroundStatus, BlockedKind,
+    BranchSource, CwdSource, DetectionRegionKind, DetectionRegionPreview, DetectionStatus,
+    FetchRefRequest, FetchedRef, ObservationParamsError, OnDiverged, ProgramStatusFallback,
+    RuntimeExit, RuntimeInventoryEntry, RuntimeInventoryEvent, RuntimeInventoryStatus,
+    RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId, SessionAdoptParams,
+    SessionAdoptResult, SessionAttachClient, SessionAttachOwnership, SessionAttachParams,
+    SessionAttachResult, SessionBackground, SessionCapabilities, SessionCapabilityRefusals,
+    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
+    SessionDiffParams, SessionDiffResult, SessionEvent, SessionId, SessionInfo,
+    SessionInitialInput, SessionInitialInputDrop, SessionInitialInputState, SessionInputParams,
+    SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
+    SessionNativeRecoveredEvent, SessionNewParams, SessionNewResult, SessionOutputGap,
+    SessionOutputParams, SessionOutputResult, SessionPlacement, SessionPlacementProcess,
+    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
+    SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
+    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
+    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
+    SessionResumeResult, SessionRetentionCandidate, SessionRetentionHold, SessionRetentionParams,
+    SessionRetentionPolicy, SessionRetentionReason, SessionRetentionResult, SessionRuntime,
+    SessionRuntimeIdentity, SessionScreenParams, SessionScreenResult, SessionSearchHit,
+    SessionSearchParams, SessionSearchResult, SessionSearchSkip, SessionSearchSkipReason,
+    SessionSetMetadataParams, SessionSetMetadataResult, SessionState, SessionStopResult,
+    SessionTreeKeepReason, SessionTreeOutcome, SessionTreeRemoval, SessionWaitParams,
+    SessionWaitReason, SessionWaitResult, SessionWarning, SessionWarningKind, SpawnedBy,
+    SubagentInfo, SubagentLifecycle, SubagentStateEvent, TerminalCursor, TerminalDimensions,
+    TerminalDimensionsError, UnconfirmedProcess, WorktreeSource, ATTENTION_CHILDREN_ISOLATE,
+    ATTENTION_CHILDREN_METADATA_KEY, MAX_CLIENT_REQUEST_ID_BYTES, MAX_RETENTION_SELECTOR_IDS,
+    MAX_SESSION_REMOVE_TREE_SESSIONS,
 };
 #[doc(inline)]
 pub use session_tree::{SessionTree, TreeNode};

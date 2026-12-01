@@ -38,9 +38,9 @@ use protocol::{
     StreamId, StreamMode, SubagentField, SubagentPhase as WireSubagentPhase, SubagentSequence,
     SubagentSnapshot, TerminalLink as WireTerminalLink,
     TerminalLinkSource as WireTerminalLinkSource, TerminalSnapshot as WireTerminalSnapshot,
-    TransactionId, Version, WorkerId, WorkerInstanceId, WriteAck, WriteId, ATTACH_SNAPSHOT_VERSION,
-    BACKGROUND_MAX_ITEMS, OUTPUT_SEARCH_MAX_HITS, OUTPUT_SEARCH_PATTERN_BYTES,
-    OUTPUT_SEARCH_VERSION, SUPPORTED_RANGE,
+    TransactionId, Version, WorkerId, WorkerInstanceId, WriteAck, WriteId, ATTACH_RESUME_VERSION,
+    ATTACH_SNAPSHOT_VERSION, BACKGROUND_MAX_ITEMS, OUTPUT_SEARCH_MAX_HITS,
+    OUTPUT_SEARCH_PATTERN_BYTES, OUTPUT_SEARCH_VERSION, SUPPORTED_RANGE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,6 +67,7 @@ use crate::journal::{
 use crate::launch::{self, LaunchClaimStatus};
 use crate::notification;
 use crate::output::{OutputCompletion, RingSearch};
+use crate::query::AttachStreamGuard;
 use crate::{
     Command, ControllerLease, Exit, InputFragment, InputPlan, Journal, LeaseError, LeaseOwner,
     OutputEvent, OutputSubscriber, ProcessIdentity, PtyError, PtyOwner, WorkerConfig, WorkerError,
@@ -2072,6 +2073,13 @@ fn validate_data_start(
         {
             Ok(())
         }
+        (StreamMode::Attach, Some(_))
+            if after_offset.is_some()
+                && selected >= ATTACH_RESUME_VERSION
+                && connection.capabilities.contains(&Capability::AttachResume) =>
+        {
+            Ok(())
+        }
         (StreamMode::Attach, None) if selected < ATTACH_SNAPSHOT_VERSION => Ok(()),
         (StreamMode::Detector, None) => Ok(()),
         (StreamMode::Search, None)
@@ -2092,7 +2100,7 @@ fn validate_data_start(
         )),
         (StreamMode::Attach, Some(_)) if after_offset.is_some() => Err(control_error_message(
             ControlCode::InvalidRequest,
-            "snapshot attachment cannot request an output replay offset",
+            "offset-based attach resume was not negotiated",
             false,
         )),
         (StreamMode::Attach, _) => Err(control_error_message(
@@ -3441,13 +3449,17 @@ async fn serve_data(
         .await;
     }
     // The guard lives for the whole stream, not just the attach branch: it
-    // raises the live-attach count for the basic-query responder.
-    let _attached = attach.is_some().then(|| pty.attach_stream_guard());
+    // counts the stream while it owns the session, which is what the
+    // basic-query responder gates on. Absent role means owner, the behaviour a
+    // daemon that predates the field relies on.
+    let attached = attach
+        .as_ref()
+        .map(|attach| Arc::new(pty.attach_stream_guard(attach.owner.unwrap_or(true))));
     let subscriber = if let Some(attach) = attach {
         let dimensions = attach
             .dimensions
             .map(|dimensions| (dimensions.columns(), dimensions.rows()));
-        let (subscriber, (cols, rows)) = match pty.attach_snapshot(dimensions).await {
+        let (subscriber, (cols, rows)) = match pty.attach_snapshot(dimensions, after_offset).await {
             Ok(result) => result,
             Err(error) => {
                 return write_data_error(
@@ -3475,9 +3487,10 @@ async fn serve_data(
             &[],
         )
         .await?;
-        // The stream is a live attach from here to its end: the worker stops
-        // answering the basic terminal queries while it runs, because the
-        // attached terminal answers them itself.
+        // The stream is a live attach from here to its end: while it owns the
+        // session the worker stops answering the basic terminal queries,
+        // because the owner's terminal answers them itself. A viewer stream
+        // does not stop them.
         subscriber
     } else {
         pty.subscribe_output(after_offset)
@@ -3493,6 +3506,7 @@ async fn serve_data(
         &header.worker_instance_id,
         mode,
         subscriber,
+        attached.as_ref(),
         grant.lease_epoch,
         &mut lease_epoch,
         &peer,
@@ -3523,6 +3537,7 @@ async fn serve_stream_data<R, W>(
     worker_instance_id: &WorkerInstanceId,
     mode: StreamMode,
     subscriber: OutputSubscriber,
+    attached: Option<&Arc<AttachStreamGuard>>,
     expected_lease_epoch: u64,
     lease_epoch: &mut watch::Receiver<u64>,
     peer: &PeerContext,
@@ -3546,6 +3561,7 @@ where
         worker_instance_id,
         mode,
         subscriber,
+        attached,
         expected_lease_epoch,
         lease_epoch,
         peer,
@@ -3708,6 +3724,7 @@ async fn drive_stream<R>(
     worker_instance_id: &WorkerInstanceId,
     mode: StreamMode,
     mut subscriber: OutputSubscriber,
+    attached: Option<&Arc<AttachStreamGuard>>,
     expected_lease_epoch: u64,
     lease_epoch: &mut watch::Receiver<u64>,
     peer: &PeerContext,
@@ -3823,6 +3840,34 @@ where
                         ))).await;
                 }
                 let (input_header, bytes) = input.into_parts();
+                if input_header.worker_instance_id != *worker_instance_id || input_header.stream_id != *stream_id {
+                    return finish_stream(&items, StreamItem::Error(identity_mismatch())).await;
+                }
+                // The daemon reports the stream's ownership role when it
+                // changes mid-stream: a promoted viewer's own terminal answers
+                // the program from then on, so the worker stops answering; a
+                // demoted owner goes the other way.
+                if let FrameKind::AttachOwnership { owner } = input_header.kind {
+                    if !bytes.is_empty() {
+                        return finish_stream(&items, StreamItem::Error(control_error_message(
+                                ControlCode::InvalidRequest,
+                                "attach ownership frame carried a payload",
+                                false,
+                            ))).await;
+                    }
+                    match attached {
+                        Some(guard) => guard.set_owner(owner),
+                        None => {
+                            return finish_stream(&items, StreamItem::Error(control_error_message(
+                                    ControlCode::InvalidRequest,
+                                    "attach ownership frame outside an attach stream",
+                                    false,
+                                ))).await;
+                        }
+                    }
+                    // Not input: no write, no acknowledgement, no sequence.
+                    continue;
+                }
                 let FrameKind::Input { write_id } = input_header.kind else {
                     return finish_stream(&items, StreamItem::Error(control_error_message(
                             ControlCode::InvalidRequest,
@@ -3830,9 +3875,6 @@ where
                             false,
                         ))).await;
                 };
-                if input_header.worker_instance_id != *worker_instance_id || input_header.stream_id != *stream_id {
-                    return finish_stream(&items, StreamItem::Error(identity_mismatch())).await;
-                }
                 if let Err(error) =
                     validate_attach_write_id(&write_id, stream_id, next_input_sequence)
                 {
@@ -4352,6 +4394,8 @@ where
                 worker_instance_id,
                 payload_limit,
                 snapshot,
+                chunk.offset,
+                chunk.total_bytes,
                 &chunk.bytes,
             )
             .await
@@ -4447,6 +4491,14 @@ where
 }
 
 /// Frames one terminal repaint; every fragment carries the same snapshot header.
+///
+/// On a connection that negotiated [`ATTACH_RESUME_VERSION`] or newer, each
+/// fragment also carries its position inside the complete repaint, so a
+/// receiver can tell when a multi-frame repaint is complete.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream framing keeps authenticated stream identity, payload bounds and repaint position explicit"
+)]
 async fn write_terminal_chunks<W>(
     writer: &mut W,
     version: Version,
@@ -4454,21 +4506,34 @@ async fn write_terminal_chunks<W>(
     worker_instance_id: &WorkerInstanceId,
     payload_limit: usize,
     snapshot: WireTerminalSnapshot,
+    repaint_offset: usize,
+    repaint_total_bytes: usize,
     ansi: &[u8],
 ) -> Result<(), WorkerError>
 where
     W: AsyncWrite + Unpin + Send,
 {
-    let header = FrameHeader {
-        version,
-        stream_id: stream_id.clone(),
-        worker_instance_id: worker_instance_id.clone(),
-        kind: FrameKind::TerminalSnapshot { snapshot },
-    };
+    let carries_fragment = version >= pohunek_worker_protocol::ATTACH_RESUME_VERSION;
+    let total = u64::try_from(repaint_total_bytes).unwrap_or(u64::MAX);
+    let mut fragment_offset = u64::try_from(repaint_offset).unwrap_or(u64::MAX);
     for bytes in ansi.chunks(payload_limit) {
+        let header = FrameHeader {
+            version,
+            stream_id: stream_id.clone(),
+            worker_instance_id: worker_instance_id.clone(),
+            kind: FrameKind::TerminalSnapshot {
+                snapshot: snapshot.clone(),
+                fragment: carries_fragment.then_some(pohunek_worker_protocol::RepaintFragment {
+                    offset: fragment_offset,
+                    total_bytes: total,
+                }),
+            },
+        };
         protocol::write_frame_parts(writer, &header, bytes)
             .await
             .map_err(|error| WorkerError::Protocol(error.to_string()))?;
+        fragment_offset =
+            fragment_offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     }
     Ok(())
 }
@@ -8093,6 +8158,9 @@ fn capabilities(version: Version) -> Vec<Capability> {
     if version >= protocol::SUBAGENT_OBSERVATION_VERSION {
         capabilities.push(Capability::SubagentObservation);
     }
+    if version >= ATTACH_RESUME_VERSION {
+        capabilities.push(Capability::AttachResume);
+    }
     if version >= protocol::OUTPUT_SEARCH_VERSION {
         capabilities.push(Capability::OutputSearch);
     }
@@ -10658,6 +10726,7 @@ mod tests {
     fn attach_snapshot_requires_current_negotiated_capability() {
         let attach = AttachStart {
             dimensions: Some(Dimensions::new(120, 40).expect("dimensions")),
+            owner: None,
         };
         let mut current = Connection::new(std::sync::Arc::new(
             crate::identity::PeerContext::for_test(pohunek_platform::process::ProcessIdentity {
@@ -10691,6 +10760,58 @@ mod tests {
     }
 
     #[test]
+    fn attach_resume_requires_the_negotiated_capability_and_offset() {
+        let attach = AttachStart {
+            dimensions: Some(Dimensions::new(120, 40).expect("dimensions")),
+            owner: None,
+        };
+        let mut current = Connection::new(std::sync::Arc::new(
+            crate::identity::PeerContext::for_test(pohunek_platform::process::ProcessIdentity {
+                pid: std::process::id(),
+                start_identity: pohunek_platform::process::StartIdentity::new(1),
+            }),
+        ));
+        current.selected_version = Some(CURRENT_VERSION);
+        current.capabilities.push(Capability::AttachSnapshot);
+        current.capabilities.push(Capability::AttachResume);
+        validate_data_start(&current, StreamMode::Attach, Some(7), Some(&attach))
+            .expect("negotiated resume attach");
+
+        let mut without_capability = Connection::new(std::sync::Arc::new(
+            crate::identity::PeerContext::for_test(pohunek_platform::process::ProcessIdentity {
+                pid: std::process::id(),
+                start_identity: pohunek_platform::process::StartIdentity::new(1),
+            }),
+        ));
+        without_capability.selected_version = Some(CURRENT_VERSION);
+        without_capability
+            .capabilities
+            .push(Capability::AttachSnapshot);
+        let refused = validate_data_start(
+            &without_capability,
+            StreamMode::Attach,
+            Some(7),
+            Some(&attach),
+        )
+        .expect_err("resume without the capability is refused");
+        assert_eq!(refused.code, ControlCode::InvalidRequest);
+
+        let mut previous = Connection::new(std::sync::Arc::new(
+            crate::identity::PeerContext::for_test(pohunek_platform::process::ProcessIdentity {
+                pid: std::process::id(),
+                start_identity: pohunek_platform::process::StartIdentity::new(1),
+            }),
+        ));
+        previous.selected_version = Some(PREVIOUS_VERSION);
+        previous.capabilities.push(Capability::AttachSnapshot);
+        previous.capabilities.push(Capability::AttachResume);
+        let previous_refused =
+            validate_data_start(&previous, StreamMode::Attach, Some(7), Some(&attach))
+                .expect_err("an offset resume below the resume version is refused");
+        assert_eq!(previous_refused.code, ControlCode::InvalidRequest);
+    }
+
+    #[test]
     fn observation_capability_starts_at_private_version_four() {
         let version_four = protocol::CONTROL_PLANE_OBSERVATION_VERSION;
         assert!(capabilities(CURRENT_VERSION).contains(&Capability::ControlPlaneObservation));
@@ -10699,6 +10820,12 @@ mod tests {
         assert!(capabilities(PREVIOUS_VERSION).contains(&Capability::SubagentObservation));
         assert!(!capabilities(version_four).contains(&Capability::SubagentObservation));
         assert!(capabilities(version_four).contains(&Capability::AttachSnapshot));
+    }
+
+    #[test]
+    fn attach_resume_capability_starts_at_private_version_nine() {
+        assert!(capabilities(CURRENT_VERSION).contains(&Capability::AttachResume));
+        assert!(!capabilities(PREVIOUS_VERSION).contains(&Capability::AttachResume));
     }
 
     #[test]
@@ -10885,6 +11012,7 @@ mod tests {
                 &worker_instance_id,
                 StreamMode::Attach,
                 subscriber,
+                None,
                 0,
                 &mut lease_rx,
                 &owner_peer(&served_owner),
@@ -11012,6 +11140,7 @@ mod tests {
                 &served_instance,
                 StreamMode::Attach,
                 subscriber,
+                None,
                 0,
                 &mut lease_rx,
                 &owner_peer(&served_owner),
@@ -11153,6 +11282,7 @@ mod tests {
                 &served_instance,
                 StreamMode::Attach,
                 subscriber,
+                None,
                 0,
                 &mut lease_rx,
                 &owner_peer(&served_owner),
@@ -12077,6 +12207,8 @@ mod tests {
             &worker_instance_id,
             MAX_DATA_PAYLOAD_BYTES,
             snapshot.clone(),
+            0,
+            ansi.len(),
             &ansi,
         )
         .await
@@ -12089,12 +12221,25 @@ mod tests {
                 .expect("read terminal snapshot frame")
                 .expect("terminal snapshot frame");
             let (header, bytes) = frame.into_parts();
-            assert!(matches!(
-                header.kind,
-                FrameKind::TerminalSnapshot {
-                    snapshot: ref framed
-                } if framed == &snapshot
-            ));
+            // CURRENT_VERSION carries the fragment position, so every frame
+            // of the repaint reports where its payload sits in the whole.
+            let FrameKind::TerminalSnapshot {
+                snapshot: ref framed,
+                fragment,
+            } = header.kind
+            else {
+                panic!("expected a terminal snapshot frame");
+            };
+            assert_eq!(framed, &snapshot);
+            let fragment = fragment.expect("v9 frames carry their repaint position");
+            assert_eq!(
+                fragment.offset,
+                u64::try_from(repaint.len()).unwrap_or(u64::MAX)
+            );
+            assert_eq!(
+                fragment.total_bytes,
+                u64::try_from(ansi.len()).unwrap_or(u64::MAX)
+            );
             assert!(bytes.len() <= MAX_DATA_PAYLOAD_BYTES);
             repaint.extend_from_slice(&bytes);
         }

@@ -580,7 +580,32 @@ fn status_agent_label(value: &serde_json::Value, current: &str) -> String {
 /// Returns [`CliError`] if the daemon is unreachable, the host cannot be
 /// resolved, attach negotiation fails, terminal raw mode cannot be configured, or
 /// raw I/O fails.
-pub(crate) async fn run_attach(host: &str, paths: &Paths, target: &Target) -> Result<(), CliError> {
+pub(crate) async fn run_attach(
+    host: &str,
+    paths: &Paths,
+    target: &Target,
+    take: bool,
+) -> Result<(), CliError> {
+    // The mode cleanup a stream that kept the terminal owes. It survives the
+    // small-terminal reset of the resume memory below, so a window that shrank
+    // during the outage still gets the cleanup, and every exit path of the
+    // loop writes it exactly once here. (#2536 R19/R20/R21, review findings 5
+    // and 12)
+    let mut cleanup_owed = false;
+    let result = run_attach_loop(host, paths, target, take, &mut cleanup_owed).await;
+    if cleanup_owed {
+        finish_kept_terminal();
+    }
+    result
+}
+
+async fn run_attach_loop(
+    host: &str,
+    paths: &Paths,
+    target: &Target,
+    take: bool,
+    cleanup_owed: &mut bool,
+) -> Result<(), CliError> {
     // Every connection of this attach, retries and menu actions included, goes
     // to the peer the name selects now.
     let host = &PinnedHost::resolve(host).await?;
@@ -602,8 +627,26 @@ pub(crate) async fn run_attach(host: &str, paths: &Paths, target: &Target) -> Re
     // through `wait_for_attach_reconnect` returning `true` — a fresh
     // `Reattach` probe — and a further refusal is always confirmable.
     let mut reattaching = false;
+    // Offset resume memory across the reconnect loop: each framed attach
+    // updates it, and the next attach presents it as a resume point.
+    let mut framed_resume = FramedResume::default();
+    // Shadow grid of the attach modal, carried across reconnects so a resumed
+    // reattach keeps the screen instead of starting from an empty compositor.
+    let mut shadow_compositor: Option<Compositor> = None;
+    // `--take` claims the role on the attach the user started, not on every
+    // automatic reconnect: a reconnect that repeated it would steal the role
+    // back from a client that legitimately took over during the outage.
+    let mut first_attach = true;
 
     loop {
+        // A terminal too short for the menu is not tracked across reconnects:
+        // its next attach starts from a snapshot and sends no resume point.
+        if !resume_allowed_for_terminal(terminal_size(libc::STDOUT_FILENO).map(|(_, rows)| rows)) {
+            framed_resume = FramedResume::default();
+        }
+        // Whether the next attach presents a resume point: a resumed reconnect
+        // keeps the terminal (screen and modes) and prints no retry line.
+        let resuming = framed_resume.resume_point().is_some();
         // `run_attach_once` maps every raw stream outcome to
         // `AttachStreamEnd`, and every other request runs on the menu or
         // subscription connections, which never return here. Request errors
@@ -618,6 +661,10 @@ pub(crate) async fn run_attach(host: &str, paths: &Paths, target: &Target) -> Re
             origin_session_id.clone(),
             origin_daemon_id.clone(),
             origin_worker_id.clone(),
+            take && first_attach,
+            &mut framed_resume,
+            &mut shadow_compositor,
+            cleanup_owed,
         )
         .await
         {
@@ -651,6 +698,7 @@ pub(crate) async fn run_attach(host: &str, paths: &Paths, target: &Target) -> Re
             }
             Err(error) => return Err(error),
         };
+        first_attach = false;
         if let AttachStreamEnd::SessionRemoved { worktrees_failed } = end {
             if worktrees_failed > 0 {
                 eprintln!(
@@ -672,6 +720,7 @@ pub(crate) async fn run_attach(host: &str, paths: &Paths, target: &Target) -> Re
                     &attach_config.reconnect,
                     deadline,
                     attempt,
+                    resuming,
                 )
                 .await?
                 {
@@ -679,7 +728,9 @@ pub(crate) async fn run_attach(host: &str, paths: &Paths, target: &Target) -> Re
                 }
                 reattaching = true;
             }
-            AttachReconnectPermit::Disabled => return Ok(()),
+            AttachReconnectPermit::Disabled => {
+                return Ok(());
+            }
             AttachReconnectPermit::WindowExpired => {
                 eprintln!(
                     "[pohunek] attach reconnect window expired for session {}",
@@ -699,6 +750,20 @@ pub(crate) async fn run_attach(host: &str, paths: &Paths, target: &Target) -> Re
     }
 }
 
+/// Writes the mode cleanup when the last stream kept the terminal for a resume
+/// that never happened — the reconnect window or the attempt budget ran out —
+/// so the shell never inherits the agent's modes. (#2536 R19)
+fn finish_kept_terminal() {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(ATTACH_TERMINAL_MODE_CLEANUP);
+    let _ = stdout.flush();
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one attach attempt threads host, origin, take, resume memory, the carried shadow grid and the cleanup debt through a single call"
+)]
 async fn run_attach_once(
     host: &PinnedHost,
     paths: &Paths,
@@ -706,18 +771,36 @@ async fn run_attach_once(
     origin_session_id: Option<SessionId>,
     origin_daemon_id: Option<String>,
     origin_worker_id: Option<String>,
+    take: bool,
+    framed_resume: &mut FramedResume,
+    shadow_compositor: &mut Option<Compositor>,
+    cleanup_owed: &mut bool,
 ) -> Result<AttachStreamEnd, CliError> {
     let initial_dimensions = current_terminal_dimensions();
+    let resume_point = framed_resume.resume_point();
+    let resumed = resume_point.is_some();
     let attach_request = build_attach_request(
         target,
         initial_dimensions,
         origin_session_id,
         origin_daemon_id,
         origin_worker_id,
+        take.then_some(protocol::AttachOwnership::Take),
+        Some(attach_client_label()),
+        Some(protocol::AttachStreamFormat::Framed),
+        resume_point,
     )?;
     let mut client = Client::connect_pinned(host, paths).await?;
     let result = client.request(&attach_request).await?;
     let attach: SessionAttachResult = protocol::tolerant::from_value(result)?;
+    // A daemon that predates framed attaches ignores the request and echoes
+    // no format: the client falls back to the raw stream.
+    let framed = attach.stream_format == Some(protocol::AttachStreamFormat::Framed);
+    if attach.is_owner == Some(false) {
+        eprintln!(
+            "pohunek: attached as a viewer; another client owns this session's size and input"
+        );
+    }
 
     // Open the raw second connection over the same transport as the control
     // connection. The SDK writes the daemon attach prelude before returning, so
@@ -733,6 +816,11 @@ async fn run_attach_once(
                 paths,
                 target,
                 initial_dimensions,
+                framed_resume,
+                shadow_compositor,
+                framed,
+                resumed,
+                cleanup_owed,
             ))
             .await
         }
@@ -745,6 +833,11 @@ async fn run_attach_once(
                 paths,
                 target,
                 initial_dimensions,
+                framed_resume,
+                shadow_compositor,
+                framed,
+                resumed,
+                cleanup_owed,
             ))
             .await
         }
@@ -765,6 +858,10 @@ enum AttachStreamEnd {
 }
 
 /// Bridges the terminal and stream after attach negotiation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the attach future threads the pinned host, paths, target, terminal size, resume memory and framing through one call"
+)]
 async fn attach_over_stream<S>(
     stream: S,
     mut client: Client,
@@ -773,6 +870,11 @@ async fn attach_over_stream<S>(
     paths: &Paths,
     target: &Target,
     initial_dimensions: Option<TerminalDimensions>,
+    framed_resume: &mut FramedResume,
+    shadow_compositor: &mut Option<Compositor>,
+    framed: bool,
+    resumed: bool,
+    cleanup_owed: &mut bool,
 ) -> Result<AttachStreamEnd, CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -791,8 +893,14 @@ where
             target.session_id.clone(),
             snapshot.clone(),
         );
+        // A resumed reconnect keeps the shadow grid the previous stream fed,
+        // so the menu background and the screen survive the gap; a repaint
+        // resets it when it arrives.
+        let compositor = shadow_compositor
+            .take()
+            .unwrap_or_else(|| Compositor::new(cols, rows));
         let state = ModalState {
-            compositor: Compositor::new(cols, rows),
+            compositor,
             snapshot,
             pending_output: Vec::new(),
             active: false,
@@ -818,6 +926,11 @@ where
         modal,
         status_updates,
         initial_dimensions,
+        framed_resume,
+        shadow_compositor,
+        framed,
+        resumed,
+        cleanup_owed,
     )
     .await
 }
@@ -844,12 +957,20 @@ async fn load_initial_status_snapshot(
 // (identical on either side), never the host. The `origin_*` pair is the
 // session+daemon this client runs inside; reporting it lets the daemon reject a
 // self-feeding attach (see [`self_feedback_origin`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the attach request carries every optional attach attribute the daemon validates separately"
+)]
 fn build_attach_request(
     target: &Target,
     initial_dimensions: Option<TerminalDimensions>,
     origin_session_id: Option<SessionId>,
     origin_daemon_id: Option<String>,
     origin_worker_id: Option<String>,
+    ownership: Option<protocol::AttachOwnership>,
+    client_label: Option<String>,
+    stream_format: Option<protocol::AttachStreamFormat>,
+    resume: Option<protocol::AttachResumePoint>,
 ) -> Result<Request, CliError> {
     request_with_params(
         method::SESSION_ATTACH,
@@ -859,8 +980,294 @@ fn build_attach_request(
             origin_session_id,
             origin_daemon_id,
             origin_worker_id,
+            ownership,
+            client_label,
+            stream_format,
+            resume,
         },
     )
+}
+
+/// Non-secret label `session.inspect` shows for this attach client.
+///
+/// The process id disambiguates concurrent attaches from the same host without
+/// exposing a path or identity. Bounded well under the daemon's 64-byte limit.
+fn attach_client_label() -> String {
+    format!("cli-{}", std::process::id())
+}
+
+/// Whether a terminal of `rows` rows may carry a resume point across a
+/// reconnect. A terminal shorter than [`MIN_ROWS_FOR_MENU`] is not tracked
+/// across reconnects: its next attach starts from a snapshot and sends no
+/// resume point (the stderr retry line stays as today). A non-tty output
+/// (`None`) keeps the resume: bytes are applied to the pipe either way.
+/// (#2536 R21)
+fn resume_allowed_for_terminal(rows: Option<u16>) -> bool {
+    rows.is_none_or(|rows| rows >= MIN_ROWS_FOR_MENU)
+}
+
+/// Whether the teardown keeps the terminal (screen and modes) across a
+/// reconnect: only a framed stream that ended as a plain close and still has
+/// a resume point resumes, so only then is the mode cleanup withheld — it is
+/// never written before a resume. (#2536 R19, review finding 2)
+fn keeps_terminal_across_reconnect(framed: bool, outcome_closed: bool, resume_point: bool) -> bool {
+    framed && outcome_closed && resume_point
+}
+
+/// Resume memory a framed CLI attach carries across reconnects.
+///
+/// The decoder fills it from the frames it applies; the next attach presents
+/// it as a resume point, so a short outage replays only the missing bytes.
+#[derive(Debug, Default, Clone)]
+struct FramedResume {
+    runtime: Option<protocol::SessionRuntimeIdentity>,
+    last_offset: Option<protocol::OutputOffset>,
+}
+
+impl FramedResume {
+    /// The resume point the next attach presents; `None` while the stream
+    /// carried no runtime or no applied offset yet.
+    fn resume_point(&self) -> Option<protocol::AttachResumePoint> {
+        let runtime = self.runtime.as_ref()?;
+        let last_offset = self.last_offset?;
+        protocol::AttachResumePoint::new(
+            runtime.worker_instance_id().to_owned(),
+            runtime.runtime_generation(),
+            last_offset,
+        )
+        .ok()
+    }
+}
+
+/// One decoded frame event of a framed attach stream.
+#[derive(Debug)]
+enum FramedEvent {
+    /// PTY bytes to show; the client has applied everything below `next`.
+    Bytes {
+        payload: Vec<u8>,
+        next: Option<protocol::OutputOffset>,
+    },
+    /// One fragment of a terminal repaint.
+    ///
+    /// Applied like bytes, but the resume point moves to the snapshot
+    /// watermark only once the whole repaint arrived (`complete`); a cut
+    /// inside the repaint leaves no resume point, so the next attach starts
+    /// from a snapshot instead of replaying onto a half-repainted screen.
+    Repaint {
+        payload: Vec<u8>,
+        /// Terminal geometry at the snapshot point.
+        dimensions: (u16, u16),
+        /// Output offset the snapshot represents.
+        watermark: protocol::OutputOffset,
+        /// Whether this fragment completes the repaint.
+        complete: bool,
+    },
+    /// The runtime the following offsets belong to.
+    Runtime(protocol::SessionRuntimeIdentity),
+    /// The stream reported an output range it no longer retains.
+    ///
+    /// The repaint that follows carries its own watermark, and the bytes below
+    /// the gap were never applied, so the resume point goes: a resume point
+    /// recorded before the gap would name an offset this client never saw.
+    Gap,
+    /// The runtime's output ended; the daemon closes the stream after it.
+    Exit,
+}
+
+/// Incremental decoder of the length-prefixed framed attach stream.
+struct FramedDecoder {
+    buffer: Vec<u8>,
+}
+
+impl FramedDecoder {
+    fn new() -> Self {
+        Self { buffer: Vec::new() }
+    }
+
+    /// Decodes every complete frame in `input`, keeping the tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Io`] when a frame exceeds its bound or a document
+    /// is malformed.
+    fn feed(&mut self, input: &[u8]) -> Result<Vec<FramedEvent>, CliError> {
+        self.buffer.extend_from_slice(input);
+        // A refused redeem answers the attach connection with one JSON line
+        // before any frame exists (the daemon validates the token before it
+        // streams). Reading it as a length prefix would turn the `{` into a
+        // ~2 GB frame size and report a meaningless framing error instead of
+        // the daemon's typed refusal.
+        if let Some(line_error) = self.take_refusal_line() {
+            return Err(line_error);
+        }
+        if self.buffer.first() == Some(&b'{') {
+            // The refusal line arrived in pieces: a frame's length prefix never
+            // starts with `{`, so this is still the line. Wait for its end
+            // instead of reading the partial line as a frame length.
+            if self.buffer.len() > MAX_REFUSAL_LINE_BYTES {
+                return Err(framing_error(format!(
+                    "framed attach refusal line exceeds {MAX_REFUSAL_LINE_BYTES} bytes"
+                )));
+            }
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        loop {
+            if self.buffer.len() < 4 {
+                break;
+            }
+            let length = u32::from_be_bytes([
+                self.buffer[0],
+                self.buffer[1],
+                self.buffer[2],
+                self.buffer[3],
+            ]);
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            if length > protocol::MAX_ATTACH_FRAME_BYTES {
+                return Err(framing_error(format!(
+                    "framed attach frame is {length} bytes; maximum is {}",
+                    protocol::MAX_ATTACH_FRAME_BYTES
+                )));
+            }
+            if self.buffer.len() < 4 + length {
+                break;
+            }
+            let rest = self.buffer.split_off(4 + length);
+            let document = std::mem::take(&mut self.buffer);
+            self.buffer = rest;
+            // Decode tolerantly: a frame kind a newer daemon added maps to
+            // `Unknown` and is ignored whole below, instead of failing the
+            // attach. The payload rules of the known kinds still apply.
+            let frame =
+                protocol::tolerant::from_slice::<protocol::AttachStreamFrame>(&document[4..])
+                    .map_err(|error| {
+                        framing_error(format!("framed attach frame is invalid: {error}"))
+                    })?;
+            frame
+                .validate()
+                .map_err(|error| framing_error(error.to_string()))?;
+            match frame.kind {
+                protocol::AttachStreamFrameKind::Runtime { runtime } => {
+                    events.push(FramedEvent::Runtime(runtime));
+                }
+                protocol::AttachStreamFrameKind::Replay { offset }
+                | protocol::AttachStreamFrameKind::Output { offset } => {
+                    let applied = protocol::OutputOffset::new(
+                        offset.get().saturating_add(frame.payload().len() as u64),
+                    );
+                    events.push(FramedEvent::Bytes {
+                        payload: frame.payload(),
+                        next: Some(applied),
+                    });
+                }
+                protocol::AttachStreamFrameKind::Snapshot {
+                    ref snapshot,
+                    ref fragment,
+                } => {
+                    // A snapshot repaints the screen from its watermark; the
+                    // offsets below it are obsolete. The watermark becomes the
+                    // resume point only once the last fragment arrived.
+                    let payload = frame.payload();
+                    let complete = fragment.as_ref().is_none_or(|fragment| {
+                        let end = fragment
+                            .offset
+                            .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+                        end >= fragment.total_bytes
+                    });
+                    events.push(FramedEvent::Repaint {
+                        payload,
+                        dimensions: (snapshot.dimensions.cols(), snapshot.dimensions.rows()),
+                        watermark: snapshot.watermark,
+                        complete,
+                    });
+                }
+                // The missing range is not replayed; the snapshot that follows
+                // repaints and carries its own watermark, and the resume point
+                // recorded before the gap would name an offset this client
+                // never applied. A frame kind this build does not know is
+                // ignored whole: its payload was never part of this client's
+                // offset contract.
+                protocol::AttachStreamFrameKind::Gap { .. } => events.push(FramedEvent::Gap),
+                protocol::AttachStreamFrameKind::Unknown => {}
+                protocol::AttachStreamFrameKind::Exit => events.push(FramedEvent::Exit),
+            }
+        }
+        Ok(events)
+    }
+}
+
+fn framing_error(message: String) -> CliError {
+    CliError::Io(std::io::Error::other(message))
+}
+
+/// Upper bound on the one-line JSON refusal a refused redeem may open with.
+///
+/// The daemon writes a single response line, so a stream that starts with `{`
+/// and grows past this without a newline is not a refusal.
+const MAX_REFUSAL_LINE_BYTES: usize = 64 * 1024;
+
+impl FramedDecoder {
+    /// Consumes a one-line JSON refusal if the stream opened with one.
+    ///
+    /// Returns `None` while no complete line arrived yet and while the stream
+    /// carries frames: a frame's length prefix never starts with `{`, so the
+    /// first byte tells the two apart.
+    fn take_refusal_line(&mut self) -> Option<CliError> {
+        if self.buffer.first() != Some(&b'{') {
+            return None;
+        }
+        let newline = self.buffer.iter().position(|byte| *byte == b'\n')?;
+        let line: Vec<u8> = self.buffer.drain(..=newline).collect();
+        Some(refusal_error(&line))
+    }
+}
+
+/// Maps a refused attach's JSON line onto the daemon's typed error.
+///
+/// The line is a serialized [`protocol::Response`] carrying the error the
+/// redeem refused with (`session_not_running`, `attach_self_feedback`, ...);
+/// reporting it as such is what lets the caller decide about the session.
+fn refusal_error(line: &[u8]) -> CliError {
+    match protocol::tolerant::from_slice::<protocol::Response>(line) {
+        Ok(response) => match response.into_result() {
+            Ok(_value) => framing_error(
+                "framed attach opened with a response line that carries no error".to_owned(),
+            ),
+            Err(error) => CliError::Protocol(error),
+        },
+        Err(error) => framing_error(format!(
+            "framed attach opened with an undecodable refusal line: {error}"
+        )),
+    }
+}
+
+/// Feeds one read into the framed decoder and applies the decoded frames.
+fn feed_framed_events(
+    input: &[u8],
+    framed_decoder: &mut Option<FramedDecoder>,
+    framed_resume: &mut FramedResume,
+) -> Result<Vec<FramedEvent>, CliError> {
+    let Some(decoder) = framed_decoder.as_mut() else {
+        return Ok(Vec::new());
+    };
+    let events = decoder.feed(input)?;
+    for event in &events {
+        match event {
+            FramedEvent::Runtime(runtime) => {
+                // Offsets belong to one runtime life: a restarted worker (or a
+                // recreated one) makes the remembered offset foreign, and
+                // presenting it would replay another life's range onto this
+                // screen. (#2536 R5, review finding 7)
+                if framed_resume.runtime.as_ref() != Some(runtime) {
+                    framed_resume.last_offset = None;
+                }
+                framed_resume.runtime = Some(runtime.clone());
+            }
+            FramedEvent::Gap => framed_resume.last_offset = None,
+            FramedEvent::Bytes { .. } | FramedEvent::Repaint { .. } | FramedEvent::Exit => {}
+        }
+    }
+    Ok(events)
 }
 
 /// The (session, daemon instance) this attach is being launched from, when
@@ -910,13 +1317,19 @@ fn build_inspect_request(target: &Target) -> Result<Request, CliError> {
     )
 }
 
-fn build_resize_request(target: &Target, cols: u16, rows: u16) -> Result<Request, CliError> {
+fn build_resize_request(
+    target: &Target,
+    cols: u16,
+    rows: u16,
+    attach: Option<&str>,
+) -> Result<Request, CliError> {
     request_with_params(
         method::SESSION_RESIZE,
         &SessionResizeParams {
             session_id: SessionId(target.session_id.clone()),
             cols,
             rows,
+            attach: attach.map(str::to_owned),
         },
     )
 }
@@ -1772,6 +2185,7 @@ fn config_error(message: String) -> CliError {
 async fn apply_terminal_resize<W>(
     client: &mut Client,
     target: &Target,
+    stream_id: &str,
     modal: &mut Option<ModalState>,
     menu: &mut MenuRuntime,
     stdout: &mut W,
@@ -1782,7 +2196,7 @@ where
     let Some(dimensions) = current_terminal_dimensions() else {
         return Ok(());
     };
-    apply_terminal_dimensions(client, target, modal, menu, stdout, dimensions).await
+    apply_terminal_dimensions(client, target, stream_id, modal, menu, stdout, dimensions).await
 }
 
 /// Applies known dimensions to the shadow grid and daemon PTY.
@@ -1791,6 +2205,7 @@ where
 async fn apply_terminal_dimensions<W>(
     client: &mut Client,
     target: &Target,
+    stream_id: &str,
     modal: &mut Option<ModalState>,
     menu: &mut MenuRuntime,
     stdout: &mut W,
@@ -1808,7 +2223,9 @@ where
     if let Some(modal) = modal.as_mut() {
         modal.compositor.resize(cols, rows);
     }
-    if let Ok(request) = build_resize_request(target, cols, rows) {
+    // The resize is attributed to this attach stream, so the daemon applies it
+    // only when this client owns the session and refuses it otherwise.
+    if let Ok(request) = build_resize_request(target, cols, rows, Some(stream_id)) {
         let _ = client.request(&request).await;
     }
     Ok(())
@@ -1829,6 +2246,7 @@ fn resize_after_signal_registration(
 async fn apply_resize_after_signal_registration<W>(
     client: &mut Client,
     target: &Target,
+    stream_id: &str,
     ui: (&mut Option<ModalState>, &mut MenuRuntime, &mut W),
     initial_dimensions: Option<TerminalDimensions>,
 ) -> Result<(), CliError>
@@ -1841,7 +2259,7 @@ where
     else {
         return Ok(());
     };
-    apply_terminal_dimensions(client, target, modal, menu, stdout, dimensions).await
+    apply_terminal_dimensions(client, target, stream_id, modal, menu, stdout, dimensions).await
 }
 
 async fn handle_stdin_input<O>(
@@ -2003,6 +2421,10 @@ struct AttachIo<S, I, O> {
     clippy::too_many_lines,
     reason = "the attach select loop keeps stream input, output, stdin, resize, status and menu ordering in one place"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the attach loop threads the stream, control context, menu state and resume memory through one loop"
+)]
 async fn forward_attached_stream<S, I, O>(
     io: AttachIo<S, I, O>,
     mut client: Client,
@@ -2011,6 +2433,11 @@ async fn forward_attached_stream<S, I, O>(
     mut modal: Option<ModalState>,
     mut status_updates: Option<StatusUpdates>,
     initial_dimensions: Option<TerminalDimensions>,
+    framed_resume: &mut FramedResume,
+    shadow_compositor: &mut Option<Compositor>,
+    framed: bool,
+    resumed: bool,
+    cleanup_owed: &mut bool,
 ) -> Result<AttachStreamEnd, CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2037,12 +2464,21 @@ where
     apply_resize_after_signal_registration(
         &mut client,
         &control.target,
+        &stream_id,
         (&mut modal, &mut menu, &mut stdout),
         initial_dimensions,
     )
     .await?;
 
     let mut stream_input = PendingStreamInput::default();
+    let mut framed_decoder = framed.then(FramedDecoder::new);
+    // A resume point the daemon cannot serve (it answered a raw stream, so the
+    // repaint never comes) still leaves the terminal modes of the kept stream
+    // set. Reset them before the first raw byte so the shell never inherits
+    // them. (#2536 R20)
+    if resumed && !framed {
+        restore_terminal_output_modes(&mut stdout).await?;
+    }
     let outcome: Result<AttachStreamEnd, CliError> = async {
         loop {
             if stream_input.detaching {
@@ -2103,6 +2539,125 @@ where
                     }
                     let input = &socket_buf[..read];
                     let args = (&control.target, &mut terminal);
+                    if framed_decoder.is_some() {
+                        let events = feed_framed_events(input, &mut framed_decoder, framed_resume)?;
+                        // A repaint on a resumed stream means the daemon fell
+                        // back to the snapshot seed: the terminal was kept
+                        // across the reconnect, so reset its modes before the
+                        // repaint, exactly once.
+                        let mut repaint_reset = false;
+                        for event in events {
+                            match event {
+                                FramedEvent::Runtime(_) | FramedEvent::Gap => {}
+                                FramedEvent::Exit => {
+                                    // The runtime ended. The daemon closes the
+                                    // stream after this frame, so settle it like
+                                    // any close: a menu Remove or Kill that was
+                                    // running reports its result here.
+                                    if let Some(end) = handle_socket_read(
+                                        &[],
+                                        &mut stdout,
+                                        &mut modal,
+                                        &mut menu,
+                                        args,
+                                    )
+                                    .await?
+                                    {
+                                        let end = settle_stream_close(
+                                            end,
+                                            &control.target,
+                                            &mut menu,
+                                            &mut modal,
+                                            &mut terminal,
+                                            &mut stdout,
+                                        )
+                                        .await?;
+                                        return Ok(end);
+                                    }
+                                    return Ok(AttachStreamEnd::StreamClosed);
+                                }
+                                FramedEvent::Bytes { payload, next } => {
+                                    if let Some(next) = next {
+                                        framed_resume.last_offset = Some(next);
+                                    }
+                                    if let Some(end) = handle_socket_output(
+                                        &payload,
+                                        &mut stdout,
+                                        &mut modal,
+                                        &mut menu,
+                                    )
+                                    .await?
+                                    {
+                                        let end = settle_stream_close(
+                                            end,
+                                            &control.target,
+                                            &mut menu,
+                                            &mut modal,
+                                            &mut terminal,
+                                            &mut stdout,
+                                        )
+                                        .await?;
+                                        return Ok(end);
+                                    }
+                                }
+                                FramedEvent::Repaint {
+                                    payload,
+                                    dimensions,
+                                    watermark,
+                                    complete,
+                                } => {
+                                    if complete {
+                                        framed_resume.last_offset = Some(watermark);
+                                    } else {
+                                        // Cut inside the repaint: no resume point.
+                                        framed_resume.last_offset = None;
+                                    }
+                                    if resumed && !repaint_reset {
+                                        repaint_reset = true;
+                                        restore_terminal_output_modes(&mut stdout).await?;
+                                    }
+                                    if let Some(modal) = modal.as_mut() {
+                                        // A repaint redraws the screen from
+                                        // scratch, so the shadow grid restarts
+                                        // with it (a carried grid from a resumed
+                                        // reconnect would otherwise be stale).
+                                        let (cols, rows) = dimensions;
+                                        modal.compositor = Compositor::new(cols, rows);
+                                        modal.pending_output.clear();
+                                    }
+                                    if let Some(end) = handle_socket_output(
+                                        &payload,
+                                        &mut stdout,
+                                        &mut modal,
+                                        &mut menu,
+                                    )
+                                    .await?
+                                    {
+                                        let end = settle_stream_close(
+                                            end,
+                                            &control.target,
+                                            &mut menu,
+                                            &mut modal,
+                                            &mut terminal,
+                                            &mut stdout,
+                                        )
+                                        .await?;
+                                        return Ok(end);
+                                    }
+                                }
+                            }
+                        }
+                        if read > 0 {
+                            continue;
+                        }
+                        // A framed EOF settles like a raw close.
+                        if let Some(end) =
+                            handle_socket_read(&[], &mut stdout, &mut modal, &mut menu, args).await?
+                        {
+                            return Ok(end);
+                        }
+                        continue;
+                    }
                     if let Some(end) =
                         handle_socket_read(input, &mut stdout, &mut modal, &mut menu, args).await?
                     {
@@ -2138,6 +2693,7 @@ where
                     apply_terminal_resize(
                         &mut client,
                         &control.target,
+                        &stream_id,
                         &mut modal,
                         &mut menu,
                         &mut stdout,
@@ -2173,12 +2729,31 @@ where
     }
     .await;
 
+    // A framed stream that ends closed with a resume point reconnects with
+    // that point: the terminal (screen and modes) is kept across the resumed
+    // reconnect, so the mode cleanup is never written before a resume. A
+    // stream ending any other way, or without a resume point, restores as
+    // today.
+    let keep_terminal = keeps_terminal_across_reconnect(
+        framed,
+        matches!(&outcome, Ok(AttachStreamEnd::StreamClosed)),
+        framed_resume.resume_point().is_some(),
+    );
+    *cleanup_owed = keep_terminal;
     // Best-effort restore; do not mask the loop's real outcome with a teardown
     // write error.
     let teardown = async {
         let _ = close_modal(&mut stdout, modal.as_mut()).await;
-        let _ = terminal_output.restore(&mut stdout).await;
+        if keep_terminal {
+            terminal_output.give_up();
+        } else {
+            let _ = terminal_output.restore(&mut stdout).await;
+        }
         let _ = stdout.flush().await;
+        // Carry the shadow grid to the next attach of the reconnect loop.
+        if let Some(modal) = modal.take() {
+            *shadow_compositor = Some(modal.compositor);
+        }
     };
     if time::timeout(OUTPUT_FLUSH_BEFORE_RESTORE_TIMEOUT, teardown)
         .await
@@ -2230,21 +2805,26 @@ async fn wait_for_attach_reconnect(
     config: &AttachReconnectConfig,
     deadline: time::Instant,
     attempt: usize,
+    resuming: bool,
 ) -> Result<bool, CliError> {
     let now = time::Instant::now();
     if now >= deadline {
         return Ok(false);
     }
     let delay = reconnect_attempt_delay(config.interval, attempt, deadline - now);
-    eprintln!(
-        "[pohunek] attach stream closed; retrying session {} in {:.1}s \
-         (attempt {} of {}, {:.1}s window remaining)",
-        target.session_id,
-        delay.as_secs_f64(),
-        attempt,
-        config.max_attempts,
-        (deadline - now).as_secs_f64()
-    );
+    // A resumed reconnect keeps the terminal untouched between the streams,
+    // so no retry line is written to the tty either.
+    if !resuming {
+        eprintln!(
+            "[pohunek] attach stream closed; retrying session {} in {:.1}s \
+             (attempt {} of {}, {:.1}s window remaining)",
+            target.session_id,
+            delay.as_secs_f64(),
+            attempt,
+            config.max_attempts,
+            (deadline - now).as_secs_f64()
+        );
+    }
     time::sleep(delay).await;
 
     loop {
@@ -3242,6 +3822,11 @@ mod tests {
                 None,
                 None,
                 None,
+                &mut FramedResume::default(),
+                &mut None,
+                false,
+                false,
+                &mut false,
             )),
         )
         .await;
@@ -3389,7 +3974,31 @@ mod tests {
         modal: Option<ModalState>,
         scenario: impl std::future::Future<Output = T>,
     ) -> T {
+        run_attach_against_framed(
+            stream,
+            terminal_input,
+            stdout,
+            modal,
+            false,
+            false,
+            scenario,
+        )
+        .await
+    }
+
+    async fn run_attach_against_framed<T>(
+        stream: DuplexStream,
+        terminal_input: DuplexStream,
+        stdout: GatedTerminal,
+        modal: Option<ModalState>,
+        framed: bool,
+        resumed: bool,
+        scenario: impl std::future::Future<Output = T>,
+    ) -> T {
         let (client, _server, paths, _socket) = connect_stdin_test_client().await;
+        let mut test_resume = FramedResume::default();
+        let mut test_shadow = None;
+        let mut test_cleanup = false;
         let mut attach = Box::pin(forward_attached_stream(
             AttachIo {
                 stream,
@@ -3406,6 +4015,11 @@ mod tests {
             modal,
             None,
             None,
+            &mut test_resume,
+            &mut test_shadow,
+            framed,
+            resumed,
+            &mut test_cleanup,
         ));
         tokio::select! {
             end = &mut attach => panic!("the attach loop ended: {end:?}"),
@@ -3847,6 +4461,10 @@ mod tests {
             Some(SessionId("s-42".to_owned())),
             Some("daemon-xyz".to_owned()),
             Some("worker-xyz".to_owned()),
+            None,
+            None,
+            None,
+            None,
         )
         .expect("request");
 
@@ -3904,7 +4522,8 @@ mod tests {
         // The attach request carries only the session id; the host selects
         // the transport and never enters the request body.
         let remote: Target = "host-b/s-42".parse().expect("target");
-        let request = build_attach_request(&remote, None, None, None, None).expect("request");
+        let request = build_attach_request(&remote, None, None, None, None, None, None, None, None)
+            .expect("request");
 
         assert_request(
             &request,
@@ -3918,7 +4537,7 @@ mod tests {
     #[test]
     fn resize_request_extracts_session_id_regardless_of_host() {
         let remote: Target = "host-b/s-42".parse().expect("target");
-        let request = build_resize_request(&remote, 120, 40).expect("request");
+        let request = build_resize_request(&remote, 120, 40, None).expect("request");
 
         assert_request(
             &request,
@@ -4337,6 +4956,522 @@ mod tests {
             assert_eq!(state, confirm);
             assert!(effects.is_empty(), "{keys:?}");
         }
+    }
+
+    /// A terminal shorter than the menu rows sends no resume point on the next
+    /// attach; a taller or non-tty one keeps it. (#2536 R21)
+    #[test]
+    fn a_small_terminal_drops_the_resume_point() {
+        assert!(!resume_allowed_for_terminal(Some(MIN_ROWS_FOR_MENU - 1)));
+        assert!(resume_allowed_for_terminal(Some(MIN_ROWS_FOR_MENU)));
+        assert!(resume_allowed_for_terminal(Some(40)));
+        assert!(
+            resume_allowed_for_terminal(None),
+            "a non-tty keeps the resume"
+        );
+    }
+
+    /// Only a framed stream that ended as a plain close with a resume point
+    /// keeps the terminal across the reconnect; every other combination
+    /// restores the modes as today. (#2536 R19, review finding 2)
+    #[test]
+    fn only_a_resumable_framed_close_keeps_the_terminal() {
+        assert!(keeps_terminal_across_reconnect(true, true, true));
+        assert!(!keeps_terminal_across_reconnect(true, true, false));
+        assert!(!keeps_terminal_across_reconnect(true, false, true));
+        assert!(!keeps_terminal_across_reconnect(false, true, true));
+    }
+
+    /// A reattach whose outcome is a snapshot resets the terminal modes before
+    /// the repaint, so the repaint lands on a clean terminal: the cleanup
+    /// bytes precede the repaint payload. (#2536 R20)
+    #[tokio::test]
+    async fn a_resume_that_falls_back_resets_modes_before_the_repaint() {
+        let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+        let (_typed, terminal_input) = tokio::io::duplex(1);
+        let terminal = GatedTerminal::with_room(1024 * 1024);
+        let probe = terminal.clone();
+        run_attach_against_framed(
+            stream,
+            terminal_input,
+            terminal,
+            None,
+            true,
+            true,
+            async move {
+                daemon_end
+                    .write_all(&runtime_frame())
+                    .await
+                    .expect("send runtime frame");
+                let snapshot = snapshot_frame(100, None, b"\x1b[2J\x1b[HREPAINT");
+                daemon_end
+                    .write_all(&snapshot)
+                    .await
+                    .expect("send snapshot frame");
+                pohunek_test_support::wait::wait_until(
+                    "the repaint arrives behind the mode reset",
+                    || async {
+                        let out = probe.taken();
+                        let reset = out
+                            .windows(ATTACH_TERMINAL_MODE_CLEANUP.len())
+                            .position(|window| window == ATTACH_TERMINAL_MODE_CLEANUP);
+                        reset.and_then(|at| {
+                            out[at + ATTACH_TERMINAL_MODE_CLEANUP.len()..]
+                                .windows(b"REPAINT".len())
+                                .any(|window| window == b"REPAINT")
+                                .then_some(())
+                        })
+                    },
+                )
+                .await;
+            },
+        )
+        .await;
+    }
+
+    /// A resume on a non-resumed stream does not write the mode reset before
+    /// its repaint: the reset belongs only to the resumed reconnect. (#2536
+    /// R20 control)
+    #[tokio::test]
+    async fn a_fresh_attach_repaint_does_not_reset_modes_first() {
+        let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+        let (_typed, terminal_input) = tokio::io::duplex(1);
+        let terminal = GatedTerminal::with_room(1024 * 1024);
+        let probe = terminal.clone();
+        run_attach_against_framed(
+            stream,
+            terminal_input,
+            terminal,
+            None,
+            true,
+            false,
+            async move {
+                daemon_end
+                    .write_all(&runtime_frame())
+                    .await
+                    .expect("send runtime frame");
+                let snapshot = snapshot_frame(100, None, b"\x1b[2J\x1b[HREPAINT");
+                daemon_end
+                    .write_all(&snapshot)
+                    .await
+                    .expect("send snapshot frame");
+                pohunek_test_support::wait::wait_until("the repaint arrives", || async {
+                    probe
+                        .taken()
+                        .windows(b"REPAINT".len())
+                        .any(|window| window == b"REPAINT")
+                        .then_some(())
+                })
+                .await;
+                let out = probe.taken();
+                assert!(
+                    !out.windows(ATTACH_TERMINAL_MODE_CLEANUP.len())
+                        .any(|window| window == ATTACH_TERMINAL_MODE_CLEANUP),
+                    "a fresh attach writes no mode cleanup before its repaint: {}",
+                    String::from_utf8_lossy(&out)
+                );
+            },
+        )
+        .await;
+    }
+
+    /// While the menu is open at the disconnect, replayed bytes go to the
+    /// modal's pending output instead of the terminal, so closing the menu
+    /// shows the exact screen. (#2536 R22)
+    #[tokio::test]
+    async fn a_resume_with_the_menu_open_buffers_the_replay_in_the_modal() {
+        let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+        let (_typed, terminal_input) = tokio::io::duplex(1);
+        let terminal = GatedTerminal::with_room(1024 * 1024);
+        let mut modal = Some(ModalState {
+            compositor: Compositor::new(80, 24),
+            snapshot: AttachStatusSnapshot::unknown("local", "s-42"),
+            pending_output: Vec::new(),
+            active: true,
+        });
+        let probe = terminal.clone();
+        run_attach_against_framed(
+            stream,
+            terminal_input,
+            terminal,
+            modal.take(),
+            true,
+            true,
+            async move {
+                daemon_end
+                    .write_all(&runtime_frame())
+                    .await
+                    .expect("send runtime frame");
+                let output = protocol::AttachStreamFrame::with_payload(
+                    protocol::AttachStreamFrameKind::Output {
+                        offset: protocol::OutputOffset::new(10),
+                    },
+                    b"REPLAYED-UNDER-MENU",
+                )
+                .expect("output frame")
+                .encode()
+                .expect("encode");
+                daemon_end
+                    .write_all(&output)
+                    .await
+                    .expect("send output frame");
+                // The read loop shares this runtime: once it parks after the
+                // frame, every applied byte is either in the modal's buffer or
+                // on the tty, so a scheduler-quiescence barrier replaces a
+                // wall-clock wait.
+                settle().await;
+                assert!(
+                    !probe
+                        .taken()
+                        .windows(b"REPLAYED-UNDER-MENU".len())
+                        .any(|window| window == b"REPLAYED-UNDER-MENU"),
+                    "the open menu never receives the replayed bytes directly"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// The framed decoder buffers split length prefixes, applies frames in
+    /// order and fills the resume memory the next attach presents. (#2536)
+    #[test]
+    fn framed_decoder_buffers_and_applies_frames() {
+        let identity = protocol::SessionRuntimeIdentity::new(
+            "worker-resume",
+            protocol::RuntimeGeneration::new(3),
+        )
+        .expect("runtime identity");
+        let runtime =
+            protocol::AttachStreamFrame::metadata(protocol::AttachStreamFrameKind::Runtime {
+                runtime: identity.clone(),
+            })
+            .expect("runtime frame")
+            .encode()
+            .expect("encode runtime frame");
+        let output = protocol::AttachStreamFrame::with_payload(
+            protocol::AttachStreamFrameKind::Output {
+                offset: protocol::OutputOffset::new(10),
+            },
+            b"hello",
+        )
+        .expect("output frame")
+        .encode()
+        .expect("encode output frame");
+        let exit = protocol::AttachStreamFrame::metadata(protocol::AttachStreamFrameKind::Exit)
+            .expect("exit frame")
+            .encode()
+            .expect("encode exit frame");
+
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+        assert!(resume.resume_point().is_none(), "nothing applied yet");
+
+        // The length prefix may arrive split across reads.
+        assert!(feed_framed_events(&runtime[..2], &mut decoder, &mut resume)
+            .expect("prefix head")
+            .is_empty());
+        let events =
+            feed_framed_events(&runtime[2..], &mut decoder, &mut resume).expect("prefix tail");
+        assert_eq!(events.len(), 1);
+        assert_eq!(resume.runtime.as_ref(), Some(&identity));
+        assert!(resume.resume_point().is_none(), "no offset applied yet");
+
+        let events = feed_framed_events(&output, &mut decoder, &mut resume).expect("output frame");
+        assert_eq!(events.len(), 1);
+        // The read loop records what it applied, exactly like this.
+        let FramedEvent::Bytes {
+            next: Some(next), ..
+        } = events[0]
+        else {
+            panic!("expected applied bytes, got {:?}", events[0]);
+        };
+        resume.last_offset = Some(next);
+        assert_eq!(resume.last_offset, Some(protocol::OutputOffset::new(15)));
+        let point = resume.resume_point().expect("resume point");
+        assert_eq!(point.worker_instance_id(), "worker-resume");
+        assert_eq!(
+            point.runtime_generation(),
+            protocol::RuntimeGeneration::new(3)
+        );
+        assert_eq!(point.after_offset(), protocol::OutputOffset::new(15));
+
+        let events = feed_framed_events(&exit, &mut decoder, &mut resume).expect("exit frame");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], FramedEvent::Exit));
+    }
+
+    /// A refused redeem's JSON line can arrive split across reads; the
+    /// decoder waits for its newline instead of reading the partial line as a
+    /// frame length, and gives up once the line outgrows its bound. (review
+    /// round 4, `refusal-line-split`)
+    #[test]
+    fn a_split_refusal_line_is_reported_as_the_daemon_error() {
+        let refusal = protocol::Response::err(
+            protocol::PROTOCOL_VERSION,
+            "attach-refused",
+            protocol::ProtocolError::new(
+                protocol::ErrorClass::Runtime,
+                "session_not_running",
+                "the session is not running",
+                None,
+            ),
+        )
+        .expect("encode the refusal response");
+        let mut line = serde_json::to_vec(&refusal).expect("encode the refusal line");
+        // The daemon writes the response followed by a newline.
+        line.push(b'\n');
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+
+        let (head, tail) = line.split_at(line.len() / 2);
+        assert!(
+            feed_framed_events(head, &mut decoder, &mut resume)
+                .expect("the partial line is buffered")
+                .is_empty(),
+            "a partial refusal line yields no events"
+        );
+        let error = feed_framed_events(tail, &mut decoder, &mut resume)
+            .expect_err("the completed line is the daemon's refusal");
+        match error {
+            CliError::Protocol(error) => assert_eq!(error.code, "session_not_running"),
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+
+        // A stream that starts with `{` and never ends its line is not a
+        // refusal and must not grow without bound.
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+        let flood = vec![b'{'; MAX_REFUSAL_LINE_BYTES + 1];
+        let error = feed_framed_events(&flood, &mut decoder, &mut resume)
+            .expect_err("an unbounded line fails");
+        assert!(
+            format!("{error:?}").contains("refusal line exceeds"),
+            "the bound is reported: {error:?}"
+        );
+    }
+
+    fn snapshot_frame(
+        watermark: u64,
+        fragment: Option<protocol::AttachRepaintFragment>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let snapshot = protocol::AttachSnapshot {
+            watermark: protocol::OutputOffset::new(watermark),
+            dimensions: protocol::TerminalDimensions::new(80, 24).expect("dimensions"),
+            cursor: protocol::TerminalCursor {
+                row: 0,
+                col: 0,
+                visible: true,
+            },
+            alternate_screen: false,
+            model: None,
+            format_version: None,
+            title: None,
+            progress: None,
+            visible_lines: Vec::new(),
+        };
+        protocol::AttachStreamFrame::with_payload(
+            protocol::AttachStreamFrameKind::Snapshot {
+                snapshot: Box::new(snapshot),
+                fragment,
+            },
+            payload,
+        )
+        .expect("snapshot frame")
+        .encode()
+        .expect("encode snapshot frame")
+    }
+
+    fn runtime_frame() -> Vec<u8> {
+        protocol::AttachStreamFrame::metadata(protocol::AttachStreamFrameKind::Runtime {
+            runtime: protocol::SessionRuntimeIdentity::new(
+                "worker-resume",
+                protocol::RuntimeGeneration::new(3),
+            )
+            .expect("runtime identity"),
+        })
+        .expect("runtime frame")
+        .encode()
+        .expect("encode runtime frame")
+    }
+
+    /// A multi-fragment repaint records the watermark only after its last
+    /// fragment; a cut inside the repaint leaves no resume point. (#2536
+    /// R14, R25, review finding 3)
+    #[test]
+    fn a_multi_fragment_repaint_records_the_watermark_at_its_end() {
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+        let runtime = runtime_frame();
+        let events = feed_framed_events(&runtime, &mut decoder, &mut resume).expect("runtime");
+        assert!(matches!(events[0], FramedEvent::Runtime(_)));
+
+        // First fragment of a 6-byte repaint: not complete, no resume point.
+        let first = snapshot_frame(
+            100,
+            Some(protocol::AttachRepaintFragment {
+                offset: 0,
+                total_bytes: 6,
+            }),
+            b"\x1b[2J",
+        );
+        let events = feed_framed_events(&first, &mut decoder, &mut resume).expect("fragment 1");
+        let FramedEvent::Repaint {
+            payload,
+            watermark,
+            complete: false,
+            ..
+        } = &events[0]
+        else {
+            panic!(
+                "expected an incomplete repaint fragment, got {:?}",
+                events[0]
+            );
+        };
+        assert_eq!(payload, b"\x1b[2J");
+        assert_eq!(*watermark, protocol::OutputOffset::new(100));
+        // The read loop applies the fragment but records no resume point yet,
+        // and clears any earlier one: a cut here must not resume.
+        resume.last_offset = None;
+        assert!(
+            resume.resume_point().is_none(),
+            "mid-repaint there is no resume point"
+        );
+
+        // Last fragment completes the repaint: the watermark becomes the point.
+        let last = snapshot_frame(
+            100,
+            Some(protocol::AttachRepaintFragment {
+                offset: 3,
+                total_bytes: 6,
+            }),
+            b"abc",
+        );
+        let events = feed_framed_events(&last, &mut decoder, &mut resume).expect("fragment 2");
+        let FramedEvent::Repaint {
+            complete: true,
+            watermark,
+            ..
+        } = &events[0]
+        else {
+            panic!("expected a complete repaint fragment, got {:?}", events[0]);
+        };
+        resume.last_offset = Some(*watermark);
+        let point = resume
+            .resume_point()
+            .expect("resume point after the full repaint");
+        assert_eq!(point.after_offset(), protocol::OutputOffset::new(100));
+    }
+
+    /// A connection cut inside an output frame keeps the previous resume
+    /// point: the incomplete frame is buffered, never applied. (#2536 R15)
+    #[test]
+    fn a_cut_frame_keeps_the_previous_resume_point() {
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+        let runtime = runtime_frame();
+        feed_framed_events(&runtime, &mut decoder, &mut resume).expect("runtime");
+        let output = protocol::AttachStreamFrame::with_payload(
+            protocol::AttachStreamFrameKind::Output {
+                offset: protocol::OutputOffset::new(10),
+            },
+            b"hello",
+        )
+        .expect("output frame")
+        .encode()
+        .expect("encode");
+        let events = feed_framed_events(&output, &mut decoder, &mut resume).expect("full frame");
+        let FramedEvent::Bytes {
+            next: Some(next), ..
+        } = events[0]
+        else {
+            panic!("expected applied bytes");
+        };
+        resume.last_offset = Some(next);
+        assert_eq!(resume.last_offset, Some(protocol::OutputOffset::new(15)));
+
+        // The next frame arrives cut inside its payload: no event, the point
+        // stays at the previous frame end.
+        let bigger = protocol::AttachStreamFrame::with_payload(
+            protocol::AttachStreamFrameKind::Output {
+                offset: protocol::OutputOffset::new(15),
+            },
+            b"world!",
+        )
+        .expect("output frame")
+        .encode()
+        .expect("encode");
+        let cut = &bigger[..bigger.len() - 3];
+        let events = feed_framed_events(cut, &mut decoder, &mut resume).expect("cut frame");
+        assert!(events.is_empty(), "a cut frame decodes to nothing");
+        assert_eq!(
+            resume.resume_point().map(|point| point.after_offset()),
+            Some(protocol::OutputOffset::new(15)),
+            "the resume point stays at the previous frame end"
+        );
+        // The tail completes the frame and advances the point.
+        let events = feed_framed_events(&bigger[bigger.len() - 3..], &mut decoder, &mut resume)
+            .expect("tail");
+        let FramedEvent::Bytes {
+            next: Some(next), ..
+        } = events[0]
+        else {
+            panic!("expected applied bytes");
+        };
+        assert_eq!(next, protocol::OutputOffset::new(21));
+    }
+
+    /// A frame kind a newer daemon added decodes tolerantly to `Unknown`, is
+    /// ignored whole, and later frames still apply. (#2536 R24, review
+    /// finding 4)
+    #[test]
+    fn an_unknown_frame_kind_is_ignored_whole() {
+        let mut decoder = Some(FramedDecoder::new());
+        let mut resume = FramedResume::default();
+        let runtime = runtime_frame();
+        feed_framed_events(&runtime, &mut decoder, &mut resume).expect("runtime");
+
+        // A future frame kind with a payload this build does not know.
+        let mut unknown_document =
+            br#"{"kind":"rewrite-all","offset":"30","bytes":"eHl6"}"#.to_vec();
+        let mut unknown = u32::try_from(unknown_document.len())
+            .expect("length")
+            .to_be_bytes()
+            .to_vec();
+        unknown.append(&mut unknown_document);
+
+        let output = protocol::AttachStreamFrame::with_payload(
+            protocol::AttachStreamFrameKind::Output {
+                offset: protocol::OutputOffset::new(30),
+            },
+            b"after",
+        )
+        .expect("output frame")
+        .encode()
+        .expect("encode");
+
+        let mut stream = unknown;
+        stream.extend_from_slice(&output);
+        let events = feed_framed_events(&stream, &mut decoder, &mut resume).expect("mixed stream");
+        assert_eq!(events.len(), 1, "the unknown frame produced no event");
+        let FramedEvent::Bytes {
+            payload,
+            next: Some(next),
+        } = &events[0]
+        else {
+            panic!(
+                "expected the later output frame to apply, got {:?}",
+                events[0]
+            );
+        };
+        assert_eq!(payload, b"after");
+        assert_eq!(*next, protocol::OutputOffset::new(35));
+        // Plain strict decode still refuses the unknown kind.
+        let document = br#"{"kind":"rewrite-all","offset":"30","bytes":"eHl6"}"#;
+        assert!(
+            protocol::AttachStreamFrame::decode_document(document).is_err(),
+            "plain decode stays strict"
+        );
     }
 
     #[test]

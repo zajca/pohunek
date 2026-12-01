@@ -7,6 +7,11 @@ use super::{
 };
 use crate::runtime::DataStream;
 
+/// Longest accepted `session.attach` client label, in bytes.
+///
+/// The label is echoed by `session.inspect`, so it is bounded and printable.
+const MAX_CLIENT_LABEL_BYTES: usize = 64;
+
 fn runtime_is_lost(entry: &super::SessionEntry) -> bool {
     entry
         .info
@@ -20,7 +25,99 @@ use pohunek_worker_protocol::{AttachStart, Dimensions as WorkerDimensions, Strea
 pub(super) struct PendingAttach {
     pub(super) session_id: SessionId,
     pub(super) initial_dimensions: Option<protocol::TerminalDimensions>,
+    /// Resolved ownership for this token, decided at mint so the attach result
+    /// can report it before the client connects.
+    pub(super) is_owner: bool,
+    /// Whether the client asked for the framed stream AND the session can serve
+    /// it (live runtime identity, worker at the resume-capable version); the
+    /// daemon echoes the format at mint and the bridge frames the stream at
+    /// redeem. Framing is decided once here, never re-decided per stream.
+    pub(super) framed: bool,
+    /// Validated resume point for a framed attach. `None` means the client
+    /// offered none, or its coordinate named another worker life (the stale
+    /// offset is dropped, never replayed).
+    pub(super) resume: Option<protocol::AttachResumePoint>,
+    /// Stable client claim, recorded when the token is redeemed. A returning
+    /// owner re-claims its role within the grace window through it.
+    pub(super) client_label: Option<String>,
+    /// Role the client asked for at mint, recorded with the client at redeem:
+    /// an explicit `viewer` is never promoted when the owner's grace lapses.
+    pub(super) requested: protocol::AttachOwnership,
     pub(super) expires_at: tokio::time::Instant,
+}
+
+/// Live attach ownership for one session.
+///
+/// The map is guarded by a `std` mutex: every access is a short, await-free
+/// read or update, so the daemon attach bridge can re-check ownership on each
+/// input read without holding a lock across an await.
+#[derive(Debug)]
+pub(super) struct OwnershipState {
+    owner: Option<AttachOwner>,
+    /// When the current owner's stream ended; `None` while it is connected.
+    owner_gone_at: Option<tokio::time::Instant>,
+    /// Redeemed (connected) attach streams of this session, by stream id.
+    clients: std::collections::HashMap<String, ClientRecord>,
+    /// The owner a `take` displaced, kept so a take whose token never redeems
+    /// restores it instead of silently demoting a still-connected owner.
+    displaced_owner: Option<DisplacedOwner>,
+    /// Registration order of the next recorded client. The promotion after a
+    /// lapsed grace picks the lowest one, so "oldest" is the connection order
+    /// and never depends on the wall clock's resolution.
+    next_client_seq: u64,
+    /// The stream id that owns the session now, published on every ownership
+    /// change. The attach bridge follows it to tell the worker which role its
+    /// stream has: the worker answers the basic terminal queries exactly while
+    /// no owner stream is live.
+    owner_watch: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl Default for OwnershipState {
+    fn default() -> Self {
+        Self {
+            owner: None,
+            owner_gone_at: None,
+            clients: std::collections::HashMap::new(),
+            displaced_owner: None,
+            next_client_seq: 0,
+            owner_watch: tokio::sync::watch::channel(None).0,
+        }
+    }
+}
+
+impl OwnershipState {
+    /// Publishes the current owner to the session's attach bridges.
+    fn publish_owner(&self) {
+        let _ = self
+            .owner_watch
+            .send(self.owner.as_ref().map(|owner| owner.stream_id.clone()));
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AttachOwner {
+    stream_id: String,
+    client_label: Option<String>,
+    since_ms: u64,
+}
+
+/// An owner displaced by a `take`, with the disconnect state it had then.
+#[derive(Debug, Clone)]
+struct DisplacedOwner {
+    owner: AttachOwner,
+    gone_at: Option<tokio::time::Instant>,
+}
+
+#[derive(Debug, Clone)]
+struct ClientRecord {
+    client_label: Option<String>,
+    since_ms: u64,
+    /// Registration order of this client within its session, from
+    /// [`OwnershipState::next_client_seq`].
+    connected_seq: u64,
+    /// Role the client asked for. A client that asked for `viewer` is never
+    /// promoted to owner, however long it stays connected.
+    requested: protocol::AttachOwnership,
 }
 
 #[derive(Debug, Clone)]
@@ -43,8 +140,28 @@ pub struct RedeemedAttach {
     pub stream_id: String,
     /// Session being attached.
     pub session_id: SessionId,
+    /// Whether this attach owns the session's PTY geometry and input.
+    pub is_owner: bool,
+    /// Whether the bridge frames this stream with ring offsets.
+    pub framed: bool,
+    /// Whether the redeemed token carried a resume offset the worker may
+    /// replay from. A framed resume counts as started even before its first
+    /// repaint, so a resume at the ring end accepts live output directly.
+    pub resume_sent: bool,
+    /// Runtime identity the framed offsets belong to. Absent only when the
+    /// session carries no live runtime identity yet.
+    pub runtime_identity: Option<protocol::SessionRuntimeIdentity>,
     /// Runtime stream backing the public bridge.
     pub runtime: RedeemedRuntime,
+    /// The stream id that owns the session now, published on every ownership
+    /// change. The bridge follows it to keep the worker's owner count right.
+    pub owner_watch: tokio::sync::watch::Receiver<Option<String>>,
+    /// The attach role the worker was opened with, if any.
+    ///
+    /// The role is decided at mint, so it can differ from the live role at
+    /// redeem; the bridge seeds its mirror from this value and reconciles it
+    /// once against the live role before it forwards anything.
+    pub role_sent: Option<bool>,
     /// Cancellation signal fired by detach or explicit lifecycle revocation.
     pub cancel: CancellationToken,
 }
@@ -70,11 +187,32 @@ impl SessionRegistry {
     /// restart. The existence/running check runs first so a stale origin
     /// pointing at a gone/stopped session yields the truthful `session_not_found`/
     /// `session_not_running` rather than a misleading self-feedback error.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mint validates the request, resolves the live worker life, framing and ownership in one place"
+    )]
     pub async fn attach(
         &self,
         params: &SessionAttachParams,
     ) -> Result<protocol::SessionAttachResult, ProtocolError> {
         let id = &params.session_id;
+        if params.resume.is_some()
+            && params.stream_format != Some(protocol::AttachStreamFormat::Framed)
+        {
+            return Err(ProtocolError::bad_request(
+                "session.attach resume requires stream_format=framed",
+            ));
+        }
+        if let Some(label) = params.client_label.as_deref() {
+            if label.is_empty()
+                || label.len() > MAX_CLIENT_LABEL_BYTES
+                || label.chars().any(char::is_control)
+            {
+                return Err(ProtocolError::bad_request(
+                    "session.attach client_label must be 1..=64 printable bytes",
+                ));
+            }
+        }
         self.prune_expired_pending_attaches().await;
         self.ensure_not_external(id).await?;
         let target_worker_id = {
@@ -90,6 +228,50 @@ impl SessionRegistry {
                 .as_ref()
                 .and_then(|runtime| runtime.worker_id.clone())
         };
+        let (live_identity, worker) = {
+            let sessions = self.inner.sessions.lock().await;
+            let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
+            let worker = match &entry.runtime {
+                RuntimeHandle::Worker(worker) => Some(worker.clone()),
+                RuntimeHandle::Unavailable(_) => None,
+            };
+            (super::live_runtime_identity(entry), worker)
+        };
+        let supports_resume = match &worker {
+            Some(worker) => worker.supports_attach_resume().await,
+            None => false,
+        };
+        // Framing is decided once, at mint: the format is echoed only when a
+        // live runtime identity exists and the worker negotiated resume, so a
+        // minted token never silently falls back to raw between mint and redeem.
+        let framed = params.stream_format == Some(protocol::AttachStreamFormat::Framed)
+            && live_identity.is_some()
+            && supports_resume;
+        // A resume point names one worker life: a different worker instance or
+        // a different logical-session generation is a stale coordinate. The
+        // daemon drops it and replays the snapshot instead, never the offset.
+        let resume = if framed {
+            match params.resume.as_ref() {
+                None => None,
+                Some(point) => {
+                    let matches = live_identity.as_ref().is_some_and(|runtime| {
+                        runtime.worker_instance_id() == point.worker_instance_id()
+                            && runtime.runtime_generation() == point.runtime_generation()
+                    });
+                    if matches {
+                        Some(point.clone())
+                    } else {
+                        tracing::debug!(
+                            session_id = %id.0,
+                            "attach resume point named another worker life; replaying the snapshot"
+                        );
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
 
         // The session exists and is running; only now is a self-feed possible.
         let same_origin_session = params.origin_session_id.as_ref() == Some(id);
@@ -103,14 +285,26 @@ impl SessionRegistry {
             "a-{}",
             self.inner.next_stream_id.fetch_add(1, Ordering::Relaxed)
         );
+        let ownership = params.ownership.unwrap_or_default();
+        let is_owner =
+            self.resolve_ownership(id, &stream_id, ownership, params.client_label.clone());
         let pending = PendingAttach {
             session_id: id.clone(),
             initial_dimensions: params.initial_dimensions,
+            is_owner,
+            framed,
+            resume,
+            client_label: params.client_label.clone(),
+            requested: ownership,
             expires_at: tokio::time::Instant::now() + self.inner.config.attach_token_ttl,
         };
         let mut pending_attaches = self.inner.pending_attaches.lock().await;
         pending_attaches.insert(stream_id.clone(), pending);
-        Ok(protocol::SessionAttachResult { stream_id })
+        Ok(protocol::SessionAttachResult {
+            stream_id,
+            is_owner: Some(is_owner),
+            stream_format: framed.then_some(protocol::AttachStreamFormat::Framed),
+        })
     }
 
     /// Redeem a one-shot attach token and register a live attach stream.
@@ -123,10 +317,30 @@ impl SessionRegistry {
         .ok_or_else(|| attach_token_error("attach_not_found", stream_id))?;
 
         if tokio::time::Instant::now() > pending.expires_at {
+            self.release_attach_claim(stream_id, &pending.session_id);
             return Err(attach_token_error("attach_expired", stream_id));
         }
 
-        let (runtime, loss_reason) = {
+        let session_id = pending.session_id.clone();
+        let result = self.redeem_attach_inner(stream_id, pending).await;
+        if result.is_err() {
+            // The client never connected, so free the token's ownership claim
+            // now instead of holding it for the full grace period.
+            self.release_attach_claim(stream_id, &session_id);
+        }
+        result
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "redeem re-checks the resume identity and framing, opens the worker stream and records the client in one place"
+    )]
+    async fn redeem_attach_inner(
+        &self,
+        stream_id: &str,
+        pending: PendingAttach,
+    ) -> Result<RedeemedAttach, ProtocolError> {
+        let (runtime, loss_reason, runtime_identity) = {
             let sessions = self.inner.sessions.lock().await;
             let entry = sessions
                 .get(&pending.session_id)
@@ -134,22 +348,72 @@ impl SessionRegistry {
             if entry.info.state != SessionState::Running {
                 return Err(super::not_running_refusal(&pending.session_id, entry));
             }
-            (entry.runtime.clone(), super::runtime_loss_reason(entry))
+            (
+                entry.runtime.clone(),
+                super::runtime_loss_reason(entry),
+                super::live_runtime_identity(entry),
+            )
         };
+        // The resume point was validated at mint; re-check it against the live
+        // runtime at redeem, so a worker replaced inside the token TTL window
+        // drops the stale offset instead of replaying it.
+        let resume = match pending.resume.as_ref() {
+            None => None,
+            Some(point) => {
+                let matches = runtime_identity.as_ref().is_some_and(|live| {
+                    live.worker_instance_id() == point.worker_instance_id()
+                        && live.runtime_generation() == point.runtime_generation()
+                });
+                if matches {
+                    Some(point.clone())
+                } else {
+                    debug!(
+                        session_id = %pending.session_id.0,
+                        "attach resume point went stale between mint and redeem; replaying the snapshot"
+                    );
+                    None
+                }
+            }
+        };
+        let resume_sent = resume.is_some();
         let runtime = match runtime {
             RuntimeHandle::Worker(worker) => {
+                // Framing was decided at mint; when the live identity or the
+                // resume-capable worker vanished since, refuse with a typed
+                // error instead of silently going raw.
+                if pending.framed
+                    && (runtime_identity.is_none() || !worker.supports_attach_resume().await)
+                {
+                    return Err(ProtocolError::session_runtime_changed());
+                }
                 let private_stream_id = StreamId::new(stream_id).map_err(|error| {
                     super::runtime_error("worker_attach_invalid", error.to_string())
                 })?;
-                let dimensions = pending
-                    .initial_dimensions
-                    .map(|dimensions| WorkerDimensions::new(dimensions.cols(), dimensions.rows()))
-                    .transpose()
-                    .map_err(|error| {
-                        super::runtime_error("worker_attach_invalid", error.to_string())
-                    })?;
+                // Only the owner's geometry drives the PTY; a viewer attaches at
+                // the size the worker already has.
+                let dimensions = if pending.is_owner {
+                    pending.initial_dimensions
+                } else {
+                    None
+                }
+                .map(|dimensions| WorkerDimensions::new(dimensions.cols(), dimensions.rows()))
+                .transpose()
+                .map_err(|error| {
+                    super::runtime_error("worker_attach_invalid", error.to_string())
+                })?;
                 let mut data = worker
-                    .open_attach(private_stream_id, AttachStart { dimensions })
+                    .open_attach_with_resume(
+                        private_stream_id,
+                        AttachStart {
+                            dimensions,
+                            // The worker answers the basic terminal queries
+                            // exactly while no owner stream is live: a viewer's
+                            // terminal answers them, but the daemon drops viewer
+                            // input, so the program would never see that reply.
+                            owner: Some(pending.is_owner),
+                        },
+                        resume.as_ref().map(|resume| resume.after_offset().get()),
+                    )
                     .await
                     .map_err(super::worker_error_to_protocol)?;
                 if let Some(update) = data.dimension_update.take() {
@@ -167,6 +431,9 @@ impl SessionRegistry {
         };
 
         let cancel = CancellationToken::new();
+        let role_sent = match &runtime {
+            RedeemedRuntime::Worker(data) => data.owner_sent,
+        };
         {
             let mut active_attaches = self.inner.active_attaches.lock().await;
             active_attaches.insert(
@@ -184,11 +451,35 @@ impl SessionRegistry {
             return Err(err);
         }
 
+        // The client is recorded as connected at redeem, not at mint: a
+        // minted-but-never-redeemed token must not show up in `session.inspect`.
+        let mut map = self.lock_ownership();
+        let state = map.entry(pending.session_id.clone()).or_default();
+        let connected_seq = state.next_client_seq;
+        state.next_client_seq = state.next_client_seq.saturating_add(1);
+        state.clients.insert(
+            stream_id.to_owned(),
+            ClientRecord {
+                client_label: pending.client_label.clone(),
+                since_ms: now_ms(),
+                connected_seq,
+                requested: pending.requested,
+            },
+        );
+        let owner_watch = state.owner_watch.subscribe();
+        drop(map);
+
         self.emit_attach(event::ATTACH_OPENED, &pending.session_id, stream_id);
         Ok(RedeemedAttach {
             stream_id: stream_id.to_owned(),
             session_id: pending.session_id,
+            is_owner: pending.is_owner,
+            framed: pending.framed,
+            resume_sent,
+            runtime_identity,
             runtime,
+            owner_watch,
+            role_sent,
             cancel,
         })
     }
@@ -241,10 +532,237 @@ impl SessionRegistry {
 
         if let Some(active) = active {
             self.emit_attach(event::ATTACH_CLOSED, &active.session_id, stream_id);
+            self.release_attached_owner(&active.session_id, stream_id);
         }
         if let Some(error) = error {
             self.store_attach_failure(stream_id, error).await;
         }
+    }
+
+    /// Whether `stream_id` currently owns `session_id`.
+    ///
+    /// The owner keeps its role for `attach_owner_grace` after it disconnects,
+    /// so a brief reconnect re-attaches without a takeover fight; a lapsed
+    /// owner is cleared on read.
+    pub(crate) fn is_attach_owner(&self, session_id: &SessionId, stream_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        let grace = self.inner.config.attach_owner_grace;
+        let mut map = self.lock_ownership();
+        let Some(state) = map.get_mut(session_id) else {
+            return false;
+        };
+        expire_lapsed_owner(state, now, grace);
+        let is_owner = state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.stream_id == stream_id);
+        let empty =
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none();
+        if empty {
+            map.remove(session_id);
+        }
+        is_owner
+    }
+
+    /// The ownership view for `session.inspect`, when a client is attached.
+    pub(super) fn attach_ownership_view(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<protocol::SessionAttachOwnership> {
+        let now = tokio::time::Instant::now();
+        let grace = self.inner.config.attach_owner_grace;
+        let mut map = self.lock_ownership();
+        let state = map.get_mut(session_id)?;
+        expire_lapsed_owner(state, now, grace);
+        let empty =
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none();
+        if empty {
+            map.remove(session_id);
+            return None;
+        }
+        let owner_stream = state.owner.as_ref().map(|owner| owner.stream_id.clone());
+        let owner = owner_stream
+            .as_ref()
+            .map(|_| protocol::SessionAttachClient {
+                client_label: state
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.client_label.clone()),
+                since_ms: state.owner.as_ref().map_or(0, |owner| owner.since_ms),
+                owner: true,
+                connected: state.owner_gone_at.is_none(),
+            });
+        let clients = state
+            .clients
+            .iter()
+            .map(|(stream_id, record)| protocol::SessionAttachClient {
+                client_label: record.client_label.clone(),
+                since_ms: record.since_ms,
+                owner: owner_stream.as_deref() == Some(stream_id.as_str()),
+                connected: true,
+            })
+            .collect();
+        Some(protocol::SessionAttachOwnership { owner, clients })
+    }
+
+    /// Resolve ownership for a freshly minted token.
+    ///
+    /// `auto` claims a free or lapsed session, and re-claims a disconnected
+    /// owner's role when the stable client label matches within the grace
+    /// window; `take` always claims; `viewer` never claims. The decision is
+    /// made at mint so the attach result can report the role before the client
+    /// connects; the client is recorded at redeem, and the token's claim is
+    /// freed when it expires, fails to redeem, or its bridge exits.
+    fn resolve_ownership(
+        &self,
+        session_id: &SessionId,
+        stream_id: &str,
+        requested: protocol::AttachOwnership,
+        client_label: Option<String>,
+    ) -> bool {
+        let now = tokio::time::Instant::now();
+        let grace = self.inner.config.attach_owner_grace;
+        let since_ms = now_ms();
+        let mut map = self.lock_ownership();
+        let state = map.entry(session_id.clone()).or_default();
+        expire_lapsed_owner(state, now, grace);
+        let wants_owner = match requested {
+            protocol::AttachOwnership::Viewer => false,
+            protocol::AttachOwnership::Take => true,
+            // A disconnected owner reserves its role only while other clients
+            // stay attached: their next attach must not steal it during the
+            // grace window. A returning owner proves itself with its stable
+            // client label and gets the role back within the window. When the
+            // owner was the only attached client, the session is free at once,
+            // so today's single-client reconnect — which carries no ownership
+            // data — re-claims immediately.
+            protocol::AttachOwnership::Auto => {
+                if state.owner.is_none() {
+                    true
+                } else if state.owner_gone_at.is_some() {
+                    let returning = client_label.as_ref().is_some_and(|label| {
+                        state
+                            .owner
+                            .as_ref()
+                            .and_then(|owner| owner.client_label.as_ref())
+                            == Some(label)
+                    });
+                    returning || state.clients.is_empty()
+                } else {
+                    false
+                }
+            }
+        };
+        if wants_owner {
+            if let Some(previous) = state.owner.take() {
+                // Keep the displaced owner so a take whose token never redeems
+                // restores it instead of silently demoting it.
+                state.displaced_owner = Some(DisplacedOwner {
+                    owner: previous,
+                    gone_at: state.owner_gone_at.take(),
+                });
+                debug!(
+                    session_id = %session_id.0,
+                    stream_id,
+                    "attach ownership taken over"
+                );
+            }
+            state.owner_gone_at = None;
+            state.owner = Some(AttachOwner {
+                stream_id: stream_id.to_owned(),
+                client_label,
+                since_ms,
+            });
+        }
+        state.publish_owner();
+        wants_owner
+    }
+
+    /// Release the claim of a token whose client never connected.
+    ///
+    /// When the released claim holds the owner role, the owner displaced by the
+    /// take that claimed it is restored, so a still-connected previous owner is
+    /// never silently demoted by a token that never redeemed.
+    fn release_attach_claim(&self, stream_id: &str, session_id: &SessionId) {
+        let mut map = self.lock_ownership();
+        let empty = if let Some(state) = map.get_mut(session_id) {
+            state.clients.remove(stream_id);
+            if state
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.stream_id == stream_id)
+            {
+                if let Some(displaced) = state.displaced_owner.take() {
+                    state.owner = Some(displaced.owner);
+                    state.owner_gone_at = displaced.gone_at;
+                } else {
+                    state.owner = None;
+                    state.owner_gone_at = None;
+                }
+            }
+            state.publish_owner();
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none()
+        } else {
+            false
+        };
+        if empty {
+            map.remove(session_id);
+        }
+    }
+
+    /// Mark an attached stream as disconnected; its ownership lapses after
+    /// `attach_owner_grace`.
+    fn release_attached_owner(&self, session_id: &SessionId, stream_id: &str) {
+        let now = tokio::time::Instant::now();
+        let mut map = self.lock_ownership();
+        let empty = if let Some(state) = map.get_mut(session_id) {
+            state.clients.remove(stream_id);
+            if state
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.stream_id == stream_id)
+            {
+                state.owner_gone_at = Some(now);
+                // The take that displaced an earlier owner is established once
+                // its stream ran; a later lapse promotes a connected viewer.
+                state.displaced_owner = None;
+            } else if state
+                .displaced_owner
+                .as_ref()
+                .is_some_and(|displaced| displaced.owner.stream_id == stream_id)
+            {
+                // The displaced owner's stream ended while the take that
+                // displaced it was still pending: record when it went, so the
+                // owner restored by a failed take lapses instead of holding
+                // the role as a phantom nobody can disconnect.
+                if let Some(displaced) = state.displaced_owner.as_mut() {
+                    displaced.gone_at = Some(now);
+                }
+            }
+            state.publish_owner();
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owner.is_none()
+        } else {
+            false
+        };
+        if empty {
+            map.remove(session_id);
+        }
+    }
+
+    /// Drop the ownership entry of a removed session entirely: ownership is
+    /// meaningless once the session is gone, and later bridge exits find no
+    /// entry and no-op.
+    pub(super) fn drop_ownership_entry(&self, session_id: &SessionId) {
+        self.lock_ownership().remove(session_id);
+    }
+
+    fn lock_ownership(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<SessionId, OwnershipState>> {
+        self.inner
+            .attach_ownership
+            .lock()
+            .expect("attach ownership mutex is never poisoned")
     }
 
     pub(super) async fn cancel_session_attaches(&self, id: &SessionId) {
@@ -259,8 +777,22 @@ impl SessionRegistry {
 
     async fn prune_expired_pending_attaches(&self) {
         let now = tokio::time::Instant::now();
-        let mut pending_attaches = self.inner.pending_attaches.lock().await;
-        pending_attaches.retain(|_, pending| pending.expires_at > now);
+        let expired: Vec<(String, SessionId)> = {
+            let mut pending_attaches = self.inner.pending_attaches.lock().await;
+            let mut expired = Vec::new();
+            pending_attaches.retain(|stream_id, pending| {
+                if pending.expires_at > now {
+                    true
+                } else {
+                    expired.push((stream_id.clone(), pending.session_id.clone()));
+                    false
+                }
+            });
+            expired
+        };
+        for (stream_id, session_id) in expired {
+            self.release_attach_claim(&stream_id, &session_id);
+        }
     }
 
     async fn store_attach_failure(&self, stream_id: &str, error: ProtocolError) {
@@ -292,8 +824,22 @@ impl SessionRegistry {
     }
 
     pub(super) async fn remove_pending_attaches_for_session(&self, id: &SessionId) {
-        let mut pending_attaches = self.inner.pending_attaches.lock().await;
-        pending_attaches.retain(|_, pending| pending.session_id != *id);
+        let removed: Vec<(String, SessionId)> = {
+            let mut pending_attaches = self.inner.pending_attaches.lock().await;
+            let mut removed = Vec::new();
+            pending_attaches.retain(|stream_id, pending| {
+                if pending.session_id == *id {
+                    removed.push((stream_id.clone(), pending.session_id.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        for (stream_id, session_id) in removed {
+            self.release_attach_claim(&stream_id, &session_id);
+        }
     }
 
     fn emit_attach(&self, name: &str, session_id: &SessionId, stream_id: &str) {
@@ -314,6 +860,56 @@ fn prune_attach_failures(
     ttl: std::time::Duration,
 ) {
     failures.retain(|failure| now.saturating_duration_since(failure.finished_at) < ttl);
+}
+
+/// Clear an owner whose grace period after disconnect has passed.
+///
+/// When the grace lapses while other clients are connected, the
+/// first-registered connected one that did not attach as an explicit viewer is
+/// promoted to owner, so the session does not sit ownerless while a client
+/// that asked for the role is attached.
+fn expire_lapsed_owner(
+    state: &mut OwnershipState,
+    now: tokio::time::Instant,
+    grace: std::time::Duration,
+) {
+    if state.owner.is_some()
+        && state
+            .owner_gone_at
+            .is_some_and(|gone_at| now.saturating_duration_since(gone_at) >= grace)
+    {
+        state.owner = None;
+        state.owner_gone_at = None;
+        state.displaced_owner = None;
+        // Every entry in `clients` belongs to a redeemed, still-connected
+        // stream; promote the first-registered (oldest connected) one that
+        // asked for more than `viewer`. A client that explicitly attached as
+        // a viewer keeps its input dropped, so promoting it would give the
+        // session an owner whose input never reaches the PTY.
+        if let Some((stream_id, record)) = state
+            .clients
+            .iter()
+            .filter(|(_, record)| record.requested != protocol::AttachOwnership::Viewer)
+            .min_by_key(|(_, record)| record.connected_seq)
+            .map(|(stream_id, record)| (stream_id.clone(), record.clone()))
+        {
+            state.owner = Some(AttachOwner {
+                stream_id,
+                client_label: record.client_label,
+                since_ms: record.since_ms,
+            });
+        }
+        state.publish_owner();
+    }
+}
+
+/// Wall-clock milliseconds since the Unix epoch, for the inspect view.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Raised when the attaching client's session and worker IDs match the target.

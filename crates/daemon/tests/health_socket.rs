@@ -1192,6 +1192,30 @@ async fn attach_session(
     attach_session_with_dimensions(framed, id, None).await
 }
 
+async fn attach_session_with_ownership(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    id: &SessionId,
+    ownership: protocol::AttachOwnership,
+) -> SessionAttachResult {
+    let req = Request::make(
+        "session-attach-owned",
+        method::SESSION_ATTACH,
+        serde_json::to_value(SessionAttachParams {
+            session_id: id.clone(),
+            initial_dimensions: None,
+            origin_session_id: None,
+            origin_daemon_id: None,
+            origin_worker_id: None,
+            ownership: Some(ownership),
+            client_label: None,
+            stream_format: None,
+            resume: None,
+        })
+        .expect("serialize attach params"),
+    );
+    serde_json::from_value(ok_payload(exchange(framed, &req).await)).expect("attach result")
+}
+
 async fn attach_session_with_dimensions(
     framed: &mut Framed<UnixStream, LinesCodec>,
     id: &SessionId,
@@ -1206,6 +1230,10 @@ async fn attach_session_with_dimensions(
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .expect("serialize attach params"),
     );
@@ -1240,6 +1268,7 @@ async fn resize_session(
             session_id: id.clone(),
             cols,
             rows,
+            attach: None,
         })
         .expect("serialize resize params"),
     );
@@ -7577,6 +7606,813 @@ async fn reattach_starts_from_current_snapshot_after_historical_resizes() {
     let _ = handle.await;
 }
 
+/// Sends a `session.attach` with the full parameter set and returns the raw
+/// response, so framed scenarios can assert on the echo and refusal scenarios
+/// on the error.
+async fn attach_session_full(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    params: SessionAttachParams,
+) -> Response {
+    let req = Request::make(
+        "session-attach-full",
+        method::SESSION_ATTACH,
+        serde_json::to_value(params).expect("serialize attach params"),
+    );
+    exchange(framed, &req).await
+}
+
+fn framed_attach_params(
+    id: &SessionId,
+    resume: Option<protocol::AttachResumePoint>,
+) -> SessionAttachParams {
+    SessionAttachParams {
+        session_id: id.clone(),
+        initial_dimensions: None,
+        origin_session_id: None,
+        origin_daemon_id: None,
+        origin_worker_id: None,
+        ownership: None,
+        client_label: Some("test-framed".to_owned()),
+        stream_format: Some(protocol::AttachStreamFormat::Framed),
+        resume,
+    }
+}
+
+/// Reads length-prefixed attach frames until `done` accepts them, keeping any
+/// undecoded tail in `buffer`.
+async fn read_attach_frames_until(
+    stream: &mut UnixStream,
+    buffer: &mut Vec<u8>,
+    done: impl Fn(&[protocol::AttachStreamFrame]) -> bool,
+) -> Vec<protocol::AttachStreamFrame> {
+    wait::guard("framed attach frames arrive before timeout", async {
+        let mut frames = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            if done(&frames) {
+                return frames;
+            }
+            let n = stream.read(&mut buf).await.expect("read framed stream");
+            assert_ne!(n, 0, "framed stream closed before the expected frames");
+            buffer.extend_from_slice(&buf[..n]);
+            // Split off only complete frames: `decode` consumes the length
+            // prefix even when the document is still incomplete.
+            while buffer.len() >= 4 {
+                let length =
+                    u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+                assert!(
+                    length <= protocol::MAX_ATTACH_FRAME_BYTES,
+                    "framed attach frame is {length} bytes; maximum is {}",
+                    protocol::MAX_ATTACH_FRAME_BYTES
+                );
+                if buffer.len() < 4 + length {
+                    break;
+                }
+                let rest = buffer.split_off(4 + length);
+                let frame_bytes = std::mem::replace(&mut *buffer, rest);
+                frames.push(
+                    protocol::AttachStreamFrame::decode_document(&frame_bytes[4..])
+                        .unwrap_or_else(|error| panic!("invalid attach frame: {error}")),
+                );
+            }
+        }
+    })
+    .await
+}
+
+/// The runtime identity and last applied offset of a decoded frame run, as the
+/// next attach presents them.
+fn resume_point_of(frames: &[protocol::AttachStreamFrame]) -> Option<protocol::AttachResumePoint> {
+    let runtime = frames.iter().find_map(|frame| match &frame.kind {
+        protocol::AttachStreamFrameKind::Runtime { runtime } => Some(runtime.clone()),
+        _ => None,
+    })?;
+    let mut last: Option<protocol::OutputOffset> = None;
+    for frame in frames {
+        match &frame.kind {
+            protocol::AttachStreamFrameKind::Replay { offset }
+            | protocol::AttachStreamFrameKind::Output { offset } => {
+                last = Some(protocol::OutputOffset::new(
+                    offset.get() + frame.payload().len() as u64,
+                ));
+            }
+            protocol::AttachStreamFrameKind::Snapshot { snapshot, fragment } => {
+                let complete = fragment.as_ref().is_none_or(|fragment| {
+                    fragment.offset + frame.payload().len() as u64 >= fragment.total_bytes
+                });
+                if complete {
+                    last = Some(snapshot.watermark);
+                }
+            }
+            _ => {}
+        }
+    }
+    protocol::AttachResumePoint::new(
+        runtime.worker_instance_id().to_owned(),
+        runtime.runtime_generation(),
+        last?,
+    )
+    .ok()
+}
+
+fn has_marker(frames: &[protocol::AttachStreamFrame], marker: &[u8]) -> bool {
+    frames
+        .iter()
+        .any(|frame| frame.payload().windows(marker.len()).any(|w| w == marker))
+}
+
+/// An attach without `stream_format` keeps today's raw byte stream: no echo in
+/// the result, and the stream body is the repaint plus live bytes, not
+/// length-prefixed frames. (#2536 R1)
+#[tokio::test]
+async fn attach_without_stream_format_stays_raw() {
+    let socket = temp_socket("attach-raw-stays");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let result = attach_session(&mut control, &created.id).await;
+    assert_eq!(
+        result.stream_format, None,
+        "an old client gets no format echo"
+    );
+    let mut raw = open_attach_stream(&socket, &result.stream_id).await;
+    raw.write_all(b"printf 'RAW-MARK-%s\\n' OK\n")
+        .await
+        .expect("send marker input");
+    let bytes = read_until_marker(&mut raw, b"RAW-MARK-OK").await;
+    assert!(
+        bytes.windows(2).any(|w| w == b"\x1b["),
+        "the raw stream carries ANSI repaint bytes, got: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        protocol::AttachStreamFrame::decode(&mut &*bytes).is_err(),
+        "the raw stream is not a length-prefixed frame document"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// `ownership: take` claims the session from a connected owner over the
+/// socket: the taker owns input and geometry, the displaced client stays
+/// connected as a viewer and its bytes never reach the PTY. (#2533 O9)
+#[tokio::test]
+async fn attach_take_claims_ownership_from_a_connected_owner() {
+    let socket = temp_socket("attach-take-claims");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let first_params = SessionAttachParams {
+        session_id: created.id.clone(),
+        initial_dimensions: None,
+        origin_session_id: None,
+        origin_daemon_id: None,
+        origin_worker_id: None,
+        ownership: None,
+        client_label: Some("cli-first".to_owned()),
+        stream_format: None,
+        resume: None,
+    };
+    let first: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, first_params).await,
+    ))
+    .expect("first attach result");
+    assert_eq!(first.is_owner, Some(true), "the first auto attach owns");
+    let mut owner_stream = open_attach_stream(&socket, &first.stream_id).await;
+    let take_params = SessionAttachParams {
+        session_id: created.id.clone(),
+        initial_dimensions: None,
+        origin_session_id: None,
+        origin_daemon_id: None,
+        origin_worker_id: None,
+        ownership: Some(protocol::AttachOwnership::Take),
+        client_label: Some("cli-taker".to_owned()),
+        stream_format: None,
+        resume: None,
+    };
+    let taken: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, take_params).await,
+    ))
+    .expect("take result");
+    assert_eq!(taken.is_owner, Some(true), "take claims the role at once");
+    let mut take_stream = open_attach_stream(&socket, &taken.stream_id).await;
+
+    // The displaced owner stays connected as a viewer: its input is dropped
+    // while the taker's reaches the PTY.
+    owner_stream
+        .write_all(b"printf 'OWNER-INPUT-%s\\n' LOST\n")
+        .await
+        .expect("send displaced owner input");
+    take_stream
+        .write_all(b"printf 'TAKER-INPUT-%s\\n' WON\n")
+        .await
+        .expect("send taker input");
+    let bytes = read_until_marker(&mut take_stream, b"TAKER-INPUT-WON").await;
+    assert!(
+        !bytes
+            .windows(b"OWNER-INPUT-LOST".len())
+            .any(|window| window == b"OWNER-INPUT-LOST"),
+        "the displaced owner's input never reached the PTY: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let inspected = inspect_session(&mut control, &created.id).await;
+    let ownership = inspected.attach_ownership.expect("ownership view");
+    assert_eq!(
+        ownership.clients.len(),
+        2,
+        "both clients stay connected after the take"
+    );
+    assert_eq!(
+        ownership
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.client_label.as_deref()),
+        Some("cli-taker"),
+        "the taker owns the session"
+    );
+    assert!(
+        ownership
+            .clients
+            .iter()
+            .any(|client| client.client_label.as_deref() == Some("cli-first")),
+        "the displaced owner stays listed as a connected client"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// The worker answers the basic terminal queries exactly while no owner
+/// stream is attached: a viewer's terminal answers them as well, but the daemon
+/// drops viewer input, so without the worker the program would never see a
+/// reply. (#2622 answering + #2536 roles, review finding 2)
+#[tokio::test]
+async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
+    // The program prints one cursor-position query and dumps the first six bytes
+    // its terminal sends back (one CPR reply is exactly six bytes), then ends at
+    // a marker. The gate byte is the test's own input, so the program ignores
+    // every other buffered byte until it sees `g`.
+    let script = concat!(
+        "stty raw -echo; printf 'QUERY-READY'; ",
+        "while [ \"$(dd bs=1 count=1 2>/dev/null)\" != g ]; do :; done; ",
+        // The daemon's own input path submits with a carriage return behind
+        // the gate byte; swallow it so the dump starts at the first reply byte.
+        "head -c 1 >/dev/null; ",
+        "printf '\\033[6n'; head -c 6 | od -An -tx1 | tr -d ' \\n'; ",
+        "printf ':SIX\\n'",
+    );
+    for ownership in [
+        protocol::AttachOwnership::Viewer,
+        protocol::AttachOwnership::Auto,
+    ] {
+        let socket = temp_socket(if ownership == protocol::AttachOwnership::Viewer {
+            "attach-query-viewer"
+        } else {
+            "attach-query-owner"
+        });
+        let config = SessionRegistryConfig {
+            shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+            ..SessionRegistryConfig::default()
+        };
+        let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+        let mut control = connect(&socket).await;
+        let created = create_session(&mut control, &socket).await;
+
+        let params = SessionAttachParams {
+            session_id: created.id.clone(),
+            initial_dimensions: None,
+            origin_session_id: None,
+            origin_daemon_id: None,
+            origin_worker_id: None,
+            ownership: Some(ownership),
+            client_label: None,
+            stream_format: None,
+            resume: None,
+        };
+        let result: SessionAttachResult =
+            serde_json::from_value(ok_payload(attach_session_full(&mut control, params).await))
+                .expect("attach result");
+        assert_eq!(
+            result.is_owner,
+            Some(ownership == protocol::AttachOwnership::Auto)
+        );
+        let mut stream = open_attach_stream(&socket, &result.stream_id).await;
+
+        // The fixture program is typed into the session's shell, so it is the
+        // daemon's own input path, not the attach stream, that starts it.
+        input_session(&mut control, &created.id, script).await;
+        input_session(&mut control, &created.id, "\n").await;
+        read_until_marker(&mut stream, b"QUERY-READY").await;
+        // The gate byte releases the query. A viewer's own bytes never reach the
+        // PTY, so the viewer half drives the fixture through `session.input`
+        // (which submits with a carriage return); the owner half writes raw
+        // attach input and supplies the carriage return itself.
+        let sends_to_pty = ownership != protocol::AttachOwnership::Viewer;
+        if sends_to_pty {
+            stream.write_all(b"g\r").await.expect("send the gate byte");
+        } else {
+            input_session(&mut control, &created.id, "g").await;
+        }
+        read_until_marker(&mut stream, b"\x1b[6n").await;
+        if sends_to_pty {
+            // The program waits for exactly six bytes. Nothing answers this
+            // owner's query (its terminal is the test, which does not reply),
+            // so the filler is what the program reads.
+            stream.write_all(b"SSSSSS").await.expect("send the filler");
+        }
+        let bytes = read_until_marker(&mut stream, b":SIX").await;
+        let text = String::from_utf8_lossy(&bytes);
+        // The dump is the hex of the six bytes the program read, printed just
+        // before the end marker.
+        let end = text.rfind(":SIX").expect("the end marker was found");
+        let start = end.saturating_sub(12);
+        let dump = &text[start..end];
+        if ownership == protocol::AttachOwnership::Viewer {
+            assert!(
+                dump.starts_with("1b5b"),
+                "a viewer-only attach gets the worker's CPR reply, dump: {text}"
+            );
+        } else {
+            assert_eq!(
+                dump, "535353535353",
+                "an owner attach suppresses the worker's answer, dump: {text}"
+            );
+        }
+
+        let _ = shutdown.send(());
+        let _ = handle.await;
+    }
+}
+
+/// A framed attach with no resume echoes `framed`, opens with the runtime
+/// frame, then a complete snapshot repaint, then output frames with offsets
+/// contiguous from the snapshot watermark. (#2536 R2)
+#[tokio::test]
+async fn framed_attach_starts_with_a_snapshot_and_contiguous_offsets() {
+    let socket = temp_socket("attach-framed-start");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let response = attach_session_full(&mut control, framed_attach_params(&created.id, None)).await;
+    let result: SessionAttachResult =
+        serde_json::from_value(ok_payload(response)).expect("attach result");
+    assert_eq!(
+        result.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "the daemon echoes the framed format"
+    );
+
+    let mut stream = open_attach_stream(&socket, &result.stream_id).await;
+    stream
+        .write_all(b"printf 'FRAMED-START-%s\\n' MARK\n")
+        .await
+        .expect("send marker input");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"FRAMED-START-MARK")
+    })
+    .await;
+
+    assert!(
+        matches!(
+            frames[0].kind,
+            protocol::AttachStreamFrameKind::Runtime { .. }
+        ),
+        "the framed stream opens with the runtime frame: {:?}",
+        frames[0].kind
+    );
+    let snapshot_count = frames
+        .iter()
+        .filter(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. }))
+        .count();
+    assert!(snapshot_count >= 1, "a fresh framed attach repaints first");
+    let watermark = match &frames[1].kind {
+        protocol::AttachStreamFrameKind::Snapshot { snapshot, .. } => snapshot.watermark,
+        other => panic!("expected a snapshot frame after runtime, got {other:?}"),
+    };
+    // The snapshot fragments carry their position inside one complete repaint.
+    let mut repaint_bytes = 0_u64;
+    let mut total = None;
+    for frame in &frames[1..=snapshot_count] {
+        let protocol::AttachStreamFrameKind::Snapshot { fragment, .. } = &frame.kind else {
+            panic!("expected a snapshot fragment");
+        };
+        let fragment = fragment.expect("v9 snapshot frames carry their repaint position");
+        assert_eq!(fragment.offset, repaint_bytes);
+        total = Some(fragment.total_bytes);
+        repaint_bytes += frame.payload().len() as u64;
+    }
+    assert_eq!(
+        total,
+        Some(repaint_bytes),
+        "the fragments tile the complete repaint"
+    );
+    // Output offsets continue contiguously from the watermark.
+    let mut expected = watermark.get();
+    for frame in &frames[1 + snapshot_count..] {
+        match &frame.kind {
+            protocol::AttachStreamFrameKind::Output { offset } => {
+                assert_eq!(
+                    offset.get(),
+                    expected,
+                    "output is contiguous from the watermark"
+                );
+                expected += frame.payload().len() as u64;
+            }
+            protocol::AttachStreamFrameKind::Replay { offset } => {
+                assert_eq!(offset.get(), expected);
+                expected += frame.payload().len() as u64;
+            }
+            _ => {}
+        }
+    }
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A framed reattach with a resume point replays exactly the missing bytes:
+/// no repaint frame, replay offsets starting at the resume point. (#2536 R3)
+#[tokio::test]
+async fn framed_reattach_replays_only_the_missing_bytes() {
+    let socket = temp_socket("attach-framed-reattach");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let first: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    let mut stream = open_attach_stream(&socket, &first.stream_id).await;
+    stream
+        .write_all(b"printf 'FIRST-%s\\n' MARK\n")
+        .await
+        .expect("send first marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"FIRST-MARK")
+    })
+    .await;
+    let point = resume_point_of(&frames).expect("resume point after the first marker");
+    drop(stream);
+
+    // During the outage the session produces more output through a second
+    // attach that carries no resume point.
+    let second: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    let mut stream_two = open_attach_stream(&socket, &second.stream_id).await;
+    stream_two
+        .write_all(b"printf 'MISSED-%s\\n' MARK\n")
+        .await
+        .expect("send missed marker");
+    let mut buffer_two = Vec::new();
+    let _ = read_attach_frames_until(&mut stream_two, &mut buffer_two, |frames| {
+        has_marker(frames, b"MISSED-MARK")
+    })
+    .await;
+    drop(stream_two);
+
+    // Reattach with the resume point: only the missing bytes replay.
+    let third: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(
+            &mut control,
+            framed_attach_params(&created.id, Some(point.clone())),
+        )
+        .await,
+    ))
+    .expect("reattach result");
+    let mut stream_three = open_attach_stream(&socket, &third.stream_id).await;
+    let mut buffer_three = Vec::new();
+    let frames = read_attach_frames_until(&mut stream_three, &mut buffer_three, |frames| {
+        has_marker(frames, b"MISSED-MARK")
+    })
+    .await;
+    assert!(
+        matches!(
+            frames[0].kind,
+            protocol::AttachStreamFrameKind::Runtime { .. }
+        ),
+        "the reattach opens with the runtime frame"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. })),
+        "a resume reattach must not repaint"
+    );
+    let replay = frames
+        .iter()
+        .find(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Replay { .. }))
+        .expect("the reattach replays the missing bytes");
+    let protocol::AttachStreamFrameKind::Replay { offset } = &replay.kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        *offset,
+        point.after_offset(),
+        "the replay starts exactly at the resume point"
+    );
+    assert!(
+        has_marker(&frames, b"MISSED-MARK"),
+        "the replay covers the bytes produced during the outage"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A resume point the ring has evicted replays a gap plus a complete snapshot
+/// instead of the lost bytes. (#2536 R4)
+#[tokio::test]
+async fn framed_reattach_after_eviction_falls_back_to_a_snapshot() {
+    let socket = temp_socket("attach-framed-evicted");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        // A tiny ring evicts the resume point as soon as the outage produces
+        // more than this many bytes.
+        output_history_limit_bytes: 1024,
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let first: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    assert_eq!(
+        first.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "first attach echoes framed"
+    );
+    let mut stream = open_attach_stream(&socket, &first.stream_id).await;
+    stream
+        .write_all(b"printf 'EVICT-FIRST-%s\\n' MARK\n")
+        .await
+        .expect("send first marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"EVICT-FIRST-MARK")
+    })
+    .await;
+    let point = resume_point_of(&frames).expect("resume point");
+    drop(stream);
+
+    // Flood the ring past its limit during the outage.
+    let second: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    assert_eq!(
+        second.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "second attach echoes framed"
+    );
+    let mut stream_two = open_attach_stream(&socket, &second.stream_id).await;
+    stream_two
+        .write_all(b"i=1; while [ $i -le 200 ]; do printf 'FLOOD-%s-' \"$i\"; i=$((i+1)); done; printf '\\n'\n")
+        .await
+        .expect("send flood");
+    let mut buffer_two = Vec::new();
+    let _ = read_attach_frames_until(&mut stream_two, &mut buffer_two, |frames| {
+        has_marker(frames, b"FLOOD-200-")
+    })
+    .await;
+    drop(stream_two);
+
+    let third: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(
+            &mut control,
+            framed_attach_params(&created.id, Some(point.clone())),
+        )
+        .await,
+    ))
+    .expect("reattach result");
+    assert_eq!(
+        third.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "evicted reattach echoes framed"
+    );
+    let mut stream_three = open_attach_stream(&socket, &third.stream_id).await;
+    let mut buffer_three = Vec::new();
+    let frames = read_attach_frames_until(&mut stream_three, &mut buffer_three, |frames| {
+        frames
+            .iter()
+            .filter(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. }))
+            .count()
+            >= 1
+            && frames
+                .iter()
+                .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Gap { .. }))
+    })
+    .await;
+    let gap = frames
+        .iter()
+        .find_map(|frame| match &frame.kind {
+            protocol::AttachStreamFrameKind::Gap {
+                missing_start,
+                missing_end,
+                ..
+            } => Some((*missing_start, *missing_end)),
+            _ => None,
+        })
+        .expect("the evicted resume point reports a gap");
+    assert_eq!(
+        gap.0,
+        point.after_offset(),
+        "the gap starts at the resume point"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. })),
+        "a complete repaint follows the gap"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A resume point naming another worker life is dropped at mint: the reattach
+/// succeeds but starts from a snapshot, never the stale offset. (#2536 R5)
+#[tokio::test]
+async fn framed_reattach_to_a_replaced_worker_rejects_the_stale_offset() {
+    let socket = temp_socket("attach-framed-stale-life");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let stale = protocol::AttachResumePoint::new(
+        "worker-from-before-the-stop",
+        protocol::RuntimeGeneration::new(99),
+        protocol::OutputOffset::new(12),
+    )
+    .expect("stale resume point");
+    let result: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, Some(stale))).await,
+    ))
+    .expect("attach result");
+    assert_eq!(
+        result.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "the echo is unaffected; the stale offset is dropped instead"
+    );
+    let mut stream = open_attach_stream(&socket, &result.stream_id).await;
+    stream
+        .write_all(b"printf 'STALE-%s\\n' MARK\n")
+        .await
+        .expect("send marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"STALE-MARK")
+    })
+    .await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Snapshot { .. })),
+        "a stale worker life replays the snapshot, never the offset"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Replay { .. })),
+        "no replay frame carries the stale offset"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A framed reattach that applies new dimensions repaints at the new size:
+/// the attach's own geometry change forces the snapshot seed. (#2536 R8)
+#[tokio::test]
+async fn framed_reattach_with_new_dimensions_repaints() {
+    let socket = temp_socket("attach-framed-new-dims");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let first: SessionAttachResult = serde_json::from_value(ok_payload(
+        attach_session_full(&mut control, framed_attach_params(&created.id, None)).await,
+    ))
+    .expect("attach result");
+    let mut stream = open_attach_stream(&socket, &first.stream_id).await;
+    stream
+        .write_all(b"printf 'DIMS-%s\\n' MARK\n")
+        .await
+        .expect("send marker");
+    let mut buffer = Vec::new();
+    let frames = read_attach_frames_until(&mut stream, &mut buffer, |frames| {
+        has_marker(frames, b"DIMS-MARK")
+    })
+    .await;
+    let point = resume_point_of(&frames).expect("resume point");
+    drop(stream);
+
+    let mut params = framed_attach_params(&created.id, Some(point));
+    params.initial_dimensions = Some(TerminalDimensions::new(100, 30).expect("dimensions"));
+    let second: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, params).await))
+            .expect("reattach result");
+    let mut stream_two = open_attach_stream(&socket, &second.stream_id).await;
+    stream_two
+        .write_all(b"printf 'NEWDIMS-%s\\n' MARK\n")
+        .await
+        .expect("send marker");
+    let mut buffer_two = Vec::new();
+    let frames = read_attach_frames_until(&mut stream_two, &mut buffer_two, |frames| {
+        has_marker(frames, b"NEWDIMS-MARK")
+    })
+    .await;
+    let snapshot = frames
+        .iter()
+        .find_map(|frame| match &frame.kind {
+            protocol::AttachStreamFrameKind::Snapshot { snapshot, .. } => Some(snapshot),
+            _ => None,
+        })
+        .expect("the dimension-changing reattach repaints");
+    assert_eq!(
+        (snapshot.dimensions.cols(), snapshot.dimensions.rows()),
+        (100, 30),
+        "the repaint is at the attach's new geometry"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame.kind, protocol::AttachStreamFrameKind::Replay { .. })),
+        "a geometry change never replays old-size bytes"
+    );
+    let resized = inspect_session(&mut control, &created.id).await;
+    assert_eq!((resized.cols, resized.rows), (100, 30));
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// `resume` without `stream_format: framed` is refused with `bad_request` and
+/// no stream is minted. (#2536 R16)
+#[tokio::test]
+async fn resume_without_framed_is_refused() {
+    let socket = temp_socket("attach-resume-without-framed");
+    let config = SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
+        ..SessionRegistryConfig::default()
+    };
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+    let mut control = connect(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+
+    let mut params = framed_attach_params(&created.id, None);
+    params.stream_format = None;
+    params.resume = Some(
+        protocol::AttachResumePoint::new(
+            "any-worker",
+            protocol::RuntimeGeneration::new(1),
+            protocol::OutputOffset::new(0),
+        )
+        .expect("resume point"),
+    );
+    let error = err_payload(attach_session_full(&mut control, params).await);
+    assert_eq!(error.code, "bad_request");
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
 #[tokio::test]
 async fn multiple_attach_clients_receive_output_and_disconnect_independently() {
     let socket = temp_socket("attach-multi");
@@ -7614,13 +8450,21 @@ async fn multiple_attach_clients_receive_output_and_disconnect_independently() {
         .windows(b"m4-multi".len())
         .any(|window| window == b"m4-multi"));
 
+    // Dropping the owner leaves the viewer unable to drive the session: the
+    // disconnected owner's role is reserved while the viewer stays attached,
+    // so the viewer's input is dropped. (#2533)
     drop(raw_one);
-    raw_two
+    let taken =
+        attach_session_with_ownership(&mut control, &created.id, protocol::AttachOwnership::Take)
+            .await;
+    assert_eq!(taken.is_owner, Some(true));
+    let mut raw_taken = open_attach_stream(&socket, &taken.stream_id).await;
+    raw_taken
         .write_all(b"printf 'm4-still-attached\n'\n")
         .await
-        .expect("send marker after dropping first attach");
-    let two_output = read_until_marker(&mut raw_two, b"m4-still-attached").await;
-    assert!(two_output
+        .expect("send marker after the ownership handover");
+    let taken_output = read_until_marker(&mut raw_taken, b"m4-still-attached").await;
+    assert!(taken_output
         .windows(b"m4-still-attached".len())
         .any(|window| window == b"m4-still-attached"));
 

@@ -38,6 +38,7 @@ mod pty;
 mod query;
 mod server;
 mod service;
+mod side_effects;
 #[cfg(test)]
 mod test_support;
 

@@ -922,6 +922,7 @@ impl SessionRegistry {
             runtime: Some(preparing_runtime),
             cols,
             rows,
+            attach_ownership: None,
             state: SessionState::Starting,
             state_source: StateSource::Process,
             activity: None,
@@ -1130,6 +1131,7 @@ impl SessionRegistry {
             runtime: started.runtime_info,
             cols,
             rows,
+            attach_ownership: None,
             state: SessionState::Running,
             state_source: StateSource::Process,
             activity: None,
@@ -1640,7 +1642,8 @@ impl SessionRegistry {
                             | FrameKind::InputAck { .. }
                             | FrameKind::Exit { .. }
                             | FrameKind::Error { .. }
-                            | FrameKind::Close { .. } => {}
+                            | FrameKind::Close { .. }
+                            | FrameKind::AttachOwnership { .. } => {}
                             FrameKind::Open { .. }
                             | FrameKind::AttachReady { .. }
                             | FrameKind::ObservationStart { .. }

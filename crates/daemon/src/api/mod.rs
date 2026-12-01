@@ -995,9 +995,13 @@ where
     let parts = framed.into_parts();
     let mut stream = parts.io;
     let submitted = attach.session_id.clone();
+    let owner_session = attach.session_id.clone();
+    let owner_stream = attach.stream_id.clone();
+    let is_owner = || registry.is_attach_owner(&owner_session, &owner_stream);
     let bridge_result = run_attach_bridge(
         &mut stream,
         &mut attach,
+        &is_owner,
         (parts.read_buf.to_vec(), hangup, stopping),
         &|| {
             registry.note_input(&submitted);
@@ -1015,6 +1019,7 @@ where
 async fn run_attach_bridge<S>(
     stream: &mut S,
     attach: &mut RedeemedAttach,
+    is_owner: &(dyn Fn() -> bool + Sync),
     (initial_input, hangup, stopping): (Vec<u8>, Option<HangupWatch>, &CancellationToken),
     on_submit: &(dyn Fn() + Sync),
 ) -> Result<(), AttachBridgeError>
@@ -1024,12 +1029,19 @@ where
     let attach_stream_id = attach.stream_id.clone();
     let session_id = attach.session_id.clone();
     let cancel = attach.cancel.clone();
+    let ownership = attach.owner_watch.clone();
+    let framed = attach
+        .framed
+        .then(|| attach.runtime_identity.clone())
+        .flatten();
     match &mut attach.runtime {
         RedeemedRuntime::Worker(data) => {
             run_worker_attach_bridge(
                 stream,
                 &attach_stream_id,
                 &session_id,
+                is_owner,
+                ownership,
                 AttachControl {
                     cancel: &cancel,
                     stopping,
@@ -1038,19 +1050,31 @@ where
                 },
                 data,
                 initial_input,
+                framed,
+                attach.resume_sent,
+                attach.role_sent,
             )
             .await
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "redemption validated every stream claim before the bridge consumes it"
+)]
 async fn run_worker_attach_bridge<S>(
     stream: &mut S,
     attach_stream_id: &str,
     session_id: &protocol::SessionId,
+    is_owner: &(dyn Fn() -> bool + Sync),
+    ownership: tokio::sync::watch::Receiver<Option<String>>,
     control: AttachControl<'_>,
     data: &mut crate::runtime::DataStream,
     initial_input: Vec<u8>,
+    framed_identity: Option<protocol::SessionRuntimeIdentity>,
+    resume_sent: bool,
+    role_sent: Option<bool>,
 ) -> Result<(), AttachBridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1066,8 +1090,13 @@ where
         &identity,
         attach_stream_id,
         session_id,
+        is_owner,
+        ownership,
         control,
         initial_input,
+        framed_identity,
+        resume_sent,
+        role_sent,
     )
     .await
 }
@@ -1108,14 +1137,23 @@ struct WorkerFrameIdentity {
     clippy::too_many_lines,
     reason = "one select loop keeps the worker frame and public input directions in a single view"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the bridge keeps the stream pair, identity, ownership callback and control in one select loop"
+)]
 async fn bridge_worker_frames<S, W>(
     stream: &mut S,
     worker: &mut W,
     identity: &WorkerFrameIdentity,
     attach_stream_id: &str,
     session_id: &protocol::SessionId,
+    is_owner: &(dyn Fn() -> bool + Sync),
+    mut ownership: tokio::sync::watch::Receiver<Option<String>>,
     mut control: AttachControl<'_>,
     initial_input: Vec<u8>,
+    framed_identity: Option<protocol::SessionRuntimeIdentity>,
+    resume_sent: bool,
+    role_sent: Option<bool>,
 ) -> Result<(), AttachBridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1133,7 +1171,10 @@ where
     let mut last_input_id: Option<WriteId> = None;
     let mut last_input_acked = false;
     let mut input_ended = false;
-    if !initial_input.is_empty() {
+    // Only the owner's input reaches the PTY. Ownership is re-read on every
+    // read, so a viewer that takes ownership midstream starts forwarding, and
+    // an owner that loses it (a `take` from another client) stops.
+    if !initial_input.is_empty() && is_owner() {
         last_input_id = Some(
             attach_write_id(identity, write_sequence).map_err(AttachBridgeError::worker_stream)?,
         );
@@ -1148,11 +1189,53 @@ where
         .map_err(AttachBridgeError::worker_stream)?;
         write_sequence = next_attach_sequence(write_sequence)?;
     }
-    let mut pending_send: Option<PendingWorkerSend<'_, W>> = None;
+    let mut pending_send: Option<(WorkerSendKind, PendingWorkerSend<'_, W>)> = None;
     let mut input = [0_u8; 8 * 1024];
-    let mut snapshot_started = false;
+    let framed = framed_identity.is_some();
+    // The worker counts the streams that own the session, not the plain attach
+    // streams, to decide whether it answers the basic terminal queries itself.
+    // The role the worker holds now is the one its open frame carried, decided
+    // at mint; a worker opened without a role counts every stream as its
+    // owner and gets no role frames at all, exactly as before.
+    let mut role_frames = role_sent.is_some();
+    let mut owner_sent = role_sent.unwrap_or(false);
+    // The mint-time role can already be stale: another client's `take` or a
+    // grace lapse between mint and redeem changes the live role without a
+    // watch change (the watch was subscribed at redeem). Reconcile once, before
+    // the first frame, so the worker never runs on the role the session had
+    // when the token was minted.
+    if role_frames {
+        let live = is_owner();
+        if live != owner_sent {
+            owner_sent = live;
+            let writer = worker_write.take().expect("the worker writer is idle");
+            pending_send = Some((
+                WorkerSendKind::Ownership,
+                Box::pin(send_owned_attach_ownership(writer, identity, owner_sent)),
+            ));
+        }
+    }
+    // A framed resume counts as started before its first frame: a resume at
+    // the ring end sends no replay and no repaint, so the first live `output`
+    // frame is the stream's start and must be accepted.
+    let mut snapshot_started = framed && resume_sent;
     let next_frame = read_owned_frame(worker_read);
     tokio::pin!(next_frame);
+
+    // A framed stream opens with the runtime its offsets belong to, so the
+    // client can build its next resume point from the frames it applies.
+    if let Some(runtime) = framed_identity {
+        let writer = client_write.take().expect("the client writer is idle");
+        pending_output = Some(Box::pin(write_owned_client_frame(
+            writer,
+            protocol::AttachStreamFrame::metadata(protocol::AttachStreamFrameKind::Runtime {
+                runtime,
+            })
+            .map_err(|error: protocol::AttachFrameError| {
+                AttachBridgeError::client_io(frame_encode_to_io(&error))
+            })?,
+        )));
+    }
 
     loop {
         if input_ended && pending_send.is_none() && (last_input_id.is_none() || last_input_acked) {
@@ -1170,38 +1253,104 @@ where
                         "worker attach frame identity mismatch",
                     ));
                 }
-                match header.kind {
-                    FrameKind::Replay { .. } => {
-                        return Err(AttachBridgeError::worker_message(
-                            "snapshot attachment received historical replay",
-                        ));
+                // What the bridge sends to the client for this worker frame:
+                // a public attach frame, the raw payload, or nothing.
+                let send: Option<ClientOutput> = match header.kind {
+                    FrameKind::Replay { offset } => {
+                        if !framed {
+                            return Err(AttachBridgeError::worker_message(
+                                "snapshot attachment received historical replay",
+                            ));
+                        }
+                        // A resume attach replays the missing ring bytes; live
+                        // output may follow directly.
+                        snapshot_started = true;
+                        Some(ClientOutput::Frame(
+                            protocol::AttachStreamFrame::with_payload(
+                                protocol::AttachStreamFrameKind::Replay {
+                                    offset: protocol::OutputOffset::new(offset),
+                                },
+                                payload.as_slice(),
+                            )
+                            .map_err(|error: protocol::AttachFrameError| AttachBridgeError::client_io(frame_encode_to_io(&error)))?,
+                        ))
                     }
                     FrameKind::ObservationStart { .. } => {
                         return Err(AttachBridgeError::worker_message(
                             "attach stream received an observation frame",
                         ));
                     }
-                    FrameKind::Output { .. } if !snapshot_started => {
-                        return Err(AttachBridgeError::worker_message(
-                            "snapshot attachment received live output before its repaint",
-                        ));
+                    FrameKind::Output { offset } => {
+                        if !snapshot_started {
+                            return Err(AttachBridgeError::worker_message(
+                                "snapshot attachment received live output before its repaint",
+                            ));
+                        }
+                        if framed {
+                            Some(ClientOutput::Frame(
+                                protocol::AttachStreamFrame::with_payload(
+                                    protocol::AttachStreamFrameKind::Output {
+                                        offset: protocol::OutputOffset::new(offset),
+                                    },
+                                    payload.as_slice(),
+                                )
+                                .map_err(|error: protocol::AttachFrameError| AttachBridgeError::client_io(frame_encode_to_io(&error)))?,
+                            ))
+                        } else {
+                            Some(ClientOutput::Raw(payload))
+                        }
                     }
-                    FrameKind::Output { .. } | FrameKind::TerminalSnapshot { .. } => {
+                    FrameKind::TerminalSnapshot { snapshot, fragment } => {
                         snapshot_started = true;
-                        // The write stays pending across iterations: client
-                        // input keeps being read and forwarded meanwhile, and
-                        // no further worker frame is read until it completes,
-                        // which pushes back into the worker's bounded queues.
-                        let writer = client_write.take().expect("the client writer is idle");
-                        pending_output = Some(Box::pin(write_owned_client_output(writer, payload)));
+                        if framed {
+                            Some(ClientOutput::Frame(public_attach_snapshot_frame(
+                                snapshot,
+                                fragment,
+                                payload.as_slice(),
+                            )?))
+                        } else {
+                            Some(ClientOutput::Raw(payload))
+                        }
                     }
-                    FrameKind::Gap { .. } => snapshot_started = false,
+                    FrameKind::Gap { missing_start, missing_end, watermark } => {
+                        snapshot_started = false;
+                        if framed {
+                            Some(ClientOutput::Frame(
+                                protocol::AttachStreamFrame::metadata(
+                                    protocol::AttachStreamFrameKind::Gap {
+                                        missing_start: protocol::OutputOffset::new(missing_start),
+                                        missing_end: protocol::OutputOffset::new(missing_end),
+                                        watermark: protocol::OutputOffset::new(watermark),
+                                    },
+                                )
+                                .map_err(|error: protocol::AttachFrameError| AttachBridgeError::client_io(frame_encode_to_io(&error)))?,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     FrameKind::InputAck { write_id, .. } => {
                         if last_input_id.as_ref() == Some(&write_id) {
                             last_input_acked = true;
                         }
+                        None
                     }
-                    FrameKind::Exit { .. } | FrameKind::Close { .. } => break,
+                    FrameKind::Exit { .. } | FrameKind::Close { .. } => {
+                        if framed {
+                            // A framed client sees the runtime's end as a
+                            // frame; the raw passthrough ends with the EOF it
+                            // already knows.
+                            let writer = client_write.take().expect("the client writer is idle");
+                            let frame = protocol::AttachStreamFrame::metadata(
+                                protocol::AttachStreamFrameKind::Exit,
+                            )
+                            .map_err(|error: protocol::AttachFrameError| AttachBridgeError::client_io(frame_encode_to_io(&error)))?;
+                            let (writer, written) = write_owned_client_frame(writer, frame).await;
+                            let _ = writer;
+                            written.map_err(AttachBridgeError::client_io)?;
+                        }
+                        break;
+                    }
                     FrameKind::Error { error } => {
                         warn!(
                             stream_id = attach_stream_id,
@@ -1215,11 +1364,25 @@ where
                     | FrameKind::AttachReady { .. }
                     | FrameKind::SearchHit { .. }
                     | FrameKind::SearchResult { .. }
-                    | FrameKind::Input { .. } => {
+                    | FrameKind::Input { .. }
+                    | FrameKind::AttachOwnership { .. } => {
                         return Err(AttachBridgeError::worker_message(
                             "worker sent an invalid attach frame",
                         ));
                     }
+                };
+                if let Some(send) = send {
+                    // The write stays pending across iterations: client
+                    // input keeps being read and forwarded meanwhile, and
+                    // no further worker frame is read until it completes,
+                    // which pushes back into the worker's bounded queues.
+                    let writer = client_write.take().expect("the client writer is idle");
+                    pending_output = Some(match send {
+                        ClientOutput::Frame(frame) => {
+                            Box::pin(write_owned_client_frame(writer, frame)) as PendingClientWrite<'_, S>
+                        }
+                        ClientOutput::Raw(payload) => Box::pin(write_owned_client_output(writer, payload)),
+                    });
                 }
             }
             (writer, written) = async {
@@ -1229,13 +1392,18 @@ where
                 client_write = Some(writer);
                 written.map_err(AttachBridgeError::client_io)?;
             }
-            (writer, sent) = async {
-                pending_send.as_mut().expect("guarded pending worker send").await
+            (kind, writer, sent) = async {
+                let (kind, pending) = pending_send.as_mut().expect("guarded pending worker send");
+                let kind = *kind;
+                let (writer, sent) = pending.await;
+                (kind, writer, sent)
             }, if pending_send.is_some() => {
                 pending_send = None;
                 worker_write = Some(writer);
                 sent.map_err(AttachBridgeError::worker_stream)?;
-                write_sequence = next_attach_sequence(write_sequence)?;
+                if kind == WorkerSendKind::Input {
+                    write_sequence = next_attach_sequence(write_sequence)?;
+                }
             }
             read = client_read.read(&mut input), if pending_send.is_none() && !input_ended => {
                 let count = read.map_err(AttachBridgeError::client_io)?;
@@ -1245,18 +1413,44 @@ where
                     input_ended = true;
                     continue;
                 }
+                if !is_owner() {
+                    // A viewer's input is acknowledged by dropping it: it never
+                    // reaches the PTY, and it does not extend the input stream.
+                    continue;
+                }
                 last_input_id = Some(
                     attach_write_id(identity, write_sequence)
                         .map_err(AttachBridgeError::worker_stream)?,
                 );
                 last_input_acked = false;
                 let writer = worker_write.take().expect("the worker writer is idle");
-                pending_send = Some(Box::pin(send_owned_attach_input(
-                    writer,
-                    identity,
-                    (write_sequence, control.on_submit),
-                    input[..count].to_vec(),
-                )));
+                pending_send = Some((
+                    WorkerSendKind::Input,
+                    Box::pin(send_owned_attach_input(
+                        writer,
+                        identity,
+                        (write_sequence, control.on_submit),
+                        input[..count].to_vec(),
+                    )),
+                ));
+            }
+            changed = ownership.changed(), if role_frames && pending_send.is_none() => {
+                if changed.is_err() {
+                    // The ownership entry is gone with the session: no further
+                    // role can arrive for this stream.
+                    role_frames = false;
+                    continue;
+                }
+                let owner = ownership.borrow().as_deref() == Some(attach_stream_id);
+                if owner == owner_sent {
+                    continue;
+                }
+                owner_sent = owner;
+                let writer = worker_write.take().expect("the worker writer is idle");
+                pending_send = Some((
+                    WorkerSendKind::Ownership,
+                    Box::pin(send_owned_attach_ownership(writer, identity, owner)),
+                ));
             }
             () = async {
                 match control.hangup.as_mut() {
@@ -1395,6 +1589,100 @@ where
     (writer, written)
 }
 
+/// What one worker frame becomes on the client side of the bridge.
+enum ClientOutput {
+    /// One encoded public attach frame.
+    Frame(protocol::AttachStreamFrame),
+    /// The raw payload bytes, today's opaque stream.
+    Raw(Vec<u8>),
+}
+
+/// Writes one encoded public attach frame over an owned writer, which it
+/// returns with the result so the write can stay pending across `select!`
+/// iterations.
+async fn write_owned_client_frame<S>(
+    mut writer: tokio::io::WriteHalf<&mut S>,
+    frame: protocol::AttachStreamFrame,
+) -> (tokio::io::WriteHalf<&mut S>, Result<(), io::Error>)
+where
+    S: AsyncWrite + Unpin + Send,
+{
+    let encoded = match frame.encode() {
+        Ok(encoded) => encoded,
+        Err(error) => return (writer, Err(frame_encode_to_io(&error))),
+    };
+    let written = writer.write_all(&encoded).await;
+    (writer, written)
+}
+
+/// Encodes a frame failure as the transport error the bridge reports.
+fn frame_encode_to_io(error: &protocol::AttachFrameError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+/// Maps one worker terminal-snapshot frame onto a public `snapshot` frame.
+fn public_attach_snapshot_frame(
+    snapshot: pohunek_worker_protocol::TerminalSnapshot,
+    fragment: Option<pohunek_worker_protocol::RepaintFragment>,
+    payload: &[u8],
+) -> Result<protocol::AttachStreamFrame, AttachBridgeError> {
+    let dimensions = protocol::TerminalDimensions::new(
+        snapshot.dimensions.columns(),
+        snapshot.dimensions.rows(),
+    )
+    .map_err(|error| {
+        AttachBridgeError::worker_message(format!(
+            "worker attach snapshot had invalid dimensions: {error}"
+        ))
+    })?;
+    let public = protocol::AttachSnapshot {
+        watermark: protocol::OutputOffset::new(snapshot.watermark),
+        dimensions,
+        cursor: protocol::TerminalCursor {
+            row: snapshot.cursor.row,
+            col: snapshot.cursor.column,
+            visible: snapshot.cursor.visible,
+        },
+        alternate_screen: snapshot.alternate_screen,
+        model: snapshot.model.map(public_screen_model),
+        format_version: snapshot.format_version,
+        title: snapshot.title,
+        progress: snapshot.progress,
+        visible_lines: snapshot.visible_lines,
+    };
+    protocol::AttachStreamFrame::with_payload(
+        protocol::AttachStreamFrameKind::Snapshot {
+            snapshot: Box::new(public),
+            fragment: fragment.map(|fragment| protocol::AttachRepaintFragment {
+                offset: fragment.offset,
+                total_bytes: fragment.total_bytes,
+            }),
+        },
+        payload,
+    )
+    .map_err(|error: protocol::AttachFrameError| {
+        AttachBridgeError::client_io(frame_encode_to_io(&error))
+    })
+}
+
+/// Maps the worker's screen model onto the public type.
+fn public_screen_model(model: pohunek_worker_protocol::ScreenModelId) -> protocol::ScreenModelId {
+    match model {
+        pohunek_worker_protocol::ScreenModelId::Vt100 => protocol::ScreenModelId::Vt100,
+        pohunek_worker_protocol::ScreenModelId::Libghostty => protocol::ScreenModelId::Libghostty,
+    }
+}
+
+/// What a pending worker send carries, so the completion arm knows whether it
+/// consumed an input sequence number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerSendKind {
+    /// One chunk of the attached client's input.
+    Input,
+    /// The stream's ownership role after a mid-stream change.
+    Ownership,
+}
+
 /// [`send_worker_attach_input`] over an owned writer, which it returns with
 /// the result so the send can stay pending across `select!` iterations.
 async fn send_owned_attach_input<'a, W>(
@@ -1407,6 +1695,38 @@ where
     W: AsyncWrite + Unpin + Send,
 {
     let sent = send_worker_attach_input(&mut writer, identity, sequence, bytes).await;
+    (writer, sent)
+}
+
+/// Sends the stream's changed ownership role over the worker attach stream.
+///
+/// The worker counts live owner streams to decide whether it answers the basic
+/// terminal queries itself, so a demoted owner stops it and a promoted viewer
+/// starts it. The frame carries no payload and no input sequence.
+async fn send_owned_attach_ownership<'a, W>(
+    mut writer: tokio::io::WriteHalf<&'a mut W>,
+    identity: &'a WorkerFrameIdentity,
+    owner: bool,
+) -> (tokio::io::WriteHalf<&'a mut W>, Result<(), io::Error>)
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    let sent = async {
+        let frame = DataFrame::new(
+            FrameHeader {
+                version: identity.version,
+                stream_id: identity.stream_id.clone(),
+                worker_instance_id: identity.worker_instance_id.clone(),
+                kind: FrameKind::AttachOwnership { owner },
+            },
+            Vec::new(),
+        )
+        .map_err(io::Error::other)?;
+        write_frame(&mut writer, &frame)
+            .await
+            .map_err(io::Error::other)
+    }
+    .await;
     (writer, sent)
 }
 
@@ -1750,6 +2070,7 @@ mod tests {
             stream_id: StreamId::new("a-typed-error").expect("stream id"),
             worker_instance_id: WorkerInstanceId::new("runtime-typed-error").expect("runtime id"),
             dimension_update: None,
+            owner_sent: None,
         }
     }
 
@@ -1833,6 +2154,8 @@ mod tests {
             &mut public_stream,
             "a-typed-error",
             &protocol::SessionId("s-typed-error".to_owned()),
+            &|| true,
+            tokio::sync::watch::channel(None).1,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),
@@ -1841,6 +2164,9 @@ mod tests {
             },
             &mut data,
             Vec::new(),
+            None,
+            false,
+            None,
         )
         .await
         .expect_err("worker error frame must fail the raw bridge");
@@ -1870,6 +2196,8 @@ mod tests {
             &mut public_stream,
             "a-frame-error",
             &protocol::SessionId("s-frame-error".to_owned()),
+            &|| true,
+            tokio::sync::watch::channel(None).1,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),
@@ -1878,6 +2206,9 @@ mod tests {
             },
             &mut data,
             Vec::new(),
+            None,
+            false,
+            None,
         )
         .await
         .expect_err("partial worker frame must fail the raw bridge");
@@ -1890,6 +2221,459 @@ mod tests {
             error.msg.contains("ended partway"),
             "worker frame cause must remain visible: {error:?}"
         );
+    }
+
+    /// A framed bridge relays the worker's frames with ring offsets: the
+    /// runtime first, then replay, snapshot, live output and the exit, as
+    /// public attach frames. (#2536)
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario builds the worker frames, the bridge and the decoded public frames inline"
+    )]
+    async fn framed_attach_bridge_relays_worker_frames_with_offsets() {
+        let identity = WorkerFrameIdentity {
+            version: Version::new(9).expect("version"),
+            stream_id: StreamId::new("a-framed").expect("stream id"),
+            worker_instance_id: WorkerInstanceId::new("runtime-framed").expect("runtime id"),
+        };
+        let framed_identity = protocol::SessionRuntimeIdentity::new(
+            "runtime-framed",
+            protocol::RuntimeGeneration::new(7),
+        )
+        .expect("runtime identity");
+        let frame = |kind, payload: &[u8]| {
+            DataFrame::new(
+                FrameHeader {
+                    version: identity.version,
+                    stream_id: identity.stream_id.clone(),
+                    worker_instance_id: identity.worker_instance_id.clone(),
+                    kind,
+                },
+                payload.to_vec(),
+            )
+            .expect("worker frame")
+        };
+        let mut worker_bytes = Vec::new();
+        for worker_frame in [
+            frame(
+                FrameKind::TerminalSnapshot {
+                    snapshot: TerminalSnapshot {
+                        watermark: 5,
+                        dimensions: Dimensions::new(80, 24).expect("dimensions"),
+                        cursor: Cursor {
+                            column: 0,
+                            row: 0,
+                            visible: true,
+                        },
+                        alternate_screen: false,
+                        model: None,
+                        format_version: None,
+                        title: None,
+                        progress: None,
+                        visible_lines: Vec::new(),
+                        links: Vec::new(),
+                    },
+                    fragment: None,
+                },
+                b"repaint",
+            ),
+            frame(FrameKind::Replay { offset: 5 }, b"replayed"),
+            frame(FrameKind::Output { offset: 13 }, b"live"),
+            frame(
+                FrameKind::Close {
+                    reason: CloseReason::RuntimeExited,
+                },
+                &[],
+            ),
+        ] {
+            write_frame(&mut worker_bytes, &worker_frame)
+                .await
+                .expect("encode worker frame");
+        }
+
+        let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+        let (mut public_stream, mut public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+        let bridge = tokio::spawn(async move {
+            bridge_worker_frames(
+                &mut public_stream,
+                &mut daemon_worker,
+                &identity,
+                "a-framed",
+                &protocol::SessionId("s-framed".to_owned()),
+                &|| true,
+                tokio::sync::watch::channel(None).1,
+                AttachControl {
+                    cancel: &CancellationToken::new(),
+                    stopping: &CancellationToken::new(),
+                    on_submit: &|| {},
+                    hangup: None,
+                },
+                Vec::new(),
+                Some(framed_identity),
+                false,
+                Some(true),
+            )
+            .await
+        });
+        fake_worker
+            .write_all(&worker_bytes)
+            .await
+            .expect("feed the worker frames");
+        bridge.await.expect("bridge task").expect("framed bridge");
+
+        let mut delivered = Vec::new();
+        public_peer
+            .read_to_end(&mut delivered)
+            .await
+            .expect("read public frames");
+        let mut cursor: &[u8] = &delivered;
+        let mut frames = Vec::new();
+        while !cursor.is_empty() {
+            frames.push(
+                protocol::AttachStreamFrame::decode(&mut cursor).expect("public attach frame"),
+            );
+        }
+        assert_eq!(frames.len(), 5, "runtime, snapshot, replay, output, exit");
+        assert_eq!(
+            frames[0].kind,
+            protocol::AttachStreamFrameKind::Runtime {
+                runtime: protocol::SessionRuntimeIdentity::new(
+                    "runtime-framed",
+                    protocol::RuntimeGeneration::new(7)
+                )
+                .expect("runtime identity"),
+            }
+        );
+        let protocol::AttachStreamFrameKind::Snapshot { snapshot, fragment } = &frames[1].kind
+        else {
+            panic!("expected a snapshot frame, got {:?}", frames[1].kind);
+        };
+        assert_eq!(snapshot.watermark, protocol::OutputOffset::new(5));
+        assert_eq!(*fragment, None, "the test worker sent no fragment");
+        assert_eq!(frames[1].payload(), b"repaint".to_vec());
+        assert_eq!(
+            frames[2].kind,
+            protocol::AttachStreamFrameKind::Replay {
+                offset: protocol::OutputOffset::new(5),
+            }
+        );
+        assert_eq!(frames[2].payload(), b"replayed".to_vec());
+        assert_eq!(
+            frames[3].kind,
+            protocol::AttachStreamFrameKind::Output {
+                offset: protocol::OutputOffset::new(13),
+            }
+        );
+        assert_eq!(frames[3].payload(), b"live".to_vec());
+        assert_eq!(frames[4].kind, protocol::AttachStreamFrameKind::Exit);
+    }
+
+    /// A framed resume at the ring end sends no replay and no repaint: the
+    /// first live `output` frame the worker sends is accepted as the stream's
+    /// start instead of failing with "live output before repaint". (#2536 R12,
+    /// review finding 1)
+    #[tokio::test]
+    async fn framed_resume_at_the_ring_end_accepts_live_output_first() {
+        let identity = WorkerFrameIdentity {
+            version: Version::new(9).expect("version"),
+            stream_id: StreamId::new("a-resume-end").expect("stream id"),
+            worker_instance_id: WorkerInstanceId::new("runtime-resume-end").expect("runtime id"),
+        };
+        let framed_identity = protocol::SessionRuntimeIdentity::new(
+            "runtime-resume-end",
+            protocol::RuntimeGeneration::new(3),
+        )
+        .expect("runtime identity");
+        let frame = |kind, payload: &[u8]| {
+            DataFrame::new(
+                FrameHeader {
+                    version: identity.version,
+                    stream_id: identity.stream_id.clone(),
+                    worker_instance_id: identity.worker_instance_id.clone(),
+                    kind,
+                },
+                payload.to_vec(),
+            )
+            .expect("worker frame")
+        };
+        let mut worker_bytes = Vec::new();
+        for worker_frame in [
+            frame(FrameKind::Output { offset: 42 }, b"live-at-end"),
+            frame(
+                FrameKind::Close {
+                    reason: CloseReason::RuntimeExited,
+                },
+                &[],
+            ),
+        ] {
+            write_frame(&mut worker_bytes, &worker_frame)
+                .await
+                .expect("encode worker frame");
+        }
+
+        let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+        let (mut public_stream, mut public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+        let bridge = tokio::spawn(async move {
+            bridge_worker_frames(
+                &mut public_stream,
+                &mut daemon_worker,
+                &identity,
+                "a-resume-end",
+                &protocol::SessionId("s-resume-end".to_owned()),
+                &|| true,
+                tokio::sync::watch::channel(None).1,
+                AttachControl {
+                    cancel: &CancellationToken::new(),
+                    stopping: &CancellationToken::new(),
+                    on_submit: &|| {},
+                    hangup: None,
+                },
+                Vec::new(),
+                Some(framed_identity),
+                true,
+                Some(true),
+            )
+            .await
+        });
+        fake_worker
+            .write_all(&worker_bytes)
+            .await
+            .expect("feed the worker frames");
+        bridge.await.expect("bridge task").expect("framed bridge");
+
+        let mut delivered = Vec::new();
+        public_peer
+            .read_to_end(&mut delivered)
+            .await
+            .expect("read public frames");
+        let mut cursor: &[u8] = &delivered;
+        let mut frames = Vec::new();
+        while !cursor.is_empty() {
+            frames.push(
+                protocol::AttachStreamFrame::decode(&mut cursor).expect("public attach frame"),
+            );
+        }
+        assert_eq!(frames.len(), 3, "runtime, output, exit");
+        assert_eq!(
+            frames[1].kind,
+            protocol::AttachStreamFrameKind::Output {
+                offset: protocol::OutputOffset::new(42),
+            }
+        );
+        assert_eq!(frames[1].payload(), b"live-at-end".to_vec());
+        assert_eq!(frames[2].kind, protocol::AttachStreamFrameKind::Exit);
+    }
+
+    /// Without a resume point, the same live-first worker stream is rejected:
+    /// a framed attach that sent no resume must still start with a repaint or
+    /// replay. (#2536 R12 control)
+    #[tokio::test]
+    async fn framed_attach_without_resume_rejects_live_output_first() {
+        let identity = WorkerFrameIdentity {
+            version: Version::new(9).expect("version"),
+            stream_id: StreamId::new("a-no-resume").expect("stream id"),
+            worker_instance_id: WorkerInstanceId::new("runtime-no-resume").expect("runtime id"),
+        };
+        let framed_identity = protocol::SessionRuntimeIdentity::new(
+            "runtime-no-resume",
+            protocol::RuntimeGeneration::new(3),
+        )
+        .expect("runtime identity");
+        let mut worker_bytes = Vec::new();
+        write_frame(
+            &mut worker_bytes,
+            &DataFrame::new(
+                FrameHeader {
+                    version: identity.version,
+                    stream_id: identity.stream_id.clone(),
+                    worker_instance_id: identity.worker_instance_id.clone(),
+                    kind: FrameKind::Output { offset: 42 },
+                },
+                b"live".to_vec(),
+            )
+            .expect("worker frame"),
+        )
+        .await
+        .expect("encode worker frame");
+
+        let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+        let (mut public_stream, _public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+        let bridge = tokio::spawn(async move {
+            bridge_worker_frames(
+                &mut public_stream,
+                &mut daemon_worker,
+                &identity,
+                "a-no-resume",
+                &protocol::SessionId("s-no-resume".to_owned()),
+                &|| true,
+                tokio::sync::watch::channel(None).1,
+                AttachControl {
+                    cancel: &CancellationToken::new(),
+                    stopping: &CancellationToken::new(),
+                    on_submit: &|| {},
+                    hangup: None,
+                },
+                Vec::new(),
+                Some(framed_identity),
+                false,
+                Some(true),
+            )
+            .await
+        });
+        fake_worker
+            .write_all(&worker_bytes)
+            .await
+            .expect("feed the worker frames");
+        let failure = bridge
+            .await
+            .expect("bridge task")
+            .expect_err("live output before a repaint must fail without a resume");
+        let protocol = failure
+            .protocol_error()
+            .expect("the refusal carries a typed protocol error");
+        assert_eq!(protocol.code, "worker_attach_stream_failed");
+        assert!(
+            format!("{protocol:?}").contains("live output before its repaint"),
+            "the refusal names the missing repaint: {protocol:?}"
+        );
+    }
+
+    /// A viewer's input never reaches the worker: bytes typed before the
+    /// attach and during it are acknowledged by dropping them. (#2533)
+    #[tokio::test]
+    async fn viewer_attach_bridge_drops_client_input() {
+        let identity = WorkerFrameIdentity {
+            version: Version::new(1).expect("version"),
+            stream_id: StreamId::new("a-viewer").expect("stream id"),
+            worker_instance_id: WorkerInstanceId::new("runtime-viewer").expect("runtime id"),
+        };
+        let mut close = Vec::new();
+        write_frame(
+            &mut close,
+            &DataFrame::new(
+                FrameHeader {
+                    version: identity.version,
+                    stream_id: identity.stream_id.clone(),
+                    worker_instance_id: identity.worker_instance_id.clone(),
+                    kind: FrameKind::Close {
+                        reason: CloseReason::RuntimeExited,
+                    },
+                },
+                Vec::new(),
+            )
+            .expect("close frame"),
+        )
+        .await
+        .expect("encode close frame");
+
+        let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+        let (mut public_stream, mut public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+        let bridge = tokio::spawn(async move {
+            bridge_worker_frames(
+                &mut public_stream,
+                &mut daemon_worker,
+                &identity,
+                "a-viewer",
+                &protocol::SessionId("s-viewer".to_owned()),
+                &|| false,
+                tokio::sync::watch::channel(None).1,
+                AttachControl {
+                    cancel: &CancellationToken::new(),
+                    stopping: &CancellationToken::new(),
+                    on_submit: &|| {},
+                    hangup: None,
+                },
+                b"pre-attach-input".to_vec(),
+                None,
+                false,
+                Some(false),
+            )
+            .await
+        });
+        // The bridge is alive while it reads the worker, so this write lands
+        // before the runtime closes.
+        public_peer
+            .write_all(b"viewer-keys")
+            .await
+            .expect("send viewer input");
+        fake_worker
+            .write_all(&close)
+            .await
+            .expect("close the worker stream");
+        pohunek_test_support::wait::guard(
+            "the viewer bridge ends without waiting for input acks",
+            bridge,
+        )
+        .await
+        .expect("the viewer bridge task ends")
+        .expect("the raw viewer bridge ends without a failure");
+        let forwarded = read_frame(&mut fake_worker)
+            .await
+            .expect("read the worker side");
+        assert!(
+            forwarded.is_none(),
+            "a viewer's input never reaches the worker, got {forwarded:?}"
+        );
+    }
+
+    /// The role the worker got at open is the mint-time decision: a grace
+    /// lapse between mint and redeem can promote the stream before its bridge
+    /// starts, and a `take` can demote it. The bridge reconciles its mirror
+    /// with the live role once, before it forwards anything, so the worker
+    /// never runs on the role the token was minted with.
+    #[tokio::test]
+    async fn worker_attach_bridge_reconciles_a_stale_role_at_start() {
+        for (minted, live) in [(false, true), (true, false)] {
+            let identity = WorkerFrameIdentity {
+                version: Version::new(9).expect("version"),
+                stream_id: StreamId::new("a-stale-role").expect("stream id"),
+                worker_instance_id: WorkerInstanceId::new("runtime-stale-role")
+                    .expect("runtime id"),
+            };
+            let (mut daemon_worker, mut fake_worker) = tokio::io::duplex(PUBLIC_BUFFER);
+            let (mut public_stream, public_peer) = tokio::io::duplex(PUBLIC_BUFFER);
+            let bridge = tokio::spawn(async move {
+                bridge_worker_frames(
+                    &mut public_stream,
+                    &mut daemon_worker,
+                    &identity,
+                    "a-stale-role",
+                    &protocol::SessionId("s-stale-role".to_owned()),
+                    &move || live,
+                    tokio::sync::watch::channel(None).1,
+                    AttachControl {
+                        cancel: &CancellationToken::new(),
+                        stopping: &CancellationToken::new(),
+                        on_submit: &|| {},
+                        hangup: None,
+                    },
+                    Vec::new(),
+                    None,
+                    false,
+                    Some(minted),
+                )
+                .await
+            });
+
+            let sent = read_frame(&mut fake_worker)
+                .await
+                .expect("read the worker side")
+                .expect("the bridge sends the reconciling frame first");
+            let (header, _) = sent.into_parts();
+            assert_eq!(
+                header.kind,
+                FrameKind::AttachOwnership { owner: live },
+                "the worker learns the live role of a stream minted {minted}"
+            );
+
+            drop(fake_worker);
+            drop(public_peer);
+            pohunek_test_support::wait::guard("the stale-role bridge ends", bridge)
+                .await
+                .expect("the bridge task ends")
+                .expect("the bridge ends without a failure");
+        }
     }
 
     /// Public input that arrives while a worker frame is only partly read must
@@ -1939,6 +2723,7 @@ mod tests {
                         visible_lines: Vec::new(),
                         links: Vec::new(),
                     },
+                    fragment: None,
                 },
                 b"repaint-before-input",
             ),
@@ -1967,6 +2752,8 @@ mod tests {
                 &identity,
                 "a-partial",
                 &protocol::SessionId("s-partial".to_owned()),
+                &|| true,
+                tokio::sync::watch::channel(None).1,
                 AttachControl {
                     cancel: &CancellationToken::new(),
                     stopping: &CancellationToken::new(),
@@ -1974,6 +2761,9 @@ mod tests {
                     hangup: None,
                 },
                 Vec::new(),
+                None,
+                false,
+                Some(true),
             )
             .await
         });
@@ -2049,6 +2839,8 @@ mod tests {
                     &identity,
                     "a-submit",
                     &protocol::SessionId("s-submit".to_owned()),
+                    &|| true,
+                    tokio::sync::watch::channel(None).1,
                     AttachControl {
                         cancel: &CancellationToken::new(),
                         stopping: &CancellationToken::new(),
@@ -2058,6 +2850,9 @@ mod tests {
                         hangup: None,
                     },
                     Vec::new(),
+                    None,
+                    false,
+                    Some(true),
                 )
                 .await
             }
@@ -2131,6 +2926,8 @@ mod tests {
             &mut public_stream,
             "a-replay",
             &protocol::SessionId("s-replay".to_owned()),
+            &|| true,
+            tokio::sync::watch::channel(None).1,
             AttachControl {
                 cancel: &CancellationToken::new(),
                 stopping: &CancellationToken::new(),
@@ -2139,6 +2936,9 @@ mod tests {
             },
             &mut data,
             Vec::new(),
+            None,
+            false,
+            None,
         )
         .await
         .expect_err("fresh attach must reject retained history replay");

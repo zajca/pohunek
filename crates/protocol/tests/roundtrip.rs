@@ -122,6 +122,7 @@ fn running_shell_session(exit_code: Option<i32>) -> SessionInfo {
         runtime: None,
         cols: 120,
         rows: 40,
+        attach_ownership: None,
         state: SessionState::Running,
         state_source: StateSource::Process,
         activity: None,
@@ -1825,6 +1826,8 @@ fn session_stop_result_roundtrips() {
 fn session_attach_result_json_shape_roundtrips() {
     let result = SessionAttachResult {
         stream_id: "stream-1".to_owned(),
+        is_owner: None,
+        stream_format: None,
     };
 
     let value = serde_json::to_value(&result).expect("serialize attach result");
@@ -1890,6 +1893,7 @@ fn session_resize_params_json_shape_roundtrips() {
         session_id: SessionId("s-42".to_owned()),
         cols: 120,
         rows: 40,
+        attach: None,
     };
 
     let value = serde_json::to_value(&params).expect("serialize resize params");

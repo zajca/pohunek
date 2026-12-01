@@ -290,7 +290,7 @@ async fn no_query_is_answered_while_a_client_is_attached() {
     let pty = spawn(&script, cwd.path(), false);
     // The guard is the attached client: no reply may be queued for the
     // queries the program prints while it is held.
-    let _attached = AttachStreamGuard::raise(pty.attached_streams());
+    let _attached = AttachStreamGuard::raise(pty.attached_streams(), true);
 
     output_until(&pty, "READY").await;
     write_stream(&pty, b"g").await;
@@ -314,7 +314,7 @@ async fn queries_are_answered_again_once_the_last_client_detaches() {
         read_dump(1, ATTRIBUTES_BYTES),
     );
     let pty = spawn(&script, cwd.path(), false);
-    let attached = AttachStreamGuard::raise(pty.attached_streams());
+    let attached = AttachStreamGuard::raise(pty.attached_streams(), true);
 
     output_until(&pty, "READY").await;
     drop(attached);

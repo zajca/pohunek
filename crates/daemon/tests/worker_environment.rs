@@ -588,6 +588,10 @@ async fn await_pty_echo(observer: &mut DataStream, marker: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the stalled attach write, the control failure and the stream survival stay in one scenario"
+)]
 async fn a_stalled_attach_write_keeps_its_stream_while_control_input_fails_with_input_stalled() {
     let mut fixture = Fixture::start();
     let worker = fixture.connect(CURRENT_VERSION).await;
@@ -616,7 +620,10 @@ async fn a_stalled_attach_write_keeps_its_stream_while_control_input_fails_with_
     let mut observer = worker
         .open_attach(
             StreamId::new(OBSERVER_STREAM_ID).expect("observer stream id"),
-            AttachStart { dimensions: None },
+            AttachStart {
+                dimensions: None,
+                owner: Some(true),
+            },
         )
         .await
         .expect("open observer attach stream");
@@ -624,7 +631,13 @@ async fn a_stalled_attach_write_keeps_its_stream_while_control_input_fails_with_
 
     let stream_id = StreamId::new(ATTACH_STREAM_ID).expect("stream id");
     let mut attach = worker
-        .open_attach(stream_id.clone(), AttachStart { dimensions: None })
+        .open_attach(
+            stream_id.clone(),
+            AttachStart {
+                dimensions: None,
+                owner: Some(true),
+            },
+        )
         .await
         .expect("open attach stream");
 
@@ -773,7 +786,13 @@ async fn an_attach_stream_receives_output_while_its_own_input_waits_for_the_chil
 
     let stream_id = StreamId::new(WRITING_STREAM_ID).expect("stream id");
     let mut attach = worker
-        .open_attach(stream_id.clone(), AttachStart { dimensions: None })
+        .open_attach(
+            stream_id.clone(),
+            AttachStart {
+                dimensions: None,
+                owner: Some(true),
+            },
+        )
         .await
         .expect("open attach stream");
     let write_id = WriteId::new(format!("attach-{WRITING_STREAM_ID}-1")).expect("write id");
@@ -846,17 +865,27 @@ async fn an_attach_write_lands_between_the_fragments_of_a_delayed_control_plan()
         .await
         .expect("initialize the echoing child");
 
+    // frames.
     let mut observer = worker
         .open_attach(
             StreamId::new(OBSERVER_STREAM_ID).expect("observer stream id"),
-            AttachStart { dimensions: None },
+            AttachStart {
+                dimensions: None,
+                owner: Some(true),
+            },
         )
         .await
         .expect("open observer attach stream");
     observer.dimension_update = None;
     let stream_id = StreamId::new(INTERLEAVING_STREAM_ID).expect("stream id");
     let mut attach = worker
-        .open_attach(stream_id.clone(), AttachStart { dimensions: None })
+        .open_attach(
+            stream_id.clone(),
+            AttachStart {
+                dimensions: None,
+                owner: Some(true),
+            },
+        )
         .await
         .expect("open attach stream");
 
@@ -1083,7 +1112,10 @@ async fn keystrokes_reach_the_child_while_the_attach_stream_reads_no_output_and_
     let mut attach = worker
         .open_attach(
             StreamId::new(ATTACH_STREAM_ID).expect("stream id"),
-            AttachStart { dimensions: None },
+            AttachStart {
+                dimensions: None,
+                owner: Some(true),
+            },
         )
         .await
         .expect("open attach stream");
@@ -1170,7 +1202,10 @@ async fn a_lease_release_closes_an_attach_stream_whose_client_reads_no_output() 
     let mut attach = worker
         .open_attach(
             StreamId::new(ATTACH_STREAM_ID).expect("stream id"),
-            AttachStart { dimensions: None },
+            AttachStart {
+                dimensions: None,
+                owner: Some(true),
+            },
         )
         .await
         .expect("open attach stream");

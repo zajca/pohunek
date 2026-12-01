@@ -40,6 +40,16 @@ pub const CONTROL_PLANE_OBSERVATION_VERSION: Version = Version(4);
 /// First version with durable provider-managed subagent observation.
 pub const SUBAGENT_OBSERVATION_VERSION: Version = Version(5);
 
+/// First version that admits an offset-based attach resume.
+///
+/// A daemon may open an attach stream with `after_offset`; the worker replays
+/// the retained ring instead of repainting, and falls back to the gap plus
+/// snapshot seed when the offset left the ring. The same version admits the
+/// attach owner field and the `AttachOwnership` stream frame, so a worker at
+/// this version or newer always sees the client's role and a worker below it
+/// never does.
+pub const ATTACH_RESUME_VERSION: Version = Version(9);
+
 /// First version with bounded retained-output search.
 ///
 /// A worker selected at this version grants `Capability::OutputSearch`, so a

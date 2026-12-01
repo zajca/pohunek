@@ -1066,8 +1066,22 @@ connection. Attach uses a **separate connection**:
 
 This keeps JSON as JSON and bytes as bytes, is trivial to debug, and maps cleanly
 onto both the Unix socket and the overlay TCP transport. Multiple clients may
-attach to one session; resize policy when sizes differ is defined by the daemon
-(last attach wins, with explicit resize control available).
+attach to one session, and exactly one of them is the explicit attach owner
+(#2533): the owner's geometry drives the PTY and only the owner's raw input is
+written, while viewers are acknowledged and dropped; a viewer's resize is
+refused with `not_attach_owner`. Ownership is requested per attach (`auto`,
+`take`, `viewer`). A disconnected owner keeps the session reserved for a
+configurable grace period while another client stays attached; when it was the
+only attached client, the next attach re-claims at once, so a single-client
+reconnect behaves exactly as before.
+
+A reattaching client may also present its resume point (worker instance,
+runtime generation, last applied offset) and ask for the framed stream
+(#2536): the daemon then prefixes the connection with length-prefixed frames
+that carry the ring offsets, the worker replays the retained ring instead of
+repainting when the offset is still retained, and falls back to the gap plus
+snapshot repaint when it is not. The frame contract is additive and opt-in; a
+client that never asks for framing keeps the raw opaque byte stream.
 
 The repaint is produced by the worker's screen model, `TerminalTracker` in
 `crates/terminal`: libghostty-vt by default through
@@ -1093,7 +1107,7 @@ session's worker answers only a probe of a listed foreground program and does
 not drop the attached terminal's reply, so a program started below a shell can
 read two replies, which it swallows.
 
-While no client is attached, the worker also answers the three basic terminal
+While no owner client is attached, the worker also answers the three basic terminal
 queries a program asks its terminal (issue #2535), because nothing else reads
 the PTY's input and the program would otherwise wait out its own timeout for
 each — measured at the program's full wait (5.0 s per query for a naive

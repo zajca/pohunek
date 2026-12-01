@@ -266,6 +266,7 @@ async fn daemon_restart_and_sigkill_preserve_systemd_worker_runtime() {
             session_id: SessionId(fixture.session_id.clone()),
             cols: 100,
             rows: 30,
+            attach: None,
         })
         .await
         .expect("resize same runtime after daemon reconnect");
@@ -284,6 +285,10 @@ async fn daemon_restart_and_sigkill_preserve_systemd_worker_runtime() {
             origin_session_id: None,
             origin_daemon_id: None,
             origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .await
         .expect("open attach stream after daemon reconnect");
@@ -1278,6 +1283,7 @@ impl Fixture {
             exit_code: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            attach_ownership: None,
         };
         let store = Store::new(self.data_home.join("pohunek/metadata.jsonl"));
         store
@@ -1407,6 +1413,10 @@ impl Fixture {
                 origin_session_id: None,
                 origin_daemon_id: None,
                 origin_worker_id: None,
+                ownership: None,
+                client_label: None,
+                stream_format: None,
+                resume: None,
             })
             .await
             .expect("open attach");

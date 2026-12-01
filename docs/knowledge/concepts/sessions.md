@@ -17,6 +17,13 @@ inspect with `pohunek session inspect`, list with `pohunek session list`, send
 input with `pohunek session input`, stop with `pohunek session stop`, and attach
 with `pohunek attach`.
 
+Exactly one attached client owns a session's PTY size and input; other attached
+clients are viewers whose input is dropped and whose resize is refused. The
+owner and the attached clients are visible on `pohunek session inspect`
+(`attach_ownership`). A viewer attach prints a notice in the CLI. A reattach
+after a short outage replays only the missing output instead of repainting the
+whole screen.
+
 Automation can observe a managed terminal without attaching. Use
 `pohunek session screen <target> --json` for one rendered snapshot (its optional
 `links` array lists the `http(s)` URLs in the text and the OSC 8 hyperlinks with
@@ -1250,10 +1257,11 @@ also reports itself to the terminal through OSC 7577 on attach and sends a
 `clear=1` report on a purposeful detach, so a protocol terminal can resume the
 session (issue #2541).
 
-While no client is attached, the session worker answers the basic terminal
+While no owner client is attached, the session worker answers the basic terminal
 queries (DA1, DSR 5, CPR) of the program on its own, so the program does not
-wait out its query timeout during a detached start (issue #2535); an attached
-client's terminal answers them instead, through the documented passthrough.
+wait out its query timeout during a detached start or while only viewers are
+attached (issue #2535); an owning client's terminal answers them instead,
+through the documented passthrough.
 
 Attach retries automatically after an unexpected daemon stream close. The
 settings live in `<config_dir>/attach.conf` (key=value lines, `#` comments;

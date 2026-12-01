@@ -3,10 +3,10 @@ kind: changed
 breaking: true
 ---
 The private worker protocol window of 0.46 is 8..=10 (`PREVIOUS_VERSION` is now 8,
-`CURRENT_VERSION` is now 10; protocol 9 adds no wire change of its own and opens the
-window for the framed offset-based reattach, and protocol 10 adds the capability-gated
-retained-output search, which the daemon sends only to a worker negotiated at that
-version). A worker whose newest protocol is 7 (started by a 0.35-or-older daemon and
+`CURRENT_VERSION` is now 10; protocol 9 carries the framed attach stream, its resume
+point, the attach-role fields and the `snapshot` fragment split, and protocol 10 adds
+the capability-gated retained-output search, which the daemon sends only to a worker
+negotiated at that version). A worker whose newest protocol is 7 (started by a 0.35-or-older daemon and
 still running) is outside the window: the daemon does not adopt it,
 `pohunek service check` reports its session as `would_not_be_adopted` with
 `worker_protocol_incompatible`, and the session becomes unreachable after the upgrade

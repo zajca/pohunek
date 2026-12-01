@@ -12,7 +12,7 @@ use pohunek_worker_protocol::{
     FrameKind, Initialize, InputFragment, InputPlan, InspectSnapshot, LeaseId, OutputGap,
     OutputSearchHit, RequestId, RequestKind, ResizeRequest, ResponseKind, RuntimeScope, SessionId,
     StopRequest, StreamId, StreamMode, TransactionId, Version, WorkerId, WorkerInstanceId, WriteId,
-    ATTACH_SNAPSHOT_VERSION, SUPPORTED_RANGE,
+    ATTACH_RESUME_VERSION, ATTACH_SNAPSHOT_VERSION, SUPPORTED_RANGE,
 };
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
@@ -539,6 +539,13 @@ pub struct DataStream {
     pub worker_instance_id: WorkerInstanceId,
     /// Serialized dimension update held until the registry records it.
     pub dimension_update: Option<DimensionUpdate>,
+    /// The attach role this stream put on the wire, if any.
+    ///
+    /// `Some` exactly when the open frame carried `AttachStart.owner`: the
+    /// worker counts the stream according to it until an ownership frame says
+    /// otherwise. `None` means the worker negotiated no role and counts every
+    /// attach stream as an owner, so the bridge must not send role frames.
+    pub owner_sent: Option<bool>,
 }
 
 /// Holds the worker's dimension-order gate until control-plane metadata commits.
@@ -1541,9 +1548,53 @@ impl Worker {
         stream_id: StreamId,
         attach: AttachStart,
     ) -> Result<DataStream, WorkerError> {
+        self.open_attach_with_resume(stream_id, attach, None).await
+    }
+
+    /// Opens an attach stream that replays from `resume_after` when the worker
+    /// negotiated the resume capability, and snapshots otherwise.
+    ///
+    /// A worker below [`ATTACH_RESUME_VERSION`] or without
+    /// [`Capability::AttachResume`] silently drops the resume point: the daemon
+    /// falls back to the atomic snapshot attach, so a reattaching client that
+    /// offered a stale replay coordinate still ends in the correct state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError::AttachSnapshotUnsupported`] when a version-three
+    /// worker did not grant its required snapshot capability, or another
+    /// [`WorkerError`] when the worker rejects the stream or its socket fails.
+    pub async fn open_attach_with_resume(
+        &self,
+        stream_id: StreamId,
+        attach: AttachStart,
+        resume_after: Option<u64>,
+    ) -> Result<DataStream, WorkerError> {
         let attach = self.attach_start(attach).await?;
-        self.open_data_with_attach(stream_id, StreamMode::Attach, None, attach)
+        // Both the resume offset and the ownership role arrive with
+        // [`ATTACH_RESUME_VERSION`]: an older worker gets the snapshot attach
+        // it always served and counts every stream as an owner, which is what
+        // its query responder did before the role existed.
+        let resume_supported = attach.is_some() && self.supports_attach_resume().await;
+        let attach = attach.map(|mut start| {
+            if !resume_supported {
+                start.owner = None;
+            }
+            start
+        });
+        let resume_after = if resume_supported { resume_after } else { None };
+        self.open_data_with_attach(stream_id, StreamMode::Attach, resume_after, attach)
             .await
+    }
+
+    /// Whether this connection negotiated offset-based attach resume.
+    ///
+    /// A framed attach is echoed and bridged only when this holds, so a token
+    /// minted against a pre-v9 worker never silently goes raw.
+    pub async fn supports_attach_resume(&self) -> bool {
+        let inner = self.inner.lock().await;
+        inner.selected_version >= ATTACH_RESUME_VERSION
+            && inner.capabilities.contains(&Capability::AttachResume)
     }
 
     async fn attach_start(&self, attach: AttachStart) -> Result<Option<AttachStart>, WorkerError> {
@@ -1591,6 +1642,9 @@ impl Worker {
                 source,
             })?;
         let expects_attach_ready = attach.is_some();
+        // The role the open frame carries is the role the worker holds until
+        // an ownership frame changes it.
+        let owner_sent = attach.as_ref().and_then(|start| start.owner);
         let open = DataFrame::new(
             FrameHeader {
                 version,
@@ -1632,6 +1686,7 @@ impl Worker {
             stream_id,
             worker_instance_id: scope.worker_instance_id,
             dimension_update,
+            owner_sent,
         })
     }
 
@@ -1997,6 +2052,7 @@ fn requested_capabilities(selected_version: Version, advertised: &[Capability]) 
         Capability::AttachSnapshot,
         Capability::ControlPlaneObservation,
         Capability::SubagentObservation,
+        Capability::AttachResume,
         Capability::OutputSearch,
     ]
     .into_iter()
@@ -2006,6 +2062,8 @@ fn requested_capabilities(selected_version: Version, advertised: &[Capability]) 
                 || selected_version >= pohunek_worker_protocol::CONTROL_PLANE_OBSERVATION_VERSION)
             && (*capability != Capability::SubagentObservation
                 || selected_version >= pohunek_worker_protocol::SUBAGENT_OBSERVATION_VERSION)
+            && (*capability != Capability::AttachResume
+                || selected_version >= ATTACH_RESUME_VERSION)
             && (*capability != Capability::OutputSearch
                 || selected_version >= pohunek_worker_protocol::OUTPUT_SEARCH_VERSION)
             && advertised.contains(capability)
@@ -3936,7 +3994,10 @@ mod tests {
 
     #[test]
     fn v3_attach_keeps_the_snapshot_request() {
-        let attach = AttachStart { dimensions: None };
+        let attach = AttachStart {
+            dimensions: None,
+            owner: None,
+        };
         assert_eq!(
             select_attach_start(
                 ATTACH_SNAPSHOT_VERSION,
@@ -3953,7 +4014,10 @@ mod tests {
         let error = select_attach_start(
             ATTACH_SNAPSHOT_VERSION,
             &[],
-            AttachStart { dimensions: None },
+            AttachStart {
+                dimensions: None,
+                owner: None,
+            },
         )
         .expect_err("v3 workers must not receive a v2 attach frame");
         assert!(matches!(

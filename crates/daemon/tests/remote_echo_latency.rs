@@ -514,6 +514,10 @@ async fn measure_scenario(name: &str, command: &str, samples: u32, warmup_bytes:
                 origin_session_id: None,
                 origin_daemon_id: None,
                 origin_worker_id: None,
+                ownership: None,
+                client_label: None,
+                stream_format: None,
+                resume: None,
             })
             .expect("serialize attach params"),
         );

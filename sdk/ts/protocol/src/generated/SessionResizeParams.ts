@@ -18,4 +18,12 @@ export type SessionResizeParams = {
    * Updated terminal height in rows.
    */
   rows: number;
+  /**
+   * Attach stream issuing the resize, when it comes from an attached client.
+   *
+   * A resize carrying a viewer's stream id is refused with
+   * `not_attach_owner` and leaves the PTY untouched. Absent keeps today's
+   * control-plane behaviour, which is not attributed to any attach.
+   */
+  attach?: string;
 };

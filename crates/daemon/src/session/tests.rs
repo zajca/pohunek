@@ -382,6 +382,10 @@ fn attach_params(id: &SessionId) -> SessionAttachParams {
         origin_session_id: None,
         origin_daemon_id: None,
         origin_worker_id: None,
+        ownership: None,
+        client_label: None,
+        stream_format: None,
+        resume: None,
     }
 }
 
@@ -7291,6 +7295,877 @@ async fn attach_tokens_are_one_shot_and_expired_tokens_are_pruned() {
     assert!(stopped.stopped);
 }
 
+/// An explicit owner drives the session: the first `auto` attach owns it, a
+/// later `auto` attach is a viewer, and `take` reassigns ownership. The inspect
+/// view lists the owner and every attached client. (#2533)
+#[tokio::test]
+async fn attach_ownership_first_auto_wins_and_take_reassigns() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner attach token");
+    assert_eq!(owner.is_owner, Some(true), "the first auto attach owns");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    assert!(redeemed_owner.is_owner);
+
+    let viewer = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("viewer token");
+    assert_eq!(
+        viewer.is_owner,
+        Some(false),
+        "a later auto attach is a viewer"
+    );
+    let explicit_viewer = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Viewer);
+        registry
+            .attach(&params)
+            .await
+            .expect("explicit viewer token")
+    };
+    assert_eq!(explicit_viewer.is_owner, Some(false));
+
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        ownership.owner.is_some(),
+        "the inspect view names the current owner"
+    );
+    assert_eq!(
+        ownership.clients.len(),
+        1,
+        "only redeemed streams are listed as connected; minted-but-unredeemed tokens are not (#2533 review LOW)"
+    );
+    assert_eq!(
+        ownership
+            .clients
+            .iter()
+            .filter(|client| client.owner)
+            .count(),
+        1,
+        "exactly one client is the owner"
+    );
+    // Once the viewer tokens redeem, they join the client list.
+    registry
+        .redeem_attach(&viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+    registry
+        .redeem_attach(&explicit_viewer.stream_id)
+        .await
+        .expect("redeem explicit viewer");
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    assert_eq!(
+        info.attach_ownership.expect("ownership view").clients.len(),
+        3,
+        "every redeemed client is listed"
+    );
+
+    let take = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        registry.attach(&params).await.expect("take token")
+    };
+    assert_eq!(take.is_owner, Some(true), "take always claims");
+    assert!(
+        !registry.is_attach_owner(&created.id, &owner.stream_id),
+        "the replaced owner loses ownership"
+    );
+    assert!(registry.is_attach_owner(&created.id, &take.stream_id));
+
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    registry.finish_attach(&take.stream_id, None).await;
+    let stopped = registry.stop(&created.id).await.expect("stop session");
+    assert!(stopped.stopped);
+}
+
+/// A resume point naming another worker life is dropped at mint: the attach
+/// still succeeds and replays the snapshot instead of the stale offset, and a
+/// resume point for the live worker life reaches the worker. (#2536)
+#[tokio::test]
+async fn attach_resume_scopes_to_the_live_worker_life() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    // An offset no ring can retain: the worker refuses it when it arrives.
+    let impossible = protocol::OutputOffset::new(u64::MAX - 1);
+
+    let stale = {
+        let mut params = attach_params(&created.id);
+        params.stream_format = Some(protocol::AttachStreamFormat::Framed);
+        params.resume = Some(
+            protocol::AttachResumePoint::new(
+                "worker-not-this-one",
+                protocol::RuntimeGeneration::new(1),
+                impossible,
+            )
+            .expect("stale resume point"),
+        );
+        registry.attach(&params).await.expect("stale token")
+    };
+    assert_eq!(
+        stale.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "the daemon frames the stream regardless of the resume point"
+    );
+    assert!(
+        {
+            let pending = registry.inner.pending_attaches.lock().await;
+            pending
+                .get(&stale.stream_id)
+                .expect("pending token")
+                .resume
+                .is_none()
+        },
+        "a resume point for another worker life is dropped at mint"
+    );
+    registry
+        .redeem_attach(&stale.stream_id)
+        .await
+        .expect("the dropped resume point never reaches the worker");
+
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let runtime = info
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.worker_instance_id.clone())
+        .expect("live worker instance id");
+    let generation = info
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.runtime_generation)
+        .expect("live runtime generation");
+    let live = {
+        let mut params = attach_params(&created.id);
+        params.stream_format = Some(protocol::AttachStreamFormat::Framed);
+        params.resume = Some(
+            protocol::AttachResumePoint::new(runtime.as_str(), generation, impossible)
+                .expect("live resume point"),
+        );
+        registry.attach(&params).await.expect("live token")
+    };
+    assert!(
+        {
+            let pending = registry.inner.pending_attaches.lock().await;
+            pending
+                .get(&live.stream_id)
+                .expect("pending token")
+                .resume
+                .is_some()
+        },
+        "a resume point for the live worker life is kept"
+    );
+    // An offset ahead of the ring is no longer refused: the worker falls back
+    // to the snapshot seed (review finding 6, R6), so the redeem succeeds and
+    // the offset is sent; the worker repaints instead of replaying it.
+    let redeemed_live = registry
+        .redeem_attach(&live.stream_id)
+        .await
+        .expect("an ahead offset redeems; the worker falls back to a snapshot");
+    assert!(redeemed_live.resume_sent);
+    registry.finish_attach(&redeemed_live.stream_id, None).await;
+
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// A disconnected owner keeps its role while its reconnect grace lasts, then
+/// lapses to the next `auto` attach. (#2533)
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test pins the grace reservation, the take reclaim, the single-client reclaim and the zero-grace lapse"
+)]
+async fn attach_owner_grace_reserves_then_lapses() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        // The grace under test must outlast the test's real waits; it is the
+        // policy under test, not an incidental bound.
+        // timing-allowed: #2533 the reservation window is the behaviour being proven
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner attach token");
+    assert_eq!(owner.is_owner, Some(true));
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let viewer = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("viewer attach token");
+    assert_eq!(viewer.is_owner, Some(false));
+    registry
+        .redeem_attach(&viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+
+    // With a client still attached, a disconnected owner reserves its role
+    // for the grace window: the next auto attach is a viewer, and the gone
+    // owner stays listed, disconnected. (#2533 D3)
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    let reconnect = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("reconnect token");
+    assert_eq!(
+        reconnect.is_owner,
+        Some(false),
+        "a disconnected owner is reserved while a viewer stays attached"
+    );
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        ownership
+            .owner
+            .as_ref()
+            .is_some_and(|owner| !owner.connected),
+        "the gone owner is listed as disconnected"
+    );
+    assert_eq!(
+        ownership.clients.len(),
+        1,
+        "only the redeemed viewer is listed; the minted reconnect token is not connected yet (#2533 review LOW)"
+    );
+
+    // The returning owner can reclaim at once instead of waiting out the
+    // grace window.
+    let reclaim = {
+        let mut reclaim_params = attach_params(&created.id);
+        reclaim_params.ownership = Some(protocol::AttachOwnership::Take);
+        registry.attach(&reclaim_params).await.expect("take token")
+    };
+    assert_eq!(reclaim.is_owner, Some(true));
+    assert!(
+        registry.is_attach_owner(&created.id, &reclaim.stream_id),
+        "take reclaims during the grace window"
+    );
+    registry.finish_attach(&reclaim.stream_id, None).await;
+
+    // Without another attached client, a disconnected owner frees the
+    // session at once, so a same-client reconnect without ownership data
+    // re-claims it. (#2533 D4)
+    let solo = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        // timing-allowed: #2533 the reservation window is the behaviour being proven
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created_solo = solo.create(params()).await.expect("create session");
+    let solo_owner = solo
+        .attach(&attach_params(&created_solo.id))
+        .await
+        .expect("solo owner token");
+    assert_eq!(solo_owner.is_owner, Some(true));
+    let redeemed_solo = solo
+        .redeem_attach(&solo_owner.stream_id)
+        .await
+        .expect("redeem solo owner");
+    solo.finish_attach(&redeemed_solo.stream_id, None).await;
+    let reconnect_solo = solo
+        .attach(&attach_params(&created_solo.id))
+        .await
+        .expect("solo reconnect token");
+    assert_eq!(
+        reconnect_solo.is_owner,
+        Some(true),
+        "the next attach claims a session whose owner was its only client"
+    );
+    solo.stop(&created_solo.id).await.expect("stop session");
+
+    // A zero grace lapses a disconnected owner immediately, even with a
+    // viewer attached.
+    let prompt = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        attach_owner_grace: Duration::ZERO,
+        ..SessionRegistryConfig::default()
+    });
+    let created_prompt = prompt.create(params()).await.expect("create session");
+    let first = prompt
+        .attach(&attach_params(&created_prompt.id))
+        .await
+        .expect("first token");
+    assert_eq!(first.is_owner, Some(true));
+    let redeemed_first = prompt
+        .redeem_attach(&first.stream_id)
+        .await
+        .expect("redeem first");
+    let attached_viewer = prompt
+        .attach(&attach_params(&created_prompt.id))
+        .await
+        .expect("attached viewer token");
+    let redeemed_viewer = prompt
+        .redeem_attach(&attached_viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+    prompt.finish_attach(&redeemed_first.stream_id, None).await;
+    let second = prompt
+        .attach(&attach_params(&created_prompt.id))
+        .await
+        .expect("second token");
+    assert_eq!(
+        second.is_owner,
+        Some(false),
+        "a lapsed owner is replaced by the connected viewer's promotion, so the next auto attach is a viewer"
+    );
+    assert!(
+        prompt.is_attach_owner(&created_prompt.id, &redeemed_viewer.stream_id),
+        "the grace lapse promotes the connected viewer to owner (#2533 O8)"
+    );
+
+    registry
+        .finish_attach(&redeemed_viewer.stream_id, None)
+        .await;
+    registry.stop(&created.id).await.expect("stop session");
+    prompt.finish_attach(&redeemed_viewer.stream_id, None).await;
+    prompt.stop(&created_prompt.id).await.expect("stop session");
+}
+
+/// A returning owner re-claims its role within the grace window through its
+/// stable client label, without waiting for the lapse and without a `take`.
+/// (#2533 O7, review finding 5)
+#[tokio::test]
+async fn attach_returning_owner_reclaims_within_grace_via_stable_label() {
+    // The default grace outlives this whole test, so the reservation stays in
+    // effect and the re-claim below happens inside the window.
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-returning".to_owned());
+        registry.attach(&params).await.expect("owner token")
+    };
+    assert_eq!(owner.is_owner, Some(true));
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    // A different client stays attached as a viewer during the outage.
+    let viewer = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-other".to_owned());
+        registry.attach(&params).await.expect("viewer token")
+    };
+    assert_eq!(viewer.is_owner, Some(false));
+    registry
+        .redeem_attach(&viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+
+    // The returning owner's stable label matches the gone owner's, so its
+    // auto attach re-claims the role inside the grace window.
+    let returning = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-returning".to_owned());
+        registry.attach(&params).await.expect("returning token")
+    };
+    assert_eq!(
+        returning.is_owner,
+        Some(true),
+        "a returning owner gets its ownership back within the grace via its stable label"
+    );
+    // A different label does not: it stays a viewer.
+    let stranger = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-stranger".to_owned());
+        registry.attach(&params).await.expect("stranger token")
+    };
+    assert_eq!(stranger.is_owner, Some(false));
+
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// When the grace lapses with connected viewers attached, the oldest one is
+/// promoted to owner, so the session never sits ownerless. (#2533 O8, review
+/// finding 5)
+#[tokio::test]
+async fn attach_grace_lapse_promotes_the_oldest_connected_viewer() {
+    // A zero grace lapses the owner on the next ownership read, so the test
+    // needs no wait for the window to pass.
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        attach_owner_grace: Duration::ZERO,
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner token");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let viewer_one = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("first viewer token");
+    let redeemed_one = registry
+        .redeem_attach(&viewer_one.stream_id)
+        .await
+        .expect("redeem first viewer");
+    let viewer_two = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("second viewer token");
+    let redeemed_two = registry
+        .redeem_attach(&viewer_two.stream_id)
+        .await
+        .expect("redeem second viewer");
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    // The first ownership read lapses the zero grace and promotes the
+    // first-registered connected viewer, whatever the wall clock read.
+    assert!(
+        registry.is_attach_owner(&created.id, &redeemed_one.stream_id),
+        "the oldest connected viewer is promoted when the grace lapses"
+    );
+    assert!(
+        !registry.is_attach_owner(&created.id, &redeemed_two.stream_id),
+        "the younger viewer stays a viewer"
+    );
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        ownership
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.connected),
+        "the promoted owner is connected"
+    );
+
+    registry.finish_attach(&redeemed_one.stream_id, None).await;
+    registry.finish_attach(&redeemed_two.stream_id, None).await;
+
+    // An explicit viewer is never promoted: it asked for a role whose input the
+    // daemon drops, so promoting it would give the session an owner whose
+    // keystrokes never reach the PTY. The session stays ownerless instead.
+    // (#2533, review finding 3)
+    let viewer_session = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&viewer_session.id))
+        .await
+        .expect("owner token");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let mut explicit_viewer_params = attach_params(&viewer_session.id);
+    explicit_viewer_params.ownership = Some(protocol::AttachOwnership::Viewer);
+    let explicit_viewer = registry
+        .attach(&explicit_viewer_params)
+        .await
+        .expect("explicit viewer token");
+    let redeemed_explicit = registry
+        .redeem_attach(&explicit_viewer.stream_id)
+        .await
+        .expect("redeem explicit viewer");
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    assert!(
+        !registry.is_attach_owner(&viewer_session.id, &redeemed_explicit.stream_id),
+        "a client that attached as a viewer is never promoted"
+    );
+    let info = registry.inspect(&viewer_session.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        ownership.owner.is_none(),
+        "the session stays ownerless rather than promoting an explicit viewer"
+    );
+    registry
+        .finish_attach(&redeemed_explicit.stream_id, None)
+        .await;
+    registry
+        .stop(&viewer_session.id)
+        .await
+        .expect("stop session");
+
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// Ownership map entries are pruned when their last client releases and when
+/// the session is removed, so the map does not grow with attached sessions.
+/// (#2536 R28, review LOW)
+#[tokio::test]
+async fn attach_ownership_entries_are_pruned() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        // timing-allowed: #2536 the lapse-then-prune path is the behaviour proven
+        attach_owner_grace: Duration::ZERO,
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner token");
+    let redeemed = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    assert!(
+        registry
+            .inner
+            .attach_ownership
+            .lock()
+            .expect("ownership mutex")
+            .contains_key(&created.id),
+        "an attached session has an ownership entry"
+    );
+    registry.finish_attach(&redeemed.stream_id, None).await;
+    // The owner is still reserved at release; the next ownership read lapses
+    // it (zero grace) and prunes the now-empty entry.
+    let _ = registry.inspect(&created.id).await;
+    assert!(
+        !registry
+            .inner
+            .attach_ownership
+            .lock()
+            .expect("ownership mutex")
+            .contains_key(&created.id),
+        "the entry is pruned once its last client released and the owner lapsed"
+    );
+
+    // A removed session drops its entry entirely.
+    let created2 = registry.create(params()).await.expect("create session");
+    let owner2 = registry
+        .attach(&attach_params(&created2.id))
+        .await
+        .expect("owner token");
+    let redeemed2 = registry
+        .redeem_attach(&owner2.stream_id)
+        .await
+        .expect("redeem owner");
+    registry.remove(&created2.id).await.expect("remove session");
+    assert!(
+        !registry
+            .inner
+            .attach_ownership
+            .lock()
+            .expect("ownership mutex")
+            .contains_key(&created2.id),
+        "the entry is dropped on session removal"
+    );
+    drop(redeemed2);
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// A minted-but-never-redeemed token is not listed as a connected client; the
+/// client is recorded when the token is redeemed. (#2536 R29, review LOW)
+#[tokio::test]
+async fn an_unredeemed_token_is_not_listed_as_connected() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner token");
+    let unredeemed = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("unredeemed token");
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    let ownership = info.attach_ownership.expect("ownership view");
+    assert!(
+        ownership.clients.is_empty(),
+        "a minted-but-unredeemed token is not a connected client"
+    );
+    let redeemed = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let info = registry.inspect(&created.id).await.expect("inspect");
+    assert_eq!(
+        info.attach_ownership.expect("ownership view").clients.len(),
+        1,
+        "the redeemed stream is listed"
+    );
+    drop(unredeemed);
+    registry.finish_attach(&redeemed.stream_id, None).await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// A `take` that claims at mint but whose token never redeems restores the
+/// displaced owner, so a still-connected previous owner is never silently
+/// demoted. (#2536 R30, review LOW)
+#[tokio::test]
+async fn a_failed_take_restores_the_previous_owner() {
+    const ATTACH_TTL: Duration = Duration::from_secs(10);
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        attach_token_ttl: ATTACH_TTL,
+        // timing-allowed: #2533 the token TTL is the failure being simulated
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner token");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let inhibitor = AutoAdvanceInhibitor::new();
+    tokio::time::pause();
+    let take = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        registry.attach(&params).await.expect("take token")
+    };
+    assert_eq!(take.is_owner, Some(true));
+    assert!(
+        !registry.is_attach_owner(&created.id, &owner.stream_id),
+        "the take holds the role while its token is pending"
+    );
+    // The take token expires without ever being redeemed.
+    tokio::time::advance(ATTACH_TTL + TIMER_TICK).await;
+    let failure = registry
+        .redeem_attach(&take.stream_id)
+        .await
+        .expect_err("the expired take token is gone");
+    assert_eq!(failure.code, "attach_not_found");
+    assert!(
+        registry.is_attach_owner(&created.id, &owner.stream_id),
+        "the failed take restores the displaced owner"
+    );
+
+    // A displaced owner that disconnected while the take was still pending must
+    // not become a phantom nobody can disconnect: its gone time is recorded
+    // when its stream ends, so restoring it still lets the role lapse and the
+    // remaining viewer take over. (review finding 4)
+    let phantom_case = registry.create(params()).await.expect("create session");
+    let displaced = registry
+        .attach(&attach_params(&phantom_case.id))
+        .await
+        .expect("owner token");
+    let redeemed_displaced = registry
+        .redeem_attach(&displaced.stream_id)
+        .await
+        .expect("redeem owner");
+    let attached_viewer = registry
+        .attach(&attach_params(&phantom_case.id))
+        .await
+        .expect("viewer token");
+    let redeemed_viewer = registry
+        .redeem_attach(&attached_viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+    let pending_take = {
+        let mut params = attach_params(&phantom_case.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        registry.attach(&params).await.expect("take token")
+    };
+    // The displaced owner's stream ends before the take redeems.
+    registry
+        .finish_attach(&redeemed_displaced.stream_id, None)
+        .await;
+    tokio::time::advance(ATTACH_TTL + TIMER_TICK).await;
+    let failure = registry
+        .redeem_attach(&pending_take.stream_id)
+        .await
+        .expect_err("the expired take token is gone");
+    assert_eq!(failure.code, "attach_not_found");
+    // The restored owner is gone, so the grace lapses and the connected viewer
+    // is promoted instead of the session staying reserved forever.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(
+        registry.is_attach_owner(&phantom_case.id, &redeemed_viewer.stream_id),
+        "a displaced owner that disconnected does not hold the role after its grace"
+    );
+    registry
+        .finish_attach(&redeemed_viewer.stream_id, None)
+        .await;
+    registry.stop(&phantom_case.id).await.expect("stop session");
+    inhibitor.release().await;
+    tokio::time::resume();
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// A resume point that matched at mint but whose worker life was replaced
+/// before redeem is re-checked and dropped at redeem, so the stale offset is
+/// never sent to the worker. (#2536 R27, review LOW)
+#[tokio::test]
+async fn a_resume_identity_changed_between_mint_and_redeem_falls_back() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let live = {
+        let sessions = registry.inner.sessions.lock().await;
+        let entry = sessions.get(&created.id).expect("session entry");
+        super::live_runtime_identity(entry).expect("live runtime identity")
+    };
+    let token = {
+        let mut params = attach_params(&created.id);
+        params.stream_format = Some(protocol::AttachStreamFormat::Framed);
+        params.resume = Some(
+            protocol::AttachResumePoint::new(
+                live.worker_instance_id().to_owned(),
+                live.runtime_generation(),
+                protocol::OutputOffset::new(0),
+            )
+            .expect("resume point"),
+        );
+        registry.attach(&params).await.expect("framed token")
+    };
+    assert_eq!(
+        token.stream_format,
+        Some(protocol::AttachStreamFormat::Framed)
+    );
+    {
+        let pending = registry.inner.pending_attaches.lock().await;
+        assert!(
+            pending
+                .get(&token.stream_id)
+                .expect("pending token")
+                .resume
+                .is_some(),
+            "the resume point matched the live worker life at mint"
+        );
+    };
+    // The worker life is replaced inside the token TTL window.
+    {
+        let mut sessions = registry.inner.sessions.lock().await;
+        let entry = sessions.get_mut(&created.id).expect("session entry");
+        let runtime = entry.info.runtime.as_mut().expect("runtime record");
+        runtime.runtime_generation =
+            protocol::RuntimeGeneration::new(runtime.runtime_generation.get().saturating_add(1));
+    };
+    let redeemed = registry
+        .redeem_attach(&token.stream_id)
+        .await
+        .expect("redeem still succeeds, with the snapshot seed");
+    assert!(
+        !redeemed.resume_sent,
+        "the stale resume offset is dropped at redeem, never sent to the worker"
+    );
+    registry.finish_attach(&redeemed.stream_id, None).await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// A token minted framed while a live runtime identity exists is refused with
+/// `session_runtime_changed` when that identity is gone at redeem, instead of
+/// silently streaming raw. (#2536 R26, review LOW)
+#[tokio::test]
+async fn a_framed_token_without_a_live_identity_is_refused() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let token = {
+        let mut params = attach_params(&created.id);
+        params.stream_format = Some(protocol::AttachStreamFormat::Framed);
+        registry.attach(&params).await.expect("framed token")
+    };
+    assert_eq!(
+        token.stream_format,
+        Some(protocol::AttachStreamFormat::Framed),
+        "framing is echoed at mint while the runtime identity is live"
+    );
+    // The runtime identity vanishes before the token is redeemed.
+    {
+        let mut sessions = registry.inner.sessions.lock().await;
+        let entry = sessions.get_mut(&created.id).expect("session entry");
+        entry.info.runtime.as_mut().expect("runtime record").state = RuntimeState::Lost;
+    };
+    let failure = registry
+        .redeem_attach(&token.stream_id)
+        .await
+        .expect_err("a framed token without a live identity is refused");
+    assert_eq!(failure.code, "session_runtime_changed");
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// Only the owner's resize reaches the PTY; a viewer's resize is refused with
+/// the stable `not_attach_owner` code, and the control-plane resize path is
+/// unaffected. (#2533)
+#[tokio::test]
+async fn viewer_resize_is_refused() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("owner attach token");
+    let redeemed_owner = registry
+        .redeem_attach(&owner.stream_id)
+        .await
+        .expect("redeem owner");
+    let viewer = registry
+        .attach(&attach_params(&created.id))
+        .await
+        .expect("viewer attach token");
+    let redeemed_viewer = registry
+        .redeem_attach(&viewer.stream_id)
+        .await
+        .expect("redeem viewer");
+
+    registry
+        .resize_from_attach(&created.id, 101, 31, &owner.stream_id)
+        .await
+        .expect("the owner may resize");
+    let refused = registry
+        .resize_from_attach(&created.id, 102, 32, &viewer.stream_id)
+        .await
+        .expect_err("a viewer may not resize");
+    assert_eq!(refused.code, "not_attach_owner");
+    let direct = registry
+        .resize(&created.id, 103, 33)
+        .await
+        .expect("control-plane resize is unaffected");
+    assert_eq!(direct.session.cols, 103);
+
+    registry
+        .finish_attach(&redeemed_owner.stream_id, None)
+        .await;
+    registry
+        .finish_attach(&redeemed_viewer.stream_id, None)
+        .await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
 #[tokio::test]
 async fn failed_attach_results_are_bounded_and_consumed_once() {
     let registry = SessionRegistry::new(SessionRegistryConfig {
@@ -7389,6 +8264,10 @@ async fn attach_from_inside_the_same_session_is_rejected() {
         origin_session_id: Some(session.clone()),
         origin_daemon_id: Some(daemon_id.clone()),
         origin_worker_id: worker.map(str::to_owned),
+        ownership: None,
+        client_label: None,
+        stream_format: None,
+        resume: None,
     };
 
     // Origin id AND worker id both match this session's own worker: the
@@ -7421,6 +8300,10 @@ async fn attach_from_inside_the_same_session_is_rejected() {
             origin_session_id: Some(created.id.clone()),
             origin_daemon_id: Some("some-other-daemon".to_owned()),
             origin_worker_id: Some(worker_id.clone()),
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .await
         .expect_err("a stale daemon id must not weaken the worker-id-based guard");
@@ -7446,6 +8329,10 @@ async fn attach_from_inside_the_same_session_is_rejected() {
             origin_session_id: Some(SessionId("s-other".to_owned())),
             origin_daemon_id: Some(daemon_id.clone()),
             origin_worker_id: Some(worker_id.clone()),
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
         })
         .await
         .expect("attach from a different session's terminal is allowed");

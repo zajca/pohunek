@@ -238,6 +238,12 @@ pub use tmpdir::{session_tmp_base_problem, store_session_tmp_root};
 pub(crate) use turn_events::{TurnEdge, TurnEvents, TurnId, TurnOwner, TurnVerdict};
 
 const DEFAULT_ATTACH_TOKEN_TTL: Duration = Duration::from_secs(10);
+/// How long a disconnected attach owner keeps its ownership before it lapses.
+///
+/// A brief reconnect (a dropped TCP connection, a slow client restart) keeps its
+/// role without a takeover fight; after this window an `auto` attach claims the
+/// session. In-memory only, never persisted.
+const DEFAULT_ATTACH_OWNER_GRACE: Duration = Duration::from_secs(30);
 /// Time to retain a failed raw attach outcome for one control-plane lookup.
 ///
 /// Clients query the outcome immediately after observing raw EOF. One minute
@@ -504,6 +510,8 @@ pub struct SessionRegistryConfig {
     pub worker_input_stop_wait: Duration,
     /// How long a one-shot attach token may remain pending before redemption.
     pub attach_token_ttl: Duration,
+    /// How long a disconnected attach owner keeps ownership before it lapses.
+    pub attach_owner_grace: Duration,
     /// How long a failed attach outcome remains available to `session.detach`.
     pub attach_result_ttl: Duration,
     /// Maximum failed attach outcomes retained for one-shot retrieval.
@@ -817,6 +825,7 @@ impl Default for SessionRegistryConfig {
             worker_exchange_wait: pohunek_service_config::MAX_DEADLINE,
             worker_input_stop_wait: pohunek_service_config::DEFAULT_WORKER_INPUT_STOP_WAIT,
             attach_token_ttl: DEFAULT_ATTACH_TOKEN_TTL,
+            attach_owner_grace: DEFAULT_ATTACH_OWNER_GRACE,
             attach_result_ttl: DEFAULT_ATTACH_RESULT_TTL,
             attach_result_capacity: DEFAULT_ATTACH_RESULT_CAPACITY,
             output_history_limit_bytes: DEFAULT_OUTPUT_HISTORY_LIMIT_BYTES,
@@ -924,6 +933,9 @@ struct SessionRegistryInner {
     pending_attaches: Mutex<HashMap<String, PendingAttach>>,
     active_attaches: Mutex<HashMap<String, ActiveAttach>>,
     recent_attach_failures: Mutex<VecDeque<attach::RecentAttachFailure>>,
+    /// Per-session attach ownership: current owner and attached clients.
+    /// In-memory only; a daemon restart forgets every attach.
+    attach_ownership: std::sync::Mutex<HashMap<SessionId, attach::OwnershipState>>,
     next_stream_id: AtomicU64,
     next_write_id: AtomicU64,
     next_resize_sequence: AtomicU64,
@@ -3065,6 +3077,7 @@ impl SessionRegistry {
                 pending_attaches: Mutex::new(HashMap::new()),
                 active_attaches: Mutex::new(HashMap::new()),
                 recent_attach_failures: Mutex::new(VecDeque::new()),
+                attach_ownership: std::sync::Mutex::new(HashMap::new()),
                 next_stream_id: AtomicU64::new(1),
                 next_write_id: AtomicU64::new(1),
                 prompt_wake: tokio::sync::watch::channel(0).0,
@@ -6822,7 +6835,9 @@ impl SessionRegistry {
         let activity_epoch = self.daemon_instance_id().to_owned();
         let sessions = self.inner.sessions.lock().await;
         if let Some(entry) = sessions.get(id) {
-            return Ok(entry.listed_info(&activity_epoch));
+            let mut info = entry.listed_info(&activity_epoch);
+            info.attach_ownership = self.attach_ownership_view(id);
+            return Ok(info);
         }
         drop(sessions);
         self.inner
@@ -7226,6 +7241,44 @@ impl SessionRegistry {
         cols: u16,
         rows: u16,
     ) -> Result<protocol::SessionResizeResult, ProtocolError> {
+        self.resize_inner(id, cols, rows, None).await
+    }
+
+    /// Resize a session on behalf of an attach stream.
+    ///
+    /// Only the session's attach owner may drive the PTY geometry; a viewer's
+    /// resize is refused with the stable `not_attach_owner` code so the client
+    /// can show its size as local-only instead.
+    pub async fn resize_from_attach(
+        &self,
+        id: &SessionId,
+        cols: u16,
+        rows: u16,
+        attach: &str,
+    ) -> Result<protocol::SessionResizeResult, ProtocolError> {
+        self.resize_inner(id, cols, rows, Some(attach)).await
+    }
+
+    async fn resize_inner(
+        &self,
+        id: &SessionId,
+        cols: u16,
+        rows: u16,
+        attach: Option<&str>,
+    ) -> Result<protocol::SessionResizeResult, ProtocolError> {
+        if let Some(stream_id) = attach {
+            if !self.is_attach_owner(id, stream_id) {
+                return Err(ProtocolError::new(
+                    ErrorClass::Daemon,
+                    "not_attach_owner",
+                    format!("attach stream {stream_id} does not own session {}", id.0),
+                    Some(
+                        "take ownership first, or let the current owner size the session"
+                            .to_owned(),
+                    ),
+                ));
+            }
+        }
         self.ensure_not_external(id).await?;
         if cols == 0 || rows == 0 {
             return Err(ProtocolError::bad_request(
@@ -8772,6 +8825,10 @@ impl SessionRegistry {
         let mut sessions = self.inner.sessions.lock().await;
         self.set_unpersisted(&id.0, None);
         self.inner.turns.forget(id);
+        // The ownership map must not grow with removed sessions; attach
+        // bridges exiting later find no entry and no-op. The ownership mutex
+        // is separate, so this does not deadlock under the sessions lock.
+        self.drop_ownership_entry(id);
         sessions.remove(id)
     }
 
@@ -9582,6 +9639,7 @@ fn external_session_info(
         runtime: None,
         cols: EXTERNAL_TERMINAL_COLS,
         rows: EXTERNAL_TERMINAL_ROWS,
+        attach_ownership: None,
         state: SessionState::Running,
         state_source: StateSource::Process,
         activity: None,
@@ -9826,6 +9884,7 @@ fn create_intent_record(
         agent_options: resolved.agent_options(),
         cwd: cwd.to_path_buf(),
         cwd_source: Some(CwdSource::Launch),
+        attach_ownership: None,
         pid: 0,
         runtime: Some(SessionRuntime {
             state: RuntimeState::Starting,

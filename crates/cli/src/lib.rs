@@ -144,6 +144,10 @@ enum Commands {
     Attach {
         /// Session target: `session-id` or `<host>/<session-id>`.
         target: Target,
+        /// Take the session's ownership (input and geometry) even when another
+        /// client currently holds it.
+        #[arg(long)]
+        take: bool,
     },
 
     /// Generate shell completion for Bash, Zsh, or Fish.
@@ -1999,11 +2003,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     let global_host = cli.host;
 
     match cli.command {
-        Commands::Attach { target } => {
+        Commands::Attach { target, take } => {
             let paths = Paths::resolve()?;
             let host = effective_host(&global_host, Some(&target));
             // Box the large attach future to keep this dispatch arm small.
-            Box::pin(commands::attach::run_attach(&host, &paths, &target)).await?;
+            Box::pin(commands::attach::run_attach(&host, &paths, &target, take)).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Completions { shell, dynamic } => {
@@ -3030,7 +3034,7 @@ fn command_line_hosts(cli: &Cli) -> Vec<&str> {
                     action: HostCommandAction::Run { host, .. },
                 },
         } => vec![host.as_str()],
-        Commands::Attach { target } => vec![target_host(target, global)],
+        Commands::Attach { target, .. } => vec![target_host(target, global)],
         Commands::Session { action } => session_action_hosts(action, global),
         Commands::Plugin { .. }
         | Commands::Health { .. }

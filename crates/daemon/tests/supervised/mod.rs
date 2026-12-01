@@ -882,6 +882,7 @@ impl Installation {
             exit_code: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            attach_ownership: None,
         };
         self.store()
             .record_session(&SessionRecord {
@@ -966,6 +967,10 @@ impl Installation {
                 origin_session_id: None,
                 origin_daemon_id: None,
                 origin_worker_id: None,
+                ownership: None,
+                client_label: None,
+                stream_format: None,
+                resume: None,
             })
             .await
             .expect("open an attach stream");
