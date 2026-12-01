@@ -354,10 +354,17 @@ enum OutputParser {
     EscapeIntermediate,
     /// Inside a CSI sequence, before its final byte.
     Csi,
-    /// Inside a string sequence, before its terminator.
-    String,
+    /// Inside a string sequence, before its terminator. `ST` ends every
+    /// string; BEL ends only OSC and is data inside DCS, SOS, PM and APC.
+    String {
+        /// The string is an OSC, so BEL terminates it.
+        bel_ends: bool,
+    },
     /// Inside a string sequence, after an `ESC` that may start `ST`.
-    StringEscape,
+    StringEscape {
+        /// The string is an OSC, so BEL terminates it.
+        bel_ends: bool,
+    },
     /// Inside a UTF-8 character, with this many continuation bytes to go.
     Utf8(u8),
 }
@@ -384,7 +391,8 @@ impl OutputParser {
             Self::Ground => Self::lead(byte),
             Self::Escape => match byte {
                 b'[' => Self::Csi,
-                b']' | b'P' | b'X' | b'^' | b'_' => Self::String,
+                b']' => Self::String { bel_ends: true },
+                b'P' | b'X' | b'^' | b'_' => Self::String { bel_ends: false },
                 0x20..=0x2f => Self::EscapeIntermediate,
                 // A control byte inside a sequence is executed in place; a
                 // second ESC starts the sequence over.
@@ -401,12 +409,12 @@ impl OutputParser {
                 0x40..=0x7e => Self::Ground,
                 _ => Self::Csi,
             },
-            Self::String => match byte {
-                BEL => Self::Ground,
-                ESC => Self::StringEscape,
-                _ => Self::String,
+            Self::String { bel_ends } => match byte {
+                BEL if bel_ends => Self::Ground,
+                ESC => Self::StringEscape { bel_ends },
+                _ => Self::String { bel_ends },
             },
-            Self::StringEscape => match byte {
+            Self::StringEscape { .. } => match byte {
                 b'\\' => Self::Ground,
                 // Any other byte after ESC ends the string and starts a new
                 // escape sequence with it.

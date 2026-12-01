@@ -925,9 +925,6 @@ async fn reconnect_or_finish(
     }
 }
 
-/// Writes a program-status report to the outer terminal after the attach loop
-/// tore its own output down. Best effort: the report is a terminal hint, and
-/// the caller already reports the real failure on stderr.
 /// Tracks session output just queued for the terminal and queues the
 /// program-status reports that waited for it to leave a sequence.
 async fn write_ready_program_status<W>(
@@ -945,6 +942,9 @@ where
     Ok(())
 }
 
+/// Writes a program-status report to the outer terminal after the attach loop
+/// tore its own output down. Best effort: the report is a terminal hint, and
+/// the caller already reports the real failure on stderr.
 fn write_program_status_report(report: &[u8]) {
     use std::io::Write as _;
     if report.is_empty() {

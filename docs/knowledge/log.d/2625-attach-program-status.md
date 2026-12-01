@@ -39,5 +39,7 @@
   runs a fake agent that reports its own records, so a reported blocked kind
   rides onto the record and a missing one stays off; one stops the session
   while attached and expects exactly one `state=error`, last; one sets
-  `attach_program_status=false` and sees no record at all. Subagent child
+  `attach_program_status=false` and sees no record at all; one runs a fake
+  agent that reports working and leaves a CSI sequence open in the same
+  write, and the record lands only after the sequence closes. Subagent child
   records have no end-to-end scenario yet (#2646).
