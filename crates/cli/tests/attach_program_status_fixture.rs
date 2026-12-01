@@ -134,6 +134,20 @@ fn session(activity: &str, revision: u64) -> Value {
     })
 }
 
+/// A `session_updated` event with `activity`: like the daemon's, its session
+/// carries no activity cursor (only `session.inspect` and `session.list` do).
+fn session_updated(activity: &str) -> Value {
+    let mut published = session(activity, 0);
+    let fields = published.as_object_mut().expect("the session is an object");
+    fields.remove("activity_epoch");
+    fields.remove("activity_revision");
+    json!({
+        "v": PROTOCOL_VERSION.get(),
+        "event": "session_updated",
+        "session": published,
+    })
+}
+
 /// An `agent_state` event of the fixture's runtime at `revision`.
 fn agent_state(activity: &str, blocked_kind: Option<&str>, revision: u64) -> Value {
     let mut event = json!({
@@ -500,20 +514,14 @@ fn a_buffered_event_older_than_the_inspect_changes_nothing() {
 }
 
 /// A `session_updated` event the subscription buffered before the inspect
-/// carries an activity older than the inspected one: the record keeps the
-/// inspected state.
+/// carries an older activity and, like every session event, no cursor to
+/// order it by: the record keeps the inspected state, which only an ordered
+/// `agent_state` moves.
 #[test]
 fn a_buffered_session_update_older_than_the_inspect_keeps_the_record() {
     let (fixture, client) = start(State {
         session: session("blocked", 2),
-        after_subscribe: vec![
-            json!({
-                "v": PROTOCOL_VERSION.get(),
-                "event": "session_updated",
-                "session": session("working", 1),
-            }),
-            agent_state("blocked", None, 2),
-        ],
+        after_subscribe: vec![session_updated("working"), agent_state("blocked", None, 2)],
         ..State::default()
     });
     wait_seeded(&fixture);
