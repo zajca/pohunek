@@ -4609,6 +4609,43 @@ where
         .map_err(|error| WorkerError::Protocol(error.to_string()))
 }
 
+/// Start identity a hook report is verified against, or why it cannot be.
+///
+/// A report under [`LaunchProcess::RootInProcess`] may omit the field: the
+/// reporter runs inside the PTY root, which cannot read its own kernel start
+/// time without native code (a Node process has no such call on macOS), and the
+/// rule already requires the report's kernel peer to be that root. The worker
+/// then uses the peer's identity, which the kernel attested. Every other rule
+/// keeps the field required, so a report that omits it is refused rather than
+/// filled from a peer that may be a child of the process it names. The field is
+/// resolved before admission, and the answer is the same generic refusal either
+/// way.
+///
+/// Filling from the peer covers a report for any `pid`, not only the root's, so
+/// the fill stays safe because of two checks that follow. `validate_hook_process`
+/// compares the fill with the live kernel start of the `pid` the report names,
+/// so a report that names another process is refused unless that process
+/// shares the peer's start; and the root rules then require the report's kernel
+/// peer to be the root itself, which refuses a descendant that names the root
+/// (`root_report_from_root`). Identity, release and prompt acceptance all pass
+/// through the same pair.
+fn reported_start_identity(
+    shared: &Shared,
+    peer: &PeerContext,
+    reported: Option<u64>,
+) -> Result<u64, RejectReason> {
+    reported.map_or_else(
+        || {
+            if matches!(shared.launch_rule.get(), Some(LaunchRule::RootInProcess)) {
+                Ok(peer.identity().start_identity.get())
+            } else {
+                Err(RejectReason::StartIdentityMissing)
+            }
+        },
+        Ok,
+    )
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum HookRequest {
@@ -4617,7 +4654,11 @@ enum HookRequest {
         worker_instance_id: String,
         provider: String,
         pid: u32,
-        start_identity: u64,
+        /// Kernel start identity of the reported process. A report under
+        /// [`LaunchProcess::RootInProcess`] may omit it; the worker then uses
+        /// the identity of the kernel peer, which that rule requires to be the
+        /// root itself. Every other rule requires the field.
+        start_identity: Option<u64>,
         sequence: u64,
         expires_at: String,
         reference_kind: Option<String>,
@@ -4632,7 +4673,8 @@ enum HookRequest {
         worker_instance_id: String,
         provider: String,
         pid: u32,
-        start_identity: u64,
+        /// As for [`HookRequest::IdentityReport`].
+        start_identity: Option<u64>,
         sequence: u64,
         /// Why the session ended, as the hook forwards it. `clear` keeps the
         /// background snapshot, because the same process starts the session again.
@@ -4666,7 +4708,8 @@ enum HookRequest {
         worker_instance_id: String,
         provider: String,
         pid: u32,
-        start_identity: u64,
+        /// As for [`HookRequest::IdentityReport`].
+        start_identity: Option<u64>,
         /// Monotonic time taken when the hook started, before it read its input.
         sequence: u64,
         expires_at: String,
@@ -4742,6 +4785,21 @@ struct HookResponse {
     launch_identity_status: LaunchClaimStatus,
 }
 
+/// Answers a hook report the worker refuses before it is admitted.
+async fn write_refusal<W>(writer: &mut ControlWriter<W>) -> Result<(), WorkerError>
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    writer
+        .write(&HookResponse {
+            ok: false,
+            launch_identity_accepted: false,
+            launch_identity_status: LaunchClaimStatus::NotApplicable,
+        })
+        .await
+        .map_err(|error| WorkerError::Protocol(error.to_string()))
+}
+
 async fn serve_identity_hook<W>(
     shared: Arc<Shared>,
     writer: &mut ControlWriter<W>,
@@ -4789,6 +4847,13 @@ where
             native_reference,
             session_source,
         } => {
+            let start_identity = match reported_start_identity(&shared, peer, start_identity) {
+                Ok(start_identity) => start_identity,
+                Err(reason) => {
+                    reject_identity(&shared, "identity_report", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let mut state = shared.state.lock().await;
             identity_timing.lock_wait = answer_started.elapsed();
             let current_runtime = state.worker_instance_id.as_ref().map(ToString::to_string);
@@ -5050,6 +5115,13 @@ where
             sequence,
             release_reason,
         } => {
+            let start_identity = match reported_start_identity(&shared, peer, start_identity) {
+                Ok(start_identity) => start_identity,
+                Err(reason) => {
+                    reject_identity(&shared, "identity_release", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let mut state = shared.state.lock().await;
             let current_runtime = state.worker_instance_id.as_ref().map(ToString::to_string);
             let admitted = admit_hook(
@@ -5383,6 +5455,13 @@ where
             sequence,
             expires_at,
         } => {
+            let start_identity = match reported_start_identity(&shared, peer, start_identity) {
+                Ok(start_identity) => start_identity,
+                Err(reason) => {
+                    reject_identity(&shared, "prompt_accepted", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let ok = apply_prompt_accepted(
                 &shared,
                 PromptAcceptedClaim {
@@ -5536,12 +5615,15 @@ struct PromptAcceptedClaim<'a> {
 ///
 /// A report is applied only for the current running runtime, from the process
 /// the worker journaled as the session's launch process, with a sequence ahead
-/// of the last applied one. It changes no journal field, identity or subagent
-/// row: the daemon reads the sequence from the next inspect snapshot as
-/// delivery evidence for a submitted prompt. The stored sequence is clamped to
-/// the worker clock, so a forged future reading cannot outrank later reports.
-/// Returns whether the report was applied; a rejected report is logged and
-/// answered `ok: false`.
+/// of the last applied one. Under a root rule the report must also come from
+/// the kernel peer that is the root itself: an accepted sequence is delivery
+/// evidence for `session input`, and a descendant naming the root would
+/// otherwise report acceptance the root never gave. It changes no journal
+/// field, identity or subagent row: the daemon reads the sequence from the next
+/// inspect snapshot as delivery evidence for a submitted prompt. The stored
+/// sequence is clamped to the worker clock, so a forged future reading cannot
+/// outrank later reports. Returns whether the report was applied; a rejected
+/// report is logged and answered `ok: false`.
 async fn apply_prompt_accepted(
     shared: &Shared,
     claim: PromptAcceptedClaim<'_>,
@@ -5568,6 +5650,7 @@ async fn apply_prompt_accepted(
     }
     let process_valid = admitted.is_ok_and(|schema| {
         state.pty.as_ref().is_some_and(|pty| {
+            let root = pty.identity().clone();
             hook_claim_valid(
                 shared,
                 "prompt_accepted",
@@ -5575,8 +5658,8 @@ async fn apply_prompt_accepted(
                 schema.ancestry,
                 claim.reporter.pid,
                 claim.reporter.start_identity,
-                pty.identity().pid,
-            )
+                root.pid,
+            ) && root_report_from_root(shared, peer, claim.reporter.pid, &root)
         })
     });
     if !process_valid {
@@ -5960,6 +6043,9 @@ enum LaunchRule {
     /// `Initialize`, or `None` when it could not be frozen, which accepts no
     /// claim.
     FrozenRoot(Option<Box<FrozenEntrypoint>>),
+    /// [`LaunchProcess::RootInProcess`]: the PTY root alone, verified by its
+    /// generation and by the kernel peer of the report.
+    RootInProcess,
 }
 
 impl LaunchRule {
@@ -5968,7 +6054,17 @@ impl LaunchRule {
         match self {
             Self::NamedForProvider => "named_for_provider",
             Self::FrozenRoot(_) => "frozen_root_entrypoint",
+            Self::RootInProcess => "root_in_process",
         }
+    }
+
+    /// Whether only the PTY root may establish the launch identity.
+    ///
+    /// Both root rules refuse a claim that names any other process before it
+    /// uses up the bounded pending-claim capacity, and both verify every later
+    /// reference of the launch process again.
+    const fn designates_root_alone(&self) -> bool {
+        matches!(self, Self::FrozenRoot(_) | Self::RootInProcess)
     }
 }
 
@@ -6083,8 +6179,8 @@ fn apply_launch_report(
 ) -> Result<LaunchClaimStatus, WorkerError> {
     let rule = shared.launch_rule.get();
     let pid = claim.identity.process.pid;
-    let frozen_root = matches!(rule, Some(LaunchRule::FrozenRoot(_)));
-    if frozen_root && pid != claim.root.pid {
+    let root_only = rule.is_some_and(LaunchRule::designates_root_alone);
+    if root_only && pid != claim.root.pid {
         // Only the root can ever qualify, so a descendant's claim is refused
         // without a pending entry that would use up the bounded capacity
         // before the root reports.
@@ -6112,21 +6208,17 @@ fn apply_launch_report(
         reject_launch(shared, rule, reason, pid);
     }
     // The verified launch process's latest reference is journaled apart from
-    // the lease-bound active claim. Under the frozen-root rule it is journaled
-    // only while the root still runs the frozen entrypoint, which an exec in
-    // place would otherwise escape. A claim that establishes the launch
-    // identity journals its own reference inside `submit`.
+    // the lease-bound active claim. Under a root rule it is journaled only
+    // while the root still passes the rule, which a replaced generation would
+    // otherwise escape. A claim that establishes the launch identity journals
+    // its own reference inside `submit`.
     if established
         && journal
             .launch_identity
             .as_ref()
             .is_some_and(|launch| launch.process == reported.process)
     {
-        let verdict = if frozen_root {
-            verify(&update)
-        } else {
-            Ok(true)
-        };
+        let verdict = if root_only { verify(&update) } else { Ok(true) };
         match verdict {
             Ok(true) => journal.native_reference_claim = Some(reported),
             Ok(false) => status = LaunchClaimStatus::Rejected,
@@ -6166,13 +6258,14 @@ fn standing_launch_refusal(
 }
 
 /// Whether a report naming the PTY root comes from the root itself, when the
-/// session's rule designates the frozen root.
+/// session's rule designates the root.
 ///
 /// Every descendant inherits the worker socket path and instance id, and the
 /// root reports in process, so under [`LaunchProcess::FrozenRootEntrypoint`]
-/// only a kernel peer that is the root may speak for it. Refusing the whole
-/// report keeps a descendant from setting the root's launch identity, its
-/// native reference, or the claim ordering the root's own reports must pass.
+/// and [`LaunchProcess::RootInProcess`] only a kernel peer that is the root may
+/// speak for it. Refusing the whole report keeps a descendant from setting the
+/// root's launch identity, its native reference, or the claim ordering the
+/// root's own reports must pass.
 fn root_report_from_root(
     shared: &Shared,
     peer: &PeerContext,
@@ -6180,7 +6273,7 @@ fn root_report_from_root(
     root: &ProcessIdentity,
 ) -> bool {
     let rule = shared.launch_rule.get();
-    if pid != root.pid || !matches!(rule, Some(LaunchRule::FrozenRoot(_))) {
+    if pid != root.pid || !rule.is_some_and(LaunchRule::designates_root_alone) {
         return true;
     }
     let peer = peer.identity();
@@ -6490,6 +6583,7 @@ fn launch_rule(
 ) -> LaunchRule {
     match schema.map_or(LaunchProcess::CORE, |schema| schema.launch_process) {
         LaunchProcess::NamedForProvider => LaunchRule::NamedForProvider,
+        LaunchProcess::RootInProcess => LaunchRule::RootInProcess,
         LaunchProcess::FrozenRootEntrypoint => match frozen_entrypoint(initialize) {
             Ok(entrypoint) => LaunchRule::FrozenRoot(Some(Box::new(entrypoint))),
             Err(failure) => {
@@ -6546,6 +6640,7 @@ fn verify_launch_claim_with_rule(
         LaunchRule::FrozenRoot(entrypoint) => {
             verify_frozen_root_claim(inspector, claim, entrypoint.as_deref())
         }
+        LaunchRule::RootInProcess => verify_root_in_process_claim(inspector, claim),
     }
 }
 
@@ -6659,6 +6754,44 @@ fn verify_frozen_root_claim(
         Some(_) => Err(LaunchRefusal::GenerationChanged),
         None => Err(LaunchRefusal::ProcessGone),
     })
+}
+
+/// Verifies a claim under [`LaunchProcess::RootInProcess`].
+///
+/// Only the PTY root qualifies, and only while it still has the generation the
+/// worker started: the pid and kernel start identity of the journaled child.
+/// The rule pins no image or command line, because the runtime it serves
+/// cannot be recognized by either; that the kernel peer filing the report is
+/// the root itself is checked when the report is received, by
+/// [`root_report_from_root`].
+fn verify_root_in_process_claim(
+    inspector: &dyn ProcessInspector,
+    claim: &PendingLaunchClaim,
+) -> Result<LaunchVerdict, WorkerError> {
+    // A non-root claim is refused before any process inspection.
+    if claim.identity.process.pid != claim.root.pid {
+        return Ok(Err(LaunchRefusal::NotRootProcess));
+    }
+    let (root, candidate) = match live_claim_processes(inspector, claim)? {
+        Ok(processes) => processes,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    if candidate != root {
+        return Ok(Err(LaunchRefusal::NotRootProcess));
+    }
+    // The generation is rechecked last, so a root that exited and whose PID
+    // was reused during inspection fails closed. A probe the kernel cannot
+    // answer is the same generation change `live_claim_processes` reports, so
+    // both halves of the rule give one reason.
+    let verdict = match inspector.identity(root.pid) {
+        Ok(Some(current)) if current == root => Ok(()),
+        Ok(Some(_)) | Err(pohunek_platform::process::Error::Race { .. }) => {
+            Err(LaunchRefusal::GenerationChanged)
+        }
+        Ok(None) => Err(LaunchRefusal::ProcessGone),
+        Err(error) => return Err(WorkerError::Protocol(error.to_string())),
+    };
+    Ok(verdict)
 }
 
 async fn retry_launch_claims(
@@ -9002,6 +9135,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod placement_escape;
     mod prompt_accepted;
+    mod root_in_process_launch;
 
     use std::time::Duration;
 
@@ -9227,7 +9361,9 @@ mod tests {
 
     /// Subscribes this thread to the worker's warnings; the events a scenario's
     /// tasks emit on its current-thread runtime land in the returned capture.
-    #[cfg(target_os = "linux")]
+    ///
+    /// The subscriber writes to a shared buffer and reaches no platform API, so
+    /// the portable scenarios use it on every target.
     fn capture_warnings() -> (EventCapture, tracing::subscriber::DefaultGuard) {
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::fmt()
@@ -9580,7 +9716,9 @@ mod tests {
     async fn identity_reports_are_admitted_for_every_provider_of_the_identity_schema() {
         let (server, pty, _directory) = launch_claim_fixture().await;
         server.shared.state.lock().await.hook_schema = protocol::hook_schema("identity-v1");
-        for (sequence, provider) in (1_u64..).zip(["shell", "codex", "claude", "hermes"]) {
+        for (sequence, provider) in
+            (1_u64..).zip(["shell", "codex", "claude", "hermes", "muse", "cline"])
+        {
             let claim = serde_json::json!({
                 "type": "identity_report", "provider": provider, "sequence": sequence,
                 "expires_at": expiry(), "reference_kind": "id", "native_reference": "ref",
