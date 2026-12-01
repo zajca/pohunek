@@ -561,12 +561,7 @@ mod tests {
 
     #[test]
     fn every_handler_belongs_to_exactly_one_schema() {
-        for handler in [
-            "codex-hook-v1",
-            "claude-hook-v1",
-            "claude-launch-hook-v1",
-            "hermes-hook-v1",
-        ] {
+        for handler in ["codex-hook-v1", "claude-hook-v1", "hermes-hook-v1"] {
             assert!(is_known_hook_handler(handler), "{handler}");
             let owners = hook_schemas()
                 .iter()
@@ -586,10 +581,6 @@ mod tests {
         );
         assert_eq!(
             super::hook_schema_for_handler("codex-hook-v1").map(|schema| schema.id),
-            Some("identity-subagent-v1")
-        );
-        assert_eq!(
-            super::hook_schema_for_handler("claude-launch-hook-v1").map(|schema| schema.id),
             Some("identity-subagent-v1")
         );
         assert!(super::hook_schema_for_handler("acme-v1").is_none());
