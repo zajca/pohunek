@@ -11,10 +11,11 @@
   turns the detection off.
 - A transport failure of the attach stream now reconnects instead of ending the
   attach with an I/O error: a timeout prints
-  `[pohunek] attach connection for session <id> stopped responding;
-  reconnecting`, a reset or an unreachable route prints the same line with
-  `was reset`. The reconnect uses the existing window, interval and attempt
-  cap, and it skips the detach query, which would travel the same dead path.
+  `[pohunek] attach connection for session <id> stopped responding; reconnecting`
+  on stderr, a reset or an unreachable route prints
+  `[pohunek] attach connection for session <id> was reset; reconnecting`. The
+  reconnect uses the existing window, interval and attempt cap, and it skips
+  the detach query, which would travel the same dead path.
 - A reattach that delivered session output starts a fresh reconnect window and
   attempt count, so a second outage later in the same attach is retried on its
   own budget instead of ending at the leftover count of the first one.
