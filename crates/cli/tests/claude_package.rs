@@ -4021,7 +4021,8 @@ fn prompts(inputs: &[Value]) -> Vec<String> {
 ///   shows Claude injects hook output into the context and the managed hook's
 ///   own empty output adds none;
 /// - a second hook runs a nested `claude -p` that inherits the session's
-///   environment: its hook fires with the nested process and is refused;
+///   environment but not the launch's `--settings`: only the user's hook
+///   fires in it, and no report reaches the worker;
 /// - a Task subagent does not fire the hook for its own prompt, while the
 ///   notification Claude starts a turn with when the subagent finishes does,
 ///   and the worker accepts that report from the launch process.
@@ -4125,7 +4126,9 @@ async fn a_real_claude_prompt_submit_hook_reports_once_per_prompt_from_the_launc
     fs::remove_file(flags.join("canary")).expect("stop printing");
     assert_eq!(fixture.prompt_reports(&id), 2);
 
-    // A nested `claude -p` fires with its own process and is refused.
+    // A nested `claude -p` inherits the session's environment but not the
+    // launch's `--settings`, so only the user's own hook fires in it and no
+    // report reaches the worker.
     fs::write(flags.join("nested"), b"").expect("run a nested Claude");
     let before = recorded_inputs(&recorded, "UserPromptSubmit").len();
     fixture.input(&id, FOLLOW_UP_PROMPTS[1]).await;
@@ -4139,8 +4142,8 @@ async fn a_real_claude_prompt_submit_hook_reports_once_per_prompt_from_the_launc
     assert_eq!(nested.len(), before + 2, "the outer and the nested prompt");
     assert_eq!(
         fixture.rejections(&id, "prompt_reporter_not_launch"),
-        1,
-        "the nested process's report named another process than the launch process"
+        0,
+        "the nested process runs no injected hook, so nothing reaches the worker to refuse"
     );
     assert_eq!(fixture.prompt_reports(&id), 3, "only the launch process's");
 

@@ -715,7 +715,9 @@ captured screen through the package manifest.
   exits 0 on every path and makes one worker attempt with no daemon fallback.
   The report (`prompt_accepted`) carries the provider, the agent's process
   identity and the hook's `CLOCK_MONOTONIC` start time; the worker applies it
-  only from the launch identity process (not a nested `claude -p`), and the
+  only from the launch identity process (a nested `claude -p` inherits the
+  session's environment but not the launch's `--settings`, so it runs no
+  injected hook and reports nothing), and the
   daemon uses it as delivery evidence for a waited `session.input` that opted
   in (see [sessions](../concepts/sessions.md)). It is never activity. Claude
   fires `UserPromptSubmit` for turns it starts itself too (scheduled work,
