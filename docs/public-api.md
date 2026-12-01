@@ -1527,11 +1527,12 @@ never compared, so a report naming one process, even at `u64::MAX`, cannot
 make a report naming another process stale. A hook reaches the worker as a
 descendant of the agent it reports, so under `NamedForProvider` a descendant's
 report naming an ancestor is that ancestor's report and is ordered with it;
-under `FrozenRootEntrypoint` only the root itself may name the root. This
+under `FrozenRootEntrypoint` and `RootInProcess` only the root itself may name
+the root. This
 binding is not an authentication boundary: every process in the agent's PTY
 subtree runs as the owner, so under `NamedForProvider` any process the launch
 process starts can file the launch process's report, and on the worker path
-only `FrozenRootEntrypoint` (`identity-v1`) binds the root's report to the
+only the root rules bind the root's report to the
 root's own kernel peer (see the trust boundary in the
 [architecture](architecture.md)). Across
 processes the latest accepted claim, in arrival order at the worker, is the
@@ -1572,7 +1573,12 @@ only the PTY root, reporting in process, whose report's kernel peer must be the
 root's PID and start time, so a report naming the root from any other process,
 a descendant included, is refused; and only while its command line, executable
 and entrypoint files match what the worker froze before spawning it, which the
-worker rechecks for every later native reference of the root. The public
+worker rechecks for every later native reference of the root. `identity-prompt-v1`
+uses `RootInProcess`: also the PTY root alone, reporting in process, whose
+report's kernel peer must be the root's PID and start time, and only while the
+root still has the PID and start identity the worker started, which the worker
+rechecks for every later native reference. It pins no image or command line, so
+a root that replaces its own program in place keeps the launch identity. The public
 `session.report_native_id` fallback applies the same rule by attestation: it is refused for every report of a session on this schema (see the native-id report attestation rules below the schema section). Core keeps peer binding,
 expiry, and self-target validation for every schema; a schema only chooses
 which of the other rules applies and with which finite enumeration. The daemon

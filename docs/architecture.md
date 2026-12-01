@@ -1597,7 +1597,14 @@ Hooks have separate roles:
   process is refused, including a descendant that names the root or is named for
   the provider; every later native reference of the root is verified the same
   way before it is journaled; and an entrypoint that cannot be frozen accepts no
-  claim. The worker journals the accepted value before
+  claim. Under `RootInProcess`, the rule of the identity-and-prompt schema, it
+  is also the PTY root alone, reporting in process: the kernel peer of the
+  report must be the root's PID and start time, and the root qualifies only
+  while it still has the PID and start identity the worker started, which the
+  worker rechecks for every later native reference. This rule pins no image and
+  no command line, because the runtime it serves is an interpreted agent that
+  rewrites its own command line, so a root that replaces its own program in
+  place (`exec`) keeps the launch identity. The worker journals the accepted value before
   forwarding it to the daemon. This keeps recovery tied to the original launch identity and
   retains the claim across daemon outage. A notification hook uses the same
   endpoint: the worker attests the caller, binds the notification to its own
@@ -1611,7 +1618,8 @@ Hooks have separate roles:
   held session and a report for any other id is refused (`hook_not_admitted`).
   A recovery's launch is judged by the reserved schema, not by the entry it replaces. A report admitted during a launch that then fails stays stored. The reservation is not persisted. A report under the id of a held session's own runtime is judged by that session's hook schema and, when admitted, stored with the daemon-set `hook_admitted` marker, which the notification store's ranking reads; one for a launching session whose entry is not installed, or one that is not admitted, is stored unmarked; the marker is part of notifications store format 2, and a format 1 store is read unchanged. Every private report is additionally
   bound to its reporter: the worker accepts it only from the process it names or
-  from a descendant of that process (under `FrozenRootEntrypoint`, a report
+  from a descendant of that process (under `FrozenRootEntrypoint` and
+  `RootInProcess`, a report
   naming the PTY root only from the root itself), using kernel peer identity the caller
   cannot supply. That is the shape the shipped hooks already have, and it stops
   an unrelated command in the same terminal from rewriting another process's
@@ -2087,8 +2095,11 @@ Trust boundary:
   process as that process's report, because the Codex and Claude Code hooks are
   such descendants and cannot be told apart from another one; the rule orders
   and attributes reports, it does not authenticate them. On the worker path
-  only `FrozenRootEntrypoint` (`identity-v1`) binds the root's report to the
-  root's own kernel peer; the public `session.report_native_id` fallback admits
+  only the root rules bind the root's report to the root's own kernel peer:
+  `FrozenRootEntrypoint` (`identity-v1`), which also pins the entrypoint image,
+  and `RootInProcess` (`identity-prompt-v1`), which drops the pinning and keeps
+  the peer and generation binding, so an `exec` inside the root keeps the launch
+  identity. The public `session.report_native_id` fallback admits
   only the PTY root's own process and refuses `identity-v1` sessions. Under every schema the worker refuses a report from a
   process that is neither the process it names nor a descendant of it
   (`peer_outside_subject`). Authenticated agent

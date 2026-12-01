@@ -1,0 +1,4 @@
+---
+kind: added
+---
+The session worker gains the launch-process rule `RootInProcess` and the hook schema `identity-prompt-v1` for a runtime that reports its session id and prompt acceptance from the process it was started as. Under this rule only the PTY root may establish the session's launch identity, only while it still has the PID and kernel start identity the worker started, and only from a report whose kernel peer is the root itself, so a descendant can never speak for the root. A report under the rule may omit the start identity, which the worker then takes from that kernel peer, because a reporter inside the process cannot read it portably. No shipped runtime uses the schema yet, so no existing session changes its rule and no public protocol version changes. ([#2643](https://github.com/zajca/pohunek/issues/2643))

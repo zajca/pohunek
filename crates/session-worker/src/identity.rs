@@ -114,6 +114,9 @@ pub enum RejectReason {
     /// A prompt-acceptance report arrived before the worker accepted a launch
     /// identity, so there is no launch process to compare it with.
     LaunchIdentityPending,
+    /// A hook report carried no kernel start identity, and the session's launch
+    /// rule does not fill it from the kernel peer.
+    StartIdentityMissing,
 }
 
 impl RejectReason {
@@ -143,6 +146,7 @@ impl RejectReason {
             Self::ForwardedFieldInvalid => "forwarded_field_invalid",
             Self::PromptReporterNotLaunch => "prompt_reporter_not_launch",
             Self::LaunchIdentityPending => "launch_identity_pending",
+            Self::StartIdentityMissing => "start_identity_missing",
         }
     }
 }

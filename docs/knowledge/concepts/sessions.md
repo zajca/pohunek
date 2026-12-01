@@ -1717,7 +1717,12 @@ report naming the root from any other process, a descendant included, is
 refused, and it accepts the root's report only while the root still runs the
 exact entrypoint and shebang interpreter the worker froze before spawning it.
 Every later conversation id of the root is verified the same way before it is
-journaled. On the worker path only this rule binds the root's report to the
+journaled. Under `RootInProcess` (`identity-prompt-v1`, used by a runtime whose
+process image cannot be pinned) it is also the PTY root alone, reporting in
+process, and the root qualifies only while it still has the PID and start
+identity the worker started; the field is rechecked for every later conversation
+id, and no image or command line is pinned. On the worker path only these root
+rules bind the root's report to the
 root's own kernel peer. Under `NamedForProvider` a hook reports as a descendant
 of the launch process, and a descendant's report naming the launch process
 counts as that process's report; every process in the agent's PTY subtree runs
