@@ -16,6 +16,8 @@ use protocol::{
     IntegrationInstallState, IntegrationStatusParams, PackageDigest, ProtocolError,
 };
 
+use std::fmt::Write as _;
+
 use super::*;
 use crate::agent::host::{
     BuiltinSource, DefinitionError, RuntimeRegistry, RuntimeSource, SourceTrust,
@@ -142,7 +144,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn new(tag: &str, launch: &Launch<'_>) -> Self {
+    fn new(tag: &str, launch: &Launch<'_>) -> Self {
         let dir = temp_dir(tag);
         let commands_path = dir.join("commands.fifo");
         let commands = hook_gate(&commands_path);
@@ -195,8 +197,10 @@ impl Rig {
             let env = launch
                 .profile_env
                 .iter()
-                .map(|(name, value)| format!("{name} = {value:?}\n"))
-                .collect::<String>();
+                .fold(String::new(), |mut env, (name, value)| {
+                    let _ = writeln!(env, "{name} = {value:?}");
+                    env
+                });
             let body = format!(
                 "base = \"claude\"\npackage = \"pohunek.runtime.claude\"\ndigest = \"{}\"\nprogram = {:?}\nargs = {args:?}\n[env]\n{env}",
                 crate::agent::host::fixture::PACKAGE_DIGEST,
@@ -217,13 +221,13 @@ impl Rig {
         config.supervision = Some(crate::session::test_supervision(&runtime_root, &state_root));
         config.worker_runtime_root = Some(runtime_root.clone());
         config.worker_state_root = Some(state_root.clone());
-        let launcher: Arc<dyn crate::runtime::WorkerLauncher> = Arc::new(
+        let worker_launcher: Arc<dyn crate::runtime::WorkerLauncher> = Arc::new(
             crate::runtime::InProcessWorkerLauncher::new(runtime_root, state_root.clone()),
         );
         let registry = SessionRegistry::new_with_runtimes_and_launcher(
             config,
             host,
-            launcher,
+            worker_launcher,
             Arc::new(ReadableHost::new()),
         );
         let home = crate::test_support::thread_environment_home().join(".claude");
@@ -407,8 +411,7 @@ async fn a_fresh_home_launch_injects_private_hooks_and_leaves_the_home_untouched
             profile_env: &[("PH_PROFILE_SECRET", SECRET_MARKER)],
             ..Launch::default()
         },
-    )
-    .await;
+    );
     rig.settings("{\n  \"theme\": \"dark\"\n}\n");
     let before = tree(&rig.home);
 
@@ -430,7 +433,9 @@ async fn a_fresh_home_launch_injects_private_hooks_and_leaves_the_home_untouched
         serde_json::from_slice(&fs::read(&document_path).expect("read the document"))
             .expect("the document is JSON");
     assert_eq!(
-        document.as_object().map(|object| object.keys().collect::<Vec<_>>()),
+        document
+            .as_object()
+            .map(|object| object.keys().collect::<Vec<_>>()),
         Some(vec![&"hooks".to_owned()]),
         "the document sets hooks only, never disableAllHooks or another key: {document}"
     );
@@ -467,7 +472,11 @@ async fn a_fresh_home_launch_injects_private_hooks_and_leaves_the_home_untouched
         );
     }
     assert!(argv.iter().all(|line| !line.contains(SECRET_MARKER)));
-    assert_eq!(tree(&rig.home), before, "the launch writes nothing in the home");
+    assert_eq!(
+        tree(&rig.home),
+        before,
+        "the launch writes nothing in the home"
+    );
     assert!(hook_warnings(&session).is_empty(), "{:?}", session.warnings);
 
     rig.remove(&session).await;
@@ -478,7 +487,7 @@ async fn a_fresh_home_launch_injects_private_hooks_and_leaves_the_home_untouched
 /// the native resume arguments.
 #[tokio::test]
 async fn a_resume_rebuilds_the_private_files_and_keeps_the_resume_arguments_last() {
-    let rig = Rig::new("claude-launch-resume", &Launch::default()).await;
+    let rig = Rig::new("claude-launch-resume", &Launch::default());
     let session = rig.create().await.expect("create the session");
     rig.report(&session, NATIVE_ID).await;
     rig.stop(&session).await;
@@ -489,8 +498,8 @@ async fn a_resume_rebuilds_the_private_files_and_keeps_the_resume_arguments_last
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("make it writable");
     fs::write(&state, "#!/bin/sh\nexit 0\n").expect("replace the state script");
     fs::write(private.join(DOCUMENT), "{}").expect("replace the document");
-    let stale = private.join("launch-input.stale-name");
-    fs::write(&stale, "stale").expect("write a stale launch-input file");
+    let leftover = private.join("launch-input.stale-name");
+    fs::write(&leftover, "stale").expect("write a stale launch-input file");
 
     rig.registry
         .resume(&session.id)
@@ -512,7 +521,7 @@ async fn a_resume_rebuilds_the_private_files_and_keeps_the_resume_arguments_last
         serde_json::from_slice(&fs::read(&document).expect("read the document"))
             .expect("the document is JSON");
     assert_eq!(registered(&rebuilt).len(), 8, "{rebuilt}");
-    assert!(!stale.exists(), "the stale launch-input file is removed");
+    assert!(!leftover.exists(), "the stale launch-input file is removed");
 
     rig.remove(&session).await;
 }
@@ -532,12 +541,14 @@ async fn profile_arguments_that_set_settings_refuse_the_launch() {
                 profile_args: Some(args),
                 ..Launch::default()
             },
-        )
-        .await;
+        );
         let error = create_in(&rig.registry, &rig.agent, &rig.cwd)
             .await
             .expect_err("a conflicting profile argument refuses the launch");
-        assert_eq!(error.code, "integration_launch_arg_conflict", "{tag}: {error:?}");
+        assert_eq!(
+            error.code, "integration_launch_arg_conflict",
+            "{tag}: {error:?}"
+        );
         assert!(rig.argv_lines().is_empty(), "{tag}: no agent started");
     }
 
@@ -547,8 +558,7 @@ async fn profile_arguments_that_set_settings_refuse_the_launch() {
             profile_args: Some(&["--setting-sources", "user"]),
             ..Launch::default()
         },
-    )
-    .await;
+    );
     let session = rig.create().await.expect("create the session");
     assert!(
         rig.argv_lines()[0].starts_with(&format!("--setting-sources user {SETTINGS_FLAG} ")),
@@ -565,16 +575,17 @@ async fn profile_arguments_that_set_settings_refuse_the_launch() {
 /// next launch injects.
 #[tokio::test]
 async fn a_registered_v1_install_suppresses_the_injection_until_it_is_uninstalled() {
-    let rig = Rig::new("claude-launch-legacy", &Launch::default()).await;
+    let rig = Rig::new("claude-launch-legacy", &Launch::default());
     let user_hook = serde_json::json!({
         "hooks": [{ "type": "command", "command": "echo user-stop" }],
     });
-    rig.settings(
-        &serde_json::json!({ "hooks": { "Stop": [user_hook.clone()] } }).to_string(),
-    );
+    rig.settings(&serde_json::json!({ "hooks": { "Stop": [user_hook.clone()] } }).to_string());
     Rig::install_v1(&rig.home);
 
-    let current = rig.create().await.expect("create over a current v1 install");
+    let current = rig
+        .create()
+        .await
+        .expect("create over a current v1 install");
     assert_eq!(rig.argv_lines()[0], "", "no injected argument");
     let warnings = hook_warnings(&current);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -586,7 +597,10 @@ async fn a_registered_v1_install_suppresses_the_injection_until_it_is_uninstalle
     let script = rig.home.join("hooks/pohunek-agent-state.sh");
     let body = fs::read_to_string(&script).expect("read the v1 state script");
     fs::write(&script, format!("{body}\n# drifted\n")).expect("drift the v1 state script");
-    let outdated = rig.create().await.expect("create over an outdated v1 install");
+    let outdated = rig
+        .create()
+        .await
+        .expect("create over an outdated v1 install");
     assert_eq!(rig.argv_lines()[1], "", "no injected argument");
     let warnings = hook_warnings(&outdated);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -618,7 +632,11 @@ async fn a_registered_v1_install_suppresses_the_injection_until_it_is_uninstalle
         "{:?}",
         rig.argv_lines()
     );
-    assert!(hook_warnings(&injected).is_empty(), "{:?}", injected.warnings);
+    assert!(
+        hook_warnings(&injected).is_empty(),
+        "{:?}",
+        injected.warnings
+    );
     rig.remove(&injected).await;
 }
 
@@ -636,8 +654,7 @@ async fn a_profile_home_is_the_one_the_legacy_inspection_reads() {
             profile_env: &[("CLAUDE_CONFIG_DIR", &account_text)],
             ..Launch::default()
         },
-    )
-    .await;
+    );
     Rig::install_v1(&account);
 
     let session = rig.create().await.expect("create through the profile");
@@ -668,7 +685,7 @@ async fn a_profile_home_is_the_one_the_legacy_inspection_reads() {
 /// hooks; the doctor reports `claude_hooks_disabled`.
 #[tokio::test]
 async fn a_user_disable_all_hooks_is_not_overridden_and_is_reported() {
-    let rig = Rig::new("claude-launch-disabled", &Launch::default()).await;
+    let rig = Rig::new("claude-launch-disabled", &Launch::default());
     rig.settings("{\"disableAllHooks\": true}");
 
     let session = rig.create().await.expect("create the session");
@@ -709,7 +726,7 @@ async fn a_user_disable_all_hooks_is_not_overridden_and_is_reported() {
 /// launch: the hooks are injected and the launch warns with the file to repair.
 #[tokio::test]
 async fn an_uninspectable_settings_file_still_injects_and_warns() {
-    let rig = Rig::new("claude-launch-malformed", &Launch::default()).await;
+    let rig = Rig::new("claude-launch-malformed", &Launch::default());
     rig.settings("{ not json");
 
     let session = rig.create().await.expect("create the session");
@@ -733,7 +750,7 @@ async fn an_uninspectable_settings_file_still_injects_and_warns() {
 /// reports neither `hooks_not_installed` nor `install_drift`.
 #[tokio::test]
 async fn install_status_and_doctor_of_the_launch_handler_need_no_hook_install() {
-    let rig = Rig::new("claude-launch-install", &Launch::default()).await;
+    let rig = Rig::new("claude-launch-install", &Launch::default());
     rig.settings("{\"theme\": \"dark\"}");
     let before = tree(&rig.home);
 
@@ -801,7 +818,7 @@ async fn install_status_and_doctor_of_the_launch_handler_need_no_hook_install() 
 /// never fails the doctor.
 #[tokio::test]
 async fn the_doctor_reports_a_registered_v1_install_as_a_legacy_warning() {
-    let rig = Rig::new("claude-launch-doctor-legacy", &Launch::default()).await;
+    let rig = Rig::new("claude-launch-doctor-legacy", &Launch::default());
     Rig::install_v1(&rig.home);
 
     let doctor = crate::integration::doctor_in(

@@ -13,6 +13,7 @@ export type IntegrationFindingCode =
   | "registration_drift"
   | "provider_config_invalid"
   | "codex_hooks_feature_disabled"
+  | "claude_hooks_disabled"
   | "codex_trust_drift"
   | "hook_runtime_python_found"
   | "hook_runtime_missing"
@@ -22,4 +23,5 @@ export type IntegrationFindingCode =
   | "displaced_original_left_behind"
   | "operation_in_progress"
   | "quarantine_scan_incomplete"
-  | "install_drift";
+  | "install_drift"
+  | "legacy_hooks_installed";

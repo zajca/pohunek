@@ -454,10 +454,7 @@ pub(super) fn diagnose_as(
         for warning in &status.warnings {
             findings.push(classify_warning(warning, label, status.recovery));
         }
-        if status.state == IntegrationInstallState::Outdated
-            && findings.is_empty()
-            && !injects
-        {
+        if status.state == IntegrationInstallState::Outdated && findings.is_empty() && !injects {
             findings.push(error_finding(
                 IntegrationFindingCode::InstallDrift,
                 "the installed integration does not match the installer's contract",

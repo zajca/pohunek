@@ -771,6 +771,10 @@ fn the_package_descriptor_preserves_every_builtin_claude_fact() {
 /// the golden's because the package manifest carries the #613 rules (see
 /// [`the_package_manifest_file_is_the_golden_manifest_with_the_613_rules`]).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each by-design difference is removed and asserted in one place before the one table comparison"
+)]
 fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     let strip = |mut table: toml::Table, version: &str| {
         assert_eq!(
@@ -3579,7 +3583,9 @@ async fn a_real_claude_runs_the_user_hooks_beside_the_injected_ones() {
         "the hook document is not in the config home: {}",
         injected.display()
     );
-    let mode = fs::metadata(&injected).expect("the injected document").permissions();
+    let mode = fs::metadata(&injected)
+        .expect("the injected document")
+        .permissions();
     assert_eq!(
         std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
         0o600
@@ -4879,7 +4885,9 @@ async fn the_claude_launch_places_the_recorded_reporter_scripts() {
             .lines()
             .map(str::to_owned)
             .collect();
-        argv.iter().any(|argument| argument == "--settings").then_some(argv)
+        argv.iter()
+            .any(|argument| argument == "--settings")
+            .then_some(argv)
     })
     .await;
     let flag = argv
@@ -4904,12 +4912,26 @@ async fn the_claude_launch_places_the_recorded_reporter_scripts() {
     fixture.stop(&id).await;
     let harness = &fixture.harness;
     let (code, status) = harness
-        .json(&["integration", "status", "--agent", "claude", "--profile", PROFILE])
+        .json(&[
+            "integration",
+            "status",
+            "--agent",
+            "claude",
+            "--profile",
+            PROFILE,
+        ])
         .await;
     assert_eq!(code, 0, "{status}");
     assert_eq!(status["ok"]["agents"][0]["state"], "current", "{status}");
     let (code, doctor) = harness
-        .json(&["integration", "doctor", "--agent", "claude", "--profile", PROFILE])
+        .json(&[
+            "integration",
+            "doctor",
+            "--agent",
+            "claude",
+            "--profile",
+            PROFILE,
+        ])
         .await;
     assert_eq!(code, 0, "{doctor}");
     let diagnosis = &doctor["ok"]["agents"][0];

@@ -221,10 +221,7 @@ fn hooks_document(state_path: &Path, notify_path: &Path) -> Result<Vec<u8>, Prot
     super::add_claude_hook_registrations(&mut hooks, state_path, notify_path)?;
     let mut document = Map::new();
     document.insert(String::from("hooks"), Value::Object(hooks));
-    let body = super::json_pretty(
-        &settings_display_path(state_path),
-        &Value::Object(document),
-    )?;
+    let body = super::json_pretty(&settings_display_path(state_path), &Value::Object(document))?;
     let mut bytes = body.into_bytes();
     bytes.push(b'\n');
     Ok(bytes)
@@ -250,9 +247,7 @@ fn inspect_home(home: &Path) -> HomeInspection {
             return HomeInspection::Clean;
         }
         Err(error) => {
-            return HomeInspection::Undecided(format!(
-                "could not be inspected: {error}"
-            ));
+            return HomeInspection::Undecided(format!("could not be inspected: {error}"));
         }
         Ok(_) => {}
     }
@@ -317,12 +312,15 @@ fn registered_commands(settings: &Value, home: &Path) -> bool {
 /// The launch ignores them; status lists them so the upgrade planner and the
 /// operator still see a home that holds hooks `integration uninstall` removes.
 fn legacy_scripts(home: &Path) -> Vec<String> {
-    [super::STATE_HOOK_INSTALL_NAME, super::NOTIFY_HOOK_INSTALL_NAME]
-        .into_iter()
-        .map(|name| super::managed_hook_path(home, StatusAgent::Claude, name))
-        .filter(|path| std::fs::symlink_metadata(path).is_ok())
-        .map(|path| super::path_text(&path))
-        .collect()
+    [
+        super::STATE_HOOK_INSTALL_NAME,
+        super::NOTIFY_HOOK_INSTALL_NAME,
+    ]
+    .into_iter()
+    .map(|name| super::managed_hook_path(home, StatusAgent::Claude, name))
+    .filter(|path| std::fs::symlink_metadata(path).is_ok())
+    .map(|path| super::path_text(&path))
+    .collect()
 }
 
 /// A staged update that changes nothing: the hooks are injected per launch.
