@@ -32599,6 +32599,13 @@ async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
     // window, and every later target is dispatched with the one virtual
     // millisecond that remains, so its scan really starts and really ends at
     // that deadline inside the worker.
+    //
+    // The fixture program has no lifetime deadline of its own (it stays on
+    // its stdin until the test stops the session): setting up fifty sessions
+    // can take longer than any fixed sleep on a loaded runner, and a session
+    // that exits on its own stops being a live managed session, which both
+    // fails the ring-full probe and drops it from the default search target
+    // set (#2637).
     const SESSIONS: usize = 50;
     const RING_BYTES: usize = 1_048_576;
     /// Virtual window of one search; only the test's `advance` spends it.
@@ -32611,7 +32618,9 @@ async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
             "/bin/sh",
             [
                 "-c",
-                &format!("head -c {RING_BYTES} /dev/zero | tr '\\0' x; printf 'FULL\\n'; sleep 30"),
+                &format!(
+                    "head -c {RING_BYTES} /dev/zero | tr '\\0' x; printf 'FULL\\n'; exec cat >/dev/null"
+                ),
             ],
         ),
         output_history_limit_bytes: RING_BYTES,
@@ -32622,12 +32631,21 @@ async fn managed_search_bounds_fifty_full_rings_under_a_short_deadline() {
     for _ in 0..SESSIONS {
         ids.push(registry.create(params()).await.expect("create session").id);
     }
+    // The precondition of both searches below is every session live with a
+    // full ring, so a terminal that answers `session_terminal_unavailable`
+    // (its worker connection is being replaced) means not ready yet: the
+    // probe retries instead of failing the wait, which stays bounded by the
+    // wait's hang guard.
     wait_until("every ring to be full", || async {
         let mut full = 0;
         for id in &ids {
-            if read_session_output_after_rejection(&registry, id)
-                .await
-                .contains("FULL")
+            let Ok(output) = registry.screen(id).await else {
+                return None;
+            };
+            if output
+                .visible_lines
+                .iter()
+                .any(|line| line.contains("FULL"))
             {
                 full += 1;
             }
