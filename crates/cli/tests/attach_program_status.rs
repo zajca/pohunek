@@ -322,3 +322,108 @@ async fn no_program_status_record_reaches_the_session_input() {
 
     harness.stop().await;
 }
+
+/// The profile of a fake agent that reports its state by OSC 7501 records, the
+/// way a provider program does; its override manifest opts the session into
+/// program-status evidence for the `fake` app.
+fn record_agent_profile(program: &str) -> String {
+    format!("base = \"shell\"\nprogram = \"{program}\"\nmanifest = \"fake\"\n")
+}
+
+/// The override manifest of the record-reporting fake agent.
+const RECORD_AGENT_MANIFEST: &str = "[program_status]\napp = \"fake\"\nanswer_probe = true\n";
+
+/// The script of the record-reporting fake agent: it holds each record long
+/// enough for the daemon's debounced state machine to publish it, then keeps
+/// the PTY open for the attach.
+fn record_agent_script() -> String {
+    r#"#!/bin/sh
+stty raw -echo 2>/dev/null
+emit() { printf '\033]7501;%s\033\\' "$1"; }
+emit 'state=working:app=fake'
+sleep 2
+emit 'state=blocked:kind=permission:app=fake'
+sleep 4
+emit 'state=blocked:app=fake'
+sleep 4
+emit 'state=done:app=fake'
+sleep 30
+"#
+    .to_owned()
+}
+
+/// The exact bytes of the blocked root record when the daemon reports a kind.
+fn record_blocked_kind(kind: &str, runtime_id: Option<&str>) -> Vec<u8> {
+    let mut out = REPORT_OPEN.to_vec();
+    out.extend_from_slice(format!("state=blocked:kind={kind}:app=pohunek").as_bytes());
+    if let Some(runtime_id) = runtime_id {
+        out.extend_from_slice(format!(":runtime={runtime_id}").as_bytes());
+    }
+    out.extend_from_slice(REPORT_ST);
+    out
+}
+
+/// A record-reporting session: its profile, override manifest and program are
+/// installed, and the session is created.
+async fn record_agent_session(harness: &Harness) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let script = harness.env.cwd().join("fake-record-agent.sh");
+    std::fs::write(&script, record_agent_script()).expect("write the fake agent script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("script mode");
+    let manifest_dir = harness.env.config_home().join("pohunek/agents/manifests");
+    std::fs::create_dir_all(&manifest_dir).expect("create the manifests directory");
+    std::fs::set_permissions(
+        &manifest_dir,
+        std::fs::Permissions::from_mode(plugin_harness::PRIVATE_MODE),
+    )
+    .expect("manifests directory mode");
+    std::fs::write(manifest_dir.join("fake.toml"), RECORD_AGENT_MANIFEST)
+        .expect("write the manifest");
+    harness.profile(
+        "fake-record",
+        &record_agent_profile(&script.display().to_string()),
+    );
+    let (code, created) = harness
+        .json(&[
+            "session",
+            "new",
+            "--agent",
+            "fake-record",
+            "--name",
+            "records",
+        ])
+        .await;
+    assert_eq!(code, 0, "{created}");
+    created["ok"]["session"]["id"]
+        .as_str()
+        .or_else(|| created["ok"]["id"].as_str())
+        .expect("created session id")
+        .to_owned()
+}
+
+/// The blocked kinds the agent reports map one-to-one onto the records the
+/// client terminal receives: a reported kind rides along, an unreported kind
+/// stays off.
+#[tokio::test]
+async fn a_reported_blocked_kind_rides_and_a_missing_one_stays_off() {
+    let harness = Harness::start().await;
+    let id = record_agent_session(&harness).await;
+    let runtime_id = runtime_id(&harness, &id).await;
+    let attached = Attached::start(&harness, &id);
+
+    attached
+        .read_until(
+            "the blocked record with the reported kind",
+            &record_blocked_kind("permission", runtime_id.as_deref()),
+        )
+        .await;
+    attached
+        .read_until(
+            "the blocked record without a kind",
+            &record("blocked", runtime_id.as_deref()),
+        )
+        .await;
+
+    harness.stop().await;
+}
