@@ -378,7 +378,21 @@ async fn integration_status_accepts_null_at_daemon_boundary() {
         .agents
         .iter()
         .all(|agent| agent.state == IntegrationInstallState::Current));
-    assert!(result.agents.iter().all(|agent| agent.warnings.is_empty()));
+    // The official Claude package injects its hooks per launch, so the v1
+    // install seeded above is reported as a legacy registration to undo.
+    for agent in &result.agents {
+        if agent.agent.as_wire() == "claude" {
+            assert_eq!(agent.warnings.len(), 1, "{agent:?}");
+            assert!(
+                agent.warnings[0].starts_with(
+                    "the installed Claude hook scripts are still registered in settings.json"
+                ),
+                "{agent:?}"
+            );
+        } else {
+            assert!(agent.warnings.is_empty(), "{agent:?}");
+        }
+    }
     assert_eq!(
         tree_snapshot(&xdg.home()),
         before,
