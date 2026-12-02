@@ -66,8 +66,10 @@ pub(super) struct OwnershipState {
     /// restorable. A `take` whose token never redeems restores the newest entry
     /// left in the chain, and every released token removes its own entry, so a
     /// restore never hands the role to a stream with neither a client nor a
-    /// pending token. The chain holds at most one entry per takeover token that
-    /// has not been released, so the pending tokens of the session bound it.
+    /// pending token. The chain is cleared when the owner's own token redeems —
+    /// entries below a redeemed owner can never be popped — and when an
+    /// established owner's stream ends, so it holds at most one entry per
+    /// takeover token still pending above the current owner.
     displaced_owners: Vec<DisplacedOwner>,
     /// Registration order of the next recorded client. The promotion after a
     /// lapsed grace picks the lowest one, so "oldest" is the connection order
@@ -475,6 +477,19 @@ impl SessionRegistry {
             },
         );
         let owner_watch = state.owner_watch.subscribe();
+        // The stream is now the session's own live client: it can no longer be
+        // a displaced owner waiting for a failed take to restore it, and every
+        // entry below it in the chain belongs to an owner it displaced, so
+        // those can never be popped either. Clearing the chain here bounds it:
+        // it holds at most the displaced owners of the takes still pending
+        // above the current owner, never one per handover of the session.
+        if state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.stream_id == stream_id)
+        {
+            state.displaced_owners.clear();
+        }
         drop(map);
 
         self.emit_attach(event::ATTACH_OPENED, &pending.session_id, stream_id);

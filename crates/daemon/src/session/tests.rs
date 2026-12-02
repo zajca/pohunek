@@ -8109,15 +8109,36 @@ async fn a_double_take_that_never_redeems_leaves_no_phantom_owner() {
     tokio::time::advance(ATTACH_TTL / 2 + TIMER_TICK).await;
     prune_expired_attach_tokens(&registry).await;
 
-    // The invariant: the owner is none, a live client, a client with a pending
-    // token, or marked gone. T1 never redeemed and its token is pruned, so it
-    // cannot come back as a connected owner.
+    // The outcome the scenario argues for: the still-connected owner the two
+    // takes displaced holds the role again and is reported as the connected
+    // owner, not merely "not T1" — a design that refused the restore would
+    // leave `owner = None` and pass the negative check below.
+    assert!(
+        registry.is_attach_owner(&created.id, &lasting_owner.stream_id),
+        "after both takes are gone the lasting owner holds the role again"
+    );
     let ownership = registry
         .inspect(&created.id)
         .await
         .expect("inspect")
         .attach_ownership
         .expect("ownership view");
+    let owner_view = ownership
+        .owner
+        .as_ref()
+        .expect("the lasting owner is the owner in the view");
+    assert_eq!(
+        owner_view.client_label.as_deref(),
+        Some("cli-lasting-owner"),
+        "the owner in the view is the lasting owner: {owner_view:?}"
+    );
+    assert!(
+        owner_view.connected,
+        "the lasting owner is reported connected as the owner: {owner_view:?}"
+    );
+    // The invariant: the owner is none, a live client, a client with a pending
+    // token, or marked gone. T1 never redeemed and its token is pruned, so it
+    // cannot come back as a connected owner.
     let client_labels: Vec<Option<String>> = ownership
         .clients
         .iter()
@@ -8127,17 +8148,94 @@ async fn a_double_take_that_never_redeems_leaves_no_phantom_owner() {
         client_labels.contains(&Some("cli-lasting-owner".to_owned())),
         "the owner that was displaced by the takes is still connected: {client_labels:?}"
     );
-    if registry.is_attach_owner(&created.id, &first_take.stream_id) {
-        let owner = ownership
-            .owner
-            .as_ref()
-            .expect("the owning stream is in the view");
+    assert!(
+        !registry.is_attach_owner(&created.id, &first_take.stream_id),
+        "the first take never redeemed and its token is pruned, so it must not own the \
+         session; clients={client_labels:?}"
+    );
+
+    inhibitor.release().await;
+    tokio::time::resume();
+    registry.finish_attach(&lasting_owner.stream_id, None).await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// The other release order of the double take: both tokens expire inside one
+/// prune, so the release order is the `HashMap` iteration order instead of the
+/// forced T1-then-T2 order of the scenario above. Whichever token the prune
+/// releases first, the session must end up owned by the still-connected
+/// owner, never by a take that never redeemed. (#2661)
+#[tokio::test]
+async fn a_double_take_released_in_one_prune_restores_the_lasting_owner() {
+    const ATTACH_TTL: Duration = Duration::from_secs(10);
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        attach_token_ttl: ATTACH_TTL,
+        // timing-allowed: #2661 the token TTL is the release being forced
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let lasting_owner = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-lasting-owner".to_owned());
+        let token = registry.attach(&params).await.expect("owner token");
+        registry
+            .redeem_attach(&token.stream_id)
+            .await
+            .expect("redeem owner")
+    };
+
+    let inhibitor = AutoAdvanceInhibitor::new();
+    tokio::time::pause();
+    // Both takes are minted while the owner is connected and neither token has
+    // redeemed; both expire at the same instant, so one prune releases both.
+    let first_take = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        params.client_label = Some("cli-take-1".to_owned());
+        registry.attach(&params).await.expect("first take token")
+    };
+    let second_take = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Take);
+        params.client_label = Some("cli-take-2".to_owned());
+        registry.attach(&params).await.expect("second take token")
+    };
+    tokio::time::advance(ATTACH_TTL + TIMER_TICK).await;
+    prune_expired_attach_tokens(&registry).await;
+    {
+        let pending = registry.inner.pending_attaches.lock().await;
         assert!(
-            !owner.connected,
-            "the first take never redeemed and its token is pruned, so it must not own the \
-             session as a connected owner; clients={client_labels:?}"
+            !pending.contains_key(&first_take.stream_id)
+                && !pending.contains_key(&second_take.stream_id),
+            "both take tokens are released by the single prune"
         );
-    }
+    };
+
+    assert!(
+        registry.is_attach_owner(&created.id, &lasting_owner.stream_id),
+        "whichever take the prune released first, the lasting owner holds the role again"
+    );
+    let ownership = registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect")
+        .attach_ownership
+        .expect("ownership view");
+    let owner_view = ownership
+        .owner
+        .as_ref()
+        .expect("the lasting owner is the owner in the view");
+    assert_eq!(
+        owner_view.client_label.as_deref(),
+        Some("cli-lasting-owner"),
+        "the owner in the view is the lasting owner: {owner_view:?}"
+    );
+    assert!(
+        owner_view.connected,
+        "the lasting owner is reported connected as the owner: {owner_view:?}"
+    );
 
     inhibitor.release().await;
     tokio::time::resume();
