@@ -14530,7 +14530,6 @@ async fn a_repeated_detector_config_does_not_reconfigure_the_detector() {
     // duplicate would drop that record and leave the session on the screen.
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        stop_grace: Duration::from_millis(50),
         ..SessionRegistryConfig::default()
     });
     let created = registry
