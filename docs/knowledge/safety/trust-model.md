@@ -31,14 +31,21 @@ The assistant must:
   be real, effective-UID-owned, and not group/world writable. Ancestors above the
   selected root are outside this chain so normal home/XDG paths are not rejected
   solely because a shared system ancestor exists.
-- A handler that injects its hooks per launch (`claude-launch-hook-v1`) writes
+- A handler that injects its hooks per launch (`claude-launch-hook-v1`, `pi-launch-hook-v1`) writes
   them only into the session's private state directory (directory `0700`,
-  reporter scripts `0500`, the hooks-only settings document `0600`), outside
-  the worktree, the session `TMPDIR` and the config home, so the agent's
-  sandbox cannot write them; processes of the owner's account can. The files
-  are rewritten through a no-follow directory handle on every launch and carry
-  no secret. The injected document sets only `hooks`, never `disableAllHooks`,
-  `permissions` or `env`, so it cannot lower the user's own settings.
+  reporter scripts `0500`, the hooks-only settings document or the Pi
+  extension `0600`), outside the worktree, the session `TMPDIR` and the config
+  home, so the agent's sandbox cannot write them; processes of the owner's
+  account can. The files are rewritten through a no-follow directory handle on
+  every launch and carry no secret. The injected Claude document sets only
+  `hooks`, never `disableAllHooks`, `permissions` or `env`, so it cannot lower
+  the user's own settings. The Pi extension runs inside the Pi root process,
+  which is trusted with the same permissions as any Pi extension the user
+  already loads: it can read prompts and emit the session's identity and
+  prompt-acceptance records. Only the kernel peer of the report may establish
+  that identity (`RootInProcess`), so a model-run shell tool or any other
+  descendant cannot claim it, and the rule deliberately pins no program image
+  because Pi rewrites its own command line and runs interpreted.
 - Run the daemon-managed hook interpreters in Python isolated mode (`-I`). A file
   in the agent's working directory, a `PYTHON*` variable, or a user site-package
   cannot shadow the standard library modules a hook imports, so a checked-out

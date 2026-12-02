@@ -2,7 +2,7 @@
 type: Guide
 id: guide/pi-package
 title: Pi runtime package
-description: Install and operate the official Pi coding agent runtime package (Pi 1.x from 1.0.0, verified on 1.4.0 with the 1.0.2 screens kept as the previous release), including what was verified against a real Pi, how detection reads dialogs and selectors, how resume works, where sessions may live, and what fails closed.
+description: Install and operate the official Pi coding agent runtime package (Pi 1.x from 1.0.0, verified on 1.4.0 with the 1.0.2 screens kept as the previous release), including the per-launch extension that reports the session id and prompt acceptance without changing the Pi config home, what was verified against a real Pi, how detection reads dialogs and selectors, how resume works, where sessions may live, and what fails closed.
 source_kind: manual
 intents: [setup, update, debug, help]
 ---
@@ -106,7 +106,10 @@ reserved, so either way of installing serves it.
   runs `pi --name <name>` at launch and resume. See [Session name](#session-name).
 - Native reference: `strategy = "assigned"`. The
   daemon generates a UUID, starts `pi --session-id <id>` (Pi creates the
-  conversation with that id), and resumes with `pi --session <id>`. No integration hook is involved.
+  conversation with that id), and resumes with `pi --session <id>`. The
+  injected extension confirms the same id from Pi's own process, so a
+  conversation switch inside Pi is reported with `reported` provenance and a
+  later resume follows it.
 - Existence check: before resume the daemon looks for a regular file
   named `*_<id>.jsonl` in a project directory below
   `$PI_CODING_AGENT_DIR/sessions/` (default `~/.pi/agent/sessions/`). Pi writes
@@ -202,6 +205,40 @@ reserved, so either way of installing serves it.
   frame. Process matchers accept the kernel name `pi` (Pi
   retitles its process shortly after start) and `node` running
   `…/coding-agent/dist/bundle/cli.js` for the first moments.
+
+## Hook delivery
+
+Package 1.5.0 declares `[integration] handler = "pi-launch-hook-v1"` and
+`hook_schema = "identity-prompt-v1"` (runtime feature
+`integration-pi-launch-hook-v1`, daemon 0.46.0 or newer; an older daemon refuses
+the package through the feature gate). Pohunek installs nothing into the Pi
+config home. Every create and resume writes the extension
+`launch-input.pi-pohunek.js` (0600) into the session's private launch-input
+directory and starts Pi with `-e <extension>` after the profile arguments and
+before `--session-id`/`--session`. Pi loads explicit `-e` paths beside the
+extensions it discovers, and `--no-extensions` does not drop them, so a user's
+own extensions keep running and a profile cannot switch the injected one off.
+
+Inside Pi the extension reports from the root process itself: `session_start`
+sends the id from `ctx.sessionManager.getSessionId()`, `input` from an
+interactive or RPC prompt sends `prompt_accepted` before the agent processes it,
+and `session_shutdown` releases the claim. Pi fires `input` for its positional
+initial prompt too, so the first prompt also carries an acceptance mark. A
+`/reload` starts the extension runtime again and reports `session_start
+reload`; the host monotonic sequence keeps that report ahead of any late
+release from the old runtime, so the identity survives. The worker verifies
+each report with
+`RootInProcess`: only the PTY root, only while it keeps the PID and kernel start
+identity the worker started, and only when the kernel peer of the report is that
+root. A descendant can never speak for it. The extension draws nothing and
+reports no activity, so Pi's program-status records and screen rules keep
+deciding `working`, `idle` and `blocked`.
+
+`integration install` writes no hooks (`--skill` still installs the skill),
+`status` reports `current` with no expected asset paths, `uninstall` reports
+`not_installed`, and the doctor reports neither `hooks_not_installed` nor
+`install_drift`. The extension is compiled into the daemon, so the package
+keeps its two descriptor files and there is no package asset that can drift.
 
 ## Session name
 
@@ -302,7 +339,9 @@ minimum) and 1.4.0 (the lock; its tarball integrity equals
   installed package: launch, idle and working detection, input, stop, resume,
   adoption of a live session and resume of a
   stopped one by a daemon that restarted (only the first turn reaches the
-  stub), refusal without a session file, an
+  stub), refusal without a session file, a user extension loaded beside the
+  injected one with prompt acceptance recorded, a `/reload` that keeps the
+  reported identity, the positional initial prompt's acceptance, an
   extension dialog and the project trust prompt read `blocked`, a session kept
   in `PI_CODING_AGENT_SESSION_DIR` resumes, and a `sessionDir` setting or the
   `--session-dir` flag refuses the launch. A loopback chat-completions stub

@@ -171,7 +171,8 @@ fn the_registry_is_a_closed_set_of_unique_ids() {
             "claude-launch-hook-v1",
             "hermes-hook-v1",
             "muse-hook-v1",
-            "cline-hook-v1"
+            "cline-hook-v1",
+            "pi-launch-hook-v1"
         ]
     );
     for id in &ids {

@@ -1315,6 +1315,7 @@ fn a_fresh_host_with_the_programs_on_the_search_path_detects_every_runtime_and_c
     host.put_program("pi");
     let claude_home = host.make_home(".claude");
     let codex_home = host.make_home(".codex");
+    let pi_home = host.make_home(".pi/agent");
 
     let without_detect = host.step(true);
     let plan = host.detect_step();
@@ -1355,9 +1356,9 @@ fn a_fresh_host_with_the_programs_on_the_search_path_detects_every_runtime_and_c
     assert_eq!(
         homes,
         [("claude", None), ("codex", None)],
-        "Pi declares no hooks"
+        "the handlers that install into a home are prepared; Pi's launch hook installs nothing"
     );
-    assert!(claude_home.is_dir() && codex_home.is_dir());
+    assert!(claude_home.is_dir() && codex_home.is_dir() && pi_home.is_dir());
     assert!(
         !host.plugins_dir().exists(),
         "a detection creates no package store"
@@ -1400,6 +1401,7 @@ fn a_program_missing_from_the_search_path_is_a_gap_and_its_runtime_is_not_planne
     host.put_program("claude");
     host.put_program("pi");
     host.make_home(".claude");
+    host.make_home(".pi/agent");
 
     let plan = host.detect_step();
 
@@ -3038,10 +3040,10 @@ const PI_PACKAGE: &str = "pohunek.runtime.pi";
 
 /// The version of the Pi package `runtime-packages/pi` builds, which
 /// [`Host::with_installed_pi`] installs.
-const PI_INSTALLED_VERSION: &str = "1.4.0";
+const PI_INSTALLED_VERSION: &str = "1.5.0";
 
 /// A version newer than [`PI_INSTALLED_VERSION`], published as a later release.
-const PI_NEWER_VERSION: &str = "1.4.1";
+const PI_NEWER_VERSION: &str = "1.5.1";
 
 /// A version older than [`PI_INSTALLED_VERSION`], published as an earlier release.
 const PI_OLDER_VERSION: &str = "1.0.2";

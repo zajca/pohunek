@@ -1780,7 +1780,8 @@ report naming the root from any other process, a descendant included, is
 refused, and it accepts the root's report only while the root still runs the
 exact entrypoint and shebang interpreter the worker froze before spawning it.
 Every later conversation id of the root is verified the same way before it is
-journaled. Under `RootInProcess` (`identity-prompt-v1`, used by a runtime whose
+journaled. Under `RootInProcess` (`identity-prompt-v1`, used by the Pi package from 1.5.0
+for the extension injected with `-e`, whose
 process image cannot be pinned) it is also the PTY root alone, reporting in
 process, and the root qualifies only while it still has the PID and start
 identity the worker started; the field is rechecked for every later conversation

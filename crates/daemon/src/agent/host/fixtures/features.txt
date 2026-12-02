@@ -23,3 +23,4 @@ transcripts-cline-session-v1 0.45.0
 integration-claude-launch-hook-v1 0.46.0
 placement-owned-helper-v1 0.46.0
 assigned-reference-prefix-v1 0.46.0
+integration-pi-launch-hook-v1 0.46.0

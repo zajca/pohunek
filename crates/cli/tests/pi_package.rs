@@ -58,6 +58,9 @@ const PROFILE: &str = "pi-test";
 /// Profile that holds Pi's start behind a gate.
 const GATED_PROFILE: &str = "pi-gated";
 
+/// Directory of the session worker logs below the harness root.
+const WORKER_LOG_DIR: &str = "worker/state/pohunek/logs";
+
 fn package_dir() -> PathBuf {
     workspace_root().join(PACKAGE_DIR)
 }
@@ -119,7 +122,17 @@ fn the_descriptor_declares_the_verified_pi_launch_contract() {
     match &definition.binding().provenance {
         BindingProvenance::Package { package, .. } => {
             assert_eq!(package.id.as_str(), PACKAGE_ID);
-            assert_eq!(package.version.as_str(), "1.4.0");
+            assert_eq!(package.version.as_str(), "1.5.0");
+            assert_eq!(
+                definition
+                    .integration_handler()
+                    .map(pohunek_daemon::agent::host::HandlerId::as_str),
+                Some("pi-launch-hook-v1")
+            );
+            assert_eq!(
+                definition.hook_schema().map(|schema| schema.id),
+                Some("identity-prompt-v1")
+            );
         }
         other @ BindingProvenance::Builtin { .. } => {
             panic!("a package-served runtime, got {other:?}")
@@ -2061,6 +2074,22 @@ impl Fixture {
         .await;
     }
 
+    /// The worker's log events for session `id`, oldest first.
+    fn worker_events(&self, id: &str) -> Vec<Value> {
+        let path = self
+            .harness
+            .env
+            .root()
+            .join(WORKER_LOG_DIR)
+            .join(format!("pohunek-session-{id}.jsonl"));
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|event| event["fields"].clone())
+            .collect()
+    }
+
     /// Every `*.jsonl` file below the Pi sessions directory.
     fn session_files(&self) -> Vec<PathBuf> {
         let mut files = Vec::new();
@@ -2202,6 +2231,234 @@ async fn check_resume(fixture: &Fixture, id: &str) {
         "the earlier turn is on screen after resume: {restored:#?}"
     );
     assert_eq!(fixture.stub.started(), 1, "resume makes no model request");
+}
+
+/// Sends `/reload` and proves the extension reports again from the new
+/// runtime: the user extension sees `session_start reload`, a second identity
+/// report is accepted, and the session keeps the same native id even when the
+/// old runtime sends no release.
+async fn check_reload(fixture: &Fixture, id: &str, reference: &str, marker: &Path) {
+    let (code, sent) = fixture
+        .harness
+        .json(&["session", "input", id, "/reload"])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    wait_until(
+        "the injected extension to re-report after reload",
+        || async {
+            (fixture
+                .worker_events(id)
+                .iter()
+                .filter(|event| {
+                    event["identity.operation"] == "identity_report"
+                        && event["identity.accepted"] == true
+                })
+                .count()
+                >= 2)
+                .then_some(())
+        },
+    )
+    .await;
+    let events = fs::read_to_string(marker).expect("the user extension wrote its events");
+    assert!(
+        events.contains("session_start reload"),
+        "the user extension saw the reload startup: {events}"
+    );
+    let (code, reloaded) = fixture.harness.json(&["session", "inspect", id]).await;
+    assert_eq!(code, 0, "{reloaded}");
+    assert_eq!(
+        reloaded["ok"]["native_session_id"], reference,
+        "the identity survives a reload: {reloaded}"
+    );
+}
+
+/// Every file and directory below `agent_dir` except Pi's own `sessions`
+/// subtree, with each file's bytes.
+fn agent_tree_without_sessions(
+    agent_dir: &Path,
+) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut tree = std::collections::BTreeMap::new();
+    let mut pending = vec![agent_dir.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).expect("read a directory of the agent tree") {
+            let path = entry.expect("a directory entry").path();
+            let relative = path
+                .strip_prefix(agent_dir)
+                .expect("an entry below the agent directory")
+                .to_path_buf();
+            if relative.starts_with("sessions") {
+                continue;
+            }
+            if fs::symlink_metadata(&path).expect("metadata").is_dir() {
+                tree.insert(relative, None);
+                pending.push(path);
+            } else {
+                tree.insert(relative, Some(fs::read(&path).expect("read a file")));
+            }
+        }
+    }
+    tree
+}
+
+/// A user extension writes one line per event it observed, outside the agent
+/// directory, so coexistence is visible after Pi exits.
+fn write_user_marker_extension(fixture: &Fixture, marker: &Path) -> PathBuf {
+    let extensions = fixture.harness.env.home().join(".pi/agent/extensions");
+    fs::create_dir_all(&extensions).expect("create the extensions directory");
+    let path = extensions.join("user-marker.js");
+    fs::write(
+        &path,
+        format!(
+            "import {{ appendFileSync }} from \"node:fs\";\n\
+             const marker = {marker};\n\
+             export default function (pi) {{\n\
+               pi.on(\"session_start\", (event) => appendFileSync(marker, `session_start ${{event.reason}}\\n`));\n\
+               pi.on(\"input\", (event) => appendFileSync(marker, `input ${{event.source}}\\n`));\n\
+             }}\n",
+            marker = serde_json::to_string(marker.to_str().expect("UTF-8 marker path"))
+                .expect("quote the marker path"),
+        ),
+    )
+    .expect("write the user extension");
+    path
+}
+
+/// Seeds the files a Pi first run creates in its config home, so the tree
+/// comparison after a session sees only writes of the launch or of the
+/// extensions. `lastChangelogVersion` is the locked release, which Pi would
+/// otherwise add to `settings.json` on its first start.
+fn seed_initialized_pi_home(fixture: &Fixture) {
+    let agent_dir = fixture.harness.env.home().join(".pi/agent");
+    let settings_path = agent_dir.join("settings.json");
+    let mut settings: Value =
+        serde_json::from_slice(&fs::read(&settings_path).expect("read the fixture settings.json"))
+            .expect("the fixture settings.json is JSON");
+    settings["lastChangelogVersion"] = Value::String(locked_release());
+    fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).expect("settings JSON"),
+    )
+    .expect("write the initialized settings.json");
+    for name in ["auth.json", "models-store.json"] {
+        fs::write(agent_dir.join(name), "{}").expect("write a first-run Pi file");
+    }
+}
+
+/// A real Pi loads the user's own extension beside the injected one: the user
+/// marker sees `session_start`, the typed prompt and a `/reload`, the session
+/// reports the assigned native id and prompt acceptance, its identity survives
+/// the reload, its activity stays `working`, `idle` and `blocked` with the
+/// injected extension loaded, and the agent directory outside `sessions/` is
+/// byte-identical afterwards.
+///
+/// Needs a `pi` on `PATH` and `POHUNEK_PI_E2E=1`; the model is a loopback
+/// stub.
+#[tokio::test]
+#[ignore = "needs a real `pi` on PATH; run with POHUNEK_PI_E2E=1 and --ignored"]
+async fn a_real_pi_loads_the_user_extension_beside_the_injected_one() {
+    require_real_pi();
+    let fixture = Fixture::start().await;
+    fixture.install().await;
+    fixture.write_profile();
+
+    let agent_dir = fixture.harness.env.home().join(".pi/agent");
+    let marker = fixture.harness.env.root().join("user-extension-events");
+    let user_extension = write_user_marker_extension(&fixture, &marker);
+    assert!(user_extension.is_file(), "the user extension is discovered");
+    let dialog_marker = fixture.harness.env.root().join("approved");
+    write_confirm_extension(&fixture, &dialog_marker);
+    seed_initialized_pi_home(&fixture);
+    let before = agent_tree_without_sessions(&agent_dir);
+
+    let launched = fixture.new_session("coexist").await;
+    let id = launched["id"].as_str().expect("session id").to_owned();
+    let reference = launched["native_session_id"]
+        .as_str()
+        .expect("the daemon assigned a native reference")
+        .to_owned();
+    fixture.wait_activity(&id, "idle").await;
+    wait_until("the user extension to see session_start", || async {
+        fs::read_to_string(&marker)
+            .is_ok_and(|text| text.contains("session_start startup"))
+            .then_some(())
+    })
+    .await;
+
+    let (code, sent) = fixture
+        .harness
+        .json(&[
+            "session",
+            "input",
+            &id,
+            PROMPT,
+            "--until",
+            "working",
+            "--timeout",
+            "8000",
+        ])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    assert_eq!(
+        sent["ok"]["submitted"], true,
+        "the prompt was submitted: {sent}"
+    );
+    wait_until(
+        "the injected extension to record prompt acceptance",
+        || async {
+            (fixture
+                .worker_events(&id)
+                .iter()
+                .filter(|event| event["prompt.outcome"] == "applied")
+                .count()
+                >= 1)
+                .then_some(())
+        },
+    )
+    .await;
+    wait_until("the user extension to see the typed prompt", || async {
+        fs::read_to_string(&marker)
+            .is_ok_and(|text| text.contains("input interactive"))
+            .then_some(())
+    })
+    .await;
+
+    fixture.wait_activity(&id, "working").await;
+    fixture.stub.open_gate();
+    fixture.wait_activity(&id, "idle").await;
+    let (code, inspected) = fixture.harness.json(&["session", "inspect", &id]).await;
+    assert_eq!(code, 0, "{inspected}");
+    assert_eq!(
+        inspected["ok"]["native_session_id"],
+        reference.as_str(),
+        "the reported identity is the assigned id: {inspected}"
+    );
+
+    // `/reload` starts the extension runtime again (`session_start reload`).
+    // The replacement's report must be accepted even when the old runtime sends
+    // no release, and a late release must not clear it; `process.hrtime`
+    // supplies the order across runtimes.
+    check_reload(&fixture, &id, &reference, &marker).await;
+
+    let (code, sent) = fixture
+        .harness
+        .json(&["session", "input", &id, &format!("/{CONFIRM_COMMAND}")])
+        .await;
+    assert_eq!(code, 0, "{sent}");
+    let blocked = fixture.wait_activity(&id, "blocked").await;
+    assert!(
+        ["screen", "osc_progress"].contains(&blocked["state_source"].as_str().unwrap_or("")),
+        "{blocked}"
+    );
+    assert!(!activity_matches(&fixture, &id, "idle").await);
+
+    fixture.stop(&id).await;
+    assert_eq!(
+        agent_tree_without_sessions(&agent_dir),
+        before,
+        "the launch and the extension write nothing in the Pi config home"
+    );
+    assert!(!dialog_marker.exists(), "no dialog was answered");
+    fixture.harness.stop().await;
 }
 
 /// Drives a real `pi` through the installed package: launch, detect, input,
@@ -2392,6 +2649,8 @@ async fn a_real_pi_session_resumes_after_a_daemon_restart() {
 
 /// Pi's idle editor frame is its input readiness, so a launch with initial
 /// input waits for the real editor and the prompt reaches the model once.
+/// Pi fires `input` for that positional prompt, so the first prompt carries
+/// its acceptance mark too.
 ///
 /// Needs a `pi` on `PATH` and `POHUNEK_PI_E2E=1`; the model is a loopback
 /// stub.
@@ -2403,6 +2662,9 @@ async fn a_real_pi_launch_submits_its_initial_input_once_the_editor_shows() {
     fixture.install().await;
     fixture.write_profile();
     fixture.stub.open_gate();
+
+    let marker = fixture.harness.env.root().join("initial-input-events");
+    write_user_marker_extension(&fixture, &marker);
 
     let cwd = fixture.harness.env.cwd().to_path_buf();
     let (code, launched) = fixture
@@ -2436,6 +2698,22 @@ async fn a_real_pi_launch_submits_its_initial_input_once_the_editor_shows() {
         fixture.stub.bodies_containing(PROMPT).len(),
         1,
         "the model request carries the initial input"
+    );
+    let events = fs::read_to_string(&marker).expect("the user extension wrote its events");
+    assert!(
+        events.contains("session_start startup"),
+        "the user extension loaded: {events}"
+    );
+    assert!(
+        events.contains("input interactive"),
+        "Pi fires input for its positional prompt: {events}"
+    );
+    assert!(
+        fixture
+            .worker_events(&id)
+            .iter()
+            .any(|event| event["prompt.outcome"] == "applied"),
+        "the first prompt is reported as accepted"
     );
 
     fixture.stop(&id).await;

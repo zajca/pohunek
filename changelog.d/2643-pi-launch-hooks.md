@@ -1,0 +1,15 @@
+---
+kind: added
+---
+Pi sessions get their launch hook per launch: the Pi package 1.5.0 (handler
+`pi-launch-hook-v1`, daemon 0.46.0 or newer) writes a session-private Pi
+extension and starts Pi with `-e <extension>`, so a fresh host needs no
+`pohunek integration install` and nothing is written into `~/.pi/agent`. Your
+own Pi extensions keep loading beside it, and `--no-extensions` does not drop
+the injected one. The extension reports the native session id and prompt
+acceptance from the Pi root process, including the positional initial prompt
+and a `/reload`; the worker verifies it with the
+`RootInProcess` launch rule, so a descendant cannot claim the session. Pi's
+activity still comes from its program-status records and screen rules, and the
+extension draws nothing. `doctor` reports no hook asset drift for this handler.
+([#2643](https://github.com/zajca/pohunek/issues/2643))

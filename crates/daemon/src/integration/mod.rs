@@ -44,6 +44,9 @@ mod handler;
 mod homes;
 pub mod launch_input;
 mod muse;
+mod pi;
+#[cfg(test)]
+pub(crate) use pi::EXTENSION as PI_LAUNCH_HOOK_EXTENSION;
 
 mod provider_handlers;
 mod reporter;

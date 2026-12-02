@@ -70,6 +70,7 @@ mod muse_hook;
 mod native_recovery;
 mod native_supersede;
 mod pending_terminal_commit;
+mod pi_launch_hook;
 mod process_evidence;
 mod prompt_accepted;
 mod session_tree;
