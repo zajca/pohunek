@@ -23,6 +23,9 @@ use protocol::AgentErrorClass;
 const CREDENTIAL_STATUSES: [&str; 2] = ["401", "403"];
 
 /// Stable error names providers print for a rejected credential.
+///
+/// A name decides only after the text's leading status did not (see
+/// [`classify`]); a status anywhere but the leading position is prose.
 const CREDENTIAL_TOKENS: [&str; 9] = [
     "authentication_error",
     "authentication error",
@@ -66,7 +69,20 @@ const OVERLOADED_TOKENS: [&str; 7] = [
     "internal server error",
 ];
 
+/// Words providers put in front of the HTTP status of a failed request, so
+/// `Error: 401 …`, `API error 401` and `status=401` read as the status while
+/// prose that merely mentions a number (`messages.401: …`) does not.
+const LEADING_PREFIX_WORDS: [&str; 7] = [
+    "error", "api", "http", "status", "code", "response", "request",
+];
+
 /// Classifies a program-reported error text into one closed reason class.
+///
+/// The failure's leading HTTP status wins, because that is the provider's own
+/// classification: `Error: 401 authentication_error` is a credential failure
+/// even when its prose quotes other numbers. Only when the text starts without
+/// a recognized status do the error names decide, and everything else is
+/// [`AgentErrorClass::Other`].
 ///
 /// The check is case-insensitive. A numeric HTTP status is recognized only as a
 /// whole token, so a request id or a token count that contains the same digits
@@ -74,26 +90,51 @@ const OVERLOADED_TOKENS: [&str; 7] = [
 #[must_use]
 pub(crate) fn classify(text: &str) -> AgentErrorClass {
     let lower = text.to_ascii_lowercase();
-    let statuses: Vec<&str> = lower
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()))
-        .collect();
-    if contains_any(&lower, &CREDENTIAL_TOKENS)
-        || statuses.iter().any(|s| CREDENTIAL_STATUSES.contains(s))
-    {
+    if let Some(class) = leading_status_class(&lower) {
+        return class;
+    }
+    if contains_any(&lower, &CREDENTIAL_TOKENS) {
         return AgentErrorClass::Credential;
     }
-    if contains_any(&lower, &RATE_LIMIT_TOKENS)
-        || statuses.iter().any(|s| RATE_LIMIT_STATUSES.contains(s))
-    {
+    if contains_any(&lower, &RATE_LIMIT_TOKENS) {
         return AgentErrorClass::RateLimit;
     }
-    if contains_any(&lower, &OVERLOADED_TOKENS)
-        || statuses.iter().any(|s| OVERLOADED_STATUSES.contains(s))
-    {
+    if contains_any(&lower, &OVERLOADED_TOKENS) {
         return AgentErrorClass::Overloaded;
     }
     AgentErrorClass::Other
+}
+
+/// The class of the HTTP status that leads `lower`, when it leads one.
+///
+/// The first numeric word counts as the status only when every word before it
+/// is one providers put in front of a status. A number anywhere else is prose.
+fn leading_status_class(lower: &str) -> Option<AgentErrorClass> {
+    let mut words = lower
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty());
+    for word in words.by_ref() {
+        if word.bytes().all(|byte| byte.is_ascii_digit()) {
+            return status_class(word);
+        }
+        if !LEADING_PREFIX_WORDS.contains(&word) {
+            return None;
+        }
+    }
+    None
+}
+
+/// The class of one HTTP status token, when it names a class.
+fn status_class(status: &str) -> Option<AgentErrorClass> {
+    if CREDENTIAL_STATUSES.contains(&status) {
+        Some(AgentErrorClass::Credential)
+    } else if RATE_LIMIT_STATUSES.contains(&status) {
+        Some(AgentErrorClass::RateLimit)
+    } else if OVERLOADED_STATUSES.contains(&status) {
+        Some(AgentErrorClass::Overloaded)
+    } else {
+        None
+    }
 }
 
 fn contains_any(text: &str, tokens: &[&str]) -> bool {

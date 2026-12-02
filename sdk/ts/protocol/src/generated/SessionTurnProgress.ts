@@ -22,8 +22,10 @@ export type SessionTurnProgress = {
    */
   activity?: AgentActivity;
   /**
-   * The provider error that ended the target's last turn, present exactly
-   * while [`Self::activity`] is `error`.
+   * The provider error that ended the target's last turn, from the report
+   * until the next turn. The activity stays the closest existing state
+   * (`idle`: the program is at its prompt); the session condition reads
+   * `error` while this is set.
    */
   agent_error?: AgentErrorCondition;
   /**

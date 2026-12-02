@@ -10,8 +10,12 @@
   `agent_state` event and the `session.wait` turn progress carry the condition,
   and the client-side condition reads `error` instead of `running`, so a
   manager, a board or a tray notices without reading screens. It clears on the
-  next turn and a completed turn after it keeps no stale error. The fields are
-  additive, so no protocol version changes. Claude Code and Codex report no
-  structured error state, so their only failure surface stays transcript text
-  and this release reports the condition for Pi. See
+  next turn and a completed turn after it keeps no stale error. The failed turn
+  is a `turn_error` turn event, not a `turn_completed` one, so a watcher that
+  waits on it wakes. The fields are additive, so no protocol version changes.
+  Pi reports the condition in this release. Claude Code has a structured
+  failure signal too, its `StopFailure` hook's typed `error`
+  (`rate_limit`, `overloaded`, `authentication_failed`, `billing_error`,
+  `server_error`, `max_output_tokens`, `unknown`), which already becomes a
+  `turn_error`; mapping it to `agent_error` is follow-up work. See
   [Sessions](concepts/sessions.md) and the [Pi package](guides/pi-package.md).

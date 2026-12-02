@@ -17,7 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pohunek_service_config::DEFAULT_NOTIFICATION_SETTINGS;
 use protocol::{
-    AgentActivity, NotificationId, SessionId, SessionState, SessionTurnCursor, SessionTurnEventKind,
+    AgentActivity, AgentErrorClass, NotificationId, SessionId, SessionState, SessionTurnCursor,
+    SessionTurnEventKind,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -283,16 +284,34 @@ pub(crate) enum TurnEdge {
     /// A new turn opened: what earlier turns of the session left unread is
     /// over.
     Started(SessionId, TurnId, EdgeStamp),
-    /// The turn went idle and its report is due.
-    Ended(SessionId, TurnId, EdgeStamp),
+    /// The turn went idle and its report is due. The closed class is the
+    /// provider error the turn ended on, when it ended on one; the report is
+    /// then a `turn_error` instead of a `turn_completed`.
+    Ended(SessionId, TurnId, EdgeStamp, Option<AgentErrorClass>),
 }
 
 impl TurnEdge {
     /// The instant the turn change happened.
     pub(crate) fn happened_at(&self) -> std::time::Instant {
-        let (Self::Started(_, _, stamp) | Self::Ended(_, _, stamp)) = self;
+        let (Self::Started(_, _, stamp) | Self::Ended(_, _, stamp, _)) = self;
         stamp.0
     }
+}
+
+/// One activity change of a session, as the turn journal reads it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TurnActivity<'a> {
+    pub(crate) owner: TurnOwner,
+    pub(crate) previous: Option<AgentActivity>,
+    pub(crate) next: AgentActivity,
+    /// The session's metadata when the activity changed.
+    pub(crate) metadata: &'a BTreeMap<String, String>,
+    /// Whether the activity was inferred from terminal output rather than
+    /// reported by an agent.
+    pub(crate) detector_observed: bool,
+    /// Closed class of the provider error the change carries, when it carries
+    /// one; it turns the ended turn's report into a `turn_error`.
+    pub(crate) error: Option<AgentErrorClass>,
 }
 
 /// What one activity change did to the turns of a session.
@@ -300,6 +319,9 @@ impl TurnEdge {
 struct TurnChange {
     started: Option<TurnId>,
     ended: Option<TurnId>,
+    /// Closed class of the provider error the ended turn carried, when its
+    /// report named one.
+    ended_error: Option<AgentErrorClass>,
 }
 
 /// A turn as the report of its end reads it.
@@ -375,13 +397,17 @@ impl TurnProgress {
     /// that just went idle, whose end is to be reported.
     fn note_activity(
         &self,
-        owner: TurnOwner,
-        previous: Option<AgentActivity>,
-        next: AgentActivity,
-        metadata: &BTreeMap<String, String>,
+        activity: TurnActivity<'_>,
         (wall_nanos, window): (u64, Duration),
-        detector_observed: bool,
     ) -> TurnChange {
+        let TurnActivity {
+            owner,
+            previous,
+            next,
+            metadata,
+            detector_observed,
+            error,
+        } = activity;
         let now = Instant::now();
         let mut table = self.table();
         table.depart_changed(owner);
@@ -418,12 +444,14 @@ impl TurnProgress {
             return TurnChange {
                 started,
                 ended: None,
+                ended_error: None,
             };
         }
         let Some((id, record)) = table.newest_mut() else {
             return TurnChange::default();
         };
         let mut handback = None;
+        let mut ended_error = None;
         let ended = match (previous, next) {
             // A repeated `working` of the running turn changes nothing.
             (Some(AgentActivity::Working), AgentActivity::Working) => None,
@@ -441,6 +469,7 @@ impl TurnProgress {
                 record.state = TurnState::Settling {
                     deadline: now + window,
                 };
+                ended_error = error;
                 Some(id)
             }
             (Some(AgentActivity::Working), _) if record.state == TurnState::Open => {
@@ -459,6 +488,7 @@ impl TurnProgress {
         TurnChange {
             started: None,
             ended,
+            ended_error,
         }
     }
 
@@ -870,28 +900,13 @@ impl TurnEvents {
         self.journal().progress.get(session_id).map(Arc::clone)
     }
 
-    /// Applies an activity change of the session's `owner`. A turn that goes
-    /// idle is announced on the edge channel, in order with the change.
-    /// `detector_observed` marks activity inferred from terminal output rather
-    /// than reported by an agent.
-    pub(crate) fn note_activity(
-        &self,
-        session_id: &SessionId,
-        owner: TurnOwner,
-        previous: Option<AgentActivity>,
-        next: AgentActivity,
-        metadata: &BTreeMap<String, String>,
-        detector_observed: bool,
-    ) {
+    /// Applies an activity change of `session_id`. A turn that goes idle is
+    /// announced on the edge channel, in order with the change.
+    pub(crate) fn note_activity(&self, session_id: &SessionId, activity: TurnActivity<'_>) {
         let window = Duration::from_millis(self.inner.flap_window_ms.load(Ordering::Relaxed));
-        let change = self.progress(session_id).note_activity(
-            owner,
-            previous,
-            next,
-            metadata,
-            (self.wall_nanos(), window),
-            detector_observed,
-        );
+        let change = self
+            .progress(session_id)
+            .note_activity(activity, (self.wall_nanos(), window));
         if let Some(id) = change.started {
             let _ =
                 self.inner
@@ -899,10 +914,12 @@ impl TurnEvents {
                     .send(TurnEdge::Started(session_id.clone(), id, EdgeStamp::now()));
         }
         if let Some(id) = change.ended {
-            let _ =
-                self.inner
-                    .edges
-                    .send(TurnEdge::Ended(session_id.clone(), id, EdgeStamp::now()));
+            let _ = self.inner.edges.send(TurnEdge::Ended(
+                session_id.clone(),
+                id,
+                EdgeStamp::now(),
+                change.ended_error,
+            ));
         }
     }
 

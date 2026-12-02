@@ -141,6 +141,7 @@ run() {{
     f) emit_error rate_limit ;;
     o) emit_error overloaded ;;
     u) emit_error other ;;
+    p) emit_error prose ;;
     t) draw {working}; emit working; head -c 1 <&3 > /dev/null; draw {idle}; emit done ;;
     l) if [ "$mode" = reply ]; then printf '\033]7501;state=clear\033\\'; fi ;;
   esac
@@ -176,6 +177,12 @@ fn write_error_messages(scratch: &Path) {
         ("rate_limit", "Error: 429 rate_limited: retry after 30s"),
         ("overloaded", "Error: 502 upstream_error: bad gateway"),
         ("other", "Error: tool call failed"),
+        // A leading status the closed classes do not name: the `401` after
+        // `messages.` is prose, not the failure's status.
+        (
+            "prose",
+            "Error: 400 invalid_request_error: messages.401: tool_use ids are invalid",
+        ),
     ];
     let mut body = String::new();
     for (name, text) in messages {
@@ -201,7 +208,10 @@ fn assert_no_provider_text_on_the_wire(
         }
     }
     assert!(agent_state_seen >= 1, "the failed turn published an edge");
-    for leaked in ["sk-LEAK", "authentication_error", "401"] {
+    // Only the closed class may leave the daemon: the marker, the full
+    // provider line and its auth token. A bare `401` would match timestamps,
+    // ids and accumulated milliseconds by chance.
+    for leaked in ["sk-LEAK", "Error: 401", "authentication_error"] {
         assert!(
             !wire.contains(leaked),
             "{leaked:?} must never reach the wire: {wire}"
@@ -465,13 +475,31 @@ impl Fixture {
         timeout_ms: u32,
         after: Option<protocol::SessionTurnCursor>,
     ) -> SessionWaitTurnResult {
-        let params = SessionWaitTurnParams::new(
-            vec![id.clone()],
-            vec![SessionTurnEventKind::TurnCompleted],
-            after,
-            Some(timeout_ms),
-        )
-        .expect("valid turn wait");
+        self.wait_turn_kind_result(id, SessionTurnEventKind::TurnCompleted, timeout_ms, after)
+            .await
+    }
+
+    /// Waits for the next `turn_error` event of `id`, with its progress.
+    async fn wait_turn_error_result(
+        &self,
+        id: &SessionId,
+        timeout_ms: u32,
+        after: Option<protocol::SessionTurnCursor>,
+    ) -> SessionWaitTurnResult {
+        self.wait_turn_kind_result(id, SessionTurnEventKind::TurnError, timeout_ms, after)
+            .await
+    }
+
+    async fn wait_turn_kind_result(
+        &self,
+        id: &SessionId,
+        kind: SessionTurnEventKind,
+        timeout_ms: u32,
+        after: Option<protocol::SessionTurnCursor>,
+    ) -> SessionWaitTurnResult {
+        let params =
+            SessionWaitTurnParams::new(vec![id.clone()], vec![kind], after, Some(timeout_ms))
+                .expect("valid turn wait");
         self.registry
             .wait_turn(&params)
             .await
@@ -648,6 +676,10 @@ async fn a_pi_turn_shorter_than_one_sample_is_latched_working() {
 // #2656: a Pi turn that ended on a provider error is a session condition with
 // a closed reason class and its time, and it travels through list, inspect,
 // wait and the agent-state event without the provider's own text.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario walks the whole failed-turn contract end to end"
+)]
 #[tokio::test]
 async fn a_pi_turn_that_ended_on_a_provider_error_is_a_session_condition() {
     if !pohunek_test_support::process_env::in_own_process() {
@@ -689,17 +721,29 @@ async fn a_pi_turn_that_ended_on_a_provider_error_is_a_session_condition() {
         .expect("session list carries the condition");
     assert_eq!(listed_error.class, AgentErrorClass::Credential);
 
-    // A failed turn is still a turn end, and `session.wait_turn` progress
-    // carries the condition.
-    let waited = fixture
-        .wait_turn_result(&created.id, WAIT_MS, Some(cursor))
+    // A failed turn is a turn end that wakes a `turn_error` waiter instead of a
+    // `turn_completed` one, and the wait's progress carries the condition.
+    let failed_turn = fixture
+        .wait_turn_error_result(&created.id, WAIT_MS, Some(cursor))
         .await;
-    assert_eq!(waited.reason, SessionWaitTurnReason::Event);
-    let progress = waited.progress.first().expect("progress of the target");
+    assert_eq!(failed_turn.reason, SessionWaitTurnReason::Event);
+    let progress = failed_turn
+        .progress
+        .first()
+        .expect("progress of the target");
     assert_eq!(
         progress.agent_error.map(|error| error.class),
         Some(AgentErrorClass::Credential)
     );
+    let event = failed_turn
+        .event
+        .expect("the failed turn recorded a turn event");
+    assert_eq!(
+        event.kind,
+        SessionTurnEventKind::TurnError,
+        "a failed turn is not a completed one"
+    );
+    assert_eq!(event.notification_id, None, "a turn report is never stored");
 
     // No field of a list, inspect or agent-state payload may carry the
     // provider's text or its marker; only the closed class leaves the daemon.
@@ -707,12 +751,13 @@ async fn a_pi_turn_that_ended_on_a_provider_error_is_a_session_condition() {
     wire.push_str(&serde_json::to_string(&info).expect("serialize inspect"));
     assert_no_provider_text_on_the_wire(&mut events, wire);
 
-    // Each remaining class is closed: a rate limit, an overloaded upstream and
-    // everything else.
+    // Each remaining class is closed: a rate limit, an overloaded upstream,
+    // everything else, and prose whose number is not the failure's status.
     for (command_byte, class) in [
         (b'f', AgentErrorClass::RateLimit),
         (b'o', AgentErrorClass::Overloaded),
         (b'u', AgentErrorClass::Other),
+        (b'p', AgentErrorClass::Other),
     ] {
         let text = char::from(command_byte).to_string();
         fixture

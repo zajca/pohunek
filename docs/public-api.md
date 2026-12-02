@@ -2246,7 +2246,12 @@ Important fields:
   ignores it; a class a newer daemon defines reads as `unknown` on the Rust
   client. `SessionInfo::condition()` reports a live session carrying it as
   `error` instead of `running`, so a list, a board or a tray sees the failed turn
-  without reading the screen.
+  without reading the screen. Pi is the adapter that reports it in this release;
+  Claude Code has a structured failure signal too, its `StopFailure` hook
+  (`error` is `rate_limit`, `overloaded`, `authentication_failed`,
+  `billing_error`, `server_error`, `max_output_tokens` or `unknown`), which
+  already becomes a `turn_error` event; mapping it to this condition is
+  follow-up work and not part of this release.
 - `activity_epoch` / `activity_revision`: optional activity cursor, set only on
   `session.list` and `session.inspect` responses and only once activity was
   recorded: the daemon epoch scoping the revision, plus the newest recorded
@@ -2980,9 +2985,10 @@ Event sources:
   Hermes, Muse) or a held session's own runtime whose report the session's
   runtime admits, for a session this daemon holds (the worker relays its hook
   socket reports the same way); and the daemon projector's `agent_blocked` for
-  a detected blocked activity and its `turn_completed` for a session whose
-  activity goes from `working` to `idle` (a failed turn settles as idle too, so
-  it ends the turn). A hook report of kind `turn_completed`
+  a detected blocked activity, its `turn_completed` for a session whose
+  activity goes from `working` to `idle`, and its `turn_error` for such a turn
+  that ended on a provider error (the activity still settles as `idle`, and
+  the session carries `agent_error`). A hook report of kind `turn_completed`
   becomes a `turn_completed` event, one of kind `error` (Claude `StopFailure`,
   Hermes) a `turn_error` event, and an `agent_blocked` or `approval_required`
   report an event of that kind. A create from any other producer, or from a

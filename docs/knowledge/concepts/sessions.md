@@ -467,8 +467,10 @@ turn is dropped when the session is `working` as its window ends.
 
 The projector emits a `turn_completed` turn event for every session whose
 activity goes `working` to `idle`, so runtimes without managed hooks report
-turns too, and a turn that ended on a provider error settles as idle and still
-counts as finished. It reports nothing for a turn that ends `blocked`, for an
+turns too. A turn that ended on a provider error also settles as `idle`, and
+the projector reports it as a `turn_error` instead: the session carries
+`agent_error`, so a waiter of `turn_error` wakes while a waiter of
+`turn_completed` does not. It reports nothing for a turn that ends `blocked`, for an
 idle that no `working` preceded, or when the session works again inside the
 debounce
 window. A hook report of the same turn may add one more turn event for a waiting
@@ -914,10 +916,14 @@ tray sees the failed turn without reading screens. It clears on the next turn: a
 `working` edge drops it, and a completed turn after it never keeps a stale
 error. Like `blocked_kind`, the daemon derives it from the live detector and
 never stores it, so after a daemon restart the field is empty until the detector
-restates the record. Claude Code and Codex report no error state on OSC 7501,
-and their only failure surface is transcript text, so this release reports the
-condition for Pi; the shared contract accepts the same fields from a runtime
-package once it has a structured signal.
+restates the record. Pi is the adapter that reports it in this release. Claude
+Code has a structured failure signal too: its `StopFailure` hook carries a typed
+`error` (`rate_limit`, `overloaded`, `authentication_failed`, `billing_error`,
+`server_error`, `max_output_tokens`, `unknown`), which already becomes a
+`turn_error`; mapping it to this condition is follow-up work. Codex reports only
+`Stop`, so a failed turn of it is still read from its activity or its screen. The
+shared contract accepts the same fields from a runtime package once it has a
+structured signal.
 
 Human-readable `pohunek session list` shows the `STATE` column as the one
 state the client derives from `state` and `runtime.state` (`crashed` for any

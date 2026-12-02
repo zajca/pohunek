@@ -1081,9 +1081,13 @@ impl Detector {
             ProgramStatusReport::Record(record)
                 if record.app.as_deref() == Some(program_status.app()) =>
             {
+                let class = error_class_of(&record);
+                if class.is_none() || class != self.program_status.as_ref().and_then(error_class_of)
+                {
+                    self.program_status_at_ms = Some(wall_clock_ms());
+                }
                 self.program_status = Some(record);
                 self.program_status_at = Some(now);
-                self.program_status_at_ms = Some(wall_clock_ms());
                 self.disagreement_since = None;
                 self.end_staleness(now, StalenessEnd::Record);
                 true
@@ -1906,6 +1910,18 @@ fn disagrees_with_record(
     }
 }
 
+/// The closed class of the error `record` reports, when it reports one.
+fn error_class_of(record: &ProgramStatusRecord) -> Option<AgentErrorClass> {
+    (record.state == ProgramState::Error).then(|| {
+        record
+            .error_text
+            .as_ref()
+            .map_or(AgentErrorClass::Other, |text| {
+                classify_provider_error(text.as_str())
+            })
+    })
+}
+
 /// Arbitrates the screen winner with the held program-status record.
 ///
 /// A visible blocker wins over every record. Over a `blocked` record only a
@@ -1918,8 +1934,9 @@ fn disagrees_with_record(
 /// included whatever the chunk's freshness: it is a state, not an event.
 ///
 /// An `error` record yields the closed [`AgentErrorClass`] of its `msg` text
-/// and the wall-clock time the record was applied; the text itself stays in the
-/// record and never reaches the evidence.
+/// and the wall-clock time the record was first applied with that class (a
+/// restated record keeps it, so `agent_error_age` does not reset); the text
+/// itself stays in the record and never reaches the evidence.
 fn overlay_program_status(
     record: Option<&ProgramStatusRecord>,
     applied_at_ms: Option<u64>,
@@ -1932,13 +1949,8 @@ fn overlay_program_status(
         ProgramState::Blocked(kind) => Some(kind.map_or(BlockedKind::Unspecified, blocked_kind_of)),
         _ => None,
     };
-    let error = (record.state == ProgramState::Error).then(|| AgentErrorCondition {
-        class: record
-            .error_text
-            .as_ref()
-            .map_or(AgentErrorClass::Other, |text| {
-                classify_provider_error(text.as_str())
-            }),
+    let error = error_class_of(record).map(|class| AgentErrorCondition {
+        class,
         at_ms: applied_at_ms.unwrap_or_default(),
     });
     let from_record = |activity, visible_blocker| ManifestEvidenceHit {

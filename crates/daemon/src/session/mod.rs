@@ -235,7 +235,7 @@ use resume::ResumeSnapshot;
 pub(crate) use target::ActiveSupervision;
 use target::{build_launch_command, LaunchCommandPlan, PtySessionSpec, TargetResolution};
 pub use tmpdir::{session_tmp_base_problem, store_session_tmp_root};
-pub(crate) use turn_events::{TurnEdge, TurnEvents, TurnId, TurnOwner, TurnVerdict};
+pub(crate) use turn_events::{TurnActivity, TurnEdge, TurnEvents, TurnId, TurnOwner, TurnVerdict};
 
 const DEFAULT_ATTACH_TOKEN_TTL: Duration = Duration::from_secs(10);
 /// How long a disconnected attach owner keeps its ownership before it lapses.
@@ -6225,11 +6225,14 @@ impl SessionRegistry {
     ) -> Option<ActivityEvidence> {
         self.inner.turns.note_activity(
             session_id,
-            entry.turn_owner(),
-            entry.info.activity,
-            activity,
-            &entry.info.metadata,
-            false,
+            TurnActivity {
+                owner: entry.turn_owner(),
+                previous: entry.info.activity,
+                next: activity,
+                metadata: &entry.info.metadata,
+                detector_observed: false,
+                error: None,
+            },
         );
         entry.set_activity(activity, None, None);
         entry.info.state_source = StateSource::Report;

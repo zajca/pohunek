@@ -2640,7 +2640,7 @@ impl ProcessInspector for MockInspector {
 fn ended_turns(edges: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEdge>) -> Vec<TurnId> {
     std::iter::from_fn(|| edges.try_recv().ok())
         .filter_map(|edge| match edge {
-            TurnEdge::Ended(_, id, _) => Some(id),
+            TurnEdge::Ended(_, id, _, _) => Some(id),
             TurnEdge::Started(..) => None,
         })
         .collect()

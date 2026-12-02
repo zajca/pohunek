@@ -846,10 +846,13 @@ impl AttachStatusSnapshot {
                 } else {
                     None
                 };
+                // An `agent_state` event is a whole state: an absent
+                // `agent_error` means the session carries none (the next turn
+                // cleared it), so a value must not survive the event that
+                // dropped it.
                 self.agent_error = value
                     .get("agent_error")
-                    .and_then(|value| protocol::tolerant::from_value(value.clone()).ok())
-                    .or(self.agent_error.take());
+                    .and_then(|value| protocol::tolerant::from_value(value.clone()).ok());
                 if let Some(runtime) = value.get("runtime") {
                     self.runtime_id = runtime
                         .get("worker_instance_id")

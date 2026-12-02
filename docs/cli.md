@@ -572,7 +572,8 @@ A manager agent that starts sessions and follows them waits for turn events
 instead of polling. A turn event is a finished turn (`turn_completed`), an agent
 blocked on the owner (`agent_blocked`), a pending approval
 (`approval_required`), a turn that ended in an error (`turn_error`, reported by
-a provider hook), or the session entering `stopped`, `done`, or `failed`
+a provider hook or by the daemon for a session whose status record reported a
+failed turn), or the session entering `stopped`, `done`, or `failed`
 (`exited`); a session whose runtime was lost with an observed end enters
 `failed`, so it records `exited` and ends the wait. A turn end and a turn error create no notification record, while an
 `agent_blocked` or `approval_required` event also names its inbox record.
