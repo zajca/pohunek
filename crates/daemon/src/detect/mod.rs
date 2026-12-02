@@ -1082,6 +1082,14 @@ impl Detector {
                 if record.app.as_deref() == Some(program_status.app()) =>
             {
                 let class = error_class_of(&record);
+                // A restated `error` record keeps the time it was first applied
+                // with that class: the condition did not change, so nothing
+                // republishes and `agent_error_age` does not reset. A record
+                // whose class changed, and one that returns to `error` after
+                // another state (a `/login` dialog) cleared it, is a new
+                // observation of the condition and gets a new time: the session
+                // is showing the failure again from now on, and the earlier
+                // failure was already cleared when the class went away.
                 if class.is_none() || class != self.program_status.as_ref().and_then(error_class_of)
                 {
                     self.program_status_at_ms = Some(wall_clock_ms());

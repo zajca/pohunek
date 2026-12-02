@@ -6,7 +6,12 @@
   `credential`, `rate_limit`, `overloaded` and `other`, keeps the activity at the
   closest existing state (`idle`: the program is at its prompt), reports
   `agent_error` (`class` and `at_ms`), and never puts the program's own text on
-  the wire, in a log or in an error. `session.list`, `session.inspect`, the
+  the wire, in a log or in an error. The failure's HTTP status decides the class
+  first, whether it leads the line (`Error: 401 …`) or closes the provider's
+  label (`Azure OpenAI API error (401): …`, the shape Pi writes whenever a
+  provider passes a prefix); the provider's error names decide only when no
+  status is named, and a number in the message is prose. A restated record keeps
+  the time the class was first reported, so `agent_error_age` does not reset. `session.list`, `session.inspect`, the
   `agent_state` event and the `session.wait` turn progress carry the condition,
   and the client-side condition reads `error` instead of `running`, so a
   manager, a board or a tray notices without reading screens. It clears on the

@@ -18,7 +18,7 @@ use pohunek_daemon::detect::{
     ManifestError, ProgramStatusConfig, MAX_JOURNALED_UNMAPPED_TUPLES,
 };
 use pohunek_test_support::workspace_root;
-use protocol::{AgentActivity, DetectionRegionKind, StateSource};
+use protocol::{AgentActivity, AgentErrorClass, DetectionRegionKind, StateSource};
 
 /// Rows of the terminal the screens were captured on.
 const ROWS: u16 = 24;
@@ -58,6 +58,8 @@ const SETTLE_TICKS: u32 = 12;
 const CLAUDE_APP: &str = "claude-code";
 /// The `app` the Codex test manifest opts in with.
 const CODEX_APP: &str = "codex";
+/// The `app` the Pi test manifest opts in with.
+const PI_APP: &str = "pi";
 
 fn read(relative: &str) -> String {
     fs::read_to_string(workspace_root().join(relative)).unwrap_or_else(|error| {
@@ -210,6 +212,13 @@ impl Harness {
         ))
     }
 
+    fn pi() -> Self {
+        Self::new(config(
+            &opted_in_source("pi", PI_APP, true),
+            InputReadiness::ManifestIdle,
+        ))
+    }
+
     fn note(&mut self, transitions: Vec<ActivityTransition>) {
         if let Some(last) = transitions.last() {
             self.published = Some(*last);
@@ -303,6 +312,16 @@ fn record(pairs: &str) -> Vec<u8> {
 /// A raw root record of Claude.
 fn claude_record(state: &str) -> Vec<u8> {
     record(&format!("state={state}:app={CLAUDE_APP}"))
+}
+
+/// A raw root record of Pi's `state=error` with `msg`, base64 as Pi writes it.
+fn pi_error(msg: &str) -> Vec<u8> {
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
+
+    record(&format!(
+        "state=error:app={PI_APP}:msg={}",
+        BASE64_STANDARD.encode(msg)
+    ))
 }
 
 /// A screen the way the terminal receives it: an optional title, then the
@@ -659,6 +678,90 @@ fn a_restated_state_is_no_transition() {
         changes,
         "done, idle and error are one activity"
     );
+}
+
+#[test]
+fn a_restated_error_keeps_its_time_and_a_returning_one_is_a_new_edge() {
+    let mut harness = Harness::pi();
+    let failed = pi_error("Azure OpenAI API error (401): Access denied");
+    harness.feed(&failed);
+    let first = harness
+        .published
+        .expect("the failed turn published")
+        .error
+        .expect("the failure is a condition");
+    assert_eq!(
+        first.class,
+        AgentErrorClass::Credential,
+        "the label's parentheses name the status"
+    );
+    assert!(first.at_ms > 0, "the condition names its time");
+
+    // Pi restates its last record on a probe reply. The same class is the same
+    // condition: nothing republishes and the time stays the first one.
+    wait_past(first.at_ms);
+    let published = harness.transitions.len();
+    harness.feed(&failed);
+    assert_eq!(
+        harness.published.map(|transition| transition.error),
+        Some(Some(first)),
+        "the condition keeps its first time: {:?}",
+        &harness.transitions[published..]
+    );
+    assert!(
+        harness.transitions[published..]
+            .iter()
+            .all(|transition| transition.error == Some(first)),
+        "a restated error changes its condition: {:?}",
+        &harness.transitions[published..]
+    );
+
+    // A dialog such as `/login` leaves the error state; closing it returns Pi to
+    // the failed record. That is a new observation of the condition, so it
+    // publishes a new edge with its own time while the class stays the same.
+    harness.feed(&record(&format!("state=blocked:kind=auth:app={PI_APP}")));
+    assert!(
+        harness
+            .published
+            .expect("the dialog published")
+            .error
+            .is_none(),
+        "a dialog is no provider error"
+    );
+    wait_past(first.at_ms);
+    let published = harness.transitions.len();
+    harness.feed(&failed);
+    let returned = harness.transitions[published..]
+        .iter()
+        .find_map(|transition| transition.error)
+        .expect("the returning error is a new edge");
+    assert_eq!(returned.class, AgentErrorClass::Credential);
+    assert!(
+        returned.at_ms > first.at_ms,
+        "a returning error names its own time: {returned:?} after {first:?}"
+    );
+}
+
+/// Milliseconds since the Unix epoch, as the detector stamps `at_ms`.
+fn wall_clock_ms() -> u64 {
+    let nanos = ::time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    u64::try_from(nanos / 1_000_000).unwrap_or_default()
+}
+
+/// Waits for the wall clock to leave the millisecond `at_ms`.
+///
+/// The harness runs on virtual time, but the detector stamps `at_ms` from the
+/// wall clock, which resolves to a millisecond: a re-stamped time would
+/// otherwise be able to coincide with the first one and hide a reset.
+fn wait_past(at_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while wall_clock_ms() <= at_ms {
+        assert!(
+            Instant::now() < deadline,
+            "the wall clock did not leave {at_ms}"
+        );
+        std::hint::spin_loop();
+    }
 }
 
 #[test]

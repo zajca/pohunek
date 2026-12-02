@@ -24,8 +24,8 @@ const CREDENTIAL_STATUSES: [&str; 2] = ["401", "403"];
 
 /// Stable error names providers print for a rejected credential.
 ///
-/// A name decides only after the text's leading status did not (see
-/// [`classify`]); a status anywhere but the leading position is prose.
+/// A name decides only after neither status shape decided (see [`classify`]); a
+/// status anywhere else is prose.
 const CREDENTIAL_TOKENS: [&str; 9] = [
     "authentication_error",
     "authentication error",
@@ -78,19 +78,26 @@ const LEADING_PREFIX_WORDS: [&str; 7] = [
 
 /// Classifies a program-reported error text into one closed reason class.
 ///
-/// The failure's leading HTTP status wins, because that is the provider's own
-/// classification: `Error: 401 authentication_error` is a credential failure
-/// even when its prose quotes other numbers. Only when the text starts without
-/// a recognized status do the error names decide, and everything else is
-/// [`AgentErrorClass::Other`].
+/// Two shapes name the failure's HTTP status, and either wins over the error
+/// names because the status is the provider's own classification:
+///
+/// - the status leads the text, as in `Error: 401 authentication_error` or
+///   `API error 429`;
+/// - the status closes a provider's label in parentheses, as in
+///   `Azure OpenAI API error (401): …` and `Mistral API error (503): …`, the
+///   shape Pi writes whenever a provider hands it a prefix.
+///
+/// Only when no shape names a status do the error names decide, and everything
+/// else is [`AgentErrorClass::Other`].
 ///
 /// The check is case-insensitive. A numeric HTTP status is recognized only as a
 /// whole token, so a request id or a token count that contains the same digits
-/// is not mistaken for the status.
+/// is not mistaken for the status; a parenthesized number counts only when it
+/// closes the label, before the message's first `:`.
 #[must_use]
 pub(crate) fn classify(text: &str) -> AgentErrorClass {
     let lower = text.to_ascii_lowercase();
-    if let Some(class) = leading_status_class(&lower) {
+    if let Some(class) = leading_status_class(&lower).or_else(|| labelled_status_class(&lower)) {
         return class;
     }
     if contains_any(&lower, &CREDENTIAL_TOKENS) {
@@ -122,6 +129,27 @@ fn leading_status_class(lower: &str) -> Option<AgentErrorClass> {
         }
     }
     None
+}
+
+/// The class of the HTTP status that closes a provider's label, when one does.
+///
+/// Pi writes `"<prefix> (<status>): <message>"` whenever a provider passes a
+/// prefix (`OpenAI API error`, `Azure OpenAI API error`, `Cloudflare Workers AI
+/// error`, …), so the status is not the leading word there. Only the
+/// parentheses that close the label count: a parenthesized number after the
+/// message's first `:` is prose.
+fn labelled_status_class(lower: &str) -> Option<AgentErrorClass> {
+    let (label, _) = lower.split_once(':')?;
+    let status = label
+        .trim_end()
+        .strip_suffix(')')?
+        .rsplit_once('(')?
+        .1
+        .trim();
+    if status.is_empty() || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    status_class(status)
 }
 
 /// The class of one HTTP status token, when it names a class.

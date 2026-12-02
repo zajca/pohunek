@@ -142,6 +142,8 @@ run() {{
     o) emit_error overloaded ;;
     u) emit_error other ;;
     p) emit_error prose ;;
+    q) emit_error labelled_credential ;;
+    n) emit_error labelled_overloaded ;;
     t) draw {working}; emit working; head -c 1 <&3 > /dev/null; draw {idle}; emit done ;;
     l) if [ "$mode" = reply ]; then printf '\033]7501;state=clear\033\\'; fi ;;
   esac
@@ -182,6 +184,19 @@ fn write_error_messages(scratch: &Path) {
         (
             "prose",
             "Error: 400 invalid_request_error: messages.401: tool_use ids are invalid",
+        ),
+        // Pi labels a failure with the provider's prefix and the status in
+        // parentheses whenever the provider passes one, so the status is not
+        // the leading word and the body names no token: only the label's
+        // parentheses name the class.
+        (
+            "labelled_credential",
+            "Azure OpenAI API error (401): {\"error\":{\"code\":\"401\",\"message\":\
+             \"Access denied due to invalid subscription key or wrong API endpoint\"}}",
+        ),
+        (
+            "labelled_overloaded",
+            "Mistral API error (504): Gateway Timeout",
         ),
     ];
     let mut body = String::new();
@@ -752,12 +767,15 @@ async fn a_pi_turn_that_ended_on_a_provider_error_is_a_session_condition() {
     assert_no_provider_text_on_the_wire(&mut events, wire);
 
     // Each remaining class is closed: a rate limit, an overloaded upstream,
-    // everything else, and prose whose number is not the failure's status.
+    // everything else, prose whose number is not the failure's status, and the
+    // labelled shape Pi writes, whose status is not the leading word.
     for (command_byte, class) in [
         (b'f', AgentErrorClass::RateLimit),
         (b'o', AgentErrorClass::Overloaded),
         (b'u', AgentErrorClass::Other),
         (b'p', AgentErrorClass::Other),
+        (b'q', AgentErrorClass::Credential),
+        (b'n', AgentErrorClass::Overloaded),
     ] {
         let text = char::from(command_byte).to_string();
         fixture

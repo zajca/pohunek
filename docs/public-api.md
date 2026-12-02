@@ -2231,7 +2231,10 @@ Important fields:
 - `agent_error`: optional `{class, at_ms}` (additive), present from the moment a
   provider error ended the session's last turn until the next turn: the closed
   reason class of the failure and the millisecond Unix timestamp at which the
-  program reported it. The program reported it itself (Pi reports `state=error`
+  program reported it. A status record the program restates with the same class
+  keeps that first time (so the age of the condition does not reset), and a
+  class that comes back after another state cleared the condition reports its
+  own. The program reported it itself (Pi reports `state=error`
   on OSC 7501 with the error's first line); `activity` stays the closest existing
   state, `idle`, because the program is at its prompt. `class` is one of
   `credential` (a rejected, expired or missing credential: HTTP 401/403 and the
