@@ -68,14 +68,15 @@ pub(super) struct OwnershipState {
     /// restore never hands the role to a stream with neither a client nor a
     /// pending token.
     ///
-    /// The chain is non-empty only while the owner is an unredeemed token. Both
-    /// ways a stream becomes the owner as a live client clear it: redeeming
+    /// The chain is non-empty only while the owner is an unredeemed token. Every
+    /// way a stream becomes the owner as a redeemed stream clears it: redeeming
     /// while it already owns the session, and being restored by a released take
-    /// after it redeemed while displaced. Entries below a redeemed owner can
-    /// never be popped, because a pop only happens when an unredeemed token is
-    /// released. An established owner's stream ending and a lapsed grace clear
-    /// the chain too, so it holds at most one entry per `take` minted since the
-    /// owner last became a live client, never one per handover of the session.
+    /// after it redeemed while displaced, whether the stream still has a client
+    /// or has already disconnected. Entries below a redeemed owner can never be
+    /// popped, because a pop only happens when an unredeemed token is released.
+    /// An established owner's stream ending and a lapsed grace clear the chain
+    /// too, so it holds at most one entry per `take` minted since the owner last
+    /// redeemed, never one per handover of the session.
     displaced_owners: Vec<DisplacedOwner>,
     /// Registration order of the next recorded client. The promotion after a
     /// lapsed grace picks the lowest one, so "oldest" is the connection order
@@ -102,19 +103,19 @@ impl Default for OwnershipState {
 }
 
 impl OwnershipState {
-    /// Drops the displaced-owner chain below an owner that is a live client.
+    /// Drops the displaced-owner chain below an owner that is redeemed.
     ///
-    /// A redeemed stream is in `clients`, and entries below a redeemed owner
-    /// can never be popped: a pop happens only when an unredeemed token is
-    /// released, while a redeemed owner's stream ending clears the chain. Both
-    /// places where a stream becomes the owner as a live client call this, so
-    /// the chain stays bounded by the takes minted since that happened.
+    /// A redeemed owner is either still in `clients` or already disconnected
+    /// after redeeming (`owner_gone_at` is set). Entries below it can never be
+    /// popped: a pop happens only when an unredeemed token is released, while a
+    /// redeemed owner's stream ending clears the chain. Every way a stream
+    /// becomes the owner as a redeemed stream calls this, so the chain stays
+    /// bounded by the takes minted since that happened.
     fn settle_chain_below_redeemed_owner(&mut self) {
-        let owner_is_live_client = match self.owner.as_ref() {
-            Some(owner) => self.clients.contains_key(&owner.stream_id),
-            None => false,
-        };
-        if owner_is_live_client {
+        let owner_is_redeemed = self.owner.as_ref().is_some_and(|owner| {
+            self.owner_gone_at.is_some() || self.clients.contains_key(&owner.stream_id)
+        });
+        if owner_is_redeemed {
             self.displaced_owners.clear();
         }
     }
@@ -747,8 +748,9 @@ impl SessionRegistry {
                 if let Some(displaced) = state.displaced_owners.pop() {
                     state.owner = Some(displaced.owner);
                     state.owner_gone_at = displaced.gone_at;
-                    // A take can redeem while it is displaced. Restoring it as
-                    // the owner makes it a live client, so the same rule as the
+                    // A take can redeem while it is displaced, and it can also
+                    // disconnect before this pop. Either outcome means the
+                    // restored owner already redeemed, so the same rule as the
                     // redeem path drops the entries below it, which no pop can
                     // reach any more.
                     state.settle_chain_below_redeemed_owner();

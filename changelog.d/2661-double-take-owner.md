@@ -9,6 +9,6 @@ it `connected: true` even though no client held it, and every later `auto`
 attach attached as a viewer. The daemon now keeps the displaced owners as an
 ordered chain, so after the stacked takes are released the session returns to
 the connected owner that the takes displaced, with its input and geometry
-restored; the chain is cleared once that owner's own token redeems, so it
-never grows with the session's handover history.
+restored. The ownership bookkeeping no longer grows with the session's handover
+history.
 ([#2661](https://github.com/zajca/pohunek/issues/2661))
