@@ -7964,8 +7964,8 @@ async fn attach_ownership_entries_are_pruned() {
         "an attached session has an ownership entry"
     );
     registry.finish_attach(&redeemed.stream_id, None).await;
-    // The owner is still reserved at release; the next ownership read lapses
-    // it (zero grace) and prunes the now-empty entry.
+    // The owner is still reserved at release; the timer (or the next ownership
+    // read) lapses it (zero grace) and prunes the now-empty entry.
     let _ = registry.inspect(&created.id).await;
     assert!(
         !registry

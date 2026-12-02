@@ -586,8 +586,10 @@ impl SessionRegistry {
     /// Whether `stream_id` currently owns `session_id`.
     ///
     /// The owner keeps its role for `attach_owner_grace` after it disconnects,
-    /// so a brief reconnect re-attaches without a takeover fight; a lapsed
-    /// owner is cleared on read.
+    /// so a brief reconnect re-attaches without a takeover fight. A timer armed
+    /// when the owner disconnects lapses the grace and publishes the promotion
+    /// at the deadline; the read re-checks the deadline as a backstop for a
+    /// timer that has not run yet, so no read can report a stale owner.
     pub(crate) fn is_attach_owner(&self, session_id: &SessionId, stream_id: &str) -> bool {
         let now = tokio::time::Instant::now();
         let grace = self.inner.config.attach_owner_grace;
@@ -735,6 +737,7 @@ impl SessionRegistry {
     /// restore never revives a stream that cannot have a client.
     fn release_attach_claim(&self, stream_id: &str, session_id: &SessionId) {
         let mut map = self.lock_ownership();
+        let mut reservation = None;
         let empty = if let Some(state) = map.get_mut(session_id) {
             state.clients.remove(stream_id);
             if state
@@ -748,6 +751,14 @@ impl SessionRegistry {
                 if let Some(displaced) = state.displaced_owners.pop() {
                     state.owner = Some(displaced.owner);
                     state.owner_gone_at = displaced.gone_at;
+                    // A restored owner that was already gone resumes its grace
+                    // reservation, so its deadline still lapses the role even
+                    // when the earlier timer ran while the owner was displaced.
+                    if let (Some(owner), Some(gone_at)) =
+                        (state.owner.as_ref(), state.owner_gone_at)
+                    {
+                        reservation = Some((owner.stream_id.clone(), gone_at));
+                    }
                     // A take can redeem while it is displaced, and it can also
                     // disconnect before this pop. Either outcome means the
                     // restored owner already redeemed, so the same rule as the
@@ -775,6 +786,10 @@ impl SessionRegistry {
         if empty {
             map.remove(session_id);
         }
+        drop(map);
+        if let Some((stream_id, gone_at)) = reservation {
+            self.arm_owner_grace(session_id, &stream_id, gone_at);
+        }
     }
 
     /// Mark an attached stream as disconnected; its ownership lapses after
@@ -782,6 +797,7 @@ impl SessionRegistry {
     fn release_attached_owner(&self, session_id: &SessionId, stream_id: &str) {
         let now = tokio::time::Instant::now();
         let mut map = self.lock_ownership();
+        let mut reservation = None;
         let empty = if let Some(state) = map.get_mut(session_id) {
             state.clients.remove(stream_id);
             if state
@@ -793,6 +809,7 @@ impl SessionRegistry {
                 // The take that displaced an earlier owner is established once
                 // its stream ran; a later lapse promotes a connected viewer.
                 state.displaced_owners.clear();
+                reservation = Some((stream_id.to_owned(), now));
             } else if let Some(displaced) = state
                 .displaced_owners
                 .iter_mut()
@@ -805,6 +822,62 @@ impl SessionRegistry {
                 displaced.gone_at = Some(now);
             }
             state.publish_owner();
+            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            map.remove(session_id);
+        }
+        drop(map);
+        if let Some((stream_id, gone_at)) = reservation {
+            self.arm_owner_grace(session_id, &stream_id, gone_at);
+        }
+    }
+
+    /// Arms the one sleep that lapses a disconnected owner's grace.
+    ///
+    /// One task is spawned per reservation and sleeps until the deadline, then
+    /// publishes the lapse and any promotion, so the worker learns the new role
+    /// before a later query is answered. The task re-checks the owner and its
+    /// disconnect instant under the lock: a reconnect, a take or a new
+    /// reservation since it slept leaves the state untouched, and a stale timer
+    /// therefore never lapses a later owner.
+    fn arm_owner_grace(
+        &self,
+        session_id: &SessionId,
+        stream_id: &str,
+        gone_at: tokio::time::Instant,
+    ) {
+        let deadline = gone_at + self.inner.config.attach_owner_grace;
+        let registry = self.clone();
+        let session_id = session_id.clone();
+        let stream_id = stream_id.to_owned();
+        self.spawn_background("attach_owner_grace", async move {
+            tokio::time::sleep_until(deadline).await;
+            registry.lapse_owner_grace(&session_id, &stream_id, gone_at);
+        });
+    }
+
+    /// Lapses the reservation a timer was armed for, if it is still current.
+    fn lapse_owner_grace(
+        &self,
+        session_id: &SessionId,
+        stream_id: &str,
+        gone_at: tokio::time::Instant,
+    ) {
+        let now = tokio::time::Instant::now();
+        let grace = self.inner.config.attach_owner_grace;
+        let mut map = self.lock_ownership();
+        let empty = if let Some(state) = map.get_mut(session_id) {
+            let same_reservation = state
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.stream_id == stream_id)
+                && state.owner_gone_at == Some(gone_at);
+            if same_reservation {
+                expire_lapsed_owner(state, now, grace);
+            }
             state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty()
         } else {
             false
@@ -928,6 +1001,11 @@ fn prune_attach_failures(
 }
 
 /// Clear an owner whose grace period after disconnect has passed.
+///
+/// The reservation timer calls this at the deadline, so the ownership change is
+/// published then instead of whenever a later read happens to look. A read whose
+/// `now` is past the deadline calls it too, as a backstop for a timer that has
+/// not run yet.
 ///
 /// When the grace lapses while other clients are connected, the
 /// first-registered connected one that did not attach as an explicit viewer is

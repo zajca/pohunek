@@ -97,22 +97,22 @@ fn role_gate() -> String {
 /// attempt's dump rather than requiring the attempt to have received exactly
 /// one.
 fn is_complete_cpr_replies(hex: &str) -> bool {
+    cpr_reply_count(hex).is_some()
+}
+
+/// Number of complete CPR replies in a hex dump, or `None` when any byte is not
+/// part of one.
+fn cpr_reply_count(hex: &str) -> Option<usize> {
     let mut rest = hex;
     let mut replies = 0;
     while !rest.is_empty() {
-        let Some(after_esc) = rest.strip_prefix("1b5b") else {
-            return false;
-        };
-        let Some((params, tail)) = after_esc.split_once("52") else {
-            return false;
-        };
-        if cpr_params(params).is_none() {
-            return false;
-        }
+        let after_esc = rest.strip_prefix("1b5b")?;
+        let (params, tail) = after_esc.split_once("52")?;
+        cpr_params(params)?;
         replies += 1;
         rest = tail;
     }
-    replies > 0
+    (replies > 0).then_some(replies)
 }
 
 /// The `<rows>;<columns>` text of a CPR's parameter bytes, or `None` when the
@@ -230,6 +230,40 @@ fn role_config(grace: std::time::Duration) -> SessionRegistryConfig {
     }
 }
 
+/// The clock-lapse scenario's program: a gate through the owner's terminal,
+/// then a fixed wait long enough for the owner's grace to lapse before the
+/// query. The query is emitted by the program itself, so no control request can
+/// read ownership and lapse it first. The bounded read captures every reply that
+/// arrives: `min 0 time 20` returns once the input queue is drained, so a single
+/// reply ends after two seconds and two replies are both captured.
+const LAPSE_DUMP_BYTES: usize = 14;
+
+fn lapse_config(grace: std::time::Duration) -> SessionRegistryConfig {
+    let dump = format!(
+        "stty raw -echo min 0 time 20; printf 'ASKED:'; printf '\\033[6n'; \
+         printf 'DUMP:'; dd bs=1 count={LAPSE_DUMP_BYTES} 2>/dev/null | \
+         od -An -v -tx1 | tr -d ' \\n'; printf ':END\\n'"
+    );
+    SessionRegistryConfig {
+        shell_command: ShellCommand::new(
+            "/bin/sh",
+            [
+                "-c".to_owned(),
+                format!(
+                    "stty raw -echo; printf 'GATE-READY'; \
+                     dd bs=1 count=1 2>/dev/null >/dev/null; printf 'GATED'; \
+                     sleep 2; {dump}; cat"
+                ),
+            ],
+        ),
+        // The reservation window is the state the scenario pins, not an
+        // incidental bound.
+        // timing-allowed: #2635 the reservation window is the behaviour being proven
+        attach_owner_grace: grace,
+        ..SessionRegistryConfig::default()
+    }
+}
+
 /// The PTY text the session has printed so far, decoded from `session.output`.
 async fn terminal_text(framed: &mut Framed<UnixStream, LinesCodec>, id: &SessionId) -> String {
     use base64::Engine as _;
@@ -321,12 +355,15 @@ async fn inspect_ownership(
 ///
 /// `terminal_reply` is what the test's own terminal answers, written to the
 /// attach stream the way a real terminal writes into its tty; `None` means
-/// the test does not answer and only the worker can.
+/// the test does not answer and only the worker can. `attached_sentinel` ends
+/// the dump through the attach stream instead of `session.input`, so the reply
+/// and the sentinel stay ordered on the terminal's own input path.
 async fn run_role_cycle(
     control: &mut Framed<UnixStream, LinesCodec>,
     id: &SessionId,
     number: usize,
     stream: Option<(&mut UnixStream, Option<&[u8]>)>,
+    attached_sentinel: bool,
 ) -> String {
     output_until(
         control,
@@ -338,6 +375,7 @@ async fn run_role_cycle(
     let accepted = input_session(control, id, "g").await;
     assert!(accepted.accepted, "the gate byte is accepted");
     let finished = format!(":LEND{number}");
+    let mut sent_sentinel = false;
     if let Some((raw, reply)) = stream {
         // The query is forwarded to the attached client; a terminal answers
         // it by writing the reply into the same tty.
@@ -348,9 +386,17 @@ async fn run_role_cycle(
                 .expect("write the terminal reply");
             seen.extend(reply);
         }
+        if attached_sentinel {
+            raw.write_all(SENTINEL)
+                .await
+                .expect("send the sentinel through the attach stream");
+            sent_sentinel = true;
+        }
     }
-    let released = input_session(control, id, "S").await;
-    assert!(released.accepted, "the sentinel is accepted");
+    if !sent_sentinel {
+        let released = input_session(control, id, "S").await;
+        assert!(released.accepted, "the sentinel is accepted");
+    }
     output_until(control, id, &finished, "the program to finish its dump").await;
     let text = terminal_text(control, id).await;
     role_dump_of(&text, number)
@@ -440,6 +486,105 @@ async fn the_same_program_is_answered_while_detached() {
     let _ = handle.await;
 }
 
+/// The owner leaves and the connected `auto` client stays idle past the grace.
+/// The lapse must happen on the clock, so the promotion reaches the worker
+/// before the next query can be answered and only the viewer's terminal replies.
+///
+/// The first query after the deadline is the assertion, with no ownership read
+/// between the owner's close and that query: a lapse triggered by the viewer's
+/// own input would arrive after the worker already answered the query, so the
+/// program would capture both CPR replies. The program reads every reply that
+/// arrives within its bounded window, so a worker reply that follows the
+/// viewer's is captured too. Fails on the read-triggered lapse with two complete
+/// replies, or with the worker's reply instead of the viewer's.
+#[tokio::test]
+async fn a_clock_lapse_leaves_one_answerer_for_the_first_query() {
+    // timing-allowed: #2635 the reservation window is the behaviour being proven
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+    let socket = temp_socket("attach-query-owner-grace");
+    let config = lapse_config(GRACE);
+    let (shutdown, handle, _) = spawn_server_with_config(&socket, "0.0.0", config).await;
+
+    let mut control = connect(&socket).await;
+    let mut subscriber = subscribe_events(&socket).await;
+    let created = create_session(&mut control, &socket).await;
+    output_until(
+        &mut control,
+        &created.id,
+        "GATE-READY",
+        "the program to reach its gate",
+    )
+    .await;
+
+    let owner = attach_params(&created.id, protocol::AttachOwnership::Auto);
+    let owner_result: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, owner).await))
+            .expect("owner attach result");
+    assert_eq!(owner_result.is_owner, Some(true));
+    let mut owner_stream = open_attach_stream(&socket, &owner_result.stream_id).await;
+    read_until_marker(&mut owner_stream, b"GATE-READY").await;
+
+    let viewer = attach_params(&created.id, protocol::AttachOwnership::Auto);
+    let viewer_result: SessionAttachResult =
+        serde_json::from_value(ok_payload(attach_session_full(&mut control, viewer).await))
+            .expect("viewer attach result");
+    assert_eq!(viewer_result.is_owner, Some(false));
+    let mut viewer_stream = open_attach_stream(&socket, &viewer_result.stream_id).await;
+    read_until_marker(&mut viewer_stream, b"GATE-READY").await;
+
+    // Release the program through the owner's own terminal. Its fixed wait then
+    // starts, and the owner leaves without any later control request that would
+    // read (and so lapse) ownership before the program asks its query.
+    owner_stream
+        .write_all(b"g")
+        .await
+        .expect("send the gate byte to the owner");
+    read_until_marker(&mut owner_stream, b"GATED").await;
+
+    // Close the owner's connection and wait until the daemon has deregistered
+    // the stream, so the grace reservation is armed while the program waits.
+    drop(owner_stream);
+    wait_for_attach_event(
+        &mut subscriber,
+        event::ATTACH_CLOSED,
+        &owner_result.stream_id,
+    )
+    .await;
+
+    // No ownership read happens before the query: only the clock can lapse the
+    // owner and publish the viewer's promotion.
+    read_until_marker(&mut viewer_stream, b"ASKED:").await;
+    viewer_stream
+        .write_all(b"\x1b[7;9R")
+        .await
+        .expect("write the viewer's terminal reply");
+
+    output_until(
+        &mut control,
+        &created.id,
+        ":END",
+        "the program to finish its bounded dump",
+    )
+    .await;
+    let text = terminal_text(&mut control, &created.id).await;
+    let from = text.find("DUMP:").expect("dump start") + "DUMP:".len();
+    let end = text[from..].find(":END").expect("dump end");
+    let dump = text[from..from + end].trim();
+    assert_eq!(
+        cpr_reply_count(dump),
+        Some(1),
+        "exactly the viewer's terminal answers the first query after the clock lapse: {dump:?}"
+    );
+    assert_eq!(
+        dump, "1b5b373b3952",
+        "the single reply is the viewer's distinctive CPR, not the worker's: {dump:?}"
+    );
+
+    stop_session(&mut control, &created.id).await;
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
 /// A `take` during the stream demotes the owner midstream; the worker must
 /// follow the demotion through the ownership frame, so the demoted viewer's
 /// queries are answered by the worker while an owner's are left to its own
@@ -481,6 +626,7 @@ async fn a_midstream_role_flip_reaches_the_worker() {
         &created.id,
         1,
         Some((&mut owner_stream, None)),
+        false,
     )
     .await;
     assert_eq!(
@@ -517,6 +663,7 @@ async fn a_midstream_role_flip_reaches_the_worker() {
                 &created.id,
                 attempt,
                 Some((&mut owner_stream, None)),
+                false,
             )
             .await;
             if !dump.is_empty() {
