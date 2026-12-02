@@ -241,6 +241,7 @@ fn serve_session_and_track(
                                 state_source: protocol::StateSource::Process,
                                 activity: Some(protocol::AgentActivity::Idle),
                                 blocked_kind: None,
+                                agent_error: None,
                                 activity_epoch: None,
                                 activity_revision: None,
                                 subagents: Vec::new(),

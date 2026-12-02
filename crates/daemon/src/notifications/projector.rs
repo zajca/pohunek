@@ -524,8 +524,9 @@ impl ProjectorState {
     }
 
     /// Acts on a turn change of the registry: a turn that went idle derives its
-    /// `turn_completed`; a turn that opened ends what the earlier turns left
-    /// unread. Both arrive in the order the turns changed.
+    /// `turn_completed`, or a `turn_error` when it ended on a provider error; a
+    /// turn that opened ends what the earlier turns left unread. Both arrive in
+    /// the order the turns changed.
     async fn handle_turn_edge_blocking(
         &mut self,
         notifications: &NotificationService,
@@ -560,22 +561,43 @@ impl ProjectorState {
         attention: &AttentionCoordinator,
         edge: TurnEdge,
     ) {
-        let (session_id, turn) = match edge {
+        let (session_id, turn, error) = match edge {
             TurnEdge::Started(session_id, ..) => {
                 attention.resolve(turn_dedupe_key(&session_id));
                 return;
             }
-            TurnEdge::Ended(session_id, turn, _) => (session_id, turn),
+            TurnEdge::Ended(session_id, turn, _, error) => (session_id, turn, error),
         };
         let session_id = &session_id;
+        // A turn that ended on a provider error is a failed turn, not a
+        // completed one: its report wakes `session.wait_turn` waiters with
+        // `turn_error` instead of `turn_completed`. The closed class names the
+        // kind of failure, never the provider's text (a turn report is not
+        // stored, so the class reaches clients through `agent_error`).
+        let (kind, severity, title, body, metadata) = match error {
+            Some(class) => (
+                NotificationKind::Error,
+                NotificationSeverity::Error,
+                "Turn ended in error".to_owned(),
+                format!("Session {} ended a turn on a provider error.", session_id.0),
+                BTreeMap::from([("agent_error_class".to_owned(), class.as_str().to_owned())]),
+            ),
+            None => (
+                NotificationKind::TurnCompleted,
+                NotificationSeverity::Info,
+                "Turn completed".to_owned(),
+                format!("Session {} completed a turn.", session_id.0),
+                BTreeMap::new(),
+            ),
+        };
         let pending = self.prepare_derived(DerivedNotification {
             session_id: session_id.clone(),
-            kind: NotificationKind::TurnCompleted,
-            severity: NotificationSeverity::Info,
+            kind,
+            severity,
             source_event: event::AGENT_STATE,
-            title: "Turn completed".to_owned(),
-            body: format!("Session {} completed a turn.", session_id.0),
-            metadata: BTreeMap::new(),
+            title,
+            body,
+            metadata,
             agent_kind: None,
             project_id: None,
             dedupe_key: Some(turn_dedupe_key(session_id)),

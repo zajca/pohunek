@@ -711,6 +711,7 @@ fn every_captured_screen_is_classified_by_screen_evidence() {
                 activity: expected,
                 source: StateSource::Screen,
                 blocked_kind: None,
+                error: None,
             }],
             "{screen}"
         );

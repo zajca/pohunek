@@ -3,6 +3,8 @@
 export type { ActionSummary } from "./ActionSummary";
 export type { ActivityRevision } from "./ActivityRevision";
 export type { AgentActivity } from "./AgentActivity";
+export type { AgentErrorClass } from "./AgentErrorClass";
+export type { AgentErrorCondition } from "./AgentErrorCondition";
 export type { AgentOption } from "./AgentOption";
 export type { AgentOptionChoice } from "./AgentOptionChoice";
 export type { AgentOptionUnavailable } from "./AgentOptionUnavailable";

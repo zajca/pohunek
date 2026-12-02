@@ -9,7 +9,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use protocol::{
-    AgentActivity, BlockedKind, DetectionRegionPreview, ProtocolError, RuntimeRef, StateSource,
+    AgentActivity, AgentErrorClass, AgentErrorCondition, BlockedKind, DetectionRegionPreview,
+    ProtocolError, RuntimeRef, StateSource,
 };
 
 use crate::agent::host::{InputReadiness, RuntimeDefinition, RuntimeHost};
@@ -18,6 +19,7 @@ use crate::procwatch::ProcessFact;
 mod machine;
 mod manifest;
 mod osc;
+mod provider_error;
 mod usage_limit;
 
 pub use machine::{ActivityEvidence, ActivityTransition, DetectionConfig, StateMachine};
@@ -30,6 +32,7 @@ pub use osc::{
     OscEvidence, OscParser, ProgressReport, ProgressState, UnmappedProgramStatus,
     MAX_JOURNALED_UNMAPPED_TUPLES,
 };
+pub(crate) use provider_error::classify as classify_provider_error;
 pub use usage_limit::{MarkerClass, MAX_GENERIC_LIMIT_SIGHTINGS, MAX_SPECIFIC_LIMIT_SIGHTINGS};
 // The VT screen model lives in `pohunek-terminal` so the daemon and CLI share
 // one implementation instead of drifting copies.
@@ -541,6 +544,10 @@ pub struct Detector {
     /// When the held record was applied; a restated record restarts the
     /// staleness clock.
     program_status_at: Option<Instant>,
+    /// Wall-clock milliseconds of the held record's application, for the
+    /// public `agent_error.at_ms` of an `error` record. Set and cleared with
+    /// [`Self::program_status_at`].
+    program_status_at_ms: Option<u64>,
     /// When the record started disagreeing with the screen, when it does.
     disagreement_since: Option<Instant>,
     /// The active screen fallback, when the held record is stale.
@@ -612,6 +619,7 @@ impl Detector {
             last_evidence_at: None,
             program_status: None,
             program_status_at: None,
+            program_status_at_ms: None,
             disagreement_since: None,
             stale: None,
             staleness_change: None,
@@ -1073,6 +1081,23 @@ impl Detector {
             ProgramStatusReport::Record(record)
                 if record.app.as_deref() == Some(program_status.app()) =>
             {
+                let class = error_class_of(&record);
+                // A restated `error` record keeps the time it was first applied
+                // with that class: the condition did not change, so nothing
+                // republishes and `agent_error_age` does not reset. A record
+                // whose class changed, and one that returns to `error` after
+                // another state (a `/login` dialog) cleared it, is a new
+                // observation of the condition and gets a new time: the session
+                // is showing the failure again from now on, and the earlier
+                // failure was already cleared when the class went away. A dialog
+                // only the screen sees is no record, so it hides the condition
+                // while it is visible and the retained record returns with this
+                // same time; the age resets only when the program reports the
+                // record again.
+                if class.is_none() || class != self.program_status.as_ref().and_then(error_class_of)
+                {
+                    self.program_status_at_ms = Some(wall_clock_ms());
+                }
                 self.program_status = Some(record);
                 self.program_status_at = Some(now);
                 self.disagreement_since = None;
@@ -1083,6 +1108,7 @@ impl Detector {
                 let dropped = self.program_status.take().is_some();
                 if dropped {
                     self.program_status_at = None;
+                    self.program_status_at_ms = None;
                     self.disagreement_since = None;
                     self.end_staleness(now, StalenessEnd::Cleared);
                 }
@@ -1222,7 +1248,11 @@ impl Detector {
             if let Some(hit) = &screen_hit {
                 self.sight_visible_blocker(hit);
             }
-            if let Some(mut hit) = overlay_program_status(self.effective_record(), screen_hit) {
+            if let Some(mut hit) = overlay_program_status(
+                self.effective_record(),
+                self.program_status_at_ms,
+                screen_hit,
+            ) {
                 // A stale record arbitrates as absent, so a screen hit
                 // computed while the fallback lasts carries it.
                 if self.stale.is_some() {
@@ -1313,6 +1343,7 @@ impl Detector {
         }
         self.program_status = None;
         self.program_status_at = None;
+        self.program_status_at_ms = None;
         self.disagreement_since = None;
         self.usage_limit_latch = None;
         self.osc.clear_unmapped();
@@ -1340,6 +1371,7 @@ impl Detector {
         self.latest_cwd_hint = None;
         self.program_status = None;
         self.program_status_at = None;
+        self.program_status_at_ms = None;
         self.disagreement_since = None;
         self.usage_limit_latch = None;
         // No `now` is in scope here; the state machine stays, so its
@@ -1490,6 +1522,7 @@ impl Detector {
         };
         let mut hit = overlay_program_status(
             self.effective_record(),
+            self.program_status_at_ms,
             self.manifest_evidence(freshness, held, self.authority_gate().open && held),
         );
         // A stale record arbitrates as absent, so a screen hit computed while
@@ -1602,6 +1635,7 @@ impl ChunkLatch {
         };
         let hit = overlay_program_status(
             self.program_status.as_ref(),
+            None,
             manifest_hit(
                 manifest,
                 screen,
@@ -1788,6 +1822,7 @@ fn manifest_hit(
             activity: matched.activity,
             source,
             blocked_kind: None,
+            error: None,
             fallback: false,
         },
         visible_blocker: matched.visible_blocker,
@@ -1887,18 +1922,36 @@ fn disagrees_with_record(
     }
 }
 
+/// The closed class of the error `record` reports, when it reports one.
+fn error_class_of(record: &ProgramStatusRecord) -> Option<AgentErrorClass> {
+    (record.state == ProgramState::Error).then(|| {
+        record
+            .error_text
+            .as_ref()
+            .map_or(AgentErrorClass::Other, |text| {
+                classify_provider_error(text.as_str())
+            })
+    })
+}
+
 /// Arbitrates the screen winner with the held program-status record.
 ///
 /// A visible blocker wins over every record. Over a `blocked` record only a
 /// screen dialog is the reported source; a title blocker or no blocker reports
 /// the record. Otherwise a
 /// winner whose rule overrides the record stays the screen result; any other
-/// screen result yields to the record: `working` reads working, and `done`, `idle`
-/// and `error` read idle. With no record the screen winner is returned as is.
-/// The record is included whatever the chunk's freshness: it is a state, not
-/// an event.
+/// screen result yields to the record: `working` reads working, and `done`,
+/// `idle` and `error` read idle (a failed turn leaves the program at its
+/// prompt). With no record the screen winner is returned as is. The record is
+/// included whatever the chunk's freshness: it is a state, not an event.
+///
+/// An `error` record yields the closed [`AgentErrorClass`] of its `msg` text
+/// and the wall-clock time the record was first applied with that class (a
+/// restated record keeps it, so `agent_error_age` does not reset); the text
+/// itself stays in the record and never reaches the evidence.
 fn overlay_program_status(
     record: Option<&ProgramStatusRecord>,
+    applied_at_ms: Option<u64>,
     screen: Option<ManifestEvidenceHit>,
 ) -> Option<ManifestEvidenceHit> {
     let Some(record) = record else {
@@ -1908,11 +1961,16 @@ fn overlay_program_status(
         ProgramState::Blocked(kind) => Some(kind.map_or(BlockedKind::Unspecified, blocked_kind_of)),
         _ => None,
     };
+    let error = error_class_of(record).map(|class| AgentErrorCondition {
+        class,
+        at_ms: applied_at_ms.unwrap_or_default(),
+    });
     let from_record = |activity, visible_blocker| ManifestEvidenceHit {
         evidence: ActivityEvidence {
             activity,
             source: StateSource::OscProgress,
             blocked_kind,
+            error,
             fallback: false,
         },
         visible_blocker,
@@ -1946,10 +2004,23 @@ fn overlay_program_status(
             }
             Some(match state {
                 ProgramState::Working => from_record(AgentActivity::Working, false),
+                // A failed turn leaves the program at its prompt: `idle` is the
+                // closest existing activity, and the closed `agent_error`
+                // carried in the evidence states that the turn failed.
                 _ => from_record(AgentActivity::Idle, false),
             })
         }
     }
+}
+
+/// Nanoseconds in one millisecond, for the wire timestamp of an error record.
+const NANOS_PER_MILLI: i128 = 1_000_000;
+
+/// Milliseconds since the Unix epoch, the wire form of an
+/// [`AgentErrorCondition`] timestamp.
+fn wall_clock_ms() -> u64 {
+    let nanos = ::time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    u64::try_from(nanos / NANOS_PER_MILLI).unwrap_or_default()
 }
 
 /// The protocol spelling of a record's blocked kind.
@@ -2183,6 +2254,7 @@ mod tests {
             activity,
             source,
             blocked_kind: None,
+            error: None,
             fallback: false,
         }
     }

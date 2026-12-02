@@ -28,6 +28,11 @@ pub enum SessionCondition {
     Done,
     /// The session failed without losing its runtime.
     Failed,
+    /// The session is live, but the agent's last turn ended on a provider
+    /// error ([`SessionInfo::agent_error`]). It is not idle: no turn finished
+    /// successfully, and the owner usually has to fix a credential, wait out a
+    /// limit or retry.
+    AgentError,
     /// The runtime was lost: the worker or the host is gone.
     Crashed,
     /// The daemon is reconnecting to the worker.
@@ -51,6 +56,7 @@ impl SessionCondition {
             Self::Stopped => "stopped",
             Self::Done => "done",
             Self::Failed => "failed",
+            Self::AgentError => "error",
             Self::Crashed => "crashed",
             Self::Reconnecting => "reconnecting",
             Self::Conflict => "conflict",
@@ -91,7 +97,9 @@ impl SessionInfo {
     ///
     /// First match wins: an external entry keeps its state; a lost runtime is
     /// [`SessionCondition::Crashed`] whatever the state says; a terminal state
-    /// is itself; a live state with a runtime that is reconnecting, in
+    /// is itself; a live session whose last turn ended on a provider error is
+    /// [`SessionCondition::AgentError`]; a live state with a runtime that is
+    /// reconnecting, in
     /// conflict or incompatible shows that runtime state, and with a runtime
     /// state this build does not know shows [`SessionCondition::Unknown`],
     /// never `running` and never `crashed`; everything else shows the state.
@@ -109,6 +117,9 @@ impl SessionInfo {
         }
         if self.state.is_terminal() {
             return state;
+        }
+        if self.agent_error.is_some() {
+            return SessionCondition::AgentError;
         }
         match runtime.state {
             RuntimeState::Reconnecting => SessionCondition::Reconnecting,

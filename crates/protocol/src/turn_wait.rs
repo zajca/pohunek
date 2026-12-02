@@ -14,8 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::{
-    AgentActivity, NotificationId, SessionId, SessionState, MAX_SESSION_TURN_CURSOR_BYTES,
-    MAX_SESSION_WAIT_TURN_TARGETS,
+    AgentActivity, AgentErrorCondition, NotificationId, SessionId, SessionState,
+    MAX_SESSION_TURN_CURSOR_BYTES, MAX_SESSION_WAIT_TURN_TARGETS,
 };
 
 /// Reports an invalid `session.wait_turn` request.
@@ -320,6 +320,13 @@ pub struct SessionTurnProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub activity: Option<AgentActivity>,
+    /// The provider error that ended the target's last turn, from the report
+    /// until the next turn. The activity stays the closest existing state
+    /// (`idle`: the program is at its prompt); the session condition reads
+    /// `error` while this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub agent_error: Option<AgentErrorCondition>,
     /// RFC 3339 time of the last terminal output this daemon observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]

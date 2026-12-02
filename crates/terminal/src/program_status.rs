@@ -7,6 +7,8 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::fmt;
+
 use base64::engine::general_purpose::GeneralPurpose;
 use base64::engine::{DecodePaddingMode, GeneralPurposeConfig};
 use base64::{alphabet, Engine as _};
@@ -98,6 +100,29 @@ impl ProgramState {
     }
 }
 
+/// The bounded error text of an `error` record, for the adapter to classify.
+///
+/// The text is provider prose and may repeat a credential the provider echoed
+/// back, so it never reaches a log line, an error, a debug rendering or the
+/// wire: the adapter maps it to a closed reason class and drops it. It lives
+/// only as long as the held record does.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProgramErrorText(String);
+
+impl ProgramErrorText {
+    /// Returns the reported text for classification.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ProgramErrorText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProgramErrorText(...)")
+    }
+}
+
 /// A root status record: the program's own state, not one of its children's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramStatusRecord {
@@ -105,11 +130,14 @@ pub struct ProgramStatusRecord {
     pub app: Option<String>,
     /// Reported state.
     pub state: ProgramState,
+    /// The record's `msg` text, present only on an `error` record that carried
+    /// one. See [`ProgramErrorText`] for why it is not rendered anywhere.
+    pub error_text: Option<ProgramErrorText>,
 }
 
 impl ProgramStatusRecord {
     /// Renders `app=<app>:state=<state>[:kind=<kind>]`, or an empty app part
-    /// when the record names none.
+    /// when the record names none. The error text is never part of it.
     #[must_use]
     pub fn canonical(&self) -> String {
         let mut text = format!(
@@ -155,6 +183,7 @@ pub fn parse_payload(payload: &[u8]) -> Option<ProgramStatusReport> {
     let mut clear = false;
     let mut app = None;
     let mut kind = None;
+    let mut error_text = None;
     let mut child = false;
     for pair in text.split(':') {
         let Some((key, value)) = pair.split_once('=') else {
@@ -189,8 +218,10 @@ pub fn parse_payload(payload: &[u8]) -> Option<ProgramStatusReport> {
                 };
             }
             "id" => child = true,
-            "msg" => validate_text(value, MAX_MESSAGE_BYTES)?,
-            "title" => validate_text(value, MAX_TITLE_BYTES)?,
+            "msg" => error_text = Some(validate_text(value, MAX_MESSAGE_BYTES)?),
+            "title" => {
+                validate_text(value, MAX_TITLE_BYTES)?;
+            }
             _ => {}
         }
     }
@@ -207,9 +238,14 @@ pub fn parse_payload(payload: &[u8]) -> Option<ProgramStatusReport> {
         (ProgramState::Blocked(_), kind) => ProgramState::Blocked(kind),
         (state, _) => state,
     };
+    let error_text = error_text
+        .filter(|_| state == ProgramState::Error)
+        .filter(|text| !text.is_empty())
+        .map(ProgramErrorText);
     Some(ProgramStatusReport::Record(ProgramStatusRecord {
         app,
         state,
+        error_text,
     }))
 }
 
@@ -223,16 +259,19 @@ pub fn is_valid_app(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'-'))
 }
 
-/// Checks that `encoded` is base64 of UTF-8 text within `limit` bytes without
-/// control characters. The text is dropped.
-fn validate_text(encoded: &str, limit: usize) -> Option<()> {
+/// Decodes `encoded` as base64 of UTF-8 text within `limit` bytes without
+/// control characters and returns it. A text over the limit, invalid base64 or
+/// a control character discards the whole record.
+fn validate_text(encoded: &str, limit: usize) -> Option<String> {
     let decoded = TEXT_ENGINE.decode(encoded).ok()?;
     if decoded.len() > limit {
         return None;
     }
-    let text = std::str::from_utf8(&decoded).ok()?;
-    let has_control = text.chars().any(char::is_control);
-    (!has_control).then_some(())
+    let text = String::from_utf8(decoded).ok()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text)
 }
 
 /// Byte span of one probe sequence in the output stream, `end` exclusive.

@@ -730,6 +730,7 @@ mod tests {
     fn session(id: &str, state: SessionState, updated_at: String) -> SessionInfo {
         SessionInfo {
             blocked_kind: None,
+            agent_error: None,
             activity_epoch: None,
             activity_revision: None,
             spawned_by: None,

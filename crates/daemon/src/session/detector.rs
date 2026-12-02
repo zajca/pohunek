@@ -7,7 +7,8 @@ use super::{
     activity_already_recorded, broadcast, debug, event, event_payload, is_terminal, log_lag_warn,
     record_activity_evidence, timestamp_now, ActivityTransition, AgentActivity,
     DetectionPreviewRequest, Detector, DetectorConfig, DetectorConfigUpdate, DetectorInputs,
-    DetectorScope, LagWarnThrottle, RuntimeWatchIdentity, SessionId, SessionRegistry,
+    DetectorScope, LagWarnThrottle, RuntimeWatchIdentity, SessionEntry, SessionId, SessionRegistry,
+    TurnActivity,
 };
 
 /// The sending half of a session's detector output.
@@ -585,36 +586,28 @@ impl SessionRegistry {
             if !self.has_evidence_waiter(id)
                 && entry.info.activity == Some(transition.activity)
                 && entry.info.state_source == transition.source
+                && entry.info.agent_error == transition.error
                 && activity_already_recorded(
                     entry,
                     transition.activity,
                     transition.source,
                     transition.blocked_kind,
+                    transition.error,
                 )
             {
                 // A turn that gave its input evidence back opens here.
                 if transition.activity == AgentActivity::Working {
-                    self.inner.turns.note_activity(
-                        id,
-                        entry.turn_owner(),
-                        entry.info.activity,
-                        transition.activity,
-                        &entry.info.metadata,
-                        true,
-                    );
+                    self.note_turn_activity(id, entry, &transition);
                 }
                 return;
             }
 
-            self.inner.turns.note_activity(
-                id,
-                entry.turn_owner(),
-                entry.info.activity,
+            self.note_turn_activity(id, entry, &transition);
+            entry.set_activity(
                 transition.activity,
-                &entry.info.metadata,
-                true,
+                transition.blocked_kind,
+                transition.error,
             );
-            entry.set_activity(transition.activity, transition.blocked_kind);
             entry.info.state_source = transition.source;
             entry.info.updated_at = timestamp_now();
             let evidence = record_activity_evidence(
@@ -622,6 +615,7 @@ impl SessionRegistry {
                 transition.activity,
                 transition.source,
                 transition.blocked_kind,
+                transition.error,
                 fallback.clone(),
                 &activity_epoch,
             );
@@ -641,6 +635,27 @@ impl SessionRegistry {
             event_payload(evidence.event(id.clone())),
         );
         self.publish(event);
+    }
+
+    /// Hands the activity change `transition` of `entry` to the turn journal, so
+    /// a turn that went idle is reported and a failed turn carries its class.
+    fn note_turn_activity(
+        &self,
+        id: &SessionId,
+        entry: &SessionEntry,
+        transition: &ActivityTransition,
+    ) {
+        self.inner.turns.note_activity(
+            id,
+            TurnActivity {
+                owner: entry.turn_owner(),
+                previous: entry.info.activity,
+                next: transition.activity,
+                metadata: &entry.info.metadata,
+                detector_observed: true,
+                error: transition.error.map(|error| error.class),
+            },
+        );
     }
 }
 

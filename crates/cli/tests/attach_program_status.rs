@@ -182,6 +182,15 @@ impl Attached {
         .await;
     }
 
+    /// Waits until the transcript written after `from` contains `needle`.
+    async fn read_after(&self, what: &str, from: usize, needle: &[u8]) {
+        wait_until(what, || async {
+            let seen = self.snapshot();
+            find(&seen[from.min(seen.len())..], needle).map(|_| ())
+        })
+        .await;
+    }
+
     /// Types raw bytes through the attach stream.
     fn type_bytes(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).expect("type into the attach");
@@ -518,6 +527,31 @@ step '{end}'
     )
 }
 
+/// The step files the failed-turn scenario creates to advance its fake agent.
+const FAILED_TURN_STEPS: [&str; 2] = ["step-retry", "step-done"];
+
+/// The script of the fake agent that ends a turn on a provider error and then
+/// runs a successful turn: the reported error is a session condition, not a
+/// state the client keeps once the next turn starts. It outlives its last
+/// record, so the session ends only when the test stops it.
+fn failed_turn_agent_script(step_dir: &std::path::Path) -> String {
+    let [retry, done] = FAILED_TURN_STEPS.map(|step| step_dir.join(step).display().to_string());
+    format!(
+        r#"#!/bin/sh
+stty raw -echo 2>/dev/null
+emit() {{ printf '\033]7501;%s\033\\' "$1"; }}
+step() {{ while [ ! -e "$1" ]; do sleep 0.05; done; }}
+emit 'state=working:app=fake'
+emit 'state=error:app=fake'
+step '{retry}'
+emit 'state=working:app=fake'
+step '{done}'
+emit 'state=done:app=fake'
+sleep 600
+"#
+    )
+}
+
 /// Advances the record-reporting fake agent past `step`.
 fn advance(harness: &Harness, step: &str) {
     std::fs::write(harness.env.cwd().join(step), b"").expect("create the step file");
@@ -571,6 +605,57 @@ async fn record_agent_session(harness: &Harness, script_text: &str) -> String {
         .or_else(|| created["ok"]["id"].as_str())
         .expect("created session id")
         .to_owned()
+}
+
+/// A turn that ended on a provider error is forwarded as `error` once, and the
+/// successful turn after it replaces that record: the client must not keep
+/// `agent_error` after the event that cleared it, or the root record stays
+/// `error` through the retry and its completion.
+#[tokio::test]
+async fn a_failed_turn_is_forwarded_once_and_the_next_turn_replaces_it() {
+    let harness = Harness::start().await;
+    let _processes = ProcessGuard::new(harness.env.root());
+    let id = record_agent_session(&harness, &failed_turn_agent_script(harness.env.cwd())).await;
+    let runtime_id = runtime_id(&harness, &id).await;
+    let attached = Attached::start(&harness, &id);
+
+    attached
+        .read_until(
+            "the working record",
+            &record("working", runtime_id.as_deref()),
+        )
+        .await;
+    attached
+        .read_until("the failed turn", &record("error", runtime_id.as_deref()))
+        .await;
+    // Only what the client writes after the failed turn counts: the earlier
+    // `working` record must not satisfy the retry's assertion.
+    let failed_len = attached.snapshot().len();
+    advance(&harness, FAILED_TURN_STEPS[0]);
+    attached
+        .read_after(
+            "the retry's working record",
+            failed_len,
+            &record("working", runtime_id.as_deref()),
+        )
+        .await;
+    let retried_len = attached.snapshot().len();
+    advance(&harness, FAILED_TURN_STEPS[1]);
+    attached
+        .read_after(
+            "the completed turn's done record",
+            retried_len,
+            &record("done", runtime_id.as_deref()),
+        )
+        .await;
+
+    let ended = attached.detach().await;
+    assert!(
+        find(&ended, &record("clear", None)).is_some(),
+        "the detach clears the records: {}",
+        String::from_utf8_lossy(&ended)
+    );
+    harness.stop().await;
 }
 
 /// The blocked kinds the agent reports map one-to-one onto the records the

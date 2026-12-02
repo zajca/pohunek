@@ -488,6 +488,7 @@ fn assert_every_field_is_reviewed(
         state_source,
         activity,
         blocked_kind: _,
+        agent_error: _,
         activity_epoch: _,
         activity_revision: _,
         initial_input: _,

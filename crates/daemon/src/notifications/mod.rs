@@ -70,11 +70,11 @@ pub(crate) struct DeferredNotification {
 }
 
 impl DeferredNotification {
-    /// Attaches the record to the turn it reports; any kind but
-    /// `turn_completed` is returned unchanged.
+    /// Attaches the record to the turn it reports; any kind but a turn report
+    /// is returned unchanged.
     #[must_use]
     pub(crate) fn for_turn(mut self, turn: TurnId) -> Self {
-        if self.record.kind == NotificationKind::TurnCompleted {
+        if is_turn_report_kind(self.record.kind) {
             self.turn = Some(turn);
         }
         self
@@ -1045,7 +1045,7 @@ pub(crate) fn is_turn_report_kind(kind: NotificationKind) -> bool {
 /// activity can consume them before they become visible.
 pub(crate) fn is_debounced_create(kind: NotificationKind, dedupe_key: Option<&str>) -> bool {
     is_attention_kind(kind) && dedupe_key.is_some_and(is_attention_dedupe_key)
-        || kind == NotificationKind::TurnCompleted && dedupe_key.is_some_and(is_turn_dedupe_key)
+        || is_turn_report_kind(kind) && dedupe_key.is_some_and(is_turn_dedupe_key)
 }
 
 /// Whether `dedupe_key` is a session attention dedupe key (`attention:<id>`).
