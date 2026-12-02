@@ -905,6 +905,7 @@ impl SessionRegistry {
         };
         let preparing_info = SessionInfo {
             blocked_kind: None,
+            agent_error: None,
             attention_isolated_by: None,
             initial_input: None,
             activity_epoch: None,
@@ -1130,6 +1131,7 @@ impl SessionRegistry {
         let now = timestamp_now();
         let mut info = SessionInfo {
             blocked_kind: None,
+            agent_error: None,
             attention_isolated_by: None,
             initial_input: None,
             activity_epoch: None,

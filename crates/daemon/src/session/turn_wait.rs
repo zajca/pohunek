@@ -249,6 +249,7 @@ impl SessionRegistry {
             session_id: id.clone(),
             state: info.state,
             activity: info.activity,
+            agent_error: info.agent_error,
             last_output_at: last_output.and_then(rfc3339_from_nanos),
             output_advanced: last_output.is_some_and(|nanos| nanos > since_nanos),
             turn_started_at: turn_started.and_then(rfc3339_from_nanos),

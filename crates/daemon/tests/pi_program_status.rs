@@ -34,9 +34,10 @@ use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::{worker_binary, workspace_root};
 use pohunek_worker_protocol::{write_frame, DataFrame, FrameHeader, FrameKind, WriteId};
 use protocol::{
-    AgentActivity, SessionAttachParams, SessionId, SessionInfo, SessionInputParams,
-    SessionInputWait, SessionNewParams, SessionTurnEventKind, SessionWaitTurnParams,
-    SessionWaitTurnReason, StateSource, ENV_DAEMON_ID, ENV_SESSION_ID,
+    AgentActivity, AgentErrorClass, SessionAttachParams, SessionCondition, SessionId, SessionInfo,
+    SessionInputParams, SessionInputWait, SessionNewParams, SessionTurnEventKind,
+    SessionWaitTurnParams, SessionWaitTurnReason, SessionWaitTurnResult, StateSource,
+    ENV_DAEMON_ID, ENV_SESSION_ID,
 };
 
 const TEST_COLS: u16 = 100;
@@ -102,6 +103,16 @@ draw() {{
 emit() {{
   if [ "$mode" != old ]; then printf '\033]7501;state=%s:app=pi\033\\' "$1"; fi
 }}
+# A turn that starts and fails: Pi settles the run with `state=error` and the
+# first line of its error message as `msg`.
+emit_error() {{
+  draw {idle}
+  if [ "$mode" != old ]; then
+    msg=$(sed -n "s/^$1=//p" "$dir/errors")
+    printf '\033]7501;state=working:app=pi\033\\'
+    printf '\033]7501;state=error:app=pi:msg=%s\033\\' "$msg"
+  fi
+}}
 if [ "$mode" = reply ]; then
   printf '\033]7501;?\033\\'
   head -c 10 | od -An -v -tx1 | tr -d ' \n' > "$dir/reply.hex"
@@ -126,6 +137,10 @@ run() {{
     x) draw {unframed} ;;
     r) draw {idle} ;;
     w) if [ "$mode" = reply ]; then printf '\033]7501;state=working:app=pi\033\\\033]7501;state=done:app=pi\033\\'; fi ;;
+    e) emit_error credential ;;
+    f) emit_error rate_limit ;;
+    o) emit_error overloaded ;;
+    u) emit_error other ;;
     t) draw {working}; emit working; head -c 1 <&3 > /dev/null; draw {idle}; emit done ;;
     l) if [ "$mode" = reply ]; then printf '\033]7501;state=clear\033\\'; fi ;;
   esac
@@ -142,6 +157,56 @@ while :; do
 done
 "#
     )
+}
+
+/// Writes the provider messages the stand-in reports as Pi's `state=error`
+/// `msg`, one base64 value per class.
+///
+/// The credential message names a marker (`sk-LEAK`) the scenario asserts never
+/// reaches the wire: only the closed class may leave the daemon.
+fn write_error_messages(scratch: &Path) {
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
+
+    let encode = |text: &str| BASE64_STANDARD.encode(text);
+    let messages = [
+        (
+            "credential",
+            "Error: 401 authentication_error: Incorrect API key sk-LEAK",
+        ),
+        ("rate_limit", "Error: 429 rate_limited: retry after 30s"),
+        ("overloaded", "Error: 502 upstream_error: bad gateway"),
+        ("other", "Error: tool call failed"),
+    ];
+    let mut body = String::new();
+    for (name, text) in messages {
+        body.push_str(name);
+        body.push('=');
+        body.push_str(&encode(text));
+        body.push('\n');
+    }
+    std::fs::write(scratch.join("errors"), body).expect("write the stand-in error messages");
+}
+
+/// Asserts that no list, inspect or agent-state payload carries the provider's
+/// error text or its marker; only the closed class may leave the daemon.
+fn assert_no_provider_text_on_the_wire(
+    events: &mut tokio::sync::broadcast::Receiver<Arc<protocol::Event>>,
+    mut wire: String,
+) {
+    let mut agent_state_seen = 0;
+    while let Ok(event) = events.try_recv() {
+        if event.event() == protocol::event::AGENT_STATE {
+            agent_state_seen += 1;
+            wire.push_str(&serde_json::to_string(event.payload()).expect("serialize event"));
+        }
+    }
+    assert!(agent_state_seen >= 1, "the failed turn published an edge");
+    for leaked in ["sk-LEAK", "authentication_error", "401"] {
+        assert!(
+            !wire.contains(leaked),
+            "{leaked:?} must never reach the wire: {wire}"
+        );
+    }
 }
 
 /// Writes the ES4 profile `fake-shell-es4` and the files it runs in `scratch`.
@@ -207,6 +272,7 @@ impl Fixture {
         let env = TestEnv::new().expect("create the test environment");
         let scratch = env.cwd().join("scratch");
         std::fs::create_dir(&scratch).expect("create the scratch directory");
+        write_error_messages(&scratch);
         let agents = env.root().join("agents");
         std::fs::create_dir_all(&agents).expect("create the agents directory");
         let program = env.root().join("fake-agent");
@@ -387,6 +453,18 @@ impl Fixture {
         timeout_ms: u32,
         after: Option<protocol::SessionTurnCursor>,
     ) -> (SessionWaitTurnReason, protocol::SessionTurnCursor) {
+        let result = self.wait_turn_result(id, timeout_ms, after).await;
+        (result.reason, result.cursor)
+    }
+
+    /// Waits for the next `turn_completed` event of `id` and returns the whole
+    /// result, so a scenario can read the progress it carries.
+    async fn wait_turn_result(
+        &self,
+        id: &SessionId,
+        timeout_ms: u32,
+        after: Option<protocol::SessionTurnCursor>,
+    ) -> SessionWaitTurnResult {
         let params = SessionWaitTurnParams::new(
             vec![id.clone()],
             vec![SessionTurnEventKind::TurnCompleted],
@@ -394,12 +472,10 @@ impl Fixture {
             Some(timeout_ms),
         )
         .expect("valid turn wait");
-        let result = self
-            .registry
+        self.registry
             .wait_turn(&params)
             .await
-            .expect("session.wait_turn");
-        (result.reason, result.cursor)
+            .expect("session.wait_turn")
     }
 
     async fn end(self) {
@@ -561,6 +637,129 @@ async fn a_pi_turn_shorter_than_one_sample_is_latched_working() {
         .wait_turn(&created.id, NO_TURN_WAIT_MS, Some(cursor))
         .await;
     assert_eq!(reason, SessionWaitTurnReason::Timeout, "once");
+    fixture
+        .registry
+        .stop(&created.id)
+        .await
+        .expect("stop the session");
+    fixture.end().await;
+}
+
+// #2656: a Pi turn that ended on a provider error is a session condition with
+// a closed reason class and its time, and it travels through list, inspect,
+// wait and the agent-state event without the provider's own text.
+#[tokio::test]
+async fn a_pi_turn_that_ended_on_a_provider_error_is_a_session_condition() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let fixture = Fixture::new().await;
+    let created = fixture.start("fake-reply-stdin").await;
+    fixture.wait_activity(&created.id, IDLE).await;
+    let (_, cursor) = fixture.wait_turn(&created.id, 100, None).await;
+    let mut events = fixture.registry.subscribe();
+
+    // The turn starts and fails on a rejected credential in one write. Pi
+    // reports the failure itself: the activity stays the closest existing state
+    // (idle, Pi is at its prompt) and the failure is the session condition.
+    let failed = fixture
+        .input(&created.id, "e", AgentActivity::Idle)
+        .await
+        .expect("a waited input sees the failed turn");
+    assert_eq!(failed.activity, Some(AgentActivity::Idle));
+    assert_eq!(failed.activity_source, Some(StateSource::OscProgress));
+
+    let info = fixture
+        .registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect the session");
+    let condition = info.agent_error.expect("the failed turn is a condition");
+    assert_eq!(condition.class, AgentErrorClass::Credential);
+    assert!(condition.at_ms > 0, "the condition names its time");
+    assert_eq!(info.activity, Some(AgentActivity::Idle));
+    assert_eq!(info.condition(), SessionCondition::AgentError);
+    assert_eq!(info.condition().as_str(), "error", "not running/idle");
+
+    let listed = fixture.registry.list().await;
+    let listed_error = listed
+        .iter()
+        .find(|session| session.id == created.id)
+        .and_then(|session| session.agent_error)
+        .expect("session list carries the condition");
+    assert_eq!(listed_error.class, AgentErrorClass::Credential);
+
+    // A failed turn is still a turn end, and `session.wait_turn` progress
+    // carries the condition.
+    let waited = fixture
+        .wait_turn_result(&created.id, WAIT_MS, Some(cursor))
+        .await;
+    assert_eq!(waited.reason, SessionWaitTurnReason::Event);
+    let progress = waited.progress.first().expect("progress of the target");
+    assert_eq!(
+        progress.agent_error.map(|error| error.class),
+        Some(AgentErrorClass::Credential)
+    );
+
+    // No field of a list, inspect or agent-state payload may carry the
+    // provider's text or its marker; only the closed class leaves the daemon.
+    let mut wire = serde_json::to_string(&listed).expect("serialize list");
+    wire.push_str(&serde_json::to_string(&info).expect("serialize inspect"));
+    assert_no_provider_text_on_the_wire(&mut events, wire);
+
+    // Each remaining class is closed: a rate limit, an overloaded upstream and
+    // everything else.
+    for (command_byte, class) in [
+        (b'f', AgentErrorClass::RateLimit),
+        (b'o', AgentErrorClass::Overloaded),
+        (b'u', AgentErrorClass::Other),
+    ] {
+        let text = char::from(command_byte).to_string();
+        fixture
+            .input(&created.id, &text, AgentActivity::Idle)
+            .await
+            .expect("a waited input sees the failed turn");
+        let info = fixture
+            .registry
+            .inspect(&created.id)
+            .await
+            .expect("inspect the session");
+        assert_eq!(
+            info.agent_error.map(|error| error.class),
+            Some(class),
+            "the {class:?} class of {text:?}"
+        );
+    }
+
+    // The next turn clears it at its first `working` edge and the completed
+    // turn leaves no stale error behind.
+    let working = fixture
+        .input(&created.id, "t", AgentActivity::Working)
+        .await
+        .expect("a waited input opens the next turn");
+    assert_eq!(working.activity, Some(AgentActivity::Working));
+    let info = fixture
+        .registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect the session");
+    assert!(
+        info.agent_error.is_none(),
+        "the next turn clears the condition: {info:?}"
+    );
+    command(&fixture, b'd');
+    fixture.wait_activity(&created.id, IDLE).await;
+    let info = fixture
+        .registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect the session");
+    assert!(
+        info.agent_error.is_none(),
+        "a completed turn keeps no error: {info:?}"
+    );
+    assert_eq!(info.condition().as_str(), "running");
+
     fixture
         .registry
         .stop(&created.id)

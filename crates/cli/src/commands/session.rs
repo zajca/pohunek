@@ -2186,10 +2186,13 @@ fn turn_wait_reason(reason: SessionWaitTurnReason) -> &'static str {
 
 fn render_turn_progress(progress: &SessionTurnProgress) -> String {
     format!(
-        "{} {} {} output_advanced={} last_output_at={} turn_started_at={}",
+        "{} {} {} agent_error={} output_advanced={} last_output_at={} turn_started_at={}",
         progress.session_id.0,
         progress.state.as_str(),
         progress.activity.map_or("unknown", AgentActivity::as_str),
+        progress
+            .agent_error
+            .map_or(UNOBSERVED, |error| error.class.as_str()),
         progress.output_advanced,
         progress.last_output_at.as_deref().unwrap_or(UNOBSERVED),
         progress.turn_started_at.as_deref().unwrap_or(UNOBSERVED),
@@ -3216,6 +3219,10 @@ fn has_worktree_drift(info: &SessionInfo) -> bool {
         .is_some_and(|worktree_path| !info.cwd.starts_with(worktree_path))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row per inspect field keeps the listing order readable"
+)]
 fn render_inspect_human(info: &SessionInfo) -> String {
     let none = || "<none>".to_owned();
     let mut rows: Vec<(&str, String)> = vec![
@@ -3236,6 +3243,17 @@ fn render_inspect_human(info: &SessionInfo) -> String {
             "blocked_kind",
             info.blocked_kind
                 .map_or_else(none, |kind| kind.as_str().to_owned()),
+        ),
+        (
+            "agent_error",
+            info.agent_error
+                .map_or_else(none, |error| error.class.as_str().to_owned()),
+        ),
+        (
+            "agent_error_age",
+            info.agent_error.map_or_else(none, |error| {
+                format_age(now_ms().saturating_sub(error.at_ms))
+            }),
         ),
         (
             "state_source",
@@ -3796,6 +3814,7 @@ mod tests {
     fn running_session(id: &str) -> SessionInfo {
         SessionInfo {
             blocked_kind: None,
+            agent_error: None,
             activity_epoch: None,
             activity_revision: None,
             spawned_by: None,

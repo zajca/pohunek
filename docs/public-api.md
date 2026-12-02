@@ -2210,7 +2210,9 @@ Important fields:
   notification text is not progress.
 - `activity`: optional `working`, `blocked`, or `idle`. `idle` means the agent shows its
   prompt and is ready for input; a startup or confirmation dialog (folder trust,
-  login, permission) reads `blocked`. Readiness for a first input is a separate
+  login, permission) reads `blocked`. A turn that ended on a provider error keeps
+  the closest existing activity: the program is at its prompt, so `idle`, and the
+  failure is the `agent_error` condition below. Readiness for a first input is a separate
   per-runtime signal, the `[input] ready` gate of the runtime package, which
   `session.new` with `input` waits for when the input is written to the terminal
   (not passed as a prompt argument); `state = running` alone says neither.
@@ -2226,6 +2228,25 @@ Important fields:
   daemon restart the field is empty until the detector restates the record. A
   client that predates the field ignores it; a kind a newer daemon defines
   reads as `unknown` on the Rust client.
+- `agent_error`: optional `{class, at_ms}` (additive), present from the moment a
+  provider error ended the session's last turn until the next turn: the closed
+  reason class of the failure and the millisecond Unix timestamp at which the
+  program reported it. The program reported it itself (Pi reports `state=error`
+  on OSC 7501 with the error's first line); `activity` stays the closest existing
+  state, `idle`, because the program is at its prompt. `class` is one of
+  `credential` (a rejected, expired or missing credential: HTTP 401/403 and the
+  provider's auth error names), `rate_limit` (HTTP 429, a quota or usage limit),
+  `overloaded` (HTTP 502/503/504/529, an unavailable or overloaded upstream) or
+  `other`; it is a closed set, never the provider's message, a status line or key
+  material. The condition clears on the next turn: a `working` edge drops it and
+  a completed turn after it never keeps a stale error. Like `blocked_kind` the
+  daemon derives it from the live detector and never stores it, so a session
+  record on disk has no `agent_error` and after a daemon restart the field is
+  empty until the detector restates the record. A client that predates the field
+  ignores it; a class a newer daemon defines reads as `unknown` on the Rust
+  client. `SessionInfo::condition()` reports a live session carrying it as
+  `error` instead of `running`, so a list, a board or a tray sees the failed turn
+  without reading the screen.
 - `activity_epoch` / `activity_revision`: optional activity cursor, set only on
   `session.list` and `session.inspect` responses and only once activity was
   recorded: the daemon epoch scoping the revision, plus the newest recorded
@@ -2916,13 +2937,17 @@ call sends no heartbeat frames; the result is the only response line.
 | `progress` | `SessionTurnProgress[]` | One entry per target, in request order, in every result. |
 
 Each progress entry carries `state`, `activity` (omitted when unknown),
+`agent_error` (the same `{class, at_ms}` condition as `SessionInfo.agent_error`,
+present from a failed turn until the next one and omitted otherwise),
 `last_output_at` (the last terminal output this daemon observed, omitted when
 none), `output_advanced` (output arrived after the cursor was issued, or after
 the call started without a cursor), and `turn_started_at` (the last transition
 into `working` this daemon observed, omitted when none; after a resumed turn it
 can be later than the start of the turn). A timeout with
 `output_advanced: true` and `activity: "working"` reads as "still working, wait
-again"; a long-quiet `last_output_at` reads as "stuck or waiting on an empty
+again"; `agent_error` present reads as "the turn failed, action needed"; a
+long-quiet `last_output_at` reads as "stuck or waiting on an
+empty
 prompt, investigate".
 
 Reasons:
@@ -2956,7 +2981,8 @@ Event sources:
   runtime admits, for a session this daemon holds (the worker relays its hook
   socket reports the same way); and the daemon projector's `agent_blocked` for
   a detected blocked activity and its `turn_completed` for a session whose
-  activity goes from `working` to `idle`. A hook report of kind `turn_completed`
+  activity goes from `working` to `idle` (a failed turn settles as idle too, so
+  it ends the turn). A hook report of kind `turn_completed`
   becomes a `turn_completed` event, one of kind `error` (Claude `StopFailure`,
   Hermes) a `turn_error` event, and an `agent_blocked` or `approval_required`
   report an event of that kind. A create from any other producer, or from a
@@ -5001,7 +5027,7 @@ The daemon then writes these events:
 | `session_runtime_conflict` | `{session: SessionInfo}` | Runtime discovery found duplicate, mismatched, or otherwise ambiguous live identity. The daemon quarantines the conflict and does not kill a worker automatically; it re-checks a conflict whose record names a worker generation in the background, and `session.stop` and `session.remove` can end one whose recorded identity the journal proves. A `conflict` runtime on list, inspect and event responses reports `generation_recorded`: `true` when its record names the worker generation (the supervised job) that stop and remove prove, `false` otherwise; a peer that predates the field decodes without it and is treated as recorded. `SessionInfo::can_stop()` and `can_remove()` (the Rust client helpers) are true for a conflict whose runtime names its worker and worker instance and does not report `generation_recorded: false`, and false for one that does not; true means the daemon may accept the call, not that it will: a conflict the proof cannot confirm is refused with the proof's error. A conflict that reports `generation_recorded: false` is refused by `session.stop` and `session.remove` with `session_runtime_conflict`; only the consent of `session.remove_accepting_unconfirmed` removes one that names no generation. |
 | `session_runtime_discovered` | `{entry: RuntimeInventoryEntry}` | Startup reconciliation classified a discovered durable worker that is not a plainly managed runtime (orphaned, conflicting, incompatible, or identity-mismatched). Emitted once per non-managed discovery so operators can inspect quarantined runtimes. |
 | `session_native_recovered` | `{session: SessionInfo, previous_worker_instance_id?: string, worker_instance_id?: string}` | Explicit provider-native recovery created a new worker and runtime generation for the same logical session. `previous_worker_instance_id` can be absent for a one-time migrated legacy session; production worker recovery includes the new `worker_instance_id`. |
-| `agent_state` | `{session_id: SessionId, activity: AgentActivity, source: StateSource, blocked_kind?: BlockedKind, fallback?: ProgramStatusFallback, runtime?: SessionRuntimeIdentity, activity_epoch?: string, revision?: ActivityRevision}` | Agent activity changed. The daemon emits it only when the activity, its source or its `blocked_kind` changes: an idle session produces no further `agent_state` events and its `revision` stays fixed. While a `session.input` request with a `wait` is waiting on a session, the daemon also restates that session's unchanged activity as a new revision about every 800 ms, so the wait sees evidence newer than its boundary. `session.wait` and `session.output` read current state and do not trigger it. `source` may be `report` when a hook report supplied explicit active-agent state. A `session.list` or `session.inspect` snapshot taken later carries the newest emitted revision as its activity cursor, so the holder of that snapshot treats a buffered event that names the snapshot's runtime and the cursor's epoch with a revision at or below it as already included. `blocked_kind` (`permission`, `question`, `auth` or `unspecified`; additive and optional) is present on a `blocked` event whose OSC 7501 status record was reported, also when a screen dialog is the reported source; it names what the program waits for, and `unspecified` marks a record that names nothing; the notification projector maps `permission` to an `approval_required` record (`reason=permission`), `question` (an AskUserQuestion, an MCP elicitation) to `agent_blocked` with `reason=question`, `auth` to `agent_blocked` with `reason=auth`, and an event without a kind, or with the kind `unspecified`, to `agent_blocked` with `reason=blocked`. `unspecified` marks a `blocked` record that names no kind; the session snapshot carries the same kind as `SessionInfo.blocked_kind`, which is how the projector reads a session it resyncs after a lag. The record body is generic and never carries the program's own text. A client that predates the field ignores it; a kind a newer daemon defines reads as `unknown` on the Rust client. `fallback` (additive and optional) names the frozen stale-record fallback the activity was arbitrated under: `record_state`, `record_age_ms`, `rule_id` and `screen_state`, the same shape as `session.detection`'s `status.fallback`. It is present on every `agent_state` event whose activity comes from a fallback; a fallback to idle right after a record-backed `blocked` resolves the open attention record, the way an idle record proves the dialog closed. A session snapshot carries no marker, so a projector that resyncs from one after a lag does not resolve on it. A client that predates the field ignores it. Current daemons emit `runtime`, `activity_epoch`, and decimal-string `revision`, making `(activity_epoch, runtime, revision)` exact reconnect-safe evidence rather than a hint to re-read only the latest snapshot; the fields remain additive for general v2 subscribers, while input-wait success requires them through `SessionInputResult`. |
+| `agent_state` | `{session_id: SessionId, activity: AgentActivity, source: StateSource, blocked_kind?: BlockedKind, agent_error?: AgentErrorCondition, fallback?: ProgramStatusFallback, runtime?: SessionRuntimeIdentity, activity_epoch?: string, revision?: ActivityRevision}` | Agent activity changed. The daemon emits it only when the activity, its source, its `blocked_kind` or its `agent_error` changes: an idle session produces no further `agent_state` events and its `revision` stays fixed. While a `session.input` request with a `wait` is waiting on a session, the daemon also restates that session's unchanged activity as a new revision about every 800 ms, so the wait sees evidence newer than its boundary. `session.wait` and `session.output` read current state and do not trigger it. `source` may be `report` when a hook report supplied explicit active-agent state. A `session.list` or `session.inspect` snapshot taken later carries the newest emitted revision as its activity cursor, so the holder of that snapshot treats a buffered event that names the snapshot's runtime and the cursor's epoch with a revision at or below it as already included. `agent_error` (`{class, at_ms}`; additive and optional) is present on an `agent_state` event whose OSC 7501 status record reported a failed turn: it is the same closed class and timestamp as `SessionInfo.agent_error`, never the program's message, and a later `working` or completed event clears it. `blocked_kind` (`permission`, `question`, `auth` or `unspecified`; additive and optional) is present on a `blocked` event whose OSC 7501 status record was reported, also when a screen dialog is the reported source; it names what the program waits for, and `unspecified` marks a record that names nothing; the notification projector maps `permission` to an `approval_required` record (`reason=permission`), `question` (an AskUserQuestion, an MCP elicitation) to `agent_blocked` with `reason=question`, `auth` to `agent_blocked` with `reason=auth`, and an event without a kind, or with the kind `unspecified`, to `agent_blocked` with `reason=blocked`. `unspecified` marks a `blocked` record that names no kind; the session snapshot carries the same kind as `SessionInfo.blocked_kind`, which is how the projector reads a session it resyncs after a lag. The record body is generic and never carries the program's own text. A client that predates the field ignores it; a kind a newer daemon defines reads as `unknown` on the Rust client. `fallback` (additive and optional) names the frozen stale-record fallback the activity was arbitrated under: `record_state`, `record_age_ms`, `rule_id` and `screen_state`, the same shape as `session.detection`'s `status.fallback`. It is present on every `agent_state` event whose activity comes from a fallback; a fallback to idle right after a record-backed `blocked` resolves the open attention record, the way an idle record proves the dialog closed. A session snapshot carries no marker, so a projector that resyncs from one after a lag does not resolve on it. A client that predates the field ignores it. Current daemons emit `runtime`, `activity_epoch`, and decimal-string `revision`, making `(activity_epoch, runtime, revision)` exact reconnect-safe evidence rather than a hint to re-read only the latest snapshot; the fields remain additive for general v2 subscribers, while input-wait success requires them through `SessionInputResult`. |
 | `subagent_state` | `{session_id: SessionId, subagent: SubagentInfo, runtime?: SessionRuntimeIdentity}` | One provider-managed subagent changed. Current daemons emit `runtime`; clients ignore an event without a runtime identity or whose runtime id/generation does not match the session snapshot, then apply only a newer decimal-string `subagent.revision` for the same provider/id. A newer revision may move a terminal subagent back to `running`, so a terminal lifecycle is not final. `session.list` and `session.inspect` remain the reconnect seed through `SessionInfo.subagents`. |
 | `background_state` | `{session_id: SessionId, background: SessionBackground \| null, runtime?: SessionRuntimeIdentity}` | The session's background-task snapshot changed. `background: null` clears it: the runtime ended, or the reporting Claude process exited, released its session (except for `/clear`) or started or resumed one, or another agent process started a session. Current daemons emit `runtime`; clients accept the event only when its runtime id and generation match the current session snapshot, the same rule as `subagent_state`. `session.list` and `session.inspect` seed the snapshot through `SessionInfo.background` after reconnect. |
 | `attach_opened` | `{session_id: SessionId, stream_id: string}` | A pending attach token was redeemed and a raw stream opened. |

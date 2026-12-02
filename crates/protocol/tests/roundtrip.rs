@@ -105,6 +105,7 @@ fn output_result(
 fn running_shell_session(exit_code: Option<i32>) -> SessionInfo {
     SessionInfo {
         blocked_kind: None,
+        agent_error: None,
         activity_epoch: None,
         activity_revision: None,
         spawned_by: None,
@@ -1144,6 +1145,7 @@ fn session_info_orders_buffered_agent_state_against_its_activity_cursor() {
                 activity: AgentActivity::Working,
                 source: StateSource::Report,
                 blocked_kind: None,
+                agent_error: None,
                 fallback: None,
                 runtime,
                 activity_epoch: epoch.map(str::to_owned),
@@ -2398,6 +2400,7 @@ fn program_status_fallback_round_trips_on_detection_and_agent_state() {
         activity: AgentActivity::Idle,
         source: StateSource::Screen,
         blocked_kind: None,
+        agent_error: None,
         runtime: None,
         activity_epoch: None,
         revision: None,

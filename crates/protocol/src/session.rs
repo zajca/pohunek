@@ -44,6 +44,66 @@ pub enum AgentActivity {
 
 crate::tolerant_enum!(AgentActivity);
 
+/// Closed reason class of a turn that ended on a provider error.
+///
+/// The classes are deliberately few and stable: a provider's error text is
+/// never on the wire, so a manager can route on the class alone. A class a
+/// newer daemon sends decodes as [`Self::Unknown`] through the tolerant client
+/// path; the daemon never holds one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AgentErrorClass.ts"))]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum AgentErrorClass {
+    /// Authentication or authorization failed: a rejected, expired or missing
+    /// credential (HTTP 401/403 and the provider's auth error names).
+    Credential,
+    /// The provider's rate, quota or usage limit stopped the turn (HTTP 429).
+    RateLimit,
+    /// The provider was overloaded or unavailable (HTTP 502/503/504/529, an
+    /// upstream or gateway error).
+    Overloaded,
+    /// Any other failure the closed classes do not name.
+    Other,
+    /// A value a newer daemon sent that this build does not know.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(AgentErrorClass);
+
+impl AgentErrorClass {
+    /// Returns the stable wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Credential => "credential",
+            Self::RateLimit => "rate_limit",
+            Self::Overloaded => "overloaded",
+            Self::Other => "other",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// A turn that ended on a provider error, as one session condition.
+///
+/// [`Self::at_ms`] is the millisecond Unix timestamp at which the program
+/// reported the failure. The condition clears on the next successful turn; a
+/// completed turn after it never keeps a stale error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AgentErrorCondition.ts"))]
+pub struct AgentErrorCondition {
+    /// Closed reason class, never the provider's message.
+    pub class: AgentErrorClass,
+    /// Millisecond Unix timestamp of the report.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub at_ms: u64,
+}
+
 /// What a blocked agent waits for, as the agent reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -4047,6 +4107,14 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub blocked_kind: Option<BlockedKind>,
+    /// The provider error that ended the session's last turn, present from the
+    /// report until the next turn. The activity stays the closest existing
+    /// state (`idle`: the program is at its prompt), and this condition is what
+    /// says the turn failed; [`Self::condition`] reads `error` while it is set.
+    /// Derived from the live detector: stored records never carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub agent_error: Option<AgentErrorCondition>,
     /// Daemon epoch that scopes [`Self::activity_revision`]. Set only on
     /// `session.list` and `session.inspect` responses; events and stored
     /// records never carry it.
@@ -4405,6 +4473,12 @@ pub struct AgentStateEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub blocked_kind: Option<BlockedKind>,
+    /// The provider error of the activity transition, present exactly when the
+    /// program reported a failed turn. Added without a protocol bump: an older
+    /// reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub agent_error: Option<AgentErrorCondition>,
     /// Runtime that produced this activity transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -5153,6 +5227,7 @@ mod tests {
     fn session(id: &str) -> SessionInfo {
         SessionInfo {
             blocked_kind: None,
+            agent_error: None,
             activity_epoch: None,
             activity_revision: None,
             spawned_by: None,
@@ -5387,6 +5462,7 @@ mod tests {
             activity: AgentActivity::Working,
             source: StateSource::Report,
             blocked_kind: None,
+            agent_error: None,
             runtime: Some(
                 SessionRuntimeIdentity::new("runtime-1", RuntimeGeneration::new(2))
                     .expect("valid runtime identity"),

@@ -76,13 +76,22 @@ reserved, so either way of installing serves it.
   other own confirms (missing cwd, session import) are covered by screens from
   earlier releases only; a confirm no rule matches reads as Pi's record says. Pi 1.0.x prints no probe
   and is read from the screen alone.
+- Failed turns: Pi settles a turn that ended on a provider error with
+  `state=error` and the error's first line as the record's `msg`. pohunek maps
+  that line to a closed reason class (`credential`, `rate_limit`, `overloaded` or
+  `other`) and drops the text: it never reaches a log, an event or the wire. The
+  activity stays the closest existing state (`idle`: Pi is at its prompt) and the
+  failure is the session condition `agent_error` (`class` and the time of the
+  report); `session list`, `session inspect`, `session wait` and the
+  `agent_state` event carry it, the derived session state reads `error`, and it
+  clears on the next turn.
 - Blocked input: fire-and-forget `session.input` is refused with
   `session_input_blocked` while Pi reads `blocked` (`refuse_while_blocked = true`
   in the descriptor), so plain text cannot answer a dialog the operator never
   saw; answer it in an attached terminal (`pohunek attach`).
 - Known limits: a dialog drawn with `ctx.ui.custom()` has no screen rule and
   reads as Pi's record says (working during a run); the branch-summary busy
-  border reads `idle`, as Pi declares it; `error` reads as `idle`; a Pi nested
+  border reads `idle`, as Pi declares it; a Pi nested
   under a shell session is answered by the worker that lists Pi's `[process]`
   matchers, and stays screen-only below a worker that predates that list; a profile
   that sets `PI_PROGRAM_STATUS=0` also gives screen-only detection. A client's

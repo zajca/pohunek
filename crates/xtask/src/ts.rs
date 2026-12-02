@@ -526,6 +526,7 @@ fn base_fixtures(values: &FixtureValues) -> Result<Vec<NamedFixture>, XtaskError
                     activity: AgentActivity::Blocked,
                     source: StateSource::OscProgress,
                     blocked_kind: Some(BlockedKind::Permission),
+                    agent_error: None,
                     fallback: None,
                     runtime: Some(
                         SessionRuntimeIdentity::new("runtime-fixture-1", RuntimeGeneration::new(3))
@@ -735,6 +736,7 @@ where
 fn session_minimal() -> SessionInfo {
     SessionInfo {
         blocked_kind: None,
+        agent_error: None,
         activity_epoch: None,
         activity_revision: None,
         spawned_by: None,
@@ -799,6 +801,7 @@ fn session_full() -> SessionInfo {
 
     SessionInfo {
         blocked_kind: Some(BlockedKind::Permission),
+        agent_error: None,
         activity_epoch: None,
         activity_revision: None,
         id: SessionId(SESSION_FIXTURE_ID.to_owned()),

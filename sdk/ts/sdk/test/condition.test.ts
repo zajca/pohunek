@@ -43,6 +43,11 @@ const SEEDED = {
   }),
   runningIncompatible: sessionWith("s-cond-incompatible", { runtime: runtimeOf("incompatible") }),
   runningUnknownRuntime: sessionWith("s-cond-unknown-runtime", { runtime: runtimeOf("draining") }),
+  liveProviderError: sessionWith("s-cond-error", {
+    runtime: runtimeOf("live"),
+    activity: "idle",
+    agent_error: { class: "credential", at_ms: 1 },
+  }),
   stoppedLost: sessionWith("s-cond-stopped-lost", { state: "stopped", runtime: LOST }),
   doneUnknownRuntime: sessionWith("s-cond-done-unknown-runtime", { state: "done", runtime: runtimeOf("draining") }),
   lostNoNativeResume: sessionWith("s-cond-no-resume", {
@@ -128,6 +133,10 @@ describe("sessionCondition against the fixture daemon session.list", () => {
 
   test("rule 3: a failed session whose runtime is terminal stays failed", async () => {
     expect(await listedCondition("s-cond-failed-terminal")).toEqual({ condition: "failed", recovery: null });
+  });
+
+  test("a live session whose last turn ended on a provider error reads error", async () => {
+    expect(await listedCondition("s-cond-error")).toEqual({ condition: "error", recovery: null });
   });
 
   test("rule 3: a stopped session without a runtime reads as stopped", async () => {

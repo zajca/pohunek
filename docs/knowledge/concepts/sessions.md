@@ -70,7 +70,9 @@ next turn event of one or more sessions, `turn_completed`, `turn_error`, `agent_
 the call when no cursor is given), bounded by an agent-chosen `timeout_ms`
 (daemon default 5 minutes, ceiling 30 minutes, both set by `service.toml`
 `[waits]`; a longer request fails with `session_wait_limit_exceeded`). Every result carries the next `cursor` and, for
-every target, `state`, `activity`, `last_output_at`, `output_advanced` (output
+every target, `state`, `activity`, `agent_error` (the closed reason class and
+time of a turn that ended on a provider error), `last_output_at`,
+`output_advanced` (output
 since the cursor), and `turn_started_at`, so a timeout still tells "still
 working" from "stuck". Chain waits with the returned cursor; an event recorded
 between two waits is returned by the next one. `cursor_reset` means the cursor
@@ -166,7 +168,8 @@ arrives before Enter, Enter is not written and the call fails with
 `session_input_not_submitted`; the typed text may remain in the input box
 because arbitrary TUIs cannot retract it. A deadline that is not longer than the submit delay, or that or a shutdown arrives before the body is written, writes nothing (`session_input_timeout`, `daemon_shutting_down`). An `idle` target on delayed framing
 counts only after `working` evidence above the boundary, since the prompt box
-reads as idle until Enter is written; `--until working` confirms the agent
+reads as idle until Enter is written;
+`--until working` confirms the agent
 started on the input, and a success carries `submitted: true`. On a session whose manifest declares a program status source (Claude, Codex, Pi), activity from the process watcher (output such as the startup banner or the composer repainting the typed text) never counts as `working` here, nor as the `working` evidence an `idle` target requires, and `prompt_delivered` ignores it too. Zero-delay waited
 input reserves the exclusive worker write first, then captures its causal
 boundary immediately before the prepared atomic two-fragment plan starts. A
@@ -464,8 +467,10 @@ turn is dropped when the session is `working` as its window ends.
 
 The projector emits a `turn_completed` turn event for every session whose
 activity goes `working` to `idle`, so runtimes without managed hooks report
-turns too. It reports nothing for a turn that ends `blocked`, for an idle that
-no `working` preceded, or when the session works again inside the debounce
+turns too, and a turn that ended on a provider error settles as idle and still
+counts as finished. It reports nothing for a turn that ends `blocked`, for an
+idle that no `working` preceded, or when the session works again inside the
+debounce
 window. A hook report of the same turn may add one more turn event for a waiting
 `session.wait_turn`.
 
@@ -894,9 +899,30 @@ Protocol 3 connections never receive `background_state`, and their session
 objects carry no `background` key. The field and the event are current-version
 additions; see the protocol window in `docs/public-api.md`.
 
+A turn that ended on a provider error is a session condition, not a finished
+turn. A program may report it itself on OSC 7501: Pi settles a failed turn with
+`state=error` whose message is the error's first line, and pohunek maps that
+text to one of four closed reason classes — `credential` (a rejected, expired or
+missing credential), `rate_limit` (a rate, quota or usage limit), `overloaded`
+(the provider was unavailable or overloaded) or `other` — and never puts the
+program's text on the wire. The activity keeps the closest existing state,
+`idle`, because the program is at its prompt; the condition is
+`agent_error: {class, at_ms}` on `session.list`, `session.inspect`, the
+`agent_state` event and the `session.wait` turn progress, and the derived
+session condition reads `error` instead of `running`, so a manager, a board or a
+tray sees the failed turn without reading screens. It clears on the next turn: a
+`working` edge drops it, and a completed turn after it never keeps a stale
+error. Like `blocked_kind`, the daemon derives it from the live detector and
+never stores it, so after a daemon restart the field is empty until the detector
+restates the record. Claude Code and Codex report no error state on OSC 7501,
+and their only failure surface is transcript text, so this release reports the
+condition for Pi; the shared contract accepts the same fields from a runtime
+package once it has a structured signal.
+
 Human-readable `pohunek session list` shows the `STATE` column as the one
 state the client derives from `state` and `runtime.state` (`crashed` for any
-lost runtime, proven or not; the runtime state itself while a live session's
+lost runtime, proven or not; `error` for a live session whose last turn ended
+on a provider error; the runtime state itself while a live session's
 runtime is `reconnecting`, `conflict` or `incompatible`; `unknown` for a runtime
 state the client does not know). A footer line `lost <id>: <cause>; <recovery>`
 follows the table for each crashed session, and `session inspect` prints the
@@ -1268,7 +1294,9 @@ While a session is attached, the client also emits the session's live agent
 state to its own terminal as OSC 7501 program-status records (Rex and other
 terminals that implement the protocol render them, #2625): `working` →
 `state=working`, `blocked` with a reported wait → `state=blocked:kind=…`, the
-first idle → `state=idle`, an idle after a turn → `state=done`, a session that
+first idle → `state=idle`, an idle after a turn → `state=done`, a turn that
+ended on a provider error → `state=error` while the session carries
+`agent_error`, a session that
 exited or was lost for good → `state=error`, and a purposeful detach →
 `state=clear`. Every record carries `app=pohunek` and the runtime id as a
 `runtime=<worker-instance-id>` pair; provider subagents are reported as child

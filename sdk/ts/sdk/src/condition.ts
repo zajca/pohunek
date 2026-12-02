@@ -7,6 +7,7 @@ import type { RuntimeState, SessionInfo, SessionState } from "@pohunek/protocol"
  */
 export type SessionCondition =
   | SessionState
+  | "error"
   | "crashed"
   | "unknown"
   | Extract<RuntimeState, "reconnecting" | "conflict" | "incompatible">;
@@ -71,6 +72,12 @@ function conditionOf(info: SessionInfo): SessionCondition {
   }
   if (!LIVE_SESSION_STATES.has(info.state) || runtimeState === undefined) {
     return info.state;
+  }
+  // A live session whose last turn ended on a provider error is not running:
+  // the activity stays `idle` (the program is at its prompt) and the condition
+  // is the closed `agent_error`. Same rule as the Rust `SessionInfo::condition()`.
+  if (info.agent_error !== undefined) {
+    return "error";
   }
   if (runtimeState === "reconnecting" || runtimeState === "conflict" || runtimeState === "incompatible") {
     return runtimeState;

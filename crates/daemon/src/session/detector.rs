@@ -585,11 +585,13 @@ impl SessionRegistry {
             if !self.has_evidence_waiter(id)
                 && entry.info.activity == Some(transition.activity)
                 && entry.info.state_source == transition.source
+                && entry.info.agent_error == transition.error
                 && activity_already_recorded(
                     entry,
                     transition.activity,
                     transition.source,
                     transition.blocked_kind,
+                    transition.error,
                 )
             {
                 // A turn that gave its input evidence back opens here.
@@ -614,7 +616,11 @@ impl SessionRegistry {
                 &entry.info.metadata,
                 true,
             );
-            entry.set_activity(transition.activity, transition.blocked_kind);
+            entry.set_activity(
+                transition.activity,
+                transition.blocked_kind,
+                transition.error,
+            );
             entry.info.state_source = transition.source;
             entry.info.updated_at = timestamp_now();
             let evidence = record_activity_evidence(
@@ -622,6 +628,7 @@ impl SessionRegistry {
                 transition.activity,
                 transition.source,
                 transition.blocked_kind,
+                transition.error,
                 fallback.clone(),
                 &activity_epoch,
             );

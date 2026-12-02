@@ -18,11 +18,11 @@ use std::time::{Duration, Instant};
 
 use pohunek_terminal::{step, Compositor, MenuEffect, MenuEvent, MenuKey, MenuOutcome, MenuState};
 use protocol::{
-    event, method, AgentActivity, BlockedKind, Request, SessionAttachParams, SessionAttachResult,
-    SessionDetachParams, SessionDetachResult, SessionId, SessionInfo, SessionNewParams,
-    SessionNewResult, SessionRemoveResult, SessionRenameParams, SessionRenameResult,
-    SessionResizeParams, SessionState, SubagentLifecycle, SubagentRevision, TerminalDimensions,
-    ENV_DAEMON_ID, ENV_SESSION_ID, ENV_WORKER_ID,
+    event, method, AgentActivity, AgentErrorCondition, BlockedKind, Request, SessionAttachParams,
+    SessionAttachResult, SessionDetachParams, SessionDetachResult, SessionId, SessionInfo,
+    SessionNewParams, SessionNewResult, SessionRemoveResult, SessionRenameParams,
+    SessionRenameResult, SessionResizeParams, SessionState, SubagentLifecycle, SubagentRevision,
+    TerminalDimensions, ENV_DAEMON_ID, ENV_SESSION_ID, ENV_WORKER_ID,
 };
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -546,6 +546,9 @@ struct AttachStatusSnapshot {
     activity_state: Option<AgentActivity>,
     /// What a `blocked` activity waits for, when the daemon reported one.
     blocked_kind: Option<BlockedKind>,
+    /// The provider error that ended the last turn, when the daemon reported
+    /// one. The forwarded root record reads `error` while it is set.
+    agent_error: Option<AgentErrorCondition>,
     /// Runtime id (worker instance id) of the session, when known.
     runtime_id: Option<String>,
     /// Whether the session lifecycle ended (`stopped`, `done` or `failed`).
@@ -567,6 +570,7 @@ impl AttachStatusSnapshot {
             activity: "-".to_owned(),
             activity_state: None,
             blocked_kind: None,
+            agent_error: None,
             runtime_id: None,
             ended: false,
             subagents: BTreeMap::new(),
@@ -781,6 +785,9 @@ impl AttachStatusSnapshot {
         } else {
             None
         };
+        self.agent_error = value
+            .get("agent_error")
+            .and_then(|value| protocol::tolerant::from_value(value.clone()).ok());
         self.runtime_id = value
             .get("runtime")
             .and_then(|runtime| runtime.get("worker_instance_id"))
@@ -811,6 +818,7 @@ impl AttachStatusSnapshot {
         self.activity.clone_from(&before.activity);
         self.activity_state = before.activity_state;
         self.blocked_kind = before.blocked_kind;
+        self.agent_error = before.agent_error;
     }
 
     fn update_from_event_value(&mut self, value: &serde_json::Value) {
@@ -838,6 +846,10 @@ impl AttachStatusSnapshot {
                 } else {
                     None
                 };
+                self.agent_error = value
+                    .get("agent_error")
+                    .and_then(|value| protocol::tolerant::from_value(value.clone()).ok())
+                    .or(self.agent_error.take());
                 if let Some(runtime) = value.get("runtime") {
                     self.runtime_id = runtime
                         .get("worker_instance_id")

@@ -2,6 +2,7 @@
 
 import type { ActivityRevision } from "./ActivityRevision";
 import type { AgentActivity } from "./AgentActivity";
+import type { AgentErrorCondition } from "./AgentErrorCondition";
 import type { BlockedKind } from "./BlockedKind";
 import type { ProgramStatusFallback } from "./ProgramStatusFallback";
 import type { SessionId } from "./SessionId";
@@ -29,6 +30,12 @@ export type AgentStateEvent = {
    * status record was reported (`unspecified` when it names no kind).
    */
   blocked_kind?: BlockedKind;
+  /**
+   * The provider error of the activity transition, present exactly when the
+   * program reported a failed turn. Added without a protocol bump: an older
+   * reader ignores it.
+   */
+  agent_error?: AgentErrorCondition;
   /**
    * Runtime that produced this activity transition.
    */

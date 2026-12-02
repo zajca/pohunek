@@ -205,6 +205,11 @@ impl ProgramStatus {
         };
         let body = if self.phase == Phase::Ended {
             self.body("error", None)
+        } else if status.agent_error.is_some() {
+            // The provider's record reported a failed turn: the forwarded root
+            // status says so instead of reading the resting `idle` it leaves.
+            self.worked = true;
+            self.body("error", None)
         } else {
             let Some(activity) = status.activity_state else {
                 return;

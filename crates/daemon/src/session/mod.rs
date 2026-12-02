@@ -78,16 +78,16 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use pohunek_service_config::preflight::CODE_WORKER_MARKER_LEGACY;
 use pohunek_worker_protocol::LaunchProcess;
 use protocol::{
-    event, ActivityRevision, AgentActivity, AgentStateEvent, AttachEvent, BackgroundStateEvent,
-    BlockedKind, CwdSource, ErrorClass, Event, ProgramStatusFallback, ProjectRemoveResult,
-    ProtocolError, RuntimeId, RuntimeInventoryEntry, RuntimeRef, RuntimeState, SessionAttachParams,
-    SessionId, SessionInfo, SessionInputParams, SessionInputResult, SessionInputWait,
-    SessionListFilter, SessionNewParams, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveResult, SessionReportAgentParams, SessionReportAgentResult,
-    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionRuntime,
-    SessionRuntimeIdentity, SessionSetMetadataResult, SessionState, SessionStopResult,
-    SessionWarning, StateSource, SubagentInfo, SubagentLifecycle, SubagentRevision,
-    UnconfirmedProcess, WorktreeRemoveResult, ATTENTION_CHILDREN_ISOLATE,
+    event, ActivityRevision, AgentActivity, AgentErrorCondition, AgentStateEvent, AttachEvent,
+    BackgroundStateEvent, BlockedKind, CwdSource, ErrorClass, Event, ProgramStatusFallback,
+    ProjectRemoveResult, ProtocolError, RuntimeId, RuntimeInventoryEntry, RuntimeRef, RuntimeState,
+    SessionAttachParams, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
+    SessionInputWait, SessionListFilter, SessionNewParams, SessionReleaseAgentParams,
+    SessionReleaseAgentResult, SessionRemoveResult, SessionReportAgentParams,
+    SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
+    SessionRuntime, SessionRuntimeIdentity, SessionSetMetadataResult, SessionState,
+    SessionStopResult, SessionWarning, StateSource, SubagentInfo, SubagentLifecycle,
+    SubagentRevision, UnconfirmedProcess, WorktreeRemoveResult, ATTENTION_CHILDREN_ISOLATE,
     ATTENTION_CHILDREN_METADATA_KEY, PROTOCOL_VERSION,
 };
 use serde_json::Value;
@@ -1544,10 +1544,18 @@ impl SessionEntry {
         }
     }
 
-    /// Sets the published activity and, for a blocked one, what it waits for.
-    fn set_activity(&mut self, activity: AgentActivity, blocked_kind: Option<BlockedKind>) {
+    /// Sets the published activity, what a blocked one waits for and the
+    /// provider error of a failed turn (absent on every other transition, which
+    /// is what clears it).
+    fn set_activity(
+        &mut self,
+        activity: AgentActivity,
+        blocked_kind: Option<BlockedKind>,
+        error: Option<AgentErrorCondition>,
+    ) {
         self.info.activity = Some(activity);
         self.info.blocked_kind = blocked_kind.filter(|_| activity == AgentActivity::Blocked);
+        self.info.agent_error = error;
     }
 
     /// Notes that the agent the entry presents left or changed, so the turn it
@@ -1643,6 +1651,9 @@ struct ActivityEvidence {
     activity: AgentActivity,
     source: StateSource,
     blocked_kind: Option<BlockedKind>,
+    /// The provider error that ended the turn this evidence describes, when the
+    /// program reported one; it never changes the activity.
+    error: Option<AgentErrorCondition>,
     fallback: Option<ProgramStatusFallback>,
     runtime: SessionRuntimeIdentity,
     activity_epoch: String,
@@ -1657,6 +1668,7 @@ impl ActivityEvidence {
             activity: self.activity,
             source: self.source,
             blocked_kind: self.blocked_kind,
+            agent_error: self.error,
             runtime: Some(self.runtime.clone()),
             activity_epoch: Some(self.activity_epoch.clone()),
             revision: Some(self.revision),
@@ -1693,12 +1705,13 @@ fn live_runtime_identity(entry: &SessionEntry) -> Option<SessionRuntimeIdentity>
 }
 
 /// Whether the newest activity evidence of the live runtime already states
-/// `activity` from `source` with the same blocked kind.
+/// `activity` from `source` with the same blocked kind and provider error.
 fn activity_already_recorded(
     entry: &SessionEntry,
     activity: AgentActivity,
     source: StateSource,
     blocked_kind: Option<BlockedKind>,
+    error: Option<AgentErrorCondition>,
 ) -> bool {
     let Some(runtime) = live_runtime_identity(entry) else {
         return false;
@@ -1707,6 +1720,7 @@ fn activity_already_recorded(
         latest.activity == activity
             && latest.source == source
             && latest.blocked_kind == blocked_kind
+            && latest.error == error
             && latest.runtime == runtime
     })
 }
@@ -1716,6 +1730,7 @@ fn record_activity_evidence(
     activity: AgentActivity,
     source: StateSource,
     blocked_kind: Option<BlockedKind>,
+    error: Option<AgentErrorCondition>,
     fallback: Option<ProgramStatusFallback>,
     activity_epoch: &str,
 ) -> Option<ActivityEvidence> {
@@ -1728,6 +1743,7 @@ fn record_activity_evidence(
         activity,
         source,
         blocked_kind,
+        error,
         fallback,
         runtime,
         activity_epoch: activity_epoch.to_owned(),
@@ -2786,6 +2802,7 @@ impl SessionRegistry {
             transaction,
             info: SessionInfo {
                 blocked_kind: None,
+                agent_error: None,
                 attention_isolated_by: None,
                 initial_input: None,
                 ..entry.info.clone()
@@ -6214,7 +6231,7 @@ impl SessionRegistry {
             &entry.info.metadata,
             false,
         );
-        entry.set_activity(activity, None);
+        entry.set_activity(activity, None, None);
         entry.info.state_source = StateSource::Report;
         entry.hook_spoke = Some(HookSpoke {
             generation: entry
@@ -6227,6 +6244,7 @@ impl SessionRegistry {
             entry,
             activity,
             StateSource::Report,
+            None,
             None,
             None,
             activity_epoch,
@@ -9626,6 +9644,7 @@ fn external_session_info(
     let association = association.unwrap_or_default();
     SessionInfo {
         blocked_kind: None,
+        agent_error: None,
         activity_epoch: None,
         activity_revision: None,
         initial_input: None,
@@ -9870,6 +9889,7 @@ fn create_intent_record(
     let created_at = timestamp_now();
     let info = SessionInfo {
         blocked_kind: None,
+        agent_error: None,
         attention_isolated_by: None,
         initial_input: None,
         activity_epoch: None,

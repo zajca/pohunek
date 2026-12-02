@@ -2,6 +2,7 @@
 
 import type { ActivityRevision } from "./ActivityRevision";
 import type { AgentActivity } from "./AgentActivity";
+import type { AgentErrorCondition } from "./AgentErrorCondition";
 import type { BlockedKind } from "./BlockedKind";
 import type { CwdSource } from "./CwdSource";
 import type { RuntimeRef } from "./RuntimeRef";
@@ -140,6 +141,14 @@ export type SessionInfo = {
    * from the live detector: stored records never carry it.
    */
   blocked_kind?: BlockedKind;
+  /**
+   * The provider error that ended the session's last turn, present from the
+   * report until the next turn. The activity stays the closest existing
+   * state (`idle`: the program is at its prompt), and this condition is what
+   * says the turn failed; [`Self::condition`] reads `error` while it is set.
+   * Derived from the live detector: stored records never carry it.
+   */
+  agent_error?: AgentErrorCondition;
   /**
    * Daemon epoch that scopes [`Self::activity_revision`]. Set only on
    * `session.list` and `session.inspect` responses; events and stored

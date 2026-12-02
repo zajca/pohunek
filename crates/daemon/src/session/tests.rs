@@ -2045,6 +2045,7 @@ fn transition(activity: AgentActivity) -> ActivityTransition {
         activity,
         source: protocol::StateSource::Process,
         blocked_kind: None,
+        error: None,
         fallback: false,
     }
 }
@@ -3535,6 +3536,7 @@ async fn working_seen_from_another_source_keeps_the_running_turn() {
                 activity: AgentActivity::Working,
                 source: protocol::StateSource::Screen,
                 blocked_kind: None,
+                error: None,
                 fallback: false,
             },
         )
@@ -3546,6 +3548,7 @@ async fn working_seen_from_another_source_keeps_the_running_turn() {
                 activity: AgentActivity::Idle,
                 source: protocol::StateSource::Screen,
                 blocked_kind: None,
+                error: None,
                 fallback: false,
             },
         )
@@ -8909,6 +8912,7 @@ async fn a_transition_computed_before_the_agent_left_is_dropped() {
         activity: AgentActivity::Working,
         source: protocol::StateSource::OscProgress,
         blocked_kind: None,
+        error: None,
         fallback: false,
     };
     observe_codex(&registry, &inspector, &created, None).await;
@@ -26560,6 +26564,7 @@ async fn a_blocked_sessions_stored_record_has_no_blocked_kind() {
     entry.set_activity(
         AgentActivity::Blocked,
         Some(protocol::BlockedKind::Permission),
+        None,
     );
     entry.info.state_source = protocol::StateSource::OscProgress;
     drop(sessions);
@@ -26594,6 +26599,7 @@ fn blocked_on_permission() -> ActivityTransition {
         activity: AgentActivity::Blocked,
         source: protocol::StateSource::OscProgress,
         blocked_kind: Some(protocol::BlockedKind::Permission),
+        error: None,
         fallback: false,
     }
 }

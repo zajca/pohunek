@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use protocol::{AgentActivity, BlockedKind, StateSource};
+use protocol::{AgentActivity, AgentErrorCondition, BlockedKind, StateSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivityEvidence {
@@ -9,6 +9,11 @@ pub struct ActivityEvidence {
     /// What a blocked agent waits for, when its status record says so
     /// (`Unspecified` for a record that names no kind).
     pub blocked_kind: Option<BlockedKind>,
+    /// The provider error that ended the turn this evidence describes, when the
+    /// program reported one. It never changes the activity: a failed turn
+    /// leaves the program at its prompt, and the condition is what says the turn
+    /// failed.
+    pub error: Option<AgentErrorCondition>,
     /// Whether the activity was arbitrated under a stale-record fallback.
     pub fallback: bool,
 }
@@ -20,6 +25,9 @@ pub struct ActivityTransition {
     /// What a blocked agent waits for, when its status record says so
     /// (`Unspecified` for a record that names no kind).
     pub blocked_kind: Option<BlockedKind>,
+    /// The provider error that ended the turn this transition describes, when
+    /// the program reported one. It never changes the activity.
+    pub error: Option<AgentErrorCondition>,
     /// Whether the activity was arbitrated under a stale-record fallback.
     pub fallback: bool,
 }
@@ -143,6 +151,7 @@ impl StateMachine {
                 activity: AgentActivity::Working,
                 source: StateSource::Process,
                 blocked_kind: None,
+                error: None,
                 fallback: false,
             },
         )
@@ -342,6 +351,7 @@ impl From<ActivityEvidence> for ActivityTransition {
             activity: evidence.activity,
             source: evidence.source,
             blocked_kind: evidence.blocked_kind,
+            error: evidence.error,
             fallback: evidence.fallback,
         }
     }
@@ -402,6 +412,7 @@ mod tests {
             activity,
             source,
             blocked_kind: None,
+            error: None,
             fallback: false,
         }
     }
@@ -411,6 +422,7 @@ mod tests {
             activity,
             source,
             blocked_kind: None,
+            error: None,
             fallback: false,
         }
     }
