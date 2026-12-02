@@ -77,6 +77,27 @@ impl Package {
         Self::from_entries(&files(document))
     }
 
+    /// A Pi-shaped package that names the launch hook and requires its
+    /// feature, so a 1.4.0-style version without an integration can be compared
+    /// with it in selection scenarios.
+    pub(super) fn pi_launch_hook(version: &str) -> Self {
+        let mut document = pi_shaped_document(Path::new(INERT_PROGRAM), PI_SHAPED_NO_CHECK)
+            .replace("version = \"1.0.0\"", &format!("version = \"{version}\""))
+            .replace(
+                "runtime_api = 1",
+                "runtime_api = 1\nrequires = [\"integration-pi-launch-hook-v1\"]",
+            )
+            .replace(
+                "detect_manifest = \"any\"",
+                "detect_manifest = \"detect.toml\"",
+            );
+        let _ = write!(
+            document,
+            "\n[integration]\nhandler = \"pi-launch-hook-v1\"\nhook_schema = \"identity-prompt-v1\"\n"
+        );
+        Self::with_descriptor(&document)
+    }
+
     /// Like [`Self::build`], shipping `manifest` as its detection manifest.
     pub(super) fn build_with_detect(
         package: &str,

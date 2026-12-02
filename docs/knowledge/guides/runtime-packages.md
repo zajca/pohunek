@@ -296,7 +296,10 @@ daemon's base environment, else the default below that environment's `HOME`) and
 never expands a `~`. A runtime that names a daemon-run integration handler
 needs the table, or `integration install` answers `agent_config_home_undeclared`
 for it. A runtime without an integration (Pi) may omit it; Pi keeps declaring
-its conversation root under `[native_reference.existence]`.
+its conversation root under `[native_reference.existence]`. A launch handler
+that never reads the home makes the table informational: a missing or
+symlinked home is not a setup gap, and a `~` path for the variable does not
+refuse the launch.
 
 A runtime whose variable holds a parent of its home declares `subdir`
 (`requires = ["config-home-subdir-v1"]`): with `env = "XDG_CONFIG_HOME"`,
@@ -1649,11 +1652,14 @@ integration differs cannot become the selected one while something still
 references the old version. The integration of a version is the pair of its
 `[integration]` handler id and hook schema id, or none; versions of one package
 are compatible only when the pairs are equal (adding or dropping an integration
-is a difference too), with one exception: `claude-hook-v1` and
+is a difference too), with two exceptions: `claude-hook-v1` and
 `claude-launch-hook-v1` with the same hook schema are compatible, because a
 launch of the launch delivery injects nothing while the install delivery's hooks
-are registered, so a session of either version reports exactly once. A retained
-version whose descriptor or root cannot be read counts as incompatible.
+are registered, so a session of either version reports exactly once; and a
+handler that injects its hooks at launch is compatible with a version that
+declares no integration, because that older version installed nothing and the
+launch hook writes only session-private input. A retained version whose
+descriptor or root cannot be read counts as incompatible.
 
 - A version is *held back* while a live, lost or resumable session or a host
   profile pin (the references that block `uninstall`) uses another version of

@@ -1561,6 +1561,54 @@ fn the_reserved_runtimes_declare_their_config_homes() {
     assert_eq!(declared("shell"), None);
 }
 
+#[test]
+fn the_pi_launch_handler_needs_its_runtime_feature() {
+    let base = super::fixture::pi_shaped_document(
+        std::path::Path::new("/usr/bin/pi"),
+        super::fixture::PI_SHAPED_NO_CHECK,
+    );
+    let integration =
+        "\n[integration]\nhandler = \"pi-launch-hook-v1\"\nhook_schema = \"identity-prompt-v1\"\n";
+    let ungated = format!("{base}{integration}");
+    assert_eq!(
+        parse(&ungated).expect_err("the handler is gated"),
+        DefinitionError::FeatureNotRequired {
+            key: "integration.handler",
+            feature: "integration-pi-launch-hook-v1",
+        }
+    );
+    let gated = ungated.replace(
+        "runtime_api = 1",
+        "runtime_api = 1\nrequires = [\"integration-pi-launch-hook-v1\"]",
+    );
+    parse(&gated).expect("the feature admits the handler");
+}
+
+#[test]
+fn only_a_handler_that_acts_on_the_home_needs_a_config_home() {
+    let pi_host = super::fixture::pi_shaped_integration_host_with_homes(
+        std::path::Path::new("/usr/bin/pi"),
+        "pi-launch-hook-v1",
+        "identity-prompt-v1",
+        "\"integration-pi-launch-hook-v1\"",
+        &[("pi", "")],
+    );
+    let pi_registry = pi_host.registry();
+    let pi = pi_registry
+        .definitions()
+        .find(|definition| definition.runtime_id().as_str() == "pi")
+        .expect("the Pi fixture definition");
+    let claude_host = super::fixture::official_host();
+    let claude_registry = claude_host.registry();
+    let claude = claude_registry
+        .definitions()
+        .find(|definition| definition.runtime_id().as_str() == "claude")
+        .expect("the Claude fixture definition");
+
+    assert!(!crate::integration::handler_uses_config_home(pi));
+    assert!(crate::integration::handler_uses_config_home(claude));
+}
+
 /// A package descriptor's `[input] startup_grace_ms` is a whole positive
 /// number of milliseconds no longer than the host accepts for its own grace;
 /// anything else refuses the descriptor.

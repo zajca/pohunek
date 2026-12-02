@@ -181,6 +181,17 @@ pub trait DaemonHandler: Send + Sync + Debug {
         false
     }
 
+    /// Whether this handler acts on the runtime's config home.
+    ///
+    /// A handler that installs or inspects assets there needs the home to
+    /// exist and to be a real directory. A launch handler that only writes a
+    /// session-private file does not, so its runtime may declare a config home
+    /// that is missing or is reached through a `~` path without turning that
+    /// into a setup gap or a launch refusal.
+    fn uses_config_home(&self) -> bool {
+        true
+    }
+
     /// The built-in runtime of an earlier release that used this handler and
     /// that this build does not compile in, if any.
     fn retired_builtin(&self) -> Option<&'static RetiredBuiltin> {

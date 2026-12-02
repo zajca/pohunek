@@ -9,11 +9,15 @@
 //!
 //! The integration of a package is the pair of its handler id and hook schema
 //! id, or none. Two packages are compatible when their integrations are equal,
-//! or when they share the hook schema and their handlers coexist
+//! when they share the hook schema and their handlers coexist
 //! ([`crate::integration::handlers_coexist`]: the Claude install and launch
-//! deliveries, which never fire both). Any other difference (including a
-//! missing integration on one side) is incompatible. A retained version whose
-//! integration cannot be determined is incompatible as well.
+//! deliveries, which never fire both), or when one side declares no
+//! integration and the other's handler installs nothing into a config home
+//! ([`crate::integration::handler_injects_hooks_at_launch`]: a launch hook is
+//! additive, so an older version that never installed assets cannot conflict).
+//! Any other difference (including a missing integration on one side) is
+//! incompatible. A retained version whose integration cannot be determined is
+//! incompatible as well.
 //!
 //! The verdict is derived from the registry record and the retained set of the
 //! moment; nothing is persisted, so a restart recomputes it. It is only
@@ -68,6 +72,10 @@ pub(super) fn compatible(a: &Integration, b: &Integration) -> bool {
     match (a, b) {
         (Integration::Known(Some(a)), Integration::Known(Some(b))) => {
             a.schema == b.schema && crate::integration::handlers_coexist(&a.handler, &b.handler)
+        }
+        (Integration::Known(None), Integration::Known(Some(declared)))
+        | (Integration::Known(Some(declared)), Integration::Known(None)) => {
+            crate::integration::handler_injects_hooks_at_launch(&declared.handler)
         }
         _ => a == b,
     }
@@ -263,6 +271,27 @@ mod tests {
 
     /// A program that is never launched.
     const INERT_PROGRAM: &str = "/bin/sh";
+
+    #[test]
+    fn a_launch_only_handler_coexists_with_a_version_that_declares_no_integration() {
+        let none = Integration::Known(None);
+        let launch = Integration::Known(Some(Declared {
+            handler: "pi-launch-hook-v1".to_owned(),
+            schema: pohunek_worker_protocol::hook_schema("identity-prompt-v1")
+                .expect("the Pi launch schema"),
+        }));
+        let installed = Integration::Known(Some(Declared {
+            handler: SUBAGENT.0.to_owned(),
+            schema: pohunek_worker_protocol::hook_schema(SUBAGENT.1).expect("the subagent schema"),
+        }));
+
+        assert!(compatible(&none, &launch));
+        assert!(compatible(&launch, &none));
+        assert!(
+            !compatible(&none, &installed),
+            "an install handler still owns the home"
+        );
+    }
 
     /// Detection manifest every fixture archive ships.
     const DETECT_MANIFEST: &str = "[[rules]]\nid = \"idle_prompt\"\nstate = \"idle\"\npriority = 100\nregion = \"whole_recent\"\nany = [{ contains = \"ready\" }]\n";

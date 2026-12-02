@@ -1315,7 +1315,6 @@ fn a_fresh_host_with_the_programs_on_the_search_path_detects_every_runtime_and_c
     host.put_program("pi");
     let claude_home = host.make_home(".claude");
     let codex_home = host.make_home(".codex");
-    let pi_home = host.make_home(".pi/agent");
 
     let without_detect = host.step(true);
     let plan = host.detect_step();
@@ -1358,7 +1357,11 @@ fn a_fresh_host_with_the_programs_on_the_search_path_detects_every_runtime_and_c
         [("claude", None), ("codex", None)],
         "the handlers that install into a home are prepared; Pi's launch hook installs nothing"
     );
-    assert!(claude_home.is_dir() && codex_home.is_dir() && pi_home.is_dir());
+    assert!(claude_home.is_dir() && codex_home.is_dir());
+    assert!(
+        !host.env.home().join(".pi/agent").exists(),
+        "Pi's launch handler needs no config home"
+    );
     assert!(
         !host.plugins_dir().exists(),
         "a detection creates no package store"
@@ -1401,7 +1404,6 @@ fn a_program_missing_from_the_search_path_is_a_gap_and_its_runtime_is_not_planne
     host.put_program("claude");
     host.put_program("pi");
     host.make_home(".claude");
-    host.make_home(".pi/agent");
 
     let plan = host.detect_step();
 
@@ -1547,6 +1549,43 @@ fn a_symlinked_default_home_is_a_gap_and_a_profile_home_it_points_at_is_still_pl
         fs::read_dir(&real).expect("the real home").next().is_none(),
         "the step writes nothing into the real home"
     );
+    assert!(!host.plugins_dir().exists());
+}
+
+#[test]
+fn a_symlinked_launch_only_config_home_is_not_a_gap() {
+    let host = Host::new();
+    host.publish(&["pi"]);
+    host.put_program("pi");
+    let real = host.env.root().join("real-pi");
+    fs::create_dir_all(&real).expect("the real config home");
+    let default_home = host.env.home().join(".pi/agent");
+    fs::create_dir_all(default_home.parent().expect("the Pi root")).expect("the Pi root");
+    std::os::unix::fs::symlink(&real, &default_home).expect("symlink the default home");
+
+    let plan = host.detect_step();
+
+    assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
+    assert!(
+        plan.gaps.is_empty(),
+        "the Pi launch handler never reads the home: {:?}",
+        plan.gaps
+    );
+    let planned: Vec<&str> = plan
+        .packages
+        .iter()
+        .map(|package| package.runtime.as_str())
+        .collect();
+    assert_eq!(planned, ["pi"]);
+    assert!(
+        default_home
+            .symlink_metadata()
+            .expect("the default home")
+            .file_type()
+            .is_symlink(),
+        "the step leaves the symlink as it is"
+    );
+    assert!(fs::read_dir(&real).expect("the real home").next().is_none());
     assert!(!host.plugins_dir().exists());
 }
 

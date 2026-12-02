@@ -446,6 +446,30 @@ async fn a_profile_no_extensions_flag_still_injects() {
     rig.remove(&session).await;
 }
 
+/// The launch hook does not read the config home, so a `~` value Pi itself
+/// accepts must not refuse the launch.
+#[tokio::test]
+async fn a_tilde_config_home_is_not_refused_at_launch() {
+    let rig = Rig::new(
+        "pi-launch-tilde-home",
+        &Launch {
+            profile_env: &[("PI_CODING_AGENT_DIR", "~/pi-agent")],
+            ..Launch::default()
+        },
+    );
+    let session = rig
+        .create()
+        .await
+        .expect("a tilde config home does not refuse the launch");
+    let extension = rig.private_dir(&session).join(EXTENSION);
+    assert!(
+        rig.argv_lines()[0].contains(&extension.display().to_string()),
+        "the extension is still injected: {:?}",
+        rig.argv_lines()
+    );
+    rig.remove(&session).await;
+}
+
 /// I1, I2, D1, D3: `integration install` writes no hook asset or registration,
 /// status reports `current` with no asset paths, and the doctor reports
 /// neither `hooks_not_installed` nor `install_drift`.

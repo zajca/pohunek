@@ -107,9 +107,10 @@ reserved, so either way of installing serves it.
 - Native reference: `strategy = "assigned"`. The
   daemon generates a UUID, starts `pi --session-id <id>` (Pi creates the
   conversation with that id), and resumes with `pi --session <id>`. The
-  injected extension confirms the same id from Pi's own process, so a
-  conversation switch inside Pi is reported with `reported` provenance and a
-  later resume follows it.
+  injected extension confirms the same id from Pi's own process. A `/reload`
+  re-reports it and keeps the active identity (the real-Pi test covers that);
+  in-agent `/new`, `/resume` and `/fork` also start the extension runtime, but
+  no real-Pi scenario covers those switches yet.
 - Existence check: before resume the daemon looks for a regular file
   named `*_<id>.jsonl` in a project directory below
   `$PI_CODING_AGENT_DIR/sessions/` (default `~/.pi/agent/sessions/`). Pi writes
@@ -222,11 +223,12 @@ own extensions keep running and a profile cannot switch the injected one off.
 Inside Pi the extension reports from the root process itself: `session_start`
 sends the id from `ctx.sessionManager.getSessionId()`, `input` from an
 interactive or RPC prompt sends `prompt_accepted` before the agent processes it,
-and `session_shutdown` releases the claim. Pi fires `input` for its positional
+and `session_shutdown` releases the claim except on `/reload`, where the
+replacement runtime keeps it. Pi fires `input` for its positional
 initial prompt too, so the first prompt also carries an acceptance mark. A
 `/reload` starts the extension runtime again and reports `session_start
-reload`; the host monotonic sequence keeps that report ahead of any late
-release from the old runtime, so the identity survives. The worker verifies
+reload`; the old reload shutdown does not release the claim and the new
+runtime re-reports the same id, so the identity survives. The worker verifies
 each report with
 `RootInProcess`: only the PTY root, only while it keeps the PID and kernel start
 identity the worker started, and only when the kernel peer of the report is that
@@ -239,6 +241,13 @@ deciding `working`, `idle` and `blocked`.
 `not_installed`, and the doctor reports neither `hooks_not_installed` nor
 `install_drift`. The extension is compiled into the daemon, so the package
 keeps its two descriptor files and there is no package asset that can drift.
+
+Package 1.4.0 declares no integration, while 1.5.0 names the launch hook. The
+selection rule lets the launch hook coexist with a retained 1.4.0-style
+version: the older version never installed an asset, and the launch hook writes
+only session-private input, so a live 1.4.0 session keeps its pin while 1.5.0
+serves new sessions. A package scenario with a live retained session covers the
+move.
 
 ## Session name
 

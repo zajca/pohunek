@@ -56,13 +56,14 @@ function nextSequence() {
   // Pi reloads extensions for `/new`, `/resume`, `/fork` and `/reload`, so a
   // per-instance counter would restart. The host monotonic clock keeps every
   // report of one process ordered, and the fallback covers a clock that did
-  // not advance between two sends in this runtime.
+  // not advance between two sends in this runtime. The exact BigInt digits go
+  // on the wire, so JSON.stringify cannot round a sequence past 2^53.
   let now = process.hrtime.bigint();
   if (now <= lastSequence) {
     now = lastSequence + 1n;
   }
   lastSequence = now;
-  return Number(now);
+  return JSON.rawJSON(now.toString());
 }
 
 function errnoName(error) {
@@ -261,7 +262,14 @@ export default function pohunekPi(pi) {
     return { action: "continue" };
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
+    // `/reload` replaces the extension runtime but keeps the conversation in
+    // the same process. The new runtime reports the same identity; releasing
+    // here would clear it before or after that report depending on socket
+    // ordering, so reload keeps the claim.
+    if (event?.reason === "reload") {
+      return;
+    }
     await releaseIdentity();
   });
 }

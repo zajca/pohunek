@@ -10,7 +10,8 @@
 //! The extension reports from the Pi root process itself: `session_start`
 //! sends an identity report with the id Pi assigned, `input` sends prompt
 //! acceptance before the agent processes the prompt, and `session_shutdown`
-//! releases the identity. The worker verifies those reports with the
+//! releases the identity except on `/reload`, where the replacement runtime
+//! keeps the same claim. The worker verifies those reports with the
 //! `RootInProcess` launch rule of `identity-prompt-v1`, so a descendant can
 //! never speak for the root. Pi's activity stays with its own program-status
 //! records and screen rules; the extension draws nothing and reports no
@@ -203,6 +204,10 @@ impl DaemonHandler for PiLaunchHook {
 
     fn injects_hooks_at_launch(&self) -> bool {
         true
+    }
+
+    fn uses_config_home(&self) -> bool {
+        false
     }
 
     fn launch_contributor(&self) -> Option<&'static dyn LaunchContributor> {

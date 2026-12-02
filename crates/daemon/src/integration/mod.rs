@@ -475,6 +475,33 @@ pub(crate) fn handlers_coexist(a: &str, b: &str) -> bool {
     a == b || (a, b) == launch || (b, a) == launch
 }
 
+/// Whether handler `id` installs nothing into a config home and contributes
+/// only per-launch input.
+///
+/// Such a handler can coexist with a retained package version that declares
+/// no integration: the older version never installed assets either, so the two
+/// versions cannot disagree about one active asset set.
+pub(crate) fn handler_injects_hooks_at_launch(id: &str) -> bool {
+    matches!(
+        handler::handler(id),
+        Some(Handler::Daemon(handler)) if handler.injects_hooks_at_launch()
+    )
+}
+
+/// Whether the handler `definition` names acts on its runtime's config home.
+///
+/// A descriptor with no handler, or one this build does not provide, keeps the
+/// conservative answer: the home still takes part in host setup checks.
+pub(crate) fn handler_uses_config_home(definition: &crate::agent::host::RuntimeDefinition) -> bool {
+    let Some(id) = definition.integration_handler() else {
+        return true;
+    };
+    match handler::handler(id.as_str()) {
+        Some(Handler::Daemon(handler)) => handler.uses_config_home(),
+        Some(Handler::CliRun(_)) | None => true,
+    }
+}
+
 /// Whether the handler that acts on `agent`'s home under `profile` injects
 /// its hooks per launch; `false` when the home does not resolve.
 pub(crate) fn injects_hooks_at_launch(

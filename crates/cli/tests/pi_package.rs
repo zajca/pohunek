@@ -2235,8 +2235,9 @@ async fn check_resume(fixture: &Fixture, id: &str) {
 
 /// Sends `/reload` and proves the extension reports again from the new
 /// runtime: the user extension sees `session_start reload`, a second identity
-/// report is accepted, and the session keeps the same native id even when the
-/// old runtime sends no release.
+/// report is accepted, and the session keeps the same active agent, process,
+/// reported conversation id and native id even when the old runtime sends no
+/// release.
 async fn check_reload(fixture: &Fixture, id: &str, reference: &str, marker: &Path) {
     let (code, sent) = fixture
         .harness
@@ -2266,6 +2267,18 @@ async fn check_reload(fixture: &Fixture, id: &str, reference: &str, marker: &Pat
     );
     let (code, reloaded) = fixture.harness.json(&["session", "inspect", id]).await;
     assert_eq!(code, 0, "{reloaded}");
+    assert_eq!(
+        reloaded["ok"]["active_agent"], "pi",
+        "the reloaded extension kept the active agent: {reloaded}"
+    );
+    assert_eq!(
+        reloaded["ok"]["active_agent_pid"], reloaded["ok"]["pid"],
+        "the active agent is still the launched Pi process: {reloaded}"
+    );
+    assert_eq!(
+        reloaded["ok"]["active_agent_session_id"], reference,
+        "the reloaded extension kept the reported conversation: {reloaded}"
+    );
     assert_eq!(
         reloaded["ok"]["native_session_id"], reference,
         "the identity survives a reload: {reloaded}"

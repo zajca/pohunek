@@ -286,9 +286,9 @@ impl SessionRegistry {
     /// The contributor's own refusal, `launch_input_invalid` for a
     /// contribution outside core's bounds, and `launch_input_unavailable` when
     /// a private file cannot be written, the registry has no worker state
-    /// directory to write it in, or the runtime's declared config home does
-    /// not resolve; `worker_initialize_invalid` when the base environment
-    /// cannot be built.
+    /// directory to write it in, or the handler uses the runtime's declared
+    /// config home and it does not resolve; `worker_initialize_invalid` when
+    /// the base environment cannot be built.
     pub(super) fn launch_inputs(
         &self,
         definition: &RuntimeDefinition,
@@ -377,19 +377,23 @@ impl SessionRegistry {
             return Err(unavailable_state_root());
         };
         let environment = self.launch_base_environment(search_path)?;
-        let config_home = match definition.config_home() {
-            Some(home) => Some(
-                home.resolve(&|name| effective_variable(&environment, base, name))
-                    .map_err(|error| {
-                        ProtocolError::new(
-                            ErrorClass::Runtime,
-                            LAUNCH_INPUT_UNAVAILABLE_CODE,
-                            format!("the runtime's config home cannot be resolved: {error}"),
-                            Some(String::from("set the runtime's config home variable to an absolute path, or set HOME")),
-                        )
-                    })?,
-            ),
-            None => None,
+        let config_home = if crate::integration::handler_uses_config_home(definition) {
+            match definition.config_home() {
+                Some(home) => Some(
+                    home.resolve(&|name| effective_variable(&environment, base, name))
+                        .map_err(|error| {
+                            ProtocolError::new(
+                                ErrorClass::Runtime,
+                                LAUNCH_INPUT_UNAVAILABLE_CODE,
+                                format!("the runtime's config home cannot be resolved: {error}"),
+                                Some(String::from("set the runtime's config home variable to an absolute path, or set HOME")),
+                            )
+                        })?,
+                ),
+                None => None,
+            }
+        } else {
+            None
         };
         let effective: Vec<(String, String)> = environment
             .iter()
