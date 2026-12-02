@@ -40,6 +40,17 @@ pub(crate) const ATTACH_CONF: &str = "# pohunek attach configuration.
 #attach_reconnect_interval_seconds=0.5
 #attach_reconnect_max_attempts=3
 
+# Attach liveness: the kernel keepalive of a remote attach connection. A
+# peer that stops answering without closing the connection (a suspended
+# laptop, a lost overlay path) fails the connection after the timeout and the
+# attach reconnects instead of hanging in a read. The interval is also the
+# silence before the first probe; both are whole seconds, the timeout must be
+# at least twice the interval and the pair may not ask for more than 127
+# probes, and 0 turns the detection off. The local (unix-socket) attach is
+# not affected.
+#attach_liveness_interval_seconds=10
+#attach_liveness_timeout_seconds=30
+
 # Program status: emit the attached session's agent state as OSC 7501 records
 # to the attach's own terminal. Set to false for a terminal that renders the
 # records wrongly.
@@ -266,6 +277,8 @@ mod tests {
             "attach_reconnect_seconds=20",
             "attach_reconnect_interval_seconds=0.5",
             "attach_reconnect_max_attempts=3",
+            "attach_liveness_interval_seconds=10",
+            "attach_liveness_timeout_seconds=30",
             "attach_program_status=true",
         ] {
             assert!(

@@ -1083,6 +1083,37 @@ repainting when the offset is still retained, and falls back to the gap plus
 snapshot repaint when it is not. The frame contract is additive and opt-in; a
 client that never asks for framing keeps the raw opaque byte stream.
 
+A client that attaches over the overlay transport also sets TCP keepalive on
+its raw stream (#2539): the idle time and the probe interval are
+`attach_liveness_interval_seconds` and the probe count follows from
+`attach_liveness_timeout_seconds` (`ceil((T - I) / I)`), so a peer that
+vanished without a close — a suspended laptop, a changed overlay route, a
+dropped NAT mapping — fails the socket with `ETIMEDOUT` after about the
+timeout instead of leaving the client blocked in a read. A reset or an
+unreachable route surfaces the same way, and every such failure reconnects
+inside the existing budget instead of ending the attach. The classification
+sits on the raw stream's read and write errors of the overlay transport, at
+those two sites only: a framing or stdout failure, and a reset or a broken
+pipe of the local Unix socket, stay fatal errors as before. Both keys are
+whole seconds of at most 32767, the pair may not ask for more than 127 probes,
+and the timeout is at least twice the interval. The client deliberately sets
+no Linux `TCP_USER_TIMEOUT`: that option also aborts a peer which only
+advertises a zero window, and an attached program that does not read its input
+produces exactly that, so the option would tear down a live session. The bound
+covers an idle stream; a stream whose input the daemon has not acknowledged is
+reported only when the kernel stops retransmitting (roughly fifteen minutes).
+The local Unix-socket transport has no kernel keepalive and its behavior is
+unchanged.
+
+A reattach proves the path works again by delivering session output, which
+starts a fresh reconnect window and attempt count. The resets that follow each
+other are capped at eight, because the daemon answers every reattach with a
+repaint and a path that delivers the repaint and dies at once would otherwise
+reset the budget forever; a stream that outlived the liveness timeout (or the
+reconnect window, when the detection is off) proves the path forwards traffic
+and clears that count, so a long-running attach which sees its outages hours
+apart reconnects for as long as it runs.
+
 The worker scans the replay range before it seeds the replay, because a range
 whose bytes would answer a terminal query or fire a side effect a second time
 falls back to the snapshot repaint (#2630). The scan matches a listed set of
