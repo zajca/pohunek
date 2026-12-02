@@ -8033,6 +8033,21 @@ async fn prune_expired_attach_tokens(registry: &SessionRegistry) {
     assert_eq!(failure.code, "attach_not_found");
 }
 
+/// Number of displaced owners the chain still holds for a session, or zero once
+/// ownership was dropped. Only a test can observe the chain; the daemon API
+/// never exposes it.
+fn displaced_owner_count(registry: &SessionRegistry, session_id: &SessionId) -> usize {
+    let map = registry
+        .inner
+        .attach_ownership
+        .lock()
+        .expect("attach ownership mutex is never poisoned");
+    match map.get(session_id) {
+        Some(state) => state.displaced_owner_count(),
+        None => 0,
+    }
+}
+
 /// Two `take` tokens minted before either redeems must not leave a phantom
 /// owner. One displaced-owner slot would lose the still-connected owner behind
 /// the pending T1 when T2 is minted; when both tokens then expire, the prune
@@ -8239,6 +8254,88 @@ async fn a_double_take_released_in_one_prune_restores_the_lasting_owner() {
 
     inhibitor.release().await;
     tokio::time::resume();
+    registry.finish_attach(&lasting_owner.stream_id, None).await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// A take can redeem while a later take owns the role. When the later take's
+/// token expires, the pop restores the redeemed take as a live client, and the
+/// entries below it can never be popped: a pop only happens when an unredeemed
+/// token is released. Repeating the race must therefore clear the chain instead
+/// of stranding one entry per round for as long as the restored owner stays
+/// connected. (#2661)
+#[tokio::test]
+async fn a_take_that_redeems_while_displaced_leaves_no_stranded_chain() {
+    const ATTACH_TTL: Duration = Duration::from_secs(10);
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        attach_token_ttl: ATTACH_TTL,
+        // timing-allowed: #2661 the token TTL is the release being forced
+        attach_owner_grace: Duration::from_secs(60),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let lasting_owner = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-lasting-owner".to_owned());
+        let token = registry.attach(&params).await.expect("owner token");
+        registry
+            .redeem_attach(&token.stream_id)
+            .await
+            .expect("redeem owner")
+    };
+
+    let inhibitor = AutoAdvanceInhibitor::new();
+    tokio::time::pause();
+    // Two rounds of the race. Each round displaces the previous round's
+    // restored owner, so without the clear the chain would grow by one entry
+    // per round instead of staying empty.
+    let mut restored_takes = Vec::new();
+    for round in 0..2 {
+        let first_take = {
+            let mut params = attach_params(&created.id);
+            params.ownership = Some(protocol::AttachOwnership::Take);
+            params.client_label = Some(format!("cli-take-{round}-1"));
+            registry.attach(&params).await.expect("first take token")
+        };
+        let second_take = {
+            let mut params = attach_params(&created.id);
+            params.ownership = Some(protocol::AttachOwnership::Take);
+            params.client_label = Some(format!("cli-take-{round}-2"));
+            registry.attach(&params).await.expect("second take token")
+        };
+        // The first take connects late, while the second one still owns.
+        registry
+            .redeem_attach(&first_take.stream_id)
+            .await
+            .expect("redeem displaced take");
+        restored_takes.push(first_take.stream_id.clone());
+        assert!(
+            registry.is_attach_owner(&created.id, &second_take.stream_id),
+            "round {round}: the second take still owns after the first redeems"
+        );
+
+        // The second take never connects; its token expiring releases the role
+        // back to the first take, which is already a live client.
+        tokio::time::advance(ATTACH_TTL + TIMER_TICK).await;
+        prune_expired_attach_tokens(&registry).await;
+        assert!(
+            registry.is_attach_owner(&created.id, &first_take.stream_id),
+            "round {round}: the released take restores the take that redeemed while displaced"
+        );
+        assert_eq!(
+            displaced_owner_count(&registry, &created.id),
+            0,
+            "round {round}: entries below a restored, already-redeemed owner are unreachable and \
+             must be dropped"
+        );
+    }
+
+    inhibitor.release().await;
+    tokio::time::resume();
+    for stream_id in restored_takes {
+        registry.finish_attach(&stream_id, None).await;
+    }
     registry.finish_attach(&lasting_owner.stream_id, None).await;
     registry.stop(&created.id).await.expect("stop session");
 }

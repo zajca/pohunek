@@ -66,10 +66,16 @@ pub(super) struct OwnershipState {
     /// restorable. A `take` whose token never redeems restores the newest entry
     /// left in the chain, and every released token removes its own entry, so a
     /// restore never hands the role to a stream with neither a client nor a
-    /// pending token. The chain is cleared when the owner's own token redeems —
-    /// entries below a redeemed owner can never be popped — and when an
-    /// established owner's stream ends, so it holds at most one entry per
-    /// takeover token still pending above the current owner.
+    /// pending token.
+    ///
+    /// The chain is non-empty only while the owner is an unredeemed token. Both
+    /// ways a stream becomes the owner as a live client clear it: redeeming
+    /// while it already owns the session, and being restored by a released take
+    /// after it redeemed while displaced. Entries below a redeemed owner can
+    /// never be popped, because a pop only happens when an unredeemed token is
+    /// released. An established owner's stream ending and a lapsed grace clear
+    /// the chain too, so it holds at most one entry per `take` minted since the
+    /// owner last became a live client, never one per handover of the session.
     displaced_owners: Vec<DisplacedOwner>,
     /// Registration order of the next recorded client. The promotion after a
     /// lapsed grace picks the lowest one, so "oldest" is the connection order
@@ -96,6 +102,30 @@ impl Default for OwnershipState {
 }
 
 impl OwnershipState {
+    /// Drops the displaced-owner chain below an owner that is a live client.
+    ///
+    /// A redeemed stream is in `clients`, and entries below a redeemed owner
+    /// can never be popped: a pop happens only when an unredeemed token is
+    /// released, while a redeemed owner's stream ending clears the chain. Both
+    /// places where a stream becomes the owner as a live client call this, so
+    /// the chain stays bounded by the takes minted since that happened.
+    fn settle_chain_below_redeemed_owner(&mut self) {
+        let owner_is_live_client = match self.owner.as_ref() {
+            Some(owner) => self.clients.contains_key(&owner.stream_id),
+            None => false,
+        };
+        if owner_is_live_client {
+            self.displaced_owners.clear();
+        }
+    }
+
+    /// Number of displaced owners still in the chain, for tests that assert
+    /// the bound the code enforces.
+    #[cfg(test)]
+    pub(super) fn displaced_owner_count(&self) -> usize {
+        self.displaced_owners.len()
+    }
+
     /// Publishes the current owner to the session's attach bridges.
     fn publish_owner(&self) {
         let _ = self
@@ -477,19 +507,9 @@ impl SessionRegistry {
             },
         );
         let owner_watch = state.owner_watch.subscribe();
-        // The stream is now the session's own live client: it can no longer be
-        // a displaced owner waiting for a failed take to restore it, and every
-        // entry below it in the chain belongs to an owner it displaced, so
-        // those can never be popped either. Clearing the chain here bounds it:
-        // it holds at most the displaced owners of the takes still pending
-        // above the current owner, never one per handover of the session.
-        if state
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owner.stream_id == stream_id)
-        {
-            state.displaced_owners.clear();
-        }
+        // The stream is now a live client; if it holds the owner role the chain
+        // below it is unreachable (see the helper).
+        state.settle_chain_below_redeemed_owner();
         drop(map);
 
         self.emit_attach(event::ATTACH_OPENED, &pending.session_id, stream_id);
@@ -727,6 +747,11 @@ impl SessionRegistry {
                 if let Some(displaced) = state.displaced_owners.pop() {
                     state.owner = Some(displaced.owner);
                     state.owner_gone_at = displaced.gone_at;
+                    // A take can redeem while it is displaced. Restoring it as
+                    // the owner makes it a live client, so the same rule as the
+                    // redeem path drops the entries below it, which no pop can
+                    // reach any more.
+                    state.settle_chain_below_redeemed_owner();
                 } else {
                     state.owner = None;
                     state.owner_gone_at = None;
