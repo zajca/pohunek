@@ -1334,6 +1334,10 @@ default):
   its first unexpected stream close instead of retrying.
 - `attach_reconnect_max_attempts` caps consecutive attempts within the window
   (default 3), including failures where inspect still reports a running session.
+  The window and the attempt count belong to one outage: a reattached stream
+  that delivered session output starts a fresh pair for the next outage, so a
+  long-lived attach reconnects after every daemon restart. Streams that die
+  right after their first output stop being reset after eight in a row.
 - `attach_program_status` turns the OSC 7501 program-status emission off when
   set to `false` (default `true`).
 - `attach_liveness_interval_seconds` is the silence before the keepalive probes
