@@ -83,17 +83,19 @@ const LEADING_PREFIX_WORDS: [&str; 7] = [
 ///
 /// - the status leads the text, as in `Error: 401 authentication_error` or
 ///   `API error 429`;
-/// - the status closes a provider's label in parentheses, as in
+/// - the status sits in parentheses before a colon, as in
 ///   `Azure OpenAI API error (401): …` and `Mistral API error (503): …`, the
-///   shape Pi writes whenever a provider hands it a prefix.
+///   shape Pi writes whenever a provider hands it a prefix, also when Pi wraps
+///   the failure again (`Compaction failed: Summarization failed: … (401): …`).
 ///
 /// Only when no shape names a status do the error names decide, and everything
 /// else is [`AgentErrorClass::Other`].
 ///
 /// The check is case-insensitive. A numeric HTTP status is recognized only as a
 /// whole token, so a request id or a token count that contains the same digits
-/// is not mistaken for the status; a parenthesized number counts only when it
-/// closes the label, before the message's first `:`.
+/// is not mistaken for the status; a parenthesized number counts only when a
+/// colon follows it and the number names a closed class, so `messages.401:` and
+/// `(400):` stay prose.
 #[must_use]
 pub(crate) fn classify(text: &str) -> AgentErrorClass {
     let lower = text.to_ascii_lowercase();
@@ -131,25 +133,32 @@ fn leading_status_class(lower: &str) -> Option<AgentErrorClass> {
     None
 }
 
-/// The class of the HTTP status that closes a provider's label, when one does.
+/// The class of a status a provider writes in parentheses before its message.
 ///
 /// Pi writes `"<prefix> (<status>): <message>"` whenever a provider passes a
 /// prefix (`OpenAI API error`, `Azure OpenAI API error`, `Cloudflare Workers AI
-/// error`, …), so the status is not the leading word there. Only the
-/// parentheses that close the label count: a parenthesized number after the
-/// message's first `:` is prose.
+/// error`, …), and it wraps a summarization failure again
+/// (`Compaction failed: Summarization failed: <prefix> (<status>): …`), so the
+/// status is neither the leading word nor before the message's first `:`. A
+/// parenthesized number a colon follows names the failure wherever it sits, as
+/// long as it is a status a closed class defines; any other number stays prose
+/// and the error names decide.
 fn labelled_status_class(lower: &str) -> Option<AgentErrorClass> {
-    let (label, _) = lower.split_once(':')?;
-    let status = label
-        .trim_end()
-        .strip_suffix(')')?
-        .rsplit_once('(')?
-        .1
-        .trim();
-    if status.is_empty() || !status.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
+    let mut rest = lower;
+    while let Some((_, after)) = rest.split_once('(') {
+        let (inner, tail) = after.split_once(')')?;
+        let status = inner.trim();
+        if !status.is_empty()
+            && status.bytes().all(|byte| byte.is_ascii_digit())
+            && tail.trim_start().starts_with(':')
+        {
+            if let Some(class) = status_class(status) {
+                return Some(class);
+            }
+        }
+        rest = tail;
     }
-    status_class(status)
+    None
 }
 
 /// The class of one HTTP status token, when it names a class.

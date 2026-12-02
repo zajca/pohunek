@@ -2233,8 +2233,12 @@ Important fields:
   reason class of the failure and the millisecond Unix timestamp at which the
   program reported it. A status record the program restates with the same class
   keeps that first time (so the age of the condition does not reset), and a
-  class that comes back after another state cleared the condition reports its
-  own. The program reported it itself (Pi reports `state=error`
+  record whose class comes back after another recorded state cleared the
+  condition reports its own. A dialog only the screen sees (one the program does
+  not report as `blocked`) hides the condition while it is visible and the
+  retained record returns with its original time when it closes, because no new
+  record arrived in between. The program reported it itself (Pi reports
+  `state=error`
   on OSC 7501 with the error's first line); `activity` stays the closest existing
   state, `idle`, because the program is at its prompt. `class` is one of
   `credential` (a rejected, expired or missing credential: HTTP 401/403 and the

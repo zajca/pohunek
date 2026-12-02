@@ -1089,7 +1089,11 @@ impl Detector {
                 // another state (a `/login` dialog) cleared it, is a new
                 // observation of the condition and gets a new time: the session
                 // is showing the failure again from now on, and the earlier
-                // failure was already cleared when the class went away.
+                // failure was already cleared when the class went away. A dialog
+                // only the screen sees is no record, so it hides the condition
+                // while it is visible and the retained record returns with this
+                // same time; the age resets only when the program reports the
+                // record again.
                 if class.is_none() || class != self.program_status.as_ref().and_then(error_class_of)
                 {
                     self.program_status_at_ms = Some(wall_clock_ms());

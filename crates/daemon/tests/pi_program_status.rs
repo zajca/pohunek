@@ -144,6 +144,7 @@ run() {{
     p) emit_error prose ;;
     q) emit_error labelled_credential ;;
     n) emit_error labelled_overloaded ;;
+    j) emit_error compaction ;;
     t) draw {working}; emit working; head -c 1 <&3 > /dev/null; draw {idle}; emit done ;;
     l) if [ "$mode" = reply ]; then printf '\033]7501;state=clear\033\\'; fi ;;
   esac
@@ -197,6 +198,13 @@ fn write_error_messages(scratch: &Path) {
         (
             "labelled_overloaded",
             "Mistral API error (504): Gateway Timeout",
+        ),
+        // Pi wraps a summarization failure again before the labelled provider
+        // error, so the status is neither leading nor before the first `:`.
+        (
+            "compaction",
+            "Compaction failed: Summarization failed: Azure OpenAI API error (401): \
+             Access denied",
         ),
     ];
     let mut body = String::new();
@@ -776,6 +784,7 @@ async fn a_pi_turn_that_ended_on_a_provider_error_is_a_session_condition() {
         (b'p', AgentErrorClass::Other),
         (b'q', AgentErrorClass::Credential),
         (b'n', AgentErrorClass::Overloaded),
+        (b'j', AgentErrorClass::Credential),
     ] {
         let text = char::from(command_byte).to_string();
         fixture
