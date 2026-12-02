@@ -10798,6 +10798,13 @@ fn send_detector_config(entry: &SessionEntry, mut config: DetectorConfig) {
         .is_some_and(|app| program_status_app(&entry.default_detector_config) == Some(app));
     config.runtime_version = own_runtime.then_some(entry.runtime_version).flatten();
     config.gate_waived = program_status_app(&config).is_some() && !own_runtime;
+    // A repeated report of the same agent does not change how the detector
+    // reads the session. Reconfiguring anyway would drop the held OSC 7501
+    // record, and a Pi launch reports its first idle record before its
+    // identity report reaches this path.
+    if entry.detector_config.borrow().config == config {
+        return;
+    }
     let gate = config.authority_gate();
     if program_status_app(&config).is_some() {
         tracing::info!(

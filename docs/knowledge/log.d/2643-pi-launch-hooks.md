@@ -23,6 +23,13 @@
   the kernel peer of the report is that root. The extension draws nothing and
   reports no activity, so Pi's program-status records and screen rules keep
   deciding `working`, `idle` and `blocked`.
+- A repeated active-agent report that carries the same detector configuration
+  no longer reconfigures the detector
+  (`a_repeated_detector_config_does_not_reconfigure_the_detector`). Pi reports
+  its first idle OSC 7501 record before its `session_start` identity report;
+  the reconfigure that the identity report used to trigger dropped that record
+  and left the session on the screen. A report that changes the agent or the
+  configuration still reconfigures as before.
 - For this handler `integration install` writes no hooks (`--skill` still
   installs the skill), `status` reports `current` with no asset paths,
   `uninstall` reports `not_installed`, and the doctor never reports
