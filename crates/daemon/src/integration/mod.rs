@@ -3597,7 +3597,7 @@ mod tests {
     /// State-hook requests expected from a successful release callback.
     const STATE_RELEASE_REQUEST_COUNT: usize = 1;
     /// Version header every managed state hook asset carries.
-    const STATE_ASSET_VERSION_HEADER: &str = "# POHUNEK_INTEGRATION_VERSION=17";
+    const STATE_ASSET_VERSION_HEADER: &str = "# POHUNEK_INTEGRATION_VERSION=18";
     /// Writable inheritable ACL used to prove mode bits alone are insufficient on macOS.
     #[cfg(target_os = "macos")]
     const WRITABLE_INHERITABLE_ACL: &str = "everyone allow read,write,execute,delete,append,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit";
@@ -7118,31 +7118,99 @@ mod tests {
 
     #[test]
     fn claude_notification_hook_maps_stop_events() {
-        for (action, provider_event, kind, severity, dedupe_key) in [
-            (
-                "stop",
-                "Stop",
-                "turn_completed",
-                "info",
-                Some("turn:session-123"),
-            ),
-            ("stop_failure", "StopFailure", "error", "error", None),
+        const PROVIDER_TEXT: &str = "ph-provider-text-2668";
+        let (_stdout, _stderr, stop) = captured_notification_request(
+            "claude",
+            &["stop"],
+            &json!({"hook_event_id": "evt-stop"}),
+        );
+        assert_notification_payload(
+            &stop,
+            "claude",
+            "Stop",
+            "turn_completed",
+            "info",
+            None,
+            Some("turn:session-123"),
+        );
+        assert!(stop["params"]["metadata"]
+            .get("agent_error_class")
+            .is_none());
+
+        // The typed StopFailure `error` is the whole classification input. Its
+        // provider text (`last_assistant_message`, `error_details`) must never
+        // cross the hook boundary, so a distinctive marker proves the leak
+        // check rather than a bare status number that timestamps could match.
+        for (reported, expected) in [
+            ("rate_limit", "rate_limit"),
+            ("overloaded", "overloaded"),
+            ("authentication_failed", "credential"),
+            ("billing_error", "credential"),
+            ("server_error", "other"),
+            ("max_output_tokens", "other"),
+            ("unknown", "other"),
+            ("a_future_error", "other"),
         ] {
             let (_stdout, _stderr, request) = captured_notification_request(
                 "claude",
-                &[action],
-                &json!({"hook_event_id": format!("evt-{action}")}),
+                &["stop_failure"],
+                &json!({
+                    "hook_event_id": format!("evt-{reported}"),
+                    "error": reported,
+                    "error_details": {"message": PROVIDER_TEXT, "status": 401},
+                    "last_assistant_message": format!(
+                        "Error: 401 authentication_error: {PROVIDER_TEXT}"
+                    ),
+                }),
             );
             assert_notification_payload(
                 &request,
                 "claude",
-                provider_event,
-                kind,
-                severity,
+                "StopFailure",
+                "error",
+                "error",
                 None,
-                dedupe_key,
+                None,
+            );
+            assert_eq!(
+                request["params"]["metadata"]["agent_error_class"],
+                json!(expected),
+                "the {reported:?} class"
+            );
+            let wire = request.to_string();
+            assert!(
+                !wire.contains(PROVIDER_TEXT),
+                "provider text must not reach the daemon: {wire}"
             );
         }
+
+        // A payload with no typed `error` reports no class: "the hook could not
+        // tell" is not "the hook was told other".
+        let (_stdout, _stderr, request) = captured_notification_request(
+            "claude",
+            &["stop_failure"],
+            &json!({
+                "hook_event_id": "evt-no-error",
+                "error_details": {"message": PROVIDER_TEXT},
+                "last_assistant_message": PROVIDER_TEXT,
+            }),
+        );
+        assert_notification_payload(
+            &request,
+            "claude",
+            "StopFailure",
+            "error",
+            "error",
+            None,
+            None,
+        );
+        assert!(
+            request["params"]["metadata"]
+                .get("agent_error_class")
+                .is_none(),
+            "a missing error names no class: {request}"
+        );
+        assert!(!request.to_string().contains(PROVIDER_TEXT));
     }
 
     #[test]

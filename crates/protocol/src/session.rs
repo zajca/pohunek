@@ -90,9 +90,9 @@ impl AgentErrorClass {
 
 /// A turn that ended on a provider error, as one session condition.
 ///
-/// [`Self::at_ms`] is the millisecond Unix timestamp at which the program
-/// reported the failure. The condition clears on the next successful turn; a
-/// completed turn after it never keeps a stale error.
+/// [`Self::at_ms`] is the millisecond Unix timestamp at which the program or an
+/// admitted provider hook reported the failure. The condition clears on the next
+/// turn; a completed turn after it never keeps a stale error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "AgentErrorCondition.ts"))]

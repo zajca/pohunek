@@ -1219,6 +1219,11 @@ struct SessionEntry {
     agent_incarnation: u64,
     /// Bounded runtime-scoped activity history for input-wait evidence.
     activity_evidence: VecDeque<ActivityEvidence>,
+    /// Provider error a hook reported for the current turn. It is kept until the
+    /// next `working` edge clears it, even when a detector transition to `idle`
+    /// or `blocked` follows, and is never written to the session record. A
+    /// provider record that reports an error of its own takes precedence.
+    hook_agent_error: Option<AgentErrorCondition>,
     /// Bounded runtime-scoped prompt acceptances for input-wait evidence.
     prompt_acceptances: VecDeque<PromptAcceptance>,
     /// Newest prompt-acceptance sequence imported for the live runtime, so a
@@ -1555,7 +1560,50 @@ impl SessionEntry {
     ) {
         self.info.activity = Some(activity);
         self.info.blocked_kind = blocked_kind.filter(|_| activity == AgentActivity::Blocked);
-        self.info.agent_error = error;
+        self.apply_agent_error(activity, error);
+    }
+
+    /// Applies the provider error an activity transition carries and keeps a
+    /// hook-reported one until the next `working` edge.
+    ///
+    /// A provider's own error record wins while it is reported; a hook's report
+    /// survives the detector's `idle` or `blocked` transitions that follow the
+    /// failed turn, because only the next turn clears it.
+    fn apply_agent_error(&mut self, activity: AgentActivity, error: Option<AgentErrorCondition>) {
+        if activity == AgentActivity::Working || error.is_some() {
+            self.hook_agent_error = None;
+            self.info.agent_error = error;
+        } else {
+            self.info.agent_error = self.hook_agent_error;
+        }
+    }
+
+    /// Records a provider error a hook reported for this session and returns
+    /// the condition to publish, or `None` when the report restates the
+    /// condition already held. A restated class keeps its first time so
+    /// `agent_error_age` does not reset.
+    fn record_hook_agent_error(
+        &mut self,
+        class: protocol::AgentErrorClass,
+    ) -> Option<AgentErrorCondition> {
+        let at_ms = self
+            .hook_agent_error
+            .or(self.info.agent_error)
+            .filter(|error| error.class == class)
+            .map_or_else(
+                || {
+                    let nanos = ::time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+                    u64::try_from(nanos / 1_000_000).unwrap_or_default()
+                },
+                |error| error.at_ms,
+            );
+        let condition = AgentErrorCondition { class, at_ms };
+        if self.hook_agent_error == Some(condition) && self.info.agent_error == Some(condition) {
+            return None;
+        }
+        self.hook_agent_error = Some(condition);
+        self.info.agent_error = Some(condition);
+        Some(condition)
     }
 
     /// Notes that the agent the entry presents left or changed, so the turn it
@@ -6252,6 +6300,53 @@ impl SessionRegistry {
             None,
             activity_epoch,
         )
+    }
+
+    /// Records a provider error an admitted hook reported for `id`.
+    ///
+    /// The condition is the same in-memory `agent_error` the detector derives
+    /// from a program's own error record: it never changes the activity, never
+    /// reaches the store, and clears on the next `working` edge. A restated
+    /// class keeps its first time.
+    pub(crate) async fn apply_hook_agent_error(
+        &self,
+        id: &SessionId,
+        class: protocol::AgentErrorClass,
+    ) {
+        let activity_epoch = self.daemon_instance_id().to_owned();
+        let evidence = {
+            let mut sessions = self.inner.sessions.lock().await;
+            let Some(entry) = sessions.get_mut(id) else {
+                return;
+            };
+            if entry.stopping || is_terminal(entry.info.state) {
+                return;
+            }
+            let Some(condition) = entry.record_hook_agent_error(class) else {
+                return;
+            };
+            entry.info.updated_at = timestamp_now();
+            let Some(activity) = entry.info.activity else {
+                return;
+            };
+            record_activity_evidence(
+                entry,
+                activity,
+                entry.info.state_source,
+                entry.info.blocked_kind,
+                Some(condition),
+                None,
+                &activity_epoch,
+            )
+        };
+        let Some(evidence) = evidence else {
+            return;
+        };
+        let event = crate::events::event(
+            event::AGENT_STATE,
+            event_payload(evidence.event(id.clone())),
+        );
+        self.publish(event);
     }
 
     /// Record the active nested agent currently owning a live session.

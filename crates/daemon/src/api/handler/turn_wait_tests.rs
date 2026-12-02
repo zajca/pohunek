@@ -1367,6 +1367,10 @@ async fn a_hook_error_report_wakes_the_wait_with_a_turn_error_and_stores_nothing
     assert_eq!(result["reason"], "event");
     assert_eq!(result["event"]["kind"], "turn_error");
     assert!(result["event"].get("notification_id").is_none());
+    // A hook of an earlier release sends no class: the turn signal stays, and
+    // the session shows no condition rather than a guessed `other`.
+    let inspected = ok(fixture.call(method::SESSION_INSPECT, json!(session)).await);
+    assert!(inspected.get("agent_error").is_none(), "{inspected}");
     assert!(fixture.inbox().await.is_empty());
     fixture.stop_all(&[&session]).await;
 }

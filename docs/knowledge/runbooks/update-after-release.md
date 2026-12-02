@@ -43,7 +43,7 @@ protocol 3 spelled it `runtime_id`; protocol 5 accepts only the current spelling
 and no adapter translates the old one. Do not downgrade one peer independently.
 
 Managed Codex and Claude hook assets carry
-`POHUNEK_INTEGRATION_VERSION=17`. `pohunek service upgrade` reinstalls the
+`POHUNEK_INTEGRATION_VERSION=18`. `pohunek service upgrade` reinstalls the
 ones it lists and reports each result; follow "Managed hook assets after an
 upgrade" below for every other install. An older hook still sends the old
 key, which the daemon rejects, so its native-identity reports are lost until the

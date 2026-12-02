@@ -6,8 +6,8 @@
 //! with. Store mutations run off the async runtime via [`run_notification_blocking`].
 
 use protocol::{
-    NotificationCreateParams, NotificationCreateResult, NotificationKind, NotificationListParams,
-    ProtocolError, Request, Response,
+    AgentErrorClass, NotificationCreateParams, NotificationCreateResult, NotificationKind,
+    NotificationListParams, ProtocolError, Request, Response,
 };
 use tracing::info;
 
@@ -107,6 +107,16 @@ pub(super) async fn handle_notification_create(
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
+    // A hook that names the closed class of its `error` report also reports the
+    // same session condition Pi reports on OSC 7501. A hook of an earlier
+    // release sends no class and keeps its previous turn signal alone.
+    if let (true, Some(session_id), NotificationKind::Error) =
+        (hook_claim, params.session_id.as_ref(), params.kind)
+    {
+        if let Some(class) = hook_agent_error_class(&params) {
+            sessions.apply_hook_agent_error(session_id, class).await;
+        }
+    }
     // The daemon alone says which turn a report ends, so a producer's turn
     // report is attached here, never by its sender: to the turn the session's
     // current agent can still end, or to none, which leaves it without a
@@ -181,6 +191,19 @@ pub(super) async fn handle_notification_create(
         created.map_err(|err| err.to_protocol_error())
     })
     .await
+}
+
+/// The closed reason class an admitted `error` hook report names in its
+/// metadata. A missing or unknown value is no class: the hook could not tell,
+/// or a newer hook sent a class this daemon does not hold.
+fn hook_agent_error_class(params: &NotificationCreateParams) -> Option<AgentErrorClass> {
+    match params.metadata.get("agent_error_class").map(String::as_str) {
+        Some("credential") => Some(AgentErrorClass::Credential),
+        Some("rate_limit") => Some(AgentErrorClass::RateLimit),
+        Some("overloaded") => Some(AgentErrorClass::Overloaded),
+        Some("other") => Some(AgentErrorClass::Other),
+        _ => None,
+    }
 }
 
 /// Refuses a notification a provider hook reports for a session whose runtime
