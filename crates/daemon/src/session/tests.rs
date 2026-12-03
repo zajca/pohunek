@@ -7964,8 +7964,8 @@ async fn attach_ownership_entries_are_pruned() {
         "an attached session has an ownership entry"
     );
     registry.finish_attach(&redeemed.stream_id, None).await;
-    // The owner is still reserved at release; the next ownership read lapses
-    // it (zero grace) and prunes the now-empty entry.
+    // The owner is still reserved at release; the timer (or the next ownership
+    // read) lapses it (zero grace) and prunes the now-empty entry.
     let _ = registry.inspect(&created.id).await;
     assert!(
         !registry
@@ -8121,12 +8121,20 @@ async fn a_failed_take_restores_the_previous_owner() {
         .await
         .expect_err("the expired take token is gone");
     assert_eq!(failure.code, "attach_not_found");
-    // The restored owner is gone, so the grace lapses and the connected viewer
-    // is promoted instead of the session staying reserved forever.
+    // The restored owner is gone, so its re-armed grace timer must lapse the
+    // role and publish the viewer's promotion at the deadline. Assert the
+    // public role watch after the timer ran: an ownership read would lapse the
+    // grace through the backstop and hide a missing re-arm.
     tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        redeemed_viewer.owner_watch.borrow().as_deref(),
+        Some(redeemed_viewer.stream_id.as_str()),
+        "the restored owner's due timer promotes the connected viewer"
+    );
     assert!(
         registry.is_attach_owner(&phantom_case.id, &redeemed_viewer.stream_id),
-        "a displaced owner that disconnected does not hold the role after its grace"
+        "the promoted viewer is the live owner"
     );
     registry
         .finish_attach(&redeemed_viewer.stream_id, None)

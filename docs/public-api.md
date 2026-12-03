@@ -5551,7 +5551,9 @@ Exactly one attached client owns the session's PTY geometry and input:
 - The owner and the attached-client list are visible in `session.inspect` as
   `attach_ownership`. A disconnected owner stays listed with
   `connected: false` until its grace period lapses; the grace is a registry
-  configuration value, not a hardcoded constant.
+  configuration value, not a hardcoded constant. The lapse and any promotion
+  happen at the deadline on the daemon's own timer, not on the next ownership
+  read, so the worker's owner count changes before a later query is answered.
 - A disconnected owner reserves its role only while another client stays
   attached, so their next attach cannot steal it during the grace window. A
   returning owner whose `client_label` matches the disconnected owner's gets
