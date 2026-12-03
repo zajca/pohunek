@@ -8,9 +8,11 @@ crates/client/src/discovery.rs 7
 crates/daemon/src/session/package_scenarios/newer_version_tests.rs 14
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 27
 crates/daemon/src/session/reconcile.rs 1
-crates/daemon/src/session/tests.rs 2
+crates/daemon/tests/codex_program_status_session.rs 1
 crates/daemon/tests/health_socket/agent_options.rs 5
 crates/daemon/tests/health_socket/native_recovery.rs 1
+crates/daemon/tests/pi_program_status.rs 1
+crates/daemon/tests/program_status_session.rs 1
 crates/daemon/tests/upgrade_preflight.rs 22
 crates/session-worker/src/pty.rs 1
 crates/xtask/src/hermes.rs 33
