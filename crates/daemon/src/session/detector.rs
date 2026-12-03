@@ -582,17 +582,23 @@ impl SessionRegistry {
             // waiter still gets it as evidence newer than its boundary. The
             // waiter is looked up under the session lock: a wait registers
             // before it takes its boundary under that lock, so a boundary this
-            // restatement follows always finds its waiter.
+            // restatement follows always finds its waiter. The effective error
+            // includes a hook report the transition itself does not carry.
+            let effective_error = entry.effective_agent_error(
+                entry.info.activity,
+                transition.activity,
+                transition.error,
+            );
             if !self.has_evidence_waiter(id)
                 && entry.info.activity == Some(transition.activity)
                 && entry.info.state_source == transition.source
-                && entry.info.agent_error == transition.error
+                && entry.info.agent_error == effective_error
                 && activity_already_recorded(
                     entry,
                     transition.activity,
                     transition.source,
                     transition.blocked_kind,
-                    transition.error,
+                    effective_error,
                 )
             {
                 // A turn that gave its input evidence back opens here.
@@ -615,7 +621,7 @@ impl SessionRegistry {
                 transition.activity,
                 transition.source,
                 transition.blocked_kind,
-                transition.error,
+                entry.info.agent_error,
                 fallback.clone(),
                 &activity_epoch,
             );

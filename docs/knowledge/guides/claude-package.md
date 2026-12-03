@@ -204,7 +204,9 @@ typed `error`, and the managed notification hook maps it to the same closed
 `agent_error` classes pohunek uses for Pi: `rate_limit` to `rate_limit`,
 `overloaded` to `overloaded`, `authentication_failed` and `billing_error` to
 `credential`, and every other value to `other`. A payload with no `error` sends
-no class, so the session shows no condition; it does not guess `other`. The hook
+no class, so the session shows no condition; it does not guess `other`. A report
+applies only to a turn the daemon still holds: a report that names no live turn
+sets no condition and leaves its turn signal alone. The hook
 never reads `error_details` or `last_assistant_message`, so the provider's text
 and key material never reach the daemon, a log or the wire. This is integration
 asset version 18: `pohunek service upgrade`, or `integration install` on a home

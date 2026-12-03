@@ -338,6 +338,19 @@ impl Fixture {
         session: &str,
         seq: u32,
     ) -> Result<Value, ProtocolError> {
+        self.report_kind_with_class(provider, kind, session, seq, None)
+            .await
+    }
+
+    /// Reports a hook notification that carries a closed error class.
+    pub(super) async fn report_kind_with_class(
+        &self,
+        provider: &str,
+        kind: &str,
+        session: &str,
+        seq: u32,
+        class: Option<&str>,
+    ) -> Result<Value, ProtocolError> {
         let mut params = json!({
             "source": {
                 "provider": provider,
@@ -351,6 +364,9 @@ impl Fixture {
             "session_id": session,
             "source_id": format!("{provider}:{session}:stop:{seq}"),
         });
+        if let Some(class) = class {
+            params["metadata"] = json!({"agent_error_class": class});
+        }
         // The reserved turn key belongs to `turn_completed` reports only.
         if kind == "turn_completed" {
             params["dedupe_key"] = json!(format!("turn:{session}"));
@@ -1342,6 +1358,25 @@ async fn a_flap_between_two_hook_stops_inside_the_window_is_one_logical_turn() {
         ok(joined(again).await)["reason"],
         "timeout",
         "recorded once"
+    );
+    assert!(fixture.inbox().await.is_empty());
+    fixture.stop_all(&[&session]).await;
+}
+
+#[tokio::test]
+async fn a_hook_error_report_without_a_live_turn_sets_no_condition() {
+    let fixture = Fixture::new(SessionRegistryConfig::default());
+    let session = fixture.session("turn-error-without-turn").await;
+    fixture.activity(&session, "idle").await;
+
+    let answered = ok(fixture
+        .report_kind_with_class("claude", "error", &session, 1, Some("credential"))
+        .await);
+    assert_eq!(answered["created"], false);
+    let inspected = ok(fixture.call(method::SESSION_INSPECT, json!(session)).await);
+    assert!(
+        inspected.get("agent_error").is_none(),
+        "a report with no live turn must not set a condition: {inspected}"
     );
     assert!(fixture.inbox().await.is_empty());
     fixture.stop_all(&[&session]).await;

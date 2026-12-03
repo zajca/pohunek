@@ -107,26 +107,29 @@ pub(super) async fn handle_notification_create(
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
+    // The daemon alone says which turn a report ends, so a producer's turn
+    // report is attached here, never by its sender: to the turn the session's
+    // current agent can still end, or to none, which leaves it without a
+    // stamp. An `error` report uses the same turn owner; a report that names
+    // no live turn sets no condition.
+    let turn = match (hook_claim, params.session_id.as_ref(), params.kind) {
+        (
+            true,
+            Some(session_id),
+            protocol::NotificationKind::TurnCompleted | protocol::NotificationKind::Error,
+        ) => sessions.attach_turn_report(session_id).await,
+        _ => None,
+    };
     // A hook that names the closed class of its `error` report also reports the
     // same session condition Pi reports on OSC 7501. A hook of an earlier
     // release sends no class and keeps its previous turn signal alone.
     if let (true, Some(session_id), NotificationKind::Error) =
         (hook_claim, params.session_id.as_ref(), params.kind)
     {
-        if let Some(class) = hook_agent_error_class(&params) {
+        if let (Some(class), Some(_turn)) = (hook_agent_error_class(&params), turn) {
             sessions.apply_hook_agent_error(session_id, class).await;
         }
     }
-    // The daemon alone says which turn a report ends, so a producer's turn
-    // report is attached here, never by its sender: to the turn the session's
-    // current agent can still end, or to none, which leaves it without a
-    // stamp.
-    let turn = match (hook_claim, params.session_id.as_ref(), params.kind) {
-        (true, Some(session_id), protocol::NotificationKind::TurnCompleted) => {
-            sessions.attach_turn_report(session_id).await
-        }
-        _ => None,
-    };
     // A report that attaches to no turn is still a turn signal for a held
     // session, as it is for the daemon's own blind spots (a turn the detector
     // did not see); `session.wait_turn` is at-least-once for such turns.

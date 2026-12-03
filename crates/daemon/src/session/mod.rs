@@ -1221,8 +1221,10 @@ struct SessionEntry {
     activity_evidence: VecDeque<ActivityEvidence>,
     /// Provider error a hook reported for the current turn. It is kept until the
     /// next `working` edge clears it, even when a detector transition to `idle`
-    /// or `blocked` follows, and is never written to the session record. A
-    /// provider record that reports an error of its own takes precedence.
+    /// or `blocked` follows or the current `working` is restated, and is never
+    /// written to the session record. It is cleared when the agent incarnation
+    /// that reported it changes. A provider record that reports an error of its
+    /// own takes precedence.
     hook_agent_error: Option<AgentErrorCondition>,
     /// Bounded runtime-scoped prompt acceptances for input-wait evidence.
     prompt_acceptances: VecDeque<PromptAcceptance>,
@@ -1558,24 +1560,49 @@ impl SessionEntry {
         blocked_kind: Option<BlockedKind>,
         error: Option<AgentErrorCondition>,
     ) {
+        let previous = self.info.activity;
         self.info.activity = Some(activity);
         self.info.blocked_kind = blocked_kind.filter(|_| activity == AgentActivity::Blocked);
-        self.apply_agent_error(activity, error);
+        self.apply_agent_error(previous, activity, error);
+    }
+
+    /// The provider error an activity transition will leave published.
+    ///
+    /// A provider's own error record wins while it is reported. A hook report
+    /// survives `idle` or `blocked` transitions that follow the failed turn, and
+    /// it also survives a restatement of the current `working` state: only an
+    /// actual transition into `working` from another state starts the turn that
+    /// clears it.
+    fn effective_agent_error(
+        &self,
+        previous: Option<AgentActivity>,
+        activity: AgentActivity,
+        error: Option<AgentErrorCondition>,
+    ) -> Option<AgentErrorCondition> {
+        if error.is_some() {
+            error
+        } else if activity == AgentActivity::Working && previous != Some(AgentActivity::Working) {
+            None
+        } else {
+            self.hook_agent_error
+        }
     }
 
     /// Applies the provider error an activity transition carries and keeps a
     /// hook-reported one until the next `working` edge.
-    ///
-    /// A provider's own error record wins while it is reported; a hook's report
-    /// survives the detector's `idle` or `blocked` transitions that follow the
-    /// failed turn, because only the next turn clears it.
-    fn apply_agent_error(&mut self, activity: AgentActivity, error: Option<AgentErrorCondition>) {
-        if activity == AgentActivity::Working || error.is_some() {
+    fn apply_agent_error(
+        &mut self,
+        previous: Option<AgentActivity>,
+        activity: AgentActivity,
+        error: Option<AgentErrorCondition>,
+    ) {
+        let effective = self.effective_agent_error(previous, activity, error);
+        if error.is_some()
+            || (activity == AgentActivity::Working && previous != Some(AgentActivity::Working))
+        {
             self.hook_agent_error = None;
-            self.info.agent_error = error;
-        } else {
-            self.info.agent_error = self.hook_agent_error;
         }
+        self.info.agent_error = effective;
     }
 
     /// Records a provider error a hook reported for this session and returns
@@ -1607,9 +1634,11 @@ impl SessionEntry {
     }
 
     /// Notes that the agent the entry presents left or changed, so the turn it
-    /// ran departs.
+    /// ran departs and the failure it reported leaves with it.
     fn agent_left(&mut self, turns: &TurnEvents) {
         self.agent_incarnation += 1;
+        self.hook_agent_error = None;
+        self.info.agent_error = None;
         turns.depart(&self.info.id, self.turn_owner());
     }
 
@@ -2221,6 +2250,8 @@ fn clear_agent_presentation(info: &mut SessionInfo) {
 /// Clears the agent presentation of `info` and the entry-side agent state.
 fn clear_entry_agent(entry: &mut SessionEntry) {
     entry.agent_incarnation += 1;
+    entry.hook_agent_error = None;
+    entry.info.agent_error = None;
     clear_agent_presentation(&mut entry.info);
     entry.active_agent = None;
     entry.last_agent_report = None;
@@ -6296,7 +6327,7 @@ impl SessionRegistry {
             activity,
             StateSource::Report,
             None,
-            None,
+            entry.info.agent_error,
             None,
             activity_epoch,
         )
@@ -6304,10 +6335,11 @@ impl SessionRegistry {
 
     /// Records a provider error an admitted hook reported for `id`.
     ///
-    /// The condition is the same in-memory `agent_error` the detector derives
-    /// from a program's own error record: it never changes the activity, never
-    /// reaches the store, and clears on the next `working` edge. A restated
-    /// class keeps its first time.
+    /// The caller resolves the turn the report ends and calls this only for a
+    /// live one; a report that names no turn sets no condition. The condition is
+    /// the same in-memory `agent_error` the detector derives from a program's own
+    /// error record: it never changes the activity, never reaches the store, and
+    /// clears on the next `working` edge. A restated class keeps its first time.
     pub(crate) async fn apply_hook_agent_error(
         &self,
         id: &SessionId,

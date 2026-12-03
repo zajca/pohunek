@@ -914,7 +914,8 @@ program's text on the wire. The activity keeps the closest existing state,
 session condition reads `error` instead of `running`, so a manager, a board or a
 tray sees the failed turn without reading screens. It clears on the next turn: a
 `working` edge drops it, and a completed turn after it never keeps a stale
-error. The daemon keeps it in memory only and never stores it, so after a daemon
+error; a restated `working` of the same turn is not an edge and does not clear
+it. The daemon keeps it in memory only and never stores it, so after a daemon
 restart the field is empty until the program or hook reports the condition
 again. Pi reports it on OSC 7501. Claude Code reports it through
 its managed `StopFailure` hook: the typed `error` is mapped in the hook to the
@@ -922,7 +923,9 @@ same closed classes (`rate_limit` to `rate_limit`, `overloaded` to `overloaded`,
 `authentication_failed` and `billing_error` to `credential`, every other value to
 `other`), a payload with no `error` names no class, and `error_details` and
 `last_assistant_message` are never read, so provider text never reaches the
-daemon, a log or the wire. Codex reports only `Stop`, so a failed turn of it is
+daemon, a log or the wire. A hook report applies only to a turn the daemon still
+holds; a report that names no live turn sets no condition and leaves its turn
+signal alone. Codex reports only `Stop`, so a failed turn of it is
 still read from its activity or its screen. The shared contract accepts the same
 fields from a runtime package once it has a structured signal.
 
