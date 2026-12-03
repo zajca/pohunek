@@ -536,11 +536,22 @@ fn scratch_parent_at_the_socket_limit_runs_and_one_byte_more_is_refused() {
     // One directory name below the base holds the extra length; a name has
     // at most 255 bytes.
     let longest = base.as_os_str().len() + 1 + 255;
-    let limit = (shortest..=longest)
-        .take_while(|length| !refused(&parent_of(*length)))
-        .last()
-        .expect("a parent length is accepted");
-    assert!(refused(&parent_of(limit + 1)));
+    // The socket-path check is monotone in the parent length, so a binary
+    // search finds the boundary in a handful of probes instead of walking the
+    // lengths one at a time until the first refusal (about 90 `xtask` spawns).
+    assert!(refused(&parent_of(longest)), "255 bytes must be refused");
+    let (mut accepted, mut refused_length) = (shortest, longest);
+    while refused_length - accepted > 1 {
+        let middle = accepted + (refused_length - accepted) / 2;
+        if refused(&parent_of(middle)) {
+            refused_length = middle;
+        } else {
+            accepted = middle;
+        }
+    }
+    let limit = accepted;
+    // The search invariant: the next length was the refused one throughout.
+    debug_assert_eq!(refused_length, limit + 1);
 
     let release = capture.release_dir();
     let output = capture.xtask(&[
