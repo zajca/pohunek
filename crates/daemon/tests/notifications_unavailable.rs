@@ -15,7 +15,7 @@ use std::process::Stdio;
 
 use pohunek_client::ClientError;
 use pohunek_test_support::env::TestEnv;
-use pohunek_test_support::host_lock::{HostLock, UNREADABLE_HOLDERS};
+use pohunek_test_support::spawned_daemon::use_test_host_view_tokio;
 use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::{bin_exe, worker_binary};
 use protocol::{
@@ -74,6 +74,9 @@ impl Layout {
 
 fn daemon_command(env: &TestEnv, layout: &Layout) -> tokio::process::Command {
     let mut command = env.tokio_command(bin_exe("pohunekd"));
+    // The removal this test drives must be decided by its own fixture, not by a
+    // non-dumpable process another test left behind (#2592).
+    use_test_host_view_tokio(&mut command);
     command
         .env("XDG_RUNTIME_DIR", &layout.runtime)
         .env("XDG_STATE_HOME", &layout.state_home)
@@ -222,17 +225,6 @@ async fn assert_notification_calls_refused(client: &mut pohunek_client::Client, 
 
 #[tokio::test]
 async fn a_store_this_build_cannot_use_leaves_the_daemon_running_and_the_files_untouched() {
-    // The session removal sweeps the whole same-user process table and refuses
-    // on a process whose environment it cannot read, so this test joins the
-    // `unreadable-holders` nextest group and holds the host lock for its whole
-    // run: a parallel test's non-dumpable fixture process would otherwise be
-    // unattributable and the removal refused (#2575).
-    let _host_lock = HostLock::acquire(
-        UNREADABLE_HOLDERS,
-        std::thread::current()
-            .name()
-            .unwrap_or("notifications_unavailable"),
-    );
     for (case, files) in unavailable_cases() {
         let env = TestEnv::new().expect("create short test environment");
         let layout = Layout::new(&env, &files);

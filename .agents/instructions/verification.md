@@ -853,7 +853,12 @@ carry a `ScopeReaper` (`procwatch::scoped_host`) that, on drop and on unwind, ki
 same-user process whose working directory is at or below the root, read through the
 `pohunek_platform` `HostInspector` (libproc on macOS, `/proc` on Linux); the `Installation`
 reaper spares `pohunek-sessiond` so its `WorkerGuard` still fails the test that leaks a
-worker, and a reaper never panics, because it can drop at thread exit. A fixture process
+worker, and a reaper never panics, because it can drop at thread exit. A test that starts
+the real `pohunekd` for a session removal opts into the daemon's test-host process view
+through `pohunek_test_support::spawned_daemon::use_test_host_view`, so a non-dumpable
+fixture process of another test cannot refuse its removal; the view is a `test-util`
+switch the release daemon does not compile, and a scenario whose subject is an
+unreadable-marker decision must not set it. A fixture process
 whose ownership markers the product must read runs the test binary as the holding image
 (`pohunek_test_support::hold`, declared with `hold_image!`; it returns at once under a
 plain `--ignored` run) instead of a platform binary, because macOS 27 withholds the
