@@ -6370,9 +6370,12 @@ const CODEX_PROVISIONAL_COMPOSER_SCREEN: &str = "\x1b[2J\x1b[H  >_ OpenAI Codex 
 const CODEX_IDLE_TITLE_PY: &str = r#"os.write(1, b"\x1b]0;work\x07")"#;
 
 /// Grace for the popup scenarios whose create must survive past the debounced
-/// blocked publication of the popup (the production startup grace of 3 s plus
-/// its confirmations) before the test releases or judges it.
-const CODEX_POPUP_GRACE: Duration = Duration::from_secs(8);
+/// blocked publication of the popup and the test's own dismissal window before
+/// it releases or judges it. The registry under test shortens the detector's
+/// startup grace to zero, so only the 700 ms debounce cap bounds that
+/// publication; 3 s keeps several times that margin on a loaded host while the
+/// stub holds the dialog for the whole grace.
+const CODEX_POPUP_GRACE: Duration = Duration::from_secs(3);
 
 /// Writes a Codex stub that replays the measured startup sequence: raw mode
 /// with `TCSANOW` (no flush) before any output, bracketed paste on at once,
