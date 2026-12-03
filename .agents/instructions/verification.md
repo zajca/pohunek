@@ -813,7 +813,10 @@ daemon child must remove every session it created first. `TestEnv` carries a
 own root (for example `tempdir_with_prefix`) wraps it with `WorkerGuard::watch`,
 declared after the root so it drops first. On drop, on success and on unwind, the
 guard terminates every worker whose `--daemon-socket-path` is below the root and
-fails the test that left it. The worker's argv is the only marker it carries (the
+fails the test that left it. A worker that is a direct child of the test process
+(an in-process daemon's) is terminated with its workload too, without failing the
+test: a test that fails or times out before it stops its sessions must not leave
+the worker and its agent running after the process exits. The worker's argv is the only marker it carries (the
 launcher clears its environment), so the match is by root path and never touches
 workers of the host or of another run. `scripts/test-partitions run` adds a run-level
 check on Linux: the run gets a private `TMPDIR` base (at most 9 bytes, the budget of the

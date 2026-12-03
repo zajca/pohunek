@@ -12,7 +12,10 @@
 //! in-process registry with a `SubprocessWorkerLauncher` kills and reaps its
 //! workers when its runtime drops, which can be after the fixture root does.
 //! Only workers of another parent are reported, which in practice are those a
-//! killed daemon child left behind.
+//! killed daemon child left behind. A child worker is still terminated, with
+//! its workload, when the guard drops, silently: a test that fails or times out
+//! before it stops its sessions would otherwise leave the worker and its agent
+//! running after the process exits.
 //!
 //! The root is the only marker a worker carries. The subprocess launcher starts
 //! workers with a cleared environment, so no variable of the test process
@@ -492,11 +495,7 @@ pub fn try_workers_under(root: &Path) -> io::Result<Vec<WorkerProcess>> {
 ///
 /// Returns the I/O error when the process table cannot be read.
 pub fn try_child_workers_under(root: &Path) -> io::Result<Vec<WorkerProcess>> {
-    let own_pid = std::process::id();
-    Ok(workers_among(&process_table()?, root, &[])
-        .into_iter()
-        .filter(|worker| worker.parent_pid == own_pid)
-        .collect())
+    workers_of(root, &[], Parentage::Child)
 }
 
 /// Returns the start identity of `pid` as the process table spells it, or
@@ -512,10 +511,30 @@ pub fn try_start_of(pid: u32) -> Option<String> {
 
 /// [`try_workers_under`] that also follows the sessions in `retained`.
 fn workers_retaining(root: &Path, retained: &[ProcessId]) -> io::Result<Vec<WorkerProcess>> {
+    workers_of(root, retained, Parentage::Detached)
+}
+
+/// Which workers below a root a scan lists, by their parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parentage {
+    /// Workers whose parent is not this process: those a killed daemon left.
+    Detached,
+    /// Workers that are direct children of this process: those of an in-process
+    /// registry with a `SubprocessWorkerLauncher`.
+    Child,
+}
+
+/// Lists the workers below `root` of the given `parentage`, following the
+/// sessions in `retained`.
+fn workers_of(
+    root: &Path,
+    retained: &[ProcessId],
+    parentage: Parentage,
+) -> io::Result<Vec<WorkerProcess>> {
     let own_pid = std::process::id();
     Ok(workers_among(&process_table()?, root, retained)
         .into_iter()
-        .filter(|worker| worker.parent_pid != own_pid)
+        .filter(|worker| (worker.parent_pid == own_pid) == (parentage == Parentage::Child))
         .collect())
 }
 
@@ -588,10 +607,10 @@ fn stop_workload(worker: &WorkerProcess) {
 /// Waits until no worker is below `root`, up to `limit`; returns whether none is.
 ///
 /// A table that cannot be read counts as "not yet", so the wait ends at `limit`.
-fn wait_for_none(root: &Path, limit: Duration) -> bool {
+fn wait_for_none(root: &Path, limit: Duration, parentage: Parentage) -> bool {
     let deadline = Instant::now() + limit;
     loop {
-        if try_workers_under(root).is_ok_and(|workers| workers.is_empty()) {
+        if workers_of(root, &[], parentage).is_ok_and(|workers| workers.is_empty()) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -613,7 +632,7 @@ fn wait_for_none(root: &Path, limit: Duration) -> bool {
 ///
 /// Returns the I/O error when the process table cannot be read.
 pub fn try_reap_workers_under(root: &Path) -> io::Result<Vec<WorkerProcess>> {
-    reap_retaining(root, &mut Vec::new())
+    reap_retaining(root, &mut Vec::new(), Parentage::Detached)
 }
 
 /// Adds the session leaders of the workloads of `workers` to `retained`.
@@ -629,8 +648,12 @@ fn retain_sessions(retained: &mut Vec<ProcessId>, workers: &[WorkerProcess]) {
 
 /// [`try_reap_workers_under`] that follows the sessions in `retained` and adds
 /// the ones it finds to it.
-fn reap_retaining(root: &Path, retained: &mut Vec<ProcessId>) -> io::Result<Vec<WorkerProcess>> {
-    let found = workers_retaining(root, retained)?;
+fn reap_retaining(
+    root: &Path,
+    retained: &mut Vec<ProcessId>,
+    parentage: Parentage,
+) -> io::Result<Vec<WorkerProcess>> {
+    let found = workers_of(root, retained, parentage)?;
     if found.is_empty() {
         return Ok(found);
     }
@@ -639,12 +662,12 @@ fn reap_retaining(root: &Path, retained: &mut Vec<ProcessId>) -> io::Result<Vec<
         stop_workload(worker);
         signal_worker(worker, Stop::Terminate);
     }
-    if !wait_for_none(root, TERMINATE_GRACE) {
-        for worker in workers_retaining(root, retained)? {
+    if !wait_for_none(root, TERMINATE_GRACE, parentage) {
+        for worker in workers_of(root, retained, parentage)? {
             stop_workload(&worker);
             signal_worker(&worker, Stop::Kill);
         }
-        let _ = wait_for_none(root, KILL_SETTLE);
+        let _ = wait_for_none(root, KILL_SETTLE, parentage);
     }
     Ok(found)
 }
@@ -759,13 +782,20 @@ impl WorkerGuard {
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
+        // A worker that is a child of this process is ended too but never
+        // reported: an in-process registry may still own it and reap it when
+        // its runtime drops. A test that fails or times out before it stops its
+        // sessions must not leave the worker behind, though: it is reparented to
+        // init when the process exits and keeps its agent alive.
+        let children = reap_retaining(&self.root, &mut Vec::new(), Parentage::Child);
         let retained = self
             .retained_sessions
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        let leaked = match reap_retaining(&self.root, retained) {
-            Ok(leaked) => leaked,
-            Err(error) => {
+        let detached = reap_retaining(&self.root, retained, Parentage::Detached);
+        let leaked = match (children, detached) {
+            (Ok(_), Ok(leaked)) => leaked,
+            (Err(error), _) | (_, Err(error)) => {
                 assert!(
                     std::thread::panicking(),
                     "cannot read the process table to check for leaked workers below {}: {error}",
@@ -802,8 +832,8 @@ mod tests {
 
     use super::{
         as_worker, command_is_worker_below, parse_ps_line, parse_stat, reap_workers_under,
-        signal_worker, workers_among, workers_under, workload_of, ProcessEntry, ProcessId, Stat,
-        Stop, WorkerGuard, WorkerProcess,
+        signal_worker, try_child_workers_under, workers_among, workers_under, workload_of,
+        ProcessEntry, ProcessId, Stat, Stop, WorkerGuard, WorkerProcess,
     };
     use crate::process_env::ProcessEnv;
     use crate::tempdir;
@@ -854,6 +884,11 @@ mod tests {
     /// Starts a stand-in worker that is a direct child of this process, with
     /// its control socket below `root`.
     fn spawn_child_worker(root: &Path) -> Child {
+        spawn_child_worker_running(root, FAKE_WORKER_SCRIPT)
+    }
+
+    /// [`spawn_child_worker`] whose shell body is `script`.
+    fn spawn_child_worker_running(root: &Path, script: &str) -> Child {
         // Hold the environment lock while spawning: the child copies the process
         // environment at spawn time, so this guard prevents a concurrent test's
         // override (e.g., of PATH, which the stand-in script needs to find `sleep`)
@@ -862,7 +897,7 @@ mod tests {
             let _guard = ProcessEnv::lock();
             Command::new("/bin/sh")
                 .arg0("/fake/target/debug/pohunek-sessiond")
-                .args(["-c", FAKE_WORKER_SCRIPT, "--daemon-socket-path"])
+                .args(["-c", script, "--daemon-socket-path"])
                 .arg(root.join("r/pohunek/daemon.sock"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1029,18 +1064,49 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_child_worker_is_not_a_leak() {
+    fn a_direct_child_worker_is_not_a_leak_but_does_not_outlive_the_guard() {
         let root = tempdir().expect("root");
         let mut worker = spawn_child_worker(root.path());
         let guard = WorkerGuard::watch(root.path());
         assert!(guard.survivors().is_empty());
+        // Dropping does not fail the test, and it ends the worker.
         drop(guard);
-        rustix::process::kill_process(
-            rustix::process::Pid::from_raw(i32::try_from(worker.id()).expect("pid")).expect("pid"),
-            rustix::process::Signal::TERM,
-        )
-        .expect("end the child worker");
+        let status = worker.wait().expect("reap the child worker");
+        assert!(
+            !status.success(),
+            "the guard ended the child worker: {status}"
+        );
+        assert!(try_child_workers_under(root.path())
+            .expect("process table")
+            .is_empty());
+    }
+
+    #[test]
+    fn a_child_worker_and_its_workload_are_ended_while_a_failing_test_unwinds() {
+        let root = tempdir().expect("root");
+        let pid_file = root.path().join("workload.pid");
+        let mut worker = spawn_child_worker_running(
+            root.path(),
+            &format!(
+                "sh -c 'echo $$ > {}; exec sleep 617' & wait",
+                pid_file.display()
+            ),
+        );
+        let workload: u32 = poll_until("the workload records its PID", || {
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+        });
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = WorkerGuard::watch(root.path());
+            panic!("original failure");
+        }));
+        let payload = outcome.expect_err("the closure panics");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"original failure"));
         worker.wait().expect("reap the child worker");
+        poll_until("the workload ends", || {
+            (!process_alive(workload)).then_some(())
+        });
     }
 
     #[test]

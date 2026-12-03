@@ -51,6 +51,26 @@ const SCENARIO_MARKER: &str = "owner-death-scenario";
 /// reporting, instead of blocking on standard input.
 const EXIT_MARKER: &str = "owner-death-exit";
 
+/// Third marker word: the child fails an assertion with its sessions live,
+/// unwinds its fixture and exits at once with [`UNWIND_EXIT_CODE`].
+const UNWIND_MARKER: &str = "owner-death-unwind";
+
+/// Fourth marker word: the child serves a durable daemon.
+const DURABLE_MARKER: &str = "owner-death-durable";
+
+/// Exit status of a child that unwound its fixture.
+const UNWIND_EXIT_CODE: i32 = 3;
+
+/// Ends the process the moment it drops, which is after every local declared
+/// later has dropped during an unwind.
+struct ExitAfterUnwind;
+
+impl Drop for ExitAfterUnwind {
+    fn drop(&mut self) {
+        std::process::exit(UNWIND_EXIT_CODE);
+    }
+}
+
 /// The line the child prints after it reported everything.
 const READY_LINE: &str = "ready";
 
@@ -104,7 +124,14 @@ async fn scenario_child_serving_workers() {
         return;
     }
     report("child-started");
-    let harness = Harness::start().await;
+    let unwind = arguments.iter().any(|argument| argument == UNWIND_MARKER);
+    // Declared before the harness so that it drops after it.
+    let _exit_after_unwind = unwind.then(|| ExitAfterUnwind);
+    let harness = if arguments.iter().any(|argument| argument == DURABLE_MARKER) {
+        Harness::start_durable().await
+    } else {
+        Harness::start().await
+    };
     let root = harness.env.root().to_path_buf();
     report(&format!("root={}", root.display()));
     report(&format!("socket={}", harness.socket().display()));
@@ -129,6 +156,7 @@ async fn scenario_child_serving_workers() {
         }
     }
     report(READY_LINE);
+    assert!(!unwind, "simulated assertion failure with live sessions");
     if arguments.iter().any(|argument| argument == EXIT_MARKER) {
         std::process::exit(0);
     }
@@ -272,12 +300,16 @@ fn assert_root_reaped(root: &Path, processes: &[(String, u32, String)]) {
             },
         );
     }
-    poll_until("no process of the killed scenario's root is left", || {
-        owner::try_scoped_identities(root)
-            .ok()
-            .filter(Vec::is_empty)
-            .map(|_| ())
-    });
+    // A scenario that unwound its fixture removed the root, which the scope
+    // criterion cannot resolve; its reported processes are checked above.
+    if root.exists() {
+        poll_until("no process of the killed scenario's root is left", || {
+            owner::try_scoped_identities(root)
+                .ok()
+                .filter(Vec::is_empty)
+                .map(|_| ())
+        });
+    }
     // The killed child never dropped its root; remove it here.
     let _ = std::fs::remove_dir_all(root);
 }
@@ -337,6 +369,34 @@ fn a_terminated_scenario_leaves_no_worker_or_session_of_its_root() {
 fn an_exiting_scenario_leaves_no_worker_or_session_of_its_root() {
     let status = end_and_assert_reaped(|_| {}, &[EXIT_MARKER]);
     assert_eq!(status.code(), Some(0), "the child exited without unwinding");
+}
+
+/// A test that fails with live sessions of a plain daemon ends them as its
+/// fixture unwinds.
+///
+/// The child unwinds its harness and exits at once (see [`ExitAfterUnwind`]),
+/// so the daemon thread never gets to drop the launcher, whose `kill_on_drop`
+/// would end the workers too, and the owner reaper helper is already stopped by
+/// the fixture's drop: only the guard of the fixture root can have ended them.
+#[test]
+fn a_failing_scenario_unwinding_its_fixture_leaves_no_worker_or_session() {
+    let status = end_and_assert_reaped(|_| {}, &[UNWIND_MARKER]);
+    assert_eq!(
+        status.code(),
+        Some(UNWIND_EXIT_CODE),
+        "the child unwound its fixture and exited: {status:?}"
+    );
+}
+
+/// The same for a durable daemon, whose workers are meant to outlive it.
+#[test]
+fn a_failing_scenario_unwinding_a_durable_fixture_leaves_no_worker_or_session() {
+    let status = end_and_assert_reaped(|_| {}, &[UNWIND_MARKER, DURABLE_MARKER]);
+    assert_eq!(
+        status.code(),
+        Some(UNWIND_EXIT_CODE),
+        "the child unwound its fixture and exited: {status:?}"
+    );
 }
 
 /// A missing reaper binary fails `TestEnv::new` fast, naming the build command.
