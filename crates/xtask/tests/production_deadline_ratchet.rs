@@ -66,11 +66,14 @@
 //! through its own impl block (`Fixture::new` never makes `Vec::new` or
 //! `Command::new` count), and a method call `.name(` only when the file
 //! defines or imports no other item of that name. A budget-named field,
-//! parameter or argument counts only when the same file arms a clock — a
+//! parameter or argument counts only when its own item arms a clock — a
 //! `Duration::from_*` constructor, an `Instant`, or a
-//! `tokio::time::timeout`/`sleep`/`thread::sleep` call — because config values
-//! that are only validated, serialized or asserted (the Hermes policy values)
-//! never run on a clock.
+//! `tokio::time::timeout`/`sleep`/`thread::sleep` call in the body of the
+//! enclosing `fn`, of a same-file helper it calls (transitively), or of a
+//! same-file caller of it — because config values that are only validated,
+//! serialized or asserted (the Hermes policy values) never run on a clock. A
+//! clock armed by another test of the same file does not count, and a binding
+//! outside every `fn` (a module-level `const` alias) is never armed by itself.
 //!
 //! Not counted: a tokio timer (a `timeout(..)` first argument or a
 //! `tokio::time::sleep(..)` argument) is exempted by a test item declared
@@ -709,6 +712,60 @@ fn arms_clock(skeleton: &str) -> bool {
         || skeleton.contains("thread::sleep")
 }
 
+/// For each `fn` of `fns`, whether a budget field or deadline argument inside
+/// it runs on a clock: its own body arms one, a helper it calls does
+/// (transitively), or a caller of it arms one in its own body. The scope is
+/// the use site's item, so a clock armed by an unrelated test of the same
+/// file never makes this item's budget count. A use site outside every `fn`
+/// (a module-level `const` alias) is never armed by itself.
+fn armed_fns(
+    skeleton: &str,
+    fns: &[FnDef<'_>],
+    call_list: &[Call<'_>],
+    resolved: &[Option<usize>],
+) -> Vec<bool> {
+    let own: Vec<bool> = fns
+        .iter()
+        .map(|def| def.body.0 < def.body.1 && arms_clock(&skeleton[def.body.0..def.body.1]))
+        .collect();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for (call, callee) in call_list.iter().zip(resolved) {
+        if let (Some(caller), Some(callee)) = (enclosing_fn(fns, call.name_start), callee) {
+            edges.push((caller, *callee));
+        }
+    }
+    // `down`: the item or a helper it calls (transitively) arms a clock.
+    // `up`: a transitive caller arms a clock in its own body.
+    let mut down = own.clone();
+    let mut up = vec![false; fns.len()];
+    loop {
+        let mut changed = false;
+        for &(caller, callee) in &edges {
+            if down[callee] && !down[caller] {
+                down[caller] = true;
+                changed = true;
+            }
+            if (own[caller] || up[caller]) && !up[callee] {
+                up[callee] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    down.iter().zip(&up).map(|(&d, &u)| d || u).collect()
+}
+
+/// Index of the innermost `fn` whose body holds `offset`.
+fn enclosing_fn(fns: &[FnDef<'_>], offset: usize) -> Option<usize> {
+    fns.iter()
+        .enumerate()
+        .filter(|(_, def)| def.body.0 < offset && offset < def.body.1)
+        .min_by_key(|(_, def)| def.body.1 - def.body.0)
+        .map(|(index, _)| index)
+}
+
 /// Identifiers the `use ..;` statements of `skeleton` bring into scope,
 /// over-approximated to every word of the statement.
 fn imported_names(skeleton: &str) -> BTreeSet<&str> {
@@ -1183,9 +1240,9 @@ fn resolve_call<'a>(
 /// The candidates that do not depend on the flagged helpers: timer, sleep,
 /// budget, carrier and deadline-argument positions. `resolved[i]` is the
 /// `FnDef` index call `call_list[i]` resolves to, when unambiguous. Budget
-/// fields and deadline arguments count only in a file that arms a clock
-/// (`arms_clock`): config values that are only validated, serialized or
-/// asserted never run on a clock.
+/// fields and deadline arguments count only at a use site whose item arms a
+/// clock (`armed`, from `armed_fns`): config values that are only validated,
+/// serialized or asserted never run on a clock.
 fn base_candidates(
     skeleton: &str,
     occurrences: &[(usize, &str)],
@@ -1193,7 +1250,7 @@ fn base_candidates(
     fns: &[FnDef<'_>],
     call_list: &[Call<'_>],
     resolved: &[Option<usize>],
-    arms_clock: bool,
+    armed: &dyn Fn(usize) -> bool,
 ) -> Vec<(usize, Kind, bool)> {
     let bytes = skeleton.as_bytes();
     let mut candidates: Vec<(usize, Kind, bool)> =
@@ -1206,13 +1263,12 @@ fn base_candidates(
             .into_iter()
             .map(|(at, tokio_timer)| (at, Kind::SleepArgument, tokio_timer)),
     );
-    if arms_clock {
-        candidates.extend(
-            budget_rhs_candidates(skeleton, occurrences, registry)
-                .into_iter()
-                .map(|at| (at, Kind::BudgetField, true)),
-        );
-    }
+    candidates.extend(
+        budget_rhs_candidates(skeleton, occurrences, registry)
+            .into_iter()
+            .filter(|&at| armed(at))
+            .map(|at| (at, Kind::BudgetField, true)),
+    );
     // A carrier runs on the std clock with a blocking run, which a paused
     // tokio clock does not virtualize, so it is never exempted by
     // `start_paused` — treated like `thread::sleep`.
@@ -1229,9 +1285,6 @@ fn base_candidates(
     // deadline runs on the real clock and is never virtualized. Counts only
     // in a file that arms a clock.
     for (call, def_index) in call_list.iter().zip(resolved) {
-        if !arms_clock {
-            continue;
-        }
         let Some(def_index) = def_index else {
             continue;
         };
@@ -1269,6 +1322,7 @@ fn base_candidates(
                     .filter(|&&(at, name)| {
                         argument_start <= at
                             && at < argument_end
+                            && armed(at)
                             && registry.registers(name, Registration::Constant)
                     })
                     .map(|&(at, _)| (at, Kind::DeadlineArgument, ambient_clock.is_none())),
@@ -1316,6 +1370,7 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
             .iter()
             .map(|call| resolve_call(call, &fns, &impls, &imported, &const_static))
             .collect();
+        let armed = armed_fns(skeleton, &fns, &call_list, &resolved);
         let base = base_candidates(
             skeleton,
             &occurrences,
@@ -1323,7 +1378,7 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
             &fns,
             &call_list,
             &resolved,
-            arms_clock(skeleton),
+            &|at| enclosing_fn(&fns, at).is_some_and(|index| armed[index]),
         );
         // A `fn` whose body already holds a finding arms a real-clock
         // deadline, so its calls in test code are findings too. Iterate to a
@@ -1654,7 +1709,7 @@ mod tests {
 
     #[test]
     fn a_scenario() {
-        let rig = Rig::start(\"pcand\");
+        let _started = Instant::now(); let rig = Rig::start(\"pcand\");
         assert_eq!(rig.config.deadline, DEFAULT_DEADLINE);
     }
 }
@@ -1702,7 +1757,10 @@ fn the_2169_helper_shape_makes_its_callers_findings() {
         "let mut config = Config { deadline: DEFAULT_DEADLINE };",
     );
     let chain = line_of(&text, "Self::start_with(tag, |_| {}).await");
-    let scenario = line_of(&text, "let rig = Rig::start(\"pcand\");");
+    let scenario = line_of(
+        &text,
+        "let _started = Instant::now(); let rig = Rig::start(\"pcand\");",
+    );
     assert!(
         binding > 0 && chain > 0 && scenario > 0,
         "the fixture needles vanished: {binding} {chain} {scenario}"
@@ -1885,7 +1943,7 @@ mod tests {
 
     #[test]
     fn a_scenario() {
-        let fixture = Fixture::new();
+        let _started = Instant::now(); let fixture = Fixture::new();
         let args: Vec<String> = Vec::new();
         let mut command = Command::new(\"tool\");
         command.arg(\"run\");
@@ -1902,7 +1960,10 @@ fn an_associated_helper_counts_only_through_its_own_impl() {
         &text,
         "Fixture { config: Config { deadline: DEFAULT_DEADLINE } }",
     );
-    let call = line_of(&text, "let fixture = Fixture::new();");
+    let call = line_of(
+        &text,
+        "let _started = Instant::now(); let fixture = Fixture::new();",
+    );
     assert!(binding > 0 && call > 0, "the fixture needles vanished");
     assert_eq!(
         lines(&scan),
@@ -1952,6 +2013,80 @@ fn a_config_only_budget_field_is_not_flagged_but_the_armed_one_is() {
     );
 }
 
+#[test]
+fn the_arms_clock_gate_is_scoped_to_the_use_site_not_the_file() {
+    // Three items of one file: a config-only test, a module-level alias used
+    // by a paused test, and an unrelated test that arms the clock. Only the
+    // item that arms a clock itself (or through a helper) counts.
+    let text = format!(
+        "{MS_ONLY_PRODUCTION}\n\
+         #[cfg(test)]\n\
+         mod tests {{\n\
+         const ALIAS_BUDGET: u64 = READ_TIMEOUT_MS;\n\
+         \n\
+         #[test]\n\
+         fn config_only() {{\n\
+         \x20   let config = Config {{ stop_grace_ms: READ_TIMEOUT_MS }};\n\
+         \x20   assert_eq!(config.stop_grace_ms, READ_TIMEOUT_MS);\n\
+         }}\n\
+         \n\
+         #[test]\n\
+         fn unrelated_clock() {{\n\
+         \x20   tokio::time::timeout(Duration::from_millis(50), fut).await;\n\
+         }}\n\
+         \n\
+         #[test]\n\
+         fn armed_directly() {{\n\
+         \x20   let config = Config {{ stop_grace_ms: READ_TIMEOUT_MS }};\n\
+         \x20   tokio::time::timeout(Duration::from_millis(50), fut).await;\n\
+         }}\n\
+         \n\
+         fn armed_helper() -> Config {{\n\
+         \x20   tokio::time::sleep(Duration::from_millis(1)).await;\n\
+         \x20   Config {{ stop_grace_ms: READ_TIMEOUT_MS }}\n\
+         }}\n\
+         \n\
+         #[test]\n\
+         fn calls_armed_helper() {{\n\
+         \x20   armed_helper();\n\
+         }}\n\
+         }}\n"
+    );
+    let direct = line_of(
+        &text,
+        "let config = Config { stop_grace_ms: READ_TIMEOUT_MS };",
+    );
+    let helper = line_of(&text, "Config { stop_grace_ms: READ_TIMEOUT_MS }");
+    assert!(direct > 0 && helper > 0, "the fixture needles vanished");
+    let scan = scan_one(DEMO, &text);
+    let budget_lines: Vec<usize> = scan
+        .counted
+        .iter()
+        .filter(|o| o.kind == Kind::BudgetField)
+        .map(|o| o.line)
+        .collect();
+    // `config_only` (a file-level gate would count it), the module-level
+    // alias and `unrelated_clock` stay out; the directly armed test and the
+    // armed helper count.
+    let armed_direct = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == "let config = Config { stop_grace_ms: READ_TIMEOUT_MS };")
+        .map(|(i, _)| i + 1)
+        .nth(1)
+        .expect("second binding");
+    let armed_helper = text
+        .lines()
+        .position(|l| l.trim() == "Config { stop_grace_ms: READ_TIMEOUT_MS }")
+        .expect("helper return")
+        + 1;
+    assert_eq!(
+        budget_lines,
+        [armed_direct, armed_helper],
+        "budget fields must count per use site: {scan:?}"
+    );
+}
+
 /// An `impl Trait` in parameter position (`impl FnOnce(..)`, `&mut impl ..`,
 /// `Option<impl ..>`, as in the real #2169 `Rig::start_with`) is a type, not
 /// an impl block: it must not shadow the real `impl Rig` when resolving
@@ -1994,20 +2129,20 @@ mod tests {
 
     #[test]
     fn a_scenario() {
-        let rig = Rig::start_with(\"pcand\", |_| {});
+        let _started = Instant::now(); let rig = Rig::start_with(\"pcand\", |_| {});
         assert_eq!(rig.config.deadline, DEFAULT_DEADLINE);
     }
 
     #[test]
     fn a_mut_scenario() {
-        let mut patch = |_: &mut Config| {};
+        let _started = Instant::now(); let mut patch = |_: &mut Config| {};
         let patched = Rig::patch_with(&mut patch);
         assert_eq!(patched.config.deadline, DEFAULT_DEADLINE);
     }
 
     #[test]
     fn an_option_scenario() {
-        let built = Rig::build_with(Some(|_: &mut Config| {}));
+        let _started = Instant::now(); let built = Rig::build_with(Some(|_: &mut Config| {}));
         assert_eq!(built.config.deadline, DEFAULT_DEADLINE);
     }
 }
@@ -2023,7 +2158,10 @@ fn an_impl_trait_parameter_is_not_an_impl_block() {
     );
     let binding_b = line_of(&text, "Config { deadline: DEFAULT_DEADLINE }");
     let armed_call = line_of(&text, "let _again = Self::armed();");
-    let scenario = line_of(&text, "let rig = Rig::start_with(\"pcand\", |_| {});");
+    let scenario = line_of(
+        &text,
+        "let _started = Instant::now(); let rig = Rig::start_with(\"pcand\", |_| {});",
+    );
     let mut_binding = line_of(
         &text,
         "let mut patch_config = Config { deadline: DEFAULT_DEADLINE };",
@@ -2037,7 +2175,7 @@ fn an_impl_trait_parameter_is_not_an_impl_block() {
     let mut_scenario = line_of(&text, "let patched = Rig::patch_with(&mut patch);");
     let option_scenario = line_of(
         &text,
-        "let built = Rig::build_with(Some(|_: &mut Config| {}));",
+        "let _started = Instant::now(); let built = Rig::build_with(Some(|_: &mut Config| {}));",
     );
     assert!(
         binding_a > 0
@@ -2209,11 +2347,12 @@ fn the_claude_package_shape_is_exempt_only_by_a_marker_on_or_above_the_line() {
 fn a_budget_binding_that_receives_the_production_constant_fails_and_a_read_does_not() {
     let line = statement_line();
     let field = fixture(&in_test(
-        "    let config = Config { stop_grace: VERSION_PROBE_TIMEOUT, ..Default::default() };",
+        "    let config = Config { stop_grace: VERSION_PROBE_TIMEOUT, ..Default::default() };\n    \
+         let _armed = Instant::now();",
     ));
     assert_eq!(lines(&scan_one(DEMO, &field)), [(line, Kind::BudgetField)]);
     let aliased = fixture(&in_test(
-        "    const WAIT: Duration = VERSION_PROBE_TIMEOUT;",
+        "    const WAIT: Duration = VERSION_PROBE_TIMEOUT;\n    let _armed = Instant::now();",
     ));
     assert_eq!(
         lines(&scan_one(DEMO, &aliased)),
