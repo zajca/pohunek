@@ -16,7 +16,8 @@
   not admit `pi` prompt acceptance, and no running session changes rule. A
   report under this rule may omit the
   kernel start identity, which the worker fills from the kernel peer; under any
-  other rule an omission is refused as `start_identity_missing`. No integration
-  handler drives the schema yet, so the daemon registry pairing is unchanged.
+  other rule an omission is refused as `start_identity_missing`. The Pi
+  package 1.5.0's `pi-launch-hook-v1` handler drives the schema and its
+  `-e` extension, so the daemon registry pairs it with that handler.
   See
   [hooks and launch rules](concepts/sessions.md#which-process-may-report-the-conversation-id).

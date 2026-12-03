@@ -70,6 +70,7 @@ mod muse_hook;
 mod native_recovery;
 mod native_supersede;
 mod pending_terminal_commit;
+mod pi_launch_hook;
 mod process_evidence;
 mod prompt_accepted;
 mod session_tree;
@@ -14519,6 +14520,37 @@ async fn report_agent_reconfigures_detector_and_release_restores_default_config(
     let restored_config = detector_config_rx.borrow().config.clone();
     assert_eq!(title_activity(&restored_config, "profile-only-title"), None);
 
+    registry.stop(&created.id).await.expect("stop the session");
+}
+
+#[tokio::test]
+async fn a_repeated_detector_config_does_not_reconfigure_the_detector() {
+    // A Pi launch reports its idle OSC 7501 record before its identity report.
+    // The identity report sends the detector config again; reconfiguring on a
+    // duplicate would drop that record and leave the session on the screen.
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry
+        .create(params())
+        .await
+        .expect("create shell session");
+
+    let (before, after) = {
+        let sessions = registry.inner.sessions.lock().await;
+        let entry = sessions.get(&created.id).expect("session entry");
+        let config = entry.detector_config.borrow().config.clone();
+        let before = entry.detector_config.borrow().generation;
+        super::send_detector_config(entry, config);
+        let after = entry.detector_config.borrow().generation;
+        (before, after)
+    };
+
+    assert_eq!(
+        after, before,
+        "a duplicate detector config must not reset the detector"
+    );
     registry.stop(&created.id).await.expect("stop the session");
 }
 

@@ -506,6 +506,45 @@ async fn adding_or_dropping_an_integration_is_an_incompatible_difference() {
 }
 
 #[tokio::test]
+async fn a_pi_launch_hook_coexists_with_a_retained_version_without_an_integration() {
+    let v = versions("selection-pi-launch", None).await;
+    let created = v
+        .fixture
+        .registry
+        .create(new_params(&v.dir))
+        .await
+        .expect("create");
+
+    let new = Package::pi_launch_hook("2.0.0");
+    let installed = install(&v.fixture, &new, true).await;
+    assert!(
+        installed.package.selected,
+        "a launch hook coexists with a 1.4.0-style version that declares nothing"
+    );
+    assert_eq!(installed.package.selection_blocked, None);
+    assert_eq!(v.fixture.serving(RUNTIME), Some(new.digest.clone()));
+    let retained = v
+        .fixture
+        .registry
+        .retained_package_digests()
+        .await
+        .expect("retained");
+    assert!(
+        retained.contains(&v.old.digest),
+        "the 1.4.0-style session keeps its pin"
+    );
+
+    v.fixture
+        .registry
+        .packages()
+        .package_select(select(&v.old.digest))
+        .await
+        .expect("the old version is compatible too");
+    assert_eq!(v.fixture.serving(RUNTIME), Some(v.old.digest.clone()));
+    end(&v.fixture, &created.id).await;
+}
+
+#[tokio::test]
 async fn the_same_integration_in_a_package_without_references_is_never_held_back() {
     let v = versions("selection-unreferenced", Some(SUBAGENT)).await;
     let new = update("2.0.0", Some(IDENTITY));

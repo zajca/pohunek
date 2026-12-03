@@ -212,6 +212,10 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         id: "assigned-reference-prefix-v1",
         since: "0.46.0",
     },
+    RuntimeFeature {
+        id: "integration-pi-launch-hook-v1",
+        since: "0.46.0",
+    },
 ];
 
 /// The ids of [`RUNTIME_FEATURES`], in registry order: what `host.inspect`
@@ -316,6 +320,10 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
     FeatureGate {
         feature: "integration-claude-launch-hook-v1",
         rule: GateRule::Value("integration.handler", "claude-launch-hook-v1"),
+    },
+    FeatureGate {
+        feature: "integration-pi-launch-hook-v1",
+        rule: GateRule::Value("integration.handler", "pi-launch-hook-v1"),
     },
     FeatureGate {
         feature: "version-probe-open-range-v1",

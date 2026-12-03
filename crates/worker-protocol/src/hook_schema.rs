@@ -544,11 +544,9 @@ const IDENTITY_SUBAGENT_V1: HookSchema = HookSchema {
 /// started and cannot be recognized by its executable name, so it takes the
 /// launch rule that designates the root alone ([`LaunchProcess::RootInProcess`]).
 ///
-/// No integration handler drives it yet: a schema lists a handler only in the
-/// change that registers it, and the daemon refuses a runtime definition that
-/// names a handler it does not compile. A runtime definition may still name
-/// this schema without a handler (`[integration] hook_schema`), which is how a
-/// runtime reports hooks core runs for it.
+/// The `pi-launch-hook-v1` handler drives it. A runtime definition may also
+/// name this schema without a handler (`[integration] hook_schema`), which is
+/// how a runtime reports hooks core runs for it.
 ///
 /// Both provider lists are the schema's own
 /// ([`IDENTITY_PROMPT_NESTED_PROVIDERS`], [`IDENTITY_PROMPT_PROMPT_PROVIDERS`]).
@@ -556,7 +554,7 @@ const IDENTITY_SUBAGENT_V1: HookSchema = HookSchema {
 /// list admits a provider to every schema that reads it.
 const IDENTITY_PROMPT_V1: HookSchema = HookSchema {
     id: "identity-prompt-v1",
-    handlers: &[],
+    handlers: &["pi-launch-hook-v1"],
     identity_providers: IDENTITY_PROMPT_NESTED_PROVIDERS,
     subagent_providers: &[],
     prompt_providers: IDENTITY_PROMPT_PROMPT_PROVIDERS,
@@ -640,7 +638,12 @@ mod tests {
 
     #[test]
     fn every_handler_belongs_to_exactly_one_schema() {
-        for handler in ["codex-hook-v1", "claude-hook-v1", "hermes-hook-v1"] {
+        for handler in [
+            "codex-hook-v1",
+            "claude-hook-v1",
+            "hermes-hook-v1",
+            "pi-launch-hook-v1",
+        ] {
             assert!(is_known_hook_handler(handler), "{handler}");
             let owners = hook_schemas()
                 .iter()
@@ -663,8 +666,12 @@ mod tests {
             Some("identity-subagent-v1")
         );
         assert!(
-            super::hook_schema_for_handler("pi-launch-hook-v1").is_none(),
-            "no compiled handler drives the prompt schema yet"
+            super::hook_schema_for_handler("pi-launch-hook-v1").is_some(),
+            "the Pi launch handler drives the prompt schema"
+        );
+        assert_eq!(
+            super::hook_schema_for_handler("pi-launch-hook-v1").map(|schema| schema.id),
+            Some("identity-prompt-v1")
         );
         assert!(super::hook_schema_for_handler("acme-v1").is_none());
     }
@@ -672,10 +679,7 @@ mod tests {
     #[test]
     fn the_prompt_schema_admits_identity_release_and_prompt_acceptance_only() {
         let schema = hook_schema("identity-prompt-v1").expect("registered");
-        assert!(
-            schema.handlers.is_empty(),
-            "a schema lists a handler only once it is registered"
-        );
+        assert_eq!(schema.handlers, &["pi-launch-hook-v1"]);
         assert_eq!(schema.launch_process, LaunchProcess::RootInProcess);
         assert_eq!(schema.ancestry, AncestryMatcher::ManagedPtyDescendant);
         for action in [
@@ -756,7 +760,7 @@ mod tests {
             [
                 "identity-v1 handlers=[\"hermes-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[] prompt=[] actions=[\"identity_report\", \"identity_release\", \"notification_create\"] launch=FrozenRootEntrypoint ancestry=ManagedPtyDescendant nested_active=true",
                 "identity-subagent-v1 handlers=[\"codex-hook-v1\", \"claude-hook-v1\", \"muse-hook-v1\", \"cline-hook-v1\", \"claude-launch-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[\"codex\", \"claude\", \"muse\", \"cline\"] prompt=[\"claude\"] actions=[\"identity_report\", \"identity_release\", \"subagent_start\", \"subagent_stop\", \"subagent_snapshot\", \"prompt_accepted\", \"notification_create\"] launch=NamedForProvider ancestry=ManagedPtyDescendant nested_active=true",
-                "identity-prompt-v1 handlers=[] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[] prompt=[\"pi\"] actions=[\"identity_report\", \"identity_release\", \"prompt_accepted\"] launch=RootInProcess ancestry=ManagedPtyDescendant nested_active=true",
+                "identity-prompt-v1 handlers=[\"pi-launch-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[] prompt=[\"pi\"] actions=[\"identity_report\", \"identity_release\", \"prompt_accepted\"] launch=RootInProcess ancestry=ManagedPtyDescendant nested_active=true",
             ]
         );
     }

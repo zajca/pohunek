@@ -372,7 +372,7 @@ async fn integration_status_accepts_null_at_daemon_boundary() {
 
     let result: IntegrationStatusResult =
         serde_json::from_value(payload).expect("deserialize status result");
-    assert_eq!(result.agents.len(), 2);
+    assert_eq!(result.agents.len(), 3);
     assert!(result.agents.iter().all(|agent| agent.available));
     assert!(result
         .agents
@@ -424,6 +424,8 @@ async fn the_daemon_doctor_names_the_remedy_of_each_launch_handler_state() {
     let xdg = XdgGuard::set_all_after("doc-lh", |_env| {});
     let claude = xdg.home().join(".claude");
     std::fs::create_dir_all(&claude).expect("create the Claude home");
+    let pi = xdg.home().join(".pi/agent");
+    std::fs::create_dir_all(&pi).expect("create the Pi home");
     let socket = temp_socket("doc-lh");
     let (shutdown, server, _) = spawn_server_serving_official_runtimes_in(
         &socket,
@@ -450,6 +452,12 @@ async fn the_daemon_doctor_names_the_remedy_of_each_launch_handler_state() {
         );
         panic!("a clean home is ok: {clean:?}; integration findings: {findings}");
     }
+    let pi_clean = pi_doctor_check(&mut framed, "doctor-pi-clean").await;
+    assert_eq!(
+        pi_clean.status,
+        protocol::DoctorStatus::Ok,
+        "a launch-hook Pi home is ok: {pi_clean:?}"
+    );
 
     // M1: the hooks an earlier release installed are still registered.
     pohunek_daemon::integration::install_claude(&claude).expect("seed the v1 install");
@@ -507,6 +515,23 @@ async fn claude_doctor_check(
     framed: &mut Framed<UnixStream, LinesCodec>,
     label: &str,
 ) -> protocol::DoctorCheck {
+    doctor_check(framed, label, "agent_integration_claude").await
+}
+
+/// The `agent_integration_pi` check of one `daemon.doctor` call.
+async fn pi_doctor_check(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    label: &str,
+) -> protocol::DoctorCheck {
+    doctor_check(framed, label, "agent_integration_pi").await
+}
+
+/// The daemon doctor check named `name` of one call.
+async fn doctor_check(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    label: &str,
+    name: &str,
+) -> protocol::DoctorCheck {
     let response = exchange(
         framed,
         &Request::make(label, method::DAEMON_DOCTOR, Value::Null),
@@ -518,8 +543,8 @@ async fn claude_doctor_check(
         .report
         .checks
         .into_iter()
-        .find(|check| check.name == "agent_integration_claude")
-        .unwrap_or_else(|| panic!("{label}: the doctor reports the Claude integration"))
+        .find(|check| check.name == name)
+        .unwrap_or_else(|| panic!("{label}: the doctor reports {name}"))
 }
 
 #[tokio::test]
@@ -622,7 +647,7 @@ async fn integration_uninstall_and_doctor_run_at_daemon_boundary() {
     let all_doctor: IntegrationDoctorResult =
         serde_json::from_value(ok_payload(exchange(&mut framed, &all_doctor).await))
             .expect("deserialize unfiltered doctor result");
-    assert_eq!(all_doctor.agents.len(), 2);
+    assert_eq!(all_doctor.agents.len(), 3);
 
     let unknown = Request::make(
         "integration-doctor-unknown",

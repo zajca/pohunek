@@ -127,6 +127,7 @@ The features this core implements:
 | `package-setup-v1` | 0.45.0 | `[setup.<name>]` (see [Declaring package setup entries](#declaring-package-setup-entries)) |
 | `transcripts-cline-session-v1` | 0.45.0 | `[transcripts] parser = "cline-session-v1"` (see [Cline session manifests](#cline-session-manifests)) |
 | `integration-claude-launch-hook-v1` | 0.46.0 | `integration.handler = "claude-launch-hook-v1"` |
+| `integration-pi-launch-hook-v1` | 0.46.0 | `integration.handler = "pi-launch-hook-v1"` |
 | `placement-owned-helper-v1` | 0.46.0 | `[placement] owned_helpers` |
 | `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
 
@@ -295,7 +296,10 @@ daemon's base environment, else the default below that environment's `HOME`) and
 never expands a `~`. A runtime that names a daemon-run integration handler
 needs the table, or `integration install` answers `agent_config_home_undeclared`
 for it. A runtime without an integration (Pi) may omit it; Pi keeps declaring
-its conversation root under `[native_reference.existence]`.
+its conversation root under `[native_reference.existence]`. A launch handler
+that never reads the home makes the table informational: a missing or
+symlinked home is not a setup gap, and a `~` path for the variable does not
+refuse the launch.
 
 A runtime whose variable holds a parent of its home declares `subdir`
 (`requires = ["config-home-subdir-v1"]`): with `env = "XDG_CONFIG_HOME"`,
@@ -895,6 +899,13 @@ that uninstall, and the doctor reports `legacy_hooks_installed` (severity
 `warning`). Profile arguments that already set `--settings` are refused with
 `integration_launch_arg_conflict`. The details are in
 [Claude package: hook delivery](claude-package.md#hook-delivery).
+`pi-launch-hook-v1` (feature `integration-pi-launch-hook-v1`, hook schema
+`identity-prompt-v1`) writes one session-private extension and passes it with
+`-e`, beside the user's own Pi extensions and without touching the config
+home. `install` writes no hooks, `status` reports `current` with no asset
+paths, and `uninstall` reports `not_installed`. Its report comes from the Pi
+root process and is verified by the schema's `RootInProcess` launch rule. The
+details are in [Pi package: hook delivery](pi-package.md#hook-delivery).
 `cline-hook-v1` (feature `integration-cline-hook-v1`, hook schema
 `identity-subagent-v1`, reference kind `id`) keeps a Cline session in the TUI's
 process tree and reports its identity and subagents. Without sandbox mode Cline
@@ -1641,11 +1652,14 @@ integration differs cannot become the selected one while something still
 references the old version. The integration of a version is the pair of its
 `[integration]` handler id and hook schema id, or none; versions of one package
 are compatible only when the pairs are equal (adding or dropping an integration
-is a difference too), with one exception: `claude-hook-v1` and
+is a difference too), with two exceptions: `claude-hook-v1` and
 `claude-launch-hook-v1` with the same hook schema are compatible, because a
 launch of the launch delivery injects nothing while the install delivery's hooks
-are registered, so a session of either version reports exactly once. A retained
-version whose descriptor or root cannot be read counts as incompatible.
+are registered, so a session of either version reports exactly once; and a
+handler that injects its hooks at launch is compatible with a version that
+declares no integration, because that older version installed nothing and the
+launch hook writes only session-private input. A retained version whose
+descriptor or root cannot be read counts as incompatible.
 
 - A version is *held back* while a live, lost or resumable session or a host
   profile pin (the references that block `uninstall`) uses another version of

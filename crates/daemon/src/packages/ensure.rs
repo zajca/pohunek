@@ -1969,9 +1969,13 @@ fn report_home_gap(
     report.gap_for(runtime, profile, code, &detail);
 }
 
-/// Gaps a runtime whose declared config home is not admitted. The package is
-/// still planned and the home is never created: the step only reads the home.
+/// Gaps a runtime whose declared config home is not admitted. A handler that
+/// never reads the home has no gap. The package is still planned and the home
+/// is never created: the step only reads the home.
 fn config_home_gap(plan: &PlanInputs<'_>, definition: &RuntimeDefinition, report: &mut Report) {
+    if !crate::integration::handler_uses_config_home(definition) {
+        return;
+    }
     let Some(declared) = definition.config_home() else {
         return;
     };

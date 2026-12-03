@@ -27,13 +27,14 @@ const HERMES_REPORTED_ACTIONS: &[HookAction] = &[
 ];
 
 /// The closed handler registry, in a stable order.
-pub(super) static REGISTRY: [Handler; 6] = [
+pub(super) static REGISTRY: [Handler; 7] = [
     Handler::Daemon(&CodexHook),
     Handler::Daemon(&ClaudeHook),
     Handler::Daemon(&super::claude_launch::CLAUDE_LAUNCH_HOOK),
     Handler::CliRun(&HERMES_HOOK),
     Handler::Daemon(&super::muse::MUSE_HOOK),
     Handler::Daemon(&super::cline::CLINE_HOOK),
+    Handler::Daemon(&super::pi::PI_LAUNCH_HOOK),
 ];
 
 /// Handler of the Codex hook asset set.

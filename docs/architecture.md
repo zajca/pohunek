@@ -2130,7 +2130,8 @@ Trust boundary:
   `FrozenRootEntrypoint` (`identity-v1`), which also pins the entrypoint image,
   and `RootInProcess` (`identity-prompt-v1`), which drops the pinning and keeps
   the peer and generation binding, so an `exec` inside the root keeps the launch
-  identity. The public `session.report_native_id` fallback admits
+  identity. The Pi package uses `RootInProcess` from 1.5.0 for the extension it
+  injects with `-e`. The public `session.report_native_id` fallback admits
   only the PTY root's own process and refuses `identity-v1` sessions. Under every schema the worker refuses a report from a
   process that is neither the process it names nor a descendant of it
   (`peer_outside_subject`). Authenticated agent
