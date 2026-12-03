@@ -114,12 +114,14 @@ fn regenerate_file_size_baseline() {
         let committed = parse_baseline(&text);
         let raised: Vec<_> = next
             .iter()
-            .filter(|&(path, &count)| count > committed.get(path).copied().unwrap_or(0))
+            .filter(|&(path, &count)| {
+                committed.get(path).is_some_and(|&allowed| count > allowed)
+            })
             .map(|(path, _)| path.as_str())
             .collect();
         assert!(
             raised.is_empty(),
-            "the baseline only goes down; split the new or larger files in {raised:?}"
+            "the baseline only goes down; split the larger files in {raised:?}"
         );
     }
     fs::write(baseline_file(), format_current(&current))

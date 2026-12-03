@@ -21,7 +21,8 @@ crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
 crates/daemon/src/session/mod.rs 11717
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6245
-crates/daemon/src/session/reconcile.rs 26923
+crates/daemon/src/session/reconcile.rs 7539
+crates/daemon/src/session/reconcile/tests.rs 19238
 crates/daemon/src/session/tests.rs 34492
 crates/daemon/src/store/mod.rs 3959
 crates/daemon/src/worktree/tests.rs 3342
