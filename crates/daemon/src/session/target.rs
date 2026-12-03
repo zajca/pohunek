@@ -1118,7 +1118,7 @@ impl SessionRegistry {
         let (detector_resize, detector_resize_rx) = watch::channel((rows, cols));
         let (detector_config, detector_config_rx) = watch::channel(DetectorConfigUpdate {
             generation: 0,
-            config: default_detector_config.clone(),
+            config: self.apply_detector_startup_grace(default_detector_config.clone()),
         });
         let (detector_preview, detector_preview_rx) = mpsc::channel(1);
         let (input_ready_tx, input_ready) = watch::channel(false);
@@ -1203,6 +1203,8 @@ impl SessionRegistry {
             displaced_pending: Vec::new(),
             not_durable_logged: HashSet::new(),
             runtime: started.handle.clone(),
+            #[cfg(feature = "test-util")]
+            detection_startup_grace: self.inner.config.detection_startup_grace,
             job: Some(generation.clone()),
             generation_malformed: false,
             desired_state: DesiredState::Running,

@@ -379,6 +379,8 @@ impl Fixture {
                 agents_dir: Some(agents),
                 host_state_dir: Some(env.root().join("host-state")),
                 procwatch_poll: std::time::Duration::from_millis(100),
+                #[cfg(feature = "test-util")]
+                detection_startup_grace: Some(std::time::Duration::ZERO),
                 ..SessionRegistryConfig::default()
             },
             env.state_home().join("pohunek/plugins"),

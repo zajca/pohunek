@@ -4282,6 +4282,8 @@ async fn codex_captured_startup_dialog(
         agents_dir: Some(agents_dir),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         ..support::hermetic_registry_config()
     };
     let deadline_hold = arm_readiness_deadline_hold(&mut config);
@@ -4460,6 +4462,8 @@ async fn a_refused_codex_create_whose_worker_freezes_is_still_rolled_back() {
         agents_dir: Some(agents_dir),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         stop_grace: FROZEN_STOP_GRACE,
         kill_reap_deadline: FROZEN_STOP_GRACE * 2,
         terminal_commit_wait: FROZEN_STOP_GRACE * 3,
@@ -5033,6 +5037,8 @@ async fn assert_kept_session_defers_the_prompt(tag: &str, input_ack_timeout_ms: 
         host_state_dir: Some(socket.dir.join("host-state")),
         store_path: Some(socket.dir.join("metadata.jsonl")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         ..support::hermetic_registry_config()
     };
     let deadline_hold = arm_readiness_deadline_hold(&mut config);
@@ -5176,6 +5182,8 @@ async fn claude_kept_session_empty_input_is_no_keep() {
         agents_dir: Some(agents_dir),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         ..support::hermetic_registry_config()
     };
     let (shutdown, handle, _) =
@@ -5216,6 +5224,8 @@ async fn claude_kept_session_answered_dialog_alone_delivers_nothing() {
         agents_dir: Some(agents_dir),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         ..support::hermetic_registry_config()
     };
     let deadline_hold = arm_readiness_deadline_hold(&mut config);
@@ -5325,6 +5335,8 @@ async fn claude_kept_session_restart_after_answer_drops_the_deferred_prompt() {
         store_path: Some(socket.dir.join("metadata.jsonl")),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         // timing-allowed: #2406 the restart must outlast the worker lease.
         worker_connect_deadline: std::time::Duration::from_secs(30),
         ..support::hermetic_registry_config()
@@ -5463,6 +5475,8 @@ async fn claude_kept_session_dead_worker_restart_keeps_the_record() {
         store_path: Some(socket.dir.join("metadata.jsonl")),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         // timing-allowed: #2406 the restart must outlast the worker lease.
         worker_connect_deadline: std::time::Duration::from_secs(30),
         ..support::hermetic_registry_config()
@@ -5593,6 +5607,8 @@ async fn claude_kept_session_stopped_record_survives_restart() {
         store_path: Some(socket.dir.join("metadata.jsonl")),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         // timing-allowed: #2406 the restart must outlast the worker lease.
         worker_connect_deadline: std::time::Duration::from_secs(30),
         ..support::hermetic_registry_config()
@@ -5713,6 +5729,8 @@ async fn claude_kept_session_stop_discards_the_deferred_prompt() {
         agents_dir: Some(agents_dir),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         ..support::hermetic_registry_config()
     };
     let deadline_hold = arm_readiness_deadline_hold(&mut config);
@@ -5808,6 +5826,8 @@ async fn claude_kept_session_restart_drops_the_deferred_prompt() {
         store_path: Some(socket.dir.join("metadata.jsonl")),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         // timing-allowed: #2406 the restart must outlast the worker lease.
         worker_connect_deadline: std::time::Duration::from_secs(30),
         ..support::hermetic_registry_config()
@@ -6629,6 +6649,8 @@ async fn codex_initial_input_is_refused_while_a_stale_idle_title_survives_under_
         agents_dir: Some(agents_dir),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         ..support::hermetic_registry_config()
     };
     let deadline_hold = arm_readiness_deadline_hold(&mut config);
@@ -6713,6 +6735,8 @@ async fn codex_initial_input_is_delivered_once_the_update_popup_clears_and_the_t
         agents_dir: Some(agents_dir),
         host_state_dir: Some(socket.dir.join("host-state")),
         initial_input_startup_grace: CODEX_POPUP_GRACE,
+        #[cfg(feature = "test-util")]
+        detection_startup_grace: Some(std::time::Duration::ZERO),
         ..support::hermetic_registry_config()
     };
     let deadline_hold = arm_readiness_deadline_hold(&mut config);
