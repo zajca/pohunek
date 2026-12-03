@@ -274,6 +274,23 @@ fn notify_asset(agent: &str) -> PathBuf {
     super::runnable_script(agent, "pohunek-agent-notify.sh")
 }
 
+/// Waits for the next `agent_state` event on `events`.
+async fn next_agent_state(
+    events: &mut tokio::sync::broadcast::Receiver<Arc<protocol::Event>>,
+) -> protocol::AgentStateEvent {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("agent_state event timeout")
+            .expect("agent_state event");
+        if event.event() == protocol::event::AGENT_STATE {
+            return serde_json::from_value(event.payload().clone())
+                .expect("valid agent_state event");
+        }
+    }
+}
+
 /// Hook schema the notification tests launch their worker with.
 const NOTIFY_SCHEMA: &str = "identity-subagent-v1";
 
@@ -512,6 +529,208 @@ async fn notify_hook_delivers_through_the_worker_socket_to_a_created_notificatio
     assert_eq!(reply["ok"]["created"], json!(true), "{reply}");
     assert_eq!(reply["ok"]["record"]["agent_kind"], json!("codex"));
     assert_eq!(reply["ok"]["record"]["session_id"], json!(session));
+}
+
+/// A real Claude `StopFailure` payload through the real notification hook, a
+/// real worker and the session registry: the typed class becomes the same
+/// in-memory `agent_error` condition Pi reports, the provider text never
+/// reaches a request, a reply, a snapshot or a wait progress, and the next
+/// `working` edge clears it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario walks the hook, the session condition and the wire end to end"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_stop_failure_hook_becomes_the_session_condition_and_clears_on_the_next_turn() {
+    const PROVIDER_TEXT: &str = "ph-claude-stop-failure-2668";
+    let root = crate::test_support::scoped_dir("ph-notify-stop-failure-");
+    let notifications = crate::test_support::scoped_dir("ph-notify-stop-failure-data-");
+    let daemon = DaemonStub::spawn(&root, &notifications);
+    let payload = json!({
+        "hook_event_id": "evt-stop-failure-2668",
+        "error": "authentication_failed",
+        "error_details": {"message": PROVIDER_TEXT, "status": 401},
+        "last_assistant_message": format!(
+            "Error: 401 authentication_error: {PROVIDER_TEXT}"
+        ),
+    });
+    // The provider payload closes the hook's stdin; `; true` keeps the shell
+    // from exec-ing the hook, so the hook's parent is the PTY root the worker
+    // attests.
+    let script = format!(
+        "printf '%s' {} | /bin/sh {} stop_failure; true",
+        super::shell_single_quote(&payload.to_string()),
+        notify_asset("claude").display()
+    );
+    let session = daemon.hold_session().await;
+    let id = protocol::SessionId(session.clone());
+    let report = |activity: protocol::AgentActivity, seq: u64| protocol::SessionReportAgentParams {
+        session_id: id.clone(),
+        source: "pohunek:claude".to_owned(),
+        agent: "claude".to_owned(),
+        activity: Some(activity),
+        seq: Some(protocol::ReportSequence::new(seq)),
+        pid: None,
+        pid_start_identity: None,
+        monotonic_sequence: None,
+        agent_session_id: None,
+        agent_session_path: None,
+        retryable_admission: false,
+    };
+    // A StopFailure ends a turn, so the report needs that live turn to attach
+    // to. The detector still reads `working` when the hook lands.
+    assert!(
+        daemon
+            .sessions
+            .report_agent(report(protocol::AgentActivity::Working, 1))
+            .await
+            .recorded,
+        "the failed turn is open"
+    );
+    let cursor = daemon
+        .sessions
+        .turn_events()
+        .cursor(daemon.sessions.turn_events().latest());
+    let mut launch = initialize(
+        &root,
+        &script,
+        protocol::PROTOCOL_VERSION.get(),
+        NOTIFY_SCHEMA,
+    );
+    launch.session_id = SessionId::new(&session).expect("held session id");
+    let (worker, task, _socket) = start_worker_initialized_as(&root, launch, &session).await;
+
+    Box::pin(pohunek_test_support::wait::wait_until(
+        "the daemon records the failed turn",
+        || async {
+            daemon
+                .sessions
+                .inspect(&id)
+                .await
+                .is_ok_and(|session| session.agent_error.is_some())
+                .then_some(())
+        },
+    ))
+    .await;
+
+    let inspected = daemon
+        .sessions
+        .inspect(&id)
+        .await
+        .expect("inspect the session");
+    let condition = inspected
+        .agent_error
+        .expect("the failed turn is a condition");
+    assert_eq!(condition.class, protocol::AgentErrorClass::Credential);
+    assert!(condition.at_ms > 0, "the condition names its time");
+    assert_eq!(
+        inspected.condition(),
+        protocol::SessionCondition::AgentError
+    );
+    let listed = daemon.sessions.list().await;
+    assert_eq!(
+        listed
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.agent_error)
+            .map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential)
+    );
+
+    let mut wire = serde_json::to_string(&daemon.request_lines()).expect("serialize requests");
+    wire.push_str(&serde_json::to_string(&daemon.reply_lines()).expect("serialize replies"));
+    wire.push_str(&serde_json::to_string(&inspected).expect("serialize inspect"));
+    wire.push_str(&serde_json::to_string(&listed).expect("serialize list"));
+
+    // A non-working transition after the hook keeps the class in the event and
+    // the snapshot alike: the detector's own idle edge does not clear it.
+    let mut events = daemon.sessions.subscribe();
+    assert!(
+        daemon
+            .sessions
+            .report_agent(report(protocol::AgentActivity::Idle, 2))
+            .await
+            .recorded,
+        "the detector's idle edge is reported"
+    );
+    let idle_event = next_agent_state(&mut events).await;
+    assert_eq!(idle_event.activity, protocol::AgentActivity::Idle);
+    assert_eq!(
+        idle_event.agent_error.map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential),
+        "the event keeps the hook class after idle"
+    );
+    let held = daemon
+        .sessions
+        .inspect(&id)
+        .await
+        .expect("inspect after idle");
+    assert_eq!(
+        held.agent_error.map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential),
+        "the hook condition survives a non-working transition: {held:?}"
+    );
+    assert_eq!(
+        held.agent_error, idle_event.agent_error,
+        "the event and the snapshot agree"
+    );
+    wire.push_str(&serde_json::to_string(&held).expect("serialize held inspect"));
+    wire.push_str(&serde_json::to_string(&idle_event).expect("serialize idle event"));
+
+    let params = protocol::SessionWaitTurnParams::new(
+        vec![id.clone()],
+        vec![protocol::SessionTurnEventKind::TurnError],
+        Some(cursor),
+        Some(protocol::MAX_SESSION_WAIT_MS),
+    )
+    .expect("valid turn wait");
+    let waited = daemon
+        .sessions
+        .wait_turn(&params)
+        .await
+        .expect("session.wait_turn");
+    assert_eq!(waited.reason, protocol::SessionWaitTurnReason::Event);
+    assert_eq!(
+        waited.event.as_ref().map(|event| event.kind),
+        Some(protocol::SessionTurnEventKind::TurnError)
+    );
+    assert_eq!(
+        waited
+            .progress
+            .first()
+            .and_then(|progress| progress.agent_error)
+            .map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential)
+    );
+    wire.push_str(&serde_json::to_string(&waited).expect("serialize wait"));
+
+    assert!(
+        !wire.contains(PROVIDER_TEXT),
+        "the provider text must never reach the wire: {wire}"
+    );
+    assert!(
+        daemon.records().is_empty(),
+        "an error turn report is never stored"
+    );
+
+    let reported = daemon
+        .sessions
+        .report_agent(report(protocol::AgentActivity::Working, 3))
+        .await;
+    assert!(reported.recorded, "the next turn starts");
+    let cleared = daemon
+        .sessions
+        .inspect(&id)
+        .await
+        .expect("inspect the session");
+    assert!(
+        cleared.agent_error.is_none(),
+        "the next working edge clears the condition: {cleared:?}"
+    );
+
+    drop(worker);
+    task.abort();
+    daemon.release_session(&session).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

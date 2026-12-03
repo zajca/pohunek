@@ -338,6 +338,19 @@ impl Fixture {
         session: &str,
         seq: u32,
     ) -> Result<Value, ProtocolError> {
+        self.report_kind_with_class(provider, kind, session, seq, None)
+            .await
+    }
+
+    /// Reports a hook notification that carries a closed error class.
+    pub(super) async fn report_kind_with_class(
+        &self,
+        provider: &str,
+        kind: &str,
+        session: &str,
+        seq: u32,
+        class: Option<&str>,
+    ) -> Result<Value, ProtocolError> {
         let mut params = json!({
             "source": {
                 "provider": provider,
@@ -351,6 +364,9 @@ impl Fixture {
             "session_id": session,
             "source_id": format!("{provider}:{session}:stop:{seq}"),
         });
+        if let Some(class) = class {
+            params["metadata"] = json!({"agent_error_class": class});
+        }
         // The reserved turn key belongs to `turn_completed` reports only.
         if kind == "turn_completed" {
             params["dedupe_key"] = json!(format!("turn:{session}"));
@@ -1348,6 +1364,25 @@ async fn a_flap_between_two_hook_stops_inside_the_window_is_one_logical_turn() {
 }
 
 #[tokio::test]
+async fn a_hook_error_report_without_a_live_turn_sets_no_condition() {
+    let fixture = Fixture::new(SessionRegistryConfig::default());
+    let session = fixture.session("turn-error-without-turn").await;
+    fixture.activity(&session, "idle").await;
+
+    let answered = ok(fixture
+        .report_kind_with_class("claude", "error", &session, 1, Some("credential"))
+        .await);
+    assert_eq!(answered["created"], false);
+    let inspected = ok(fixture.call(method::SESSION_INSPECT, json!(session)).await);
+    assert!(
+        inspected.get("agent_error").is_none(),
+        "a report with no live turn must not set a condition: {inspected}"
+    );
+    assert!(fixture.inbox().await.is_empty());
+    fixture.stop_all(&[&session]).await;
+}
+
+#[tokio::test]
 async fn a_hook_error_report_wakes_the_wait_with_a_turn_error_and_stores_nothing() {
     let fixture = Fixture::new(SessionRegistryConfig::default());
     let session = fixture.session("turn-error").await;
@@ -1367,6 +1402,40 @@ async fn a_hook_error_report_wakes_the_wait_with_a_turn_error_and_stores_nothing
     assert_eq!(result["reason"], "event");
     assert_eq!(result["event"]["kind"], "turn_error");
     assert!(result["event"].get("notification_id").is_none());
+    // A hook of an earlier release sends no class: the turn signal stays, and
+    // the session shows no condition rather than a guessed `other`.
+    let inspected = ok(fixture.call(method::SESSION_INSPECT, json!(session)).await);
+    assert!(inspected.get("agent_error").is_none(), "{inspected}");
+    assert!(fixture.inbox().await.is_empty());
+    fixture.stop_all(&[&session]).await;
+}
+
+#[tokio::test]
+async fn a_classless_error_with_a_live_turn_keeps_its_immediate_turn_signal() {
+    let fixture = Fixture::new(SessionRegistryConfig::default());
+    let session = fixture.session("classless-error-live-turn").await;
+    fixture.activity(&session, "idle").await;
+    fixture.activity(&session, "working").await;
+    let cursor = fresh_cursor(&fixture, &session).await;
+    let _inhibitor = pause_clock().await;
+
+    let wait = fixture.spawn_wait(json!({
+        "session_ids": [session], "until": ["turn_error"], "after": cursor,
+        "timeout_ms": LONG_WAIT_MS
+    }));
+    parked(&fixture, 1).await;
+    // A hook of an earlier release sends no class while its turn is still live.
+    // Its report must stay the blind-spot turn signal it was, not a report that
+    // waits for the live turn to settle.
+    let answered = ok(fixture.report_kind("claude", "error", &session, 1).await);
+    assert_eq!(answered["created"], false);
+    advance_until_finished(&wait, debounce() + FLUSH_SLACK).await;
+    let result = ok(joined(wait).await);
+    assert_eq!(result["reason"], "event");
+    assert_eq!(result["event"]["kind"], "turn_error");
+    assert_eq!(fixture.latest_activity(&session).await, "working");
+    let inspected = ok(fixture.call(method::SESSION_INSPECT, json!(session)).await);
+    assert!(inspected.get("agent_error").is_none(), "{inspected}");
     assert!(fixture.inbox().await.is_empty());
     fixture.stop_all(&[&session]).await;
 }

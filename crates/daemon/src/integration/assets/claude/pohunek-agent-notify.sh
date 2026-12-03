@@ -3,7 +3,7 @@
 # managed by pohunek; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # POHUNEK_INTEGRATION_ID=@POHUNEK_AGENT_ID@
-# POHUNEK_INTEGRATION_VERSION=17
+# POHUNEK_INTEGRATION_VERSION=18
 #
 # @POHUNEK_AGENT_NAME@ notification hook. Fire-and-forget: any missing handshake env, missing
 # python3, invalid input, or socket failure is a silent no-op (exit 0) so the
@@ -89,6 +89,13 @@ SECRET_MARKERS = (
     "ghp_",
     "xox",
 )
+
+ERROR_CLASSES = {
+    "rate_limit": "rate_limit",
+    "overloaded": "overloaded",
+    "authentication_failed": "credential",
+    "billing_error": "credential",
+}
 
 EVENTS = {
     "stop": {
@@ -347,6 +354,15 @@ metadata = {
     "provider_event": provider_event,
     "hook_event_id": event_id,
 }
+if action == "stop_failure":
+    # The typed `error` is the provider's own classification. A value the closed
+    # map does not name is `other`; a payload with no `error` field reports no
+    # class, because "the hook could not tell" and "the hook was told other" are
+    # different facts. `error_details` and `last_assistant_message` are provider
+    # text and are never read.
+    reported = hook_input.get("error")
+    if isinstance(reported, str):
+        metadata["agent_error_class"] = ERROR_CLASSES.get(reported, "other")
 params = {
     "source": {
         "provider": AGENT,

@@ -6,8 +6,8 @@
 //! with. Store mutations run off the async runtime via [`run_notification_blocking`].
 
 use protocol::{
-    NotificationCreateParams, NotificationCreateResult, NotificationKind, NotificationListParams,
-    ProtocolError, Request, Response,
+    AgentErrorClass, NotificationCreateParams, NotificationCreateResult, NotificationKind,
+    NotificationListParams, ProtocolError, Request, Response,
 };
 use tracing::info;
 
@@ -110,13 +110,31 @@ pub(super) async fn handle_notification_create(
     // The daemon alone says which turn a report ends, so a producer's turn
     // report is attached here, never by its sender: to the turn the session's
     // current agent can still end, or to none, which leaves it without a
-    // stamp.
+    // stamp. An `error` report that carries a closed class uses the same turn
+    // owner; a report that names no live turn sets no condition. A classless
+    // error from an earlier release keeps its previous turn signal alone.
+    let class = (hook_claim && params.kind == NotificationKind::Error)
+        .then(|| hook_agent_error_class(&params))
+        .flatten();
     let turn = match (hook_claim, params.session_id.as_ref(), params.kind) {
-        (true, Some(session_id), protocol::NotificationKind::TurnCompleted) => {
+        (true, Some(session_id), NotificationKind::TurnCompleted) => {
+            sessions.attach_turn_report(session_id).await
+        }
+        (true, Some(session_id), NotificationKind::Error) if class.is_some() => {
             sessions.attach_turn_report(session_id).await
         }
         _ => None,
     };
+    // A hook that names the closed class of its `error` report also reports the
+    // same session condition Pi reports on OSC 7501. A hook of an earlier
+    // release sends no class and keeps its previous turn signal alone.
+    if let (true, Some(session_id), NotificationKind::Error) =
+        (hook_claim, params.session_id.as_ref(), params.kind)
+    {
+        if let (Some(class), Some(_turn)) = (class, turn) {
+            sessions.apply_hook_agent_error(session_id, class).await;
+        }
+    }
     // A report that attaches to no turn is still a turn signal for a held
     // session, as it is for the daemon's own blind spots (a turn the detector
     // did not see); `session.wait_turn` is at-least-once for such turns.
@@ -181,6 +199,19 @@ pub(super) async fn handle_notification_create(
         created.map_err(|err| err.to_protocol_error())
     })
     .await
+}
+
+/// The closed reason class an admitted `error` hook report names in its
+/// metadata. A missing or unknown value is no class: the hook could not tell,
+/// or a newer hook sent a class this daemon does not hold.
+fn hook_agent_error_class(params: &NotificationCreateParams) -> Option<AgentErrorClass> {
+    match params.metadata.get("agent_error_class").map(String::as_str) {
+        Some("credential") => Some(AgentErrorClass::Credential),
+        Some("rate_limit") => Some(AgentErrorClass::RateLimit),
+        Some("overloaded") => Some(AgentErrorClass::Overloaded),
+        Some("other") => Some(AgentErrorClass::Other),
+        _ => None,
+    }
 }
 
 /// Refuses a notification a provider hook reports for a session whose runtime

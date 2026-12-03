@@ -1191,6 +1191,7 @@ impl SessionRegistry {
             entry_incarnation: super::next_entry_incarnation(),
             agent_incarnation: 0,
             activity_evidence: VecDeque::new(),
+            hook_agent_error: None,
             prompt_acceptances: VecDeque::new(),
             prompt_sequence_seen: None,
             input_gate: Arc::new(Mutex::new(())),

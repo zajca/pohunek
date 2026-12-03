@@ -3304,6 +3304,123 @@ fn agent_states(events: &mut tokio::sync::broadcast::Receiver<Arc<protocol::Even
 }
 
 #[tokio::test]
+async fn a_hook_error_survives_a_restated_working_and_is_published_on_idle() {
+    let registry = turn_registry();
+    let created = registry.create(params()).await.expect("create session");
+    let mut events = registry.subscribe();
+
+    registry
+        .record_activity(&created.id, transition(AgentActivity::Working))
+        .await;
+    let working = next_agent_state_event(&mut events).await;
+    assert!(working.agent_error.is_none());
+
+    registry
+        .apply_hook_agent_error(&created.id, protocol::AgentErrorClass::Credential)
+        .await;
+    let reported = next_agent_state_event(&mut events).await;
+    assert_eq!(reported.activity, AgentActivity::Working);
+    assert_eq!(
+        reported.agent_error.map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential)
+    );
+
+    // A restated working of the same failed turn is no new edge: it neither
+    // clears the hook report nor publishes another revision.
+    registry
+        .record_activity(&created.id, transition(AgentActivity::Working))
+        .await;
+    assert_eq!(agent_states(&mut events), 0);
+    assert_eq!(
+        registry
+            .inspect(&created.id)
+            .await
+            .expect("inspect")
+            .agent_error
+            .map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential)
+    );
+
+    // The detector's idle transition carries no error of its own, but the
+    // published event must agree with the snapshot and keep the hook class.
+    registry
+        .record_activity(&created.id, transition(AgentActivity::Idle))
+        .await;
+    let idle = next_agent_state_event(&mut events).await;
+    assert_eq!(idle.activity, AgentActivity::Idle);
+    assert_eq!(
+        idle.agent_error.map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential)
+    );
+    assert_eq!(
+        registry
+            .inspect(&created.id)
+            .await
+            .expect("inspect")
+            .agent_error
+            .map(|error| error.class),
+        Some(protocol::AgentErrorClass::Credential)
+    );
+
+    // The next working edge clears both the snapshot and the event.
+    registry
+        .record_activity(&created.id, transition(AgentActivity::Working))
+        .await;
+    let cleared = next_agent_state_event(&mut events).await;
+    assert!(cleared.agent_error.is_none());
+    assert!(registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect")
+        .agent_error
+        .is_none());
+    registry.stop(&created.id).await.expect("stop the session");
+}
+
+#[tokio::test]
+async fn a_hook_error_clears_when_the_agent_leaves() {
+    let registry = turn_registry();
+    let created = registry.create(params()).await.expect("create session");
+    let report = |agent: &str, activity: Option<AgentActivity>| SessionReportAgentParams {
+        session_id: created.id.clone(),
+        source: format!("pohunek:{agent}"),
+        agent: agent.to_owned(),
+        activity,
+        seq: Some(ReportSequence::new(1)),
+        pid: None,
+        pid_start_identity: None,
+        monotonic_sequence: None,
+        agent_session_id: None,
+        agent_session_path: None,
+        retryable_admission: false,
+    };
+
+    registry
+        .report_agent(report("claude", Some(AgentActivity::Working)))
+        .await;
+    registry
+        .apply_hook_agent_error(&created.id, protocol::AgentErrorClass::Credential)
+        .await;
+    assert!(registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect")
+        .agent_error
+        .is_some());
+
+    // A new agent replaces Claude without reporting activity: the failure
+    // belongs to the agent that reported it and leaves with that incarnation.
+    registry.report_agent(report("shell", None)).await;
+    assert!(registry
+        .inspect(&created.id)
+        .await
+        .expect("inspect")
+        .agent_error
+        .is_none());
+    registry.stop(&created.id).await.expect("stop the session");
+}
+
+#[tokio::test]
 async fn a_restated_working_emits_no_agent_state() {
     let registry = turn_registry();
     let mut edges = registry
