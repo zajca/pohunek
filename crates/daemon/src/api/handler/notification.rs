@@ -110,14 +110,19 @@ pub(super) async fn handle_notification_create(
     // The daemon alone says which turn a report ends, so a producer's turn
     // report is attached here, never by its sender: to the turn the session's
     // current agent can still end, or to none, which leaves it without a
-    // stamp. An `error` report uses the same turn owner; a report that names
-    // no live turn sets no condition.
+    // stamp. An `error` report that carries a closed class uses the same turn
+    // owner; a report that names no live turn sets no condition. A classless
+    // error from an earlier release keeps its previous turn signal alone.
+    let class = (hook_claim && params.kind == NotificationKind::Error)
+        .then(|| hook_agent_error_class(&params))
+        .flatten();
     let turn = match (hook_claim, params.session_id.as_ref(), params.kind) {
-        (
-            true,
-            Some(session_id),
-            protocol::NotificationKind::TurnCompleted | protocol::NotificationKind::Error,
-        ) => sessions.attach_turn_report(session_id).await,
+        (true, Some(session_id), NotificationKind::TurnCompleted) => {
+            sessions.attach_turn_report(session_id).await
+        }
+        (true, Some(session_id), NotificationKind::Error) if class.is_some() => {
+            sessions.attach_turn_report(session_id).await
+        }
         _ => None,
     };
     // A hook that names the closed class of its `error` report also reports the
@@ -126,7 +131,7 @@ pub(super) async fn handle_notification_create(
     if let (true, Some(session_id), NotificationKind::Error) =
         (hook_claim, params.session_id.as_ref(), params.kind)
     {
-        if let (Some(class), Some(_turn)) = (hook_agent_error_class(&params), turn) {
+        if let (Some(class), Some(_turn)) = (class, turn) {
             sessions.apply_hook_agent_error(session_id, class).await;
         }
     }

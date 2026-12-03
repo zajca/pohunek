@@ -1411,6 +1411,36 @@ async fn a_hook_error_report_wakes_the_wait_with_a_turn_error_and_stores_nothing
 }
 
 #[tokio::test]
+async fn a_classless_error_with_a_live_turn_keeps_its_immediate_turn_signal() {
+    let fixture = Fixture::new(SessionRegistryConfig::default());
+    let session = fixture.session("classless-error-live-turn").await;
+    fixture.activity(&session, "idle").await;
+    fixture.activity(&session, "working").await;
+    let cursor = fresh_cursor(&fixture, &session).await;
+    let _inhibitor = pause_clock().await;
+
+    let wait = fixture.spawn_wait(json!({
+        "session_ids": [session], "until": ["turn_error"], "after": cursor,
+        "timeout_ms": LONG_WAIT_MS
+    }));
+    parked(&fixture, 1).await;
+    // A hook of an earlier release sends no class while its turn is still live.
+    // Its report must stay the blind-spot turn signal it was, not a report that
+    // waits for the live turn to settle.
+    let answered = ok(fixture.report_kind("claude", "error", &session, 1).await);
+    assert_eq!(answered["created"], false);
+    advance_until_finished(&wait, debounce() + FLUSH_SLACK).await;
+    let result = ok(joined(wait).await);
+    assert_eq!(result["reason"], "event");
+    assert_eq!(result["event"]["kind"], "turn_error");
+    assert_eq!(fixture.latest_activity(&session).await, "working");
+    let inspected = ok(fixture.call(method::SESSION_INSPECT, json!(session)).await);
+    assert!(inspected.get("agent_error").is_none(), "{inspected}");
+    assert!(fixture.inbox().await.is_empty());
+    fixture.stop_all(&[&session]).await;
+}
+
+#[tokio::test]
 async fn kinds_the_inbox_does_not_hold_are_accepted_and_neither_listed_nor_waited_for() {
     let fixture = Fixture::new(SessionRegistryConfig::default());
     let session = fixture.session("dropped-kinds").await;
