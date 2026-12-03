@@ -2434,19 +2434,11 @@ mod tests {
     const LAPSED_READ_DEADLINE: Duration = Duration::from_secs(2);
     /// Settle timeout for fake terminals; short because nothing real is awaited.
     const TEST_HELD_OUTPUT_SETTLE_TIMEOUT: Duration = Duration::from_millis(50);
-    /// Bounds each signal of the real Darwin held-output fixture.
-    ///
-    /// Every wait ends on an explicit fixture signal, so this only absorbs
-    /// process scheduling on a loaded runner; expiry means the signal never came.
-    #[cfg(target_os = "macos")]
-    const HELD_QUEUE_DEADLINE: Duration = Duration::from_secs(5);
     /// Input size well beyond the Linux and Darwin PTY input queues.
     ///
     /// One MiB forces many would-block writes on both kernels, whose queues
     /// hold tens of KiB at most.
     const OVERSIZED_INPUT_BYTES: usize = 1024 * 1024;
-    /// Bounds each step of the oversized-input round trip.
-    const OVERSIZED_INPUT_DEADLINE: Duration = Duration::from_secs(10);
     /// A complete line, so the terminal reports it readable once accepted.
     const PAUSED_INPUT: &[u8] = b"echo-during-pause\n";
 
@@ -3822,43 +3814,58 @@ mod tests {
     }
 
     /// Waits until the PTY has produced exactly `expected`.
+    ///
+    /// The subscriber replays the ring from its start, so bytes the fixture
+    /// printed before this wait are still delivered; the wait ends on the
+    /// fixture's own output and the hang guard names the bytes it lost.
     #[cfg(target_os = "macos")]
     async fn await_output(pty: &PtyOwner, expected: &[u8]) {
         let mut subscriber = pty.subscribe_output(None).expect("subscribe");
         let mut observed = Vec::new();
-        tokio::time::timeout(HELD_QUEUE_DEADLINE, async {
-            while observed.len() < expected.len() {
-                match subscriber.recv().await {
-                    Some(OutputEvent::Replay(chunk) | OutputEvent::Output(chunk)) => {
-                        observed.extend_from_slice(&chunk.bytes);
+        pohunek_test_support::wait::guard(
+            &format!(
+                "the fixture's output {:?}",
+                String::from_utf8_lossy(expected)
+            ),
+            async {
+                while observed.len() < expected.len() {
+                    match subscriber.recv().await {
+                        Some(OutputEvent::Replay(chunk) | OutputEvent::Output(chunk)) => {
+                            observed.extend_from_slice(&chunk.bytes);
+                        }
+                        other => panic!("fixture output ended early: {other:?}"),
                     }
-                    other => panic!("fixture output ended early: {other:?}"),
                 }
-            }
-        })
-        .await
-        .expect("fixture output");
+            },
+        )
+        .await;
         assert_eq!(observed, expected);
     }
 
     /// Waits for the fixture's one-byte acknowledgement on a non-blocking FIFO.
+    ///
+    /// The acknowledgement is the fixture's own signal that its write to the
+    /// suspended terminal returned; the FIFO's readiness is what wakes the
+    /// wait, and the hang guard names it if the fixture never writes.
     #[cfg(target_os = "macos")]
     async fn await_acknowledgement(written: &tokio::io::unix::AsyncFd<rustix::fd::OwnedFd>) {
-        tokio::time::timeout(HELD_QUEUE_DEADLINE, async {
-            loop {
-                let mut guard = written.readable().await.expect("acknowledgement readiness");
-                let mut acknowledgement = [0_u8; 1];
-                if let Ok(read) = guard.try_io(|fd| {
-                    rustix::io::read(fd.get_ref(), &mut acknowledgement[..])
-                        .map_err(std::io::Error::from)
-                }) {
-                    assert_eq!(read.expect("read the acknowledgement"), 1);
-                    return;
+        pohunek_test_support::wait::guard(
+            "the fixture's acknowledged write to the suspended terminal",
+            async {
+                loop {
+                    let mut guard = written.readable().await.expect("acknowledgement readiness");
+                    let mut acknowledgement = [0_u8; 1];
+                    if let Ok(read) = guard.try_io(|fd| {
+                        rustix::io::read(fd.get_ref(), &mut acknowledgement[..])
+                            .map_err(std::io::Error::from)
+                    }) {
+                        assert_eq!(read.expect("read the acknowledgement"), 1);
+                        return;
+                    }
                 }
-            }
-        })
-        .await
-        .expect("the fixture's write to the suspended terminal returns");
+            },
+        )
+        .await;
     }
 
     /// A real suspended Darwin terminal hides output until the boundary drains it.
@@ -4966,35 +4973,25 @@ mod tests {
         let cwd = crate::test_support::child_cwd();
         let pty = spawn(shell(&script, cwd.path()));
         let mut output = pty.subscribe_output(None).expect("subscribe");
-        tokio::time::timeout(OVERSIZED_INPUT_DEADLINE, async {
-            let mut observed = Vec::new();
-            while !String::from_utf8_lossy(&observed).contains("ready") {
-                match output.recv().await.expect("output before readiness") {
-                    OutputEvent::Replay(chunk) | OutputEvent::Output(chunk) => {
-                        observed.extend_from_slice(&chunk.bytes);
-                    }
-                    OutputEvent::Exit { .. } => panic!("child exited before readiness"),
-                    OutputEvent::Gap { .. } | OutputEvent::TerminalSnapshot(_) => {}
-                }
-            }
-        })
-        .await
-        .expect("raw-mode readiness");
+        // The child prints `ready` after `stty raw` and before it reads, so the
+        // marker is the only signal that the raw line discipline is in place.
+        await_marker(&mut output, b"ready", "the child's raw-mode readiness").await;
 
-        tokio::time::timeout(
-            OVERSIZED_INPUT_DEADLINE,
+        pohunek_test_support::wait::guard(
+            "the 1 MiB input write to finish",
             pty.input().execute_stream(vec![InputFragment {
                 bytes: vec![b'x'; OVERSIZED_INPUT_BYTES],
                 delay_after: Duration::ZERO,
             }]),
         )
         .await
-        .expect("input deadline")
         .expect("a full input queue waits for room instead of failing");
-        let exit = tokio::time::timeout(OVERSIZED_INPUT_DEADLINE, pty.wait_exit())
-            .await
-            .expect("exit deadline")
-            .expect("exit");
+        let exit = pohunek_test_support::wait::guard(
+            "the child to consume every byte and exit",
+            pty.wait_exit(),
+        )
+        .await
+        .expect("exit");
         assert_eq!(exit.exit_code, Some(0), "the child consumed every byte");
     }
 
