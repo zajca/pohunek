@@ -22,11 +22,12 @@
 //! session started in its own temporary directory) is still covered. Every
 //! signal is preceded by a start-identity re-check, so a recycled PID is never
 //! signalled, and an implausible root (not absolute, fewer than two components,
-//! or `/`, `/tmp`, `/var/tmp` or the owner's home themselves) is refused: every
-//! refused entry is canonicalized before the comparison, and the home reaches
-//! the helper through [`REAPER_HOME_ENV`], because the helper runs with an
-//! empty environment where `$HOME` is unset. A production daemon's workers
-//! never work under a test root, so the criterion cannot select them.
+//! or `/`, `/tmp`, `/var/tmp` or the owner's home themselves) is refused before
+//! the process table is read, so a refused root signals nothing. Every refused
+//! entry is canonicalized before the comparison, and the home reaches the
+//! helper through [`REAPER_HOME_ENV`], because the helper runs with an empty
+//! environment where `$HOME` is unset. A production daemon's workers never
+//! work under a test root, so the criterion cannot select them.
 //!
 //! On the normal path [`OwnerReaper::drop`] kills the helper before releasing
 //! the lock, so a test that returns pays no sweep and no process-table scan.
@@ -232,7 +233,8 @@ impl Drop for OwnerReaper {
 /// `/`, `/tmp`, `/var/tmp` or the owner's home themselves (each refused entry
 /// canonicalized before the comparison, so `/tmp` on macOS is caught too), so
 /// a wrong argument can never select a directory whose death would take
-/// unrelated processes down.
+/// unrelated processes down. The refusal is decided before the process table
+/// is read, so a refused root signals nothing.
 /// Each signal is preceded by a start-identity
 /// re-check of the PID, so a process that reused the PID after the snapshot is
 /// never signalled, and the reaper never signals itself.
@@ -338,8 +340,9 @@ pub fn try_scoped_identities(root: &Path) -> io::Result<Vec<ProcessIdentity>> {
 ///
 /// Every refused entry is canonicalized before the comparison, so a `/tmp`
 /// root on macOS (where it resolves to `/private/tmp`) is refused as well. The
-/// owner's home comes from `$HOME`, or from [`REAPER_HOME_ENV`] in the reaper
-/// helper, which runs with an empty environment where `$HOME` is unset.
+/// owner's home comes from [`REAPER_HOME_ENV`] when the reaper helper carries
+/// it, else from `$HOME`; the helper runs with an empty environment where
+/// `$HOME` is unset.
 fn canonical_root(root: &Path) -> io::Result<PathBuf> {
     if !root.is_absolute() || root.components().count() < 2 {
         return Err(io::Error::new(
@@ -356,7 +359,9 @@ fn canonical_root(root: &Path) -> io::Result<PathBuf> {
             format!("cannot resolve the sweep root {}: {error}", root.display()),
         )
     })?;
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os(REAPER_HOME_ENV));
+    // The helper's explicit variable wins when both are set: it is the value
+    // the owner canonicalized and handed to the process that kills.
+    let home = std::env::var_os(REAPER_HOME_ENV).or_else(|| std::env::var_os("HOME"));
     let mut refused = vec![
         PathBuf::from("/"),
         PathBuf::from("/tmp"),
