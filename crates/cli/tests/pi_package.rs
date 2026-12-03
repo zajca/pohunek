@@ -2260,6 +2260,15 @@ async fn check_reload(fixture: &Fixture, id: &str, reference: &str, marker: &Pat
         },
     )
     .await;
+    // Pi's own extension runtime delivers `session_start reload` to the user
+    // extension after the injected extension has already reported, so wait for
+    // the line instead of racing it with a single read.
+    wait_until("the user extension to see the reload startup", || async {
+        fs::read_to_string(marker)
+            .is_ok_and(|text| text.contains("session_start reload"))
+            .then_some(())
+    })
+    .await;
     let events = fs::read_to_string(marker).expect("the user extension wrote its events");
     assert!(
         events.contains("session_start reload"),
