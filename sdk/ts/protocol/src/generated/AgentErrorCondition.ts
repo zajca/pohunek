@@ -5,9 +5,9 @@ import type { AgentErrorClass } from "./AgentErrorClass";
 /**
  * A turn that ended on a provider error, as one session condition.
  *
- * [`Self::at_ms`] is the millisecond Unix timestamp at which the program
- * reported the failure. The condition clears on the next successful turn; a
- * completed turn after it never keeps a stale error.
+ * [`Self::at_ms`] is the millisecond Unix timestamp at which the program or an
+ * admitted provider hook reported the failure. The condition clears on the next
+ * turn; a completed turn after it never keeps a stale error.
  */
 export type AgentErrorCondition = {
   /**
