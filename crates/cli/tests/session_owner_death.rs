@@ -339,6 +339,101 @@ fn an_exiting_scenario_leaves_no_worker_or_session_of_its_root() {
     assert_eq!(status.code(), Some(0), "the child exited without unwinding");
 }
 
+/// What a failing test left running: its root, and the workers and session
+/// leaders it had started.
+struct Failed {
+    root: PathBuf,
+    processes: Vec<(u32, String)>,
+}
+
+/// Runs a test body on a thread of its own that starts a real daemon thread
+/// (`durable` keeps the workers alive across the daemon), two shell sessions
+/// and then fails an assertion without stopping any session, and returns what
+/// it had started.
+///
+/// The thread unwinds with the harness and the `TestEnv` in scope, as a failing
+/// real-agent test does; this process stays alive, so the owner reaper has
+/// swept nothing and only the teardown of the unwinding test can have ended
+/// the processes.
+fn fail_with_live_sessions(durable: bool) -> Failed {
+    let (reported, received) = channel::<Failed>();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime");
+        runtime.block_on(async move {
+            let harness = if durable {
+                Harness::start_durable().await
+            } else {
+                Harness::start().await
+            };
+            let root = harness.env.root().to_path_buf();
+            let mut client = Client::connect_local(harness.socket())
+                .await
+                .expect("connect to the daemon");
+            start_session(&mut client, harness.env.cwd().to_path_buf(), "first").await;
+            start_session(&mut client, harness.env.cwd().to_path_buf(), "second").await;
+            let workers = poll_until("the workers and session leaders to run", || {
+                let workers = workers::try_child_workers_under(&root).ok()?;
+                let sessions: usize = workers.iter().map(|worker| worker.sessions.len()).sum();
+                (sessions >= 2).then_some(workers)
+            });
+            let processes = workers
+                .iter()
+                .flat_map(|worker| {
+                    std::iter::once((worker.pid, worker.start.clone())).chain(
+                        worker
+                            .sessions
+                            .iter()
+                            .map(|session| (session.pid, session.start.clone())),
+                    )
+                })
+                .collect();
+            reported
+                .send(Failed { root, processes })
+                .expect("report what the test started");
+            panic!("simulated assertion failure with live sessions");
+        });
+    });
+    let failed = received.recv().expect("the failing test reported");
+    thread.join().expect_err("the failing test panics");
+    failed
+}
+
+/// Asserts, with this process still running, that no worker of `failed` and no
+/// worker or session leader it started is alive.
+fn assert_failed_test_left_nothing(failed: &Failed) {
+    poll_until("no worker of the failed test's root is left", || {
+        let detached = workers::try_workers_under(&failed.root).ok()?;
+        let children = workers::try_child_workers_under(&failed.root).ok()?;
+        (detached.is_empty() && children.is_empty()).then_some(())
+    });
+    for (pid, start) in &failed.processes {
+        poll_until(&format!("process {pid} of the failed test to end"), || {
+            let gone = match workers::try_start_of(*pid) {
+                None => true,
+                Some(current) => &current != start,
+            };
+            gone.then_some(())
+        });
+    }
+}
+
+/// A real-agent test that fails with live sessions of a durable daemon, whose
+/// workers outlive it, ends them as it unwinds instead of leaving them to the
+/// owner reaper after the process exits.
+#[test]
+fn a_failing_test_with_durable_sessions_leaves_no_worker_behind() {
+    assert_failed_test_left_nothing(&fail_with_live_sessions(true));
+}
+
+/// The same for a daemon whose runtime ends its workers when it drops.
+#[test]
+fn a_failing_test_with_live_sessions_leaves_no_worker_behind() {
+    assert_failed_test_left_nothing(&fail_with_live_sessions(false));
+}
+
 /// A missing reaper binary fails `TestEnv::new` fast, naming the build command.
 #[test]
 fn a_missing_reaper_binary_fails_testenv_creation_fast() {
