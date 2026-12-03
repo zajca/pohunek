@@ -114,9 +114,7 @@ fn regenerate_file_size_baseline() {
         let committed = parse_baseline(&text);
         let raised: Vec<_> = next
             .iter()
-            .filter(|&(path, &count)| {
-                committed.get(path).is_some_and(|&allowed| count > allowed)
-            })
+            .filter(|&(path, &count)| committed.get(path).is_some_and(|&allowed| count > allowed))
             .map(|(path, _)| path.as_str())
             .collect();
         assert!(
