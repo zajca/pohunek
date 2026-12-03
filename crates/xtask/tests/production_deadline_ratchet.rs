@@ -74,8 +74,10 @@
 //! serialized or asserted (the Hermes policy values) never run on a clock. A
 //! `Duration::from_*` constructor is a value, not a clock, and arms nothing by
 //! itself. A clock armed by another test of the same file does not count. A
-//! helper that some same-file item calls is armed when the file arms a clock
-//! anywhere (the #2169 shape); in a file with no clock construct at all it is
+//! helper that some same-file item calls is armed when the file holds a clock
+//! token anywhere, a `Duration::from_*` constructor included (the #2169 shape;
+//! the real file's only token is a `Duration::from_secs`); in a file with no
+//! clock token at all it is
 //! a known gap, like the `Default` reach below. A module-level `const`/`static`
 //! alias of a registered constant (`const WAIT_MS: u32 =
 //! protocol::MAX_SESSION_WAIT_MS;`) counts once when a fn that names it is not
@@ -720,10 +722,15 @@ fn arms_clock(skeleton: &str) -> bool {
         || skeleton.contains("thread::sleep")
 }
 
-/// Whether the file holds a qualified clock construct anywhere: `arms_clock`,
-/// a sleep call, or a bare imported `timeout(..)` call.
+/// Whether the file holds a clock token anywhere: `arms_clock`, a sleep call,
+/// a bare imported `timeout(..)` call, or a `Duration::from_*` constructor.
+/// The constructor counts here only: an integration-test file whose one clock
+/// token is a `Duration` still builds the config a called helper hands to
+/// code that runs on a clock (the #2169 shape), while the per-item
+/// `arms_clock` never lets a constructor arm a site by itself.
 fn file_arms_clock(skeleton: &str, call_list: &[Call<'_>]) -> bool {
     arms_clock(skeleton)
+        || skeleton.contains("Duration::from_")
         || !sleep_candidates(skeleton).is_empty()
         || (imports_bare_timeout(skeleton)
             && call_list
@@ -2242,6 +2249,32 @@ fn a_called_config_helper_is_flagged_only_in_a_file_that_arms_a_clock() {
         scan.counted.iter().map(|o| o.kind).collect::<Vec<_>>(),
         [Kind::BudgetField, Kind::DeadlineHelper],
         "a called helper in a clock-arming file must be flagged: {scan:?}"
+    );
+}
+
+#[test]
+fn a_duration_only_integration_file_keeps_the_helper_shape() {
+    // The real #2169 file is an integration-test file whose only clock token
+    // is a `Duration::from_secs`; its production header lives in another file.
+    let rig_file = RIG.replace(
+        "let rig = Rig::start(\"pcand\");",
+        "let rig = Rig::start(\"pcand\");\n        let _wait = Duration::from_secs(1);",
+    );
+    assert_ne!(rig_file, RIG, "the fixture must carry the Duration token");
+    let files = BTreeMap::from([
+        (DEMO.to_owned(), PRODUCTION.to_owned()),
+        ("crates/demo/tests/rig.rs".to_owned(), rig_file),
+    ]);
+    let scan = scan_files(&files);
+    let kinds: Vec<Kind> = scan
+        .counted
+        .iter()
+        .filter(|o| o.path == "crates/demo/tests/rig.rs")
+        .map(|o| o.kind)
+        .collect();
+    assert!(
+        kinds.contains(&Kind::DeadlineHelper) && kinds.contains(&Kind::BudgetField),
+        "a Duration-only file must keep the helper-shape findings: {scan:?}"
     );
 }
 

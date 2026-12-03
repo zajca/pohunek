@@ -663,8 +663,8 @@ each per file against its own baseline that may only go down:
   same-file helper it calls, or in a same-file caller of it. A
   `Duration::from_*` constructor alone arms nothing, and a clock in another
   test of the file does not count. A helper that a same-file item calls counts
-  when the file arms a clock anywhere (the #2169 shape; a file with no clock
-  construct is a known gap), and a module-level `const` alias of a registered
+  when the file holds a clock token anywhere, a `Duration::from_*` constructor
+  included (the #2169 shape; a file with no clock token is a known gap), and a module-level `const` alias of a registered
   constant counts once when a fn that names it is not on a paused clock. A
   config-only budget a test only serializes or validates is not a finding.
   A marker inside test code still registers the `const`/`static` it names (a
