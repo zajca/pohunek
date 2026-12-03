@@ -8048,8 +8048,10 @@ async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
         "while [ \"$(dd bs=1 count=1 2>/dev/null)\" != g ]; do :; done; ",
         // The daemon's own input path submits with a carriage return behind
         // the gate byte; swallow it so the dump starts at the first reply byte.
-        "head -c 1 >/dev/null; ",
-        "printf '\\033[6n'; head -c 6 | od -An -tx1 | tr -d ' \\n'; ",
+        // Both reads count bytes exactly: a BSD `head -c` reads a whole block
+        // and writes only the bytes it was asked for (issue #2639).
+        "dd bs=1 count=1 2>/dev/null >/dev/null; ",
+        "printf '\\033[6n'; dd bs=1 count=6 2>/dev/null | od -An -tx1 | tr -d ' \\n'; ",
         "printf ':SIX\\n'",
     );
     for ownership in [

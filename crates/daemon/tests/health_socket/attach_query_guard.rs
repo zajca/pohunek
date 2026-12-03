@@ -25,23 +25,38 @@
 
 use super::*;
 
-/// The dump loop: read one byte at a time until the sentinel `S` (0x53) or
-/// EOF, printing the hex of everything read as `DUMP<n>:<hex>:END<n>`.
 /// Reads one byte exactly, then prints it the way the scenarios read PTY
 /// bytes.
 ///
 /// `dd bs=1 count=1` is exact, while `head -c 1` is not portable: the BSD
 /// `head` on macOS reads a whole block and writes only the byte it was asked
 /// for, so every other byte it consumed is lost and the following reads
-/// desynchronise. That is the shape the macOS lane failed with, and a reader
-/// that consumes a block reproduces it on Linux.
+/// desynchronise. That is the shape the macOS lane failed with.
+///
+/// The stand-in that has that shape is `dd bs=4096 count=1 2>/dev/null |
+/// head -c 1 | od -An -v -tx1 | tr -d ' \n'`: one block read, one byte
+/// reported. Substituted for this function's body it turns
+/// `test(a_midstream_role_flip_reaches_the_worker)` red on Linux in about
+/// 0.15 s, at `is_complete_cpr_replies` with the dump `1b`, because the read
+/// ate the CPR reply behind the first byte (measured 2/2 runs, 2026-12-03,
+/// issue #2639). It also drops the carriage return that closes a gate line:
+/// in a raw PTY with `g\r` pending it reports `67` and the next read returns
+/// the byte written after it, where `dd bs=1 count=1` reports `67` and then
+/// `0d`. The macOS lane's own test report is the primary measurement of the
+/// failure; this stand-in is its reproduction on Linux.
+///
+/// A `head -c 4096 | od | cut -c1-2` stand-in is not that shape: it waits for
+/// 4096 bytes a PTY never delivers, so it blocks and never over-reads.
 fn read_one_byte() -> &'static str {
     "dd bs=1 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'"
 }
 
-/// Plain `head` runs in the shell's own process group, so it can read the
-/// PTY; `timeout` would move it to a background group and SIGTTIN would stop
-/// it before it reads anything.
+/// The dump loop: read one byte at a time until the sentinel `S` (0x53) or
+/// EOF, printing the hex of everything read as `DUMP<n>:<hex>:END<n>`.
+///
+/// Plain `dd` runs in the shell's own process group, so it can read the PTY;
+/// `timeout` would move it to a background group and SIGTTIN would stop it
+/// before it reads anything.
 fn dump_until_sentinel(number: usize) -> String {
     format!(
         "printf 'DUMP{number}:'; dump=''; while :; do \
