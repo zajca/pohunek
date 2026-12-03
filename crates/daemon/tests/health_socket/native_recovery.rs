@@ -553,7 +553,21 @@ async fn a_resumed_session_keeps_skipping_the_repository_hooks() {
     let resumed = inspect_session(&mut rig.control, &id).await;
     assert!(resumed.skip_repo_hooks, "the relaunch keeps the switch");
     // Both launches of the switched agent get git's hooks turned off; the
-    // rig's own session, started without the switch, does not.
+    // rig's own session, started without the switch, does not. Each launch
+    // appends its line when the fixture script starts, which is after the
+    // launch request is answered, so wait for the relaunch's line.
+    let log_path = rig.git_env_log.clone();
+    let recorded_lines = |session: &SessionId| {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(session.0.as_str()))
+            .count()
+    };
+    wait_until("the relaunched agent to record its git env", || async {
+        (recorded_lines(&id) >= 2 && recorded_lines(&rig.session.id) >= 1).then_some(())
+    })
+    .await;
     let launches = std::fs::read_to_string(&rig.git_env_log).expect("read the git env log");
     let of = |session: &SessionId| {
         launches
