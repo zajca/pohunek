@@ -41,9 +41,6 @@ readonly CONTROLLED_ARGUMENTS=9
 # temporary-parent pair.
 readonly NO_DAEMON_ARGUMENTS=3
 readonly NO_DAEMON_CONTROLLED_ARGUMENTS=7
-# The controlled form plus `--daemon-exit-attempts N`, which lets the script's
-# own test bound a daemon that ignores SIGTERM without waiting the full bound.
-readonly CONTROLLED_EXIT_ARGUMENTS=11
 readonly PRIVATE_DIRECTORY_MODE=700
 # The daemon refuses an anchor whose directory chain or file group or others
 # can write; these are the service installer's public modes.
@@ -279,6 +276,8 @@ no_daemon=0
 temp_parent_primary="$DEFAULT_TEMP_PARENT"
 temp_parent_fallback="$FALLBACK_TEMP_PARENT"
 daemon_exit_attempts="$DAEMON_EXIT_ATTEMPTS"
+daemon_ready_attempts="$DAEMON_READY_ATTEMPTS"
+daemon_log_attempts="$DAEMON_READY_ATTEMPTS"
 if [[ "${1:-}" == "--no-daemon" ]]; then
   # `--no-daemon <release-dir> <hermes-bin>`, optionally followed by the
   # controlled temporary-parent pair.
@@ -296,7 +295,7 @@ if [[ "${1:-}" == "--no-daemon" ]]; then
     temp_parent_fallback="$7"
   fi
   set -- "$2" "" "" "" "$3"
-elif [[ "$#" -ne "$REQUIRED_ARGUMENTS" && "$#" -ne "$CONTROLLED_ARGUMENTS" && "$#" -ne "$CONTROLLED_EXIT_ARGUMENTS" ]]; then
+elif [[ "$#" -ne "$REQUIRED_ARGUMENTS" && "$#" -lt "$CONTROLLED_ARGUMENTS" ]]; then
   usage
   exit 2
 fi
@@ -310,14 +309,39 @@ elif [[ "$#" -ge "$CONTROLLED_ARGUMENTS" ]]; then
   temp_parent_primary="$7"
   temp_parent_fallback="$9"
 fi
-if [[ "$#" -eq "$CONTROLLED_EXIT_ARGUMENTS" ]]; then
-  if [[ "${10}" != "--daemon-exit-attempts" || ! "${11}" =~ ^[1-9][0-9]*$ ]]; then
+if [[ "$no_daemon" -eq 0 ]]; then
+  # Optional `--daemon-exit-attempts N`, `--daemon-ready-attempts N` and
+  # `--daemon-log-attempts N` follow the controlled arguments in pairs, in any
+  # order. They let the script's own test bound a daemon that ignores SIGTERM,
+  # never accepts a connection, or never writes its `--local-only` line without
+  # waiting the full production bound. The accept and log waits keep separate
+  # bounds so a test that shortens one never shortens the other.
+  if (( ($# - CONTROLLED_ARGUMENTS) % 2 != 0 )); then
     usage
     exit 2
   fi
-  daemon_exit_attempts="${11}"
+  position=$((CONTROLLED_ARGUMENTS + 1))
+  while (( position <= $# )); do
+    option="${!position}"
+    value_position=$((position + 1))
+    value="${!value_position}"
+    if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+      usage
+      exit 2
+    fi
+    case "$option" in
+      --daemon-exit-attempts) daemon_exit_attempts="$value" ;;
+      --daemon-ready-attempts) daemon_ready_attempts="$value" ;;
+      --daemon-log-attempts) daemon_log_attempts="$value" ;;
+      *)
+        usage
+        exit 2
+        ;;
+    esac
+    position=$((position + 2))
+  done
 fi
-readonly daemon_exit_attempts
+readonly daemon_exit_attempts daemon_ready_attempts daemon_log_attempts
 
 release_dir="$(absolute_directory "$1")"
 if [[ "$no_daemon" -eq 1 ]]; then
@@ -491,7 +515,7 @@ else
       fail "the release daemon exited before it accepted connections"
     fi
     attempt=$((attempt + 1))
-    if (( attempt >= DAEMON_READY_ATTEMPTS )); then
+    if (( attempt >= daemon_ready_attempts )); then
       daemon_log_tail
       fail "the release daemon did not accept connections in time"
     fi
@@ -499,8 +523,9 @@ else
   done
 
   # The listener line can be flushed after the socket already accepts, so the
-  # log is polled with the same bounded attempts as the readiness wait above,
-  # not read once (#2587).
+  # log is polled with its own bounded attempts, not read once (#2587). The
+  # default equals the readiness bound; the script's test lowers only this one
+  # for a fixture that never writes the line.
   attempt=0
   until grep -Fq -- 'remote control listener disabled by --local-only' "$release_smoke_daemon_log"; do
     if ! kill -0 "$release_smoke_daemon_pid" 2>/dev/null; then
@@ -508,7 +533,7 @@ else
       fail "the release daemon exited before it logged --local-only"
     fi
     attempt=$((attempt + 1))
-    if (( attempt >= DAEMON_READY_ATTEMPTS )); then
+    if (( attempt >= daemon_log_attempts )); then
       daemon_log_tail
       fail "the release daemon did not run with --local-only: no overlay-disabled line in its log"
     fi
