@@ -1141,12 +1141,19 @@ mod tests {
             ..SessionRegistryConfig::default()
         });
         let id = inert_live_session(&sessions).await;
-        // The guard fails closed while the session root is still inside its
-        // `exec` and its environment is unreadable, so the request starts only
-        // once the holder image publishes the markers.
+        // The guard denies while the session root's environment is unobservable,
+        // which includes the  image before it execs the holder. The request
+        // starts once the root runs the holder image and its markers read back.
         let inspector = crate::procwatch::HostInspector::new();
-        pohunek_test_support::wait::wait_until("session root publishes its markers", || async {
+        let holder_image = std::fs::canonicalize(pohunek_test_support::hold::image())
+            .expect("canonical holder image path");
+        pohunek_test_support::wait::wait_until("session root runs the holder image", || async {
             let pid = sessions.inspect(&id).await.ok()?.pid;
+            let running =
+                crate::procwatch::ProcessInspector::executable(&inspector, pid).ok()??;
+            if std::fs::canonicalize(running).ok()? != holder_image {
+                return None;
+            }
             let markers =
                 crate::procwatch::ProcessInspector::ownership_markers(&inspector, pid).ok()?;
             (markers.session_id.as_deref() == Some(id.0.as_str())).then_some(())
