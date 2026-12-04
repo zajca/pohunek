@@ -144,8 +144,10 @@ on its declaring chain (its own attributes, enclosing inline modules, the
 file's `#![cfg]`, the `mod x;` declarations above it); a missing test under
 plain `#[cfg(test)]` still fails.
 
-A failure is a FLAKY result under the flaky-test policy: open or reuse an issue
-with the root cause, fix the test or the product race, and run the step again.
+A failure is a FLAKY result under the flaky-test policy on a test this change
+adds or edits: find the root cause, fix the test or the product race in this
+change (rule F3 of [the LOW and flaky triage](../../../docs/triage-low-and-flaky.md)),
+and run the step again.
 Never retry the step to green and never lower `--count` to pass. A diff that
 adds no test in those lanes skips the step, and the report says so.
 

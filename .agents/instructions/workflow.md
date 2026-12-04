@@ -29,7 +29,8 @@ issue before changing Git state. Its executable checks run with
   whether to file an issue, and file verified defects noticed incidentally
   too (see the `github-workflow` skill). Ask only when the scope is
   genuinely ambiguous or competing issues both plausibly cover it. Verified
-  out-of-scope findings get their own follow-up issue automatically, but an
+  out-of-scope findings above LOW get their own follow-up issue automatically
+  (LOW and flaky ones follow `docs/triage-low-and-flaky.md`), but an
   unmet original DoD item never moves to a follow-up to claim the issue done.
 - **The milestone loop runs against a GitHub issue.** Development moves one
   milestone at a time. The loop is: the phase plan and its DoD land as a

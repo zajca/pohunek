@@ -147,8 +147,8 @@ unpublished slices as pending.
    that carries `<!-- opus-pr-review:v1:<repo>#<N>@<40-char head sha>:high=<h>:medium=<m>:low=<l> -->`.
    Report the PR number and head sha to the manager. The gate holds only for a
    marker whose author is `zajca` and whose sha is the PR's current head, with
-   `high=0` and `medium=0`; LOW-only passes and each LOW finding becomes a
-   follow-up issue. A marker for an earlier head, or from any other author,
+   `high=0` and `medium=0`; LOW-only passes and each LOW finding follows
+   [the LOW and flaky triage](../../../docs/triage-low-and-flaky.md). A marker for an earlier head, or from any other author,
    does not count. `deliver-issue` Phase 5 has the watch command and the merge
    criteria.
 6. **Update the milestone tracking.** Via the `github-workflow` skill, comment

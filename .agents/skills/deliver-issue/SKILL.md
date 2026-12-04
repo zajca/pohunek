@@ -157,7 +157,8 @@ followed by the findings. The rules:
   carry over to a new head; when several markers name the head, the latest
   counts.
 - GO is `high=0` and `medium=0`. A review with only LOW findings passes; each
-  LOW finding is verified and filed as a follow-up issue per `github-workflow`.
+  LOW finding is fixed, rebutted, or recorded in the PR body per
+  [the LOW and flaky triage](../../../docs/triage-low-and-flaky.md).
 - Only the independent review session posts a marker. The authoring agent
   never posts, edits, or imitates one.
 
@@ -244,7 +245,7 @@ followed by the findings. The rules:
 **Merge criteria** for a PR (all must hold on its current head):
 every required check green; the `opus-pr-review:v1` marker authored by `zajca`
 names this exact head with `high=0` and `medium=0`, and every LOW finding is
-filed as a follow-up issue; no unresolved human
+fixed, rebutted, or recorded in the PR body per the LOW and flaky triage; no unresolved human
 review request; every DoD item the slice owns is met with evidence. A diff
 that touches release workflows or xtask release code, runtime packages or
 packaging, the TypeScript SDK, Cargo dependencies, or the protocol version

@@ -14,6 +14,8 @@ This directory turns the product idea into implementation-oriented planning.
   examples.
 - [Development](development.md) — workspace layout, gates, fast loops, and
   release.
+- [Triage of LOW and flaky findings](triage-low-and-flaky.md) — the severity
+  ladder, the flaky ledger, the backlog sweep rules, and what is never filed.
 - [Roadmap](ROADMAP.md) — the reconciled index of tracks, epics, and
   milestones; GitHub holds the scope and status.
 
