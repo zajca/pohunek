@@ -43,7 +43,9 @@ use super::*;
 /// in a raw PTY with `g\r` pending it reports `67` and the next read returns
 /// the byte written after it, where `dd bs=1 count=1` reports `67` and then
 /// `0d`. The macOS lane's own test report is the primary measurement of the
-/// failure; this stand-in is its reproduction on Linux.
+/// failure; on Linux this stand-in reproduces the byte loss (the gate gets
+/// through, the loss shows in the dump), not the macOS 120 s hang at a marker
+/// or the gate.
 ///
 /// A `head -c 4096 | od | cut -c1-2` stand-in is not that shape: it waits for
 /// 4096 bytes a PTY never delivers, so it blocks and never over-reads.
