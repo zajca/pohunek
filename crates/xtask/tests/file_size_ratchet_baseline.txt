@@ -27,7 +27,7 @@ crates/daemon/src/session/tests.rs 34492
 crates/daemon/src/store/mod.rs 3959
 crates/daemon/src/worktree/tests.rs 3342
 crates/daemon/tests/ensure_runtimes.rs 7636
-crates/daemon/tests/health_socket.rs 11172
+crates/daemon/tests/health_socket.rs 11175
 crates/daemon/tests/package_methods.rs 6682
 crates/daemon/tests/program_status_session.rs 3436
 crates/daemon/tests/remote_tcp.rs 3627
