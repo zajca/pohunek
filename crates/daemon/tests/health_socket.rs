@@ -8040,16 +8040,19 @@ async fn attach_take_claims_ownership_from_a_connected_owner() {
 #[tokio::test]
 async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
     // The program prints one cursor-position query and dumps the first six bytes
-    // its terminal sends back (one CPR reply is exactly six bytes), then ends at
-    // a marker. The gate byte is the test's own input, so the program ignores
-    // every other buffered byte until it sees `g`.
+    // its terminal sends back (a CPR reply is seven bytes, but the `ESC [`
+    // prefix this test checks fits in six; the trailing `R` stays queued), then
+    // ends at a marker. The gate byte is the test's own input, so the program
+    // ignores every other buffered byte until it sees `g`.
     let script = concat!(
         "stty raw -echo; printf 'QUERY-READY'; ",
         "while [ \"$(dd bs=1 count=1 2>/dev/null)\" != g ]; do :; done; ",
         // The daemon's own input path submits with a carriage return behind
         // the gate byte; swallow it so the dump starts at the first reply byte.
-        "head -c 1 >/dev/null; ",
-        "printf '\\033[6n'; head -c 6 | od -An -tx1 | tr -d ' \\n'; ",
+        // Both reads count bytes exactly: a BSD `head -c` reads a whole block
+        // and writes only the bytes it was asked for (issue #2639).
+        "dd bs=1 count=1 2>/dev/null >/dev/null; ",
+        "printf '\\033[6n'; dd bs=1 count=6 2>/dev/null | od -An -tx1 | tr -d ' \\n'; ",
         "printf ':SIX\\n'",
     );
     for ownership in [
