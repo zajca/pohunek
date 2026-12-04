@@ -124,8 +124,8 @@ impl ValidatedLaunchProgram {
     }
 
     /// The release the launch probe read, when the program is probed.
-    pub(crate) fn version(&self) -> Option<ProbeVersion> {
-        self.version
+    pub(crate) fn version(&self) -> Option<&ProbeVersion> {
+        self.version.as_ref()
     }
 
     fn as_launch_str(&self) -> &str {
@@ -462,7 +462,8 @@ pub fn build_pty_command(
         runtime_version: opts
             .validated_program
             .as_ref()
-            .and_then(ValidatedLaunchProgram::version),
+            .and_then(ValidatedLaunchProgram::version)
+            .cloned(),
         worker_file: opts.worker_file.clone(),
     })
 }

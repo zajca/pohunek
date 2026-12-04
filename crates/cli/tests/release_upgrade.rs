@@ -166,11 +166,12 @@ const RUNTIME_CATALOG: &str = "runtime-catalog.json";
 /// The runtime descriptor inside a package archive.
 const PACKAGE_DESCRIPTOR: &str = "runtime.toml";
 
-/// Version-probe parser whose `line` template the descriptor must declare; the
-/// fake agents print that template filled with the lowest accepted release.
-const VERSION_LINE_PARSER: &str = "semver-line-v1";
+/// Version-probe parsers whose `line` template the descriptor must declare; the
+/// fake agents print that template filled with the lowest accepted release,
+/// which both grammars read.
+const VERSION_LINE_PARSERS: [&str; 2] = ["semver-line-v1", "semver-prerelease-line-v1"];
 
-/// Placeholder of the release inside a `semver-line-v1` `line` template.
+/// Placeholder of the release inside a `line` template.
 const VERSION_PLACEHOLDER: &str = "{version}";
 
 /// Directory under `HOME` the head links as a probe package.
@@ -937,10 +938,10 @@ fn descriptor_of(text: &str, package_id: &str) -> Descriptor {
             .and_then(toml::Value::as_str)
             .unwrap_or_else(|| panic!("the version probe of {package_id} has no `{name}`"))
     };
-    assert_eq!(
-        field("parser"),
-        VERSION_LINE_PARSER,
-        "the fake agents answer only a line-template version probe"
+    assert!(
+        VERSION_LINE_PARSERS.contains(&field("parser")),
+        "the fake agents answer only a line-template version probe, not `{}`",
+        field("parser")
     );
     Descriptor {
         version,

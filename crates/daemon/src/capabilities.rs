@@ -20,9 +20,10 @@ use protocol::{
 use tracing::debug;
 
 use crate::agent::host::{
-    runtime_feature_ids, LaunchProgram, RuntimeDefinition, RuntimeRegistry, Spawn,
+    runtime_feature_ids, LaunchProgram, ProbeVersion, RuntimeDefinition, RuntimeRegistry, Spawn,
     VersionProbePolicy, VersionRefusal, RESERVED_RUNTIME_IDS, SEMVER_LINE_PARSER_ID,
-    SEMVER_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID, SUPPORTED_RUNTIME_API,
+    SEMVER_PARSER_ID, SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
+    SUPPORTED_RUNTIME_API,
 };
 use crate::agent::profile::options;
 use crate::agent::{which_executable, ProfileRegistry, ResolvedAgent, ValidatedLaunchProgram};
@@ -97,28 +98,17 @@ impl<'a> VersionProbe<'a> {
     /// not compile in or a data-driven parser without its policy.
     fn for_definition(definition: &'a RuntimeDefinition) -> Option<Self> {
         match definition.version_probe_parser()?.as_str() {
-            SEMVER_PARSER_ID | SEMVER_LINE_PARSER_ID | SEMVER_REVISION_LINE_PARSER_ID => {
-                definition.version_probe_policy().map(Self)
-            }
+            SEMVER_PARSER_ID
+            | SEMVER_LINE_PARSER_ID
+            | SEMVER_REVISION_LINE_PARSER_ID
+            | SEMVER_PRERELEASE_LINE_PARSER_ID => definition.version_probe_policy().map(Self),
             _ => None,
         }
     }
 
     /// The version the declared grammar reads from raw probe `output`.
-    fn read_version(self, output: &str) -> Option<String> {
-        self.0
-            .read_output(output)
-            .map(|version| version.to_string())
-    }
-
-    /// Whether this daemon accepts `version` for launch.
-    fn accepts(self, version: &str) -> bool {
-        let parsed = if self.0.reads_revisions() {
-            crate::agent::host::ProbeVersion::parse_revision(version)
-        } else {
-            crate::agent::host::ProbeVersion::parse(version)
-        };
-        parsed.is_some_and(|version| self.0.supports(version))
+    fn read_version(self, output: &str) -> Option<ProbeVersion> {
+        self.0.read_output(output)
     }
 }
 
@@ -333,11 +323,12 @@ fn host_capabilities_for(
 
     let requests: Vec<&ProbeRequest> = pending.iter().map(|probe| &probe.request).collect();
     let outputs = cache.fetch(&requests, Instant::now());
-    apply_probe_outputs(&mut runtimes, &pending, outputs);
-    // A floor is judged against the version the probe just reported; an
-    // entry without one (no probe, the host shell) fails every floor closed.
-    for entry in &mut runtimes {
-        options::apply_floors(&mut entry.options, entry.version.as_deref());
+    let versions = apply_probe_outputs(&mut runtimes, &pending, outputs);
+    // A floor is judged against the version the probe read under the runtime's
+    // own grammar, as a launch does; an entry without one (no probe, the host
+    // shell) fails every floor closed.
+    for (entry, version) in runtimes.iter_mut().zip(&versions) {
+        options::apply_floors(&mut entry.options, version.as_ref());
     }
 
     capability_snapshot(daemon_version, supported_agents, runtimes, search_path)
@@ -345,22 +336,27 @@ fn host_capabilities_for(
 
 /// Reads each pending probe's raw `outputs` with its runtime's own grammar and
 /// range, and records the version and support on the inventory entry.
+///
+/// Returns the version read for every entry, `None` where no probe read one.
 fn apply_probe_outputs(
     runtimes: &mut [AgentRuntime],
     pending: &[PendingProbe],
     outputs: Vec<Option<String>>,
-) {
+) -> Vec<Option<ProbeVersion>> {
+    let mut versions = vec![None; runtimes.len()];
     for (probe, output) in pending.iter().zip(outputs) {
-        let version = output
+        let parsed = output
             .as_deref()
             .and_then(|output| VersionProbe(&probe.policy).read_version(output));
-        let supported = version
-            .as_deref()
-            .is_some_and(|version| VersionProbe(&probe.policy).accepts(version));
+        let supported = parsed
+            .as_ref()
+            .is_some_and(|version| probe.policy.supports(version));
         let entry = &mut runtimes[probe.index];
-        entry.version = version;
+        entry.version = parsed.as_ref().map(ToString::to_string);
         entry.supported = Some(supported);
+        versions[probe.index] = parsed;
     }
+    versions
 }
 
 /// Appends `planned` to the inventory, queues its probe, and returns the entry.
@@ -815,11 +811,18 @@ pub(crate) fn probe_timed_out_error() -> ProtocolError {
 pub(crate) fn unsupported_version_error(refusal: VersionRefusal) -> ProtocolError {
     match refusal {
         VersionRefusal::Unparseable => ProtocolError::agent_runtime_version_unparseable(),
-        VersionRefusal::OutOfRange {
-            version,
-            min,
-            below,
-        } => ProtocolError::agent_runtime_version_out_of_range(&version, &min, below.as_ref()),
+        VersionRefusal::OutOfRange(range) => ProtocolError::agent_runtime_version_out_of_range(
+            &range.version,
+            &range.min,
+            range.below.as_ref(),
+        ),
+        VersionRefusal::PrereleaseBelowMin(range) => {
+            ProtocolError::agent_runtime_version_prerelease_below_min(
+                &range.version,
+                &range.version.release(),
+                &range.min,
+            )
+        }
     }
 }
 
@@ -835,7 +838,7 @@ fn reported_program<'a>(definition: &'a RuntimeDefinition, spawn: Spawn<'a>) -> 
 }
 
 /// Why a launch-time validation failed, retaining a shortened-budget timeout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchValidationFailure {
     /// The program does not resolve to an executable; no probe ran.
     Missing,

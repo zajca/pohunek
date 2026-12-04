@@ -197,7 +197,7 @@ pub(crate) fn probe_upstream_within(
         .read_output(&banner)
         .unwrap_or_else(|| panic!("the package's probe grammar cannot read the banner {banner:?}"));
     assert!(
-        facts.probe.supports(version),
+        facts.probe.supports(&version),
         "upstream {} reports {version}, outside the supported range [{}, {}) of the package",
         facts.program,
         facts.probe.min(),

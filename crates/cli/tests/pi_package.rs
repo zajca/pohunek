@@ -203,12 +203,12 @@ fn the_supported_range_equals_the_compatibility_lock() {
     let release = pohunek_daemon::agent::host::ProbeVersion::parse(&release)
         .expect("the locked release is MAJOR.MINOR.PATCH");
     assert!(
-        policy.supports(release),
+        policy.supports(&release),
         "the locked release lies in the supported range"
     );
     assert!(
         !policy.supports(
-            policy
+            &policy
                 .below()
                 .expect("the official runtime bounds its range")
         ),
@@ -232,7 +232,7 @@ fn the_supported_range_equals_the_compatibility_lock() {
     );
     assert!(
         policy.supports(
-            pohunek_daemon::agent::host::ProbeVersion::parse("1.1.0").expect("a release")
+            &pohunek_daemon::agent::host::ProbeVersion::parse("1.1.0").expect("a release")
         ),
         "a later 1.x release lies in the supported range"
     );

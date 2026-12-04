@@ -703,12 +703,12 @@ impl SessionRegistry {
             .filter(|bound| {
                 crate::detect::AuthorityGate::evaluate(
                     default_detector_config.manifest.as_deref(),
-                    Some(*bound),
+                    Some(bound.clone()),
                     false,
                 )
                 .open
             });
-        default_detector_config.runtime_version = runtime_version;
+        default_detector_config.runtime_version = runtime_version.clone();
         let probe_answered_at_reattach = default_detector_config.answers_program_status_probe();
         let mut restored_detector_config = self
             .active_agent_detector_config(&record.info, pinned.as_ref(), active_agent.as_ref())
@@ -716,7 +716,7 @@ impl SessionRegistry {
         if super::super::program_status_app(&restored_detector_config)
             == super::super::program_status_app(&default_detector_config)
         {
-            restored_detector_config.runtime_version = runtime_version;
+            restored_detector_config.runtime_version = runtime_version.clone();
         } else {
             restored_detector_config.gate_waived =
                 super::super::program_status_app(&restored_detector_config).is_some();

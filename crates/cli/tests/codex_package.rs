@@ -30,7 +30,7 @@ use package::directory::build_directory_archive;
 use package::{read_archive, CatalogEntry, Limits, PackageDigest};
 use pohunek_daemon::agent::host::{
     definition_from_archive, DefinitionError, DefinitionOrigin, HandlerId, HeadKeyPath,
-    InputReadiness, LaunchProgram, ProbeVersion, RuntimeDefinition, TranscriptParser,
+    InputReadiness, LaunchProgram, RuntimeDefinition, TranscriptParser,
 };
 use pohunek_daemon::agent::{NativeReferenceStrategy, SessionRef};
 use pohunek_daemon::catalog_anchor::CatalogTrust;
@@ -105,10 +105,10 @@ const GOLDEN_MANIFEST: &str = "compat/codex/builtin-v0.34/detect.toml";
 const GOLDEN_MANIFEST_NAME: &str = "codex";
 
 /// Package id the descriptor declares.
-const PACKAGE_ID: &str = "pohunek.runtime.codex";
+pub(super) const PACKAGE_ID: &str = "pohunek.runtime.codex";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.9.0";
+const PACKAGE_VERSION: &str = "1.10.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -129,7 +129,7 @@ fn built_archive() -> (Vec<u8>, PackageDigest) {
 }
 
 /// The definition `plugin install` derives from the package directory.
-fn installed_definition() -> RuntimeDefinition {
+pub(super) fn installed_definition() -> RuntimeDefinition {
     let (bytes, digest) = built_archive();
     let archive = read_archive(&bytes, &Limits::DEFAULT).expect("the archive reads");
     definition_from_archive(archive.entries(), &digest)
@@ -172,13 +172,13 @@ fn golden_definition() -> RuntimeDefinition {
     .expect("the golden descriptor parses")
 }
 
-fn read_lock() -> Value {
+pub(super) fn read_lock() -> Value {
     let text = fs::read_to_string(workspace_root().join(LOCK_PATH)).expect("read the lock");
     serde_json::from_str(&text).expect("the lock is JSON")
 }
 
 /// The release the compatibility lock pins.
-fn locked_release() -> String {
+pub(super) fn locked_release() -> String {
     read_lock()["upstream"]["release"]
         .as_str()
         .expect("lock release")
@@ -555,108 +555,6 @@ fn drop_dead_strings(golden: &mut toml::Table) {
                 Some("allow command?" | "yes (y)")
             )
         });
-    }
-}
-
-#[test]
-fn the_supported_range_equals_the_compatibility_lock() {
-    let definition = installed_definition();
-    let policy = definition
-        .version_probe_policy()
-        .expect("the descriptor declares a version probe");
-    assert_eq!(
-        definition.version_probe_parser().map(HandlerId::as_str),
-        Some("semver-line-v1")
-    );
-    assert!(policy.has_line_template());
-    assert_eq!(policy.args(), ["--version"]);
-
-    let lock = read_lock();
-    assert_eq!(lock["package"], PACKAGE_ID);
-    assert_eq!(lock["runtime"], definition.runtime_id().as_str());
-    assert_eq!(lock["supported"]["min"], policy.min().to_string());
-    assert_eq!(
-        lock["supported"]["below"],
-        policy
-            .below()
-            .expect("the official runtime bounds its range")
-            .to_string()
-    );
-
-    let release =
-        ProbeVersion::parse(&locked_release()).expect("the locked release is MAJOR.MINOR.PATCH");
-    assert!(
-        policy.supports(release),
-        "the locked release lies in the supported range"
-    );
-    assert!(
-        !policy.supports(
-            policy
-                .below()
-                .expect("the official runtime bounds its range")
-        ),
-        "the first release above the range is unsupported"
-    );
-    let next_major = policy
-        .min()
-        .to_string()
-        .split('.')
-        .next()
-        .and_then(|major| major.parse::<u64>().ok())
-        .expect("the minimum's major release")
-        + 1;
-    assert_eq!(
-        policy
-            .below()
-            .expect("the official runtime bounds its range")
-            .to_string(),
-        format!("{next_major}.0.0"),
-        "the range runs from the verified minimum to the next major release"
-    );
-}
-
-#[test]
-fn the_version_probe_reads_the_codex_banner_and_nothing_else() {
-    let definition = installed_definition();
-    let policy = definition.version_probe_policy().expect("a version probe");
-    let supported = |output: &str| {
-        policy
-            .read_output(output)
-            .map(|version| policy.supports(version))
-    };
-
-    // The banner `codex --version` prints on stdout (stderr carries warnings
-    // the probe does not read).
-    assert_eq!(supported("codex-cli 0.164.0\n"), Some(true));
-    assert_eq!(supported("codex-cli 0.164.9"), Some(true));
-    assert_eq!(
-        supported("codex-cli 0.163.9"),
-        Some(false),
-        "below the range"
-    );
-    assert_eq!(
-        supported("codex-cli 0.165.0"),
-        Some(true),
-        "a later 0.x release is inside the range"
-    );
-    assert_eq!(supported("codex-cli 0.166.1"), Some(true));
-    assert_eq!(
-        supported("codex-cli 1.0.0"),
-        Some(false),
-        "the next major is outside the range"
-    );
-
-    for unreadable in [
-        "",
-        "0.164.0",
-        "codex 0.164.0",
-        "codex-cli 0.164.0-rc.1",
-        "codex-cli 0.164",
-        "codex-cli v0.164.0",
-        "Codex CLI 0.164.0",
-        "WARNING: proceeding\ncodex-cli 0.164.0",
-    ] {
-        assert_eq!(supported(unreadable), None, "{unreadable:?}");
     }
 }
 
@@ -2306,7 +2204,7 @@ fn the_real_codex_banner_is_the_locked_release_the_probe_accepts() {
         .read_output(&banner)
         .unwrap_or_else(|| panic!("the package template reads the real banner {banner:?}"));
     assert_eq!(version.to_string(), locked_release(), "the pinned release");
-    assert!(policy.supports(version));
+    assert!(policy.supports(&version));
 }
 
 /// Terminates every process that belongs to one fixture.
@@ -3398,10 +3296,13 @@ fn write_fake_codex_exiting(root: &Path, directory: &str, banner: &str, status: 
 }
 
 /// How the version check must classify a fake `codex`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ProbeVerdict {
-    /// The banner names this release, outside the locked supported range.
+    /// The banner names this version, outside the locked supported range.
     OutOfRange(&'static str),
+    /// The banner names a pre-release of the locked minimum release: it sorts
+    /// below the minimum, although the release it leads to is supported.
+    PrereleaseBelowMin(String),
     /// The banner is not the declared `codex-cli {version}` line.
     Unparseable,
     /// The probe itself fails.
@@ -3411,15 +3312,21 @@ enum ProbeVerdict {
 impl ProbeVerdict {
     /// The fragments the launch refusal message and the doctor detail must
     /// hold, from the compatibility lock's supported range.
-    fn expected(self) -> Vec<String> {
+    fn expected(&self) -> Vec<String> {
         let lock = read_lock();
+        let min = lock["supported"]["min"].as_str().expect("lock min");
         let range = format!(
             "[{}, {})",
-            lock["supported"]["min"].as_str().expect("lock min"),
+            min,
             lock["supported"]["below"].as_str().expect("lock below")
         );
         match self {
             Self::OutOfRange(version) => vec![format!("reports version {version}"), range],
+            Self::PrereleaseBelowMin(version) => vec![
+                format!("reports version {version}"),
+                format!("a pre-release of {min}"),
+                format!("supported minimum {min}"),
+            ],
             Self::Unparseable => vec!["does not match its runtime's declared format".to_owned()],
             Self::Failed => vec![],
         }
@@ -3432,6 +3339,7 @@ impl ProbeVerdict {
 /// supported range, or that the output did not parse, and never echo the
 /// banner itself.
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one exhaustive launch matrix")]
 async fn the_package_version_probe_refuses_an_unsupported_codex_and_starts_the_supported_one() {
     let fixture = Fixture::start().await;
     let root = fixture.harness.env.root().to_path_buf();
@@ -3447,8 +3355,22 @@ async fn the_package_version_probe_refuses_an_unsupported_codex_and_starts_the_s
             0,
             ProbeVerdict::OutOfRange("1.0.0"),
         ),
+        // The whole pre-release line of the first unsupported release is
+        // outside the range, because the release it leads to is (#2674).
         (
-            format!("codex-cli {release}-rc.1"),
+            "codex-cli 1.0.0-alpha.1".to_owned(),
+            0,
+            ProbeVerdict::OutOfRange("1.0.0-alpha.1"),
+        ),
+        // A pre-release of the minimum release sorts below it: the refusal says
+        // the suffix alone decides it, not a broken wrapper (#2674).
+        (
+            format!("codex-cli {release}-alpha.1"),
+            0,
+            ProbeVerdict::PrereleaseBelowMin(format!("{release}-alpha.1")),
+        ),
+        (
+            format!("codex-cli {release}-"),
             0,
             ProbeVerdict::Unparseable,
         ),
@@ -3482,7 +3404,15 @@ async fn the_package_version_probe_refuses_an_unsupported_codex_and_starts_the_s
             for fragment in verdict.expected() {
                 assert!(message.contains(&fragment), "{fragment:?}: {refused}");
             }
-            assert!(refused["err"]["recover"].is_string(), "{refused}");
+            let recover = refused["err"]["recover"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the refusal carries a recover hint: {refused}"));
+            if matches!(verdict, ProbeVerdict::PrereleaseBelowMin(_)) {
+                assert!(
+                    !recover.contains("wrapper"),
+                    "a pre-release refusal is not a wrapper problem: {refused}"
+                );
+            }
         }
         if matches!(verdict, ProbeVerdict::Unparseable) {
             assert!(!refused.to_string().contains(banner.as_str()), "{refused}");
@@ -3508,14 +3438,25 @@ async fn the_package_version_probe_refuses_an_unsupported_codex_and_starts_the_s
                 assert!(detail.contains(&fragment), "{fragment:?}: {check}");
             }
         }
+        if matches!(verdict, ProbeVerdict::PrereleaseBelowMin(_)) {
+            assert!(
+                !detail.contains("wrapper"),
+                "a pre-release detail is not a wrapper problem: {check}"
+            );
+        }
         if matches!(verdict, ProbeVerdict::Unparseable) {
             assert!(!detail.contains(banner.as_str()), "{check}");
         }
     }
 
     // The locked release and a later 0.x release, the one a host's Codex
-    // auto-update installed (`codex-cli 0.166.1`), both launch.
-    for (index, version) in [release.as_str(), "0.166.1"].into_iter().enumerate() {
+    // auto-update installed (`codex-cli 0.166.1`), both launch, and so does the
+    // build channel the ChatGPT desktop app bundles, which reports a pre-release
+    // of a later release (`codex-cli 0.171.0-alpha.13.2`, #2674).
+    for (index, version) in [release.as_str(), "0.166.1", "0.171.0-alpha.13.2"]
+        .into_iter()
+        .enumerate()
+    {
         let profile = format!("fake-supported-{index}");
         let program = write_fake_codex(&root, &profile, &format!("codex-cli {version}"));
         fixture.write_profile(&profile, Some(&program));
@@ -4009,6 +3950,9 @@ async fn a_wrapper_that_cannot_answer_the_version_probe_is_refused_with_wrapper_
                 !recover.contains("wrapper"),
                 "out of range keeps its own guidance: {refused}"
             ),
+            ProbeVerdict::PrereleaseBelowMin(_) => {
+                unreachable!("no wrapper dispatch reports a pre-release")
+            }
             ProbeVerdict::Unparseable => assert_wrapper_guidance(recover, "the launch refusal"),
             ProbeVerdict::Failed => {
                 assert!(refused["err"]["recover"].is_null(), "{refused}");

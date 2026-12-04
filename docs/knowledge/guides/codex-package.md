@@ -89,13 +89,19 @@ copies of that descriptor and its detection manifest in
   initial prompt waits for the manifest's winning evidence to be idle from the
   terminal title or the screen. See
   [runtime packages](runtime-packages.md#declaring-input-readiness).
-- Version: `version_probe = { parser = "semver-line-v1", args = ["--version"],
-  min = "0.164.0", below = "1.0.0", line = "codex-cli {version}" }`. `codex
+- Version: `version_probe = { parser = "semver-prerelease-line-v1", args =
+  ["--version"], min = "0.164.0", below = "1.0.0", line = "codex-cli
+  {version}" }`, with `version-probe-prerelease-v1` in `requires`. `codex
   --version` prints `codex-cli 0.164.0` on standard output; the probe reads only
   that first line, so the `WARNING: proceeding, even though we could not create
   PATH aliases` line Codex writes to standard error when its home is under a
-  temporary directory is ignored. A pre-release (`codex-cli 0.161.0-rc.1`) or
-  any other wording is unsupported. The range is a lower bound: `min` is
+  temporary directory is ignored. The grammar also reads the build channel the
+  ChatGPT desktop app bundles, a semver pre-release such as
+  `codex-cli 0.171.0-alpha.13.2`; it sorts by semver precedence, so it lies
+  inside the range, a pre-release of `min` (`0.164.0-alpha.1`) is refused with
+  the suffix named, and `1.0.0-alpha.1` is refused because `1.0.0` is. Any
+  other wording, and build metadata, is unsupported. The range is a lower
+  bound: `min` is
   the first release verified with `--no-daemon` (0.164.0; the captures of 0.160.0
   stay in `compat/codex/screens/n-1` and `startup-dialogs` as screen regressions
   for releases below `min`), and `below` is the next major, because hosts update the Codex CLI

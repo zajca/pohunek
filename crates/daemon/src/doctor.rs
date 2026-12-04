@@ -389,20 +389,24 @@ fn configured_profile_result(
 /// Raw probe output never reaches the detail.
 fn version_refusal_detail(subject: &str, refusal: VersionRefusal) -> String {
     match refusal {
-        VersionRefusal::OutOfRange {
-            version,
-            min,
-            below,
-        } => match below {
+        VersionRefusal::OutOfRange(range) => match &range.below {
             Some(below) => format!(
-                "{subject} reports version {version}, outside its runtime's supported range [{min}, {below}); install a release in that range or update the runtime package."
+                "{subject} reports version {}, outside its runtime's supported range [{}, {below}); install a release in that range or update the runtime package.",
+                range.version, range.min
             ),
             None => format!(
-                "{subject} reports version {version}, below its runtime's supported minimum {min}; install a release at or above it or update the runtime package."
+                "{subject} reports version {}, below its runtime's supported minimum {}; install a release at or above it or update the runtime package.",
+                range.version, range.min
             ),
         },
         VersionRefusal::Unparseable => format!(
             "{subject}'s version output does not match its runtime's declared format; the configured program must print its release in the format its runtime package declares. If the configured program is a wrapper, it must answer the runtime package's version-probe arguments without the profile's fixed arguments."
+        ),
+        VersionRefusal::PrereleaseBelowMin(range) => format!(
+            "{subject} reports version {}, a pre-release of {} that sorts below its runtime's supported minimum {}; the release it leads to is supported, so install that release or update the runtime package.",
+            range.version,
+            range.version.release(),
+            range.min
         ),
     }
 }

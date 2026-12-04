@@ -692,12 +692,12 @@ fn assert_supported_range_equals_the_lock(lock: &Value, locked_release: &str) {
     let release =
         ProbeVersion::parse(locked_release).expect("the locked release is MAJOR.MINOR.PATCH");
     assert!(
-        policy.supports(release),
+        policy.supports(&release),
         "the locked release lies in the supported range"
     );
     assert!(
         !policy.supports(
-            policy
+            &policy
                 .below()
                 .expect("the official runtime bounds its range")
         ),

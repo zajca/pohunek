@@ -40,7 +40,7 @@ use crate::agent::{
 use crate::detect::Manifest;
 use package::version_probe::{
     VersionProbeDeclaration, VersionProbeError, VersionProbePolicy, SEMVER_LINE_PARSER_ID,
-    SEMVER_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
+    SEMVER_PARSER_ID, SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
 };
 
 /// `schema` value this build accepts in a runtime definition.
@@ -1097,7 +1097,12 @@ fn validate_version_probe(
     let parser = parser.map(HandlerId::as_str);
     let data_driven = matches!(
         parser,
-        Some(SEMVER_PARSER_ID | SEMVER_LINE_PARSER_ID | SEMVER_REVISION_LINE_PARSER_ID)
+        Some(
+            SEMVER_PARSER_ID
+                | SEMVER_LINE_PARSER_ID
+                | SEMVER_REVISION_LINE_PARSER_ID
+                | SEMVER_PRERELEASE_LINE_PARSER_ID
+        )
     );
     match (data_driven, policy) {
         (true, None) => Err(DefinitionError::Field {
@@ -1106,21 +1111,25 @@ fn validate_version_probe(
         }),
         (false, Some(_)) => Err(DefinitionError::Field {
             field: "runtime.version_probe",
-            reason: "args, min and below are only accepted by the semver-v1, semver-line-v1 and semver-revision-line-v1 parsers",
+            reason: "args, min and below are only accepted by the semver-v1, semver-line-v1, semver-revision-line-v1 and semver-prerelease-line-v1 parsers",
         }),
         (true, Some(policy)) => {
             let wants_line = matches!(
                 parser,
-                Some(SEMVER_LINE_PARSER_ID | SEMVER_REVISION_LINE_PARSER_ID)
+                Some(
+                    SEMVER_LINE_PARSER_ID
+                        | SEMVER_REVISION_LINE_PARSER_ID
+                        | SEMVER_PRERELEASE_LINE_PARSER_ID
+                )
             );
             match (wants_line, policy.has_line_template()) {
                 (true, false) => Err(DefinitionError::Field {
                     field: "runtime.version_probe.line",
-                    reason: "is required by the semver-line-v1 and semver-revision-line-v1 parsers",
+                    reason: "is required by the semver-line-v1, semver-revision-line-v1 and semver-prerelease-line-v1 parsers",
                 }),
                 (false, true) => Err(DefinitionError::Field {
                     field: "runtime.version_probe.line",
-                    reason: "is only accepted by the semver-line-v1 and semver-revision-line-v1 parsers",
+                    reason: "is only accepted by the semver-line-v1, semver-revision-line-v1 and semver-prerelease-line-v1 parsers",
                 }),
                 _ => Ok(()),
             }

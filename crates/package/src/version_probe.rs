@@ -5,24 +5,32 @@
 //! declaration of the runtime package descriptor ([`VersionProbeDeclaration`]).
 //!
 //! A runtime descriptor that names the [`SEMVER_PARSER_ID`],
-//! [`SEMVER_LINE_PARSER_ID`] or [`SEMVER_REVISION_LINE_PARSER_ID`] parser
-//! declares the probe arguments and the release range the runtime is supported
-//! for, so a package update can move the range without a daemon release. The
-//! range is half-open, `[min, below)`, or open-ended, `[min, ..)`, when the
-//! descriptor omits `below` (runtime feature `version-probe-open-range-v1`).
+//! [`SEMVER_LINE_PARSER_ID`], [`SEMVER_REVISION_LINE_PARSER_ID`] or
+//! [`SEMVER_PRERELEASE_LINE_PARSER_ID`] parser declares the probe arguments and
+//! the release range the runtime is supported for, so a package update can move
+//! the range without a daemon release. The range is half-open, `[min, below)`,
+//! or open-ended, `[min, ..)`, when the descriptor omits `below` (runtime
+//! feature `version-probe-open-range-v1`).
 //!
 //! `semver-v1` reads a first output line that is exactly one release,
 //! `MAJOR.MINOR.PATCH`. `semver-line-v1` reads a first output line of the shape
 //! the descriptor's `line` template declares (see [`LineTemplate`]), which
 //! covers the official runtimes: `codex-cli 0.160.0`, `2.1.289 (Claude Code)`
 //! and `Hermes Agent v0.20.0 (2026.8.3)`. Both grammars take the release as a
-//! bare numeric triple: a pre-release or build suffix cannot be ordered against
-//! `[min, below)`, so a line carrying one is an unsupported runtime.
+//! bare numeric triple: a build suffix is not a release, and a pre-release is
+//! only read by the parser that declares it, so a line carrying one is an
+//! unsupported runtime.
 //! `semver-revision-line-v1` reads the same templates but its release token is
 //! `MAJOR.MINOR.PATCH-R<n>[.<m>]`, a numeric revision that orders after the
 //! triple (an absent revision part is 0, so `1.4.13` equals `1.4.13-R0`), and
-//! its `min` and `below` accept both forms. Anything unreadable is an
-//! unsupported runtime.
+//! its `min` and `below` accept both forms. `semver-prerelease-line-v1` reads
+//! the same templates with a semver pre-release token,
+//! `MAJOR.MINOR.PATCH-<prerelease>` (`codex-cli 0.171.0-alpha.13.2`), ordered
+//! the way semver orders it: a pre-release precedes the release it leads to.
+//! Its `min` and `below` are releases, so `0.164.0-alpha.1` is below
+//! `min = "0.164.0"` while `0.171.0-alpha.13.2` is inside `[0.164.0, 1.0.0)`
+//! and `1.0.0-alpha.1` is not, because it leads to the first unsupported
+//! release. Anything unreadable is an unsupported runtime.
 
 // Rust guideline compliant 2026-10-04
 
@@ -42,8 +50,16 @@ pub const SEMVER_LINE_PARSER_ID: &str = "semver-line-v1";
 /// `MAJOR.MINOR.PATCH-R<n>[.<m>]`.
 pub const SEMVER_REVISION_LINE_PARSER_ID: &str = "semver-revision-line-v1";
 
+/// Parser id of the data-driven version probe whose first output line follows
+/// a declared [`LineTemplate`] and whose release carries a semver pre-release
+/// suffix, `MAJOR.MINOR.PATCH-<prerelease>`.
+pub const SEMVER_PRERELEASE_LINE_PARSER_ID: &str = "semver-prerelease-line-v1";
+
 /// Marker between the release triple and its revision.
 const REVISION_MARKER: &str = "-R";
+
+/// Marker between the release triple and its pre-release suffix.
+const PRERELEASE_MARKER: char = '-';
 
 /// Maximum size of one probe argument, in bytes.
 ///
@@ -84,7 +100,7 @@ pub struct VersionProbeDeclaration {
     /// the range has no upper bound.
     #[serde(default)]
     pub below: Option<String>,
-    /// Output template; the `semver-line-v1` parser only.
+    /// Output template; the data-driven parsers without a bare first line.
     #[serde(default)]
     pub line: Option<String>,
 }
@@ -99,37 +115,16 @@ impl VersionProbeDeclaration {
     /// together or `below` is declared without them, or when the
     /// [`VersionProbePolicy`] constructors reject the fields.
     pub fn policy(&self) -> Result<Option<VersionProbePolicy>, VersionProbeError> {
-        let revisions = self.parser == SEMVER_REVISION_LINE_PARSER_ID;
+        let suffix = TokenSuffix::of(&self.parser);
         match (&self.args, &self.min, &self.below) {
             (None, None, None) if self.line.is_none() => Ok(None),
             (Some(args), Some(min), below) => {
-                let below = below.as_deref();
-                match (&self.line, revisions) {
-                    (Some(line), true) => VersionProbePolicy::build(
-                        args.clone(),
-                        min,
-                        below,
-                        ProbeVersion::parse_revision,
-                        REVISION_SHAPE,
-                    )
-                    .and_then(|policy| policy.with_template(line, true)),
-                    (Some(line), false) => VersionProbePolicy::build(
-                        args.clone(),
-                        min,
-                        below,
-                        ProbeVersion::parse,
-                        BARE_SHAPE,
-                    )
-                    .and_then(|policy| policy.with_template(line, false)),
-                    (None, _) => VersionProbePolicy::build(
-                        args.clone(),
-                        min,
-                        below,
-                        ProbeVersion::parse,
-                        BARE_SHAPE,
-                    ),
-                }
-                .map(Some)
+                VersionProbePolicy::build(args.clone(), min, below.as_deref(), suffix)
+                    .and_then(|policy| match &self.line {
+                        Some(line) => policy.with_template(line, suffix),
+                        None => Ok(policy),
+                    })
+                    .map(Some)
             }
             _ => Err(VersionProbeError {
                 field: "runtime.version_probe",
@@ -139,11 +134,70 @@ impl VersionProbeDeclaration {
     }
 }
 
-/// Shape a `min` or `below` bound of the bare and line grammars must have.
+/// Shape a `min` or `below` bound of the bare and pre-release grammars must
+/// have.
 const BARE_SHAPE: &str = "must be MAJOR.MINOR.PATCH";
 
 /// Shape a `min` or `below` bound of the revision grammar must have.
 const REVISION_SHAPE: &str = "must be MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-R<n>[.<m>]";
+
+/// Shape a `min` or `below` bound of the pre-release grammar must have: the
+/// bounds are releases, so the range never starts or ends inside one release's
+/// pre-release line.
+const PRERELEASE_SHAPE: &str = "must be MAJOR.MINOR.PATCH, not a pre-release";
+
+/// Which suffix a release token of a parser may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenSuffix {
+    /// None: the token is a bare `MAJOR.MINOR.PATCH` release.
+    Release,
+    /// A numeric `-R<n>[.<m>]` revision.
+    Revision,
+    /// A semver `-<prerelease>` suffix.
+    Prerelease,
+}
+
+impl TokenSuffix {
+    /// The suffix the parser id declares; an id this module does not know
+    /// reads a bare release, which the descriptor validator refuses.
+    fn of(parser: &str) -> Self {
+        match parser {
+            SEMVER_REVISION_LINE_PARSER_ID => Self::Revision,
+            SEMVER_PRERELEASE_LINE_PARSER_ID => Self::Prerelease,
+            _ => Self::Release,
+        }
+    }
+
+    /// Parses one `min` or `below` bound.
+    ///
+    /// The pre-release grammar's bounds are releases: the range never starts or
+    /// ends inside one release's pre-release line, so `0.164.0-alpha.1` is not a
+    /// lower bound.
+    fn parse_bound(self, value: &str) -> Option<ProbeVersion> {
+        match self {
+            Self::Release | Self::Prerelease => ProbeVersion::parse(value),
+            Self::Revision => ProbeVersion::parse_revision(value),
+        }
+    }
+
+    /// The `min` and `below` shape this grammar accepts.
+    fn shape(self) -> &'static str {
+        match self {
+            Self::Release => BARE_SHAPE,
+            Self::Revision => REVISION_SHAPE,
+            Self::Prerelease => PRERELEASE_SHAPE,
+        }
+    }
+
+    /// The output grammar whose single release token carries this suffix.
+    fn grammar(self, template: LineTemplate) -> OutputGrammar {
+        match self {
+            Self::Release => OutputGrammar::Line(template),
+            Self::Revision => OutputGrammar::RevisionLine(template),
+            Self::Prerelease => OutputGrammar::PrereleaseLine(template),
+        }
+    }
+}
 
 /// Maximum number of probe arguments.
 ///
@@ -176,19 +230,32 @@ const VERSION_PLACEHOLDER: &str = "{version}";
 /// line after one separating space.
 const ANNOTATION_PLACEHOLDER: &str = "{annotation}";
 
-/// A `MAJOR.MINOR.PATCH` release without pre-release or build metadata,
-/// optionally followed by a numeric `-R<n>[.<m>]` revision.
+/// A `MAJOR.MINOR.PATCH` release, optionally followed by a numeric
+/// `-R<n>[.<m>]` revision or a semver `-<prerelease>` suffix.
 ///
 /// Components compare numerically, so `1.10.0` is newer than `1.9.0`. An absent
 /// revision part compares as 0, so `1.4.13` equals `1.4.13-R0` and `1.4.13-R2`
-/// equals `1.4.13-R2.0`; [`fmt::Display`] still prints the form that was
-/// parsed. Only [`Self::parse_revision`] produces a revision.
-#[derive(Debug, Clone, Copy)]
+/// equals `1.4.13-R2.0`; a revision orders after the release it follows, and a
+/// pre-release before the release it leads to, the way semver orders it. A
+/// version carries at most one suffix; [`fmt::Display`] prints the form that
+/// was parsed.
+#[derive(Debug, Clone)]
 pub struct ProbeVersion {
     major: u64,
     minor: u64,
     patch: u64,
-    revision: Option<Revision>,
+    suffix: Suffix,
+}
+
+/// The part of a [`ProbeVersion`] that follows its patch number.
+#[derive(Debug, Clone)]
+enum Suffix {
+    /// Nothing: the version is a release.
+    Release,
+    /// `-R<n>` or `-R<n>.<m>`: a numeric revision of the release.
+    Revision(Revision),
+    /// `-<prerelease>`: semver pre-release identifiers.
+    Prerelease(String),
 }
 
 /// The `-R<n>[.<m>]` part of a [`ProbeVersion`].
@@ -202,21 +269,6 @@ struct Revision {
 }
 
 impl ProbeVersion {
-    /// The ordering key: the triple, then the revision parts with absent parts
-    /// as 0.
-    fn key(self) -> (u64, u64, u64, u64, u64) {
-        let (number, sub) = self.revision.map_or((0, 0), |revision| {
-            (revision.number, revision.sub.unwrap_or(0))
-        });
-        (
-            self.major,
-            self.minor,
-            self.patch,
-            u64::from(number),
-            u64::from(sub),
-        )
-    }
-
     /// Parses exactly `MAJOR.MINOR.PATCH`: ASCII digits only, no leading
     /// zeros, no sign, no pre-release or build suffix.
     #[must_use]
@@ -229,7 +281,7 @@ impl ProbeVersion {
             major: canonical_component(parts.next()?)?,
             minor: canonical_component(parts.next()?)?,
             patch: canonical_component(parts.next()?)?,
-            revision: None,
+            suffix: Suffix::Release,
         };
         parts.next().is_none().then_some(version)
     }
@@ -254,9 +306,136 @@ impl ProbeVersion {
             return None;
         }
         Some(Self {
-            revision: Some(Revision { number, sub }),
+            suffix: Suffix::Revision(Revision { number, sub }),
             ..Self::parse(release)?
         })
+    }
+
+    /// Parses `MAJOR.MINOR.PATCH` optionally followed by `-<prerelease>`, the
+    /// suffix a build channel carries.
+    ///
+    /// The pre-release is dot-separated identifiers of ASCII alphanumerics and
+    /// `-`, none empty, and a numeric identifier without a leading zero;
+    /// `0.171.0-alpha.13.2` is valid, `0.171.0-alpha..2` and
+    /// `0.171.0-alpha.02` are not. Build metadata (`0.171.0+build`) is not a
+    /// release and is refused.
+    #[must_use]
+    pub fn parse_prerelease(value: &str) -> Option<Self> {
+        if value.is_empty() || value.len() > MAX_VERSION_BYTES {
+            return None;
+        }
+        let Some((release, prerelease)) = value.split_once(PRERELEASE_MARKER) else {
+            return Self::parse(value);
+        };
+        let version = Self::parse(release)?;
+        prerelease_valid(prerelease).then(|| Self {
+            suffix: Suffix::Prerelease(prerelease.to_owned()),
+            ..version
+        })
+    }
+
+    /// This release without its revision or pre-release suffix.
+    #[must_use]
+    pub fn release(&self) -> Self {
+        Self {
+            major: self.major,
+            minor: self.minor,
+            patch: self.patch,
+            suffix: Suffix::Release,
+        }
+    }
+
+    /// The semver pre-release suffix, without its `-` marker.
+    #[must_use]
+    pub fn prerelease(&self) -> Option<&str> {
+        match &self.suffix {
+            Suffix::Prerelease(prerelease) => Some(prerelease),
+            Suffix::Release | Suffix::Revision(_) => None,
+        }
+    }
+}
+
+/// Length of the pre-release text at the start of `text`: the bytes an
+/// identifier may hold, plus the `.` and `-` bytes between and inside them, up
+/// to the first byte that ends the token.
+fn prerelease_end(text: &str) -> usize {
+    text.bytes()
+        .position(|byte| !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-'))
+        .unwrap_or(text.len())
+}
+
+/// Whether `text` is a semver pre-release: dot-separated identifiers of ASCII
+/// alphanumerics and `-`, none empty, a numeric one without a leading zero.
+fn prerelease_valid(text: &str) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|identifier| {
+            !identifier.is_empty()
+                && identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !(is_numeric(identifier) && identifier.len() > 1 && identifier.starts_with('0'))
+        })
+}
+
+/// Whether `identifier` holds only ASCII digits.
+///
+/// A semver numeric identifier has no leading zero, so no identifier this
+/// module accepts is empty; the empty string answering `true` is unused.
+fn is_numeric(identifier: &str) -> bool {
+    identifier.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Semver pre-release order: identifier by identifier, a numeric identifier
+/// below an alphanumeric one, and a prefix below what extends it.
+fn prerelease_order(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left = left.split('.');
+    let mut right = right.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(left), Some(right)) => match identifier_order(left, right) {
+                std::cmp::Ordering::Equal => {}
+                order => return order,
+            },
+        }
+    }
+}
+
+/// Order of one pre-release identifier: numeric identifiers compare as
+/// numbers, alphanumeric ones as ASCII text, and a number is below text.
+fn identifier_order(left: &str, right: &str) -> std::cmp::Ordering {
+    match (is_numeric(left), is_numeric(right)) {
+        // No leading zeros, so the length decides first and the comparison
+        // never parses a number that may not fit.
+        (true, true) => (left.len(), left).cmp(&(right.len(), right)),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => left.cmp(right),
+    }
+}
+
+/// Order of two suffixes of the same release: a pre-release precedes the
+/// release, a revision follows it, and a release equals `-R0`.
+fn suffix_order(left: &Suffix, right: &Suffix) -> std::cmp::Ordering {
+    match (left, right) {
+        (Suffix::Prerelease(left), Suffix::Prerelease(right)) => prerelease_order(left, right),
+        (Suffix::Prerelease(_), _) => std::cmp::Ordering::Less,
+        (_, Suffix::Prerelease(_)) => std::cmp::Ordering::Greater,
+        (left, right) => revision_key(left).cmp(&revision_key(right)),
+    }
+}
+
+/// The revision numbers of a suffix with absent parts as 0, so a release and
+/// `-R0` share a key.
+fn revision_key(suffix: &Suffix) -> (u64, u64) {
+    match suffix {
+        Suffix::Revision(revision) => (
+            u64::from(revision.number),
+            u64::from(revision.sub.unwrap_or(0)),
+        ),
+        Suffix::Release | Suffix::Prerelease(_) => (0, 0),
     }
 }
 
@@ -274,7 +453,7 @@ fn canonical_component(part: &str) -> Option<u64> {
 
 impl PartialEq for ProbeVersion {
     fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
+        self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
@@ -288,20 +467,26 @@ impl PartialOrd for ProbeVersion {
 
 impl Ord for ProbeVersion {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key().cmp(&other.key())
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| suffix_order(&self.suffix, &other.suffix))
     }
 }
 
 impl fmt::Display for ProbeVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
-        if let Some(revision) = self.revision {
-            write!(f, "{REVISION_MARKER}{}", revision.number)?;
-            if let Some(sub) = revision.sub {
-                write!(f, ".{sub}")?;
+        match &self.suffix {
+            Suffix::Release => Ok(()),
+            Suffix::Revision(revision) => {
+                write!(f, "{REVISION_MARKER}{}", revision.number)?;
+                if let Some(sub) = revision.sub {
+                    write!(f, ".{sub}")?;
+                }
+                Ok(())
             }
+            Suffix::Prerelease(prerelease) => write!(f, "{PRERELEASE_MARKER}{prerelease}"),
         }
-        Ok(())
     }
 }
 
@@ -358,8 +543,9 @@ impl LineTemplateError {
 ///
 /// The template is `PREFIX{version}SUFFIX`, optionally followed by
 /// ` {annotation}`. `{version}` is a bare `MAJOR.MINOR.PATCH` (see
-/// [`ProbeVersion::parse`]), or with [`Self::read_revision`] one that may carry
-/// a `-R<n>[.<m>]` revision; the annotation, when declared, is a space and at
+/// [`ProbeVersion::parse`]), one that may carry a `-R<n>[.<m>]` revision with
+/// [`Self::read_revision`], or one that may carry a semver pre-release with
+/// [`Self::read_prerelease`]; the annotation, when declared, is a space and at
 /// least one more character on the same line. The match is anchored at both
 /// ends of the trimmed line and linear: it compares literals and scans the
 /// release token once, with no backtracking.
@@ -436,31 +622,52 @@ impl LineTemplate {
     /// does not have exactly the declared shape.
     #[must_use]
     pub fn read(&self, line: &str) -> Option<ProbeVersion> {
-        self.read_with(line, ProbeVersion::parse, false)
+        self.read_with(line, ProbeVersion::parse, TokenSuffix::Release)
     }
 
     /// Like [`Self::read`], with a release token that may carry the
     /// `-R<n>[.<m>]` revision of [`ProbeVersion::parse_revision`].
     #[must_use]
     pub fn read_revision(&self, line: &str) -> Option<ProbeVersion> {
-        self.read_with(line, ProbeVersion::parse_revision, true)
+        self.read_with(line, ProbeVersion::parse_revision, TokenSuffix::Revision)
+    }
+
+    /// Like [`Self::read`], with a release token that may carry the semver
+    /// pre-release of [`ProbeVersion::parse_prerelease`].
+    #[must_use]
+    pub fn read_prerelease(&self, line: &str) -> Option<ProbeVersion> {
+        self.read_with(
+            line,
+            ProbeVersion::parse_prerelease,
+            TokenSuffix::Prerelease,
+        )
     }
 
     fn read_with(
         &self,
         line: &str,
         parse: fn(&str) -> Option<ProbeVersion>,
-        revision: bool,
+        suffix: TokenSuffix,
     ) -> Option<ProbeVersion> {
         let rest = line.strip_prefix(self.prefix.as_str())?;
         let numeric_end = |text: &str| {
             text.find(|c: char| !(c.is_ascii_digit() || c == '.'))
                 .unwrap_or(text.len())
         };
+        // The release token is the numeric triple plus, when the grammar
+        // declares one, the suffix marker and its identifiers; the scan is
+        // greedy, and `parse` decides whether the token is valid.
         let mut end = numeric_end(rest);
-        if revision && rest[end..].starts_with(REVISION_MARKER) {
-            end += REVISION_MARKER.len();
-            end += numeric_end(&rest[end..]);
+        match suffix {
+            TokenSuffix::Revision if rest[end..].starts_with(REVISION_MARKER) => {
+                end += REVISION_MARKER.len();
+                end += numeric_end(&rest[end..]);
+            }
+            TokenSuffix::Prerelease if rest[end..].starts_with(PRERELEASE_MARKER) => {
+                end += PRERELEASE_MARKER.len_utf8();
+                end += prerelease_end(&rest[end..]);
+            }
+            TokenSuffix::Release | TokenSuffix::Revision | TokenSuffix::Prerelease => {}
         }
         let (token, tail) = rest.split_at(end);
         let version = parse(token)?;
@@ -477,22 +684,34 @@ impl LineTemplate {
 
 /// Why a probe's output is not a supported release.
 ///
-/// Neither variant carries probe output: an out-of-range refusal holds only the
-/// normalized release and the declared range, so it is safe to report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// No variant carries probe output: a refusal holds only normalized releases
+/// and the declared range, so it is safe to report. The payload is boxed so a
+/// refused launch stays a small error value.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionRefusal {
     /// The first output line does not follow the declared grammar.
     Unparseable,
     /// The output names a release outside the declared range.
-    OutOfRange {
-        /// The release the output names.
-        version: ProbeVersion,
-        /// Lowest supported release, inclusive.
-        min: ProbeVersion,
-        /// First release that is no longer supported; `None` for a range
-        /// without an upper bound.
-        below: Option<ProbeVersion>,
-    },
+    OutOfRange(Box<RefusalRange>),
+    /// The output names a pre-release of a release the range supports, and the
+    /// pre-release itself sorts before `min`.
+    ///
+    /// This is the refusal of a runtime that ships only a build channel: the
+    /// release it leads to is supported, so the suffix alone decides the
+    /// refusal and the message can say so.
+    PrereleaseBelowMin(Box<RefusalRange>),
+}
+
+/// The version a probe reported and the range it was measured against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalRange {
+    /// The version the output names.
+    pub version: ProbeVersion,
+    /// Lowest supported release, inclusive.
+    pub min: ProbeVersion,
+    /// First release that is no longer supported; `None` for a range without
+    /// an upper bound.
+    pub below: Option<ProbeVersion>,
 }
 
 impl fmt::Display for VersionRefusal {
@@ -501,19 +720,25 @@ impl fmt::Display for VersionRefusal {
             Self::Unparseable => {
                 f.write_str("the version output does not match the declared format")
             }
-            Self::OutOfRange {
-                version,
-                min,
-                below: Some(below),
-            } => write!(
+            Self::OutOfRange(range) => match &range.below {
+                Some(below) => write!(
+                    f,
+                    "version {} is outside the supported range [{}, {below})",
+                    range.version, range.min
+                ),
+                None => write!(
+                    f,
+                    "version {} is below the supported minimum {}",
+                    range.version, range.min
+                ),
+            },
+            Self::PrereleaseBelowMin(range) => write!(
                 f,
-                "version {version} is outside the supported range [{min}, {below})"
+                "version {} is a pre-release of {}, which is below the supported minimum {}",
+                range.version,
+                range.version.release(),
+                range.min
             ),
-            Self::OutOfRange {
-                version,
-                min,
-                below: None,
-            } => write!(f, "version {version} is below the supported minimum {min}"),
         }
     }
 }
@@ -528,6 +753,9 @@ enum OutputGrammar {
     /// The first line follows a declared template and its release may carry a
     /// numeric revision.
     RevisionLine(LineTemplate),
+    /// The first line follows a declared template and its release may carry a
+    /// semver pre-release.
+    PrereleaseLine(LineTemplate),
 }
 
 /// The probe arguments and supported release range a descriptor declares.
@@ -547,15 +775,14 @@ impl VersionProbePolicy {
     ///
     /// Returns a [`VersionProbeError`] naming the offending field.
     pub fn new(args: Vec<String>, min: &str, below: &str) -> Result<Self, VersionProbeError> {
-        Self::build(args, min, Some(below), ProbeVersion::parse, BARE_SHAPE)
+        Self::build(args, min, Some(below), TokenSuffix::Release)
     }
 
     fn build(
         args: Vec<String>,
         min: &str,
         below: Option<&str>,
-        parse: fn(&str) -> Option<ProbeVersion>,
-        shape: &'static str,
+        suffix: TokenSuffix,
     ) -> Result<Self, VersionProbeError> {
         const ARGS: &str = "runtime.version_probe.args";
         if args.is_empty() || args.len() > MAX_PROBE_ARGS {
@@ -575,19 +802,19 @@ impl VersionProbePolicy {
                 reason: "must be 1..=1024 bytes without control characters",
             });
         }
-        let min = parse(min).ok_or(VersionProbeError {
+        let min = suffix.parse_bound(min).ok_or(VersionProbeError {
             field: "runtime.version_probe.min",
-            reason: shape,
+            reason: suffix.shape(),
         })?;
         let below = below
             .map(|text| {
-                parse(text).ok_or(VersionProbeError {
+                suffix.parse_bound(text).ok_or(VersionProbeError {
                     field: "runtime.version_probe.below",
-                    reason: shape,
+                    reason: suffix.shape(),
                 })
             })
             .transpose()?;
-        if below.is_some_and(|below| min >= below) {
+        if below.as_ref().is_some_and(|below| min >= *below) {
             return Err(VersionProbeError {
                 field: "runtime.version_probe.below",
                 reason: "must be greater than min",
@@ -613,21 +840,17 @@ impl VersionProbePolicy {
         below: &str,
         line: &str,
     ) -> Result<Self, VersionProbeError> {
-        Self::new(args, min, below)?.with_template(line, false)
+        Self::new(args, min, below)?.with_template(line, TokenSuffix::Release)
     }
 
-    /// Reads the output through the `line` template; `revisions` lets its
-    /// release carry a numeric `-R<n>[.<m>]` revision.
-    fn with_template(mut self, line: &str, revisions: bool) -> Result<Self, VersionProbeError> {
+    /// Reads the output through the `line` template; `suffix` is the suffix
+    /// the template's release token may carry.
+    fn with_template(mut self, line: &str, suffix: TokenSuffix) -> Result<Self, VersionProbeError> {
         let template = LineTemplate::parse(line).map_err(|error| VersionProbeError {
             field: "runtime.version_probe.line",
             reason: error.reason(),
         })?;
-        self.grammar = if revisions {
-            OutputGrammar::RevisionLine(template)
-        } else {
-            OutputGrammar::Line(template)
-        };
+        self.grammar = suffix.grammar(template);
         Ok(self)
     }
 
@@ -643,29 +866,52 @@ impl VersionProbePolicy {
         below: &str,
         line: &str,
     ) -> Result<Self, VersionProbeError> {
-        Self::build(
-            args,
-            min,
-            Some(below),
-            ProbeVersion::parse_revision,
-            REVISION_SHAPE,
-        )?
-        .with_template(line, true)
+        Self::build(args, min, Some(below), TokenSuffix::Revision)?
+            .with_template(line, TokenSuffix::Revision)
+    }
+
+    /// Like [`Self::with_line_template`], for a release that may carry a semver
+    /// `-<prerelease>` suffix; `min` and `below` are releases, so the range
+    /// never starts or ends inside one release's pre-release line.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VersionProbeError`] naming the offending field.
+    pub fn with_prerelease_line_template(
+        args: Vec<String>,
+        min: &str,
+        below: &str,
+        line: &str,
+    ) -> Result<Self, VersionProbeError> {
+        Self::build(args, min, Some(below), TokenSuffix::Prerelease)?
+            .with_template(line, TokenSuffix::Prerelease)
     }
 
     /// Whether the output is read through a `line` template.
     #[must_use]
     pub fn has_line_template(&self) -> bool {
-        matches!(
-            self.grammar,
-            OutputGrammar::Line(_) | OutputGrammar::RevisionLine(_)
-        )
+        !matches!(self.grammar, OutputGrammar::Bare)
     }
 
     /// Whether the release may carry a numeric `-R<n>[.<m>]` revision.
     #[must_use]
     pub fn reads_revisions(&self) -> bool {
         matches!(self.grammar, OutputGrammar::RevisionLine(_))
+    }
+
+    /// Whether the release may carry a semver `-<prerelease>` suffix.
+    #[must_use]
+    pub fn reads_prereleases(&self) -> bool {
+        matches!(self.grammar, OutputGrammar::PrereleaseLine(_))
+    }
+
+    /// The suffix this policy's release token carries.
+    fn suffix(&self) -> TokenSuffix {
+        match self.grammar {
+            OutputGrammar::Bare | OutputGrammar::Line(_) => TokenSuffix::Release,
+            OutputGrammar::RevisionLine(_) => TokenSuffix::Revision,
+            OutputGrammar::PrereleaseLine(_) => TokenSuffix::Prerelease,
+        }
     }
 
     /// The arguments the probe passes to the runtime program.
@@ -677,21 +923,35 @@ impl VersionProbePolicy {
     /// Lowest supported release, inclusive.
     #[must_use]
     pub fn min(&self) -> ProbeVersion {
-        self.min
+        self.min.clone()
     }
 
     /// First release that is no longer supported, or `None` for a range
     /// without an upper bound.
     #[must_use]
     pub fn below(&self) -> Option<ProbeVersion> {
-        self.below
+        self.below.clone()
     }
 
     /// Whether `version` lies in `[min, below)`, or at or above `min` when the
     /// range has no upper bound.
+    ///
+    /// A pre-release sorts before the release it leads to, so
+    /// `0.164.0-alpha.1` is below `min = "0.164.0"`, while
+    /// `0.171.0-alpha.13.2` lies in `[0.164.0, 1.0.0)`. `below` is the first
+    /// unsupported release and a pre-release precedes its release, so the whole
+    /// pre-release line of `below` is unsupported: `1.0.0-alpha.1` is outside
+    /// `[0.164.0, 1.0.0)`.
     #[must_use]
-    pub fn supports(&self, version: ProbeVersion) -> bool {
-        self.min <= version && self.below.is_none_or(|below| version < below)
+    pub fn supports(&self, version: &ProbeVersion) -> bool {
+        if self.min > *version {
+            return false;
+        }
+        match &self.below {
+            None => true,
+            Some(below) if version.prerelease().is_some() => version.release() < *below,
+            Some(below) => version < below,
+        }
     }
 
     /// Reads the release from probe output: the trimmed first line must be
@@ -707,40 +967,55 @@ impl VersionProbePolicy {
     /// # Errors
     ///
     /// Returns [`VersionRefusal::Unparseable`] when the first line does not
-    /// follow this policy's grammar, and [`VersionRefusal::OutOfRange`] when the
-    /// release it carries lies outside `[min, below)`, or below `min` when the range has no upper bound.
+    /// follow this policy's grammar, [`VersionRefusal::PrereleaseBelowMin`]
+    /// when a pre-release of a supported release sorts below `min`, and
+    /// [`VersionRefusal::OutOfRange`] otherwise.
+    #[allow(
+        clippy::result_large_err,
+        reason = "one refusal per probe, matched by value at both call sites"
+    )]
     pub fn check_output(&self, output: &str) -> Result<ProbeVersion, VersionRefusal> {
         let version = self
             .read_output(output)
             .ok_or(VersionRefusal::Unparseable)?;
-        if self.supports(version) {
-            Ok(version)
-        } else {
-            Err(VersionRefusal::OutOfRange {
-                version,
-                min: self.min,
-                below: self.below,
-            })
+        if self.supports(&version) {
+            return Ok(version);
         }
+        Err(self.refusal(version))
+    }
+
+    /// Why a version outside the range is refused: a pre-release of a supported
+    /// release is refused by its suffix alone, which the message can say.
+    fn refusal(&self, version: ProbeVersion) -> VersionRefusal {
+        let range = Box::new(RefusalRange {
+            version,
+            min: self.min.clone(),
+            below: self.below.clone(),
+        });
+        if range.version.prerelease().is_some() && self.supports(&range.version.release()) {
+            return VersionRefusal::PrereleaseBelowMin(range);
+        }
+        VersionRefusal::OutOfRange(range)
     }
 
     /// Reads the release from probe output under this policy's grammar. Only
     /// the trimmed first line is read; later lines are ignored.
     #[must_use]
     pub fn read_output(&self, output: &str) -> Option<ProbeVersion> {
-        match &self.grammar {
-            OutputGrammar::Bare => Self::parse_output(output),
-            OutputGrammar::Line(template) | OutputGrammar::RevisionLine(template) => {
-                let line = output.lines().next()?.trim();
-                if line.len() > MAX_OUTPUT_LINE_BYTES {
-                    return None;
-                }
-                if self.reads_revisions() {
-                    template.read_revision(line)
-                } else {
-                    template.read(line)
-                }
-            }
+        let template = match &self.grammar {
+            OutputGrammar::Bare => return Self::parse_output(output),
+            OutputGrammar::Line(template)
+            | OutputGrammar::RevisionLine(template)
+            | OutputGrammar::PrereleaseLine(template) => template,
+        };
+        let line = output.lines().next()?.trim();
+        if line.len() > MAX_OUTPUT_LINE_BYTES {
+            return None;
+        }
+        match self.suffix() {
+            TokenSuffix::Release => template.read(line),
+            TokenSuffix::Revision => template.read_revision(line),
+            TokenSuffix::Prerelease => template.read_prerelease(line),
         }
     }
 }
@@ -788,7 +1063,7 @@ mod tests {
     #[test]
     fn the_range_is_half_open_and_numeric() {
         let policy = policy();
-        let supports = |text: &str| policy.supports(ProbeVersion::parse(text).expect("version"));
+        let supports = |text: &str| policy.supports(&ProbeVersion::parse(text).expect("version"));
         assert!(supports("1.0.0"));
         assert!(supports("1.0.2"));
         assert!(supports("1.0.99"));
@@ -796,8 +1071,8 @@ mod tests {
         assert!(!supports("1.1.0"));
         assert!(!supports("2.0.0"));
         let wide = VersionProbePolicy::new(vec!["-V".to_owned()], "1.9.0", "1.10.0").expect("wide");
-        assert!(wide.supports(ProbeVersion::parse("1.9.5").expect("version")));
-        assert!(!wide.supports(ProbeVersion::parse("1.10.0").expect("version")));
+        assert!(wide.supports(&ProbeVersion::parse("1.9.5").expect("version")));
+        assert!(!wide.supports(&ProbeVersion::parse("1.10.0").expect("version")));
     }
 
     #[test]
@@ -1047,5 +1322,226 @@ mod tests {
             Some("1.0.0".to_owned())
         );
         assert_eq!(line_release("a|b {version}", "a 1.0.0"), None);
+    }
+
+    const BUNDLED_CODEX_LINE: &str = "codex-cli {version}";
+
+    fn prerelease_policy(line: &str) -> VersionProbePolicy {
+        VersionProbePolicy::with_prerelease_line_template(
+            vec!["--version".to_owned()],
+            "0.164.0",
+            "1.0.0",
+            line,
+        )
+        .expect("pre-release policy")
+    }
+
+    fn prerelease_release(line: &str, output: &str) -> Option<String> {
+        prerelease_policy(line)
+            .read_output(output)
+            .map(|version| version.to_string())
+    }
+
+    #[test]
+    fn prereleases_parse_by_the_semver_rules() {
+        for valid in [
+            "0.171.0",
+            "0.171.0-alpha",
+            "0.171.0-alpha.13.2",
+            "0.171.0-0",
+            "0.171.0-x.7.z.92",
+            "0.171.0-alpha--1",
+        ] {
+            assert_eq!(
+                ProbeVersion::parse_prerelease(valid).map(|version| version.to_string()),
+                Some(valid.to_owned()),
+                "{valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "0.171",
+            "0.171.0-",
+            "0.171.0-.alpha",
+            "0.171.0-alpha.",
+            "0.171.0-alpha..2",
+            "0.171.0-alpha_1",
+            "0.171.0-alpha 1",
+            "0.171.0-alpha+1",
+            "0.171.0-alpha.02",
+            "0.171.0+build",
+            "v0.171.0-alpha.1",
+        ] {
+            assert_eq!(ProbeVersion::parse_prerelease(invalid), None, "{invalid:?}");
+        }
+        assert_eq!(ProbeVersion::parse("0.171.0-alpha.13.2"), None);
+        assert_eq!(
+            ProbeVersion::parse_prerelease("0.171.0")
+                .and_then(|version| version.prerelease().map(str::to_owned)),
+            None,
+            "a bare release carries no pre-release"
+        );
+    }
+
+    #[test]
+    fn prereleases_order_before_their_release() {
+        let version = |text: &str| ProbeVersion::parse_prerelease(text).expect(text);
+        let ascending = [
+            "0.171.0-alpha",
+            "0.171.0-alpha.1",
+            "0.171.0-alpha.13.2",
+            "0.171.0-alpha.13.10",
+            "0.171.0-alpha.beta",
+            "0.171.0-beta",
+            "0.171.0-beta.2",
+            "0.171.0-beta.11",
+            "0.171.0-rc.1",
+            "0.171.0",
+        ];
+        for (index, text) in ascending.iter().enumerate() {
+            for later in &ascending[index + 1..] {
+                assert!(version(text) < version(later), "{text} < {later}");
+                assert!(version(later) > version(text), "{later} > {text}");
+            }
+        }
+        assert_eq!(version("0.171.0-alpha.13.2"), version("0.171.0-alpha.13.2"));
+        assert!(version("0.164.0-alpha.1") < version("0.164.0"));
+        assert!(version("1.0.0-alpha.1") < version("1.0.0"));
+    }
+
+    #[test]
+    fn the_prerelease_grammar_reads_the_bundled_codex_banner() {
+        assert_eq!(
+            prerelease_release(BUNDLED_CODEX_LINE, "codex-cli 0.171.0-alpha.13.2\n"),
+            Some("0.171.0-alpha.13.2".to_owned())
+        );
+        assert_eq!(
+            prerelease_release(BUNDLED_CODEX_LINE, "codex-cli 0.164.0\n"),
+            Some("0.164.0".to_owned()),
+            "a bare release is still a release"
+        );
+        assert_eq!(
+            prerelease_release(CLAUDE_LINE, "2.1.289-beta (Claude Code)\n"),
+            Some("2.1.289-beta".to_owned()),
+            "every declared template is read"
+        );
+        assert_eq!(
+            prerelease_release(CODEX_LINE, "codex-cli 0.171.0-alpha.13.2\n"),
+            Some("0.171.0-alpha.13.2".to_owned()),
+            "the pre-release grammar is what the template is paired with"
+        );
+        assert_eq!(
+            line_release(CODEX_LINE, "codex-cli 0.171.0-alpha.13.2\n"),
+            None,
+            "the bare template grammar reads no suffix"
+        );
+        for (line, output) in [
+            (BUNDLED_CODEX_LINE, "codex-cli 0.171.0-alpha.13.2+build\n"),
+            (BUNDLED_CODEX_LINE, "codex-cli 0.171.0-alpha..2\n"),
+            (BUNDLED_CODEX_LINE, "codex-cli 0.171.0-alpha 13\n"),
+            (BUNDLED_CODEX_LINE, "codex-cli 00.171.0-alpha\n"),
+            (BUNDLED_CODEX_LINE, "codex-cli 0.171.0-\n"),
+            (BUNDLED_CODEX_LINE, "codex-cli 0.171.0-beta extra\n"),
+        ] {
+            assert_eq!(prerelease_release(line, output), None, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn the_prerelease_range_keeps_the_supported_line_and_refuses_the_next_release() {
+        let policy = prerelease_policy(BUNDLED_CODEX_LINE);
+        let check = |output: &str| {
+            policy
+                .check_output(output)
+                .map(|version| version.to_string())
+                .map_err(|refusal| refusal.to_string())
+        };
+        assert_eq!(
+            check("codex-cli 0.171.0-alpha.13.2\n"),
+            Ok("0.171.0-alpha.13.2".to_owned()),
+            "the CLI the ChatGPT desktop app bundles"
+        );
+        assert_eq!(check("codex-cli 0.164.0\n"), Ok("0.164.0".to_owned()));
+        assert_eq!(
+            check("codex-cli 0.164.0-alpha.1\n"),
+            Err(
+                "version 0.164.0-alpha.1 is a pre-release of 0.164.0, which is below the supported minimum 0.164.0"
+                    .to_owned()
+            ),
+            "a pre-release of the minimum is refused by its suffix alone"
+        );
+        assert_eq!(
+            check("codex-cli 1.0.0-alpha.1\n"),
+            Err("version 1.0.0-alpha.1 is outside the supported range [0.164.0, 1.0.0)".to_owned()),
+            "a pre-release of the first unsupported release is unsupported"
+        );
+        assert_eq!(
+            check("codex-cli 0.163.0-alpha.1\n"),
+            Err(
+                "version 0.163.0-alpha.1 is outside the supported range [0.164.0, 1.0.0)"
+                    .to_owned()
+            )
+        );
+        for (min, below, field) in [
+            ("0.164.0-alpha.1", "1.0.0", "runtime.version_probe.min"),
+            ("0.164.0", "1.0.0-rc.1", "runtime.version_probe.below"),
+        ] {
+            match VersionProbePolicy::with_prerelease_line_template(
+                vec!["--version".to_owned()],
+                min,
+                below,
+                BUNDLED_CODEX_LINE,
+            ) {
+                Err(VersionProbeError {
+                    field: reported,
+                    reason,
+                }) => {
+                    assert_eq!(reported, field, "{min:?}..{below:?}");
+                    assert_eq!(reason, PRERELEASE_SHAPE);
+                }
+                other => panic!("expected a field error for {min:?}..{below:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_parser_id_selects_the_release_token() {
+        let declaration = |parser: &str| VersionProbeDeclaration {
+            parser: parser.to_owned(),
+            args: Some(vec!["--version".to_owned()]),
+            min: Some("0.164.0".to_owned()),
+            below: Some("1.0.0".to_owned()),
+            line: Some(BUNDLED_CODEX_LINE.to_owned()),
+        };
+        let reads = |parser: &str, output: &str| {
+            declaration(parser)
+                .policy()
+                .expect("policy")
+                .expect("a declaration with policy fields")
+                .read_output(output)
+                .map(|version| version.to_string())
+        };
+        assert_eq!(
+            reads(
+                SEMVER_PRERELEASE_LINE_PARSER_ID,
+                "codex-cli 0.171.0-alpha.13.2"
+            ),
+            Some("0.171.0-alpha.13.2".to_owned())
+        );
+        assert_eq!(
+            reads(SEMVER_LINE_PARSER_ID, "codex-cli 0.171.0-alpha.13.2"),
+            None
+        );
+        assert_eq!(
+            reads(
+                SEMVER_REVISION_LINE_PARSER_ID,
+                "codex-cli 0.171.0-alpha.13.2"
+            ),
+            None
+        );
+        assert_eq!(
+            reads(SEMVER_LINE_PARSER_ID, "codex-cli 0.171.0"),
+            Some("0.171.0".to_owned())
+        );
     }
 }

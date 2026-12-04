@@ -258,7 +258,7 @@ impl DetectorStatus {
 }
 
 /// The version gate of a manifest's OSC 7501 records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorityGate {
     /// Whether the manifest declares `authority_from`.
     pub declared: bool,
@@ -281,7 +281,7 @@ impl AuthorityGate {
             .and_then(Manifest::program_status)
             .and_then(ProgramStatusConfig::authority_from)
             .filter(|_| !gate_waived);
-        let (open, reason) = match (authority_from, runtime_version) {
+        let (open, reason) = match (&authority_from, &runtime_version) {
             (None, _) => (false, GateReason::NotDeclared),
             (Some(_), None) => (false, GateReason::VersionUnknown),
             (Some(from), Some(version)) if version >= from => (true, GateReason::AtOrAbove),
@@ -318,7 +318,7 @@ impl DetectorConfig {
     pub fn authority_gate(&self) -> AuthorityGate {
         AuthorityGate::evaluate(
             self.manifest.as_deref(),
-            self.runtime_version,
+            self.runtime_version.clone(),
             self.gate_waived,
         )
     }
@@ -1429,7 +1429,7 @@ impl Detector {
     pub fn authority_gate(&self) -> AuthorityGate {
         AuthorityGate::evaluate(
             self.manifest.as_deref(),
-            self.runtime_version,
+            self.runtime_version.clone(),
             self.gate_waived,
         )
     }
