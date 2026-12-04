@@ -7,179 +7,85 @@
 //! staying below it, because the baseline is lowered in the same change. A file
 //! that is not listed may not cross the threshold.
 //!
-//! After lowering a count or splitting a file, rewrite the baseline with
+//! This test compares the counts with the committed baseline and needs no git
+//! history. `cargo xtask file-size --base <rev>`, which the pull request
+//! pipeline runs, also compares them with the baseline at the merge base, so a
+//! change that grows a file and raises its entry by the same amount fails
+//! instead of passing, unless the baseline declares the raise with
+//! `# raised: <path> <count> #<issue> <reason>`. The rules live in
+//! [`xtask::file_size`]; the merge base needs a repository, so the scenario
+//! below builds one.
+//!
+//! After splitting a file or lowering a count, rewrite the baseline with
 //! `cargo nextest run -p xtask --run-ignored only -E 'test(regenerate_file_size_baseline)'`.
 //! The regeneration test refuses to raise any file above the committed
 //! baseline; it only creates a baseline from scratch when none exists.
 
 // Rust guideline compliant 2026-10-01
 
-use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
+use std::path::{Path, PathBuf};
 
-use xtask::ratchet::{format_baseline, parse_baseline};
-use xtask::test_code::read_sources;
+use pohunek_test_support::env::TestEnv;
+use xtask::file_size::{
+    current_counts, evaluate, over_threshold, run, Baseline, Options, BASELINE_HEADER,
+    BASELINE_PATH, MAX_LINES,
+};
+use xtask::ratchet::parse_baseline;
+use xtask::XtaskError;
 
-/// Workspace-relative path of the committed baseline.
-const BASELINE_PATH: &str = "crates/xtask/tests/file_size_ratchet_baseline.txt";
-
-/// Largest line count a Rust source file may have without a baseline entry.
-const MAX_LINES: usize = 3_000;
-
-/// Header written at the top of the baseline file.
-const BASELINE_HEADER: &str =
-    "# Ratchet baseline for tests/file_size_ratchet.rs: Rust source files at\n\
-# more than 3,000 lines, per file. Format: `<workspace-relative path> <count>`.\n\
-# Counts may only go down and an entry disappears when its file does;\n\
-# regenerate with the ignored `regenerate_file_size_baseline` test.\n";
-
-/// Line count of every Rust source file below `crates/`.
-fn current_counts() -> BTreeMap<String, usize> {
-    let files = read_sources(&pohunek_test_support::workspace_root())
-        .unwrap_or_else(|e| panic!("read workspace sources: {e}"));
-    files
-        .into_iter()
-        .map(|(path, text)| (path, text.lines().count()))
-        .collect()
+fn root() -> PathBuf {
+    pohunek_test_support::workspace_root()
 }
 
-/// Baseline entries for the files at or above the threshold.
-fn over_threshold(counts: &BTreeMap<String, usize>) -> BTreeMap<String, usize> {
-    counts
-        .iter()
-        .filter(|&(_, &count)| count > MAX_LINES)
-        .map(|(path, &count)| (path.clone(), count))
-        .collect()
-}
-
-/// Renders the baseline for `counts`.
-fn format_current(counts: &BTreeMap<String, usize>) -> String {
-    format_baseline(BASELINE_HEADER, &over_threshold(counts))
-}
-
-/// Failure messages for `counts` measured against `baseline`; empty when the
-/// ratchet holds.
-fn evaluate(counts: &BTreeMap<String, usize>, baseline: &BTreeMap<String, usize>) -> Vec<String> {
-    let mut failures = Vec::new();
-    for (path, &count) in counts {
-        match baseline.get(path).copied() {
-            Some(allowed) if count > allowed => failures.push(format!(
-                "{path}: {count} lines, baseline allows {allowed} (the ratchet only goes down).\n  \
-                 Split the file by concern or lower the baseline with `cargo nextest run -p xtask \
-                 --run-ignored only -E 'test(regenerate_file_size_baseline)'`."
-            )),
-            Some(allowed) if count < allowed => failures.push(format!(
-                "{path}: {count} lines found but the baseline allows {allowed}; lower the baseline \
-                 to {count} (the ratchet only goes down). Rewrite it with `cargo nextest run -p \
-                 xtask --run-ignored only -E 'test(regenerate_file_size_baseline)'`."
-            )),
-            None if count > MAX_LINES => failures.push(format!(
-                "{path}: {count} lines crosses the {MAX_LINES}-line limit without a baseline entry.\n  \
-                 Split the file by concern; the ratchet does not accept a new large file."
-            )),
-            Some(_) | None => {}
-        }
-    }
-    for (path, &allowed) in baseline {
-        if !counts.contains_key(path) {
-            failures.push(format!(
-                "{path}: no source file found but the baseline allows {allowed}; remove the \
-                 stale baseline entry with `cargo nextest run -p xtask --run-ignored only -E \
-                 'test(regenerate_file_size_baseline)'`."
-            ));
-        }
-    }
-    failures
-}
-
-fn baseline_file() -> std::path::PathBuf {
-    pohunek_test_support::workspace_root().join(BASELINE_PATH)
+fn baseline_text() -> String {
+    let path = root().join(BASELINE_PATH);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 #[test]
 fn rust_sources_stay_within_the_file_size_baseline() {
-    let text =
-        fs::read_to_string(baseline_file()).unwrap_or_else(|e| panic!("read {BASELINE_PATH}: {e}"));
-    let failures = evaluate(&current_counts(), &parse_baseline(&text));
+    let counts = current_counts(&root()).unwrap_or_else(|e| panic!("read sources: {e}"));
+    let committed = Baseline::parse(&baseline_text());
+    let failures = evaluate(&counts, &committed, None);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
 #[test]
 #[ignore = "rewrites the committed baseline; run it after splitting a file or lowering a count"]
 fn regenerate_file_size_baseline() {
-    let current = current_counts();
-    let next = over_threshold(&current);
-    if let Ok(text) = fs::read_to_string(baseline_file()) {
-        let committed = parse_baseline(&text);
-        let raised: Vec<_> = next
-            .iter()
-            .filter(|&(path, &count)| committed.get(path).is_some_and(|&allowed| count > allowed))
-            .map(|(path, _)| path.as_str())
-            .collect();
-        assert!(
-            raised.is_empty(),
-            "the baseline only goes down; split the larger files in {raised:?}"
-        );
-    }
-    fs::write(baseline_file(), format_current(&current))
-        .unwrap_or_else(|e| panic!("write {BASELINE_PATH}: {e}"));
-}
-
-const DEMO: &str = "crates/demo/src/lib.rs";
-
-/// A source text of exactly `lines` lines.
-fn source_of(lines: usize) -> String {
-    let mut text = String::new();
-    for _ in 0..lines {
-        text.push_str("// filler\n");
-    }
-    text
-}
-
-#[test]
-fn a_listed_file_that_grows_fails_the_ratchet() {
-    let counts = BTreeMap::from([(DEMO.to_owned(), 3_100)]);
-    let baseline = BTreeMap::from([(DEMO.to_owned(), 3_000)]);
-    let failures = evaluate(&counts, &baseline);
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains("3100 lines"), "{failures:?}");
-    assert!(failures[0].contains("baseline allows 3000"), "{failures:?}");
-}
-
-#[test]
-fn a_new_file_over_the_limit_fails_the_ratchet() {
-    let counts = BTreeMap::from([(DEMO.to_owned(), MAX_LINES + 1)]);
-    let failures = evaluate(&counts, &BTreeMap::new());
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains("crosses the 3000-line limit"));
-}
-
-#[test]
-fn a_file_at_the_limit_needs_no_baseline_entry() {
-    let counts = BTreeMap::from([(DEMO.to_owned(), MAX_LINES)]);
-    assert!(evaluate(&counts, &BTreeMap::new()).is_empty());
-}
-
-#[test]
-fn a_count_below_the_baseline_fails_so_the_baseline_can_only_go_down() {
-    let counts = BTreeMap::from([(DEMO.to_owned(), 2_500)]);
-    let baseline = BTreeMap::from([(DEMO.to_owned(), 3_000)]);
-    let failures = evaluate(&counts, &baseline);
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains("lower the baseline to 2500"));
-}
-
-#[test]
-fn a_removed_file_leaves_no_stale_baseline_entry() {
-    let baseline = BTreeMap::from([(DEMO.to_owned(), 3_000)]);
-    let failures = evaluate(&BTreeMap::new(), &baseline);
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains("remove the stale baseline entry"));
+    let path = root().join(BASELINE_PATH);
+    let counts = current_counts(&root()).unwrap_or_else(|e| panic!("read sources: {e}"));
+    let next = over_threshold(&counts);
+    let committed = fs::read_to_string(&path)
+        .map(|text| Baseline::parse(&text))
+        .unwrap_or_default();
+    let raised: Vec<&str> = next
+        .iter()
+        .filter(|&(file, &count)| {
+            committed
+                .entries
+                .get(file)
+                .is_some_and(|&allowed| count > allowed)
+                && committed
+                    .raised
+                    .get(file)
+                    .is_none_or(|raised| raised.count != count)
+        })
+        .map(|(file, _)| file.as_str())
+        .collect();
+    assert!(
+        raised.is_empty(),
+        "the baseline only goes down; split the larger files in {raised:?}"
+    );
+    fs::write(&path, committed.render(&counts))
+        .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }
 
 #[test]
 fn the_baseline_lists_only_files_over_the_limit_and_is_sorted() {
-    let text = fs::read_to_string(baseline_file()).unwrap_or_else(|e| panic!("read: {e}"));
+    let text = baseline_text();
     let baseline = parse_baseline(&text);
     for (path, &count) in &baseline {
         assert!(
@@ -187,7 +93,7 @@ fn the_baseline_lists_only_files_over_the_limit_and_is_sorted() {
             "{path}: a baseline entry at or below {MAX_LINES} must be removed"
         );
     }
-    let paths: Vec<_> = text
+    let paths: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
         .map(|line| line.trim_end().rsplit_once(' ').expect("path and count").0)
@@ -197,9 +103,79 @@ fn the_baseline_lists_only_files_over_the_limit_and_is_sorted() {
     assert_eq!(paths, sorted, "the baseline is not sorted");
 }
 
+/// The source and the baseline a scenario writes, both over the limit.
+fn write_fixture(root: &Path, lines: usize, declaration: Option<(&str, usize)>) {
+    let source = root.join("crates/demo/src/lib.rs");
+    fs::create_dir_all(source.parent().expect("source directory")).expect("create the directory");
+    fs::write(&source, "// one line\n".repeat(lines)).expect("write the source");
+    let path = root.join(BASELINE_PATH);
+    fs::create_dir_all(path.parent().expect("baseline directory"))
+        .expect("create the baseline directory");
+    let mut text = BASELINE_HEADER.to_owned();
+    if let Some((marker, declared)) = declaration {
+        writeln!(text, "# raised: crates/demo/src/lib.rs {declared} {marker}")
+            .expect("writing to a String cannot fail");
+    }
+    writeln!(text, "crates/demo/src/lib.rs {lines}").expect("writing to a String cannot fail");
+    fs::write(&path, text).expect("write the baseline");
+}
+
+/// A repository whose second commit raises an entry together with the file it
+/// lists: the committed baseline accepts it, and only the merge base of the
+/// first commit rejects the raise. A third commit declares the raise, which the
+/// same merge base accepts.
 #[test]
-fn line_count_ignores_a_missing_final_newline_only_in_its_last_line() {
-    assert_eq!("a\nb\n".lines().count(), 2);
-    assert_eq!("a\nb".lines().count(), 2);
-    assert_eq!(source_of(MAX_LINES + 1).lines().count(), MAX_LINES + 1);
+fn a_raised_entry_fails_against_the_merge_base_of_the_previous_commit() {
+    let env = TestEnv::new().expect("hermetic test environment");
+    let root = env.cwd().to_path_buf();
+    let git = |args: &[&str]| {
+        let output = env.git_command().args(args).output().expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let commit = |message: &str, lines: usize, declaration: Option<(&str, usize)>| {
+        write_fixture(&root, lines, declaration);
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", message]);
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    commit("one", MAX_LINES + 1, None);
+    commit("two", MAX_LINES + 2, None);
+
+    let raised = run(
+        &root,
+        &Options {
+            base: Some("HEAD~1".to_owned()),
+        },
+    );
+    assert!(
+        matches!(raised, Err(XtaskError::ExitCode(1))),
+        "raising the entry fails against the merge base: {raised:?}"
+    );
+    let unraised = run(
+        &root,
+        &Options {
+            base: Some("HEAD".to_owned()),
+        },
+    );
+    assert!(
+        unraised.is_ok(),
+        "the committed baseline alone accepts the raise: {unraised:?}"
+    );
+
+    commit(
+        "the raise is declared",
+        MAX_LINES + 2,
+        Some(("#2555 no split yet", MAX_LINES + 2)),
+    );
+    let declared = run(
+        &root,
+        &Options {
+            base: Some("HEAD~2".to_owned()),
+        },
+    );
+    assert!(declared.is_ok(), "a declared raise passes: {declared:?}");
 }
