@@ -15,6 +15,7 @@ use std::process::Stdio;
 
 use pohunek_daemon::store::{ProjectRecord, SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use pohunek_test_support::env::TestEnv;
+use pohunek_test_support::spawned_daemon::use_test_host_view_tokio;
 use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::{bin_exe, worker_binary};
 use protocol::SessionNewParams;
@@ -215,6 +216,9 @@ impl Layout {
 
 fn daemon_command(env: &TestEnv, layout: &Layout) -> tokio::process::Command {
     let mut command = env.tokio_command(bin_exe("pohunekd"));
+    // The removal below must be decided by this test's fixture, not by a
+    // non-dumpable process another test left behind (#2592).
+    use_test_host_view_tokio(&mut command);
     command
         .env("XDG_RUNTIME_DIR", &layout.runtime)
         .env("XDG_STATE_HOME", &layout.state_home)

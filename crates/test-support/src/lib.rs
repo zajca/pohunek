@@ -62,6 +62,11 @@
 //! shared by every test run of the current user on the host, for tests that a
 //! nextest group cannot keep apart because they run in separate runs.
 //!
+//! The [`spawned_daemon`] module holds the environment switch and helpers that
+//! make a spawned test daemon observe the host through the test-host process
+//! view, so another test's unreadable fixture process cannot decide its session
+//! removal.
+//!
 //! The [`workers`] module holds [`workers::WorkerGuard`], which terminates the
 //! `pohunek-sessiond` workers a fixture root owns when it drops and fails the
 //! test that left them running; [`env::TestEnv`] carries one for its root.
@@ -98,6 +103,7 @@ pub mod hold;
 pub mod host_lock;
 pub mod owner;
 pub mod process_env;
+pub mod spawned_daemon;
 pub mod time;
 pub mod wait;
 pub mod workers;
