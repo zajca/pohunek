@@ -31,7 +31,7 @@ impl SessionRegistry {
     /// same retry, which schedules itself.
     ///
     /// Returns whether the session needs the background re-check.
-    pub(in crate::session) async fn settle_ended_create(
+    pub(super) async fn settle_ended_create(
         &self,
         record: SessionRecord,
         generation: Option<&super::super::Generation>,
@@ -590,7 +590,7 @@ impl SessionRegistry {
     /// ([`Self::prove_conflicted_runtime`]) before any retirement: the job
     /// under the service ID may have changed while the daemon was down, and a
     /// foreign or replaced job is never retired.
-    pub(in crate::session) async fn finish_removal_intent(
+    pub(super) async fn finish_removal_intent(
         &self,
         record: SessionRecord,
         generation: Option<&super::super::Generation>,
@@ -645,7 +645,7 @@ impl SessionRegistry {
     /// [`Self::retire_generation_for_removal`], and
     /// `runtime_identity_mismatch` when the intent names no complete worker
     /// identity.
-    pub(in crate::session) async fn retire_removal_intent(
+    pub(super) async fn retire_removal_intent(
         &self,
         id: &SessionId,
         record: &SessionRecord,
@@ -681,7 +681,7 @@ impl SessionRegistry {
     ///
     /// The errors of [`Self::prove_conflicted_runtime`], and
     /// `runtime_identity_mismatch` when the record names no worker.
-    pub(in crate::session) async fn reprove_conflict_removal_intent(
+    pub(super) async fn reprove_conflict_removal_intent(
         &self,
         id: &SessionId,
         record: &SessionRecord,
@@ -722,7 +722,7 @@ impl SessionRegistry {
     ///
     /// Identity conflicts are not retried; everything else waits for a
     /// re-check that reaches the finalizer again from fresh evidence.
-    pub(in crate::session) async fn settle_failed_removal(
+    pub(super) async fn settle_failed_removal(
         &self,
         record: SessionRecord,
         error: &ProtocolError,
@@ -823,10 +823,7 @@ impl SessionRegistry {
     /// directory yields an empty scan. Only startup reconciliation
     /// ([`scan_all_worker_journals`]) and the upgrade preflight read every
     /// session's journals.
-    pub(in crate::session) async fn session_journals(
-        &self,
-        id: &str,
-    ) -> Result<WorkerJournalScan, String> {
+    pub(super) async fn session_journals(&self, id: &str) -> Result<WorkerJournalScan, String> {
         let Some(state_root) = self.inner.config.worker_state_root.clone() else {
             return Ok(WorkerJournalScan::default());
         };
@@ -964,7 +961,7 @@ impl SessionRegistry {
 
     /// Records the terminal outcome the journal proves; returns whether it was
     /// committed.
-    pub(in crate::session) async fn import_terminal_journal(
+    pub(super) async fn import_terminal_journal(
         &self,
         mut record: SessionRecord,
         evidence: JournalEvidence,

@@ -32,7 +32,7 @@ impl SessionRegistry {
     ///
     /// A socket nothing answers on (a crashed worker leaves its socket file
     /// behind) is no evidence either way; the supervisor and journal decide.
-    pub(in crate::session) async fn inventory_state_for_slot(
+    pub(super) async fn inventory_state_for_slot(
         &self,
         slot: &str,
     ) -> Option<(RuntimeState, &'static str)> {
@@ -68,7 +68,7 @@ impl SessionRegistry {
     /// Returns whether the session needs the background re-check: its durable
     /// intent (removal, stop, or an abandoned create's settlement) is not
     /// finished yet.
-    pub(in crate::session) async fn reconcile_record(
+    pub(super) async fn reconcile_record(
         &self,
         record: SessionRecord,
         candidate: Option<(Worker, InspectSnapshot)>,
@@ -163,7 +163,7 @@ impl SessionRegistry {
     /// Records the outcome of an answering worker whose runtime is no longer
     /// live: `terminal` with its exit when it exited, `lost` otherwise, with
     /// its final subagent snapshot.
-    pub(in crate::session) async fn import_ended_worker(
+    pub(super) async fn import_ended_worker(
         &self,
         mut record: SessionRecord,
         snapshot: &InspectSnapshot,
@@ -244,7 +244,7 @@ impl SessionRegistry {
     /// empty result: a failed enumeration is no proof that a socket is absent.
     /// Each socket is bounded by the connect deadline; one that does not
     /// answer in time is reported as unresponsive rather than absent.
-    pub(in crate::session) async fn discover_workers(
+    pub(super) async fn discover_workers(
         &self,
         records: &[SessionRecord],
     ) -> Result<WorkerDiscovery, String> {
@@ -359,7 +359,7 @@ impl SessionRegistry {
     /// `worker_connect_deadline`, so a socket that accepts and then stops
     /// answering cannot stall reconciliation or the lifecycle lock its caller
     /// holds.
-    pub(in crate::session) async fn connect_and_inspect(
+    pub(super) async fn connect_and_inspect(
         &self,
         socket_path: &Path,
     ) -> Result<(Worker, InspectSnapshot), ProbeFailure> {
@@ -378,7 +378,7 @@ impl SessionRegistry {
     ///
     /// A `ControllerBusy` rejection is retried until `deadline`; when the
     /// deadline cuts a retry short, that rejection is the result.
-    pub(in crate::session) async fn connect_discovered_worker(
+    pub(super) async fn connect_discovered_worker(
         &self,
         socket_path: &Path,
         deadline: tokio::time::Instant,
@@ -426,7 +426,7 @@ impl SessionRegistry {
     }
 
     /// Reports a worker socket that did not answer within the deadline.
-    pub(in crate::session) fn unresponsive(&self, socket_path: &Path) -> ProbeFailure {
+    pub(super) fn unresponsive(&self, socket_path: &Path) -> ProbeFailure {
         let deadline = self.inner.config.worker_connect_deadline;
         tracing::warn!(
             path = %socket_path.display(),
@@ -888,7 +888,7 @@ impl SessionRegistry {
     /// [`Self::insert_unavailable_record`] for a `Lost` runtime, with what the
     /// caller proved about its end.
     #[must_use = "an uncommitted classification must keep the session pending"]
-    pub(in crate::session) async fn insert_lost_record(
+    pub(super) async fn insert_lost_record(
         &self,
         record: SessionRecord,
         reason: &str,
@@ -902,7 +902,7 @@ impl SessionRegistry {
     /// [`Self::insert_lost_record`] for a worker generation proven ended,
     /// with the journal's explanation of a loss that has no manager verdict.
     #[must_use = "an uncommitted classification must keep the session pending"]
-    pub(in crate::session) async fn insert_ended_record(
+    pub(super) async fn insert_ended_record(
         &self,
         record: SessionRecord,
         reason: &str,
@@ -915,7 +915,7 @@ impl SessionRegistry {
     }
 
     #[must_use = "an uncommitted classification must keep the session pending"]
-    pub(in crate::session) async fn insert_classified_record(
+    pub(super) async fn insert_classified_record(
         &self,
         record: SessionRecord,
         classification: Unavailability,
@@ -993,7 +993,7 @@ impl SessionRegistry {
     /// Lists a session without an entry as `runtime_supervision_unavailable`
     /// in memory, so a classification that could not be committed never
     /// leaves it absent from the registry and the re-check finds it.
-    pub(in crate::session) async fn list_pending(&self, record: &SessionRecord) {
+    pub(super) async fn list_pending(&self, record: &SessionRecord) {
         let id = SessionId(record.session_id.clone());
         if self.inner.sessions.lock().await.contains_key(&id) {
             return;
@@ -1024,7 +1024,7 @@ impl SessionRegistry {
     }
 
     /// Whether the classification of `id` is shown only by a placeholder.
-    pub(in crate::session) fn classification_unpersisted(&self, id: &str) -> bool {
+    pub(super) fn classification_unpersisted(&self, id: &str) -> bool {
         self.inner
             .unpersisted_classifications
             .lock()
@@ -1228,7 +1228,7 @@ impl SessionRegistry {
     /// `runtime_supervision_unavailable` with its intent and returns `true`
     /// for the background re-check, which reconnects the worker and replays
     /// the stop again.
-    pub(in crate::session) async fn finish_reconciled_stop(
+    pub(super) async fn finish_reconciled_stop(
         &self,
         id: &SessionId,
         worker: Worker,
@@ -1339,7 +1339,7 @@ impl SessionRegistry {
     /// or a failed stop keeps the session `runtime_supervision_unavailable`
     /// and returns `true` for the background re-check, which reconnects the
     /// worker and replays the intent again.
-    pub(in crate::session) async fn finish_reconciled_removal(
+    pub(super) async fn finish_reconciled_removal(
         &self,
         worker: Worker,
         record: SessionRecord,

@@ -135,7 +135,7 @@ impl SessionRegistry {
 
     /// Retires the ended job of a crashed worker generation after reading its
     /// verdict, which the retirement resets.
-    pub(in crate::session) async fn read_exit_and_retire(
+    pub(super) async fn read_exit_and_retire(
         &self,
         session_id: &str,
         lifecycle: Option<&Lifecycle<'_>>,
@@ -162,7 +162,7 @@ impl SessionRegistry {
     /// A verdict read earlier for the same job and not yet recorded is
     /// returned when the job holds none any more: the classification that
     /// retired it did not commit.
-    pub(in crate::session) async fn read_exit(
+    pub(super) async fn read_exit(
         &self,
         session_id: &str,
         lifecycle: &Lifecycle<'_>,
@@ -189,7 +189,7 @@ impl SessionRegistry {
 
     /// Drops the verdict kept for `session_id` once its classification is
     /// committed or superseded.
-    pub(in crate::session) fn forget_exit(&self, session_id: &str) {
+    pub(super) fn forget_exit(&self, session_id: &str) {
         self.inner
             .unrecorded_exits
             .lock()
@@ -198,7 +198,7 @@ impl SessionRegistry {
     }
 
     /// Decides what the unreachable worker of a running entry is.
-    pub(in crate::session) async fn classify_running_generation(
+    pub(super) async fn classify_running_generation(
         &self,
         id: &SessionId,
         expected: &super::super::RuntimeWatchIdentity,
@@ -304,7 +304,7 @@ impl SessionRegistry {
     /// An entry already showing that reason is left, and its subscribers,
     /// untouched. A record that cannot be loaded or classified stays on disk
     /// for the next startup reconciliation.
-    pub(in crate::session) async fn defer_create_compensation(&self, id: &SessionId) {
+    pub(super) async fn defer_create_compensation(&self, id: &SessionId) {
         let listed = self
             .inner
             .sessions

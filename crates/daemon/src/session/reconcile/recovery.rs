@@ -13,7 +13,7 @@ use super::{
     WorkerMetadataApplyOutcome,
 };
 
-pub(in crate::session) fn merge_persisted_recovery(
+pub(super) fn merge_persisted_recovery(
     record: &mut SessionRecord,
     mut binding: crate::store::ResumeBinding,
 ) -> Result<(), &'static str> {
@@ -112,7 +112,7 @@ pub(in crate::session) fn merge_persisted_recovery(
     Ok(())
 }
 
-pub(in crate::session) fn import_worker_identities(
+pub(super) fn import_worker_identities(
     record: &mut SessionRecord,
     snapshot: &pohunek_worker_protocol::InspectSnapshot,
 ) -> Result<WorkerIdentityProjection, &'static str> {
@@ -124,17 +124,17 @@ pub(in crate::session) fn import_worker_identities(
 
 /// What a worker identity projection changed in a session entry.
 #[derive(Debug, Clone, Copy)]
-pub(in crate::session) struct ProjectedIdentity {
+pub(super) struct ProjectedIdentity {
     /// The native reference or the active identity changed.
-    pub(in crate::session) any: bool,
+    pub(super) any: bool,
     /// The active identity changed: agent, process, references or origin.
-    pub(in crate::session) active: bool,
+    pub(super) active: bool,
 }
 
 /// Records that the identity revision `revision` of worker instance
 /// `instance` is committed. A snapshot without a revision (a worker that
 /// predates it) sets no fence, and a new worker instance starts a new one.
-pub(in crate::session) fn advance_identity_fence(
+pub(super) fn advance_identity_fence(
     entry: &mut SessionEntry,
     instance: Option<&str>,
     revision: Option<u64>,
@@ -157,9 +157,7 @@ pub(in crate::session) fn advance_identity_fence(
 
 /// The identity revision a snapshot carries, with the worker instance that
 /// counted it; absent for a worker that predates revisions.
-pub(in crate::session) fn snapshot_revision(
-    snapshot: &InspectSnapshot,
-) -> Option<super::super::IdentityFence> {
+pub(super) fn snapshot_revision(snapshot: &InspectSnapshot) -> Option<super::super::IdentityFence> {
     Some(super::super::IdentityFence {
         worker_instance_id: snapshot.worker_instance_id.as_ref()?.to_string(),
         revision: snapshot.active_identity_revision?,
@@ -171,7 +169,7 @@ pub(in crate::session) fn snapshot_revision(
 /// over, on the same worker instance, or its change is the operation the claim
 /// was recorded after without knowing its revision. A claim released from
 /// memory keeps that floor in its tombstone.
-pub(in crate::session) fn memory_claim_holds(
+pub(super) fn memory_claim_holds(
     entry: &SessionEntry,
     snapshot: &InspectSnapshot,
     projection: &WorkerIdentityProjection,
@@ -216,7 +214,7 @@ pub(in crate::session) fn memory_claim_holds(
 /// claim it never projected: the entry holds no claim and the release waits
 /// for its commit, so its public order must be recorded although the release
 /// names no claim the record holds.
-pub(in crate::session) fn release_ends_unprojected_claim(
+pub(super) fn release_ends_unprojected_claim(
     entry: &SessionEntry,
     projection: &WorkerIdentityProjection,
     previous: Option<&ActiveAgentReport>,
@@ -228,10 +226,7 @@ pub(in crate::session) fn release_ends_unprojected_claim(
 }
 
 /// Whether `pending` is the forwarded release the snapshot carries.
-pub(in crate::session) fn is_release_of(
-    pending: &PendingRelease,
-    release: &ReleasedIdentityClaim,
-) -> bool {
+pub(super) fn is_release_of(pending: &PendingRelease, release: &ReleasedIdentityClaim) -> bool {
     pending.provider == release.provider
         && pending.pid == release.process.pid
         && pending.start_identity == release.process.start_identity
@@ -240,7 +235,7 @@ pub(in crate::session) fn is_release_of(
 
 /// The forwarded release `release` carries, whether it holds the release slot
 /// or lost it to a later operation.
-pub(in crate::session) fn waiting_release<'a>(
+pub(super) fn waiting_release<'a>(
     entry: &'a SessionEntry,
     release: &ReleasedIdentityClaim,
 ) -> Option<&'a PendingRelease> {
@@ -271,7 +266,7 @@ pub(in crate::session) fn waiting_release<'a>(
     clippy::too_many_lines,
     reason = "claim adoption and release adoption share one view of the entry and its pendings"
 )]
-pub(in crate::session) fn adopt_projected_claim(
+pub(super) fn adopt_projected_claim(
     entry: &mut SessionEntry,
     projection: &WorkerIdentityProjection,
     snapshot: &InspectSnapshot,
@@ -400,7 +395,7 @@ pub(in crate::session) fn adopt_projected_claim(
     }
 }
 
-pub(in crate::session) fn apply_identity_projection(
+pub(super) fn apply_identity_projection(
     entry: &mut SessionEntry,
     candidate: &SessionRecord,
     projection: &WorkerIdentityProjection,
@@ -472,7 +467,7 @@ pub(in crate::session) fn apply_identity_projection(
 
 /// How a session record relates to the worker runtime a snapshot came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) enum WorkerMetadataCurrency {
+pub(super) enum WorkerMetadataCurrency {
     /// The record names the snapshot's worker and runtime as live.
     Current,
     /// The record names the snapshot's worker and runtime but has not caught
@@ -495,7 +490,7 @@ impl WorkerMetadataCurrency {
     }
 }
 
-pub(in crate::session) fn runtime_currency(
+pub(super) fn runtime_currency(
     state: RuntimeState,
     worker_id: Option<&str>,
     worker_instance_id: Option<&str>,
@@ -517,7 +512,7 @@ pub(in crate::session) fn runtime_currency(
     }
 }
 
-pub(in crate::session) fn worker_metadata_record_currency(
+pub(super) fn worker_metadata_record_currency(
     record: &SessionRecord,
     worker_id: &str,
     worker_instance_id: Option<&str>,
@@ -561,7 +556,7 @@ pub(in crate::session) fn worker_metadata_record_currency(
 /// The outcome that ends an apply on a record that is not current, or `None`
 /// when the apply proceeds. A superseded snapshot is dropped for good and says
 /// why.
-pub(in crate::session) fn metadata_currency_outcome(
+pub(super) fn metadata_currency_outcome(
     id: &SessionId,
     currency: WorkerMetadataCurrency,
 ) -> Option<WorkerMetadataApplyOutcome> {
@@ -580,9 +575,7 @@ pub(in crate::session) fn metadata_currency_outcome(
     }
 }
 
-pub(in crate::session) fn metadata_write_failure_outcome(
-    error: &ProtocolError,
-) -> WorkerMetadataApplyOutcome {
+pub(super) fn metadata_write_failure_outcome(error: &ProtocolError) -> WorkerMetadataApplyOutcome {
     match error.code.as_str() {
         "session_runtime_commit_stale" => WorkerMetadataApplyOutcome::Retryable(
             super::super::WorkerMetadataRetryCause::NotCurrent,
@@ -605,7 +598,7 @@ impl IdentityValidationFailure {
         }
     }
 
-    pub(in crate::session) fn is_missing_root(self) -> bool {
+    pub(super) fn is_missing_root(self) -> bool {
         self == Self::Permanent("identity_process_root_missing")
     }
 }
@@ -614,15 +607,15 @@ impl IdentityValidationFailure {
 #[derive(Debug, Clone, Copy)]
 pub(in crate::session) struct IdentityClaims {
     /// The PTY root the worker reports.
-    pub(in crate::session) root: Option<pohunek_worker_protocol::ProcessIdentity>,
+    pub(super) root: Option<pohunek_worker_protocol::ProcessIdentity>,
     /// The process of the immutable launch identity.
-    pub(in crate::session) launch: Option<pohunek_worker_protocol::ProcessIdentity>,
+    pub(super) launch: Option<pohunek_worker_protocol::ProcessIdentity>,
     /// The process of the live active identity.
-    pub(in crate::session) active: Option<pohunek_worker_protocol::ProcessIdentity>,
+    pub(super) active: Option<pohunek_worker_protocol::ProcessIdentity>,
     /// The matcher the active identity is held to: its schema's, or the core
     /// matcher, the strictest one, when the schema is absent or unknown (such
     /// a snapshot is refused when its identities are applied).
-    pub(in crate::session) active_matcher: AncestryMatcher,
+    pub(super) active_matcher: AncestryMatcher,
 }
 
 impl IdentityClaims {
@@ -640,12 +633,12 @@ impl IdentityClaims {
     }
 
     /// Whether any claim beyond the root needs validating.
-    pub(in crate::session) fn has_claims(&self) -> bool {
+    pub(super) fn has_claims(&self) -> bool {
         self.launch.is_some() || self.active.is_some()
     }
 }
 
-pub(in crate::session) fn validate_worker_identity_processes(
+pub(super) fn validate_worker_identity_processes(
     inspector: &dyn ProcessInspector,
     snapshot: &InspectSnapshot,
 ) -> Result<(), IdentityValidationFailure> {
@@ -690,7 +683,7 @@ pub(in crate::session) fn validate_identity_claims(
 }
 
 #[cfg(test)]
-pub(in crate::session) fn validate_worker_identity_process_facts(
+pub(super) fn validate_worker_identity_process_facts(
     snapshot: &InspectSnapshot,
     current_root: &crate::procwatch::ProcessFact,
     descendants: &[crate::procwatch::ProcessFact],
@@ -702,7 +695,7 @@ pub(in crate::session) fn validate_worker_identity_process_facts(
     )
 }
 
-pub(in crate::session) fn claim_process_facts(
+pub(super) fn claim_process_facts(
     claims: &IdentityClaims,
     current_root: &crate::procwatch::ProcessFact,
     descendants: &[crate::procwatch::ProcessFact],
@@ -740,9 +733,7 @@ pub(in crate::session) fn claim_process_facts(
     Ok(())
 }
 
-pub(in crate::session) fn active_report_from_record(
-    record: &SessionRecord,
-) -> Option<ActiveAgentReport> {
+pub(super) fn active_report_from_record(record: &SessionRecord) -> Option<ActiveAgentReport> {
     let info = &record.info;
     let agent = info.active_agent.clone()?;
     // A record before schema 10 keeps no origin. procwatch records an observed
@@ -770,7 +761,7 @@ pub(in crate::session) fn active_report_from_record(
     })
 }
 
-pub(in crate::session) fn clear_active_identity(record: &mut SessionRecord) {
+pub(super) fn clear_active_identity(record: &mut SessionRecord) {
     record.active_agent_origin = None;
     let info = &mut record.info;
     info.active_agent = None;
@@ -780,7 +771,7 @@ pub(in crate::session) fn clear_active_identity(record: &mut SessionRecord) {
     info.active_agent_session_path = None;
 }
 
-pub(in crate::session) fn release_tombstone(
+pub(super) fn release_tombstone(
     snapshot: &InspectSnapshot,
     release: &ReleasedIdentityClaim,
 ) -> ActiveAgentReport {
@@ -797,7 +788,7 @@ pub(in crate::session) fn release_tombstone(
     }
 }
 
-pub(in crate::session) fn apply_worker_identities(
+pub(super) fn apply_worker_identities(
     record: &mut SessionRecord,
     snapshot: &pohunek_worker_protocol::InspectSnapshot,
 ) -> Result<WorkerIdentityProjection, &'static str> {
@@ -813,7 +804,7 @@ pub(in crate::session) fn apply_worker_identities(
 ///
 /// An unresolvable schema is an error only when the snapshot reports an
 /// active identity or a release that needs one.
-pub(in crate::session) fn apply_worker_identities_with(
+pub(super) fn apply_worker_identities_with(
     record: &mut SessionRecord,
     snapshot: &pohunek_worker_protocol::InspectSnapshot,
     schema: Result<Option<&'static pohunek_worker_protocol::HookSchema>, &'static str>,
@@ -916,7 +907,7 @@ pub(in crate::session) fn apply_worker_identities_with(
 /// The session annotation of a forwarded claim, as the active agent's session
 /// id or path. It is a public annotation: it never becomes a native reference.
 /// An annotation the daemon would refuse on the public socket is dropped.
-pub(in crate::session) fn forwarded_session_annotation(
+pub(super) fn forwarded_session_annotation(
     identity: &pohunek_worker_protocol::ActiveIdentityClaim,
 ) -> (Option<String>, Option<String>) {
     use pohunek_worker_protocol::ReportedSessionKind;
@@ -946,7 +937,7 @@ pub(in crate::session) fn forwarded_session_annotation(
 ///
 /// Returns the validated reference, or `None` when the claim reports no
 /// reference at all (a provider-activity report).
-pub(in crate::session) fn verify_active_identity_reference(
+pub(super) fn verify_active_identity_reference(
     record: &SessionRecord,
     schema: Result<Option<&'static pohunek_worker_protocol::HookSchema>, &'static str>,
     identity: &pohunek_worker_protocol::ActiveIdentityClaim,
@@ -981,7 +972,7 @@ pub(in crate::session) fn verify_active_identity_reference(
     }
 }
 
-pub(in crate::session) fn journaled_reference_matches_ordering(
+pub(super) fn journaled_reference_matches_ordering(
     record: &SessionRecord,
     snapshot: &pohunek_worker_protocol::InspectSnapshot,
 ) -> bool {
@@ -1017,7 +1008,7 @@ pub(in crate::session) fn journaled_reference_matches_ordering(
             })
 }
 
-pub(in crate::session) fn apply_worker_launch_identity(
+pub(super) fn apply_worker_launch_identity(
     record: &mut SessionRecord,
     identity: Option<&pohunek_worker_protocol::ReportedLaunchIdentity>,
     worker_instance_id: Option<&str>,
@@ -1055,7 +1046,7 @@ pub(in crate::session) fn apply_worker_launch_identity(
 }
 
 /// Whether the recovery binding's runtime assigns its reference at launch.
-pub(in crate::session) fn is_assigned_runtime(binding: &ResumeBinding) -> bool {
+pub(super) fn is_assigned_runtime(binding: &ResumeBinding) -> bool {
     binding
         .native_launch
         .as_ref()
@@ -1064,7 +1055,7 @@ pub(in crate::session) fn is_assigned_runtime(binding: &ResumeBinding) -> bool {
 
 /// Binds the launch identity a worker accepted to the record's recovery, or
 /// names the contradiction.
-pub(in crate::session) fn apply_launch_identity(
+pub(super) fn apply_launch_identity(
     record: &mut SessionRecord,
     provider: &str,
     reference_kind: &str,
@@ -1230,7 +1221,7 @@ pub(in crate::session) fn import_terminal_native_reference(
 /// It is the ordered record of every report of the launch process and has no
 /// lease, so a switch made while the daemon was absent is still read. Runtimes
 /// that report their reference through a hook use the same proof.
-pub(in crate::session) fn apply_journaled_native_reference(
+pub(super) fn apply_journaled_native_reference(
     record: &mut SessionRecord,
     snapshot: &pohunek_worker_protocol::InspectSnapshot,
     reference: &pohunek_worker_protocol::ReportedNativeReference,
@@ -1257,7 +1248,7 @@ pub(in crate::session) fn apply_journaled_native_reference(
 /// The worker rejects every launch claim after its first, so a conversation
 /// switch inside the agent (`/clear`, in-session resume) reaches such a daemon
 /// only as the active identity, for as long as its lease lasts.
-pub(in crate::session) fn apply_active_native_reference(
+pub(super) fn apply_active_native_reference(
     record: &mut SessionRecord,
     snapshot: &pohunek_worker_protocol::InspectSnapshot,
     identity: &pohunek_worker_protocol::ActiveIdentityClaim,
@@ -1282,7 +1273,7 @@ pub(in crate::session) fn apply_active_native_reference(
 /// verified launch process (never a nested agent), carries the frozen
 /// reference kind and is newer than the last worker report accepted for the
 /// runtime generation. The replacement carries its ordering key.
-pub(in crate::session) fn adopt_worker_reference(
+pub(super) fn adopt_worker_reference(
     record: &mut SessionRecord,
     snapshot: &pohunek_worker_protocol::InspectSnapshot,
     provider: &str,
@@ -1380,7 +1371,7 @@ pub(in crate::session) fn adopt_worker_reference(
 
 /// Prefix of the conflict reasons that say a record disagrees with its stored
 /// resume binding (see [`merge_persisted_recovery`]).
-pub(in crate::session) const RESUME_BINDING_CONFLICT_PREFIX: &str = "resume_binding_";
+pub(super) const RESUME_BINDING_CONFLICT_PREFIX: &str = "resume_binding_";
 
 /// Whether `reason` is a conflict between a record and its stored resume
 /// binding.
