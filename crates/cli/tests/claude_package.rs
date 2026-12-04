@@ -2101,14 +2101,22 @@ impl Fixture {
         );
         let id = self.new_session_id(name).await;
         self.wait_activity(&id, "idle").await;
-        self.input(
-            &id,
-            &format!(
-                "{} {}",
-                messages_stub::BACKGROUND_SHELL_MARKER,
-                gate.display()
-            ),
-        )
+        let prompt = format!(
+            "{} {}",
+            messages_stub::BACKGROUND_SHELL_MARKER,
+            gate.display()
+        );
+        self.input(&id, &prompt).await;
+        wait_until("the background shell prompt's model request", || async {
+            (self.stub.requests_with_prompt(&prompt) >= 1).then_some(())
+        })
+        .await;
+        // Each stage has its own hang guard, so a hang names the stage that
+        // never arrived: the prompt reaching the model, the main Stop
+        // reporting a snapshot, or the session listing the shell.
+        wait_until("the worker log of the main Stop snapshot", || async {
+            (!self.snapshots(&id).is_empty()).then_some(())
+        })
         .await;
         wait_until("the background shell in the snapshot", || async {
             (self.background_kinds(&id).await == ["shell"]).then_some(())
