@@ -13,9 +13,11 @@
 //! workers when its runtime drops, which can be after the fixture root does.
 //! Only workers of another parent are reported, which in practice are those a
 //! killed daemon child left behind. A child worker is still terminated, with
-//! its workload, when the guard drops, silently: a test that fails or times out
-//! before it stops its sessions would otherwise leave the worker and its agent
-//! running after the process exits.
+//! its workload, when the guard drops, without failing the test: a registry may
+//! still own and reap it, and a test that fails or times out before it stops
+//! its sessions would otherwise leave the worker and its agent running after
+//! the process exits. A child worker the termination could not end is reported
+//! on stderr, so a surviving child leaves a trace instead of passing silently.
 //!
 //! The root is the only marker a worker carries. The subprocess launcher starts
 //! workers with a cleared environment, so no variable of the test process
@@ -672,6 +674,32 @@ fn reap_retaining(
     Ok(found)
 }
 
+/// Reports the child workers that survived their reaping, one line, on `out`.
+///
+/// The child pass of a guard's drop ends every child worker below the root but
+/// must never fail the test: an in-process registry may still own one and reap
+/// it when its runtime drops. A worker the pass could not end would then pass
+/// silently, so the survivors are reported on stderr instead, naming the root,
+/// the PIDs and the reason a surviving child can still keep its sessions alive.
+fn report_child_survivors(root: &Path, survivors: &[WorkerProcess], out: &mut dyn io::Write) {
+    if survivors.is_empty() {
+        return;
+    }
+    let pids = survivors
+        .iter()
+        .map(|worker| worker.pid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        out,
+        "pohunek-test-support: {} child pohunek-sessiond worker(s) below {} survived the guard's \
+         teardown (pids {pids}); they were signalled but are still listed in the process table and \
+         may keep their sessions alive",
+        survivors.len(),
+        root.display(),
+    );
+}
+
 /// Terminates every worker below `root` and returns those that were running.
 ///
 /// # Panics
@@ -783,10 +811,12 @@ impl WorkerGuard {
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         // A worker that is a child of this process is ended too but never
-        // reported: an in-process registry may still own it and reap it when
-        // its runtime drops. A test that fails or times out before it stops its
-        // sessions must not leave the worker behind, though: it is reparented to
-        // init when the process exits and keeps its agent alive.
+        // reported as a leak: an in-process registry may still own it and reap
+        // it when its runtime drops. A test that fails or times out before it
+        // stops its sessions must not leave the worker behind, though: it is
+        // reparented to init when the process exits and keeps its agent alive.
+        // A child worker the pass could not end is reported on stderr below, so
+        // it never passes silently either.
         let children = reap_retaining(&self.root, &mut Vec::new(), Parentage::Child);
         let retained = self
             .retained_sessions
@@ -804,6 +834,16 @@ impl Drop for WorkerGuard {
                 return;
             }
         };
+        // The child pass never fails the test, so a child worker it could not
+        // end would leave no trace: report whatever it left listed on stderr.
+        // The detached pass never signals a child of this process, so whatever
+        // is listed now survived the child pass itself. A process table that
+        // cannot be read here is the same error the match above already
+        // reported, and while unwinding no table can be read either.
+        if let Ok(survivors) = try_child_workers_under(&self.root) {
+            let stderr = io::stderr();
+            report_child_survivors(&self.root, &survivors, &mut stderr.lock());
+        }
         if leaked.is_empty() || std::thread::panicking() {
             return;
         }
@@ -832,12 +872,13 @@ mod tests {
 
     use super::{
         as_worker, command_is_worker_below, parse_ps_line, parse_stat, reap_workers_under,
-        signal_worker, try_child_workers_under, workers_among, workers_under, workload_of,
-        ProcessEntry, ProcessId, Stat, Stop, WorkerGuard, WorkerProcess,
+        report_child_survivors, signal_worker, try_child_workers_under, workers_among,
+        workers_under, workload_of, ProcessEntry, ProcessId, Stat, Stop, WorkerGuard,
+        WorkerProcess,
     };
     use crate::process_env::ProcessEnv;
     use crate::tempdir;
-    use crate::wait::poll_until;
+    use crate::wait::{poll_until, wait_for_child};
 
     /// Shell body of a stand-in worker: idles until `SIGTERM`, then ends its
     /// child and exits.
@@ -1071,7 +1112,8 @@ mod tests {
         assert!(guard.survivors().is_empty());
         // Dropping does not fail the test, and it ends the worker.
         drop(guard);
-        let status = worker.wait().expect("reap the child worker");
+        let status = wait_for_child("the child worker to be reaped", &mut worker)
+            .expect("reap the child worker");
         assert!(
             !status.success(),
             "the guard ended the child worker: {status}"
@@ -1103,7 +1145,8 @@ mod tests {
         }));
         let payload = outcome.expect_err("the closure panics");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"original failure"));
-        worker.wait().expect("reap the child worker");
+        wait_for_child("the child worker to be reaped", &mut worker)
+            .expect("reap the child worker");
         poll_until("the workload ends", || {
             (!process_alive(workload)).then_some(())
         });
@@ -1451,6 +1494,37 @@ mod tests {
         poll_until("the workload ends", || {
             (!process_exists(leader) && !process_exists(worker.pid)).then_some(())
         });
+    }
+
+    /// The child pass can never be driven to a real survivor on a healthy host
+    /// (every listed child worker is signalled, and `SIGKILL` only leaves a
+    /// zombie, which no scan lists), so the report is exercised at its own
+    /// boundary, with a fabricated survivor.
+    #[test]
+    fn a_surviving_child_worker_is_reported_on_stderr_naming_it() {
+        let root = tempdir().expect("root");
+        let survivor = WorkerProcess {
+            pid: 4242,
+            parent_pid: std::process::id(),
+            start: "100".to_owned(),
+            socket_path: root.path().join("r/pohunek/daemon.sock"),
+            workload: Vec::new(),
+            sessions: Vec::new(),
+        };
+        let mut out = Vec::new();
+        report_child_survivors(root.path(), &[survivor], &mut out);
+        let message = String::from_utf8(out).expect("utf-8 report");
+        assert!(message.contains("4242"), "{message}");
+        assert!(
+            message.contains(&root.path().display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("pohunek-sessiond"), "{message}");
+
+        // No survivor, no output: the report is a trace, not a failure.
+        let mut out = Vec::new();
+        report_child_survivors(root.path(), &[], &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
