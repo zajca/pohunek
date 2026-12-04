@@ -145,11 +145,11 @@ MACOS_BUCKETS = {
 # process fixtures) and so belong to no bucket. `check-ignored-buckets` lists
 # them from a Linux archive; a test selected here may not match any bucket.
 #
-# Whole binaries appear only where the file is `cfg(target_os = "linux")`. A
-# binary that also builds on macOS is selected by the exact tests (or test
-# modules, whose every ignored test is `cfg(target_os = "linux")` or
-# `cfg_attr(target_os = "linux", ignore)`) that are Linux-only, so a new ignored
-# test beside them still needs a bucket.
+# Whole binaries appear only where the file is `cfg(target_os = "linux")`, and
+# a module only where every test in it is Linux-only (`service_systemd`). A
+# binary or module that also builds on macOS is selected by the exact names of
+# its Linux-only ignored tests, so a later ignored test beside them still needs
+# a bucket.
 SUPERVISED_LIFECYCLE_LINUX_IGNORED = (
     "a_bystander_beside_the_worker_in_its_sessions_slice_keeps_the_removal_unconfirmed",
     "a_bystander_in_a_user_scope_does_not_block_the_removal",
@@ -182,6 +182,73 @@ SUPERVISED_LIFECYCLE_LINUX_IGNORED = (
     "two_workers_survive_graceful_restart_and_sigkill",
     "unavailable_manager_kills_nothing_until_it_answers_again",
 )
+# The ignored tests of the `pohunek-cli::all` modules that also build on macOS.
+# Each one is `cfg_attr(target_os = "linux", ignore)` (or `cfg(target_os =
+# "linux")` with `#[ignore]`), so it exists only in the Linux build. They are
+# named one by one instead of by module, so a later ignored test in the same
+# module still needs a bucket or a name here.
+CLI_ALL_LINUX_IGNORED = (
+    # service_upgrade: upgrade and rollback against the systemd user manager.
+    "service_upgrade::upgrade_with_live_workers_keeps_their_pty_and_version",
+    "service_upgrade::upgrade_migrates_the_previous_release_config_over_a_stopped_daemon",
+    "service_upgrade::upgrade_migrates_a_schema_three_config_keeping_its_input_timing",
+    "service_upgrade::upgrade_migrates_a_schema_seven_config_recording_the_cache_based_session_tmp_root",
+    "service_upgrade::upgrade_resumes_a_migration_from_its_journaled_state",
+    "service_upgrade::upgrade_refuses_a_migration_whose_source_it_cannot_trust",
+    "service_upgrade::upgrade_replays_a_journaled_stop_intent_while_the_old_daemon_still_runs",
+    "service_upgrade::upgrade_resumes_after_current_schema_write_before_its_checkpoint",
+    "service_upgrade::rollback_restores_exact_schema_two_after_a_config_write_without_checkpoint",
+    "service_upgrade::rollback_restarts_the_old_daemon_when_stop_left_no_job",
+    "service_upgrade::rollback_reconciles_a_stop_intent_before_the_old_job_was_stopped",
+    "service_upgrade::rollback_rechecks_the_store_after_stopping_the_new_daemon",
+    "service_upgrade::rollback_resumes_after_restoring_exact_old_bytes_before_previous_registration",
+    "service_upgrade::rollback_checks_the_exact_backup_before_stopping_a_new_daemon",
+    "service_upgrade::migration_rejects_a_third_config_during_the_config_checkpoint_gap",
+    "service_upgrade::migration_rejects_edited_current_schema_after_the_config_checkpoint",
+    "service_upgrade::rollback_refuses_unreadable_store_after_a_stopped_job_with_either_loss_choice",
+    "service_upgrade::rollback_refuses_unreadable_store_before_a_journaled_stop_with_either_loss_choice",
+    "service_upgrade::rollback_refuses_unreadable_store_before_stopping_a_new_daemon",
+    # setup_host: a plan judged and applied against the session bus.
+    "setup_host::a_refused_plan_stops_setup_before_any_write",
+    "setup_host::the_preview_names_the_selected_version_a_kept_package_keeps",
+    "setup_host::an_unreadable_plan_stops_setup_before_any_write",
+    "setup_host::an_intact_sealed_archive_passes_verification_and_is_planned",
+    "setup_host::a_dry_run_on_a_fresh_host_prints_the_preview_and_changes_nothing",
+    "setup_host::the_dry_run_preview_lists_only_the_selected_hook_homes",
+    "setup_host::an_unknown_or_misplaced_hook_selection_is_a_usage_error",
+    # setup_host_native: the same, with the daemon and worker binaries built.
+    "setup_host_native::a_hermes_home_without_a_planned_hermes_package_is_left_alone",
+    "setup_host_native::unmarked_hermes_home_is_a_gap_and_existing_config_is_kept",
+    "setup_host_native::a_plan_that_changes_after_the_install_stops_then_converges_on_rerun",
+    "setup_host_native::a_fresh_unmanaged_host_is_planned_with_the_user_managers_path",
+    "setup_host_native::setup_host_judges_with_the_drop_in_path",
+    "setup_host_native::a_second_setup_on_a_configured_host_is_a_no_op",
+    "setup_host_native::a_refusal_of_the_install_runtime_step_stops_setup_before_any_change",
+    "setup_host_native::a_platform_gap_the_owner_saw_does_not_stop_the_install",
+    "setup_host_native::a_host_that_changed_after_the_preview_stops_setup_before_it_applies",
+    "setup_host_native::a_profile_that_vanishes_without_an_engine_pin_stops_setup",
+    "setup_host_native::a_verdict_plan_that_drops_a_previewed_runtime_fails_and_names_it",
+    "setup_host_native::a_kept_selection_is_previewed_and_passes_the_verdict",
+    "setup_host_native::a_hermes_home_that_vanishes_after_the_preview_fails_and_a_new_one_is_untouched",
+    "setup_host_native::an_unreadable_profiles_directory_is_reported_in_the_preview",
+    "setup_host_native::a_marked_hermes_home_unmarked_after_the_preview_fails_the_verdict",
+    "setup_host_native::a_config_write_that_fails_part_way_names_the_files_already_created",
+    "setup_host_native::a_recorded_catalog_on_an_installed_host_is_a_note_not_an_effect",
+    "setup_host_native::a_fresh_host_is_set_up_by_one_run_and_a_rerun_changes_nothing",
+    "setup_host_native::a_positive_hook_selection_installs_only_the_selected_home",
+    "setup_host_native::hooks_none_leaves_every_agent_home_untouched",
+    "setup_host_native::a_hook_selection_lists_exactly_the_selected_homes",
+    "setup_host_native::hook_home_gaps_follow_the_selection",
+    "setup_host_native::a_hook_selection_naming_an_unknown_home_is_refused",
+    "setup_host_native::a_fresh_host_installs_the_assistant_package",
+    "setup_host_native::an_index_that_cannot_serve_the_package_is_a_gap",
+    "setup_host_native::a_document_or_archive_that_does_not_verify_installs_nothing",
+    "setup_host_native::a_daemon_without_the_index_channel_leaves_the_package_a_gap",
+    "setup_host_native::a_selected_assistant_version_is_replaced_only_when_it_is_older_or_does_not_serve",
+    "setup_host_native::an_installed_listed_digest_does_not_hide_a_serving_selection",
+    "setup_host_native::the_assistant_step_does_not_depend_on_the_hook_selection",
+    "setup_host_native::an_installed_assistant_package_with_no_selection_is_held",
+)
 LINUX_ONLY_IGNORED = " or ".join((
     "binary_id(=pohunek-platform::systemd)",
     f"(binary_id(=pohunek-daemon::supervised_lifecycle) and test(/^({'|'.join(SUPERVISED_LIFECYCLE_LINUX_IGNORED)})$/))",
@@ -189,7 +256,8 @@ LINUX_ONLY_IGNORED = " or ".join((
     "binary_id(=pohunek-daemon::forced_close_stop)",
     "(binary_id(=pohunek-daemon::package_methods) and test(=placement_listener_image))",
     "binary_id(=pohunek-cli::release_upgrade)",
-    "(binary_id(=pohunek-cli::all) and test(/^(service_systemd|service_upgrade|setup_host|setup_host_native)::/))",
+    "(binary_id(=pohunek-cli::all) and test(/^service_systemd::/))",
+    f"(binary_id(=pohunek-cli::all) and test(/^({'|'.join(CLI_ALL_LINUX_IGNORED)})$/))",
     "(package(=pohunek-session-worker) and test(/(^|::)held_root_(child|tracer)$/))",
 ))
 # Tests another macOS job runs in the same workflow run, by job, as the exact

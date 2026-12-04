@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -45,6 +46,9 @@ SHARD_NAMES = ("core", "daemon", "cli", "heavy")
 # How long one scenario lets the script + its fake run before the scenario
 # fails instead of hanging CI; a scenario finishes well under a second.
 SCRIPT_TIMEOUT_SECONDS = 120
+
+# A test function of a Rust test module, as the source-reading scenarios find it.
+TEST_FUNCTION = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)\s*\(")
 
 
 def shard_expressions(fast):
@@ -1784,6 +1788,101 @@ class AuditSparseTests(ScriptScenario):
         self.assertEqual(self.nextest_calls(), [])
 
 
+def linux_ignored_tests(path):
+    """The attributes of every `#[ignore]`d test of the Rust test module `path`, by name.
+
+    A test's attributes are the `#[...]` items immediately before its `fn`, as
+    one text, so a scenario can read the `cfg` beside the `ignore` that makes
+    the test Linux-only. Only these checkout files are read; nothing is built.
+    """
+    found = {}
+    pending, parens = [], 0
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if parens == 0 and (not stripped or stripped.startswith("//")):
+            continue
+        if parens == 0 and (match := TEST_FUNCTION.match(line)):
+            attributes = " ".join(pending)
+            if "ignore" in attributes:
+                found[match.group(1)] = attributes
+            pending = []
+            continue
+        if stripped.startswith("#[") or parens > 0:
+            pending.append(stripped)
+            parens = max(0, parens + stripped.count("(") - stripped.count(")"))
+            continue
+        pending, parens = [], 0
+    return found
+
+
+class LinuxOnlySelectorTests(unittest.TestCase):
+    """`LINUX_ONLY_IGNORED` excuses only what the Linux build alone holds.
+
+    The check itself runs on a Linux archive, where a test's `cfg` is invisible:
+    the source is what proves that a selector excuses a test that no macOS run
+    has. So a whole-module selector must name a module whose file is
+    `cfg(target_os = "linux")`, and every named test must be an ignored test
+    whose own `cfg` is Linux-only, with none left out.
+    """
+
+    TESTS = REPO_ROOT / "crates" / "cli" / "tests"
+
+    def whole_module_selectors(self):
+        """Every module a `test(/^<module>::/)` selector of the guard names whole."""
+        return {
+            module
+            for alternatives in re.findall(
+                r"test\(/\^\(?([a-z_|]+)\)?::/\)", partitions.LINUX_ONLY_IGNORED)
+            for module in alternatives.split("|")
+        }
+
+    def file_cfg(self, module):
+        """The file-level `#![cfg(...)]` of `module`, or None without one."""
+        for line in (self.TESTS / f"{module}.rs").read_text(encoding="utf-8").splitlines():
+            if line.startswith("#![cfg("):
+                return line.strip()
+        return None
+
+    def named_tests(self):
+        """The exact test names of CLI_ALL_LINUX_IGNORED, keyed by the module they name."""
+        named = {}
+        for entry in partitions.CLI_ALL_LINUX_IGNORED:
+            module, _separator, name = entry.partition("::")
+            self.assertTrue(name, f"{entry} is not a module-qualified test name")
+            named.setdefault(module, set()).add(name)
+        return named
+
+    def test_a_whole_module_selector_takes_a_module_that_is_linux_only(self):
+        selectors = self.whole_module_selectors()
+        self.assertIn("service_systemd", selectors, "the guard selects no whole module")
+        for module in sorted(selectors):
+            with self.subTest(module=module):
+                self.assertEqual(
+                    self.file_cfg(module), '#![cfg(target_os = "linux")]',
+                    f"{module} also builds on macOS: select its Linux-only ignored tests by "
+                    "exact name, or a later ignored test in it needs no bucket",
+                )
+
+    def test_every_named_test_is_linux_only_and_none_is_left_out(self):
+        named = self.named_tests()
+        self.assertTrue(named, "CLI_ALL_LINUX_IGNORED names no test")
+        for module, names in sorted(named.items()):
+            with self.subTest(module=module):
+                ignored = linux_ignored_tests(self.TESTS / f"{module}.rs")
+                linux_only = {
+                    name for name, attributes in ignored.items()
+                    if 'target_os = "linux"' in attributes
+                }
+                self.assertEqual(
+                    sorted(linux_only - names), [],
+                    f"{module}: add these ignored Linux-only tests to CLI_ALL_LINUX_IGNORED",
+                )
+                self.assertEqual(
+                    sorted(names - linux_only), [],
+                    f"{module}: CLI_ALL_LINUX_IGNORED names tests that are not ignored Linux-only tests",
+                )
+
+
 class IgnoredBucketTests(ScriptScenario):
     """`check-ignored-buckets` runs on a Linux archive and names each ignored test not in exactly one bucket."""
 
@@ -1848,6 +1947,16 @@ class IgnoredBucketTests(ScriptScenario):
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"{self.LINUX_ONLY} (pohunek-platform) is selected by LINUX_ONLY_IGNORED", result.stderr)
         self.assertIn("also matches bucket fixture", result.stderr)
+
+    def test_a_later_ignored_test_in_a_module_that_builds_on_macos_fails(self):
+        self.binaries[partitions.MACOS_PACKAGES.index("pohunek-cli")]["tests"][
+            "setup_host::a_later_setup_probe"] = {
+                "macos": True, "set": "lane", "ignored": True, "buckets": []}
+        self.set_macos_inventory(self.binaries)
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a_later_setup_probe (pohunek-cli)", result.stderr)
+        self.assertIn("matches no MACOS_BUCKETS bucket", result.stderr)
 
     def test_the_check_needs_an_archive(self):
         result = self.run_script("check-ignored-buckets")
