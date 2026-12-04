@@ -2,13 +2,15 @@
 # more than 3,000 lines, per file. Format: `<workspace-relative path> <count>`.
 # Counts may only go down and an entry disappears when its file does;
 # regenerate with the ignored `regenerate_file_size_baseline` test.
+# raised: crates/cli/tests/codex_package.rs 6018 #2702 the Codex pre-release probe adds tests; the split is planned there
+# raised: crates/daemon/tests/package_methods.rs 6904 #2702 the Codex pre-release probe adds tests; the split is planned there
 crates/cli/src/commands/attach.rs 7365
 crates/cli/src/commands/session.rs 5261
 crates/cli/src/lib.rs 3409
 crates/cli/src/service/engine.rs 4803
 crates/cli/src/service/engine_tests.rs 13445
 crates/cli/tests/claude_package.rs 6387
-crates/cli/tests/codex_package.rs 5965
+crates/cli/tests/codex_package.rs 6018
 crates/cli/tests/hermes_package.rs 3990
 crates/cli/tests/pi_package.rs 3682
 crates/cli/tests/session_process_api.rs 3763
@@ -28,7 +30,7 @@ crates/daemon/src/store/mod.rs 3959
 crates/daemon/src/worktree/tests.rs 3342
 crates/daemon/tests/ensure_runtimes.rs 7636
 crates/daemon/tests/health_socket.rs 11175
-crates/daemon/tests/package_methods.rs 6682
+crates/daemon/tests/package_methods.rs 6904
 crates/daemon/tests/program_status_session.rs 3436
 crates/daemon/tests/remote_tcp.rs 3627
 crates/daemon/tests/upgrade_preflight.rs 3999

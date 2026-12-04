@@ -4051,12 +4051,7 @@ impl SessionRegistry {
             host::ProbeEnvironment::for_launch(&base, profile_env, search_path.as_os_str());
         let program =
             host::validate_launch_runtime(&resolved.definition, resolved.spawn(), &environment)?;
-        resolved.check_option_floors(
-            program
-                .as_ref()
-                .and_then(ValidatedLaunchProgram::version)
-                .as_ref(),
-        )?;
+        resolved.check_option_floors(program.as_ref().and_then(ValidatedLaunchProgram::version))?;
         Ok(program)
     }
 

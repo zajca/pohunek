@@ -1090,9 +1090,7 @@ mod tests {
     #[test]
     fn the_range_is_half_open_and_numeric() {
         let policy = policy();
-        let supports = |text: &str| {
-            policy.supports(&ProbeVersion::parse(text).expect("version"))
-        };
+        let supports = |text: &str| policy.supports(&ProbeVersion::parse(text).expect("version"));
         assert!(supports("1.0.0"));
         assert!(supports("1.0.2"));
         assert!(supports("1.0.99"));
