@@ -21,12 +21,18 @@
 //! so a session leader whose working directory lies outside the root (a
 //! session started in its own temporary directory) is still covered. Every
 //! signal is preceded by a start-identity re-check, so a recycled PID is never
-//! signalled, and an implausible root (not absolute, fewer than two components,
-//! or `/`, `/tmp`, `/var/tmp` or the owner's home themselves) is refused: every
-//! refused entry is canonicalized before the comparison, and the home reaches
-//! the helper through [`REAPER_HOME_ENV`], because the helper runs with an
-//! empty environment where `$HOME` is unset. A production daemon's workers
-//! never work under a test root, so the criterion cannot select them.
+//! signalled, and an implausible root (not absolute, fewer than two
+//! components, or `/`, `/tmp`, `/var/tmp`, the owner's home, or an ancestor of
+//! one of those) is refused before the process table is read, so a refused
+//! root signals nothing. Every refused entry is canonicalized before the
+//! comparison, and the home reaches the helper through [`REAPER_HOME_ENV`],
+//! because the helper runs with an empty environment where `$HOME` is unset.
+//! [`REAPER_SCOPE_ENV`] confines the sweep to a subtree of the root, which the
+//! refusal scenarios set to the only directory holding processes they started,
+//! so a sweep that fires when it should have been refused cannot reach an
+//! unrelated process under the shared temporary directory. A production
+//! daemon's workers never work under a test root, so the criterion cannot
+//! select them.
 //!
 //! On the normal path [`OwnerReaper::drop`] kills the helper before releasing
 //! the lock, so a test that returns pays no sweep and no process-table scan.
@@ -76,6 +82,15 @@ pub const OWNER_LOCK_FILE: &str = "owner.lock";
 /// a process to a root by scanning command lines and environments never match
 /// it.
 pub const REAPER_HOME_ENV: &str = "POHUNEK_REAPER_HOME";
+
+/// Environment variable that confines the sweep to a subtree of the root.
+///
+/// Unset, the root alone bounds the sweep. The scenarios that run the real
+/// helper on `/tmp` and `/var/tmp` set it to the directory that holds the only
+/// processes they started, so a sweep that runs when the refusal should have
+/// fired can only signal those processes and never an unrelated process under
+/// the shared temporary directory.
+pub const REAPER_SCOPE_ENV: &str = "POHUNEK_REAPER_SCOPE";
 
 /// Mode of the owner lock file: the owner's only.
 ///
@@ -229,10 +244,13 @@ impl Drop for OwnerReaper {
 ///
 /// Returns how many signals were sent. The root is canonicalized first and
 /// refused when it is not absolute, has fewer than two path components, or is
-/// `/`, `/tmp`, `/var/tmp` or the owner's home themselves (each refused entry
-/// canonicalized before the comparison, so `/tmp` on macOS is caught too), so
-/// a wrong argument can never select a directory whose death would take
-/// unrelated processes down.
+/// `/`, `/tmp`, `/var/tmp`, the owner's home, or an ancestor of one of those
+/// (each refused entry canonicalized before the comparison, so `/tmp` on macOS
+/// is caught too), so a wrong argument can never select a directory whose death
+/// would take unrelated processes down. The refusal is decided before the
+/// process table is read, so a refused root signals nothing. When
+/// [`REAPER_SCOPE_ENV`] names a directory, only processes under it are
+/// selected, so a sweep can be confined to the processes a test started.
 /// Each signal is preceded by a start-identity
 /// re-check of the PID, so a process that reused the PID after the snapshot is
 /// never signalled, and the reaper never signals itself.
@@ -285,6 +303,10 @@ pub fn sweep_root(root: &Path) -> io::Result<usize> {
 /// snapshot of the process table: those whose working directory is the root or
 /// below it, plus every transitive descendant of them.
 ///
+/// When [`REAPER_SCOPE_ENV`] names a directory, a process is selected only when
+/// its working directory is below that directory as well; the descendant
+/// closure is unchanged.
+///
 /// The reaper's own process is never included. A process whose working
 /// directory cannot be read has exited or is between images and is not
 /// listed.
@@ -295,6 +317,7 @@ pub fn sweep_root(root: &Path) -> io::Result<usize> {
 /// and the I/O error when the process table cannot be read.
 pub fn try_scoped_identities(root: &Path) -> io::Result<Vec<ProcessIdentity>> {
     let root = canonical_root(root)?;
+    let scope = sweep_scope();
     let host = HostInspector::new();
     let snapshot = host
         .same_user_processes()
@@ -313,7 +336,9 @@ pub fn try_scoped_identities(root: &Path) -> io::Result<Vec<ProcessIdentity>> {
             .cwd(fact.pid)
             .ok()
             .map(|cwd| std::fs::canonicalize(&cwd).unwrap_or(cwd))
-            .is_some_and(|cwd| cwd.starts_with(&root));
+            .is_some_and(|cwd| {
+                cwd.starts_with(&root) && scope.as_ref().is_none_or(|scope| cwd.starts_with(scope))
+            });
         if in_scope {
             seen.insert(fact.pid);
             scoped.push(fact.identity());
@@ -338,8 +363,11 @@ pub fn try_scoped_identities(root: &Path) -> io::Result<Vec<ProcessIdentity>> {
 ///
 /// Every refused entry is canonicalized before the comparison, so a `/tmp`
 /// root on macOS (where it resolves to `/private/tmp`) is refused as well. The
-/// owner's home comes from `$HOME`, or from [`REAPER_HOME_ENV`] in the reaper
-/// helper, which runs with an empty environment where `$HOME` is unset.
+/// owner's home comes from [`REAPER_HOME_ENV`] when the reaper helper carries
+/// it, else from `$HOME`; the helper runs with an empty environment where
+/// `$HOME` is unset. A root that encloses a refused entry is refused too, so
+/// `/var` is refused because it encloses `/var/tmp` and any ancestor of the
+/// owner's home is refused because it encloses the home.
 fn canonical_root(root: &Path) -> io::Result<PathBuf> {
     if !root.is_absolute() || root.components().count() < 2 {
         return Err(io::Error::new(
@@ -356,7 +384,9 @@ fn canonical_root(root: &Path) -> io::Result<PathBuf> {
             format!("cannot resolve the sweep root {}: {error}", root.display()),
         )
     })?;
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os(REAPER_HOME_ENV));
+    // The helper's explicit variable wins when both are set: it is the value
+    // the owner canonicalized and handed to the process that kills.
+    let home = std::env::var_os(REAPER_HOME_ENV).or_else(|| std::env::var_os("HOME"));
     let mut refused = vec![
         PathBuf::from("/"),
         PathBuf::from("/tmp"),
@@ -371,7 +401,12 @@ fn canonical_root(root: &Path) -> io::Result<PathBuf> {
         .into_iter()
         .map(|entry| std::fs::canonicalize(&entry).unwrap_or(entry))
         .collect();
-    if refused.contains(&canonical) || canonical.components().count() < 2 {
+    // A root that encloses a refused entry would sweep that entry's processes
+    // too, so the refusal covers every ancestor of a refused entry, not only
+    // the exact string: `/var` is refused because it encloses `/var/tmp`, and
+    // any ancestor of the owner's home because it encloses the home.
+    let encloses_refused = refused.iter().any(|entry| entry.starts_with(&canonical));
+    if encloses_refused || canonical.components().count() < 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -382,4 +417,15 @@ fn canonical_root(root: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(canonical)
+}
+
+/// The optional subtree the sweep is confined to, from [`REAPER_SCOPE_ENV`].
+///
+/// Unset means the root alone bounds the sweep. Canonicalized like the root, so
+/// a scope reached through a symlink still matches a canonical working
+/// directory.
+fn sweep_scope() -> Option<PathBuf> {
+    std::env::var_os(REAPER_SCOPE_ENV)
+        .map(PathBuf::from)
+        .map(|scope| std::fs::canonicalize(&scope).unwrap_or(scope))
 }
