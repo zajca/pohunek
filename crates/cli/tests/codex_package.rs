@@ -3526,7 +3526,15 @@ async fn the_package_version_probe_refuses_an_unsupported_codex_and_starts_the_s
             for fragment in verdict.expected() {
                 assert!(message.contains(&fragment), "{fragment:?}: {refused}");
             }
-            assert!(refused["err"]["recover"].is_string(), "{refused}");
+            let recover = refused["err"]["recover"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the refusal carries a recover hint: {refused}"));
+            if matches!(verdict, ProbeVerdict::PrereleaseBelowMin(_)) {
+                assert!(
+                    !recover.contains("wrapper"),
+                    "a pre-release refusal is not a wrapper problem: {refused}"
+                );
+            }
         }
         if matches!(verdict, ProbeVerdict::Unparseable) {
             assert!(!refused.to_string().contains(banner.as_str()), "{refused}");
@@ -3551,6 +3559,12 @@ async fn the_package_version_probe_refuses_an_unsupported_codex_and_starts_the_s
             for fragment in verdict.expected() {
                 assert!(detail.contains(&fragment), "{fragment:?}: {check}");
             }
+        }
+        if matches!(verdict, ProbeVerdict::PrereleaseBelowMin(_)) {
+            assert!(
+                !detail.contains("wrapper"),
+                "a pre-release detail is not a wrapper problem: {check}"
+            );
         }
         if matches!(verdict, ProbeVerdict::Unparseable) {
             assert!(!detail.contains(banner.as_str()), "{check}");
@@ -4058,10 +4072,9 @@ async fn a_wrapper_that_cannot_answer_the_version_probe_is_refused_with_wrapper_
                 !recover.contains("wrapper"),
                 "out of range keeps its own guidance: {refused}"
             ),
-            ProbeVerdict::PrereleaseBelowMin(_) => assert!(
-                !recover.contains("wrapper"),
-                "a pre-release refusal names the suffix, not the wrapper: {refused}"
-            ),
+            ProbeVerdict::PrereleaseBelowMin(_) => {
+                unreachable!("no wrapper dispatch reports a pre-release")
+            }
             ProbeVerdict::Unparseable => assert_wrapper_guidance(recover, "the launch refusal"),
             ProbeVerdict::Failed => {
                 assert!(refused["err"]["recover"].is_null(), "{refused}");

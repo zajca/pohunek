@@ -460,14 +460,12 @@ pub(crate) fn inspected(declared: &[DeclaredOption]) -> Vec<AgentOption> {
 }
 
 /// Marks every choice of `options` whose `min_runtime` the runtime `version`
-/// (as `host.inspect` reports it) does not meet as unavailable, with the
-/// reason [`floor_problem`] gives a launch.
+/// does not meet as unavailable, with the reason [`floor_problem`] gives a
+/// launch.
 ///
-/// The reported version may carry either suffix, so it is read with
-/// [`ProbeVersion::parse_suffixed`]: a build channel reports a pre-release where
-/// a release is expected.
-pub(crate) fn apply_floors(options: &mut [AgentOption], version: Option<&str>) {
-    let version = version.and_then(ProbeVersion::parse_suffixed);
+/// `version` is the one the probe read under the runtime's own grammar, the
+/// value a launch compares, so an inventory and a launch agree on a floor.
+pub(crate) fn apply_floors(options: &mut [AgentOption], version: Option<&ProbeVersion>) {
     for choice in options
         .iter_mut()
         .flat_map(|option| option.choices.iter_mut())
@@ -476,7 +474,7 @@ pub(crate) fn apply_floors(options: &mut [AgentOption], version: Option<&str>) {
             .min_runtime
             .as_deref()
             .and_then(ProbeVersion::parse_revision);
-        if let Some(reason) = floor_problem(floor.as_ref(), version.as_ref()) {
+        if let Some(reason) = floor_problem(floor.as_ref(), version) {
             choice.available = false;
             choice.reason = Some(reason);
         }

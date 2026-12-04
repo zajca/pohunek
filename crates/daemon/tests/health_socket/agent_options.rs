@@ -986,6 +986,80 @@ async fn a_floor_compares_with_the_probed_runtime_version() {
     rig.finish().await;
 }
 
+/// A pre-release a package runtime reports is the version both `host.inspect`
+/// and `session.new` compare with a floor, also when it is spelled like a
+/// revision (`1.5.0-R1`): a floor at the release it leads to is unavailable in
+/// both, a floor below it is available in both.
+#[tokio::test]
+async fn a_floor_reads_a_reported_prerelease_the_same_in_inspect_and_launch() {
+    let mut rig = OptionRig::start("agent-options-prerelease", true).await;
+    let program = rig.socket.dir.join("pi-fixture");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'fixture 1.5.0-R1\\n'; exit 0; fi\n\
+         printf '%s\\n' \"$@\" > launch.tmp; mv launch.tmp launch.out; exec sleep 30\n",
+    )
+    .expect("write the fixture runtime");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("make the fixture runtime executable");
+    let digest = install_package(
+        &mut rig,
+        pi_package(
+            "requires = [\"version-probe-prerelease-v1\"]\n",
+            &program.display().to_string(),
+            "version_probe = { parser = \"semver-prerelease-line-v1\", args = [\"--version\"], min = \"1.0.0\", below = \"3.0.0\", line = \"fixture {version}\" }\n",
+            "",
+        ),
+    )
+    .await;
+    rig.write_profile(
+        "tiers",
+        &format!(
+            "base = \"pi\"\npackage = \"acme.runtime.pi\"\ndigest = \"{digest}\"\n\
+             [options.tier]\nlabel = \"Tier\"\ndefault = \"base\"\n\
+             choices.base = {{ label = \"Base\" }}\n\
+             choices.release = {{ label = \"Release\", args = [\"--release\"], min_runtime = \"1.5.0\" }}\n\
+             choices.older = {{ label = \"Older\", args = [\"--older\"], min_runtime = \"1.4.0\" }}\n"
+        ),
+    );
+    let runtimes = rig.inspect_host().await;
+    let entry = runtimes
+        .iter()
+        .find(|entry| entry.agent == "tiers")
+        .expect("the profile is inventoried");
+    assert_eq!(entry.version.as_deref(), Some("1.5.0-R1"), "{entry:?}");
+    assert_eq!(entry.supported, Some(true), "{entry:?}");
+    let choices = inspected_choices(&runtimes, "tiers", "tier");
+    assert!(!choices["release"].available, "{choices:?}");
+    assert_eq!(
+        choices["release"].reason,
+        Some(protocol::AgentOptionUnavailable::RuntimeTooOld)
+    );
+    for available in ["base", "older"] {
+        assert!(choices[available].available, "{available}");
+        assert_eq!(choices[available].reason, None, "{available}");
+    }
+    let refused = rig.refused("tiers", &[("tier", "release")]).await;
+    assert_eq!(
+        refused.code, "agent_option_choice_unavailable",
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.msg,
+        "choice 'release' of option 'tier' is unavailable: the runtime is older than the choice's min_runtime"
+    );
+    let (response, cwd) = rig.create_with("tiers", &[("tier", "older")], None).await;
+    ok_payload(response);
+    assert!(
+        recorded_launch(&cwd)
+            .await
+            .lines()
+            .any(|line| line == "--older"),
+        "the floor below the pre-release launches"
+    );
+    rig.finish().await;
+}
+
 /// Row 11: the selection is part of the `client_request_id` fingerprint.
 /// The same key with the same selection replays; with another selection, or
 /// with none, it conflicts. (A key stored before selections existed keeps

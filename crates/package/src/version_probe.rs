@@ -168,15 +168,6 @@ impl TokenSuffix {
         }
     }
 
-    /// Parses one release token of this grammar.
-    fn parse(self, value: &str) -> Option<ProbeVersion> {
-        match self {
-            Self::Release => ProbeVersion::parse(value),
-            Self::Revision => ProbeVersion::parse_revision(value),
-            Self::Prerelease => ProbeVersion::parse_prerelease(value),
-        }
-    }
-
     /// Parses one `min` or `below` bound.
     ///
     /// The pre-release grammar's bounds are releases: the range never starts or
@@ -341,16 +332,6 @@ impl ProbeVersion {
             suffix: Suffix::Prerelease(prerelease.to_owned()),
             ..version
         })
-    }
-
-    /// Parses a reported release that may carry either suffix, in the order
-    /// the parsers were added.
-    ///
-    /// This is how the daemon reads a version it already reported, such as a
-    /// profile choice's `min_runtime` against an inventory version.
-    #[must_use]
-    pub fn parse_suffixed(value: &str) -> Option<Self> {
-        Self::parse_revision(value).or_else(|| Self::parse_prerelease(value))
     }
 
     /// This release without its revision or pre-release suffix.
@@ -924,14 +905,6 @@ impl VersionProbePolicy {
         matches!(self.grammar, OutputGrammar::PrereleaseLine(_))
     }
 
-    /// Parses a reported bare release with this policy's release-token grammar:
-    /// how a version read from somewhere else, such as an inventory string, is
-    /// compared against [`Self::min`] and [`Self::below`].
-    #[must_use]
-    pub fn parse_version(&self, text: &str) -> Option<ProbeVersion> {
-        self.suffix().parse(text)
-    }
-
     /// The suffix this policy's release token carries.
     fn suffix(&self) -> TokenSuffix {
         match self.grammar {
@@ -1407,15 +1380,6 @@ mod tests {
                 .and_then(|version| version.prerelease().map(str::to_owned)),
             None,
             "a bare release carries no pre-release"
-        );
-        assert!(
-            ProbeVersion::parse_suffixed("0.171.0-alpha.13.2").is_some(),
-            "a reported version may carry either suffix"
-        );
-        assert_eq!(
-            ProbeVersion::parse_suffixed("1.4.13-R2").map(|version| version.to_string()),
-            Some("1.4.13-R2".to_owned()),
-            "a revision is read before a pre-release"
         );
     }
 
