@@ -1141,6 +1141,17 @@ mod tests {
             ..SessionRegistryConfig::default()
         });
         let id = inert_live_session(&sessions).await;
+        // The guard fails closed while the session root is still inside its
+        // `exec` and its environment is unreadable, so the request starts only
+        // once the holder image publishes the markers.
+        let inspector = crate::procwatch::HostInspector::new();
+        pohunek_test_support::wait::wait_until("session root publishes its markers", || async {
+            let pid = sessions.inspect(&id).await.ok()?.pid;
+            let markers =
+                crate::procwatch::ProcessInspector::ownership_markers(&inspector, pid).ok()?;
+            (markers.session_id.as_deref() == Some(id.0.as_str())).then_some(())
+        })
+        .await;
         let state = daemon_state(HealthInfo::new("test"), sessions.clone());
         let stop = request("foreign-stop", method::SESSION_STOP, serde_json::json!(id))
             .with_origin(Some(id.clone()), Some("d-foreign".to_owned()))
