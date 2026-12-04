@@ -8,7 +8,7 @@ crates/cli/src/commands/session.rs 5261
 crates/cli/src/lib.rs 3409
 crates/cli/src/service/engine.rs 4803
 crates/cli/src/service/engine_tests.rs 13445
-crates/cli/tests/claude_package.rs 6387
+crates/cli/tests/claude_package.rs 6360
 crates/cli/tests/codex_package.rs 5909
 crates/cli/tests/hermes_package.rs 3990
 crates/cli/tests/pi_package.rs 3682
