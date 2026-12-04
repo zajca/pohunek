@@ -865,7 +865,7 @@ impl Drop for WorkerGuard {
 mod tests {
     use std::ffi::OsString;
     use std::os::unix::fs::symlink;
-    use std::os::unix::process::CommandExt as _;
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -881,8 +881,17 @@ mod tests {
     use crate::wait::{poll_until, wait_for_child};
 
     /// Shell body of a stand-in worker: idles until `SIGTERM`, then ends its
-    /// child and exits.
-    const FAKE_WORKER_SCRIPT: &str = "sleep 120 & child=$!; trap 'kill $child' TERM; wait";
+    /// child and exits with 99, so an exit status is attributable to the signal.
+    ///
+    /// The trap is the first command, so the stand-in cannot die of a default
+    /// `SIGTERM` while installing it, and the trap exits itself instead of
+    /// falling back to the status of `wait`: the guard kills the workload
+    /// before it signals the worker, and a stand-in whose job died before the
+    /// signal arrived has no job left for `wait` to report, which once made
+    /// such a stand-in exit with status 0 and race the exit-status assertion
+    /// of the child-worker test.
+    const FAKE_WORKER_SCRIPT: &str =
+        "trap 'kill $child 2>/dev/null; exit 99' TERM; sleep 120 & child=$!; wait";
 
     /// Shell body that starts a stand-in worker in the background and returns,
     /// so the worker's parent is no longer this process: `$0` is the worker
@@ -1114,8 +1123,12 @@ mod tests {
         drop(guard);
         let status = wait_for_child("the child worker to be reaped", &mut worker)
             .expect("reap the child worker");
+        // The stand-in exits with 99 on the guard's signal; a death by the
+        // signal itself covers the window before the trap is installed. An
+        // exit status of 0 would mean the guard's kill and signal raced the
+        // stand-in's own `wait`, which the trap now excludes.
         assert!(
-            !status.success(),
+            status.code() == Some(99) || status.signal() == Some(15),
             "the guard ended the child worker: {status}"
         );
         assert!(try_child_workers_under(root.path())
