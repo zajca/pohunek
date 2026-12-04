@@ -100,10 +100,8 @@ the technical review (the marker). Starting that session with a
 review-only briefing is not directing the change. The technical review gate is
 an `opus-pr-review:v1` marker comment authored by `zajca` that names the exact
 pull request head (`<!-- opus-pr-review:v1:<repo>#<N>@<40-char sha>:high=<h>:medium=<m>:low=<l> -->`).
-GO is `high=0` and `medium=0`; a review with only LOW findings passes, and each
-LOW finding is fixed, rebutted, or recorded in the pull request per
-[the LOW and flaky triage](../../../docs/triage-low-and-flaky.md), never filed
-as its own issue. A marker from any other author, for
+GO is `high=0` and `medium=0`; a review with only LOW findings passes and each
+LOW finding becomes a follow-up issue. A marker from any other author, for
 another head, or from an interrupted run is not approval, and no label is
 needed. For an outside contribution the route per head is: the maintainer
 approves the workflow runs, the maintainer's manager requests the Opus
@@ -213,11 +211,10 @@ trivial tool call, quick task, or in-flight detail; those belong in comments
 on the issue already covering the work.
 
 Automated follow-up issues: when work produces a verified out-of-scope
-finding (a real gap discovered and evidenced outside the current DoD) that
-climbs a rung of the severity ladder in
-[the LOW and flaky triage](../../../docs/triage-low-and-flaky.md), file a
-follow-up issue for it automatically (dedup first); a LOW or a single flaky
-occurrence follows that process instead. Never move an unmet
+finding (a real gap discovered and evidenced outside the current DoD), file a
+follow-up issue for it automatically (dedup first;
+[the LOW and flaky triage](../../../docs/triage-low-and-flaky.md) shows how a
+LOW or flaky finding joins the open issue for its theme). Never move an unmet
 original DoD item into a follow-up to claim the current issue done — the
 issue stays open at `In Progress` until its own DoD is met.
 

@@ -768,10 +768,9 @@ the locked release or a bug. A test that passes only on a retry is reported as
 `FLKY-FL` in the log and stays a `<failure>` in `junit.xml`, and the run still
 fails. Retries only tell "fails every time" apart from "fails sometimes". Each
 CI test job runs `scripts/junit-flaky-summary` with `if: always()`, which lists
-flaky and failed tests in the job summary. A FLAKY result is recorded and escalated per
-[the LOW and flaky triage](../../docs/triage-low-and-flaky.md): each occurrence
-is a ledger comment, and the third occurrence of one test becomes one issue
-with the root cause. A per-test `flaky-result = "pass"` override is allowed only
+flaky and failed tests in the job summary. A FLAKY result means opening a bug issue with
+the root cause (one issue per test, reused for later occurrences; see
+[the LOW and flaky triage](../../docs/triage-low-and-flaky.md)). A per-test `flaky-result = "pass"` override is allowed only
 with a linked issue and a reason in a comment next to it.
 
 Reproducing a timing failure: `scripts/stress-run` is the only sanctioned way

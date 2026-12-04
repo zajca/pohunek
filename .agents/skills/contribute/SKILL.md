@@ -149,8 +149,7 @@ your pull request:
 3. The result arrives as a pull request comment authored by `zajca` that
    carries the `opus-pr-review:v1` marker at the exact head. A marker from any
    other author does not count, and no label is needed. GO is `high=0` and
-   `medium=0`; LOW-only findings pass and follow
-   [the LOW and flaky triage](../../../docs/triage-low-and-flaky.md).
+   `medium=0`; LOW-only findings pass and become follow-up issues.
 4. If no review has arrived some hours after green CI, mention the maintainer
    on the pull request.
 

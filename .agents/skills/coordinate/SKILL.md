@@ -92,9 +92,7 @@ PR. Move anything else to the next milestone with a one-line reason.
    5 step 1). Exactly one party starts it, and its briefing links the ruling
    comment.
    After fixes, review only the delta (`git range-diff` after a rebase). A LOW finding is
-   fixed, rebutted, or recorded in the PR body per
-   [the LOW and flaky triage](../../../docs/triage-low-and-flaky.md), never filed
-   as an issue; say so in the comment.
+   filed as an issue instead of fixed; say so in the comment.
 4. **Batch** findings from all reviewers into one fix push. Prefer one PR with
    ordered commits over a stacked train when the release clock matters, and
    review it commit by commit.
