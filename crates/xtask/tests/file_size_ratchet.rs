@@ -73,12 +73,11 @@ fn evaluate(counts: &BTreeMap<String, usize>, baseline: &BTreeMap<String, usize>
                  to {count} (the ratchet only goes down). Rewrite it with `cargo nextest run -p \
                  xtask --run-ignored only -E 'test(regenerate_file_size_baseline)'`."
             )),
-            Some(_) => {}
             None if count > MAX_LINES => failures.push(format!(
                 "{path}: {count} lines crosses the {MAX_LINES}-line limit without a baseline entry.\n  \
                  Split the file by concern; the ratchet does not accept a new large file."
             )),
-            None => {}
+            Some(_) | None => {}
         }
     }
     for (path, &allowed) in baseline {
