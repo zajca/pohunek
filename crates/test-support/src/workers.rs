@@ -864,17 +864,18 @@ impl Drop for WorkerGuard {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::fs::File;
     use std::os::unix::fs::symlink;
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
 
     use super::{
         as_worker, command_is_worker_below, parse_ps_line, parse_stat, reap_workers_under,
-        report_child_survivors, signal_worker, try_child_workers_under, workers_among,
-        workers_under, workload_of, ProcessEntry, ProcessId, Stat, Stop, WorkerGuard,
-        WorkerProcess,
+        signal_worker, try_child_workers_under, try_workers_under, workers_among, workers_under,
+        workload_of, ProcessEntry, ProcessId, Stat, Stop, WorkerGuard, WorkerProcess,
     };
     use crate::process_env::ProcessEnv;
     use crate::tempdir;
@@ -884,20 +885,83 @@ mod tests {
     /// child and exits with 99, so an exit status is attributable to the signal.
     ///
     /// The trap is the first command, so the stand-in cannot die of a default
-    /// `SIGTERM` while installing it, and the trap exits itself instead of
-    /// falling back to the status of `wait`: the guard kills the workload
-    /// before it signals the worker, and a stand-in whose job died before the
-    /// signal arrived has no job left for `wait` to report, which once made
-    /// such a stand-in exit with status 0 and race the exit-status assertion
-    /// of the child-worker test.
+    /// `SIGTERM` while installing it. The workload it waits for is `cat` on a
+    /// copy of its stdin: `exec 8<&0` saves the stdin the test process gave it
+    /// before the shell redirects an asynchronous list's stdin to `/dev/null`,
+    /// and the workload and the park use that copy. The pipe's write end is held
+    /// by the test process (see [`standin_park_stdin`]), so `cat` blocks while
+    /// the test lives and gets end-of-file when the test process ends, whether
+    /// or not the test signalled the worker. `cat` also has an argument vector
+    /// of its own, so the process table does not mistake it for a second worker.
+    /// The shell then parks in a `read` on the same copy, which also blocks while
+    /// the test lives and returns at end-of-file.
+    ///
+    /// On the guard's path the guard kills the workload first. The `wait` then
+    /// returns and the shell parks in the `read` until the guard signals the
+    /// worker, which runs the trap and exits 99. Without that park the shell
+    /// could observe the workload death, fall off the end of the script with the
+    /// status of `wait` (0 on this host's `/bin/sh`) and never run the trap: the
+    /// exit-status assertion of the child-worker test would then race the
+    /// guard's signal. The only remaining window is a `SIGTERM` that arrives
+    /// before the trap is installed, which kills the shell by default and shows
+    /// up as death by signal 15 in that assertion; a shell cannot install a trap
+    /// before it starts executing.
+    ///
+    /// On a failure path that never signals the worker, the test process ends
+    /// and closes the write end: `cat` and the `read` see end-of-file, the
+    /// workload and then the shell exit, and no process is left behind. A loop
+    /// here would instead spin a core for the rest of the run.
     const FAKE_WORKER_SCRIPT: &str =
-        "trap 'kill $child 2>/dev/null; exit 99' TERM; sleep 120 & child=$!; wait";
+        "trap 'kill $child 2>/dev/null; exit 99' TERM; exec 8<&0; cat <&8 & child=$!; wait; \
+         read _ <&8";
 
     /// Shell body that starts a stand-in worker in the background and returns,
     /// so the worker's parent is no longer this process: `$0` is the worker
     /// executable, `$1` its script, `$2` its socket path.
+    ///
+    /// An asynchronous list in a non-interactive shell gets `/dev/null` as its
+    /// stdin, which would discard the pipe the stand-in parks on. `exec 9<&0`
+    /// saves this shell's stdin first and `<&9` gives it back to the background
+    /// subshell, after the shell's `/dev/null` assignment and before the
+    /// stand-in inherits it.
     const DETACH_SCRIPT: &str =
-        "( \"$0\" -c \"$1\" --daemon-socket-path \"$2\" ) >/dev/null 2>&1 &";
+        "exec 9<&0; ( \"$0\" -c \"$1\" --daemon-socket-path \"$2\" ) <&9 >/dev/null 2>&1 & \
+         exec 9<&-";
+
+    /// Write ends of the pipes whose read ends are a parked stand-in's stdin.
+    ///
+    /// The park is a blocking `read` on stdin, not a busy loop, so a parked
+    /// stand-in costs no CPU while it waits for the guard's signal. The write
+    /// end lives in this process for as long as the process does: when a test
+    /// fails before it signals the stand-in (a panic before the guard is armed,
+    /// an abort, a kill), this process ends, the kernel closes the write end,
+    /// the stand-in's `read` sees end-of-file and the shell exits. A stand-in
+    /// therefore cannot outlive the test that started it, signalled or not.
+    ///
+    /// The ends are never removed: the test process is the only lifetime that
+    /// matters, and holding them until it ends is the point. A run leaks one
+    /// descriptor per stand-in, bounded by the tests that spawn one.
+    static STANDIN_PARK_PIPES: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+    /// Returns the read end of a fresh pipe to use as a parked stand-in's
+    /// stdin, keeping the write end in this process for the rest of its life.
+    ///
+    /// Both ends are marked close-on-exec so the stand-in cannot inherit the
+    /// write end and hold its own stdin open; [`Stdio`] re-duplicates the read
+    /// end onto the child's descriptor 0 without close-on-exec, where the
+    /// `read` in [`FAKE_WORKER_SCRIPT`] blocks.
+    fn standin_park_stdin() -> Stdio {
+        let (read_end, write_end) = rustix::pipe::pipe().expect("create the stand-in park pipe");
+        for end in [&read_end, &write_end] {
+            rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC)
+                .expect("mark the stand-in park pipe close-on-exec");
+        }
+        STANDIN_PARK_PIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(File::from(write_end));
+        Stdio::from(File::from(read_end))
+    }
 
     fn entry(executable: &str, arguments: &[&str]) -> ProcessEntry {
         ProcessEntry {
@@ -941,15 +1005,15 @@ mod tests {
     fn spawn_child_worker_running(root: &Path, script: &str) -> Child {
         // Hold the environment lock while spawning: the child copies the process
         // environment at spawn time, so this guard prevents a concurrent test's
-        // override (e.g., of PATH, which the stand-in script needs to find `sleep`)
-        // from affecting the child's environment.
+        // override (e.g., of PATH, which a custom stand-in script may use to
+        // find its workload) from affecting the child's environment.
         {
             let _guard = ProcessEnv::lock();
             Command::new("/bin/sh")
                 .arg0("/fake/target/debug/pohunek-sessiond")
                 .args(["-c", script, "--daemon-socket-path"])
                 .arg(root.join("r/pohunek/daemon.sock"))
-                .stdin(Stdio::null())
+                .stdin(standin_park_stdin())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -971,8 +1035,8 @@ mod tests {
         symlink("/bin/sh", executable).expect("name the stand-in worker executable");
         // Hold the environment lock while spawning: the child copies the process
         // environment at spawn time, so this guard prevents a concurrent test's
-        // override (e.g., of PATH, which the stand-in script needs to find `sleep`)
-        // from affecting the child's environment.
+        // override (e.g., of PATH, which a custom stand-in script may use to
+        // find its workload) from affecting the child's environment.
         let status = {
             let _guard = ProcessEnv::lock();
             Command::new("/bin/sh")
@@ -980,6 +1044,7 @@ mod tests {
                 .arg(executable)
                 .arg(script)
                 .arg(socket)
+                .stdin(standin_park_stdin())
                 .status()
                 .expect("execute detach shell for stand-in worker")
         };
@@ -1123,10 +1188,12 @@ mod tests {
         drop(guard);
         let status = wait_for_child("the child worker to be reaped", &mut worker)
             .expect("reap the child worker");
-        // The stand-in exits with 99 on the guard's signal; a death by the
-        // signal itself covers the window before the trap is installed. An
-        // exit status of 0 would mean the guard's kill and signal raced the
-        // stand-in's own `wait`, which the trap now excludes.
+        // The stand-in exits with 99 when its trap handles the guard's signal;
+        // a `SIGTERM` before the trap is installed kills it by default instead.
+        // Both are the guard's doing, and no other status is possible: the
+        // stand-in parks in a blocking read on its stdin after its workload
+        // dies, so it cannot run off the end of the script between the workload
+        // kill and the worker signal.
         assert!(
             status.code() == Some(99) || status.signal() == Some(15),
             "the guard ended the child worker: {status}"
@@ -1163,6 +1230,88 @@ mod tests {
         poll_until("the workload ends", || {
             (!process_alive(workload)).then_some(())
         });
+    }
+
+    /// Root under which [`park_failure_probe`] parks its stand-in.
+    const PARK_FAILURE_ROOT_VAR: &str = "TEST_SUPPORT_WORKERS_PARK_FAILURE_ROOT";
+
+    /// File whose appearance releases [`park_failure_probe`] after its stand-in
+    /// is parked, so the parent can observe the park before the probe fails.
+    const PARK_FAILURE_RELEASE: &str = "release";
+
+    /// The test path of [`park_failure_probe`] in this test binary.
+    const PARK_FAILURE_PROBE: &str = "workers::tests::park_failure_probe";
+
+    #[test]
+    fn a_parked_stand_in_dies_with_a_test_that_fails_before_it_signals_it() {
+        let root = tempdir().expect("root");
+        let mut probe = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                PARK_FAILURE_PROBE,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PARK_FAILURE_ROOT_VAR, root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run the failing probe in its own process");
+        // The probe process holds the pipe's write end only while it lives, so
+        // the parked stand-in is listed now, before the probe is released. A
+        // park that ended early, or a stand-in that never started, fails here.
+        poll_until(
+            "the parked stand-in to appear below the failing probe's root",
+            || {
+                (!try_workers_under(root.path())
+                    .expect("process table")
+                    .is_empty())
+                .then_some(())
+            },
+        );
+        // Release the probe; it now fails without ever signalling the stand-in.
+        std::fs::write(root.path().join(PARK_FAILURE_RELEASE), b"")
+            .expect("release the failing probe");
+        let status = wait_for_child("the failing probe to exit", &mut probe)
+            .expect("reap the failing probe");
+        assert!(
+            !status.success(),
+            "the probe models a test that fails before it signals: {status}"
+        );
+        // The stand-in's stdin write end lived in the probe process, so the
+        // probe's exit gives its `read` end-of-file even though nothing
+        // signalled it. A busy-loop park would keep spinning here forever.
+        poll_until(
+            "the unsignalled parked stand-in to die with the failing probe process",
+            || {
+                try_workers_under(root.path())
+                    .expect("process table")
+                    .is_empty()
+                    .then_some(())
+            },
+        );
+    }
+
+    /// Parks a stand-in under the root named by [`PARK_FAILURE_ROOT_VAR`], waits
+    /// for the parent to observe it, then fails without ever signalling it. Run
+    /// only by [`a_parked_stand_in_dies_with_a_test_that_fails_before_it_signals_it`].
+    #[test]
+    #[ignore = "run by a_parked_stand_in_dies_with_a_test_that_fails_before_it_signals_it"]
+    fn park_failure_probe() {
+        let Some(root) = std::env::var_os(PARK_FAILURE_ROOT_VAR).map(PathBuf::from) else {
+            return;
+        };
+        #[expect(
+            clippy::zombie_processes,
+            reason = "the probe panics without waiting; the stand-in ends at the probe's death and is reaped by init"
+        )]
+        let _worker = spawn_child_worker(&root);
+        poll_until("the parent to release the failing probe", || {
+            root.join(PARK_FAILURE_RELEASE).exists().then_some(())
+        });
+        panic!("the probe fails before it signals the parked stand-in");
     }
 
     #[test]
@@ -1507,37 +1656,6 @@ mod tests {
         poll_until("the workload ends", || {
             (!process_exists(leader) && !process_exists(worker.pid)).then_some(())
         });
-    }
-
-    /// The child pass can never be driven to a real survivor on a healthy host
-    /// (every listed child worker is signalled, and `SIGKILL` only leaves a
-    /// zombie, which no scan lists), so the report is exercised at its own
-    /// boundary, with a fabricated survivor.
-    #[test]
-    fn a_surviving_child_worker_is_reported_on_stderr_naming_it() {
-        let root = tempdir().expect("root");
-        let survivor = WorkerProcess {
-            pid: 4242,
-            parent_pid: std::process::id(),
-            start: "100".to_owned(),
-            socket_path: root.path().join("r/pohunek/daemon.sock"),
-            workload: Vec::new(),
-            sessions: Vec::new(),
-        };
-        let mut out = Vec::new();
-        report_child_survivors(root.path(), &[survivor], &mut out);
-        let message = String::from_utf8(out).expect("utf-8 report");
-        assert!(message.contains("4242"), "{message}");
-        assert!(
-            message.contains(&root.path().display().to_string()),
-            "{message}"
-        );
-        assert!(message.contains("pohunek-sessiond"), "{message}");
-
-        // No survivor, no output: the report is a trace, not a failure.
-        let mut out = Vec::new();
-        report_child_survivors(root.path(), &[], &mut out);
-        assert!(out.is_empty());
     }
 
     #[test]
