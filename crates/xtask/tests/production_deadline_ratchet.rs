@@ -66,11 +66,22 @@
 //! through its own impl block (`Fixture::new` never makes `Vec::new` or
 //! `Command::new` count), and a method call `.name(` only when the file
 //! defines or imports no other item of that name. A budget-named field,
-//! parameter or argument counts only when the same file arms a clock — a
-//! `Duration::from_*` constructor, an `Instant`, or a
-//! `tokio::time::timeout`/`sleep`/`thread::sleep` call — because config values
-//! that are only validated, serialized or asserted (the Hermes policy values)
-//! never run on a clock.
+//! parameter or argument counts only when its own item arms a clock — an
+//! `Instant`, or a `tokio::time::timeout`/`sleep`/`sleep_until` or
+//! `thread::sleep` call (qualified, or bare after a `use`) in the body of the
+//! enclosing `fn`, of a same-file helper it calls (transitively), or of a
+//! same-file caller of it — because config values that are only validated,
+//! serialized or asserted (the Hermes policy values) never run on a clock. A
+//! `Duration::from_*` constructor is a value, not a clock, and arms nothing by
+//! itself. A clock armed by another test of the same file does not count. A
+//! helper that some same-file item calls is armed when the file holds a clock
+//! token anywhere, a `Duration::from_*` constructor included (the #2169 shape;
+//! the real file's only token is a `Duration::from_secs`); in a file with no
+//! clock token at all it is
+//! a known gap, like the `Default` reach below. A module-level `const`/`static`
+//! alias of a registered constant (`const WAIT_MS: u32 =
+//! protocol::MAX_SESSION_WAIT_MS;`) counts once when a fn that names it is not
+//! on a paused clock, and not when it is unused or used only by paused tests.
 //!
 //! Not counted: a tokio timer (a `timeout(..)` first argument or a
 //! `tokio::time::sleep(..)` argument) is exempted by a test item declared
@@ -694,19 +705,193 @@ fn impl_blocks(skeleton: &str) -> Vec<(usize, usize, &str)> {
     found
 }
 
-/// Whether the file arms a clock anywhere: a `Duration::from_*` constructor,
-/// an `Instant`, or a timer call (`tokio::time::timeout`/`sleep`,
-/// `sleep_until`, `thread::sleep`; deadline arithmetic sits inside those
-/// arguments). A file that never arms a clock only validates, serializes or
-/// asserts its budget values — the Hermes policy values — so its
-/// budget-named fields, parameters and arguments do not count.
+/// Whether `text` holds a qualified clock construct: an `Instant`, or a
+/// timer call (`tokio::time::timeout`/`sleep`, `sleep_until`,
+/// `thread::sleep`; deadline arithmetic sits inside those arguments). A
+/// `Duration::from_*` constructor alone is a value, not a clock: it only
+/// arms a site inside one of these expressions. Bare imported timers are
+/// found by `armed_fns` from the call list. An item that never arms a clock
+/// only validates, serializes or asserts its budget values — the Hermes
+/// policy values — so its budget-named fields, parameters and arguments do
+/// not count.
 fn arms_clock(skeleton: &str) -> bool {
-    skeleton.contains("Duration::from_")
-        || contains_word(skeleton, "Instant")
+    contains_word(skeleton, "Instant")
         || skeleton.contains("time::timeout")
         || skeleton.contains("time::sleep")
         || skeleton.contains("sleep_until")
         || skeleton.contains("thread::sleep")
+}
+
+/// Whether the file holds a clock token anywhere: `arms_clock`, a sleep call,
+/// a bare imported `timeout(..)` call, or a `Duration::from_*` constructor.
+/// The constructor counts here only: an integration-test file whose one clock
+/// token is a `Duration` still builds the config a called helper hands to
+/// code that runs on a clock (the #2169 shape), while the per-item
+/// `arms_clock` never lets a constructor arm a site by itself.
+fn file_arms_clock(skeleton: &str, call_list: &[Call<'_>]) -> bool {
+    arms_clock(skeleton)
+        || skeleton.contains("Duration::from_")
+        || !sleep_candidates(skeleton).is_empty()
+        || (imports_bare_timeout(skeleton)
+            && call_list
+                .iter()
+                .any(|call| call.name == "timeout" && !call.method))
+}
+
+/// For each `fn` of `fns`, whether a budget field or deadline argument inside
+/// it runs on a clock: its own body arms one, a helper it calls does
+/// (transitively), or a caller of it arms one in its own body. A helper that
+/// some same-file item calls is armed as well: it builds a config for code
+/// that runs on a clock, and its call is the finding (the #2169 shape) — but
+/// only in a file that arms a clock somewhere, so a clockless config helper
+/// (the Hermes policy values) stays out. The scope is the use site's item, so
+/// a clock armed by an unrelated test of the same file never makes this
+/// item's budget count. A use site outside every `fn` is never armed by
+/// itself; a module-level alias of a registered constant is registered
+/// separately, so its uses are judged where they occur.
+fn armed_fns(
+    skeleton: &str,
+    fns: &[FnDef<'_>],
+    call_list: &[Call<'_>],
+    resolved: &[Option<usize>],
+) -> Vec<bool> {
+    let bare_timeout = imports_bare_timeout(skeleton);
+    let sleeps: Vec<usize> = sleep_candidates(skeleton)
+        .into_iter()
+        .map(|(offset, _)| offset)
+        .collect();
+    let own: Vec<bool> = fns
+        .iter()
+        .map(|def| {
+            if def.body.0 >= def.body.1 {
+                return false;
+            }
+            let inside = |offset: usize| def.body.0 < offset && offset < def.body.1;
+            arms_clock(&skeleton[def.body.0..def.body.1])
+                || sleeps.iter().any(|&offset| inside(offset))
+                || (bare_timeout
+                    && call_list.iter().any(|call| {
+                        call.name == "timeout" && !call.method && inside(call.name_start)
+                    }))
+        })
+        .collect();
+    let file_clock = file_arms_clock(skeleton, call_list);
+    let mut called = vec![false; fns.len()];
+    for callee in resolved.iter().flatten() {
+        called[*callee] = true;
+    }
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for (call, callee) in call_list.iter().zip(resolved) {
+        if let (Some(caller), Some(callee)) = (enclosing_fn(fns, call.name_start), callee) {
+            edges.push((caller, *callee));
+        }
+    }
+    // `down`: the item or a helper it calls (transitively) arms a clock.
+    // `up`: a transitive caller arms a clock in its own body.
+    let mut down = own.clone();
+    let mut up = vec![false; fns.len()];
+    loop {
+        let mut changed = false;
+        for &(caller, callee) in &edges {
+            if down[callee] && !down[caller] {
+                down[caller] = true;
+                changed = true;
+            }
+            if (own[caller] || up[caller]) && !up[callee] {
+                up[callee] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    down.iter()
+        .zip(&up)
+        .zip(&called)
+        .map(|((&d, &u), &c)| d || u || (c && file_clock))
+        .collect()
+}
+
+/// Index of the innermost `fn` whose body holds `offset`.
+fn enclosing_fn(fns: &[FnDef<'_>], offset: usize) -> Option<usize> {
+    fns.iter()
+        .enumerate()
+        .filter(|(_, def)| def.body.0 < offset && offset < def.body.1)
+        .min_by_key(|(_, def)| def.body.1 - def.body.0)
+        .map(|(index, _)| index)
+}
+
+/// Module-level `const`/`static` items (outside every `fn`) whose value names
+/// a registered constant — `const WAIT_MS: u32 = protocol::MAX_SESSION_WAIT_MS;`
+/// — as (offset of the registered name, alias name). A test that uses such an
+/// alias reaches the production deadline through it, so the binding is judged
+/// by its uses: it counts once when a fn that names the alias is armed and not
+/// on virtual time (`alias_use_armed`), and not at all when the alias is unused
+/// or only used by items that never arm a clock or run on a paused clock.
+fn module_aliases<'a>(
+    skeleton: &'a str,
+    fns: &[FnDef<'_>],
+    occurrences: &[(usize, &str)],
+    registry: &Registry,
+) -> BTreeMap<usize, &'a str> {
+    let bytes = skeleton.as_bytes();
+    let mut aliases = BTreeMap::new();
+    for &(at, name) in occurrences {
+        if !registry.registers(name, Registration::Constant) || enclosing_fn(fns, at).is_some() {
+            continue;
+        }
+        let statement_start = skeleton[..at]
+            .rfind([';', '{', '}'])
+            .map_or(0, |index| index + 1);
+        let statement = &skeleton[statement_start..at];
+        let Some(equals) = statement.find('=') else {
+            continue;
+        };
+        let mut words = statement[..equals]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .skip_while(|word| *word == "pub" || *word == "crate");
+        let Some(keyword) = words.next() else {
+            continue;
+        };
+        if keyword != "const" && keyword != "static" {
+            continue;
+        }
+        let alias = words.find(|word| *word != "mut");
+        if let Some(alias) = alias {
+            if alias != "_" && !registry.registers(alias, Registration::Constant) {
+                let alias_start = statement_start + statement.find(alias).unwrap_or(0);
+                if starts_word(bytes, alias_start) {
+                    aliases.insert(at, &skeleton[alias_start..alias_start + alias.len()]);
+                }
+            }
+        }
+    }
+    aliases
+}
+
+/// Whether a fn names the module-level `alias` off virtual time (`paused`,
+/// evaluated at the use). A test that hands the alias to a daemon RPC argument
+/// or a fixture helper names no clock itself — the daemon runs the wait on the
+/// real clock — so any named use outside a paused test keeps the binding a
+/// finding; an unused alias and one used only by paused tests never count.
+fn alias_use_armed(
+    skeleton: &str,
+    alias: &str,
+    fns: &[FnDef<'_>],
+    paused: impl Fn(usize) -> bool,
+) -> bool {
+    let bytes = skeleton.as_bytes();
+    skeleton.match_indices(alias).any(|(offset, _)| {
+        starts_word(bytes, offset)
+            && !bytes
+                .get(offset + alias.len())
+                .copied()
+                .is_some_and(is_ident)
+            && enclosing_fn(fns, offset).is_some()
+            && !paused(offset)
+    })
 }
 
 /// Identifiers the `use ..;` statements of `skeleton` bring into scope,
@@ -1183,9 +1368,9 @@ fn resolve_call<'a>(
 /// The candidates that do not depend on the flagged helpers: timer, sleep,
 /// budget, carrier and deadline-argument positions. `resolved[i]` is the
 /// `FnDef` index call `call_list[i]` resolves to, when unambiguous. Budget
-/// fields and deadline arguments count only in a file that arms a clock
-/// (`arms_clock`): config values that are only validated, serialized or
-/// asserted never run on a clock.
+/// fields and deadline arguments count only at a use site whose item arms a
+/// clock (`armed`, from `armed_fns`): config values that are only validated,
+/// serialized or asserted never run on a clock.
 fn base_candidates(
     skeleton: &str,
     occurrences: &[(usize, &str)],
@@ -1193,7 +1378,7 @@ fn base_candidates(
     fns: &[FnDef<'_>],
     call_list: &[Call<'_>],
     resolved: &[Option<usize>],
-    arms_clock: bool,
+    armed: &dyn Fn(usize) -> bool,
 ) -> Vec<(usize, Kind, bool)> {
     let bytes = skeleton.as_bytes();
     let mut candidates: Vec<(usize, Kind, bool)> =
@@ -1206,13 +1391,12 @@ fn base_candidates(
             .into_iter()
             .map(|(at, tokio_timer)| (at, Kind::SleepArgument, tokio_timer)),
     );
-    if arms_clock {
-        candidates.extend(
-            budget_rhs_candidates(skeleton, occurrences, registry)
-                .into_iter()
-                .map(|at| (at, Kind::BudgetField, true)),
-        );
-    }
+    candidates.extend(
+        budget_rhs_candidates(skeleton, occurrences, registry)
+            .into_iter()
+            .filter(|&at| armed(at))
+            .map(|at| (at, Kind::BudgetField, true)),
+    );
     // A carrier runs on the std clock with a blocking run, which a paused
     // tokio clock does not virtualize, so it is never exempted by
     // `start_paused` — treated like `thread::sleep`.
@@ -1229,9 +1413,6 @@ fn base_candidates(
     // deadline runs on the real clock and is never virtualized. Counts only
     // in a file that arms a clock.
     for (call, def_index) in call_list.iter().zip(resolved) {
-        if !arms_clock {
-            continue;
-        }
         let Some(def_index) = def_index else {
             continue;
         };
@@ -1269,6 +1450,7 @@ fn base_candidates(
                     .filter(|&&(at, name)| {
                         argument_start <= at
                             && at < argument_end
+                            && armed(at)
                             && registry.registers(name, Registration::Constant)
                     })
                     .map(|&(at, _)| (at, Kind::DeadlineArgument, ambient_clock.is_none())),
@@ -1302,13 +1484,13 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
         // unless this same file registered it (its own marker or its own
         // production harvest).
         let local = defined_names(skeleton, &["const", "static", "fn"]);
+        let depths = brace_depths(skeleton);
+        let impls = impl_blocks(skeleton);
+        let fns = fn_definitions(skeleton, &impls, &depths);
         let occurrences: Vec<(usize, &str)> = registered_occurrences(skeleton, &registry)
             .into_iter()
             .filter(|&(_, name)| !local.contains(name) || registry.registered_in(name, path))
             .collect();
-        let depths = brace_depths(skeleton);
-        let impls = impl_blocks(skeleton);
-        let fns = fn_definitions(skeleton, &impls, &depths);
         let call_list = calls(skeleton);
         let imported = imported_names(skeleton);
         let const_static = defined_names(skeleton, &["const", "static"]);
@@ -1316,6 +1498,8 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
             .iter()
             .map(|call| resolve_call(call, &fns, &impls, &imported, &const_static))
             .collect();
+        let armed = armed_fns(skeleton, &fns, &call_list, &resolved);
+        let alias_bindings = module_aliases(skeleton, &fns, &occurrences, &registry);
         let base = base_candidates(
             skeleton,
             &occurrences,
@@ -1323,7 +1507,14 @@ fn scan_with_registry(files: &BTreeMap<String, String>) -> (Scan, Registry) {
             &fns,
             &call_list,
             &resolved,
-            arms_clock(skeleton),
+            &|at| match enclosing_fn(&fns, at) {
+                Some(index) => armed[index],
+                None => alias_bindings.get(&at).is_some_and(|alias| {
+                    alias_use_armed(skeleton, alias, &fns, |offset| {
+                        on_virtual_time(file, offset)
+                    })
+                }),
+            },
         );
         // A `fn` whose body already holds a finding arms a real-clock
         // deadline, so its calls in test code are findings too. Iterate to a
@@ -1952,6 +2143,217 @@ fn a_config_only_budget_field_is_not_flagged_but_the_armed_one_is() {
     );
 }
 
+#[test]
+fn the_arms_clock_gate_is_scoped_to_the_use_site_not_the_file() {
+    // Three items of one file: a config-only test, a module-level alias used
+    // by a paused test, and an unrelated test that arms the clock. Only the
+    // item that arms a clock itself (or through a helper) counts.
+    let text = format!(
+        "{MS_ONLY_PRODUCTION}\n\
+         #[cfg(test)]\n\
+         mod tests {{\n\
+         const ALIAS_BUDGET: u64 = READ_TIMEOUT_MS;\n\
+         \n\
+         #[test]\n\
+         fn config_only() {{\n\
+         \x20   let config = Config {{ stop_grace_ms: READ_TIMEOUT_MS }};\n\
+         \x20   assert_eq!(config.stop_grace_ms, READ_TIMEOUT_MS);\n\
+         }}\n\
+         \n\
+         #[test]\n\
+         fn unrelated_clock() {{\n\
+         \x20   tokio::time::timeout(Duration::from_millis(50), fut).await;\n\
+         }}\n\
+         \n\
+         #[test]\n\
+         fn armed_directly() {{\n\
+         \x20   let config = Config {{ stop_grace_ms: READ_TIMEOUT_MS }};\n\
+         \x20   tokio::time::timeout(Duration::from_millis(50), fut).await;\n\
+         }}\n\
+         \n\
+         fn armed_helper() -> Config {{\n\
+         \x20   tokio::time::sleep(Duration::from_millis(1)).await;\n\
+         \x20   Config {{ stop_grace_ms: READ_TIMEOUT_MS }}\n\
+         }}\n\
+         \n\
+         #[test]\n\
+         fn calls_armed_helper() {{\n\
+         \x20   armed_helper();\n\
+         }}\n\
+         }}\n"
+    );
+    let direct = line_of(
+        &text,
+        "let config = Config { stop_grace_ms: READ_TIMEOUT_MS };",
+    );
+    let helper = line_of(&text, "Config { stop_grace_ms: READ_TIMEOUT_MS }");
+    assert!(direct > 0 && helper > 0, "the fixture needles vanished");
+    let scan = scan_one(DEMO, &text);
+    let budget_lines: Vec<usize> = scan
+        .counted
+        .iter()
+        .filter(|o| o.kind == Kind::BudgetField)
+        .map(|o| o.line)
+        .collect();
+    // `config_only` (a file-level gate would count it), the module-level
+    // alias and `unrelated_clock` stay out; the directly armed test and the
+    // armed helper count.
+    let armed_direct = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == "let config = Config { stop_grace_ms: READ_TIMEOUT_MS };")
+        .map(|(i, _)| i + 1)
+        .nth(1)
+        .expect("second binding");
+    let armed_helper = text
+        .lines()
+        .position(|l| l.trim() == "Config { stop_grace_ms: READ_TIMEOUT_MS }")
+        .expect("helper return")
+        + 1;
+    assert_eq!(
+        budget_lines,
+        [armed_direct, armed_helper],
+        "budget fields must count per use site: {scan:?}"
+    );
+}
+
+/// Number of budget-binding findings of `scan`.
+fn budget_findings(scan: &Scan) -> usize {
+    scan.counted
+        .iter()
+        .filter(|o| o.kind == Kind::BudgetField)
+        .count()
+}
+
+#[test]
+fn a_called_config_helper_is_flagged_only_in_a_file_that_arms_a_clock() {
+    // The #2169 shape: the helper builds a config with a production deadline
+    // and no clock token of its own; its call is the finding when the file
+    // arms a clock anywhere, and it is a known gap in a clockless file.
+    let clockless = format!(
+        "{MS_ONLY_PRODUCTION}\n#[cfg(test)]\nmod tests {{\n\
+         fn rig() -> Config {{ Config {{ stop_grace_ms: READ_TIMEOUT_MS }} }}\n\
+         #[test]\nfn a_scenario() {{ rig(); }}\n}}\n"
+    );
+    assert!(
+        scan_one(DEMO, &clockless).counted.is_empty(),
+        "a clockless file is the known gap: {:?}",
+        scan_one(DEMO, &clockless)
+    );
+    let clocked = clockless.replace(
+        "#[test]\nfn a_scenario",
+        "#[test]\nfn unrelated() { let _t = Instant::now(); }\n#[test]\nfn a_scenario",
+    );
+    let scan = scan_one(DEMO, &clocked);
+    assert_eq!(
+        scan.counted.iter().map(|o| o.kind).collect::<Vec<_>>(),
+        [Kind::BudgetField, Kind::DeadlineHelper],
+        "a called helper in a clock-arming file must be flagged: {scan:?}"
+    );
+}
+
+#[test]
+fn a_duration_only_integration_file_keeps_the_helper_shape() {
+    // The real #2169 file is an integration-test file whose only clock token
+    // is a `Duration::from_secs`; its production header lives in another file.
+    let rig_file = RIG.replace(
+        "let rig = Rig::start(\"pcand\");",
+        "let rig = Rig::start(\"pcand\");\n        let _wait = Duration::from_secs(1);",
+    );
+    assert_ne!(rig_file, RIG, "the fixture must carry the Duration token");
+    let files = BTreeMap::from([
+        (DEMO.to_owned(), PRODUCTION.to_owned()),
+        ("crates/demo/tests/rig.rs".to_owned(), rig_file),
+    ]);
+    let scan = scan_files(&files);
+    let kinds: Vec<Kind> = scan
+        .counted
+        .iter()
+        .filter(|o| o.path == "crates/demo/tests/rig.rs")
+        .map(|o| o.kind)
+        .collect();
+    assert!(
+        kinds.contains(&Kind::DeadlineHelper) && kinds.contains(&Kind::BudgetField),
+        "a Duration-only file must keep the helper-shape findings: {scan:?}"
+    );
+}
+
+#[test]
+fn a_module_level_alias_counts_once_through_a_real_clock_use_only() {
+    let wrap = |body: &str| {
+        format!(
+            "{MS_ONLY_PRODUCTION}\n#[cfg(test)]\nmod tests {{\n\
+             const WAIT_MS: u64 = READ_TIMEOUT_MS;\n{body}}}\n"
+        )
+    };
+    let used = wrap("#[test]\nfn a_scenario() {\n    send(Some(WAIT_MS));\n}\n");
+    assert_eq!(
+        budget_findings(&scan_one(DEMO, &used)),
+        1,
+        "an alias used by a real-clock test is one finding"
+    );
+    let paused = wrap(
+        "#[tokio::test(start_paused = true)]\nasync fn a_scenario() {\n    send(Some(WAIT_MS));\n}\n",
+    );
+    assert_eq!(
+        budget_findings(&scan_one(DEMO, &paused)),
+        0,
+        "an alias used only by a paused test is the issue's design false positive"
+    );
+    let unused = wrap("#[test]\nfn a_scenario() {}\n");
+    assert_eq!(
+        budget_findings(&scan_one(DEMO, &unused)),
+        0,
+        "an unused alias is not a finding"
+    );
+}
+
+#[test]
+fn a_duration_constructor_alone_does_not_arm_a_site() {
+    let budget = "    let config = Config { stop_grace_ms: READ_TIMEOUT_MS };\n";
+    let constructor = format!(
+        "{MS_ONLY_PRODUCTION}\n{}",
+        in_test(&format!(
+            "{budget}    let step = Duration::from_millis(READ_TIMEOUT_MS);"
+        ))
+    );
+    assert_eq!(
+        budget_findings(&scan_one(DEMO, &constructor)),
+        0,
+        "a Duration value is not a clock"
+    );
+    let armed = format!(
+        "{MS_ONLY_PRODUCTION}\n{}",
+        in_test(&format!("{budget}    let started = Instant::now();"))
+    );
+    assert_eq!(budget_findings(&scan_one(DEMO, &armed)), 1);
+}
+
+#[test]
+fn bare_imported_timers_arm_a_site() {
+    let budget = "    let config = Config { stop_grace_ms: READ_TIMEOUT_MS };\n";
+    for (import, call) in [
+        ("use tokio::time::timeout;", "timeout(limit, fut).await;"),
+        ("use std::thread::sleep;", "sleep(limit);"),
+    ] {
+        let text = format!(
+            "{MS_ONLY_PRODUCTION}\n{import}\n{}",
+            in_test(&format!("{budget}    {call}"))
+        );
+        assert_eq!(
+            budget_findings(&scan_one(DEMO, &text)),
+            1,
+            "`{import}` then `{call}` arms the budget field"
+        );
+        let unrelated = format!("{MS_ONLY_PRODUCTION}\n{import}\n{}", in_test(budget));
+        assert_eq!(
+            budget_findings(&scan_one(DEMO, &unrelated)),
+            0,
+            "an import without a call arms nothing"
+        );
+    }
+}
+
 /// An `impl Trait` in parameter position (`impl FnOnce(..)`, `&mut impl ..`,
 /// `Option<impl ..>`, as in the real #2169 `Rig::start_with`) is a type, not
 /// an impl block: it must not shadow the real `impl Rig` when resolving
@@ -2209,11 +2611,12 @@ fn the_claude_package_shape_is_exempt_only_by_a_marker_on_or_above_the_line() {
 fn a_budget_binding_that_receives_the_production_constant_fails_and_a_read_does_not() {
     let line = statement_line();
     let field = fixture(&in_test(
-        "    let config = Config { stop_grace: VERSION_PROBE_TIMEOUT, ..Default::default() };",
+        "    let config = Config { stop_grace: VERSION_PROBE_TIMEOUT, ..Default::default() };\n    \
+         let _armed = Instant::now();",
     ));
     assert_eq!(lines(&scan_one(DEMO, &field)), [(line, Kind::BudgetField)]);
     let aliased = fixture(&in_test(
-        "    const WAIT: Duration = VERSION_PROBE_TIMEOUT;",
+        "    const WAIT: Duration = VERSION_PROBE_TIMEOUT;\n    let _armed = Instant::now();",
     ));
     assert_eq!(
         lines(&scan_one(DEMO, &aliased)),
