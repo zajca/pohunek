@@ -38,6 +38,8 @@ use tokio::net::TcpListener;
 
 #[path = "support/hermes_provider.rs"]
 mod hermes_provider;
+#[path = "support/hermes_warmup.rs"]
+mod hermes_warmup;
 #[path = "support/interpreter.rs"]
 mod interpreter;
 #[path = "support/plugin_harness.rs"]
@@ -50,6 +52,7 @@ mod setup_release;
 mod worker_identity_answers;
 
 use hermes_provider::{write_home, HermesProvider};
+use hermes_warmup::{launch_env_with_pycache, warm_hermes_bytecode};
 use plugin_harness::{path_str, Harness};
 use pohunek_test_support::catalog::{
     attestations_for, catalog_of, host_platform, root_of, signed, test_key, ANY_CORE, RUNTIME_API,
@@ -1960,10 +1963,7 @@ async fn a_real_hermes_launch_submits_its_initial_input_once_the_prompt_shows() 
         "{}:/usr/bin:/bin",
         hermes_bin.parent().expect("Hermes bin directory").display()
     );
-    let mut proxy_env = String::new();
-    for (name, value) in provider.proxy_env() {
-        writeln!(proxy_env, "{name} = \"{value}\"").expect("write to a string");
-    }
+    let proxy_env = launch_env_with_pycache(&harness, &provider);
     harness.profile(
         PROFILE,
         &format!(
@@ -1977,7 +1977,7 @@ async fn a_real_hermes_launch_submits_its_initial_input_once_the_prompt_shows() 
         ),
     );
 
-    let cwd = harness.env.cwd().to_path_buf();
+    warm_hermes_bytecode(&harness, &provider, harness.env.cwd()).await;
     let (code, launched) = harness
         .json(&[
             "session",
@@ -1985,7 +1985,7 @@ async fn a_real_hermes_launch_submits_its_initial_input_once_the_prompt_shows() 
             "--agent",
             PROFILE,
             "--cwd",
-            path_str(&cwd),
+            path_str(harness.env.cwd()),
             "--name",
             "hermes-initial-input",
             "--input",
