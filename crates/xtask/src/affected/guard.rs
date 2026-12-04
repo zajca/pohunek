@@ -375,6 +375,11 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         &["crates"],
         "scan of the daemon and session-worker sources against the detached-spawn baseline",
     ),
+    (
+        "crates/xtask/tests/file_size_ratchet.rs",
+        &["crates"],
+        "scan of every crate's Rust sources against the file-size baseline",
+    ),
 ];
 
 /// Resolved reads that are not reads, as `(file, path, why)`.

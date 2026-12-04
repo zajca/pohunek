@@ -729,7 +729,19 @@ in test code per file against `lifecycle_result_ratchet_baseline.txt`, and
 production code of `crates/daemon` and `crates/session-worker` against
 `detached_spawn_ratchet_baseline.txt`. Both baselines may only go down (lower
 them with the ignored `regenerate_lifecycle_result_baseline` and
-`regenerate_detached_spawn_baseline` tests). A discard that cannot be avoided
+`regenerate_detached_spawn_baseline` tests).
+`crates/xtask/tests/file_size_ratchet.rs` records every Rust source file above
+3,000 lines in `file_size_ratchet_baseline.txt`; a listed file may only shrink
+and a new file may not cross the limit (lower the baseline with the ignored
+`regenerate_file_size_baseline` test). The committed baseline cannot tell a
+split from an entry that was raised by hand, so the `file-size ratchet (merge
+base)` job runs `cargo xtask file-size --base <the base commit>` on every
+event: no entry may exceed the count the baseline held at the merge base, and
+the hermetic test of the committed baseline runs beside it. A file that
+genuinely cannot be split declares the raise with
+`# raised: <path> <count> #<issue> <reason>` in the baseline, which admits
+exactly that count and which the regenerating test drops once the file is
+back below the entry. A discard that cannot be avoided
 carries `// lifecycle-result-allowed: #<issue> <reason>` on or directly above its
 line; new background work of the registry goes through its tracker
 (`spawn_background`, `spawn_cooperative` or `spawn_transaction`).

@@ -1,0 +1,42 @@
+# Ratchet baseline for tests/file_size_ratchet.rs: Rust source files at
+# more than 3,000 lines, per file. Format: `<workspace-relative path> <count>`.
+# Counts may only go down and an entry disappears when its file does;
+# regenerate with the ignored `regenerate_file_size_baseline` test.
+crates/cli/src/commands/attach.rs 7365
+crates/cli/src/commands/session.rs 5261
+crates/cli/src/lib.rs 3409
+crates/cli/src/service/engine.rs 4803
+crates/cli/src/service/engine_tests.rs 13445
+crates/cli/tests/claude_package.rs 6387
+crates/cli/tests/codex_package.rs 5965
+crates/cli/tests/hermes_package.rs 3990
+crates/cli/tests/pi_package.rs 3682
+crates/cli/tests/session_process_api.rs 3763
+crates/client/src/transport.rs 4289
+crates/daemon/src/detect/mod.rs 4151
+crates/daemon/src/integration/mod.rs 7312
+crates/daemon/src/integration/removal_tests.rs 3471
+crates/daemon/src/integration/worker_hook_tests.rs 8626
+crates/daemon/src/packages/ensure.rs 3466
+crates/daemon/src/runtime/client.rs 4162
+crates/daemon/src/session/mod.rs 11717
+crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6245
+crates/daemon/src/session/reconcile.rs 3466
+crates/daemon/src/session/reconcile/tests.rs 19237
+crates/daemon/src/session/tests.rs 34492
+crates/daemon/src/store/mod.rs 3959
+crates/daemon/src/worktree/tests.rs 3342
+crates/daemon/tests/ensure_runtimes.rs 7636
+crates/daemon/tests/health_socket.rs 11175
+crates/daemon/tests/package_methods.rs 6682
+crates/daemon/tests/program_status_session.rs 3436
+crates/daemon/tests/remote_tcp.rs 3627
+crates/daemon/tests/upgrade_preflight.rs 3999
+crates/platform/src/filesystem.rs 5810
+crates/protocol/src/session.rs 5575
+crates/protocol/tests/roundtrip.rs 7039
+crates/service-config/src/lib.rs 4159
+crates/service-config/tests/service_config.rs 3634
+crates/session-worker/src/pty.rs 5388
+crates/session-worker/src/server.rs 12714
+crates/xtask/src/hermes.rs 7476

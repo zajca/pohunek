@@ -565,6 +565,16 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/session/hooks.rs`
 - `crates/daemon/src/session/detector.rs`
 - `crates/daemon/src/session/reconcile.rs`
+- `crates/daemon/src/session/reconcile/adoption.rs` — startup discovery,
+  adoption of a live worker, and the classified record of one that cannot be
+  adopted.
+- `crates/daemon/src/session/reconcile/loss.rs` — loss classification and the
+  running-loss compensation of an unfinished create.
+- `crates/daemon/src/session/reconcile/recovery.rs` — importing a worker's
+  identity and native reference into the durable recovery binding.
+- `crates/daemon/src/session/reconcile/removal.rs` — removal intents, cleanup
+  confirmation and terminal generation retirement.
+- `crates/daemon/src/session/reconcile/tests.rs` — the reconciliation scenarios.
 - `crates/daemon/src/session/reconcile/upgrade_preflight.rs` — per-session
   adoption verdicts from the store, journals and process table, without a
   worker socket.

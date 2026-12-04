@@ -39,7 +39,7 @@ crates/daemon/src/session/package_scenarios/test_fixture.rs 1
 crates/daemon/src/session/procwatch.rs 1
 crates/daemon/src/session/profile_freeze_tests.rs 1
 crates/daemon/src/session/profile_pin_tests.rs 1
-crates/daemon/src/session/reconcile.rs 12
+crates/daemon/src/session/reconcile/tests.rs 12
 crates/daemon/src/session/supervision.rs 1
 crates/daemon/src/session/tests.rs 192
 crates/daemon/src/session/tests/lifecycle_queue.rs 2

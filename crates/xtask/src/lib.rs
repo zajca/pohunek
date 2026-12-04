@@ -9,6 +9,7 @@ mod checks;
 mod claude_canary;
 mod doc_drift;
 mod eval;
+pub mod file_size;
 mod generators;
 mod hermes;
 mod hermes_mock;
@@ -546,6 +547,7 @@ where
         TopCommand::Hermes { action } => run_hermes(action, &root),
         TopCommand::Claude { action } => run_claude(action),
         TopCommand::Affected(options) => affected::run(&root, &options),
+        TopCommand::FileSize(options) => file_size::run(&root, &options),
         TopCommand::Package { action } => run_package(action),
         TopCommand::Catalog { action } => run_catalog(action),
         TopCommand::Index { action } => run_index(action),
@@ -667,6 +669,13 @@ enum TopCommand {
     /// files plus their dependents, and escalates to every test for
     /// workspace-wide or unmapped paths. Never a substitute for the full gates.
     Affected(affected::Options),
+    /// Check the ratchet on the line count of Rust source files.
+    ///
+    /// A file above the limit may only shrink. With `--base`, every count is
+    /// also compared with the baseline at the merge base of `HEAD` and that
+    /// revision, so a change that grows a file and raises its entry by the same
+    /// amount fails instead of passing (split the file by concern instead).
+    FileSize(file_size::Options),
     /// Build, sign and verify the runtime catalog and its trust anchor.
     ///
     /// A signing key is read only from a file named by `--key-file`: it must
