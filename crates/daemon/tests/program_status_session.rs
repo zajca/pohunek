@@ -408,6 +408,8 @@ async fn registry_over(
             agents_dir: Some(env.root().join("agents")),
             host_state_dir: Some(env.root().join("host-state")),
             store_path,
+            #[cfg(feature = "test-util")]
+            detection_startup_grace: Some(std::time::Duration::ZERO),
             ..SessionRegistryConfig::default()
         },
         env.state_home().join("pohunek/plugins"),

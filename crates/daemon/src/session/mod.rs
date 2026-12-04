@@ -746,6 +746,16 @@ pub struct SessionRegistryConfig {
     /// skip the hold. Never read from `service.toml`.
     #[cfg(feature = "test-util")]
     pub readiness_deadline_hold: Option<ReadinessDeadlineHold>,
+    /// Test-only override of the detector's startup grace (M-TEST-UTIL).
+    ///
+    /// The detector suppresses the first idle/blocked publication for
+    /// [`crate::detect::DetectionConfig::startup_grace`] (3 s in production)
+    /// so an unsettled terminal cannot surface a spurious classification. A
+    /// test that waits for the first classification pays that window once per
+    /// created session, so it may shorten it here; `None` keeps the production
+    /// value. Never read from `service.toml`.
+    #[cfg(feature = "test-util")]
+    pub detection_startup_grace: Option<Duration>,
 }
 
 /// Test-only hold on the start of the initial-input readiness deadline
@@ -896,6 +906,8 @@ impl Default for SessionRegistryConfig {
             shutdown_timeout: pohunek_service_config::DEFAULT_REGISTRY_SHUTDOWN,
             #[cfg(feature = "test-util")]
             readiness_deadline_hold: None,
+            #[cfg(feature = "test-util")]
+            detection_startup_grace: None,
         }
     }
 }
@@ -1363,6 +1375,11 @@ struct SessionEntry {
     /// before the field existed has none, and the session takes the profile
     /// file as it reads at its first use.
     launch_rights: Option<Box<ProfileRights>>,
+    /// Test-only detector startup grace this session's detector configurations
+    /// carry, including every reconfigure (M-TEST-UTIL); `None` keeps the
+    /// production value. Never read from `service.toml`.
+    #[cfg(feature = "test-util")]
+    detection_startup_grace: Option<Duration>,
 }
 
 /// Discovery inventory as the session tests read it.
@@ -10818,6 +10835,30 @@ fn detector_config_for_resolved_agent(resolved: &ResolvedAgent) -> DetectorConfi
     }
 }
 
+impl SessionRegistry {
+    /// Applies the test-only detector startup-grace override to a config a
+    /// session detector starts with (M-TEST-UTIL).
+    ///
+    /// Only the value the registry was configured with decides; a production
+    /// build carries no override and returns `config` unchanged.
+    pub(super) fn apply_detector_startup_grace(&self, config: DetectorConfig) -> DetectorConfig {
+        #[cfg(feature = "test-util")]
+        {
+            let mut config = config;
+            if let Some(grace) = self.inner.config.detection_startup_grace {
+                config.detection.startup_grace = grace;
+            }
+            config
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            // The receiver only carries the override in the test-util build.
+            let _ = self;
+            config
+        }
+    }
+}
+
 /// Why a hook's claimed process-start identity was not confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartIdentityRefusal {
@@ -10918,6 +10959,10 @@ fn program_status_app(config: &DetectorConfig) -> Option<&str> {
 }
 
 fn send_detector_config(entry: &SessionEntry, mut config: DetectorConfig) {
+    #[cfg(feature = "test-util")]
+    if let Some(grace) = entry.detection_startup_grace {
+        config.detection.startup_grace = grace;
+    }
     config.launch_name.clone_from(&entry.launch_name);
     // Only the session's own runtime carries the version its launch probed; a
     // nested agent of another runtime has none, and its gate is waived.

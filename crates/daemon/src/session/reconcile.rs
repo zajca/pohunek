@@ -4386,7 +4386,7 @@ impl SessionRegistry {
             watch::channel((record.info.rows, record.info.cols));
         let (detector_config, detector_config_rx) = watch::channel(DetectorConfigUpdate {
             generation: 0,
-            config: restored_detector_config,
+            config: self.apply_detector_startup_grace(restored_detector_config),
         });
         let (detector_preview, detector_preview_rx) = mpsc::channel(1);
         let (input_ready_tx, input_ready) = watch::channel(false);
@@ -4411,6 +4411,8 @@ impl SessionRegistry {
             // The snapshot's identity state was applied above, so its revision
             // is the newest this entry has committed.
             identity_fence: adopted_fence,
+            #[cfg(feature = "test-util")]
+            detection_startup_grace: self.inner.config.detection_startup_grace,
             identity_observed: None,
             pending_activity: None,
             pending_release: None,
@@ -4774,7 +4776,7 @@ impl SessionRegistry {
         let (detector_resize, _) = watch::channel((record.info.rows, record.info.cols));
         let (detector_config, _) = watch::channel(DetectorConfigUpdate {
             generation: 0,
-            config: default_detector_config.clone(),
+            config: self.apply_detector_startup_grace(default_detector_config.clone()),
         });
         let (detector_preview, _) = mpsc::channel::<super::DetectionPreviewRequest>(1);
         let (_, input_ready) = watch::channel(false);
@@ -4803,6 +4805,8 @@ impl SessionRegistry {
             displaced_pending: Vec::new(),
             not_durable_logged: HashSet::new(),
             runtime: RuntimeHandle::Unavailable(state),
+            #[cfg(feature = "test-util")]
+            detection_startup_grace: self.inner.config.detection_startup_grace,
             // A malformed job reference is not adoptable evidence; the runtime is
             // already classified unavailable, so the entry keeps no job.
             job: recorded_generation.clone().ok().flatten(),

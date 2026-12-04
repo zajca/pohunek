@@ -40,10 +40,12 @@ release() {
 }
 
 run_smoke() {
-  "$smoke" "$1" "$inputs/hermes.tar.zst" "$inputs/runtime-catalog.json" \
+  local release="$1" primary="$2" fallback="$3"
+  shift 3
+  "$smoke" "$release" "$inputs/hermes.tar.zst" "$inputs/runtime-catalog.json" \
     "$inputs/runtime-catalog-anchor.json" "$fixture_root/smoke-hermes" \
-    --temp-parent-primary "$2" \
-    --temp-parent-fallback "$3"
+    --temp-parent-primary "$primary" \
+    --temp-parent-fallback "$fallback" "$@"
 }
 
 # Runs the smoke expecting a failure whose stderr contains $1.
@@ -130,8 +132,12 @@ expect_failure 'exited before it accepted connections' "$(release ok exits)" "$s
 
 # A daemon that starts without confirming `--local-only` in its log fails the
 # smoke: the release must exercise the overlay-disabled start the proof rigs
-# rely on.
-expect_failure 'did not run with --local-only' "$(release ok ignores-local-only)" "$safe_temp_parent" "$safe_temp_parent"
+# rely on. Only the log bound is lowered to 5 polls (one second), so the case
+# does not wait the production 30 s for a line this fixture never writes while
+# the accept-connections bound stays at production length.
+expect_failure 'did not run with --local-only' \
+  "$(release ok ignores-local-only)" "$safe_temp_parent" "$safe_temp_parent" \
+  --daemon-log-attempts 5
 
 # A daemon that ignores SIGTERM is killed after the exit bound and fails the
 # smoke instead of hanging it. The bound is lowered to 5 polls (one second) so
