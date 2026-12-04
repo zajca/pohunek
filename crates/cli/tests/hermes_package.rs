@@ -38,6 +38,8 @@ use tokio::net::TcpListener;
 
 #[path = "support/hermes_provider.rs"]
 mod hermes_provider;
+#[path = "support/hermes_warmup.rs"]
+mod hermes_warmup;
 #[path = "support/interpreter.rs"]
 mod interpreter;
 #[path = "support/plugin_harness.rs"]
@@ -50,6 +52,7 @@ mod setup_release;
 mod worker_identity_answers;
 
 use hermes_provider::{write_home, HermesProvider};
+use hermes_warmup::{launch_env_with_pycache, warm_hermes_bytecode};
 use plugin_harness::{path_str, Harness};
 use pohunek_test_support::catalog::{
     attestations_for, catalog_of, host_platform, root_of, signed, test_key, ANY_CORE, RUNTIME_API,
@@ -1940,46 +1943,6 @@ if os.environ.get('HERMES_TEST_CHILD_PROBE') == '1' and not any(arg in ('--versi
     harness.stop().await;
 }
 
-/// Fills the profile's test-owned bytecode cache (`PYTHONPYCACHEPREFIX`, so the
-/// verified stage stays unwritten). Hermes compiles the modules it imports
-/// before its prompt renders, which on a slow runner outlasts the host's input
-/// startup grace. A launch without input waits for the idle prompt under the
-/// hang guard only, so the launch under test finds the cache filled and its
-/// grace covers just the flush and render.
-async fn warm_hermes_bytecode(harness: &Harness, provider: &HermesProvider, cwd: &Path) {
-    let (code, warm) = harness
-        .json(&[
-            "session",
-            "new",
-            "--agent",
-            PROFILE,
-            "--cwd",
-            path_str(cwd),
-            "--name",
-            "hermes-bytecode-warmup",
-        ])
-        .await;
-    assert_eq!(code, 0, "launch the Hermes warm-up session: {warm}");
-    let warm_id = warm["ok"]["id"]
-        .as_str()
-        .expect("warm-up session id")
-        .to_owned();
-    wait_until(
-        "the warm-up Hermes session to show its idle prompt",
-        || async {
-            provider.assert_healthy();
-            let (code, inspected) = harness.json(&["session", "inspect", &warm_id]).await;
-            assert_eq!(code, 0, "inspect the warm-up Hermes session: {inspected}");
-            (inspected["ok"]["activity"] == "idle").then_some(())
-        },
-    )
-    .await;
-    let (code, removed) = harness.json(&["session", "rm", &warm_id]).await;
-    assert_eq!(code, 0, "remove the warm-up Hermes session: {removed}");
-    let (code, missing) = harness.json(&["session", "inspect", &warm_id]).await;
-    assert_eq!(code, 1, "the warm-up Hermes session is gone: {missing}");
-}
-
 /// The rendered Hermes prompt is its input readiness, so a launch with initial
 /// input waits through the real Hermes start, which flushes the terminal's
 /// queued input, and the prompt reaches the model as the one turn.
@@ -2000,27 +1963,21 @@ async fn a_real_hermes_launch_submits_its_initial_input_once_the_prompt_shows() 
         "{}:/usr/bin:/bin",
         hermes_bin.parent().expect("Hermes bin directory").display()
     );
-    let mut proxy_env = String::new();
-    for (name, value) in provider.proxy_env() {
-        writeln!(proxy_env, "{name} = \"{value}\"").expect("write to a string");
-    }
+    let proxy_env = launch_env_with_pycache(&harness, &provider);
     harness.profile(
         PROFILE,
         &format!(
-            "base = \"hermes\"\npackage = \"{PACKAGE_ID}\"\ndigest = \"{}\"\nprogram = \"{}\"\n[env]\nHERMES_HOME = \"{}\"\nPATH = \"{}\"\nDBUS_SESSION_BUS_ADDRESS = \"unix:path={}/unreachable-dbus\"\nPYTHONPYCACHEPREFIX = \"{}/python-cache\"\n{}",
+            "base = \"hermes\"\npackage = \"{PACKAGE_ID}\"\ndigest = \"{}\"\nprogram = \"{}\"\n[env]\nHERMES_HOME = \"{}\"\nPATH = \"{}\"\nDBUS_SESSION_BUS_ADDRESS = \"unix:path={}/unreachable-dbus\"\n{}",
             digest.as_str(),
             path_str(&hermes_bin),
             path_str(&hermes_home),
             path,
             path_str(harness.env.root()),
-            path_str(harness.env.root()),
             proxy_env,
         ),
     );
 
-    let cwd = harness.env.cwd().to_path_buf();
-    warm_hermes_bytecode(&harness, &provider, &cwd).await;
-
+    warm_hermes_bytecode(&harness, &provider, harness.env.cwd()).await;
     let (code, launched) = harness
         .json(&[
             "session",
@@ -2028,7 +1985,7 @@ async fn a_real_hermes_launch_submits_its_initial_input_once_the_prompt_shows() 
             "--agent",
             PROFILE,
             "--cwd",
-            path_str(&cwd),
+            path_str(harness.env.cwd()),
             "--name",
             "hermes-initial-input",
             "--input",
