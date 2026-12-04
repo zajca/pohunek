@@ -156,6 +156,8 @@ def macos_member(kind, scope, test):
         return test.get("set") == "lane" or test.get("lane_too", False)
     if kind == "tier":
         return test.get("set") == "tier"
+    if kind == "linux-only":
+        return test.get("linux_only", False)
     return kind in test.get("buckets", [])
 
 
@@ -1237,6 +1239,7 @@ def expression_kinds():
         partitions.MACOS_SET: ["universe", "all"],
         partitions.LANE_SET: ["lane", "all"],
         partitions.TIER_SET: ["tier", "all"],
+        f"({partitions.MACOS_SET}) and ({partitions.LINUX_ONLY_IGNORED})": ["linux-only", "all"],
     }
     for packages, scope_set in partitions.MACOS_SCOPES.values():
         for name in partitions.MACOS_BUCKETS:
@@ -1781,30 +1784,76 @@ class AuditSparseTests(ScriptScenario):
         self.assertEqual(self.nextest_calls(), [])
 
 
-class IgnoredBucketTests(unittest.TestCase):
-    """`check-ignored-buckets` names each ignored test that is not in exactly one bucket."""
+class IgnoredBucketTests(ScriptScenario):
+    """`check-ignored-buckets` runs on a Linux archive and names each ignored test not in exactly one bucket."""
 
-    probe = ("pohunek-test-support", "workers::tests::park_failure_probe")
+    LINUX_ONLY = "systemd_unit_scenario"
 
-    def problems(self, buckets, allowed=frozenset()):
-        return partitions.unbucketed_ignored({self.probe}, buckets, allowed)
+    def setUp(self):
+        super().setUp()
+        self.archive = self.root / "linux-archive.tar.zst"
+        self.archive.write_bytes(b"cargo nextest archive built on Linux")
+        self.binaries = macos_inventory()
+        self.binaries[0]["tests"][self.LINUX_ONLY] = {
+            "macos": True, "set": "lane", "ignored": True, "buckets": [], "linux_only": True}
+        self.set_macos_inventory(self.binaries)
 
-    def test_a_test_in_exactly_one_bucket_passes(self):
-        self.assertEqual(self.problems({"fixture": {self.probe}, "manual": set()}), [])
+    def check(self):
+        return self.run_script("check-ignored-buckets", "--archive-file", str(self.archive))
 
-    def test_a_test_in_no_bucket_is_named_with_its_package_and_the_buckets(self):
-        (problem,) = self.problems({"fixture": set(), "manual": set()})
-        self.assertIn("workers::tests::park_failure_probe (pohunek-test-support)", problem)
-        self.assertIn("fixture, manual", problem)
+    def test_every_ignored_test_in_one_bucket_or_linux_only_passes(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "Ignored tests OK: 7 ignored tests of the macOS packages, each in exactly one bucket",
+            result.stdout,
+        )
 
-    def test_a_test_in_two_buckets_is_named_with_both(self):
-        (problem,) = self.problems({"fixture": {self.probe}, "manual": {self.probe}})
-        self.assertIn("(pohunek-test-support) matches 2 buckets (fixture, manual)", problem)
+    def test_the_archive_is_listed_for_the_ignored_set_each_bucket_and_the_linux_only_set(self):
+        self.assertEqual(self.check().returncode, 0)
+        argvs = [call["argv"] for call in self.nextest_calls()]
+        self.assertEqual(len(argvs), 1 + len(partitions.MACOS_BUCKETS) + 1)
+        self.assertEqual(
+            {argv[argv.index("--run-ignored") + 1] for argv in argvs}, {"only"})
+        self.assertEqual(argvs[0][argvs[0].index("-E") + 1], partitions.MACOS_SET)
+        self.assertEqual(
+            argvs[-1][argvs[-1].index("-E") + 1],
+            f"({partitions.MACOS_SET}) and ({partitions.LINUX_ONLY_IGNORED})",
+        )
 
-    def test_a_linux_only_test_needs_no_bucket_and_may_not_have_one(self):
-        self.assertEqual(self.problems({"fixture": set()}, {self.probe}), [])
-        (problem,) = self.problems({"fixture": {self.probe}}, {self.probe})
-        self.assertIn("also matches bucket fixture", problem)
+    def test_an_ignored_test_in_no_bucket_is_named_with_its_package_and_the_buckets(self):
+        self.binaries[0]["tests"]["new_real_probe"] = {
+            "macos": True, "set": "lane", "ignored": True, "buckets": []}
+        self.set_macos_inventory(self.binaries)
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("new_real_probe (pohunek-platform)", result.stderr)
+        self.assertIn("matches no MACOS_BUCKETS bucket", result.stderr)
+        self.assertIn("root, fixture, manual, owned-elsewhere", result.stderr)
+        self.assertNotIn("Ignored tests OK", result.stdout)
+
+    def test_an_ignored_test_in_two_buckets_is_named_with_both(self):
+        fixture_test(self.binaries, "pohunek-platform",
+                "filesystem::tests::apfs_foreign_owned_private_directory_is_rejected"
+                )["buckets"] = ["root", "fixture"]
+        self.set_macos_inventory(self.binaries)
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("(pohunek-platform) matches 2 buckets (root, fixture)", result.stderr)
+
+    def test_a_linux_only_test_that_a_bucket_also_selects_fails(self):
+        self.binaries[0]["tests"][self.LINUX_ONLY]["buckets"] = ["fixture"]
+        self.set_macos_inventory(self.binaries)
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{self.LINUX_ONLY} (pohunek-platform) is selected by LINUX_ONLY_IGNORED", result.stderr)
+        self.assertIn("also matches bucket fixture", result.stderr)
+
+    def test_the_check_needs_an_archive(self):
+        result = self.run_script("check-ignored-buckets")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("check-ignored-buckets needs --archive-file", result.stderr)
+        self.assertEqual(self.nextest_calls(), [])
 
 
 class LeakedWorkerTests(unittest.TestCase):

@@ -106,7 +106,7 @@ MACOS_BUCKETS = {
             "(binary(=launchd) and test(/(^|::)fixture_entry$/))",
             "(binary(=process_lineage) and test(/(^|::)(hold|orphan)$/))",
             "(binary(=process_placement) and test(=image))",
-            "(package(=pohunek-test-support) and test(/(^|::)(umask_probe_test_env|umask_probe_tempdir|hold|write_probe|arm_home_scenario|park_failure_probe)$/))",
+            "(package(=pohunek-test-support) and test(/(^|::)(umask_probe_test_env|umask_probe_tempdir|hold|write_probe|arm_home_scenario|park_failure_probe|owner_child_scenario)$/))",
             "(package(=pohunek-session-worker) and test(/(^|::)(environment_listing_child|hold)$/))",
             "(package(=pohunek-cli) and binary(=session_owner_death) and test(=scenario_child_serving_workers))",
             "(package(=pohunek-daemon) and binary(=session_owner_death) and test(=scenario_child_serving_daemon))",
@@ -144,16 +144,53 @@ MACOS_BUCKETS = {
 # drive the systemd user manager, setup and upgrade against it, or Linux
 # process fixtures) and so belong to no bucket. `check-ignored-buckets` lists
 # them from a Linux archive; a test selected here may not match any bucket.
+#
+# Whole binaries appear only where the file is `cfg(target_os = "linux")`. A
+# binary that also builds on macOS is selected by the exact tests (or test
+# modules, whose every ignored test is `cfg(target_os = "linux")` or
+# `cfg_attr(target_os = "linux", ignore)`) that are Linux-only, so a new ignored
+# test beside them still needs a bucket.
+SUPERVISED_LIFECYCLE_LINUX_IGNORED = (
+    "a_bystander_beside_the_worker_in_its_sessions_slice_keeps_the_removal_unconfirmed",
+    "a_bystander_in_a_user_scope_does_not_block_the_removal",
+    "a_bystander_in_another_sessions_worker_unit_does_not_block_the_removal",
+    "a_bystander_outside_the_journaled_user_manager_does_not_block_the_removal",
+    "a_control_group_outside_any_user_manager_proves_nothing",
+    "a_control_group_over_the_length_bound_proves_nothing",
+    "a_control_group_recorded_in_another_boot_proves_nothing",
+    "a_control_group_with_a_dot_segment_proves_nothing",
+    "a_control_group_with_a_parent_segment_proves_nothing",
+    "a_control_group_with_an_empty_segment_proves_nothing",
+    "a_hook_descendant_writing_stderr_survives_an_unsupervised_daemon_restart",
+    "a_launch_under_a_configured_session_tmp_root_gets_its_tmpdir_below_it",
+    "a_missing_configured_session_tmp_root_fails_the_launch_and_the_daemon_keeps_serving",
+    "a_non_dumpable_descendant_in_the_worker_unit_does_not_survive_retirement",
+    "a_relative_control_group_proves_nothing",
+    "crashed_worker_is_lost_swept_and_never_restarted",
+    "foreign_malformed_stale_and_incompatible_inputs_fail_closed",
+    "late_worker_is_retired_and_every_path_converges_to_one_generation",
+    "managed_cli_lists_sessions_and_rejects_self_attach_across_daemon_restart",
+    "mismatched_evidence_fails_closed_and_a_reused_pid_counts_as_ended",
+    "privileged_a_bystander_in_a_system_scope_does_not_block_a_lost_runtime_removal",
+    "privileged_a_journal_without_the_control_group_keeps_the_removal_unconfirmed",
+    "repeated_start_stop_recover_cycles_leave_no_orphans",
+    "service_config_waits_bound_the_daemon_turn_wait",
+    "stale_refused_socket_without_job_recovers_but_silent_job_stays_conflict",
+    "the_daemon_starts_on_a_newer_minor_file_and_warns_per_key",
+    "the_first_inspect_after_a_restart_finds_every_kept_session",
+    "the_worker_journals_its_unit_control_group",
+    "two_workers_survive_graceful_restart_and_sigkill",
+    "unavailable_manager_kills_nothing_until_it_answers_again",
+)
 LINUX_ONLY_IGNORED = " or ".join((
     "binary_id(=pohunek-platform::systemd)",
-    "(binary_id(=pohunek-daemon::supervised_lifecycle) and not test(/(^|::)hold$/))",
+    f"(binary_id(=pohunek-daemon::supervised_lifecycle) and test(/^({'|'.join(SUPERVISED_LIFECYCLE_LINUX_IGNORED)})$/))",
     "binary_id(=pohunek-daemon::systemd_durable_worker)",
-    "(binary_id(=pohunek-daemon::forced_close_stop) and not test(/(^|::)hold$/))",
-    "(binary_id(=pohunek-daemon::package_methods) and not test(/(^|::)hold$/))",
+    "binary_id(=pohunek-daemon::forced_close_stop)",
+    "(binary_id(=pohunek-daemon::package_methods) and test(=placement_listener_image))",
     "binary_id(=pohunek-cli::release_upgrade)",
     "(binary_id(=pohunek-cli::all) and test(/^(service_systemd|service_upgrade|setup_host|setup_host_native)::/))",
     "(package(=pohunek-session-worker) and test(/(^|::)held_root_(child|tracer)$/))",
-    "binary(=reaper_root_isolation)",
 ))
 # Tests another macOS job runs in the same workflow run, by job, as the exact
 # selection that job passes to nextest. `run-macos` and `run-macos-tier` leave
@@ -1005,7 +1042,8 @@ def unbucketed_ignored(ignored, buckets, allowed):
         elif not names:
             problems.append(
                 f"{name} ({package}) is an ignored test that matches no MACOS_BUCKETS "
-                f"bucket: add it to the bucket it belongs in ({', '.join(MACOS_BUCKETS)})"
+                f"bucket: add it to the bucket it belongs in ({', '.join(MACOS_BUCKETS)}) "
+                "or, if it exists only on Linux, to LINUX_ONLY_IGNORED"
             )
         elif len(names) > 1:
             problems.append(
