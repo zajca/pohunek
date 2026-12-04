@@ -212,7 +212,9 @@ on the issue already covering the work.
 
 Automated follow-up issues: when work produces a verified out-of-scope
 finding (a real gap discovered and evidenced outside the current DoD), file a
-follow-up issue for it automatically (dedup first). Never move an unmet
+follow-up issue for it automatically (dedup first;
+[the LOW and flaky triage](../../../docs/triage-low-and-flaky.md) shows how a
+LOW or flaky finding joins the open issue for its theme). Never move an unmet
 original DoD item into a follow-up to claim the current issue done — the
 issue stays open at `In Progress` until its own DoD is met.
 
