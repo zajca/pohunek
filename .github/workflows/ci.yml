@@ -2145,6 +2145,13 @@ jobs:
           fi
           python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" check --parts "$HEAVY_PARTS" "${selection[@]}"
 
+      # An ignored test of the macOS packages must be in exactly one
+      # MACOS_BUCKETS bucket (or be Linux-only), so a new one fails here and
+      # not on the macOS job.
+      - name: Prove every ignored macOS-package test is bucketed
+        if: matrix.part == 1
+        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" check-ignored-buckets
+
       # The tests run from a tree holding only the files whose change selects
       # them, so a read of any other path fails instead of passing with the
       # test skipped. A run without sparse.txt keeps the full tree.

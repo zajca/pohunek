@@ -140,6 +140,21 @@ MACOS_BUCKETS = {
         "and not test(/^claude_package::capture_the_real_claude_/)",
     ),
 }
+# Ignored tests of the macOS packages that exist only in the Linux build (they
+# drive the systemd user manager, setup and upgrade against it, or Linux
+# process fixtures) and so belong to no bucket. `check-ignored-buckets` lists
+# them from a Linux archive; a test selected here may not match any bucket.
+LINUX_ONLY_IGNORED = " or ".join((
+    "binary_id(=pohunek-platform::systemd)",
+    "(binary_id(=pohunek-daemon::supervised_lifecycle) and not test(/(^|::)hold$/))",
+    "binary_id(=pohunek-daemon::systemd_durable_worker)",
+    "(binary_id(=pohunek-daemon::forced_close_stop) and not test(/(^|::)hold$/))",
+    "(binary_id(=pohunek-daemon::package_methods) and not test(/(^|::)hold$/))",
+    "binary_id(=pohunek-cli::release_upgrade)",
+    "(binary_id(=pohunek-cli::all) and test(/^(service_systemd|service_upgrade|setup_host|setup_host_native)::/))",
+    "(package(=pohunek-session-worker) and test(/(^|::)held_root_(child|tracer)$/))",
+    "binary(=reaper_root_isolation)",
+))
 # Tests another macOS job runs in the same workflow run, by job, as the exact
 # selection that job passes to nextest. `run-macos` and `run-macos-tier` leave
 # them out with `--skip-owned-by`, so no test runs twice on macOS in one run.
@@ -724,8 +739,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=("run", "check", "filter", "plan", "check-macos", "audit-sparse",
-                 *MACOS_RUN_SETS),
+        choices=("run", "check", "filter", "plan", "check-macos", "check-ignored-buckets",
+                 "audit-sparse", *MACOS_RUN_SETS),
     )
     parser.add_argument("shard", nargs="?", choices=SHARDS)
     parser.add_argument(
@@ -823,6 +838,13 @@ def main():
             audit_sparse(archive, args.selector.resolve(), args.report_dir.resolve())
         except (ValueError, subprocess.CalledProcessError) as error:
             sys.exit(f"test-partitions audit-sparse: {error}")
+        return
+    if args.action == "check-ignored-buckets":
+        if archive is None:
+            parser.error("check-ignored-buckets needs --archive-file")
+        if args.shard is not None or args.scope is not None:
+            parser.error("check-ignored-buckets takes no shard and no scope")
+        check_ignored_buckets(archive)
         return
     if args.action == "check-macos" or args.action in MACOS_RUN_SETS:
         if archive is None:
@@ -956,6 +978,61 @@ def check_macos(archive, scope):
         f"macOS coverage OK: {len(universe)} tests selected exactly once "
         "(including ignored tests)"
     )
+
+
+def unbucketed_ignored(ignored, buckets, allowed):
+    """The error lines for each ignored test not in exactly one bucket.
+
+    `ignored` holds the (binary id, name) of every ignored test of the macOS
+    packages, `buckets` maps a bucket name to its tests, and `allowed` holds
+    the tests that no bucket may claim.
+    """
+    owners = collections.defaultdict(list)
+    for name, tests in buckets.items():
+        for test in tests:
+            owners[test].append(name)
+    problems = []
+    for test in sorted(ignored):
+        binary, name = test
+        package = binary.split("::")[0]
+        names = owners.get(test, [])
+        if test in allowed:
+            if names:
+                problems.append(
+                    f"{name} ({package}) is selected by LINUX_ONLY_IGNORED but also matches "
+                    f"bucket {', '.join(names)}: narrow LINUX_ONLY_IGNORED to leave it out"
+                )
+        elif not names:
+            problems.append(
+                f"{name} ({package}) is an ignored test that matches no MACOS_BUCKETS "
+                f"bucket: add it to the bucket it belongs in ({', '.join(MACOS_BUCKETS)})"
+            )
+        elif len(names) > 1:
+            problems.append(
+                f"{name} ({package}) matches {len(names)} buckets ({', '.join(names)}): "
+                "narrow the bucket expressions so exactly one of them selects it"
+            )
+    return problems
+
+
+def check_ignored_buckets(archive):
+    """List the ignored tests of the macOS packages; exit 1 unless each is in exactly one bucket.
+
+    Runs on a Linux archive, so a new ignored test fails the pull request that
+    adds it, not the macOS job that has to run it.
+    """
+    ignored = inventory(MACOS_SET, archive, "only")
+    buckets = {
+        name: inventory(bucket_expression(MACOS_SET, name), archive, "only")
+        for name in MACOS_BUCKETS
+    }
+    allowed = inventory(f"({MACOS_SET}) and ({LINUX_ONLY_IGNORED})", archive, "only")
+    problems = unbucketed_ignored(ignored, buckets, allowed)
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Ignored tests OK: {len(ignored)} ignored tests of the macOS packages, each in exactly one bucket")
 
 
 def macos_run_expression(action, skip_owned_by=None):

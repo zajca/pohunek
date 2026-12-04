@@ -1781,6 +1781,32 @@ class AuditSparseTests(ScriptScenario):
         self.assertEqual(self.nextest_calls(), [])
 
 
+class IgnoredBucketTests(unittest.TestCase):
+    """`check-ignored-buckets` names each ignored test that is not in exactly one bucket."""
+
+    probe = ("pohunek-test-support", "workers::tests::park_failure_probe")
+
+    def problems(self, buckets, allowed=frozenset()):
+        return partitions.unbucketed_ignored({self.probe}, buckets, allowed)
+
+    def test_a_test_in_exactly_one_bucket_passes(self):
+        self.assertEqual(self.problems({"fixture": {self.probe}, "manual": set()}), [])
+
+    def test_a_test_in_no_bucket_is_named_with_its_package_and_the_buckets(self):
+        (problem,) = self.problems({"fixture": set(), "manual": set()})
+        self.assertIn("workers::tests::park_failure_probe (pohunek-test-support)", problem)
+        self.assertIn("fixture, manual", problem)
+
+    def test_a_test_in_two_buckets_is_named_with_both(self):
+        (problem,) = self.problems({"fixture": {self.probe}, "manual": {self.probe}})
+        self.assertIn("(pohunek-test-support) matches 2 buckets (fixture, manual)", problem)
+
+    def test_a_linux_only_test_needs_no_bucket_and_may_not_have_one(self):
+        self.assertEqual(self.problems({"fixture": set()}, {self.probe}), [])
+        (problem,) = self.problems({"fixture": {self.probe}}, {self.probe})
+        self.assertIn("also matches bucket fixture", problem)
+
+
 class LeakedWorkerTests(unittest.TestCase):
     def test_the_workload_is_the_descendants_and_the_sessions_they_lead(self):
         def proc(pid, parent, session):
