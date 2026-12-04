@@ -76,12 +76,13 @@ use crate::service::{self, Context, VERSION};
 use crate::target::LOCAL_HOST;
 
 /// Response budget of every daemon call of a host setup, check or assistant
-/// selection.
+/// selection, including the hook installs and the final health check.
 ///
-/// A setup installs a service and then drives a daemon that may still be
-/// starting under its supervisor while the package catalog is served, so on a
-/// loaded runner one response can outlast the client's default 5 s budget
-/// (#2595). The wait stays a bounded per-request ceiling for this flow only.
+/// A setup installs a service and then drives a daemon whose responses slow
+/// down with host load (a loaded CI runner ran whole suites 3-5 times slower),
+/// so the client's default 5 s budget is too tight for this flow (#2595). A
+/// setup call that connects with the client default instead of this budget is
+/// refused by the `setup_deadline_policy` scenario.
 pub(crate) const SETUP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Name of the signed catalog inside the release's `runtime/` directory.
@@ -1534,13 +1535,12 @@ async fn verdict(
         .collect();
     let hooks_failed = hook_lines(hooks, HOOK_FAILED);
     let hook_gaps = hook_lines(hooks, HOOK_GAP);
-    let health =
-        health::fetch(LOCAL_HOST, paths)
-            .await
-            .map_err(|error| CliError::SetupIncomplete {
-                detail: format!("the daemon does not answer its health check: {error}"),
-                applied: Vec::new(),
-            })?;
+    let health = health::fetch_local_with_request_timeout(paths, SETUP_RESPONSE_TIMEOUT)
+        .await
+        .map_err(|error| CliError::SetupIncomplete {
+            detail: format!("the daemon does not answer its health check: {error}"),
+            applied: Vec::new(),
+        })?;
     let diagnosis = doctor::diagnose(paths).await?;
     let verdict = Verdict {
         packages_missing,

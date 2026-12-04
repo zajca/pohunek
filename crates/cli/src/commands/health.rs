@@ -26,6 +26,21 @@ pub(crate) async fn fetch(
     client.call::<method::DaemonHealth>(()).await
 }
 
+/// Fetch the health of the local daemon with a custom response timeout.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if the daemon is unreachable or returns an error.
+pub(crate) async fn fetch_local_with_request_timeout(
+    paths: &Paths,
+    request_timeout: std::time::Duration,
+) -> Result<protocol::DaemonHealthResult, CliError> {
+    let mut client =
+        Client::connect_with_request_timeout(crate::target::LOCAL_HOST, paths, request_timeout)
+            .await?;
+    client.call::<method::DaemonHealth>(()).await
+}
+
 /// Run `health`/`status` against the daemon for `host`.
 ///
 /// # Errors
