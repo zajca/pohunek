@@ -996,6 +996,75 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
+  # The file-size ratchet (issue #2555) compares every crate with the baseline
+  # at the merge base, so a hand-raised entry fails even though the written
+  # baseline allows it. It runs on every event without the test selection: a
+  # narrowed selection could leave out the file that grew, and there is no
+  # reason to skip it. The checkout is not shallow, because the merge base of
+  # a pull request or a push needs the history of both sides.
+  file-size:
+    name: file-size ratchet (merge base)
+    runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        id: infra-1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The pinned static library of the host target (cached on a hit; issue
+      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      - name: Provide libghostty-vt
+        uses: ./.github/actions/libghostty-vt
+        timeout-minutes: 30
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Its own key: this job builds without the mold RUSTFLAGS.
+          shared-key: file-size
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # A pull request compares with its base commit, a push with the commit
+      # it was pushed from, and every other event with the default base (the
+      # branch it forked from). A new ref reports the null id.
+      - name: Check the ratchet against the merge base
+        shell: bash
+        env:
+          RUSTFLAGS: -D warnings
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSHED_FROM: ${{ github.event.before }}
+          NULL_SHA: 0000000000000000000000000000000000000000
+        run: |
+          set -euo pipefail
+          base=()
+          case "$EVENT" in
+            pull_request) base=(--base "$BASE_SHA") ;;
+            push)
+              if [ -n "$PUSHED_FROM" ] && [ "$PUSHED_FROM" != "$NULL_SHA" ]; then
+                base=(--base "$PUSHED_FROM")
+              fi
+              ;;
+          esac
+          cargo xtask file-size "${base[@]}"
+      - name: Cancel the run (fail fast)
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/cancel-run
+      - name: Note the infrastructure failure (no cancel)
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
+
   # Lints the macOS-only code on a Linux runner in about two minutes cold
   # (issue #365), so a `cfg(target_os = "macos")` compile or lint error fails a
   # pull request here instead of after the 9-13 minute native `platform
@@ -2488,7 +2557,7 @@ jobs:
   # skip the selection does not confirm always fails this job.
   test-selection-verdict:
     name: test selection verdict
-    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, darwin-check, doctests, build-bins, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, hermes-compatibility-macos, reuse]
+    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, file-size, darwin-check, doctests, build-bins, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, hermes-compatibility-macos, reuse]
     if: ${{ always() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     steps:
@@ -2513,6 +2582,16 @@ jobs:
           RESULTS: "selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }} test=${{ needs.test.result }} darwin-check=${{ needs.darwin-check.result }} doctests=${{ needs.doctests.result }} build-bins=${{ needs.build-bins.result }} sdk=${{ needs.sdk.result }} audit=${{ needs.audit.result }} shear=${{ needs.shear.result }}"
         run: |
           echo "::error::gate jobs did not run as the selection requires: $RESULTS"
+          exit 1
+      # The ratchet runs on every event and is never a reuse consumer, so a
+      # skip is never expected: a cancelled or failed run leaves it unproven.
+      - name: Fail the file-size ratchet that did not pass
+        if: ${{ needs.file-size.result != 'success' }}
+        shell: bash
+        env:
+          RESULTS: "file-size=${{ needs.file-size.result }}"
+        run: |
+          echo "::error::the file-size ratchet did not pass a run that requires it: $RESULTS"
           exit 1
       - name: Fail a macOS lane that failed or was skipped without a reuse skip or a reason
         if: ${{ needs.platform-contracts.result == 'failure' || needs.platform-contracts.result == 'cancelled' || (needs.platform-contracts.result == 'skipped' && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'platform-contracts') && !(github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.macos != 'true' || !contains(github.event.pull_request.labels.*.name, 'macos-gate') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.lane == 'false')))) }}

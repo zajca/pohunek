@@ -2216,7 +2216,7 @@ class FailFastTests(unittest.TestCase):
     def test_every_cancelling_job_ends_with_the_step_the_notice_and_exact_conditions(self):
         jobs = workflow_jobs()
         cancelling = self.cancelling_set()
-        self.assertEqual(len(cancelling - self.OUTSIDE), 16)
+        self.assertEqual(len(cancelling - self.OUTSIDE), 17)
         self.assertEqual(cancelling - self.OUTSIDE - set(job_needs(jobs["test-selection-verdict"])), set())
         for name in sorted(cancelling):
             with self.subTest(job=name):
