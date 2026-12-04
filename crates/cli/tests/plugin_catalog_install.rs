@@ -25,6 +25,7 @@ use package::{
 };
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::fs::{write_executable, write_file};
+use pohunek_test_support::spawned_daemon::use_test_host_view_tokio;
 use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::{bin_exe, worker_binary};
 use protocol::{PackageId, PackageVersion, RuntimeId};
@@ -137,6 +138,13 @@ pub(crate) enum Anchor {
     Acl { bytes: Vec<u8>, entry: &'static str },
 }
 
+/// File below the environment root that receives the daemon's stderr.
+const DAEMON_LOG_NAME: &str = "daemon.log";
+
+/// Log line a `test-util` daemon writes when it observes the host through the
+/// test-host process view.
+const TEST_HOST_VIEW_LOG_LINE: &str = "observing the host through the test-host process view";
+
 /// A clean installation: a real daemon in a hermetic environment, with the
 /// `pohunek` CLI pointed at it.
 pub(crate) struct Install {
@@ -224,6 +232,8 @@ impl Install {
             fs::set_permissions(&channel_path, fs::Permissions::from_mode(channel.mode))
                 .expect("channel mode");
         }
+        let log =
+            fs::File::create(env.root().join(DAEMON_LOG_NAME)).expect("create the daemon log");
         let mut command = env.tokio_command(&daemon);
         command
             .env("SHELL", "/bin/sh")
@@ -231,8 +241,11 @@ impl Install {
             .env("POHUNEK_WORKER_BIN", worker_binary())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(log))
             .kill_on_drop(true);
+        // A session removal on this daemon is decided by this install's own
+        // fixture, not by a non-dumpable process another test left behind (#2592).
+        use_test_host_view_tokio(&mut command);
         let mut child = command.spawn().expect("spawn the daemon");
         let socket = env.runtime_dir().join("pohunek/daemon.sock");
         let connected = wait_until("the daemon control socket accepts connections", || async {
@@ -242,6 +255,11 @@ impl Install {
             _stream = connected => {}
             status = child.wait() => panic!("daemon exited before readiness: {status:?}"),
         }
+        let log = fs::read_to_string(env.root().join(DAEMON_LOG_NAME)).unwrap_or_default();
+        assert!(
+            log.contains(TEST_HOST_VIEW_LOG_LINE),
+            "the daemon selected the test-host view:\n{log}"
+        );
         Self {
             env,
             _daemon: child,

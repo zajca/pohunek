@@ -26,6 +26,7 @@ use nix::sys::wait::WaitStatus;
 use nix::unistd::Pid;
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::fs::write_executable;
+use pohunek_test_support::spawned_daemon::use_test_host_view;
 use pohunek_test_support::wait::{poll_until, HANG_GUARD};
 use pohunek_test_support::workers::WorkerGuard;
 use pohunek_test_support::{bin_exe, worker_binary};
@@ -52,6 +53,10 @@ const HOOKS_DIR: &str = "hooks";
 
 /// Longest the daemon may take to exit after SIGTERM before the test fails.
 const DAEMON_EXIT_TIMEOUT: Duration = HANG_GUARD;
+
+/// Log line a `test-util` daemon writes when it observes the host through the
+/// test-host process view.
+const TEST_HOST_VIEW_LOG_LINE: &str = "observing the host through the test-host process view";
 
 /// Number of trailing daemon output bytes printed when a run fails.
 const LOG_TAIL_BYTES: usize = 4096;
@@ -184,6 +189,9 @@ impl Host {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);
+        // A session removal on this daemon is decided by this host's own
+        // fixture, not by a non-dumpable process another test left behind (#2592).
+        use_test_host_view(&mut command);
         let child = command.spawn().expect("spawn pohunekd");
         let daemon_pid = child.id();
         let mut host = Self {
@@ -207,6 +215,11 @@ impl Host {
             }
             UnixStream::connect(&socket).ok().map(drop)
         });
+        let log = fs::read_to_string(host.env.root().join("daemon.out")).unwrap_or_default();
+        assert!(
+            log.contains(TEST_HOST_VIEW_LOG_LINE),
+            "the daemon selected the test-host view:\n{log}"
+        );
         fs::create_dir_all(&claude_home).expect("create the Claude config home");
         let installed = host.ok_with_env(
             &[

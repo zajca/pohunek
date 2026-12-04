@@ -22,6 +22,7 @@ use std::time::Duration;
 use pohunek_client::ClientError;
 use pohunek_platform::process::{Error as ProcessError, HostInspector, ProcessInspector as _};
 use pohunek_test_support::env::TestEnv;
+use pohunek_test_support::host_lock::{HostLock, UNREADABLE_HOLDERS};
 use pohunek_test_support::spawned_daemon::use_test_host_view_tokio;
 use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::{bin_exe, worker_binary};
@@ -225,6 +226,12 @@ async fn stop_daemon(mut daemon: tokio::process::Child) -> String {
 /// holder neither refuses it nor gets signalled.
 #[tokio::test]
 async fn a_spawned_daemon_removal_ignores_another_tests_unreadable_holder() {
+    // The holder is a long-lived non-dumpable process: it must not overlap a
+    // test of the group, whose sweep would count it.
+    let _host_lock = HostLock::acquire(
+        UNREADABLE_HOLDERS,
+        "a_spawned_daemon_removal_ignores_another_tests_unreadable_holder",
+    );
     let holder_env = TestEnv::new().expect("create the holder's environment");
     let daemon_env = TestEnv::new().expect("create the daemon's environment");
     let layout = Layout::new(&daemon_env);
@@ -261,6 +268,10 @@ async fn a_spawned_daemon_removal_ignores_another_tests_unreadable_holder() {
 /// names the unreadable holder, which is the production behaviour.
 #[tokio::test]
 async fn an_unscoped_spawned_daemon_removal_refuses_beside_another_tests_holder() {
+    let _host_lock = HostLock::acquire(
+        UNREADABLE_HOLDERS,
+        "an_unscoped_spawned_daemon_removal_refuses_beside_another_tests_holder",
+    );
     let holder_env = TestEnv::new().expect("create the holder's environment");
     let daemon_env = TestEnv::new().expect("create the daemon's environment");
     let layout = Layout::new(&daemon_env);
