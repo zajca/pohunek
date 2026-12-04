@@ -14,9 +14,10 @@ catalog = ["dep:pohunek-package", "dep:ed25519-dalek", "dep:getrandom"]
 
 [dependencies]
 tempfile.workspace = true
-# `workers` signals leaked worker processes through pidfds (`process`).
+# `workers` signals leaked worker processes through pidfds (`process`) and
+# parks its stand-in worker on a pipe that dies with the test (`pipe`).
 # `host_lock` takes a `flock` on a file (`fs`).
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "pipe", "process"] }
 # `owner` reads the same-user process table through the platform inspector when
 # it sweeps a test root whose owner died.
 pohunek-platform.workspace = true

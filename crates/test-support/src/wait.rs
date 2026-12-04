@@ -16,6 +16,7 @@
 //! - [`wait_until`] is the same poll for async tests.
 //! - [`guard`] bounds an arbitrary future, such as a channel receive or a
 //!   `Notify::notified` wait, that is already its own readiness signal.
+//! - [`wait_for_child`] bounds the wait for a child process to exit.
 //!
 //! Under `tokio::time::pause` the ceiling, the poll interval and the elapsed
 //! time the async helpers measure are virtual: they then fail as soon as the
@@ -39,6 +40,8 @@
 // Rust guideline compliant 2026-10-01
 
 use std::future::Future;
+use std::io;
+use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// Ceiling on any single readiness wait: a hang guard, never a timing assertion.
@@ -200,6 +203,53 @@ async fn guard_within<F: Future>(ceiling: Duration, what: &str, future: F) -> F:
     match outcome {
         Ok(output) if elapsed < ceiling => output,
         _ => panic!("hang guard of {ceiling:?} elapsed after {elapsed:?} waiting for {what}"),
+    }
+}
+
+/// Waits for `child` to exit and returns its exit status, bounded by
+/// [`HANG_GUARD`].
+///
+/// The bounded stand-in for [`std::process::Child::wait`], which is an
+/// unbounded block: a child that never exits, such as a worker a teardown
+/// failed to end or a scenario child that ignored the signal, would hang the
+/// test until the nextest `terminate-after` names the harness instead of the
+/// row. Polls [`std::process::Child::try_wait`] on [`POLL_INTERVAL`].
+///
+/// # Errors
+///
+/// Returns the I/O error of [`std::process::Child::try_wait`].
+///
+/// # Panics
+///
+/// Panics, naming `what`, the child PID and the elapsed time, when
+/// [`HANG_GUARD`] has elapsed before the child exits. A status that arrives
+/// only after the ceiling is discarded, like a probe result of [`poll_until`].
+///
+/// # Examples
+///
+/// ```
+/// # use std::process::Command;
+/// let mut child = Command::new("true").spawn().expect("spawn a child");
+/// let status = pohunek_test_support::wait::wait_for_child("a quick child", &mut child)
+///     .expect("run the child");
+/// assert!(status.success());
+/// ```
+#[track_caller]
+pub fn wait_for_child(what: &str, child: &mut Child) -> io::Result<ExitStatus> {
+    let start = Instant::now();
+    loop {
+        let status = child.try_wait()?;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < HANG_GUARD,
+            "hang guard of {HANG_GUARD:?} elapsed after {elapsed:?} waiting for {what} \
+             (child process {})",
+            child.id()
+        );
+        if let Some(status) = status {
+            return Ok(status);
+        }
+        std::thread::sleep(POLL_INTERVAL.min(HANG_GUARD.saturating_sub(elapsed)));
     }
 }
 

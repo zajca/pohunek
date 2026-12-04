@@ -33,7 +33,7 @@ use pohunek_client::Client;
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::owner;
 use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
-use pohunek_test_support::wait::{poll_until, HANG_GUARD};
+use pohunek_test_support::wait::{poll_until, wait_for_child, HANG_GUARD};
 use pohunek_test_support::workers;
 use protocol::{method, SessionNewParams, SessionSecretEnv};
 
@@ -319,7 +319,8 @@ fn assert_root_reaped(root: &Path, processes: &[(String, u32, String)]) {
 fn end_and_assert_reaped(end: impl FnOnce(&mut Child), extra: &[&str]) -> ExitStatus {
     let (mut child, report) = spawn_scenario_child(extra);
     end(&mut child);
-    let status = child.wait().expect("wait for the scenario child");
+    let status = wait_for_child("the scenario child to exit", &mut child)
+        .expect("wait for the scenario child");
     assert_root_reaped(&report.root, &report.processes);
     // The killed child never dropped the outside tempdir; remove it here.
     if let Some(outside) = &report.outside {
