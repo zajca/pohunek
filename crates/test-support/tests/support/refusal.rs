@@ -7,7 +7,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
-use pohunek_test_support::owner::REAPER_HOME_ENV;
+use pohunek_test_support::owner::{REAPER_HOME_ENV, REAPER_SCOPE_ENV};
 use pohunek_test_support::wait::poll_until;
 use pohunek_test_support::{reaper_binary, tempdir, workers};
 use rustix::fs::{flock, FlockOperation};
@@ -104,9 +104,16 @@ pub(crate) fn create_lock(path: &Path) -> File {
 /// Holds `lock_path`, runs the real helper on a link to it, releases the lock,
 /// and returns the helper's exit status.
 ///
-/// `home` is passed through [`REAPER_HOME_ENV`], the only variable the helper
-/// receives: it runs with an otherwise empty environment.
-pub(crate) fn reaped_status(lock_path: &Path, home: Option<&Path>) -> ExitStatus {
+/// `home` is passed through [`REAPER_HOME_ENV`] and `scope` through
+/// [`REAPER_SCOPE_ENV`]; the helper runs with an otherwise empty environment,
+/// so those are the only variables it receives. A `scope` restricts the sweep
+/// to the processes the test started, so a regression that lets the sweep run
+/// cannot signal an unrelated process under the shared temporary directory.
+pub(crate) fn reaped_status(
+    lock_path: &Path,
+    home: Option<&Path>,
+    scope: Option<&Path>,
+) -> ExitStatus {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -127,6 +134,9 @@ pub(crate) fn reaped_status(lock_path: &Path, home: Option<&Path>) -> ExitStatus
         .stderr(Stdio::null());
     if let Some(home) = home {
         command.env(REAPER_HOME_ENV, home);
+    }
+    if let Some(scope) = scope {
+        command.env(REAPER_SCOPE_ENV, scope);
     }
     let mut reaper = command.spawn().expect("spawn the reaper helper");
     // Releasing the owner lock is the readiness signal the helper waits on.

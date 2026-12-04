@@ -48,10 +48,6 @@ impl Sleeper {
     }
 
     /// Waits until the sweep ended the process and reaps it.
-    #[allow(
-        dead_code,
-        reason = "the refusal test binaries share this helper but only the isolation test waits for a sweep"
-    )]
     pub(crate) fn wait_until_gone(&mut self, context: &str) {
         poll_until(context, || {
             self.child.try_wait().expect("poll the sleeper").map(|_| ())

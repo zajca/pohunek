@@ -7,7 +7,11 @@
 //! the helper resolves its link argument back to the root and refuses it. A
 //! sleeper under the root, a sleeper under a nested directory, and a shell with
 //! a sleep child all keep their start identities, so the refusal happened
-//! before anything was removed.
+//! before anything was removed. Every scenario hands the helper its own process
+//! directory as `POHUNEK_REAPER_SCOPE`, so a sweep that runs when the refusal
+//! should have fired can only signal the processes this test started. One more
+//! scenario proves that scope directly: a foreign process outside the scope
+//! keeps its start identity while the scoped process is swept.
 
 #![cfg(unix)]
 
@@ -20,7 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use pohunek_test_support::owner::OWNER_LOCK_FILE;
+use pohunek_test_support::owner::{try_scoped_identities, OWNER_LOCK_FILE};
 use pohunek_test_support::tempdir;
 use pohunek_test_support::wait::poll_until;
 
@@ -51,7 +55,7 @@ fn assert_refused_before_removal(
     fs::write(&sentinel, b"untouched").expect("write the refusal sentinel");
     let (mut direct, mut nested, mut tree) = spawn_scoped_processes(process_dir);
 
-    let status = reaped_status(lock_path, home);
+    let status = reaped_status(lock_path, home, Some(process_dir));
 
     assert_eq!(
         status.code(),
@@ -76,6 +80,61 @@ fn the_reaper_refuses_the_armed_home_before_it_removes_anything() {
     let _lock = create_lock(&lock_path);
 
     assert_refused_before_removal(&lock_path, &root, Some(&root), "armed home root");
+}
+
+/// A root that is an ancestor of the armed home must be refused too: sweeping
+/// it would take the home's processes down with everything else under it.
+#[test]
+fn the_reaper_refuses_an_enclosing_home_root_before_it_removes_anything() {
+    let root = tempdir().expect("enclosing sweep root");
+    let root = fs::canonicalize(root.path()).expect("canonical enclosing root");
+    let home = root.join("home");
+    fs::create_dir(&home).expect("create the home below the root");
+    let lock_path = root.join(OWNER_LOCK_FILE);
+    let _lock = create_lock(&lock_path);
+
+    assert_refused_before_removal(&lock_path, &root, Some(&home), "enclosing home root");
+}
+
+/// `/var` encloses the refused `/var/tmp`, so it must be refused as well. The
+/// check reads no process table and signals nothing, so it is safe to run on
+/// the shared host root.
+#[test]
+fn an_enclosing_var_root_is_refused() {
+    let error = try_scoped_identities(Path::new("/var"))
+        .expect_err("a root that encloses /var/tmp must be refused");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput,
+        "the refusal names the implausible root: {error}"
+    );
+}
+
+/// A sweep signals only the processes under its scope: the scoped process ends,
+/// a process outside the scope keeps its start identity. This is what lets the
+/// `/tmp` and `/var/tmp` refusal scenarios run the real helper without risking
+/// an unrelated process under the host's temporary directory.
+#[test]
+fn the_reaper_signals_only_processes_under_its_scope() {
+    let root = tempdir().expect("private sweep root");
+    let root = fs::canonicalize(root.path()).expect("canonical sweep root");
+    let scoped = root.join("scoped");
+    fs::create_dir(&scoped).expect("create the scoped directory");
+    let lock_path = root.join(OWNER_LOCK_FILE);
+    let _lock = create_lock(&lock_path);
+
+    let mut inside = Sleeper::spawn(&scoped);
+    let mut outside = Sleeper::spawn(&root);
+
+    // No home to refuse and a root that is not refused, so the helper sweeps.
+    let status = reaped_status(&lock_path, None, Some(&scoped));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the helper must sweep the private root: {status:?}"
+    );
+    inside.wait_until_gone("the scoped sleeper to end");
+    outside.assert_alive("a process outside the scope");
 }
 
 #[test]
