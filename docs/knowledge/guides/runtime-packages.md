@@ -130,6 +130,7 @@ The features this core implements:
 | `integration-pi-launch-hook-v1` | 0.46.0 | `integration.handler = "pi-launch-hook-v1"` |
 | `placement-owned-helper-v1` | 0.46.0 | `[placement] owned_helpers` |
 | `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
+| `version-probe-prerelease-v1` | 0.46.0 | `version_probe.parser = "semver-prerelease-line-v1"` |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -1325,8 +1326,23 @@ profile over it is unavailable. Pick the parser by what
 The template is literal text, not a regular expression, and an invalid or
 over-broad one (no literal next to `{version}`, an unknown placeholder, a
 repeated `{version}`) fails package validation. A pre-release banner such as
-`codex-cli 0.161.0-rc.1` never matches, so the runtime reports unsupported.
-Verify the real banner of the runtime before declaring the template.
+`codex-cli 0.161.0-rc.1` never matches `semver-line-v1`, so the runtime
+reports unsupported; declare `semver-prerelease-line-v1` for a runtime that
+reports one (below). Verify the real banner of the runtime before declaring
+the template.
+
+A banner that prints a semver pre-release, such as the build channel the
+ChatGPT desktop app bundles (`codex-cli 0.171.0-alpha.13.2`), declares
+`parser = "semver-prerelease-line-v1"` with a `line` template and
+`requires = ["version-probe-prerelease-v1"]`. It orders the release token by
+ordinary semver precedence: a pre-release sorts before the release it leads
+to, so `0.164.0-alpha.1` is below `min = "0.164.0"` while
+`0.171.0-alpha.13.2` lies inside `[0.164.0, 1.0.0)`. `min` and `below` stay
+releases: the whole pre-release line of `below` is unsupported, so
+`1.0.0-alpha.1` is refused because `1.0.0` is. A pre-release refused only
+because it precedes `min` is reported as such
+(`reports version 0.164.0-alpha.1, a pre-release of 0.164.0 that sorts below
+its runtime's supported minimum 0.164.0`), not as a broken program.
 
 A release printed as `MAJOR.MINOR.PATCH-R<n>[.<m>]` (`1.4.13-R2`) is a numeric
 revision, not a pre-release. Declare `parser = "semver-revision-line-v1"` with

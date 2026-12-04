@@ -320,7 +320,7 @@ impl ResolvedAgent {
     /// the runtime does not meet, or whose runtime reports no version.
     pub(crate) fn check_option_floors(
         &self,
-        version: Option<package::version_probe::ProbeVersion>,
+        version: Option<&package::version_probe::ProbeVersion>,
     ) -> Result<(), ProtocolError> {
         self.profile.as_ref().map_or(Ok(()), |profile| {
             options::check_floors(&profile.options, &profile.selected, version)

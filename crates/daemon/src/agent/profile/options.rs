@@ -452,7 +452,7 @@ pub(crate) fn inspected(declared: &[DeclaredOption]) -> Vec<AgentOption> {
                     label: choice.label.clone(),
                     available: true,
                     reason: None,
-                    min_runtime: choice.min_runtime.map(|floor| floor.to_string()),
+                    min_runtime: choice.min_runtime.as_ref().map(ProbeVersion::to_string),
                 })
                 .collect(),
         })
@@ -462,8 +462,12 @@ pub(crate) fn inspected(declared: &[DeclaredOption]) -> Vec<AgentOption> {
 /// Marks every choice of `options` whose `min_runtime` the runtime `version`
 /// (as `host.inspect` reports it) does not meet as unavailable, with the
 /// reason [`floor_problem`] gives a launch.
+///
+/// The reported version may carry either suffix, so it is read with
+/// [`ProbeVersion::parse_suffixed`]: a build channel reports a pre-release where
+/// a release is expected.
 pub(crate) fn apply_floors(options: &mut [AgentOption], version: Option<&str>) {
-    let version = version.and_then(ProbeVersion::parse_revision);
+    let version = version.and_then(ProbeVersion::parse_suffixed);
     for choice in options
         .iter_mut()
         .flat_map(|option| option.choices.iter_mut())
@@ -472,7 +476,7 @@ pub(crate) fn apply_floors(options: &mut [AgentOption], version: Option<&str>) {
             .min_runtime
             .as_deref()
             .and_then(ProbeVersion::parse_revision);
-        if let Some(reason) = floor_problem(floor, version) {
+        if let Some(reason) = floor_problem(floor.as_ref(), version.as_ref()) {
             choice.available = false;
             choice.reason = Some(reason);
         }
@@ -489,7 +493,7 @@ pub(crate) fn apply_floors(options: &mut [AgentOption], version: Option<&str>) {
 pub(crate) fn check_floors(
     declared: &[DeclaredOption],
     selected: &BTreeMap<String, String>,
-    version: Option<ProbeVersion>,
+    version: Option<&ProbeVersion>,
 ) -> Result<(), ProtocolError> {
     for option in declared {
         let Some(choice) = selected
@@ -498,7 +502,7 @@ pub(crate) fn check_floors(
         else {
             continue;
         };
-        if let Some(reason) = floor_problem(choice.min_runtime, version) {
+        if let Some(reason) = floor_problem(choice.min_runtime.as_ref(), version) {
             return Err(ProtocolError::agent_option_choice_unavailable(
                 &option.id, &choice.id, reason,
             ));
@@ -513,8 +517,8 @@ pub(crate) fn check_floors(
 /// A runtime that reports no version (no probe, the host shell, a probe that
 /// gave none) cannot meet a floor: the choice fails closed.
 fn floor_problem(
-    floor: Option<ProbeVersion>,
-    version: Option<ProbeVersion>,
+    floor: Option<&ProbeVersion>,
+    version: Option<&ProbeVersion>,
 ) -> Option<AgentOptionUnavailable> {
     let floor = floor?;
     match version {

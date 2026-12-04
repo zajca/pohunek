@@ -1248,12 +1248,12 @@ fn the_supported_range_equals_the_compatibility_lock() {
         "the captured screens come from the locked release"
     );
     assert!(
-        policy.supports(release),
+        policy.supports(&release),
         "the locked release lies in the supported range"
     );
     assert!(
         !policy.supports(
-            policy
+            &policy
                 .below()
                 .expect("the official runtime bounds its range")
         ),
@@ -1298,7 +1298,7 @@ fn the_version_probe_reads_the_claude_banner_and_nothing_else() {
     let supported = |output: &str| {
         policy
             .read_output(output)
-            .map(|version| policy.supports(version))
+            .map(|version| policy.supports(&version))
     };
 
     // The banner `claude --version` prints on stdout.
@@ -2769,7 +2769,7 @@ fn the_real_claude_banner_is_the_locked_release_the_probe_accepts() {
         .unwrap_or_else(|| panic!("the package template reads the real banner {banner:?}"));
     assert_eq!(version.to_string(), locked_release(), "the pinned release");
     assert_eq!(banner.trim_end(), banner_of(&locked_release()));
-    assert!(policy.supports(version));
+    assert!(policy.supports(&version));
 }
 
 /// The package manifest, read from the package directory, classifies the live

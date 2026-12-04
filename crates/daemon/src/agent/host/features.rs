@@ -10,7 +10,7 @@
 
 // Rust guideline compliant 2026-10-26
 
-use package::version_probe::SEMVER_REVISION_LINE_PARSER_ID;
+use package::version_probe::{SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID};
 use toml::{Table, Value};
 
 use std::sync::Arc;
@@ -216,6 +216,10 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         id: "integration-pi-launch-hook-v1",
         since: "0.46.0",
     },
+    RuntimeFeature {
+        id: "version-probe-prerelease-v1",
+        since: "0.46.0",
+    },
 ];
 
 /// The ids of [`RUNTIME_FEATURES`], in registry order: what `host.inspect`
@@ -235,6 +239,13 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
         rule: GateRule::Value(
             "runtime.version_probe.parser",
             SEMVER_REVISION_LINE_PARSER_ID,
+        ),
+    },
+    FeatureGate {
+        feature: "version-probe-prerelease-v1",
+        rule: GateRule::Value(
+            "runtime.version_probe.parser",
+            SEMVER_PRERELEASE_LINE_PARSER_ID,
         ),
     },
     FeatureGate {

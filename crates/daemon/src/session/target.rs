@@ -1033,8 +1033,8 @@ impl SessionRegistry {
             manifest_override,
         );
         default_detector_config.launch_name.clone_from(&launch_name);
-        let runtime_version = command.runtime_version;
-        default_detector_config.runtime_version = runtime_version;
+        let runtime_version = command.runtime_version.clone();
+        default_detector_config.runtime_version = runtime_version.clone();
         let gate = default_detector_config.authority_gate();
         tracing::info!(
             target: "session.program_status.gate",

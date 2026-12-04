@@ -303,7 +303,7 @@ impl ProgramStatusConfig {
     /// The first release whose records are authoritative, when declared.
     #[must_use]
     pub fn authority_from(&self) -> Option<ProbeVersion> {
-        self.authority_from
+        self.authority_from.clone()
     }
 
     /// The `app` name of the runtime's root records.

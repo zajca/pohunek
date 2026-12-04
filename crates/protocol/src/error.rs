@@ -644,6 +644,32 @@ impl ProtocolError {
         )
     }
 
+    /// `agent_runtime_unsupported` for an executable whose probe reported a
+    /// pre-release of a release its runtime supports, where only the
+    /// pre-release sorts below the supported `min`: the release it leads to is
+    /// supported, so the message says the suffix alone decides the refusal.
+    ///
+    /// The arguments are the normalized pre-release, the release it leads to
+    /// and the declared minimum; raw probe output never reaches the error.
+    #[must_use]
+    pub fn agent_runtime_version_prerelease_below_min(
+        version: &impl std::fmt::Display,
+        release: &impl std::fmt::Display,
+        min: &impl std::fmt::Display,
+    ) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "agent_runtime_unsupported",
+            format!(
+                "the selected agent executable reports version {version}, a pre-release of {release} that sorts below its runtime's supported minimum {min}"
+            ),
+            Some(
+                "the release the pre-release leads to is supported; install that release, or a pre-release of a release above the supported minimum, or update the runtime package"
+                    .to_owned(),
+            ),
+        )
+    }
+
     /// `agent_runtime_unsupported` for an executable whose probe succeeded
     /// but printed no release in the format its runtime declares.
     #[must_use]

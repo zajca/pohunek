@@ -7,9 +7,9 @@
 
 schema = 1
 id = "pohunek.runtime.codex"
-version = "1.9.0"
+version = "1.10.0"
 runtime_api = 1
-requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1"]
+requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1"]
 
 [runtime]
 id = "codex"
@@ -22,8 +22,13 @@ args = []
 detect_manifest = "detect.toml"
 prompt_arg = true
 # `codex --version` prints `codex-cli <release>` as its first stdout line;
-# warnings go to stderr, which the probe discards.
-version_probe = { parser = "semver-line-v1", args = ["--version"], min = "0.164.0", below = "1.0.0", line = "codex-cli {version}" }
+# warnings go to stderr, which the probe discards. The ChatGPT desktop app
+# bundles a build channel of the CLI, which reports a semver pre-release such as
+# `codex-cli 0.171.0-alpha.13.2`; the pre-release grammar reads it and orders it
+# as semver does, before the release it leads to. The bounds stay releases, so
+# `[0.164.0, 1.0.0)` takes that pre-release and refuses a pre-release of the
+# minimum or of the first unsupported release.
+version_probe = { parser = "semver-prerelease-line-v1", args = ["--version"], min = "0.164.0", below = "1.0.0", line = "codex-cli {version}" }
 
 # The `codex-hook-v1` handler adds `--no-daemon` to every launch, which keeps
 # the session's app-server a child of its own TUI.

@@ -1849,7 +1849,8 @@ the next major release (codex `[0.164.0, 1.0.0)`, claude
 update the agent CLIs independently of pohunek. The
 declaration is rejected unless `args` and `min` are present, `min` is below
 `below` when `below` is declared, and each bound is exactly `MAJOR.MINOR.PATCH`
-(for `semver-revision-line-v1`, also `MAJOR.MINOR.PATCH-R<n>[.<m>]`); `below`
+(for `semver-revision-line-v1`, also `MAJOR.MINOR.PATCH-R<n>[.<m>]`; for
+`semver-prerelease-line-v1`, always a release, never a pre-release); `below`
 alone is rejected. Omitting `below` declares an open-ended range `[min, ..)`:
 every release from `min` on is supported, so a later major release is admitted
 until the package is updated. A descriptor that omits `below` lists the runtime
@@ -1859,8 +1860,8 @@ refuses the package for the same reason before it reads the probe. A release
 below `min` is refused with a message that names the minimum (`reports version
 0.9.9, below its runtime's supported minimum 1.0.0`) and the same `recover` hint
 as a closed range. The daemon
-compiles only the data-driven `semver-v1`, `semver-line-v1` and
-`semver-revision-line-v1` parsers; a
+compiles only the data-driven `semver-v1`, `semver-line-v1`,
+`semver-revision-line-v1` and `semver-prerelease-line-v1` parsers; a
 descriptor that names any other parser id still parses, but its runtime reports
 `supported: false` and a launch is refused with `agent_runtime_unsupported`.
 
@@ -1880,7 +1881,8 @@ template is literal text, not a pattern, and is matched without backtracking.
 an invalid template is rejected when the package is validated, naming
 `runtime.version_probe.line`. Pre-release and build suffixes
 (`0.160.0-rc.1`) never match: a pre-release cannot be ordered against
-`[min, below)`, so such a runtime is unsupported.
+`[min, below)`, so such a runtime is unsupported; a runtime that reports one
+declares `semver-prerelease-line-v1` below.
 
 `semver-revision-line-v1` (runtime feature `version-probe-revision-v1`, so the
 descriptor lists it in `requires`) reads the same `line` templates but its
@@ -1894,11 +1896,31 @@ existing parsers stay strict, and `AgentRuntime.version` stays an opaque string
 that reports the release as printed (`"1.4.13-R2"`), read by `host.inspect` and
 the launch gate through the same grammar.
 
+`semver-prerelease-line-v1` (runtime feature `version-probe-prerelease-v1`, so
+the descriptor lists it in `requires`) reads the same `line` templates with a
+release token of `MAJOR.MINOR.PATCH` optionally followed by a semver
+`-<prerelease>` suffix: dot-separated identifiers of ASCII alphanumerics and
+`-`, none empty, a numeric one without a leading zero
+(`codex-cli 0.171.0-alpha.13.2`). It requires `line` like `semver-line-v1`.
+The suffix orders by ordinary semver precedence, so a pre-release sorts before
+the release it leads to and the range keeps its meaning: `min` and `below` are
+releases, `0.164.0-alpha.1` is below `min = "0.164.0"`, `0.171.0-alpha.13.2`
+lies inside `[0.164.0, 1.0.0)`, and `1.0.0-alpha.1` is outside it because
+`1.0.0` is. The range is never widened for a pre-release of an older release.
+A pre-release refused only because it precedes `min` is refused with a message
+that names the suffix and the release it leads to (`reports version
+0.164.0-alpha.1, a pre-release of 0.164.0 that sorts below its runtime's
+supported minimum 0.164.0`) whose `recover` hint says the release itself is
+supported; every other refusal keeps the `agent_runtime_unsupported` messages
+above. Build metadata (`+...`) never matches, and the `min_runtime` floor of a
+profile option choice stays a release or a revision.
+
 Before `session.new` and `session.resume`, and for the `host.inspect` runtime inventory
 (`version`, `supported`), the daemon resolves the program once, runs it with the
 declared argv, and parses the trimmed first line of its standard output as one
-release (ASCII digits only, no leading zeros, no pre-release or build suffix;
-bare for `semver-v1`, inside the `line` template for `semver-line-v1`).
+release (ASCII digits only, no leading zeros, no build suffix; a semver
+pre-release suffix only under `semver-prerelease-line-v1`; bare for
+`semver-v1`, inside the `line` template for the line parsers).
 Standard error is discarded. The probe runs with a cleared environment, a
 private `HOME`, XDG and temporary directories and a private working directory,
 a 2 second deadline and a 4 KiB output cap. The only values forwarded from

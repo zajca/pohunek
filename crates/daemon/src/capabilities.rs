@@ -22,7 +22,8 @@ use tracing::debug;
 use crate::agent::host::{
     runtime_feature_ids, LaunchProgram, RuntimeDefinition, RuntimeRegistry, Spawn,
     VersionProbePolicy, VersionRefusal, RESERVED_RUNTIME_IDS, SEMVER_LINE_PARSER_ID,
-    SEMVER_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID, SUPPORTED_RUNTIME_API,
+    SEMVER_PARSER_ID, SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
+    SUPPORTED_RUNTIME_API,
 };
 use crate::agent::profile::options;
 use crate::agent::{which_executable, ProfileRegistry, ResolvedAgent, ValidatedLaunchProgram};
@@ -97,9 +98,10 @@ impl<'a> VersionProbe<'a> {
     /// not compile in or a data-driven parser without its policy.
     fn for_definition(definition: &'a RuntimeDefinition) -> Option<Self> {
         match definition.version_probe_parser()?.as_str() {
-            SEMVER_PARSER_ID | SEMVER_LINE_PARSER_ID | SEMVER_REVISION_LINE_PARSER_ID => {
-                definition.version_probe_policy().map(Self)
-            }
+            SEMVER_PARSER_ID
+            | SEMVER_LINE_PARSER_ID
+            | SEMVER_REVISION_LINE_PARSER_ID
+            | SEMVER_PRERELEASE_LINE_PARSER_ID => definition.version_probe_policy().map(Self),
             _ => None,
         }
     }
@@ -113,12 +115,9 @@ impl<'a> VersionProbe<'a> {
 
     /// Whether this daemon accepts `version` for launch.
     fn accepts(self, version: &str) -> bool {
-        let parsed = if self.0.reads_revisions() {
-            crate::agent::host::ProbeVersion::parse_revision(version)
-        } else {
-            crate::agent::host::ProbeVersion::parse(version)
-        };
-        parsed.is_some_and(|version| self.0.supports(version))
+        self.0
+            .parse_version(version)
+            .is_some_and(|parsed| self.0.supports(&parsed))
     }
 }
 
@@ -815,11 +814,18 @@ pub(crate) fn probe_timed_out_error() -> ProtocolError {
 pub(crate) fn unsupported_version_error(refusal: VersionRefusal) -> ProtocolError {
     match refusal {
         VersionRefusal::Unparseable => ProtocolError::agent_runtime_version_unparseable(),
-        VersionRefusal::OutOfRange {
-            version,
-            min,
-            below,
-        } => ProtocolError::agent_runtime_version_out_of_range(&version, &min, below.as_ref()),
+        VersionRefusal::OutOfRange(range) => ProtocolError::agent_runtime_version_out_of_range(
+            &range.version,
+            &range.min,
+            range.below.as_ref(),
+        ),
+        VersionRefusal::PrereleaseBelowMin(range) => {
+            ProtocolError::agent_runtime_version_prerelease_below_min(
+                &range.version,
+                &range.version.release(),
+                &range.min,
+            )
+        }
     }
 }
 
@@ -835,7 +841,7 @@ fn reported_program<'a>(definition: &'a RuntimeDefinition, spawn: Spawn<'a>) -> 
 }
 
 /// Why a launch-time validation failed, retaining a shortened-budget timeout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchValidationFailure {
     /// The program does not resolve to an executable; no probe ran.
     Missing,

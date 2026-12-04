@@ -1772,6 +1772,228 @@ async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
     servers.stop().await;
 }
 
+const PRERELEASE_PARSER: &str = "semver-prerelease-line-v1";
+const PRERELEASE_FEATURE: &str = "\"version-probe-prerelease-v1\"";
+
+#[tokio::test]
+async fn the_prerelease_parser_installs_only_with_its_feature_and_a_line_template() {
+    let servers = spawn_servers("pkg-prerelease-install").await;
+    let mut local = connect_unix(&servers.socket).await;
+    let program = probe_program(&servers.plugins, "probe-gate", "fixture 1.5.0-alpha.1");
+
+    let (_digest, result) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "no-requires",
+        &probed_descriptor(
+            &program,
+            "1.0.0",
+            PRERELEASE_PARSER,
+            ("1.4.13", "2.0.0"),
+            "",
+        ),
+        false,
+    )
+    .await;
+    assert_eq!(
+        result.expect_err("the parser needs its feature").code,
+        "runtime_feature_unsupported"
+    );
+    // A range that names a pre-release on a strict parser, and the pre-release
+    // parser with a pre-release bound, are not valid descriptors: the range
+    // stays a half-open interval of releases.
+    let (_digest, result) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "strict-range",
+        &probed_descriptor(
+            &program,
+            "1.0.0",
+            "semver-line-v1",
+            ("1.4.13-alpha.1", "2.0.0"),
+            "",
+        ),
+        false,
+    )
+    .await;
+    assert_eq!(
+        result
+            .expect_err("a strict parser takes no pre-release")
+            .code,
+        "package_descriptor_invalid"
+    );
+    let (_digest, result) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "prerelease-min",
+        &probed_descriptor(
+            &program,
+            "1.0.0",
+            PRERELEASE_PARSER,
+            ("1.4.13-alpha.1", "2.0.0"),
+            PRERELEASE_FEATURE,
+        ),
+        false,
+    )
+    .await;
+    assert_eq!(
+        result
+            .expect_err("the minimum is a release, not a pre-release")
+            .code,
+        "package_descriptor_invalid"
+    );
+    let no_line = probed_descriptor(
+        &program,
+        "1.0.0",
+        PRERELEASE_PARSER,
+        ("1.4.13", "2.0.0"),
+        PRERELEASE_FEATURE,
+    )
+    .replace(", line = \"fixture {version}\"", "");
+    let (_digest, result) =
+        install_descriptor(&mut local, &servers.plugins, "no-line", &no_line, false).await;
+    assert_eq!(
+        result.expect_err("the parser needs a line template").code,
+        "package_descriptor_invalid"
+    );
+    let listed: PackageListResult = call(&mut local, method::PACKAGE_LIST, Value::Null).await;
+    assert!(
+        listed.packages.is_empty(),
+        "a refused descriptor records nothing"
+    );
+
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one exhaustive version matrix")]
+async fn prerelease_versions_are_read_by_inspect_and_the_launch_gate() {
+    const OUT_OF_RANGE: &str = "outside its runtime's supported range";
+    const UNPARSEABLE: &str = "does not match its runtime's declared format";
+    // The refusal of a pre-release of a supported release names the suffix, not
+    // a broken program (#2674).
+    const SUFFIX_ALONE: &str =
+        "a pre-release of 1.4.13 that sorts below its runtime's supported minimum 1.4.13";
+
+    let servers = spawn_servers("pkg-prerelease-read").await;
+    let mut local = connect_unix(&servers.socket).await;
+    let cwd = servers
+        .plugins
+        .parent()
+        .expect("the socket directory")
+        .to_path_buf();
+
+    // (printed version, min, below, reported version, supported, refusal); a
+    // printed version that is not read reports no version.
+    let reads = |printed: &'static str, min, below, supported, refusal| {
+        (printed, min, below, Some(printed), supported, refusal)
+    };
+    let mut cases = vec![
+        reads("1.5.0-alpha.1", "1.4.13", "2.0.0", true, None),
+        reads("1.4.13", "1.4.13", "2.0.0", true, None),
+        reads(
+            "1.4.13-alpha.1",
+            "1.4.13",
+            "2.0.0",
+            false,
+            Some(SUFFIX_ALONE),
+        ),
+        reads(
+            "1.4.12-alpha.9",
+            "1.4.13",
+            "2.0.0",
+            false,
+            Some(OUT_OF_RANGE),
+        ),
+        reads("1.4.13-rc.1", "1.3.0", "2.0.0", true, None),
+        reads(
+            "2.0.0-alpha.1",
+            "1.4.13",
+            "2.0.0",
+            false,
+            Some(OUT_OF_RANGE),
+        ),
+        reads(
+            "0.9.0-alpha.1",
+            "1.4.13",
+            "2.0.0",
+            false,
+            Some(OUT_OF_RANGE),
+        ),
+    ];
+    for printed in [
+        "1.4.13+b",
+        "1.4.13-01",
+        "1.4.13-",
+        "1.4.13-alpha..1",
+        "1.4-alpha.1",
+        "1.4.13-alpha_1",
+    ] {
+        cases.push((printed, "1.4.13", "2.0.0", None, false, Some(UNPARSEABLE)));
+    }
+    for (index, (printed, min, below, version, supported, refusal)) in cases.into_iter().enumerate()
+    {
+        let program = probe_program(
+            &servers.plugins,
+            &format!("probe-{index}"),
+            &format!("fixture {printed}"),
+        );
+        let (_digest, result) = install_descriptor(
+            &mut local,
+            &servers.plugins,
+            &format!("case-{index}"),
+            &probed_descriptor(
+                &program,
+                &format!("1.0.{index}"),
+                PRERELEASE_PARSER,
+                (min, below),
+                PRERELEASE_FEATURE,
+            ),
+            false,
+        )
+        .await;
+        result.unwrap_or_else(|error| panic!("{printed}: the descriptor installs: {error:?}"));
+
+        let runtime = inspected_runtime(&mut local).await;
+        assert_eq!(
+            runtime.version.as_deref(),
+            version,
+            "{printed} [{min}, {below})"
+        );
+        assert_eq!(
+            runtime.supported,
+            Some(supported),
+            "{printed} [{min}, {below})"
+        );
+
+        // The launch gate refuses exactly what the inventory reports as
+        // unsupported; a supported runtime is not launched here.
+        if let Some(refusal) = refusal {
+            let error = refused_launch(&mut local, &cwd).await;
+            assert_eq!(error.code, "agent_runtime_unsupported", "{printed}");
+            assert!(error.msg.contains(refusal), "{printed}: {error:?}");
+        }
+    }
+
+    // The strict parsers still refuse a pre-release.
+    let program = probe_program(&servers.plugins, "probe-strict", "fixture 1.5.0-alpha.1");
+    let (_digest, result) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "strict",
+        &probed_descriptor(&program, "2.0.0", "semver-line-v1", ("1.4.13", "2.0.0"), ""),
+        false,
+    )
+    .await;
+    result.expect("the strict descriptor installs");
+    let runtime = inspected_runtime(&mut local).await;
+    assert_eq!((runtime.version, runtime.supported), (None, Some(false)));
+
+    drop(local);
+    servers.stop().await;
+}
+
 const COMPOSER_ABSENT_MANIFEST: &str = r#"[[rules]]
 id = "question"
 state = "blocked"

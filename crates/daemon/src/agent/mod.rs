@@ -125,7 +125,7 @@ impl ValidatedLaunchProgram {
 
     /// The release the launch probe read, when the program is probed.
     pub(crate) fn version(&self) -> Option<ProbeVersion> {
-        self.version
+        self.version.clone()
     }
 
     fn as_launch_str(&self) -> &str {
