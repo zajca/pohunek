@@ -1978,6 +1978,42 @@ async fn a_real_hermes_launch_submits_its_initial_input_once_the_prompt_shows() 
     );
 
     let cwd = harness.env.cwd().to_path_buf();
+    // The pristine stage carries no compiled bytecode, so the first Hermes
+    // start compiles every module before its prompt renders, which on a slow
+    // runner outlasts the host's input startup grace. A first launch without
+    // input waits for the idle prompt under the hang guard only, so the launch
+    // under test starts from a warm stage and its grace covers just the flush
+    // and render.
+    let (code, warm) = harness
+        .json(&[
+            "session",
+            "new",
+            "--agent",
+            PROFILE,
+            "--cwd",
+            path_str(&cwd),
+            "--name",
+            "hermes-bytecode-warmup",
+        ])
+        .await;
+    assert_eq!(code, 0, "launch the Hermes warm-up session: {warm}");
+    let warm_id = warm["ok"]["id"]
+        .as_str()
+        .expect("warm-up session id")
+        .to_owned();
+    wait_until(
+        "the warm-up Hermes session to show its idle prompt",
+        || async {
+            provider.assert_healthy();
+            let (code, inspected) = harness.json(&["session", "inspect", &warm_id]).await;
+            assert_eq!(code, 0, "inspect the warm-up Hermes session: {inspected}");
+            (inspected["ok"]["activity"] == "idle").then_some(())
+        },
+    )
+    .await;
+    let (code, removed) = harness.json(&["session", "rm", &warm_id]).await;
+    assert_eq!(code, 0, "remove the warm-up Hermes session: {removed}");
+
     let (code, launched) = harness
         .json(&[
             "session",
