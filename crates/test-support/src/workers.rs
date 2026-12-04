@@ -902,10 +902,15 @@ mod tests {
     /// could observe the workload death, fall off the end of the script with the
     /// status of `wait` (0 on this host's `/bin/sh`) and never run the trap: the
     /// exit-status assertion of the child-worker test would then race the
-    /// guard's signal. The only remaining window is a `SIGTERM` that arrives
-    /// before the trap is installed, which kills the shell by default and shows
-    /// up as death by signal 15 in that assertion; a shell cannot install a trap
-    /// before it starts executing.
+    /// guard's signal.
+    ///
+    /// Two windows remain, and both end in a status only the guard can cause: a
+    /// `SIGTERM` that arrives before the trap is installed kills the shell by
+    /// default (signal 15), and a `SIGTERM` that lands after the shell's last
+    /// pending-trap check but before its `read` blocks leaves the trap pending
+    /// while the `read` blocks (the test holds the write end), so the guard's
+    /// escalation ends the shell with `SIGKILL` (signal 9). A shell cannot close
+    /// either window from inside a POSIX script.
     ///
     /// On a failure path that never signals the worker, the test process ends
     /// and closes the write end: `cat` and the `read` see end-of-file, the
@@ -1188,14 +1193,15 @@ mod tests {
         drop(guard);
         let status = wait_for_child("the child worker to be reaped", &mut worker)
             .expect("reap the child worker");
-        // The stand-in exits with 99 when its trap handles the guard's signal;
-        // a `SIGTERM` before the trap is installed kills it by default instead.
-        // Both are the guard's doing, and no other status is possible: the
-        // stand-in parks in a blocking read on its stdin after its workload
-        // dies, so it cannot run off the end of the script between the workload
-        // kill and the worker signal.
+        // The stand-in exits with 99 when its trap handles the guard's signal.
+        // A `SIGTERM` before the trap is installed kills it by default
+        // (signal 15), and one that leaves the trap pending in front of the
+        // blocking `read` ends in the guard's `SIGKILL` escalation (signal 9).
+        // Each is the guard's doing; a self-ended stand-in (exit 0 or 1) is
+        // not, because the park keeps it from running off the end of its script
+        // after the workload dies.
         assert!(
-            status.code() == Some(99) || status.signal() == Some(15),
+            status.code() == Some(99) || status.signal() == Some(15) || status.signal() == Some(9),
             "the guard ended the child worker: {status}"
         );
         assert!(try_child_workers_under(root.path())
