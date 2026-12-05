@@ -3400,8 +3400,8 @@ where
                     if framed_decoder.is_some() {
                         let events = feed_framed_events(input, &mut framed_decoder, framed_resume)?;
                         // A repaint on a kept terminal means the daemon seeded
-                        // from a snapshot. The seed only switches modes on, so
-                        // reset the modes of the previous stream before the
+                        // from a snapshot. The seed never switches mouse, focus
+                        // or the alternate screen off, so reset the modes of the previous stream before the
                         // repaint (see `repaint_reset`).
                         for event in events {
                             match event {
@@ -6307,8 +6307,83 @@ mod tests {
         .await;
     }
 
-    /// A second repaint in one stream of a kept terminal (a mid-stream `Gap`
-    /// and snapshot) gets its own mode reset. (#2715)
+    /// A repaint cut inside its fragments, then a `Gap` and a new repaint (the
+    /// subscriber overflow of the worker), resets the modes again before the
+    /// new repaint. (#2715)
+    #[tokio::test]
+    async fn a_gap_after_a_cut_repaint_rearms_the_mode_reset() {
+        let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+        let (_typed, terminal_input) = tokio::io::duplex(1);
+        let terminal = GatedTerminal::with_room(1024 * 1024);
+        let probe = terminal.clone();
+        run_attach_against_framed(
+            stream,
+            terminal_input,
+            terminal,
+            None,
+            true,
+            true,
+            async move {
+                daemon_end
+                    .write_all(&runtime_frame())
+                    .await
+                    .expect("send runtime frame");
+                let cut = protocol::AttachRepaintFragment {
+                    offset: 0,
+                    total_bytes: 20,
+                };
+                let gap =
+                    protocol::AttachStreamFrame::metadata(protocol::AttachStreamFrameKind::Gap {
+                        missing_start: protocol::OutputOffset::new(10),
+                        missing_end: protocol::OutputOffset::new(100),
+                        watermark: protocol::OutputOffset::new(100),
+                    })
+                    .expect("gap frame")
+                    .encode()
+                    .expect("encode gap frame");
+                let frames = [
+                    (
+                        snapshot_frame(100, Some(cut), b"CUT-REPAINT"),
+                        &b"CUT-REPAINT"[..],
+                    ),
+                    (gap, &b""[..]),
+                    (
+                        snapshot_frame(100, None, b"NEW-REPAINT"),
+                        &b"NEW-REPAINT"[..],
+                    ),
+                ];
+                for (frame, marker) in frames {
+                    daemon_end.write_all(&frame).await.expect("send frame");
+                    if marker.is_empty() {
+                        continue;
+                    }
+                    pohunek_test_support::wait::wait_until("the repaint arrives", || async {
+                        probe
+                            .taken()
+                            .windows(marker.len())
+                            .any(|window| window == marker)
+                            .then_some(())
+                    })
+                    .await;
+                }
+                let out = probe.taken();
+                let resets = out
+                    .windows(ATTACH_TERMINAL_MODE_CLEANUP.len())
+                    .filter(|window| *window == ATTACH_TERMINAL_MODE_CLEANUP)
+                    .count();
+                assert_eq!(
+                    resets,
+                    2,
+                    "one reset per repaint: {}",
+                    String::from_utf8_lossy(&out)
+                );
+            },
+        )
+        .await;
+    }
+
+    /// A second complete repaint in one stream of a kept terminal gets its own
+    /// mode reset. (#2715)
     #[tokio::test]
     async fn a_second_repaint_of_a_kept_terminal_resets_the_modes_again() {
         let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
