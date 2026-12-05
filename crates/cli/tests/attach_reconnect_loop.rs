@@ -719,6 +719,98 @@ fn a_dropped_framed_attach_resumes_with_the_applied_offset() {
     );
 }
 
+/// A resumed reconnect prints no retry line to the tty. (R19)
+#[test]
+fn a_resumed_reconnect_prints_no_retry_line() {
+    let scenario = Scenario::start(
+        vec![
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(10, b"FIRST"),
+            ]),
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(15, b"SECOND"),
+            ]),
+        ],
+        TALL_ROWS,
+        false,
+    );
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    assert!(
+        !outcome.text().contains("retrying session"),
+        "a resumed reconnect prints no retry line: {}",
+        outcome.text()
+    );
+}
+
+/// The retry line follows the memory each stream leaves: the reconnect after
+/// a resumed stream that ended on a gap has no resume point to present, so
+/// that one reconnect prints the line and the resumed one before it does not.
+#[test]
+fn a_later_reconnect_after_a_gap_prints_the_retry_line_once() {
+    let scenario = Scenario::start(
+        vec![
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(10, b"FIRST"),
+            ]),
+            StreamScript::framed(vec![frames::runtime("worker-a", 3), frames::gap(15, 90)]),
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(100, b"THIRD"),
+            ]),
+        ],
+        TALL_ROWS,
+        false,
+    );
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    assert_eq!(outcome.attaches.len(), 3, "{:?}", outcome.attaches);
+    assert!(
+        resume_of(&outcome.attaches[1]).is_some(),
+        "the reconnect after the first stream resumes: {:?}",
+        outcome.attaches[1]
+    );
+    assert_eq!(
+        resume_of(&outcome.attaches[2]),
+        None,
+        "the gap leaves no resume point: {:?}",
+        outcome.attaches[2]
+    );
+    assert_eq!(
+        outcome.text().matches("retrying session").count(),
+        1,
+        "only the reconnect that starts from a snapshot prints the line: {}",
+        outcome.text()
+    );
+    let first = outcome
+        .position(b"FIRST")
+        .expect("the first stream's bytes");
+    let line = outcome
+        .position(b"retrying session")
+        .expect("the retry line");
+    let third = outcome
+        .position(b"THIRD")
+        .expect("the third stream's bytes");
+    assert!(
+        first < line && line < third,
+        "the line sits between the second and third streams: {}",
+        outcome.text()
+    );
+}
+
 /// A runtime frame naming a different worker life makes the remembered offset
 /// foreign: a stream that carries only the new identity leaves no resume
 /// point for the attach after it. (finding 7)

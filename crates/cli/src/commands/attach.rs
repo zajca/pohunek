@@ -1029,9 +1029,6 @@ async fn run_attach_loop(
         if !resume_allowed_for_terminal(terminal_size(libc::STDOUT_FILENO).map(|(_, rows)| rows)) {
             framed_resume = FramedResume::default();
         }
-        // Whether the next attach presents a resume point: a resumed reconnect
-        // keeps the terminal (screen and modes) and prints no retry line.
-        let resuming = framed_resume.resume_point().is_some();
         // When this stream first forwarded session bytes to the terminal. A
         // stream that does proves the path works again, which gives the next
         // outage its own reconnect window and attempt count (#2539), and its
@@ -1093,6 +1090,9 @@ async fn run_attach_loop(
             Err(error) => return Err(error),
         };
         first_attach = false;
+        // A reconnect that resumes keeps the terminal and prints no retry line.
+        let rows = terminal_size(libc::STDOUT_FILENO).map(|(_, rows)| rows);
+        let resuming = framed_resume.resume_point().is_some() && resume_allowed_for_terminal(rows);
         if let AttachStreamEnd::SessionRemoved { worktrees_failed } = end {
             if worktrees_failed > 0 {
                 eprintln!(
