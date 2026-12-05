@@ -1741,6 +1741,52 @@ async fn a_positive_hook_selection_of_a_per_launch_home_is_accepted_and_writes_n
     );
 }
 
+/// A home whose user switched hooks off (`[features] hooks = false`) is not
+/// overridden by setup: it writes nothing there and reports the daemon's
+/// warning as a hook gap, so the owner sees at setup time that no hook runs.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires POHUNEK_SYSTEMD_E2E=1, a systemd user manager, and built daemon/worker binaries"
+)]
+async fn a_selected_home_with_hooks_switched_off_is_left_alone_and_reported() {
+    let host = FreshHost::new();
+    let codex_home = host.home.join(".codex");
+    let config = codex_home.join("config.toml");
+    fs::write(&config, "[features]\nhooks = false\n").expect("write the user's config.toml");
+    let homes = [codex_home];
+    let homes_before = state_of(&homes);
+    let selection: HookSelection = "codex".parse().expect("a valid selection");
+
+    let planned = plan_selecting(
+        &host.installation.context,
+        &host.release,
+        &host.planner,
+        &selection,
+    )
+    .await
+    .expect("plan the selection");
+    let outcome = apply(&host.installation.context, planned, &host.planner)
+        .await
+        .expect("the selection applies");
+
+    assert_eq!(
+        state_of(&homes),
+        homes_before,
+        "the user's choice is not overridden"
+    );
+    assert!(outcome.verdict.hooks_failed.is_empty());
+    assert!(
+        outcome
+            .verdict
+            .hook_gaps
+            .iter()
+            .any(|gap| gap.starts_with("codex: ") && gap.contains("hooks")),
+        "the switched-off hooks are reported: {:?}",
+        outcome.verdict.hook_gaps
+    );
+}
+
 /// A planner report that serves Hermes and lists the Claude default home and a
 /// Claude profile home as hook homes.
 fn hooks_report() -> EnsureReport {

@@ -385,7 +385,11 @@ are injected per launch (Claude through `claude-launch-hook-v1`, Codex through
 `codex-launch-hook-v1`) is listed and may be selected like any other, but the
 daemon reports it `current` with nothing installed, so setup writes nothing to
 it, selected or not; the selection still decides which Hermes homes and which
-homes with an installed hook handler setup acts on. Packages, profile
+homes with an installed hook handler setup acts on. A selected home the daemon
+reports `current` with a warning (such as a Codex config with
+`features.hooks = false`, which no launch overrides) is left as it is and the
+warning is printed as `hook gap: <home>: <warning>` and listed in the result's
+`verdict.hook_gaps`. Packages, profile
 pins and config files do not depend on the selection. A selection naming an
 agent or profile that has no home on this host fails with the usage exit status
 2 and the code `setup_hooks_unknown` before anything is changed; the message

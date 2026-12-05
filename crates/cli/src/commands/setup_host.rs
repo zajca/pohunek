@@ -132,7 +132,9 @@ const HERMES_HOME_DIR: &str = ".hermes";
 /// Hook status of a home setup attempted and could not install.
 const HOOK_FAILED: &str = "failed";
 
-/// Hook status of a home setup leaves alone: a gap with its install command.
+/// Hook status of a home setup leaves alone: a gap with its install command,
+/// or a home whose hooks are current but for which the daemon reports a
+/// warning that setup cannot fix.
 const HOOK_GAP: &str = "gap";
 
 /// Answers, compared case-insensitively, that confirm the plan at the prompt.
@@ -266,7 +268,9 @@ pub struct Verdict {
     pub refusals: Vec<String>,
     /// Hook homes setup attempted and could not install.
     pub hooks_failed: Vec<String>,
-    /// Hook homes left as gaps, each with the command that installs it.
+    /// Hook homes left as gaps, each with the command that installs it, and
+    /// current homes the daemon reports a warning for (such as hooks the user
+    /// switched off), each with that warning.
     pub hook_gaps: Vec<String>,
     /// The assistant package gap, with the manual command, when the package
     /// was not installed.
@@ -934,10 +938,19 @@ async fn apply_steps(
 
     let env = integration_env(context);
     let mut stale = Vec::new();
+    let mut warned = Vec::new();
     for integration in &remaining.integrations {
-        if integration.runtime != HERMES_RUNTIME && !hook_is_current(&mut client, integration).await
-        {
-            stale.push(integration.clone());
+        if integration.runtime == HERMES_RUNTIME {
+            continue;
+        }
+        match current_hook_warnings(&mut client, integration).await {
+            None => stale.push(integration.clone()),
+            Some(warnings) if warnings.is_empty() => {}
+            Some(warnings) => warned.push(IntegrationReinstall {
+                integration: home_label(&integration.runtime, integration.profile.as_deref()),
+                status: HOOK_GAP,
+                detail: Some(warnings.join("; ")),
+            }),
         }
     }
     let mut hooks = reinstall_after_upgrade(&env, &stale, None).await;
@@ -952,6 +965,9 @@ async fn apply_steps(
     for hook in hooks.iter().filter(|hook| hook.status != HERMES_CURRENT) {
         applied.push(format!("hook {}: {}", hook.integration, hook.status));
     }
+    // A current home whose daemon reports warnings is not a change; the
+    // warnings reach the owner as hook gaps.
+    hooks.extend(warned);
 
     let mut config = ConfigResult::default();
     let written = install_config_into(&paths, false, &mut config);
@@ -991,27 +1007,40 @@ async fn apply_steps(
     Ok((hooks, config, verdict))
 }
 
-/// Whether the daemon reports the hook of `action` as current in its home, so
-/// that installing it again would change nothing. A report that cannot be
-/// read, or that ignores the profile selector, is not current: the hook is
-/// then installed, and the install reports any failure.
-async fn hook_is_current(client: &mut Client, action: &IntegrationAction) -> bool {
+/// The warnings the daemon reports for the hook of `action` when it is current
+/// in its home, so that installing it again would change nothing; `None` when
+/// it is not. A report that cannot be read, or that ignores the profile
+/// selector, is not current: the hook is then installed, and the install
+/// reports any failure.
+///
+/// A current home can still carry warnings that no install fixes, such as the
+/// user's own `features.hooks = false`, which the launch never overrides.
+async fn current_hook_warnings(
+    client: &mut Client,
+    action: &IntegrationAction,
+) -> Option<Vec<String>> {
     let params = IntegrationStatusParams {
         agent: Some(RuntimeRef::from_wire(&action.runtime)),
         profile: action.profile.clone(),
         all_profiles: false,
     };
-    client
+    let result = client
         .call::<method::IntegrationStatus>(params)
         .await
-        .is_ok_and(|result| {
-            (action.profile.is_none() || result.home_selectors)
-                && !result.agents.is_empty()
-                && result.agents.iter().all(|status| {
-                    status.state == IntegrationInstallState::Current
-                        && status.recovery == IntegrationRecovery::None
-                })
-        })
+        .ok()?;
+    let current = (action.profile.is_none() || result.home_selectors)
+        && !result.agents.is_empty()
+        && result.agents.iter().all(|status| {
+            status.state == IntegrationInstallState::Current
+                && status.recovery == IntegrationRecovery::None
+        });
+    current.then(|| {
+        result
+            .agents
+            .into_iter()
+            .flat_map(|status| status.warnings)
+            .collect()
+    })
 }
 
 /// Installs this release as the service and reads the plan of the installed
