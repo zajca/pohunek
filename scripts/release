@@ -138,7 +138,9 @@ pohunek_check_forward_port() {
   - $cfp_ref has no '## $cfp_version' section in docs/knowledge/log.md: copy it from $cfp_tag"
   fi
   cfp_stale=""
-  for cfp_path in $(git -C "$repo_root" diff --name-only --diff-filter=D "$cfp_tag^" "$cfp_tag" -- docs/knowledge/log.d 2>/dev/null); do
+  cfp_folded="$(git -C "$repo_root" diff --name-only --diff-filter=D "$cfp_tag^" "$cfp_tag" -- docs/knowledge/log.d)" ||
+    pohunek_fail "cannot diff $cfp_tag against its parent (shallow clone?); fetch the history of $cfp_tag first"
+  for cfp_path in $cfp_folded; do
     if git -C "$repo_root" cat-file -e "$cfp_ref:$cfp_path" 2>/dev/null; then
       cfp_stale="$cfp_stale $cfp_path"
     fi
@@ -149,7 +151,7 @@ pohunek_check_forward_port() {
   fi
   if [ -n "$cfp_problems" ]; then
     printf 'pohunek: %s is not forward-ported to %s:%s\n' "$cfp_tag" "$cfp_ref" "$cfp_problems" >&2
-    printf 'pohunek: on a branch off %s: take Cargo.toml and Cargo.lock from %s (git checkout %s -- Cargo.toml Cargo.lock), copy the "## %s" section of docs/knowledge/log.md from %s into main'"'"'s log.md in version order, and git rm only the fragments named above; merge that to main, fetch, then rerun scripts/release --check-forward-port %s\n' "$cfp_ref" "$cfp_tag" "$cfp_tag" "$cfp_version" "$cfp_tag" "$cfp_tag" >&2
+    printf 'pohunek: on a branch off %s: set only the version of [workspace.package] in Cargo.toml to %s and run cargo update --workspace --offline (never check out the tag'"'"'s Cargo.toml or Cargo.lock: that reverts what main gained since the branch was cut), copy the "## %s" section of docs/knowledge/log.md from %s into main'"'"'s log.md in version order, and git rm only the fragments named above; merge that to main, fetch, then rerun scripts/release --check-forward-port %s\n' "$cfp_ref" "$cfp_version" "$cfp_version" "$cfp_tag" "$cfp_tag" >&2
     exit 1
   fi
   pohunek_info "forward-port check: $cfp_ref carries $cfp_tag (version $cfp_main_version, log section, no folded fragments)"

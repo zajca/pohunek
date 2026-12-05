@@ -118,7 +118,9 @@ class ReleaseForwardPortTest(unittest.TestCase):
         self.assertIn("main is at workspace version 0.1.0, below 0.1.1", result.stderr)
         self.assertIn("no '## 0.1.1' section", result.stderr)
         self.assertIn(FRAGMENT, result.stderr)
-        self.assertIn("git checkout v0.1.1 -- Cargo.toml Cargo.lock", result.stderr)
+        self.assertIn("cargo update --workspace --offline", result.stderr)
+        self.assertIn("never check out the tag's Cargo.toml or Cargo.lock", result.stderr)
+        self.assertNotIn("git checkout v0.1.1", result.stderr)
 
     def test_main_carrying_the_bump_the_section_and_the_deletions_passes(self):
         self.carry_release_on_main("0.1.1")
@@ -145,6 +147,13 @@ class ReleaseForwardPortTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("no '## 0.1.1' section", result.stderr)
         self.assertNotIn("below 0.1.1", result.stderr)
+
+    def test_a_tag_without_a_parent_commit_is_refused_instead_of_passing_unchecked(self):
+        # v0.1.0 is the root commit: `v0.1.0^` does not resolve, as in a shallow clone.
+        result = self.script("--check-forward-port", "v0.1.0")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot diff v0.1.0 against its parent", result.stderr)
 
     def test_a_fragment_left_on_main_is_refused(self):
         self.carry_release_on_main("0.1.1", drop_fragment=False)

@@ -93,8 +93,10 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    against `origin/main` (`POHUNEK_MAIN_REF` overrides the ref; no network, so
    `git fetch origin main` first) and exits non-zero while `main` lacks any of
    the three. The release is not done until it passes. Open a PR to `main` that
-   takes `Cargo.toml` and `Cargo.lock` from the tag
-   (`git checkout vX.Y.Z -- Cargo.toml Cargo.lock`), copies the `## X.Y.Z`
+   sets only the `version` of `[workspace.package]` in `Cargo.toml` to `X.Y.Z`
+   and runs `cargo update --workspace --offline` (never check out the tag's
+   `Cargo.toml` or `Cargo.lock`: that reverts the members and dependencies
+   `main` gained since the branch was cut), copies the `## X.Y.Z`
    section of `docs/knowledge/log.md` into `main`'s log in version order and
    `git rm`s exactly the fragments the check names (never the whole `log.d`,
    which holds unreleased fragments). Merge it, fetch, and rerun the check. The next release from `main` also refuses while its
