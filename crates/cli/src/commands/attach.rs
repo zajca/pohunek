@@ -3305,9 +3305,10 @@ where
 
     let mut stream_input = PendingStreamInput::default();
     let mut framed_decoder = framed.then(FramedDecoder::new);
-    // The kept terminal's modes are reset once per stream: a repaint arrives
-    // as several frames over several reads, and a second reset would switch
-    // off the modes the first frames of the repaint just set.
+    // The kept terminal's modes are reset once per repaint: a repaint arrives
+    // as several frames over several reads, and a reset between them would
+    // switch off the modes its first frames just set. A complete repaint or a
+    // `Gap` arms the reset for the next repaint of the stream.
     let mut repaint_reset = false;
     // A raw stream carries no repaint, so a terminal the previous stream kept
     // still has that stream's modes set. Reset them before the first raw byte
@@ -3404,7 +3405,8 @@ where
                         // repaint (see `repaint_reset`).
                         for event in events {
                             match event {
-                                FramedEvent::Runtime(_) | FramedEvent::Gap => {}
+                                FramedEvent::Runtime(_) => {}
+                                FramedEvent::Gap => repaint_reset = false,
                                 FramedEvent::Exit => {
                                     // The runtime ended. The daemon closes the
                                     // stream after this frame, so settle it like
@@ -3475,9 +3477,12 @@ where
                                         framed_resume.last_offset = None;
                                     }
                                     if kept_terminal && !repaint_reset {
-                                        repaint_reset = true;
                                         restore_terminal_output_modes(&mut stdout).await?;
                                     }
+                                    // Stay disarmed until the repaint is
+                                    // complete; the next repaint (after a
+                                    // `Gap`) resets again.
+                                    repaint_reset = !complete;
                                     if let Some(modal) = modal.as_mut() {
                                         // A repaint redraws the screen from
                                         // scratch, so the shadow grid restarts
@@ -6297,6 +6302,56 @@ mod tests {
                     .filter(|window| *window == ATTACH_TERMINAL_MODE_CLEANUP)
                     .count();
                 assert_eq!(resets, 1, "one reset: {}", String::from_utf8_lossy(&out));
+            },
+        )
+        .await;
+    }
+
+    /// A second repaint in one stream of a kept terminal (a mid-stream `Gap`
+    /// and snapshot) gets its own mode reset. (#2715)
+    #[tokio::test]
+    async fn a_second_repaint_of_a_kept_terminal_resets_the_modes_again() {
+        let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+        let (_typed, terminal_input) = tokio::io::duplex(1);
+        let terminal = GatedTerminal::with_room(1024 * 1024);
+        let probe = terminal.clone();
+        run_attach_against_framed(
+            stream,
+            terminal_input,
+            terminal,
+            None,
+            true,
+            true,
+            async move {
+                daemon_end
+                    .write_all(&runtime_frame())
+                    .await
+                    .expect("send runtime frame");
+                for payload in [&b"FIRST-REPAINT"[..], &b"SECOND-REPNT"[..]] {
+                    daemon_end
+                        .write_all(&snapshot_frame(100, None, payload))
+                        .await
+                        .expect("send snapshot frame");
+                    pohunek_test_support::wait::wait_until("the repaint arrives", || async {
+                        probe
+                            .taken()
+                            .windows(payload.len())
+                            .any(|window| window == payload)
+                            .then_some(())
+                    })
+                    .await;
+                }
+                let out = probe.taken();
+                let resets = out
+                    .windows(ATTACH_TERMINAL_MODE_CLEANUP.len())
+                    .filter(|window| *window == ATTACH_TERMINAL_MODE_CLEANUP)
+                    .count();
+                assert_eq!(
+                    resets,
+                    2,
+                    "one reset per repaint: {}",
+                    String::from_utf8_lossy(&out)
+                );
             },
         )
         .await;
