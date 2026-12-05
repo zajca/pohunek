@@ -593,6 +593,17 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def file_fingerprint(path):
+    """`[size, inode, mtime_ns, ctime_ns]` of the file at `path`, without reading it.
+
+    The extraction is gigabytes of binaries, so reuse compares their stat
+    instead of hashing them. A rewrite changes the ctime, which no write can
+    set back, and a replacement by rename changes the inode.
+    """
+    status = Path(path).stat()
+    return [status.st_size, status.st_ino, status.st_mtime_ns, status.st_ctime_ns]
+
+
 class Archive:
     """A nextest archive, extracted into this checkout by its first use.
 
@@ -600,11 +611,14 @@ class Archive:
     work); every later call reuses the extracted binaries through the metadata
     files the archive carries, so `check` extracts once instead of once per
     shard. After a list succeeds, the extraction records the archive's digest
-    and the digests of the metadata files and of every binary it extracted; a
-    later invocation in the same checkout reuses the extraction only while that
-    record matches the archive it is given and the files on disk, so the
-    extraction of another archive, an interrupted one, or one whose binaries a
-    build has rewritten since, is never reused.
+    and the metadata files' digests, and the stat fingerprint (size, inode,
+    mtime, ctime) of every binary it extracted; a later invocation in the same
+    checkout reuses the extraction only while that record matches the archive it
+    is given and the files on disk, so the extraction of another archive, an
+    interrupted one, or one whose binaries a build has rewritten since, is
+    never reused. The fingerprint cannot see a write that restores size, inode
+    and mtime and also sets the ctime back, which needs the system clock to be
+    changed; it is not a defense against a hostile local user.
     """
 
     def __init__(self, file):
@@ -665,8 +679,8 @@ class Archive:
             if record["archive_sha256"] != self.archive_digest():
                 return False
             return all(
-                file_digest(ROOT / "target" / self.below_target(Path(name))) == digest
-                for name, digest in binaries.items())
+                file_fingerprint(ROOT / "target" / self.below_target(Path(name))) == fingerprint
+                for name, fingerprint in binaries.items())
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return False
 
@@ -716,7 +730,8 @@ class Archive:
                 "archive_sha256": self.archive_digest(),
                 "metadata": {name: file_digest(self.store() / name) for name in EXTRACTED_METADATA},
                 "binaries": {
-                    name: file_digest(ROOT / "target" / name) for name in self.extracted_binaries()},
+                    name: file_fingerprint(ROOT / "target" / name)
+                    for name in self.extracted_binaries()},
             }
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             print(f"test-partitions: the extraction is not recorded for reuse: {error}",

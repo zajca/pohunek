@@ -778,6 +778,25 @@ class SharedExtractionTests(ScriptScenario):
                 self.assertEqual(len(self.extractions()), before + 1)
                 self.assertNotEqual((debug / name).read_text(), "rebuilt by cargo")
 
+    def test_a_same_size_rewrite_that_restores_the_mtime_is_extracted_again(self):
+        # The ctime moves on any write and cannot be set back from user space.
+        binary = self.root / "target" / "debug" / "deps" / "test-binary"
+        self.assertEqual(self.check_parts().returncode, 0)
+        original = binary.read_bytes()
+        status = binary.stat()
+        binary.write_bytes(b"x" * len(original))
+        os.utime(binary, ns=(status.st_atime_ns, status.st_mtime_ns))
+        self.assertEqual(binary.stat().st_size, status.st_size)
+        self.assertEqual(binary.stat().st_mtime_ns, status.st_mtime_ns)
+        self.assertEqual(self.check_parts().returncode, 0)
+        self.assertEqual(len(self.extractions()), 2)
+
+    def test_a_removed_extracted_binary_is_extracted_again(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        (self.root / "target" / "debug" / "pohunek-test-reaper").unlink()
+        self.assertEqual(self.check_parts().returncode, 0)
+        self.assertEqual(len(self.extractions()), 2)
+
     def test_an_untouched_extraction_is_reused_across_many_invocations(self):
         for _ in range(3):
             self.assertEqual(self.check_parts().returncode, 0)

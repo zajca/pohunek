@@ -2,8 +2,8 @@
 
 - `scripts/test-partitions` extracts a nextest archive once per checkout
   instead of once per invocation. After a successful list it records the
-  archive's SHA-256 and the digests of the extracted metadata files and
-  binaries in `target/nextest/extraction-provenance.json`; a later invocation
+  archive's SHA-256, the digests of the extracted metadata files and the stat
+  fingerprint (size, inode, mtime, ctime) of the extracted binaries in `target/nextest/extraction-provenance.json`; a later invocation
   reuses the extraction only while the record matches the archive it is given
   and the files on disk (a build that rewrote a binary invalidates it), and
   otherwise removes the record and extracts again. The heavy CI job's
