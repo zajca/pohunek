@@ -43,6 +43,41 @@ pub const TEST_HOST_VIEW_READABLE: &str = "readable";
 /// exclusive holder would wait for its own parent.
 pub const HOST_LOCK_HELD_VARIABLE: &str = "POHUNEK_TEST_HOST_LOCK_HELD";
 
+/// File in a daemon's runtime directory that tells it its starting test holds
+/// the host lock exclusively.
+pub const HOST_LOCK_HELD_FILE: &str = "test-host-lock-held";
+
+/// Marks a daemon that a service manager starts, when this process holds the
+/// host lock exclusively.
+///
+/// The manager gives the job only the bootstrap environment, which rejects
+/// [`HOST_LOCK_HELD_VARIABLE`], so the marker is a file in the job's
+/// `XDG_RUNTIME_DIR`.
+///
+/// # Panics
+///
+/// When the marker cannot be written, since the daemon would then wait for
+/// its own parent.
+pub fn held_host_lock_job_environment(environment: &std::collections::BTreeMap<String, String>) {
+    if !crate::host_lock::holds_exclusive() {
+        return;
+    }
+    let runtime = environment
+        .get("XDG_RUNTIME_DIR")
+        .expect("a daemon job needs XDG_RUNTIME_DIR for the host lock marker");
+    std::fs::write(std::path::Path::new(runtime).join(HOST_LOCK_HELD_FILE), "")
+        .expect("write the host lock marker");
+}
+
+fn lock_held_by_parent() -> bool {
+    std::env::var_os(HOST_LOCK_HELD_VARIABLE).is_some()
+        || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|runtime| {
+            std::path::Path::new(&runtime)
+                .join(HOST_LOCK_HELD_FILE)
+                .exists()
+        })
+}
+
 /// Marks a spawned daemon as started by the exclusive holder of the host lock,
 /// when this process is one.
 pub fn daemon_under_held_host_lock(command: &mut std::process::Command) {
@@ -70,8 +105,7 @@ pub fn hold_host_lock_shared() {
 
     static HELD: std::sync::OnceLock<Option<HostLock>> = std::sync::OnceLock::new();
     HELD.get_or_init(|| {
-        std::env::var_os(HOST_LOCK_HELD_VARIABLE)
-            .is_none()
+        (!lock_held_by_parent())
             .then(|| HostLock::acquire_shared(UNREADABLE_HOLDERS, "a registry on the real host"))
     });
 }

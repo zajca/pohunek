@@ -99,6 +99,17 @@ impl WaitPolicy {
         orphaned_hold: HANG_GUARD,
         total_wait: TOTAL_WAIT_GUARD,
     };
+
+    /// A shared holder is a daemon starting inside a test whose own readiness
+    /// wait ends after [`HANG_GUARD`]. A daemon still waiting then belongs to a
+    /// test that has already failed, or to an exclusive holder that is its own
+    /// ancestor, so it fails by name instead of blocking.
+    const SHARED: Self = Self {
+        report_interval: PROGRESS_REPORT_INTERVAL,
+        holder_stall: HANG_GUARD,
+        orphaned_hold: HANG_GUARD,
+        total_wait: HANG_GUARD,
+    };
 }
 
 /// Parent of the per-user lock directory.
@@ -212,9 +223,15 @@ impl HostLock {
     /// exclusive holder only.
     #[must_use]
     pub fn acquire_shared(name: &str, holder: &str) -> Self {
-        Self::acquire_with(name, holder, Mode::Shared, WaitPolicy::HOST, &mut |line| {
-            eprintln!("{line}");
-        })
+        Self::acquire_with(
+            name,
+            holder,
+            Mode::Shared,
+            WaitPolicy::SHARED,
+            &mut |line| {
+                eprintln!("{line}");
+            },
+        )
     }
 
     fn acquire_with(
@@ -478,10 +495,18 @@ mod tests {
     /// Starts a waiter for `name` under `policy`; its reports arrive on the
     /// returned channel, and the thread returns once it holds the lock.
     fn spawn_waiter(name: &str, policy: WaitPolicy) -> (JoinHandle<HostLock>, Receiver<String>) {
+        spawn_waiter_in(name, Mode::Exclusive, policy)
+    }
+
+    fn spawn_waiter_in(
+        name: &str,
+        mode: Mode,
+        policy: WaitPolicy,
+    ) -> (JoinHandle<HostLock>, Receiver<String>) {
         let (report_tx, report_rx) = mpsc::channel();
         let name = name.to_owned();
         let waiter = std::thread::spawn(move || {
-            HostLock::acquire_with(&name, "waiter", Mode::Exclusive, policy, &mut |line| {
+            HostLock::acquire_with(&name, "waiter", mode, policy, &mut |line| {
                 let _ = report_tx.send(line.to_owned());
             })
         });
@@ -630,6 +655,34 @@ mod tests {
         let message = panic_text(failure.as_ref());
         assert!(message.contains("which is hung"), "{message}");
         assert!(message.contains("test=the-hung-holder"), "{message}");
+    }
+
+    #[test]
+    fn a_shared_waiter_behind_an_exclusive_holder_fails_naming_it_instead_of_blocking() {
+        let lock = TestLock::new("shared-stall");
+        let held = HostLock::acquire(&lock.0, "the-exclusive-holder");
+        let policy = WaitPolicy {
+            report_interval: TEST_REPORT_INTERVAL,
+            holder_stall: TEST_REPORT_INTERVAL.saturating_mul(2),
+            orphaned_hold: HANG_GUARD,
+            total_wait: HANG_GUARD,
+        };
+        let (waiter, _reports) = spawn_waiter_in(&lock.0, Mode::Shared, policy);
+
+        let failure = waiter
+            .join()
+            .expect_err("a daemon behind a lock its ancestor holds fails");
+        drop(held);
+
+        let message = panic_text(failure.as_ref());
+        assert!(message.contains("which is hung"), "{message}");
+        assert!(message.contains("test=the-exclusive-holder"), "{message}");
+    }
+
+    #[test]
+    fn the_shared_policy_is_bounded_by_one_hang_guard() {
+        assert_eq!(WaitPolicy::SHARED.total_wait, HANG_GUARD);
+        assert_eq!(WaitPolicy::SHARED.holder_stall, HANG_GUARD);
     }
 
     #[test]

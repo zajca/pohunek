@@ -294,6 +294,7 @@ impl Installation {
     /// The daemon's job definition, as `pohunek service install` renders it.
     pub(crate) fn daemon_definition(&self) -> JobDefinition {
         let deadlines = self.config.deadlines();
+        pohunek_test_support::spawned_daemon::held_host_lock_job_environment(&self.environment);
         JobDefinition::new(JobSpec {
             executable: self.config.daemon_executable(),
             arguments: vec![
