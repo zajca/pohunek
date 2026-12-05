@@ -1446,26 +1446,6 @@ enum RecordedWorker {
 ///
 /// `None` when the host cannot name its boot, because an identity without a
 /// boot could be matched after a reboot.
-/// Holds the shared host lock for the rest of the process.
-///
-/// A registry on the real process table sweeps every same-user process, so a
-/// test that starts an unreadable process (an exclusive holder of the lock)
-/// must not run beside it. A process whose environment sets
-/// [`pohunek_test_support::spawned_daemon::HOST_LOCK_HELD_VARIABLE`] was started
-/// by a test that already holds the lock exclusively and takes nothing.
-#[cfg(feature = "test-util")]
-fn hold_host_lock_shared() {
-    use pohunek_test_support::host_lock::{HostLock, UNREADABLE_HOLDERS};
-    use pohunek_test_support::spawned_daemon::HOST_LOCK_HELD_VARIABLE;
-
-    static HELD: std::sync::OnceLock<Option<HostLock>> = std::sync::OnceLock::new();
-    HELD.get_or_init(|| {
-        std::env::var_os(HOST_LOCK_HELD_VARIABLE)
-            .is_none()
-            .then(|| HostLock::acquire_shared(UNREADABLE_HOLDERS, "a registry on the real host"))
-    });
-}
-
 fn worker_process_record(identity: ProcessIdentity) -> Option<crate::store::WorkerProcess> {
     Some(crate::store::WorkerProcess {
         pid: identity.pid,
@@ -2971,7 +2951,7 @@ impl SessionRegistry {
         supervisor: Arc<dyn WorkerLauncher>,
     ) -> Result<Self, ProtocolError> {
         #[cfg(feature = "test-util")]
-        hold_host_lock_shared();
+        pohunek_test_support::spawned_daemon::hold_host_lock_shared();
         Self::new_production_with_inspector(
             config,
             supervisor,

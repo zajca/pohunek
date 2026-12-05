@@ -58,6 +58,24 @@ pub fn daemon_under_held_host_lock_tokio(command: &mut tokio::process::Command) 
     }
 }
 
+/// Holds the shared host lock for the rest of the process.
+///
+/// A registry on the real process table sweeps every same-user process, so a
+/// test that starts an unreadable process (an exclusive holder of the lock)
+/// must not run beside it. A process whose environment sets
+/// [`HOST_LOCK_HELD_VARIABLE`] was started by a test that already holds the
+/// lock exclusively and takes nothing.
+pub fn hold_host_lock_shared() {
+    use crate::host_lock::{HostLock, UNREADABLE_HOLDERS};
+
+    static HELD: std::sync::OnceLock<Option<HostLock>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        std::env::var_os(HOST_LOCK_HELD_VARIABLE)
+            .is_none()
+            .then(|| HostLock::acquire_shared(UNREADABLE_HOLDERS, "a registry on the real host"))
+    });
+}
+
 /// Makes a spawned test daemon observe the host through the test-host view.
 pub fn use_test_host_view(command: &mut std::process::Command) {
     command.env(TEST_HOST_VIEW_VARIABLE, TEST_HOST_VIEW_READABLE);
