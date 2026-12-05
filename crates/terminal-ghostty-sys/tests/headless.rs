@@ -100,6 +100,39 @@ fn visible_text_is_the_active_rows_and_format_plain_the_history() {
     );
 }
 
+/// The attach repaint formatter: `format_vt` replays the retained history,
+/// `format_vt_active` only the active screen rows.
+#[test]
+fn format_vt_active_leaves_out_the_history_rows() {
+    let mut terminal =
+        HeadlessTerminal::new(&HeadlessConfig::default(), 4, 20).expect("the terminal inits");
+    for index in 0..50 {
+        let line = format!("line-{index:02}\r\n");
+        terminal.feed(line.as_bytes());
+    }
+    let full = terminal
+        .format_vt(true, false, FORMATTER_EXTRAS_ATTACH)
+        .expect("the full repaint formats");
+    let active = terminal
+        .format_vt_active(true, false, FORMATTER_EXTRAS_ATTACH)
+        .expect("the active repaint formats");
+    let full = String::from_utf8_lossy(&full);
+    let active = String::from_utf8_lossy(&active);
+    assert!(
+        full.contains("line-00"),
+        "format_vt keeps the history: {full:?}"
+    );
+    assert!(
+        !active.contains("line-00") && !active.contains("line-45"),
+        "scrolled-off rows are not in the active repaint: {active:?}"
+    );
+    assert!(
+        active.contains("line-49"),
+        "the last line is on the active screen: {active:?}"
+    );
+    assert!(active.len() < full.len());
+}
+
 /// S6: malformed escape sequences and a kitty APC are parsed without
 /// aborting, and the terminal keeps reporting a usable screen afterwards.
 #[test]

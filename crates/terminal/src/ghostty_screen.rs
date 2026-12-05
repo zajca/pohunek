@@ -2,21 +2,18 @@
 //!
 //! All unsafe FFI lives in `pohunek-terminal-ghostty-sys`; this module is safe
 //! code that maps the sys crate onto the screen seam. The repaint body is
-//! `format_vt(unwrap = true, trim = false)` with the attach extras (everything
-//! but the palette), preceded by the same prologue the vt100 backend emits:
-//! the screen switch (`?1049h` on the alternate screen) and `CSI 2J CSI H`,
-//! so an attach clears the client screen on either model (issue #2538 M13/M14).
+//! `format_vt_active(unwrap = true, trim = false)` with the attach extras
+//! (everything but the palette), preceded by the same prologue the vt100
+//! backend emits: the screen switch (`?1049h` on the alternate screen) and
+//! `CSI 2J CSI H`, so an attach clears the client screen on either model
+//! (issue #2538 M13/M14).
 //!
-//! Unlike `visible_text`, the repaint body includes the history rows the
-//! library retained, so an attach or gap repaint of a busy session grows with
-//! the retained history, not with the active screen. Measured at the
-//! 5000-line flood scenario of `crates/terminal/tests/screen_backend.rs`: a
-//! 405,000-byte input repaints as 405,103 bytes (1.0003x), and one SGR pair
-//! per line as 490,103 bytes for 450,000 input (1.089x) — so
-//! `SCROLLBACK_MAX_BYTES` (8 MiB) bounds the retained text (an allocation
-//! estimate), not the formatted output. Bounding the formatter is the open
-//! follow-up (issue #2596 finding 17, #2593 finding 11; plan a-31d1b862e65e
-//! section 6 routes the repaint-history cost there).
+//! The formatter is limited to the active screen rows, so an attach or gap
+//! repaint grows with the screen, never with the history the library retains
+//! (up to `SCROLLBACK_MAX_BYTES`, 8 MiB) and the repaint cost under the output
+//! lock stays bounded. At the 5000-line flood scenario of
+//! `crates/terminal/tests/screen_backend.rs` a 405,000-byte input repaints as
+//! 1,966 bytes.
 
 // Rust guideline compliant 2026-11-27
 
@@ -117,7 +114,8 @@ impl GhosttyScreen {
         let (rows, cols) = terminal.size()?;
         let (cursor_row, cursor_col) = terminal.cursor()?;
         let alternate_screen = terminal.alternate_screen()?;
-        let body = terminal.format_vt(REPAINT_UNWRAP, REPAINT_TRIM, FORMATTER_EXTRAS_ATTACH)?;
+        let body =
+            terminal.format_vt_active(REPAINT_UNWRAP, REPAINT_TRIM, FORMATTER_EXTRAS_ATTACH)?;
         // The vt100 backend's prologue: screen switch first, then the clear,
         // so the repaint also wipes a pre-filled client screen on this model.
         let mut repaint = Vec::new();
