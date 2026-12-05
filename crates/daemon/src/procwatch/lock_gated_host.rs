@@ -3,8 +3,11 @@
 //! A `test-util` daemon on the real process table must not sweep it while a
 //! test holds the unreadable-holder lock exclusively. The lock is taken on a
 //! background thread when the registry is built, so readiness never waits for
-//! an exclusive holder; the observations that enumerate other processes wait
-//! for it first. A release build does not compile this module.
+//! an exclusive holder. Only the read of another process's ownership markers
+//! waits for it: that read is what an unreadable process turns into an
+//! unattributable one, while the startup sweeps of the daemon (journal
+//! collection, worker reconciliation) only list processes. A release build
+//! does not compile this module.
 
 // Rust guideline compliant 2026-09-28
 
@@ -64,17 +67,14 @@ impl ProcessInspector for LockGatedHost {
     }
 
     fn same_user_processes(&self) -> Result<Vec<ProcessFact>, Error> {
-        hold_host_lock_shared();
         self.host.same_user_processes()
     }
 
     fn descendants(&self, root: Pid) -> Result<Vec<ProcessFact>, Error> {
-        hold_host_lock_shared();
         self.host.descendants(root)
     }
 
     fn descendant_identities(&self, root: ProcessIdentity) -> Result<Vec<ProcessIdentity>, Error> {
-        hold_host_lock_shared();
         self.host.descendant_identities(root)
     }
 
