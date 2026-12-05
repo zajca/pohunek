@@ -65,6 +65,51 @@ fn an_osc52_flood_is_recorded_as_a_bounded_counter() {
     );
 }
 
+/// The default history limit is the resize reader's budget: a terminal that
+/// is shrunk to a few rows and grown back shows every row again, so a client
+/// that attaches with a small window and a later large one loses no output.
+#[test]
+fn a_row_shrink_and_grow_restores_the_rows_with_the_default_limit() {
+    const ROWS: u16 = 200;
+    let mut terminal =
+        HeadlessTerminal::new(&HeadlessConfig::default(), ROWS, 120).expect("the terminal inits");
+    let screen: Vec<String> = (1..=ROWS).map(|row| format!("row-{row:03}")).collect();
+    terminal.feed(screen.join("\r\n").as_bytes());
+    let before = terminal.visible_text().expect("the text reads");
+    terminal.resize(2, 120).expect("the shrink applies");
+    terminal.resize(ROWS, 120).expect("the grow applies");
+    assert_eq!(
+        terminal.visible_text().expect("the text reads"),
+        before,
+        "the rows the shrink pushed into history come back on the grow"
+    );
+}
+
+/// The default limit bounds the history a flood leaves behind: far below what
+/// the 8 MiB limit of the spike retains for the same output.
+#[test]
+fn the_default_limit_bounds_the_retained_history() {
+    const SPIKE_SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
+    let flood = |config: &HeadlessConfig| {
+        let mut terminal = HeadlessTerminal::new(config, 24, 80).expect("the terminal inits");
+        let line = format!("{}\r\n", "x".repeat(78));
+        for _ in 0..50_000 {
+            terminal.feed(line.as_bytes());
+        }
+        terminal.scrollback_rows().expect("the rows read")
+    };
+    let default_rows = flood(&HeadlessConfig::default());
+    let spike_rows = flood(&HeadlessConfig {
+        scrollback_max_bytes: SPIKE_SCROLLBACK_BYTES,
+        ..HeadlessConfig::default()
+    });
+    assert!(default_rows > 0, "resize needs some history");
+    assert!(
+        default_rows * 4 < spike_rows,
+        "the default retains {default_rows} rows, the 8 MiB limit {spike_rows}"
+    );
+}
+
 /// The two text views of one terminal: `visible_text` covers the active
 /// screen rows only (the `session.screen` definition), `format_plain` is the
 /// history view and still contains the scrolled-off rows.

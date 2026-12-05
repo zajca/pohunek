@@ -10,7 +10,7 @@
 //!
 //! The formatter is limited to the active screen rows, so an attach or gap
 //! repaint grows with the screen, never with the history the library retains
-//! (up to `SCROLLBACK_MAX_BYTES`, 8 MiB) and the repaint cost under the output
+//! (up to `SCROLLBACK_MAX_BYTES`, 1 MiB, kept for resize) and the repaint cost under the output
 //! lock stays bounded. At the 5000-line flood scenario of
 //! `crates/terminal/tests/screen_backend.rs` a 405,000-byte input repaints as
 //! 1,966 bytes.
