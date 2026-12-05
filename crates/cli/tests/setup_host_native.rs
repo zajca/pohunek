@@ -1605,8 +1605,8 @@ async fn first_run_sets_up_claude_and_codex(host: &FreshHost) {
         version_dir.join(RUNTIME_DIR).join(CATALOG_FILE).is_file(),
         "the release catalog is installed with the version"
     );
-    // Claude's hooks are injected per launch, so setup registers none in its
-    // home; the launch below still reports through them.
+    // The hooks of Claude and Codex are injected per launch, so setup registers
+    // none in either home; the launches below still report through them.
     let claude_home = host.home.join(".claude");
     assert!(!claude_home.join("hooks").exists());
     assert!(
@@ -1615,7 +1615,14 @@ async fn first_run_sets_up_claude_and_codex(host: &FreshHost) {
             .contains(STATE_HOOK),
         "claude's settings register no hook"
     );
-    assert!(host.home.join(".codex").join(STATE_HOOK).is_file());
+    let codex_home = host.home.join(".codex");
+    assert!(!codex_home.join(STATE_HOOK).exists());
+    assert!(
+        !fs::read_to_string(codex_home.join("hooks.json"))
+            .unwrap_or_default()
+            .contains(STATE_HOOK),
+        "codex's hooks.json registers no hook"
+    );
 
     let claude = start_agent(&host.installation, "claude", &host.home).await;
     let codex = start_agent(&host.installation, "codex", &host.home).await;
@@ -1690,19 +1697,22 @@ async fn a_fresh_host_is_set_up_by_one_run_and_a_rerun_changes_nothing() {
     );
 }
 
-/// A positive selection changes only the selected home: with `codex` selected
-/// the Codex hook is installed and the Claude home stays byte-identical
-/// (Claude's hooks are injected per launch, so no run writes there).
+/// A positive selection that names a home whose hooks are injected per launch
+/// is accepted and writes nothing: the plan still lists `codex`, because the
+/// host has that home and its hooks are in effect, but the daemon reports the
+/// home `current`, so no hook is installed and neither the Claude nor the Codex
+/// home changes by a byte.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(
     target_os = "linux",
     ignore = "requires POHUNEK_SYSTEMD_E2E=1, a systemd user manager, and built daemon/worker binaries"
 )]
-async fn a_positive_hook_selection_installs_only_the_selected_home() {
+async fn a_positive_hook_selection_of_a_per_launch_home_is_accepted_and_writes_nothing() {
     let host = FreshHost::new();
     let claude_home = host.home.join(".claude");
     let codex_home = host.home.join(".codex");
-    let claude_before = state_of(std::slice::from_ref(&claude_home));
+    let homes = [claude_home, codex_home];
+    let homes_before = state_of(&homes);
     let selection: HookSelection = "codex".parse().expect("a valid selection");
 
     let planned = plan_selecting(
@@ -1718,21 +1728,16 @@ async fn a_positive_hook_selection_installs_only_the_selected_home() {
         .await
         .expect("the selection applies");
 
-    let attempted: Vec<&str> = outcome
-        .hooks
-        .iter()
-        .map(|hook| hook.integration.as_str())
-        .collect();
-    assert_eq!(attempted, ["codex"], "{:?}", outcome.hooks);
-    assert!(outcome.verdict.hooks_failed.is_empty());
     assert!(
-        codex_home.join(STATE_HOOK).is_file(),
-        "the Codex hook is installed"
+        outcome.hooks.is_empty(),
+        "no hook is installed for a home that is current: {:?}",
+        outcome.hooks
     );
+    assert!(outcome.verdict.hooks_failed.is_empty());
     assert_eq!(
-        state_of(std::slice::from_ref(&claude_home)),
-        claude_before,
-        "the Claude home is byte-identical"
+        state_of(&homes),
+        homes_before,
+        "neither agent home changes by a byte"
     );
 }
 

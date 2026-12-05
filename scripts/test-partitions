@@ -235,7 +235,7 @@ CLI_ALL_LINUX_IGNORED = (
     "setup_host_native::a_config_write_that_fails_part_way_names_the_files_already_created",
     "setup_host_native::a_recorded_catalog_on_an_installed_host_is_a_note_not_an_effect",
     "setup_host_native::a_fresh_host_is_set_up_by_one_run_and_a_rerun_changes_nothing",
-    "setup_host_native::a_positive_hook_selection_installs_only_the_selected_home",
+    "setup_host_native::a_positive_hook_selection_of_a_per_launch_home_is_accepted_and_writes_nothing",
     "setup_host_native::hooks_none_leaves_every_agent_home_untouched",
     "setup_host_native::a_hook_selection_lists_exactly_the_selected_homes",
     "setup_host_native::hook_home_gaps_follow_the_selection",

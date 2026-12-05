@@ -380,7 +380,12 @@ preview, the `--json` result and `--dry-run --json` list only the selected
 homes (`integrations`, `hermes_homes` and the `gaps` about the config home of a
 selected profile; a gap about the runtime or its default home is always
 listed), and the apply touches no other agent
-home: `--hooks none` leaves every agent home byte-identical. Packages, profile
+home: `--hooks none` leaves every agent home byte-identical. A home whose hooks
+are injected per launch (Claude through `claude-launch-hook-v1`, Codex through
+`codex-launch-hook-v1`) is listed and may be selected like any other, but the
+daemon reports it `current` with nothing installed, so setup writes nothing to
+it, selected or not; the selection still decides which Hermes homes and which
+homes with an installed hook handler setup acts on. Packages, profile
 pins and config files do not depend on the selection. A selection naming an
 agent or profile that has no home on this host fails with the usage exit status
 2 and the code `setup_hooks_unknown` before anything is changed; the message
