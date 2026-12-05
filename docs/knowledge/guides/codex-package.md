@@ -324,10 +324,34 @@ composer.
   holds, per flow (spawn, follow-up through `send_input` and `followup_task`,
   resume after close, an interrupted turn, a close of a running child), the hook
   events in order and their key sets. A resumed child fires no `SubagentStart`,
-  an interrupted or closed child fires no `SubagentStop` (its row stays
-  `running` until a later stop or the end of the runtime, and counts against
-  Codex's own 64 running children only), and a `multi_agent_v2`
-  child fires no `UserPromptSubmit`. The opt-in test
+  an interrupted or closed child fires no `SubagentStop`, and a `multi_agent_v2`
+  child fires no `UserPromptSubmit`. The model-request hooks fill that gap
+  (`PreModelRequest` and `PostModelRequest` exist from 0.164.0, the package
+  minimum): every request of a child carries its `agent_id`, so a follow-up or
+  resumed turn reopens the row as `running`, and an interrupt that lands while a
+  request streams ends that request with a `PostModelRequest` of status
+  `cancelled`, which ends the row as `cancelled`, and a request that failed (`PostModelRequest` of status `failed`)
+  ends it as `failed` until the retry's `PreModelRequest` reopens it. Codex fires
+  nothing for an interrupt that lands while a tool runs (the turn's last request
+  completed), and a closed running child delivers its
+  cancelled request only when its async hook starts before the process exits, so
+  those rows stay `running` until a later stop or the end of the runtime. The
+  same holds when the hook script's clock read puts a request's `PostModelRequest`
+  before its own `PreModelRequest` (a request that fails within about 15 ms, as a
+  stream that fails to open does): the row ends and is reopened as `running`.
+  Ordering the hooks exactly needs `turn_id` on the subagent claim, which is not
+  taken. Both
+  hooks are registered `async: true` (the trusted hash carries it): Codex awaits a
+  synchronous `PreModelRequest` hook before the request and holds tool dispatch
+  (`defer_tool_dispatch`) for a synchronous `PostModelRequest` hook. They fire
+  for the root's requests too, which carry no `agent_id`; each hook exits without
+  a claim or a trace line, at the cost of one `sh` and one interpreter start.
+  Measured on the development host, that is 15.4 ms of wall time for a
+  `PreModelRequest` and 15.5 ms for a `PostModelRequest` (a bare `python3 -I`
+  start is 6.8 ms), so about 31 ms of host time per root request, taken beside
+  the request because the hooks are async. The sequences file records each
+  child's requests as `child_model_requests`, counts and not an order, as the
+  async hooks are ordered against nothing. The opt-in test
   `a_real_codex_produces_the_committed_subagent_hook_sequences` records the
   flows again from the real `codex` through the loopback Responses stub and
   compares them with the file; it refuses a `codex` that is not the locked

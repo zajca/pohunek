@@ -40,13 +40,20 @@ const E2E_VARIABLE: &str = "POHUNEK_CODEX_E2E";
 
 /// The hook events the probe records, with the names Codex uses in its trust
 /// keys.
-const PROBED: [(&str, &str); 5] = [
+const PROBED: [(&str, &str); 7] = [
     ("SessionStart", "session_start"),
     ("UserPromptSubmit", "user_prompt_submit"),
     ("SubagentStart", "subagent_start"),
     ("SubagentStop", "subagent_stop"),
     ("Stop", "stop"),
+    ("PreModelRequest", "pre_model_request"),
+    ("PostModelRequest", "post_model_request"),
 ];
+
+/// The probed events registered as async. Codex awaits a synchronous
+/// `PreModelRequest` hook before it sends the request, and a synchronous
+/// `PostModelRequest` hook makes it hold tool dispatch (`defer_tool_dispatch`).
+const ASYNC_PROBED: [&str; 2] = ["PreModelRequest", "PostModelRequest"];
 
 /// The id the recordings give the one child agent of a flow.
 const SYNTHETIC_AGENT_ID: &str = "agent-child-1";
@@ -74,6 +81,11 @@ const TOOL_EVIDENCE: [(&str, &str); 8] = [
     ("close_running_v1", "not_found"),
 ];
 
+/// Flows that end with the child's runtime closing under a running request.
+/// Codex delivers that request's cancelled `PostModelRequest` only when its
+/// async hook starts before the process exits, so the count is not recorded.
+const CANCEL_RACES_EXIT: [&str; 1] = ["close_running_v1"];
+
 /// Flows that need the `multi_agent_v2` tools.
 const V2_FLOWS: [&str; 2] = ["followup_v2", "interrupted_v2"];
 
@@ -97,10 +109,10 @@ fn every_scripted_flow_has_a_committed_sequence_and_the_other_way_round() {
 
 /// The hash Codex expects in `[hooks.state."<hooks.json>:<event>:0:0"]` for a
 /// command hook of one group and one handler.
-fn trusted_hash(trust_event: &str, command: &str) -> String {
+fn trusted_hash(trust_event: &str, command: &str, is_async: bool) -> String {
     // Keys in sorted order, as the canonical form of the hook identity.
     let identity = format!(
-        "{{\"event_name\":{event},\"hooks\":[{{\"async\":false,\"command\":{command},\"timeout\":{timeout},\"type\":\"command\"}}]}}",
+        "{{\"event_name\":{event},\"hooks\":[{{\"async\":{is_async},\"command\":{command},\"timeout\":{timeout},\"type\":\"command\"}}]}}",
         event = Value::from(trust_event),
         command = Value::from(command),
         timeout = hook_timeout_secs(),
@@ -141,7 +153,7 @@ fn write_probed_home(root: &Path, stub: &ResponsesStub, flow: &str) -> ProbedHom
         .map(|(event, _)| {
             (
                 *event,
-                json!([{ "hooks": [{ "type": "command", "command": command, "timeout": hook_timeout_secs() }] }]),
+                json!([{ "hooks": [{ "type": "command", "command": command, "timeout": hook_timeout_secs(), "async": ASYNC_PROBED.contains(event) }] }]),
             )
         })
         .collect();
@@ -161,12 +173,12 @@ fn write_probed_home(root: &Path, stub: &ResponsesStub, flow: &str) -> ProbedHom
         model = responses_stub::MODEL_ID,
         base = stub.base_url(),
     );
-    for (_, trust_event) in PROBED {
+    for (event, trust_event) in PROBED {
         write!(
             config,
             "\n[hooks.state.\"{path}:{trust_event}:0:0\"]\ntrusted_hash = \"{hash}\"\n",
             path = hooks_path.display(),
-            hash = trusted_hash(trust_event, &command),
+            hash = trusted_hash(trust_event, &command, ASYNC_PROBED.contains(&event)),
         )
         .expect("writing to a String is infallible");
     }
@@ -237,13 +249,16 @@ fn observe(log: &Path) -> Observed {
         .collect();
     let mut root_events = Vec::new();
     let mut child_events = Vec::new();
+    let mut child_model_requests: BTreeMap<String, u32> = BTreeMap::new();
     let mut key_sets = BTreeMap::new();
     let mut agent_ids = Vec::new();
     for record in &records {
         let event = record["hook_event_name"].as_str().expect("event name");
         let child = record.get("agent_id").is_some_and(|id| !id.is_null());
         let label = match (event, child) {
-            ("UserPromptSubmit", true) => "UserPromptSubmit (child)".to_owned(),
+            ("UserPromptSubmit" | "PreModelRequest" | "PostModelRequest", true) => {
+                format!("{event} (child)")
+            }
             (name, _) => name.to_owned(),
         };
         let mut keys: Vec<String> = record
@@ -260,8 +275,21 @@ fn observe(log: &Path) -> Observed {
             );
         }
         if child {
-            child_events.push(event.to_owned());
             agent_ids.push(record["agent_id"].as_str().expect("agent id").to_owned());
+        }
+        // The model-request hooks run async, so Codex does not order them
+        // against the other events: a child's are counted by how the request
+        // ended, and the root's are not recorded.
+        if matches!(event, "PreModelRequest" | "PostModelRequest") {
+            if child {
+                let entry = match record["status"].as_str() {
+                    Some(status) => format!("{event}:{status}"),
+                    None => event.to_owned(),
+                };
+                *child_model_requests.entry(entry).or_insert(0u32) += 1;
+            }
+        } else if child {
+            child_events.push(event.to_owned());
         } else {
             root_events.push(event.to_owned());
         }
@@ -292,7 +320,12 @@ fn observe(log: &Path) -> Observed {
         })
         .collect();
     Observed {
-        sequence: json!({ "root_events": root_events, "child_events": child_events, "events": events }),
+        sequence: json!({
+            "root_events": root_events,
+            "child_events": child_events,
+            "child_model_requests": child_model_requests,
+            "events": events,
+        }),
         key_sets,
         path_relations,
     }
@@ -445,6 +478,17 @@ async fn a_real_codex_produces_the_committed_subagent_hook_sequences() {
         assert_eq!(
             expected["child_events"], seen["child_events"],
             "{flow}: child events"
+        );
+        let mut seen_requests = seen["child_model_requests"].clone();
+        if CANCEL_RACES_EXIT.contains(&flow) {
+            seen_requests
+                .as_object_mut()
+                .expect("model request counts")
+                .remove("PostModelRequest:cancelled");
+        }
+        assert_eq!(
+            expected["child_model_requests"], seen_requests,
+            "{flow}: the child's model requests"
         );
         assert_eq!(
             expected["events"], seen["events"],

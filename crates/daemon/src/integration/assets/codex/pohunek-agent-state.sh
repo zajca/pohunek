@@ -3,7 +3,7 @@
 # managed by pohunek; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # POHUNEK_INTEGRATION_ID=@POHUNEK_AGENT_ID@
-# POHUNEK_INTEGRATION_VERSION=18
+# POHUNEK_INTEGRATION_VERSION=19
 #
 # Session and subagent lifecycle hook: report active-agent identity, capture the
 # native session id for direct-session resume, and journal sanitized child state.
@@ -16,7 +16,7 @@ set -eu
 
 action="${1:-}"
 case "$action" in
-  session|subagent-start|subagent-stop) ;;
+  session|subagent-start|subagent-stop|model-request-pre|model-request-post) ;;
   *) exit 0 ;;
 esac
 
@@ -47,7 +47,19 @@ agent = "@POHUNEK_AGENT_ID@"
 ACTION_SESSION = "session"
 ACTION_SUBAGENT_START = "subagent-start"
 ACTION_SUBAGENT_STOP = "subagent-stop"
-ACTIONS = (ACTION_SESSION, ACTION_SUBAGENT_START, ACTION_SUBAGENT_STOP)
+ACTION_MODEL_REQUEST_PRE = "model-request-pre"
+ACTION_MODEL_REQUEST_POST = "model-request-post"
+ACTIONS = (
+    ACTION_SESSION,
+    ACTION_SUBAGENT_START,
+    ACTION_SUBAGENT_STOP,
+    ACTION_MODEL_REQUEST_PRE,
+    ACTION_MODEL_REQUEST_POST,
+)
+# `PostModelRequest` statuses of a request that ended without its turn
+# completing, each reported as the subagent outcome of the same name. A
+# completed request ends one request, not the turn, and claims nothing.
+MODEL_REQUEST_ENDED = ("cancelled", "failed")
 TIMESTAMP_MS_FACTOR = 1000
 SOCKET_TIMEOUT_SECS = 0.5
 RESPONSE_BYTES = 4096
@@ -265,11 +277,12 @@ def read_hook_input():
         return {}, ("input_invalid", "not_json")
     if not isinstance(parsed, dict):
         return {}, ("input_invalid", "not_object")
-    fields = (
-        ("agent_id", "agent_type", "parent_agent_id")
-        if action in (ACTION_SUBAGENT_START, ACTION_SUBAGENT_STOP)
-        else ("session_id", "transcript_path")
-    )
+    if action in (ACTION_SUBAGENT_START, ACTION_SUBAGENT_STOP):
+        fields = ("agent_id", "agent_type", "parent_agent_id")
+    elif action in (ACTION_MODEL_REQUEST_PRE, ACTION_MODEL_REQUEST_POST):
+        fields = ("agent_id", "agent_type", "status")
+    else:
+        fields = ("session_id", "transcript_path")
     return {field: parsed.get(field) for field in fields}, None
 
 
@@ -442,7 +455,7 @@ def send_worker_identity():
     return send_worker(request)
 
 
-def send_worker_subagent(request_type):
+def send_worker_subagent(request_type, outcome="completed"):
     problem = worker_route_problem()
     if problem is not None:
         trace(*problem)
@@ -469,7 +482,7 @@ def send_worker_subagent(request_type):
         request["agent_type"] = agent_type if isinstance(agent_type, str) else None
         request["parent_id"] = parent_id if isinstance(parent_id, str) else None
     else:
-        request["outcome"] = "completed"
+        request["outcome"] = outcome
     send_worker(request)
 
 
@@ -568,6 +581,17 @@ if action == ACTION_SUBAGENT_START:
 
 if action == ACTION_SUBAGENT_STOP:
     send_worker_subagent("subagent_stop")
+    raise SystemExit(0)
+
+if action in (ACTION_MODEL_REQUEST_PRE, ACTION_MODEL_REQUEST_POST):
+    # The provider fires these hooks for every model request. A request without an
+    # `agent_id` is the root's and is not a subagent claim, so it leaves no trace.
+    if input_problem is None and not hook_input.get("agent_id"):
+        raise SystemExit(0)
+    if action == ACTION_MODEL_REQUEST_PRE:
+        send_worker_subagent("subagent_start")
+    elif hook_input.get("status") in MODEL_REQUEST_ENDED:
+        send_worker_subagent("subagent_stop", hook_input["status"])
     raise SystemExit(0)
 
 def once(build):

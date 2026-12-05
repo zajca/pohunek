@@ -16,9 +16,9 @@ crates/cli/tests/pi_package.rs 3682
 crates/cli/tests/session_process_api.rs 3763
 crates/client/src/transport.rs 4289
 crates/daemon/src/detect/mod.rs 4151
-crates/daemon/src/integration/mod.rs 7312
+crates/daemon/src/integration/mod.rs 7307
 crates/daemon/src/integration/removal_tests.rs 3471
-crates/daemon/src/integration/worker_hook_tests.rs 8626
+crates/daemon/src/integration/worker_hook_tests.rs 8610
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
 crates/daemon/src/session/mod.rs 11717

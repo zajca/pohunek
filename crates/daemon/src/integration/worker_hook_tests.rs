@@ -1808,7 +1808,7 @@ mod subagent_sequences {
         Rows::from([((CODEX.to_owned(), id.to_owned()), SubagentPhase::Running)])
     }
 
-    /// A Codex child whose turn was interrupted fires no stop for it, and
+    /// A Codex child whose turn was interrupted fires no `SubagentStop` for it, and
     /// neither does a child closed while it runs (`interrupt_agent`,
     /// `send_input` with `interrupt`, `close_agent`). Its row stays running
     /// until the runtime ends, which retires it as lost (#916 D2).
@@ -1853,23 +1853,7 @@ mod subagent_sequences {
         }
     }
 
-    /// An interrupted first turn leaves its child running; the stop of the
-    /// turn that follows completes it (#916 D2).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_interrupted_codex_child_completes_at_its_later_stop() {
-        let events = codex_lifecycle("interrupted_v1");
-        assert_eq!(events, ["SubagentStart", "SubagentStop"]);
-        let root = crate::test_support::scoped_dir("ph-subagent-codex-interrupted-");
-        let steps = vec![
-            codex_hook(&events[0], CODEX_CHILD),
-            Step::Checkpoint(codex_running(CODEX_CHILD)),
-            codex_hook(&events[1], CODEX_CHILD),
-        ];
-        replay(&root, steps, &codex_completed(CODEX_CHILD))
-            .await
-            .finish()
-            .await;
-    }
+    mod model_request_scenarios;
 
     /// `input` with a `padding` field that makes its JSON text exactly
     /// `bytes` long. Providers send fields the hook does not read, so the

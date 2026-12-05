@@ -4,10 +4,52 @@
   "format": {
     "key_sets": "The sorted top-level keys of each hook input the probe saw. `UserPromptSubmit (child)` is a UserPromptSubmit that carries an agent_id.",
     "path_relations": "How the transcript paths of the hook inputs relate, checked in every flow that records the events: the SubagentStart transcript_path is the child's own (it differs from the root session's), the SubagentStop transcript_path is the root session's and its agent_transcript_path is the child's.",
-    "sequences": "One entry per flow. `root_events` is the hook events of the root agent in order, `child_events` those that carry the child's agent_id, in order. The two lists are not ordered against each other. Every child event of a flow carries the same agent_id. `events` is the SubagentStart and SubagentStop inputs of the flow in order, reduced to hook_event_name, agent_id and agent_type, with the synthetic id `agent-child-1` for the one child. No transcript, prompt, path or real id is kept.",
+    "sequences": "One entry per flow. `root_events` is the hook events of the root agent in order, `child_events` those that carry the child's agent_id, in order. The two lists are not ordered against each other. Every child event of a flow carries the same agent_id. `events` is the SubagentStart and SubagentStop inputs of the flow in order, reduced to hook_event_name, agent_id and agent_type, with the synthetic id `agent-child-1` for the one child. No transcript, prompt, path or real id is kept. `child_model_requests` counts the child's PreModelRequest and PostModelRequest inputs, the latter by how the request ended (`PostModelRequest:completed`, `PostModelRequest:cancelled`). Those two hooks are registered async, so Codex orders them against nothing: they are counted and kept out of `child_events`, and the root's are not recorded. A child's PreModelRequest carries agent_id and agent_type and no parent_agent_id. The cancelled PostModelRequest of `close_running_v1` is delivered only when its async hook starts before the process exits, so that flow does not record it.",
     "tools": "The multi-agent tool family the flow drives: multi_agent_v1 (spawn_agent, send_input, wait_agent, close_agent, resume_agent) or multi_agent_v2 (spawn_agent, followup_task, interrupt_agent, list_agents, wait_agent; `multi_agent_v2 = true` under [features])."
   },
   "key_sets": {
+    "PostModelRequest": [
+      "cwd",
+      "error",
+      "hook_event_name",
+      "model",
+      "session_id",
+      "status",
+      "token_usage",
+      "transcript_path",
+      "turn_id"
+    ],
+    "PostModelRequest (child)": [
+      "agent_id",
+      "agent_type",
+      "cwd",
+      "error",
+      "hook_event_name",
+      "model",
+      "session_id",
+      "status",
+      "token_usage",
+      "transcript_path",
+      "turn_id"
+    ],
+    "PreModelRequest": [
+      "cwd",
+      "hook_event_name",
+      "model",
+      "session_id",
+      "transcript_path",
+      "turn_id"
+    ],
+    "PreModelRequest (child)": [
+      "agent_id",
+      "agent_type",
+      "cwd",
+      "hook_event_name",
+      "model",
+      "session_id",
+      "transcript_path",
+      "turn_id"
+    ],
     "SessionStart": [
       "cwd",
       "hook_event_name",
@@ -106,7 +148,11 @@
           "agent_type": "default",
           "hook_event_name": "SubagentStop"
         }
-      ]
+      ],
+      "child_model_requests": {
+        "PostModelRequest:completed": 1,
+        "PreModelRequest": 1
+      }
     },
     "followup_v1": {
       "tools": "multi_agent_v1",
@@ -139,7 +185,11 @@
           "agent_type": "default",
           "hook_event_name": "SubagentStop"
         }
-      ]
+      ],
+      "child_model_requests": {
+        "PostModelRequest:completed": 2,
+        "PreModelRequest": 2
+      }
     },
     "followup_v2": {
       "tools": "multi_agent_v2",
@@ -170,7 +220,11 @@
           "agent_type": "default",
           "hook_event_name": "SubagentStop"
         }
-      ]
+      ],
+      "child_model_requests": {
+        "PostModelRequest:completed": 2,
+        "PreModelRequest": 2
+      }
     },
     "resume_after_close": {
       "tools": "multi_agent_v1",
@@ -203,7 +257,11 @@
           "agent_type": "default",
           "hook_event_name": "SubagentStop"
         }
-      ]
+      ],
+      "child_model_requests": {
+        "PostModelRequest:completed": 2,
+        "PreModelRequest": 2
+      }
     },
     "interrupted_v1": {
       "tools": "multi_agent_v1",
@@ -230,7 +288,12 @@
           "agent_type": "default",
           "hook_event_name": "SubagentStop"
         }
-      ]
+      ],
+      "child_model_requests": {
+        "PostModelRequest:cancelled": 1,
+        "PostModelRequest:completed": 1,
+        "PreModelRequest": 2
+      }
     },
     "interrupted_v2": {
       "tools": "multi_agent_v2",
@@ -249,7 +312,11 @@
           "agent_type": "default",
           "hook_event_name": "SubagentStart"
         }
-      ]
+      ],
+      "child_model_requests": {
+        "PostModelRequest:cancelled": 1,
+        "PreModelRequest": 1
+      }
     },
     "close_running_v1": {
       "tools": "multi_agent_v1",
@@ -269,7 +336,10 @@
           "agent_type": "default",
           "hook_event_name": "SubagentStart"
         }
-      ]
+      ],
+      "child_model_requests": {
+        "PreModelRequest": 1
+      }
     }
   }
 }

@@ -139,7 +139,7 @@ spelling of an earlier version is accepted any more.
 Notification hooks deliver through the worker socket when
 `POHUNEK_WORKER_SOCKET_PATH` is set and fall back to the daemon socket otherwise;
 the worker's `notification_create` and `prompt_accepted` hook requests are additive to the private
-worker protocol, so a worker that predates them simply refuses them. Managed hook assets carry `POHUNEK_INTEGRATION_VERSION=18` and send the `{minimum, maximum}` range of the protocol their session launched with; installed hooks of an earlier version keep working unchanged on protocol 5 sessions.
+worker protocol, so a worker that predates them simply refuses them. Managed hook assets carry `POHUNEK_INTEGRATION_VERSION=19` and send the `{minimum, maximum}` range of the protocol their session launched with; installed hooks of an earlier version keep working unchanged on protocol 5 sessions.
 
 Clients should call `daemon.health` after opening a control connection to learn
 the daemon build version and protocol version, but `daemon.health` is not a
@@ -3937,7 +3937,7 @@ reporting after a daemon upgrade to protocol 5 (its hooks announce `4..=4` and
 are refused) until it is relaunched. `pid` is the OS process id for the active nested agent. When present, the daemon
 binds the active claim to that process and clears the claim when procwatch sees
 the process exit. The shipped integration state hooks use
-`POHUNEK_INTEGRATION_VERSION=18`, run their interpreter in isolated mode (`-I`,
+`POHUNEK_INTEGRATION_VERSION=19`, run their interpreter in isolated mode (`-I`,
 so the session working directory never shadows the standard library), read the
 worker instance from `POHUNEK_WORKER_INSTANCE_ID`, read
 provider JSON through a bounded direct pipe without staging it on disk, and send the hook process's parent PID on
