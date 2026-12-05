@@ -108,15 +108,18 @@ impl Fixture {
     /// [`wait_until`]. The probe that would run past the guard panics first
     /// with what the session reached (#2621): the stub's request count for
     /// `prompt`, the last background kinds, the worker's snapshot events, the
-    /// hook trace and the worker log. Read the evidence by the first source
-    /// that names a reason:
-    /// - a hook-trace `reason` other than the lifecycle markers `hook_started`
-    ///   and `hook_finished` (for example `no_snapshot` or `worker_*`): the
-    ///   state hook dropped the report before it reached the worker;
-    /// - an `identity.reason` or `background.reason` in the worker events: the
-    ///   worker received the report and refused it;
-    /// - neither, with a request at the stub: the Bash reply or the `Stop` hook
-    ///   never ran.
+    /// hook trace and the worker log. Three readings, in this order:
+    /// - the worker named a reason: an `identity.reason` or `background.reason`
+    ///   in the worker events, or `worker_refused` in the hook trace (the worker
+    ///   answered `ok: false`);
+    /// - the hook named a drop: a hook-trace `reason` that is none of the
+    ///   lifecycle markers `hook_started` and `hook_finished`, `worker_refused`,
+    ///   `worker_timeout` and `worker_closed` (for example `no_snapshot`,
+    ///   `input_*` or `worker_socket_missing`): the hook dropped the report
+    ///   itself. `worker_timeout` and `worker_closed` are ambiguous: the report
+    ///   may have reached the worker, so only the worker events decide;
+    /// - neither named anything, with a request at the stub: the Bash reply or
+    ///   the `Stop` hook never ran.
     async fn wait_for_stage<F, Fut>(&self, id: &str, prompt: &str, what: &str, ready: F)
     where
         F: Fn() -> Fut,
@@ -131,9 +134,10 @@ impl Fixture {
                 start.elapsed() + EVIDENCE_MARGIN < HANG_GUARD,
                 "hang guard of {HANG_GUARD:?} nearly reached after {:?} waiting for {what}: {} model \
                  request(s) ended with the shell prompt, last background kinds {:?}, snapshot \
-                 events {:?}, hook trace (a `reason` besides hook_started and hook_finished: the hook \
-                 dropped the report): {:?}, worker events (an `identity.reason` or \
-                 `background.reason`: the worker refused the report): {:?}",
+                 events {:?}, hook trace (worker_refused: the worker refused; worker_timeout and \
+                 worker_closed: unknown; any other reason besides hook_started and \
+                 hook_finished: the hook dropped the report): {:?}, worker events (an \
+                 `identity.reason` or `background.reason`: the worker refused the report): {:?}",
                 start.elapsed(),
                 self.stub.requests_with_prompt(prompt),
                 self.background_kinds(id).await,
