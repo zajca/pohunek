@@ -40,6 +40,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ed25519_dalek::SigningKey;
+use futures::FutureExt as _;
 use native::Installation;
 use package::{IndexChannel, ANCHOR_FILE_NAME, INDEX_CHANNEL_FILE_NAME};
 
@@ -58,6 +59,7 @@ use pohunek_platform::supervisor::UnitEnvironment;
 use pohunek_service_config::runtimes::{EnsureReport, PackageStatus};
 use pohunek_test_support::catalog::{key_id, test_key};
 use pohunek_test_support::fs::copy_shell_image;
+use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::workspace_root;
 use protocol::{method, SessionId, SessionNewParams};
 use serde_json::{json, Value};
@@ -1386,24 +1388,26 @@ async fn wait_native_reference(
     native: &str,
     log: &Path,
 ) {
-    let deadline = std::time::Instant::now() + native::WAIT;
-    loop {
-        let reported = installation
+    let what = format!("{session} reports {native}");
+    let wait = wait_until(&what, || async {
+        installation
             .client()
             .await
             .call::<method::SessionInspect>(SessionId(session.to_owned()))
             .await
             .ok()
-            .filter(|info| info.native_session_id.as_deref() == Some(native));
-        if reported.is_some() {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for {session} reports {native}; agent log:\n{}",
+            .filter(|info| info.native_session_id.as_deref() == Some(native))
+    });
+    if let Err(panic) = std::panic::AssertUnwindSafe(wait).catch_unwind().await {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("the wait panicked");
+        panic!(
+            "{reason}\nagent log:\n{}",
             fs::read_to_string(log).unwrap_or_else(|error| format!("unreadable: {error}"))
         );
-        tokio::time::sleep(native::POLL).await;
     }
 }
 
