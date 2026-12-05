@@ -2,8 +2,9 @@
 # more than 3,000 lines, per file. Format: `<workspace-relative path> <count>`.
 # Counts may only go down and an entry disappears when its file does;
 # regenerate with the ignored `regenerate_file_size_baseline` test.
+# raised: crates/cli/src/commands/attach.rs 7550 #2715 the kept-terminal mode reset and its four stream scenarios belong to the attach loop; the split of the already 7.3k-line file is tracked in #2729
 # raised: crates/daemon/tests/package_methods.rs 6904 #2702 the Codex pre-release probe adds tests; the split is planned there
-crates/cli/src/commands/attach.rs 7365
+crates/cli/src/commands/attach.rs 7550
 crates/cli/src/commands/session.rs 5261
 crates/cli/src/lib.rs 3409
 crates/cli/src/service/engine.rs 4803

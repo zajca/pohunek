@@ -1026,8 +1026,9 @@ fn the_cleanup_debt_survives_the_small_terminal_reset() {
 }
 
 /// A terminal the previous stream kept is reset before the snapshot repaint of
-/// an attach that presents no resume point: the repaint only switches modes on,
-/// so a mode the old stream set would otherwise stay on. (#2715)
+/// an attach that presents no resume point: the repaint never switches mouse,
+/// focus or the alternate screen off, so a mode the old stream set would
+/// otherwise stay on. (#2715)
 #[test]
 fn a_small_terminal_reattach_resets_the_kept_modes_before_the_repaint() {
     let scenario = Scenario::start(
