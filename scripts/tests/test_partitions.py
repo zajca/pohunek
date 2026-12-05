@@ -1958,6 +1958,25 @@ class IgnoredBucketTests(ScriptScenario):
         self.assertIn("a_later_setup_probe (pohunek-cli)", result.stderr)
         self.assertIn("matches no MACOS_BUCKETS bucket", result.stderr)
 
+    def test_the_fixture_bucket_selects_the_spawned_daemon_isolation_holder(self):
+        # The daemon alternative of the fixture bucket, as nextest reads it: a
+        # regex over the test name inside the pohunek-daemon package.
+        alternative = re.compile(
+            r"\(package\(=pohunek-daemon\) and test\(/(?P<regex>[^/]+)/\)\)")
+        regexes = [
+            match["regex"]
+            for match in alternative.finditer(partitions.MACOS_BUCKETS["fixture"].expression)
+        ]
+        self.assertTrue(regexes, "the fixture bucket has no daemon test-name alternative")
+        for name in ("hold", "unreadable_holder"):
+            with self.subTest(name=name):
+                self.assertTrue(
+                    any(re.search(regex, name) for regex in regexes),
+                    f"no daemon alternative of the fixture bucket selects {name}",
+                )
+        # The alternative that only named `hold` rejects the holder.
+        self.assertIsNone(re.search(r"(^|::)hold$", "unreadable_holder"))
+
     def test_the_check_needs_an_archive(self):
         result = self.run_script("check-ignored-buckets")
         self.assertNotEqual(result.returncode, 0)
