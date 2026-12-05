@@ -376,6 +376,11 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         "scan of the daemon and session-worker sources against the detached-spawn baseline",
     ),
     (
+        "crates/xtask/tests/host_lock_guard.rs",
+        &["crates"],
+        "scan of every crate's test code for unreadable-holder producers and real-host registries that skip the host lock",
+    ),
+    (
         "crates/xtask/tests/file_size_ratchet.rs",
         &["crates"],
         "scan of every crate's Rust sources against the file-size baseline",
