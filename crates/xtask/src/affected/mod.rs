@@ -415,13 +415,13 @@ const RULES: &[Rule] = &[
              binary(=timing_deadline_ratchet) | \
              binary(=production_deadline_ratchet) | \
              binary(=lifecycle_result_ratchet) | binary(=detached_spawn_ratchet) | \
-             binary(=file_size_ratchet) | \
+             binary(=file_size_ratchet) | binary(=host_lock_guard) | \
              binary(=exact_filter_guard) | binary(=dependency_policy) | \
              binary(=claude_canary_capture) | \
              (binary(=affected_ci) and test(=every_repository_read_of_the_test_code_selects_its_reader)) | \
              (kind(lib) and test(/^affected::tests::/))",
         )]),
-        "every crate's sources and manifests, scanned by xtask's repository guards (hermetic_scan, no_special_dispatch, test_artifact_lookup_guard, timing_ratchet, timing_deadline_ratchet, production_deadline_ratchet, lifecycle_result_ratchet, detached_spawn_ratchet, file_size_ratchet, exact_filter_guard, the affected guard and include scan), resolved by its dependency_policy test, and built into the head binaries its claude_canary_capture test drives",
+        "every crate's sources and manifests, scanned by xtask's repository guards (hermetic_scan, no_special_dispatch, test_artifact_lookup_guard, timing_ratchet, timing_deadline_ratchet, production_deadline_ratchet, lifecycle_result_ratchet, detached_spawn_ratchet, file_size_ratchet, host_lock_guard, exact_filter_guard, the affected guard and include scan), resolved by its dependency_policy test, and built into the head binaries its claude_canary_capture test drives",
     ),
     rule(
         Pattern::Dir("runtime-packages"),
