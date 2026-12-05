@@ -26,6 +26,14 @@
 #   --notes FILE Release-notes file with one line naming each schema or protocol
 #                constant that changed since the previous tag (required when
 #                any changed; see the compatibility check below).
+#   --check-forward-port TAG
+#                Verify, without the network, that the main ref carries the
+#                release TAG: its workspace version is not below TAG, its
+#                docs/knowledge/log.md has the "## X.Y.Z" section and the
+#                log.d fragments TAG's release commit folded are gone. A
+#                release cut from a branch other than main runs it after
+#                tagging and exits non-zero until main carries the release.
+#                POHUNEK_MAIN_REF names the ref (default origin/main).
 
 set -eu
 
@@ -51,6 +59,8 @@ push=true
 bump=""
 notes_file=""
 expect_notes=false
+expect_check_tag=false
+check_tag=""
 
 for arg in "$@"; do
   if [ "$expect_notes" = true ]; then
@@ -58,14 +68,20 @@ for arg in "$@"; do
     expect_notes=false
     continue
   fi
+  if [ "$expect_check_tag" = true ]; then
+    check_tag="$arg"
+    expect_check_tag=false
+    continue
+  fi
   case "$arg" in
     --notes) expect_notes=true ;;
+    --check-forward-port) expect_check_tag=true ;;
     --dry-run) dry_run=true ;;
     --no-push) push=false ;;
     patch | minor | major) bump="$arg" ;;
     [0-9]*.[0-9]*.[0-9]*) bump="$arg" ;;
     -h | --help)
-      sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) pohunek_fail "unknown argument: $arg (use patch|minor|major|X.Y.Z, --dry-run, --no-push, --notes FILE)" ;;
@@ -73,11 +89,78 @@ for arg in "$@"; do
 done
 
 [ "$expect_notes" = false ] || pohunek_fail "--notes needs a file argument"
-[ -n "$bump" ] || pohunek_fail "usage: scripts/release <patch|minor|major|X.Y.Z> [--dry-run] [--no-push] [--notes FILE]"
+[ "$expect_check_tag" = false ] || pohunek_fail "--check-forward-port needs a tag argument"
+[ -n "$check_tag" ] || [ -n "$bump" ] || pohunek_fail "usage: scripts/release <patch|minor|major|X.Y.Z> [--dry-run] [--no-push] [--notes FILE]"
 
 pohunek_need_cmd git
-pohunek_need_cmd cargo
 pohunek_need_cmd python3
+
+# The workspace version of a Cargo.toml read from stdin.
+pohunek_manifest_version() {
+  awk '
+    /^\[workspace\.package\]/ { in_pkg = 1; next }
+    /^\[/ { in_pkg = 0 }
+    in_pkg && /^version[[:space:]]*=/ {
+      gsub(/[^0-9.]/, "")
+      print
+      exit
+    }
+  '
+}
+
+# Succeeds when $1 >= $2 as dotted versions.
+pohunek_version_at_least() {
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]
+}
+
+# Fails unless the main ref carries release tag $1: a workspace version that is
+# not below the tag (the runtime catalog sequence derives from it), the
+# docs/knowledge/log.md section of the release, and no log.d fragment the
+# release commit folded. Local refs only; a release cut from a maintenance
+# branch leaves all three on that branch until a human forward-ports them.
+pohunek_check_forward_port() {
+  cfp_tag="$1"
+  cfp_ref="${POHUNEK_MAIN_REF:-origin/main}"
+  cfp_version="${cfp_tag#v}"
+  git -C "$repo_root" rev-parse -q --verify "refs/tags/$cfp_tag" >/dev/null ||
+    pohunek_fail "tag $cfp_tag does not exist locally; fetch it with 'git fetch origin tag $cfp_tag'"
+  git -C "$repo_root" rev-parse -q --verify "$cfp_ref^{commit}" >/dev/null ||
+    pohunek_fail "cannot resolve $cfp_ref; run 'git fetch origin main' or set POHUNEK_MAIN_REF"
+  cfp_problems=""
+  cfp_main_version="$(git -C "$repo_root" show "$cfp_ref:Cargo.toml" | pohunek_manifest_version)"
+  [ -n "$cfp_main_version" ] || pohunek_fail "could not read the workspace version of $cfp_ref"
+  if ! pohunek_version_at_least "$cfp_main_version" "$cfp_version"; then
+    cfp_problems="$cfp_problems
+  - $cfp_ref is at workspace version $cfp_main_version, below $cfp_version: bump Cargo.toml and Cargo.lock to $cfp_version"
+  fi
+  if ! git -C "$repo_root" show "$cfp_ref:docs/knowledge/log.md" 2>/dev/null | grep -qxF "## $cfp_version"; then
+    cfp_problems="$cfp_problems
+  - $cfp_ref has no '## $cfp_version' section in docs/knowledge/log.md: copy it from $cfp_tag"
+  fi
+  cfp_stale=""
+  for cfp_path in $(git -C "$repo_root" diff --name-only --diff-filter=D "$cfp_tag^" "$cfp_tag" -- docs/knowledge/log.d 2>/dev/null); do
+    if git -C "$repo_root" cat-file -e "$cfp_ref:$cfp_path" 2>/dev/null; then
+      cfp_stale="$cfp_stale $cfp_path"
+    fi
+  done
+  if [ -n "$cfp_stale" ]; then
+    cfp_problems="$cfp_problems
+  - $cfp_ref still holds log.d fragments that $cfp_tag folded, so the next fold would duplicate them; delete:$cfp_stale"
+  fi
+  if [ -n "$cfp_problems" ]; then
+    printf 'pohunek: %s is not forward-ported to %s:%s\n' "$cfp_tag" "$cfp_ref" "$cfp_problems" >&2
+    printf 'pohunek: on a branch off %s: take Cargo.toml and Cargo.lock from %s (git checkout %s -- Cargo.toml Cargo.lock), copy the "## %s" section of docs/knowledge/log.md from %s into main'"'"'s log.md in version order, and git rm only the fragments named above; merge that to main, fetch, then rerun scripts/release --check-forward-port %s\n' "$cfp_ref" "$cfp_tag" "$cfp_tag" "$cfp_version" "$cfp_tag" "$cfp_tag" >&2
+    exit 1
+  fi
+  pohunek_info "forward-port check: $cfp_ref carries $cfp_tag (version $cfp_main_version, log section, no folded fragments)"
+}
+
+if [ -n "$check_tag" ]; then
+  pohunek_check_forward_port "$check_tag"
+  exit 0
+fi
+
+pohunek_need_cmd cargo
 
 # Read the current version from the [workspace.package] table.
 current="$(awk '
@@ -96,6 +179,15 @@ case "$current" in
   [0-9]*.[0-9]*.[0-9]*) ;;
   *) pohunek_fail "current version is not semver: $current" ;;
 esac
+
+# A tree whose workspace version is below a published tag derives a runtime
+# catalog sequence below the published one, which fails the upgrade job of every
+# PR. A maintenance release forward-ports its bump to main; until it does, the
+# next release from main refuses. A maintenance branch legitimately sits below.
+highest_tag="$(git -C "$repo_root" for-each-ref --format='%(refname:strip=2)' 'refs/tags/v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tail -n 1)"
+if [ "$release_branch" = main ] && [ -n "$highest_tag" ] && ! pohunek_version_at_least "$current" "$highest_tag"; then
+  pohunek_fail "the workspace version $current is below the published tag v$highest_tag; forward-port that release first (scripts/release --check-forward-port v$highest_tag names what is missing)"
+fi
 
 # Compute the target version.
 case "$bump" in
@@ -389,4 +481,9 @@ if [ "$push" = true ]; then
   pohunek_info "pushed $tag; the Release workflow will build and publish the binaries"
 else
   pohunek_info "skipped push (--no-push); push $release_branch and $tag manually when ready"
+fi
+
+if [ "$release_branch" != main ]; then
+  pohunek_info "released from $release_branch: $tag must be forward-ported to main before this release counts as done"
+  pohunek_check_forward_port "$tag"
 fi

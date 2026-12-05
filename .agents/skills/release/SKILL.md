@@ -83,6 +83,23 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    explicit `X.Y.Z`; the workspace is already bumped, so do not request another
    relative bump such as `patch`.
 
+   **Release from a maintenance branch (`POHUNEK_RELEASE_BRANCH=release/X.Y`).**
+   The release commit holds the version bump, the `## X.Y.Z` section of
+   `docs/knowledge/log.md` and the deletion of the folded `log.d` fragments on
+   that branch only. A `main` below the tag derives a runtime catalog sequence
+   below the published one and fails the upgrade job of every PR (v0.37.1,
+   2026-10-27), and fragments left on `main` are folded a second time. After
+   tagging, the script runs `scripts/release --check-forward-port vX.Y.Z`
+   against `origin/main` (`POHUNEK_MAIN_REF` overrides the ref; no network, so
+   `git fetch origin main` first) and exits non-zero while `main` lacks any of
+   the three. The release is not done until it passes. Open a PR to `main` that
+   takes `Cargo.toml` and `Cargo.lock` from the tag
+   (`git checkout vX.Y.Z -- Cargo.toml Cargo.lock`), copies the `## X.Y.Z`
+   section of `docs/knowledge/log.md` into `main`'s log in version order and
+   `git rm`s exactly the fragments the check names (never the whole `log.d`,
+   which holds unreleased fragments). Merge it, fetch, and rerun the check. The next release from `main` also refuses while its
+   workspace version is below the highest published tag.
+
 5. **Publish the notes.** The compatibility notes of step 1 are published with
    the release post: step 8 puts them after the end marker and sets the whole
    body in one edit. Do not edit the body with the notes file alone.
