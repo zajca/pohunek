@@ -8,6 +8,15 @@ A change to the selector, its rules or the lockfile therefore takes effect
 only on the pull requests that come after it lands, and a path the base rules
 do not know is unmapped, which selects every test.
 
+A pull request run checks out GitHub's merge ref, a commit whose first parent is
+the current tip of the base branch. The `base.sha` of the event is only the tip at
+the last pull-request event, so a base that moved since then would put the
+base branch's own changes into the diff and make the selection judge files the
+pull request never touched (#2704). `resolve_base` therefore moves such a base
+to that first parent: the diff is then the pull request's own change, the file
+list the `changes` job reads from the API. The narrowing step of `ci.yml`
+resolves the same base in plain git, because it must not run this script.
+
 `--out DIR` receives what `cargo xtask affected ci` writes there:
 `selection.json`, `outputs.env` (`key=value` lines for `$GITHUB_OUTPUT`) and
 `summary.md`. For a `packages` selection it also receives `sparse.txt`, the
@@ -222,6 +231,22 @@ def write_sparse(selector, root, out):
     return f"The test jobs run from a sparse tree of {count} files."
 
 
+def resolve_base(root, base):
+    """The base that makes `base..HEAD` the pull request's own change.
+
+    On a merge commit whose first parent descends from `base`, that parent (the
+    current tip of the base branch); otherwise `base` itself.
+    """
+    try:
+        parents = git("rev-list", "--parents", "-n", "1", "HEAD", cwd=root).split()[1:]
+        if len(parents) != 2:
+            return base
+        git("merge-base", "--is-ancestor", base, parents[0], cwd=root)
+    except subprocess.CalledProcessError:
+        return base
+    return parents[0]
+
+
 def select(root, base, out):
     """Writes the base selector's selection of `HEAD`, or raises Unavailable."""
     if git("status", "--porcelain", "--untracked-files=no", cwd=root):
@@ -272,15 +297,16 @@ def main():
         write_full(out, args.full)
         return
     root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()))
+    base = resolve_base(root, args.base)
     out.mkdir(parents=True, exist_ok=True)
     for name in (*OUTPUT_FILES, SPARSE_FILE):
         (out / name).unlink(missing_ok=True)
     try:
-        merge_base = select(root, args.base, out)
+        merge_base = select(root, base, out)
         print(f"ci-test-selection: selection of the merge base {merge_base}'s selector")
     except Unavailable as cause:
         print(f"::warning::every test runs: {cause}")
-        write_full(out, str(cause), base=args.base)
+        write_full(out, str(cause), base=base)
     except CheckoutLost as error:
         print(f"::error::ci-test-selection: {error}", file=sys.stderr)
         return 1

@@ -1241,10 +1241,21 @@ jobs:
             .config/nextest.toml
             scripts
           )
+          # The base the selection diffs from (`resolve_base` in
+          # scripts/ci-test-selection): the tip a merge ref was built on, so a
+          # base branch that moved since the event adds no pipeline change the
+          # pull request did not make (#2704). Plain git here: this step is the
+          # trust check of the head tree's scripts and must not run them.
+          resolved="$BASE_SHA"
+          if git rev-parse -q --verify 'HEAD^2' > /dev/null \
+            && ! git rev-parse -q --verify 'HEAD^3' > /dev/null \
+            && git merge-base --is-ancestor "$BASE_SHA" 'HEAD^1' 2> /dev/null; then
+            resolved=$(git rev-parse 'HEAD^1')
+          fi
           narrowed=false
           if [ "$EVENT" != pull_request ]; then
             reason="a $EVENT run runs every test"
-          elif ! base=$(git merge-base "$BASE_SHA" HEAD); then
+          elif ! base=$(git merge-base "$resolved" HEAD); then
             reason="the pull request has no merge base with $BASE_SHA"
           elif ! changed=$(git diff --no-renames --name-only "$base" HEAD -- "${pipeline[@]}"); then
             reason="the test pipeline cannot be compared with the merge base"
@@ -1257,7 +1268,7 @@ jobs:
             reason="the test pipeline equals the merge base's"
           fi
           echo "narrowed=$narrowed" >> "$GITHUB_OUTPUT"
-          echo "Narrowed: $narrowed ($reason)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Narrowed: $narrowed ($reason); diff base \`$resolved\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Plan the test jobs
         id: plan

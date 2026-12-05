@@ -3643,8 +3643,14 @@ class TestSelectionWiringTests(unittest.TestCase):
         # Only the ci.yml step writes `narrowed`; no head script sets it.
         self.assertIn("      narrowed: ${{ steps.narrow.outputs.narrowed }}\n", outputs)
 
-    def narrow(self, *, event="pull_request", mode="packages", change=None, base=None):
-        """Run the narrowing step in a repository whose head adds `change`."""
+    def narrow(self, *, event="pull_request", mode="packages", change=None, base=None,
+               main_moved=None, inspect=None):
+        """Run the narrowing step in a repository whose head adds `change`.
+
+        With `main_moved`, the head is the merge ref of the change into a `main`
+        that gained that path after the recorded base commit. `inspect`, when
+        set, is called with the repository path, the recorded base and the
+        step summary before the repository is removed."""
         script = step_script(
             job_steps(workflow_jobs()[TEST_SELECTOR])["Decide whether the selection narrows the run"]
         )
@@ -3676,11 +3682,21 @@ class TestSelectionWiringTests(unittest.TestCase):
             git("add", "-A")
             git("commit", "--quiet", "-m", "base")
             base_sha = git("rev-parse", "HEAD")
+            if main_moved is not None:
+                git("checkout", "--quiet", "-b", "pull-request")
             for path in [change or "crates/daemon/src/lib.rs"]:
                 (repo / path).parent.mkdir(parents=True, exist_ok=True)
                 (repo / path).write_text("head\n")
             git("add", "-A")
             git("commit", "--quiet", "-m", "head")
+            if main_moved is not None:
+                git("checkout", "--quiet", "main")
+                (repo / main_moved).parent.mkdir(parents=True, exist_ok=True)
+                (repo / main_moved).write_text("landed on main later\n")
+                git("add", "-A")
+                git("commit", "--quiet", "-m", "main moves on")
+                git("checkout", "--quiet", "--detach", "main")
+                git("merge", "--quiet", "--no-ff", "-m", "merge ref", "pull-request")
             output = Path(directory) / "output"
             summary = Path(directory) / "summary"
             completed = subprocess.run(
@@ -3689,6 +3705,8 @@ class TestSelectionWiringTests(unittest.TestCase):
                      "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)},
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
+            if inspect is not None:
+                inspect(repo, base_sha, summary.read_text())
             return output.read_text(), summary.read_text()
 
     def test_a_selection_narrows_only_when_the_test_pipeline_equals_the_merge_base(self):
@@ -3709,6 +3727,41 @@ class TestSelectionWiringTests(unittest.TestCase):
                 output, summary = self.narrow(**kwargs)
                 self.assertEqual(output, "narrowed=false\n")
                 self.assertIn(reason, summary)
+
+    def test_a_base_branch_that_moved_since_the_event_does_not_count_as_a_pipeline_change(self):
+        # The recorded base is behind `main`, which gained a pipeline file; the
+        # pull request itself changes only a path of the selector's rules.
+        output, summary = self.narrow(main_moved="scripts/test-partitions")
+        self.assertEqual(output, "narrowed=true\n", summary)
+        # A pipeline file the pull request changes itself still refuses.
+        output, summary = self.narrow(change="scripts/test-partitions",
+                                      main_moved="crates/daemon/src/lib.rs")
+        self.assertEqual(output, "narrowed=false\n")
+        self.assertIn("changes the test pipeline: scripts/test-partitions", summary)
+
+    def test_the_narrowing_step_and_the_selection_diff_from_the_same_base(self):
+        loader = importlib.machinery.SourceFileLoader(
+            "ci_test_selection", str(ROOT / "scripts" / "ci-test-selection"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+
+        def same_base(repo, recorded, summary):
+            stale = module.resolve_base(repo, recorded)
+            self.assertNotEqual(stale, recorded)
+            self.assertIn(f"diff base `{stale}`", summary)
+
+        self.narrow(main_moved="scripts/test-partitions", inspect=same_base)
+        # No merge ref: both keep the recorded base.
+        self.narrow(inspect=lambda repo, recorded, summary: (
+            self.assertEqual(module.resolve_base(repo, recorded), recorded),
+            self.assertIn(f"diff base `{recorded}`", summary)))
+
+    def test_a_pull_request_that_rewrites_the_selection_script_never_narrows(self):
+        # The narrowing step is the trust check of the head tree's scripts and
+        # runs none of them: a script that resolves any base cannot hide itself.
+        output, summary = self.narrow(change="scripts/ci-test-selection", main_moved="docs/x.md")
+        self.assertEqual(output, "narrowed=false\n")
+        self.assertIn("changes the test pipeline: scripts/ci-test-selection", summary)
 
     def test_the_test_pipeline_holds_every_script_the_test_jobs_run(self):
         script = step_script(
