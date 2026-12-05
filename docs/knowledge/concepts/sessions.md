@@ -1896,11 +1896,13 @@ report nothing, so `message` names the `pohunek integration install --agent
 <agent>` command (with `--profile <name>` for a host profile's home). The
 session starts normally and an agent without installed hooks carries no warning.
 For a runtime whose handler injects its hooks per launch (the Claude package
-2.4.0), the `hook` warning instead names `pohunek integration uninstall --agent
-claude` while the home still registers hooks an earlier install wrote (the
-launch then injects nothing), says that the user's `disableAllHooks` turns
-every hook off, or names a `settings.json` the daemon could not inspect; it
-never names `integration install`.
+2.4.0, the Codex package 1.11.0), the `hook` warning instead names `pohunek
+integration uninstall --agent claude` (or `codex`) while the home still
+registers hooks an earlier install wrote (the launch then injects nothing, and
+Codex still gets `--no-daemon`), says that the user's `disableAllHooks`
+(Claude) or `features.hooks = false` (Codex) turns every hook off, or names a
+settings file the daemon could not inspect; it never names `integration
+install`.
 
 For project-aware work, prefer a registered project or repository target over an
 ad hoc directory. See [projects](projects.md) and [worktrees](worktrees.md).

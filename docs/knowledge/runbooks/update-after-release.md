@@ -1407,9 +1407,10 @@ the preflight reports them as `adoptable`:
    installed into `~/.codex` or `~/.claude` stay removable after the upgrade
    with `pohunek integration uninstall --agent codex` or
    `pohunek integration uninstall --agent claude`, which need no package.
-   After the upgrade, install the hooks again only after the package:
-   `pohunek integration install --agent claude` (or `codex`) is refused while
-   no package serves the runtime.
+   After the upgrade, install the package first: `pohunek integration install
+   --agent claude` (or `codex`) is refused while no package serves the runtime,
+   and the current Claude and Codex packages inject their hooks per launch, so
+   they need no hook install.
 4. Run `pohunek service check` with the new release's binaries: the sessions
    launched from the package are `adoptable`.
 

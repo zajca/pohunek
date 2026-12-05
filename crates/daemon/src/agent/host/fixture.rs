@@ -243,6 +243,15 @@ const CLAUDE_SHIPPED_HANDLER: &str = "handler = \"claude-launch-hook-v1\"";
 /// and its real-agent rows in the `claude-package` CI job.
 const CLAUDE_FIXTURE_HANDLER: &str = "handler = \"claude-hook-v1\"";
 
+/// The `[integration] handler` line the Codex package ships.
+const CODEX_SHIPPED_HANDLER: &str = "handler = \"codex-launch-hook-v1\"";
+
+/// The `[integration] handler` line the in-crate daemon tests drive installs
+/// with for Codex, for the reason [`CLAUDE_FIXTURE_HANDLER`] names; the launch
+/// delivery's session scenarios are in `session/tests/codex_launch_hook.rs`
+/// and its real-agent rows in the `codex-package` CI job.
+const CODEX_FIXTURE_HANDLER: &str = "handler = \"codex-hook-v1\"";
+
 /// The official Codex, Claude and Hermes packages as a catalog-authorized
 /// source.
 ///
@@ -297,21 +306,23 @@ fn probeless_descriptor(official: &OfficialPackage) -> String {
 /// handler line exactly once, which would be a defect of the fixture or of
 /// the package.
 fn fixture_handler(descriptor: &str, runtime: &str) -> String {
-    if runtime != "claude" {
-        return descriptor.to_owned();
-    }
+    let (shipped_handler, fixture_handler) = match runtime {
+        "claude" => (CLAUDE_SHIPPED_HANDLER, CLAUDE_FIXTURE_HANDLER),
+        "codex" => (CODEX_SHIPPED_HANDLER, CODEX_FIXTURE_HANDLER),
+        _ => return descriptor.to_owned(),
+    };
     let mut lines: Vec<&str> = descriptor.lines().collect();
     let shipped = lines
         .iter()
-        .filter(|line| line.trim_start() == CLAUDE_SHIPPED_HANDLER)
+        .filter(|line| line.trim_start() == shipped_handler)
         .count();
     assert_eq!(
         shipped, 1,
         "the {runtime} package declares the shipped launch handler line exactly once"
     );
     for line in &mut lines {
-        if line.trim_start() == CLAUDE_SHIPPED_HANDLER {
-            *line = CLAUDE_FIXTURE_HANDLER;
+        if line.trim_start() == shipped_handler {
+            *line = fixture_handler;
         }
     }
     lines.join("\n")

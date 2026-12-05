@@ -223,13 +223,12 @@ each step, and the sections below cover the same steps one at a time
 install`).
 
 For an isolated feature branch, let the daemon create a dedicated worktree. To
-run Codex there, install its package and then its hooks the same way;
-`--agent codex` needs Codex's config home (`CODEX_HOME`, else `~/.codex`) to
-exist, which Codex creates on its first run:
+run Codex there, install its package; the Codex package injects its hooks into
+every launch, so nothing is written into Codex's config home (`CODEX_HOME`, else
+`~/.codex`):
 
 ```bash
 pohunek plugin install runtime/packages/codex.tar.zst --catalog runtime/runtime-catalog.json --yes
-pohunek integration install --agent codex
 pohunek session new --agent codex \
   --repo ~/Code/myapp --branch feat/retry-logic --base-branch main \
   --input "Add retry logic to the API client, then run the tests."
@@ -306,20 +305,20 @@ Code and Hermes in, so each is available only once its package is installed:
 ```bash
 pohunek plugin install runtime/packages/claude.tar.zst --catalog runtime/runtime-catalog.json --yes
 pohunek plugin install runtime/packages/codex.tar.zst --catalog runtime/runtime-catalog.json --yes
-pohunek integration install --agent codex
 pohunek plugin install runtime/packages/hermes.tar.zst --catalog runtime/runtime-catalog.json --yes
 ```
 
-The Claude package injects its hooks into every launch and writes nothing into
-the Claude config home, so it needs no `integration install`
-([Claude package: hook delivery](knowledge/guides/claude-package.md#hook-delivery)).
-A host whose Claude hooks an earlier release installed keeps using them, and
-every Claude launch warns, until `pohunek integration uninstall --agent claude`
-runs once per config home (`--all-profiles` covers the profile homes too).
-`integration install --agent codex` installs the Codex hooks into its config
-home (`CODEX_HOME`, else `~/.codex`; the directory must exist); the package
-takes the native session id from them, so a session without them cannot be
-resumed. A bare `pohunek integration install`
+The Claude and Codex packages inject their hooks into every launch and write
+nothing into the Claude or Codex config home, so neither needs an
+`integration install`
+([Claude package: hook delivery](knowledge/guides/claude-package.md#hook-delivery),
+[Codex package: hook delivery](knowledge/guides/codex-package.md#hook-delivery)).
+A host whose Claude or Codex hooks an earlier release installed keeps using
+them, and every launch of that runtime warns, until `pohunek integration
+uninstall --agent claude` (or `codex`) runs once per config home
+(`--all-profiles` covers the profile homes too). The package takes the native
+session id from the hooks, so a session without them cannot be resumed. A bare
+`pohunek integration install`
 run before a package was installed did not cover its runtime. Until the package
 is installed `pohunek session new --agent claude` (or `codex`) fails with
 `agent_profile_not_found`, a host profile with `base = "claude"` (or `codex`)

@@ -1,7 +1,9 @@
 # Ratchet baseline for tests/file_size_ratchet.rs: Rust source files at
 # more than 3,000 lines, per file. Format: `<workspace-relative path> <count>`.
-# Counts may only go down and an entry disappears when its file does;
-# regenerate with the ignored `regenerate_file_size_baseline` test.
+# Counts may only go down and an entry disappears when its file does.
+# A file that cannot be split declares its raise instead:
+# `# raised: <workspace-relative path> <count> #<issue> <reason>`.
+# Regenerate with the ignored `regenerate_file_size_baseline` test.
 # raised: crates/cli/src/commands/attach.rs 7550 #2715 the kept-terminal mode reset and its four stream scenarios belong to the attach loop; the split of the already 7.3k-line file is tracked in #2729
 # raised: crates/daemon/tests/package_methods.rs 6904 #2702 the Codex pre-release probe adds tests; the split is planned there
 crates/cli/src/commands/attach.rs 7550
@@ -10,13 +12,13 @@ crates/cli/src/lib.rs 3409
 crates/cli/src/service/engine.rs 4803
 crates/cli/src/service/engine_tests.rs 13445
 crates/cli/tests/claude_package.rs 6360
-crates/cli/tests/codex_package.rs 5909
+crates/cli/tests/codex_package.rs 5892
 crates/cli/tests/hermes_package.rs 3990
 crates/cli/tests/pi_package.rs 3682
 crates/cli/tests/session_process_api.rs 3763
 crates/client/src/transport.rs 4289
 crates/daemon/src/detect/mod.rs 4151
-crates/daemon/src/integration/mod.rs 7307
+crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8610
 crates/daemon/src/packages/ensure.rs 3466

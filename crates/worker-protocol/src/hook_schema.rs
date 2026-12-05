@@ -518,6 +518,7 @@ const IDENTITY_SUBAGENT_V1: HookSchema = HookSchema {
         "muse-hook-v1",
         "cline-hook-v1",
         "claude-launch-hook-v1",
+        "codex-launch-hook-v1",
     ],
     identity_providers: HOOKED_PROVIDERS,
     subagent_providers: SUBAGENT_PROVIDERS,
@@ -759,7 +760,7 @@ mod tests {
             snapshot,
             [
                 "identity-v1 handlers=[\"hermes-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[] prompt=[] actions=[\"identity_report\", \"identity_release\", \"notification_create\"] launch=FrozenRootEntrypoint ancestry=ManagedPtyDescendant nested_active=true",
-                "identity-subagent-v1 handlers=[\"codex-hook-v1\", \"claude-hook-v1\", \"muse-hook-v1\", \"cline-hook-v1\", \"claude-launch-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[\"codex\", \"claude\", \"muse\", \"cline\"] prompt=[\"claude\"] actions=[\"identity_report\", \"identity_release\", \"subagent_start\", \"subagent_stop\", \"subagent_snapshot\", \"prompt_accepted\", \"notification_create\"] launch=NamedForProvider ancestry=ManagedPtyDescendant nested_active=true",
+                "identity-subagent-v1 handlers=[\"codex-hook-v1\", \"claude-hook-v1\", \"muse-hook-v1\", \"cline-hook-v1\", \"claude-launch-hook-v1\", \"codex-launch-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[\"codex\", \"claude\", \"muse\", \"cline\"] prompt=[\"claude\"] actions=[\"identity_report\", \"identity_release\", \"subagent_start\", \"subagent_stop\", \"subagent_snapshot\", \"prompt_accepted\", \"notification_create\"] launch=NamedForProvider ancestry=ManagedPtyDescendant nested_active=true",
                 "identity-prompt-v1 handlers=[\"pi-launch-hook-v1\"] identity=[\"shell\", \"codex\", \"claude\", \"hermes\", \"muse\", \"cline\"] subagent=[] prompt=[\"pi\"] actions=[\"identity_report\", \"identity_release\", \"prompt_accepted\"] launch=RootInProcess ancestry=ManagedPtyDescendant nested_active=true",
             ]
         );
@@ -809,6 +810,7 @@ mod tests {
                 "muse-hook-v1",
                 "cline-hook-v1",
                 "claude-launch-hook-v1",
+                "codex-launch-hook-v1",
             ]
         );
     }

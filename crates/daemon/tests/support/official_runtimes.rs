@@ -451,7 +451,27 @@ pub(crate) fn package_binding(runtime: &str) -> LaunchBinding {
 }
 
 /// The canonical archive of `runtime-packages/<runtime>` and its digest.
+///
+/// The Codex package is the one a release before 0.46 shipped: its hooks are
+/// installed into the config home by `codex-hook-v1`. The many daemon-boundary
+/// scenarios that install hooks and then inspect, drift or remove them have no
+/// subject under the launch delivery, which writes nothing there; that
+/// delivery has its own session scenarios in
+/// `session/tests/codex_launch_hook.rs` and its real-agent rows in the
+/// `codex-package` CI job.
 pub(crate) fn built_archive(runtime: &str) -> (Vec<u8>, PackageDigest) {
+    if runtime == "codex" {
+        return edited_archive(runtime, &|name, text| {
+            if name == "runtime.toml" {
+                text.replace(
+                    "handler = \"codex-launch-hook-v1\"",
+                    "handler = \"codex-hook-v1\"",
+                )
+            } else {
+                text
+            }
+        });
+    }
     archive_of(
         &workspace_root().join("runtime-packages").join(runtime),
         runtime,

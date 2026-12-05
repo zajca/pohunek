@@ -17,6 +17,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -50,6 +51,10 @@ use protocol::{
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+#[cfg(target_os = "linux")]
+#[path = "codex_package/launch_hooks.rs"]
+mod launch_hooks;
 
 #[path = "support/capture.rs"]
 mod capture;
@@ -108,7 +113,7 @@ const GOLDEN_MANIFEST_NAME: &str = "codex";
 pub(super) const PACKAGE_ID: &str = "pohunek.runtime.codex";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.10.0";
+const PACKAGE_VERSION: &str = "1.11.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -275,7 +280,7 @@ fn the_descriptor_declares_the_verified_codex_launch_contract() {
 
     assert_eq!(
         definition.integration_handler().map(HandlerId::as_str),
-        Some("codex-hook-v1")
+        Some("codex-launch-hook-v1")
     );
     assert_eq!(
         definition.hook_schema().map(|schema| schema.id),
@@ -334,7 +339,16 @@ fn the_package_descriptor_preserves_every_builtin_codex_fact() {
         package.native_reference_strategy(),
         golden.native_reference_strategy()
     );
-    assert_eq!(package.integration_handler(), golden.integration_handler());
+    // The package injects its hooks per launch instead of installing them; the
+    // hook schema stays the built-in's.
+    assert_eq!(
+        golden.integration_handler().map(HandlerId::as_str),
+        Some("codex-hook-v1")
+    );
+    assert_eq!(
+        package.integration_handler().map(HandlerId::as_str),
+        Some("codex-launch-hook-v1")
+    );
     assert_eq!(package.hook_schema(), golden.hook_schema());
     assert_eq!(package.config_home(), golden.config_home());
     assert!(
@@ -401,8 +415,24 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     // placement feature exists only in the package.
     let placement = package.remove("placement").expect("a [placement] table");
     assert_eq!(placement["keep_local_handler"].as_bool(), Some(true));
-    // The feature the transcript head paths need exists only in the package.
+    // The features the head paths and the launch handler need exist only here.
     assert!(package.remove("requires").is_some());
+    // The package delivers the built-in's hooks per launch instead of
+    // installing them; the rest of `[integration]` stays the built-in's.
+    let integration = package
+        .get_mut("integration")
+        .and_then(toml::Value::as_table_mut)
+        .expect("an [integration] table");
+    assert_eq!(
+        integration
+            .insert(
+                "handler".to_owned(),
+                toml::Value::String("codex-hook-v1".to_owned())
+            )
+            .as_ref()
+            .and_then(toml::Value::as_str),
+        Some("codex-launch-hook-v1")
+    );
     // The agent skill location exists only in the package: Codex reads user
     // skills below the user's home, shared by every Codex home.
     let agent_skill = package
@@ -2374,39 +2404,6 @@ impl Fixture {
         );
     }
 
-    /// Installs the hook integration into the fixture's Codex home through the
-    /// profile selector, the way an owner installs it: the daemon resolves the
-    /// home exactly as a launch does, so the real home is never touched.
-    async fn install_integration(&self) {
-        let (code, installed) = self
-            .harness
-            .json(&[
-                "integration",
-                "install",
-                "--agent",
-                "codex",
-                "--profile",
-                PROFILE,
-            ])
-            .await;
-        assert_eq!(code, 0, "{installed}");
-        assert!(
-            installed["ok"]["failed"]
-                .as_array()
-                .is_none_or(Vec::is_empty),
-            "{installed}"
-        );
-        assert!(
-            self.codex_home.join("hooks.json").is_file(),
-            "the hook registration landed in the fixture home: {installed}"
-        );
-        let config = fs::read_to_string(self.codex_home.join("config.toml")).expect("config.toml");
-        assert!(
-            config.contains("trusted_hash"),
-            "pohunek wrote the hook trust records Codex requires: {config}"
-        );
-    }
-
     /// Lets later sessions run shell commands without a sandbox or a prompt.
     /// The command sandbox needs unprivileged user namespaces, which a CI
     /// runner may refuse, and a background terminal only exists once the
@@ -2729,7 +2726,6 @@ async fn a_real_codex_session_launches_and_is_detected_through_package_facts() {
     require_real_codex();
     let package = installed_definition();
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
 
     fixture.assert_package_serves_codex().await;
 
@@ -2951,7 +2947,6 @@ async fn a_real_codex_reports_hooks_from_a_descendant_of_the_launched_process_an
 ) {
     require_real_codex();
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
 
     let launched = fixture.new_session("hooks").await;
     let id = launched["id"].as_str().expect("session id").to_owned();
@@ -3101,7 +3096,6 @@ async fn a_real_codex_reports_hooks_from_a_descendant_of_the_launched_process_an
 async fn two_real_codex_sessions_on_one_codex_home_do_not_share_a_daemon() {
     require_real_codex();
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
 
     let first = fixture.new_session("first").await["id"]
         .as_str()
@@ -3209,7 +3203,6 @@ async fn a_real_codex_approval_prompt_is_blocked_by_title_and_screen() {
     require_real_codex();
     let package = installed_definition();
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
 
     let launched = fixture.new_session("approval").await;
     let id = launched["id"].as_str().expect("session id").to_owned();
@@ -3778,7 +3771,9 @@ async fn a_conforming_wrapper_profile_launches_and_resumes_with_its_fixed_argume
     ] {
         let log = wait_until("the wrapper's launch argv entry", || async {
             let log = fs::read_to_string(wrapper_argv_log(&root, directory)).ok()?;
-            log.lines().any(|line| *line == launch_line).then_some(log)
+            log.lines()
+                .any(|line| line.starts_with(&launch_line))
+                .then_some(log)
         })
         .await;
         let lines: Vec<&str> = log.lines().collect();
@@ -3794,7 +3789,7 @@ async fn a_conforming_wrapper_profile_launches_and_resumes_with_its_fixed_argume
             "no probe invocation carries the fixed arguments: {log}"
         );
         assert!(
-            lines.iter().any(|line| *line == launch_line),
+            lines.iter().any(|line| line.starts_with(&launch_line)),
             "the launch kept the profile's fixed arguments: {log}"
         );
     }
@@ -3823,38 +3818,38 @@ async fn a_conforming_wrapper_profile_launches_and_resumes_with_its_fixed_argume
         // and the agent log their argv only when the worker runs them, which
         // can trail the resume command, so wait for the exact resume lines and
         // treat a missing or partially written log as pending.
-        let resumed_line = match directory {
-            "dispatch-wrapper" => {
-                format!(
-                    "exec {} {agent} {NO_DAEMON} resume {reference}",
-                    cwd.display()
-                )
-            }
-            _ => format!("{agent} {NO_DAEMON} resume {reference}"),
+        // The launch injects `-c hooks=...` between `--no-daemon` and the
+        // native resume arguments.
+        let resumed_prefix = match directory {
+            "dispatch-wrapper" => format!("exec {} {agent} {NO_DAEMON} -c hooks=", cwd.display()),
+            _ => format!("{agent} {NO_DAEMON} -c hooks="),
         };
+        let resumed_suffix = format!(" resume {reference}");
+        let resumed_line =
+            |line: &str| line.starts_with(&resumed_prefix) && line.ends_with(&resumed_suffix);
         let log = wait_until("the wrapper's resume argv entry", || async {
             let log = fs::read_to_string(wrapper_argv_log(&root, directory)).ok()?;
-            log.lines().any(|line| *line == resumed_line).then_some(log)
+            log.lines().any(resumed_line).then_some(log)
         })
         .await;
         assert!(
-            log.lines().any(|line| line == resumed_line),
+            log.lines().any(resumed_line),
             "the resume kept the fixed arguments and the reference: {log}"
         );
         let agent_directory = match directory {
             "dispatch-wrapper" => "dispatch-agent",
             _ => "bridge-agent",
         };
-        let agent_resumed_line = format!("{NO_DAEMON} resume {reference}");
+        let agent_resumed_prefix = format!("{NO_DAEMON} -c hooks=");
+        let agent_resumed_line =
+            |line: &str| line.starts_with(&agent_resumed_prefix) && line.ends_with(&resumed_suffix);
         let agent_log = wait_until("the agent's resume argv entry", || async {
             let log = fs::read_to_string(root.join(format!("agent-{agent_directory}.log"))).ok()?;
-            log.lines()
-                .any(|line| *line == agent_resumed_line)
-                .then_some(log)
+            log.lines().any(agent_resumed_line).then_some(log)
         })
         .await;
         assert!(
-            agent_log.lines().any(|line| line == agent_resumed_line),
+            agent_log.lines().any(agent_resumed_line),
             "the wrapper dispatched the resume to the agent: {agent_log}"
         );
         fixture.stop(&id).await;
@@ -4822,12 +4817,11 @@ async fn codex_hooks_stay_removable_without_the_official_package() {
     let codex_home = host.harness.env.home().join(".codex");
     fs::create_dir_all(&codex_home).expect("create the Codex home");
     install_package(&host.harness, &host.key).await;
-    let (code, installed) = host
-        .harness
-        .json(&["integration", "install", "--agent", "codex"])
-        .await;
-    assert_eq!(code, 0, "{installed}");
-    assert!(codex_home.join("hooks.json").is_file(), "{installed}");
+    // The package injects its hooks per launch, so the hooks an earlier
+    // release installed are seeded through the v1 installer it used.
+    pohunek_daemon::integration::install_codex(&codex_home).expect("seed the v1 install");
+    assert!(codex_home.join("hooks.json").is_file());
+    assert!(codex_home.join("pohunek-agent-state.sh").is_file());
     let (code, removed) = host
         .harness
         .json(&["plugin", "uninstall", PACKAGE_ID, "--yes"])
@@ -4932,20 +4926,15 @@ async fn codex_profile_hooks_stay_removable_without_the_official_package() {
         host.harness
             .profile(name, &codex_profile(home, Some(&digest)));
     }
-    let (code, installed) = host
-        .harness
-        .json(&[
-            "integration",
-            "install",
-            "--agent",
-            "codex",
-            "--all-profiles",
-        ])
-        .await;
-    assert_eq!(code, 0, "{installed}");
     let all_homes: Vec<&Path> = std::iter::once(own_home.as_path())
         .chain(homes.iter().map(|(_name, home)| home.as_path()))
         .collect();
+    // The package injects its hooks per launch, so the hooks an earlier
+    // release installed are seeded through the v1 installer it used.
+    for home in &all_homes {
+        pohunek_daemon::integration::install_codex(home).expect("seed the v1 install");
+    }
+    let installed = Value::String("seeded through the v1 installer".to_owned());
     assert_hooks(&all_homes, true, &installed);
     // The profiles as a release with the built-in Codex wrote them: no pin.
     for (name, home) in &homes {
@@ -5034,11 +5023,9 @@ async fn a_malformed_codex_profile_is_refused_without_the_official_package() {
     fs::create_dir_all(&own_home).expect("create the Codex home");
     fs::create_dir_all(&profile_home).expect("create the profile's Codex home");
     install_package(&host.harness, &host.key).await;
-    let (code, installed) = host
-        .harness
-        .json(&["integration", "install", "--agent", "codex"])
-        .await;
-    assert_eq!(code, 0, "{installed}");
+    // The package injects its hooks per launch, so the hooks an earlier
+    // release installed are seeded through the v1 installer it used.
+    pohunek_daemon::integration::install_codex(&own_home).expect("seed the v1 install");
     let (code, removed) = host
         .harness
         .json(&["plugin", "uninstall", PACKAGE_ID, "--yes"])
@@ -5329,7 +5316,6 @@ async fn capture_the_real_codex_screens() {
     };
     let recording = capture::RecordingRoot::new("codex");
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
 
     let id = fixture
         .new_session_in("states", &recording.directory("cwd"))
@@ -5414,7 +5400,6 @@ async fn capture_the_real_codex_background_terminal_screens() {
     let screens = directory.join(BACKGROUND_SUBDIR);
     let recording = capture::RecordingRoot::new("codex");
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
 
     fixture.run_commands_unsandboxed();
     let id = fixture
@@ -5776,7 +5761,6 @@ async fn input_until(fixture: &Fixture, id: &str, text: &str, activity: &str) ->
 async fn a_real_codex_is_read_through_program_status() {
     require_real_codex();
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
 
     let id = fixture.new_session("program-status").await["id"]
         .as_str()
@@ -5856,7 +5840,6 @@ async fn a_real_codex_is_read_through_program_status() {
 async fn a_real_codex_reads_working_before_the_server_acknowledges_the_turn() {
     require_real_codex();
     let fixture = Fixture::start().await;
-    fixture.install_integration().await;
     let id = fixture.new_session("preack").await["id"]
         .as_str()
         .expect("session id")
