@@ -169,6 +169,8 @@ fn daemon_command(env: &TestEnv, layout: &Layout, test_host_view: bool) -> tokio
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // The caller holds the host lock exclusively while this daemon runs.
+    pohunek_test_support::spawned_daemon::daemon_under_held_host_lock_tokio(&mut command);
     if test_host_view {
         use_test_host_view_tokio(&mut command);
     }

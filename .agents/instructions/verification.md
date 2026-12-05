@@ -863,7 +863,14 @@ unreadable-marker decision must not set it. The shared CLI daemon harnesses
 (`support/background_host.rs`, `plugin_catalog_install.rs`) set it and assert the daemon's
 `daemon.test_host_view` log line at startup. A test that itself starts a long-lived
 non-dumpable holder (`spawned_daemon_isolation`) joins the `unreadable-holders` group and
-takes the host lock. A fixture process
+takes the host lock exclusively (`HostLock::acquire`). A registry that sweeps the real
+process table (`SessionRegistry::new_production`, so also a spawned `pohunekd` without the
+test-host view) takes the same lock shared for its process lifetime: consumers run beside
+each other and never beside a holder. A test that holds the lock and spawns a daemon calls
+`spawned_daemon::daemon_under_held_host_lock*` on the command.
+`crates/xtask/tests/host_lock_guard.rs` fails a producer without the exclusive lock, a
+holder-spawning test without that call, and a `new_production` without the shared lock; it
+does not cover a direct `HostInspector` sweep or the in-process worker's own sweep. A fixture process
 whose ownership markers the product must read runs the test binary as the holding image
 (`pohunek_test_support::hold`, declared with `hold_image!`; it returns at once under a
 plain `--ignored` run) instead of a platform binary, because macOS 27 withholds the
