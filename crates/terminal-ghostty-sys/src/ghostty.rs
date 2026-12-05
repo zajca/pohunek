@@ -656,7 +656,7 @@ impl HeadlessTerminal {
     ///
     /// Returns a [`GhosttyError`] when formatting fails.
     pub fn format_plain(&self) -> Result<Vec<u8>, GhosttyError> {
-        self.format(ffi::FORMATTER_FORMAT_PLAIN, 0, Some((true, true)))
+        self.format(ffi::FORMATTER_FORMAT_PLAIN, 0, Some((true, true)), false)
     }
 
     /// A byte stream that recreates the screen, with the `extras` state the
@@ -676,7 +676,29 @@ impl HeadlessTerminal {
         trim: bool,
         extras: u32,
     ) -> Result<Vec<u8>, GhosttyError> {
-        self.format(ffi::FORMATTER_FORMAT_VT, extras, Some((unwrap, trim)))
+        self.format(
+            ffi::FORMATTER_FORMAT_VT,
+            extras,
+            Some((unwrap, trim)),
+            false,
+        )
+    }
+
+    /// Like [`HeadlessTerminal::format_vt`], limited to the active screen
+    /// rows: the history rows the library retained are not emitted, so the
+    /// output is bounded by the screen size and not by the scrollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`GhosttyError`] when the size, a grid reference or the
+    /// formatting fails.
+    pub fn format_vt_active(
+        &self,
+        unwrap: bool,
+        trim: bool,
+        extras: u32,
+    ) -> Result<Vec<u8>, GhosttyError> {
+        self.format(ffi::FORMATTER_FORMAT_VT, extras, Some((unwrap, trim)), true)
     }
 
     fn format(
@@ -684,6 +706,7 @@ impl HeadlessTerminal {
         format: c_int,
         extras: u32,
         line_options: Option<(bool, bool)>,
+        active_only: bool,
     ) -> Result<Vec<u8>, GhosttyError> {
         let mut formatter: ffi::Formatter = ptr::null_mut();
         // SAFETY: `handle` is live; a NULL allocator selects the default.
@@ -707,6 +730,25 @@ impl HeadlessTerminal {
                     ptr::from_ref(&extras).cast(),
                 )
             })?;
+            if active_only {
+                let (rows, cols) = self.size()?;
+                // The formatter copies the selection, so the local value need
+                // not outlive the call; it is valid because the terminal is
+                // unchanged until the format below returns.
+                let selection = ffi::Selection {
+                    start: self.grid_ref(0, 0)?,
+                    end: self.grid_ref(rows.saturating_sub(1), cols.saturating_sub(1))?,
+                    rectangle: false,
+                };
+                // SAFETY: SELECTION takes a `GhosttySelection` built from live refs.
+                check("formatter_set selection", unsafe {
+                    ffi::ghostty_formatter_set(
+                        formatter,
+                        ffi::FORMATTER_OPT_SELECTION,
+                        ptr::from_ref(&selection).cast(),
+                    )
+                })?;
+            }
             if let Some((unwrap, trim)) = line_options {
                 for (option, value, operation) in [
                     (ffi::FORMATTER_OPT_UNWRAP, unwrap, "formatter_set unwrap"),

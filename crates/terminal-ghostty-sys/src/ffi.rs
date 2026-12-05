@@ -93,6 +93,17 @@ pub struct GridRef {
     pub y: u16,
 }
 
+/// `GhosttySelection`: the cells at both ends (both included) and whether the
+/// range is a rectangular block. `selection.h` freezes the layout at 40 bytes
+/// on 64-bit targets, asserted below.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Selection {
+    pub start: GridRef,
+    pub end: GridRef,
+    pub rectangle: bool,
+}
+
 /// `GhosttyString`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -186,6 +197,7 @@ pub const BUILD_INFO_KITTY_GRAPHICS: c_int = 2;
 pub const FORMATTER_OPT_EMIT: c_int = 1;
 pub const FORMATTER_OPT_UNWRAP: c_int = 2;
 pub const FORMATTER_OPT_TRIM: c_int = 3;
+pub const FORMATTER_OPT_SELECTION: c_int = 4;
 pub const FORMATTER_OPT_EXTRAS: c_int = 5;
 pub const FORMATTER_FORMAT_PLAIN: c_int = 0;
 pub const FORMATTER_FORMAT_VT: c_int = 1;
@@ -313,6 +325,11 @@ const _: () = {
     assert!(offset_of!(Point, value) == layout::POINT_VALUE_OFFSET);
     assert!(size_of::<GridRef>() == layout::GRID_REF_SIZE);
     assert!(align_of::<GridRef>() == layout::GRID_REF_ALIGN);
+    // The header freezes `GhosttySelection` (two grid refs and a bool) at 40
+    // bytes on 64-bit targets.
+    #[cfg(target_pointer_width = "64")]
+    assert!(size_of::<Selection>() == 40);
+    assert!(offset_of!(Selection, end) == layout::GRID_REF_SIZE);
     assert!(size_of::<GhosttyString>() == layout::STRING_SIZE);
     assert!(align_of::<GhosttyString>() == layout::STRING_ALIGN);
     assert!(size_of::<ClipboardContent>() == layout::CLIPBOARD_CONTENT_SIZE);
