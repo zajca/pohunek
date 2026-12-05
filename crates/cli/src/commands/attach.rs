@@ -3305,6 +3305,10 @@ where
 
     let mut stream_input = PendingStreamInput::default();
     let mut framed_decoder = framed.then(FramedDecoder::new);
+    // The kept terminal's modes are reset once per stream: a repaint arrives
+    // as several frames over several reads, and a second reset would switch
+    // off the modes the first frames of the repaint just set.
+    let mut repaint_reset = false;
     // A raw stream carries no repaint, so a terminal the previous stream kept
     // still has that stream's modes set. Reset them before the first raw byte
     // so the shell never inherits them. (#2536 R20)
@@ -3397,8 +3401,7 @@ where
                         // A repaint on a kept terminal means the daemon seeded
                         // from a snapshot. The seed only switches modes on, so
                         // reset the modes of the previous stream before the
-                        // repaint, exactly once.
-                        let mut repaint_reset = false;
+                        // repaint (see `repaint_reset`).
                         for event in events {
                             match event {
                                 FramedEvent::Runtime(_) | FramedEvent::Gap => {}
@@ -6249,9 +6252,59 @@ mod tests {
         .await;
     }
 
-    /// A resume on a non-resumed stream does not write the mode reset before
-    /// its repaint: the reset belongs only to the resumed reconnect. (#2536
-    /// R20 control)
+    /// A repaint split over several frames and reads gets one mode reset in
+    /// front of its first frame: a later reset would switch off the modes the
+    /// first frames set. (#2715)
+    #[tokio::test]
+    async fn a_fragmented_repaint_resets_the_kept_modes_once() {
+        let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+        let (_typed, terminal_input) = tokio::io::duplex(1);
+        let terminal = GatedTerminal::with_room(1024 * 1024);
+        let probe = terminal.clone();
+        run_attach_against_framed(
+            stream,
+            terminal_input,
+            terminal,
+            None,
+            true,
+            true,
+            async move {
+                daemon_end
+                    .write_all(&runtime_frame())
+                    .await
+                    .expect("send runtime frame");
+                for (offset, payload) in [(0_u64, b"FIRST-HALF"), (10, b"SECOND-HLF")] {
+                    let fragment = protocol::AttachRepaintFragment {
+                        offset,
+                        total_bytes: 20,
+                    };
+                    daemon_end
+                        .write_all(&snapshot_frame(100, Some(fragment), payload))
+                        .await
+                        .expect("send snapshot fragment");
+                    pohunek_test_support::wait::wait_until("the fragment arrives", || async {
+                        probe
+                            .taken()
+                            .windows(payload.len())
+                            .any(|window| window == payload)
+                            .then_some(())
+                    })
+                    .await;
+                }
+                let out = probe.taken();
+                let resets = out
+                    .windows(ATTACH_TERMINAL_MODE_CLEANUP.len())
+                    .filter(|window| *window == ATTACH_TERMINAL_MODE_CLEANUP)
+                    .count();
+                assert_eq!(resets, 1, "one reset: {}", String::from_utf8_lossy(&out));
+            },
+        )
+        .await;
+    }
+
+    /// A repaint on a stream whose terminal was not kept does not write the
+    /// mode reset before it: the reset belongs to a kept terminal only.
+    /// (#2536 R20 control)
     #[tokio::test]
     async fn a_fresh_attach_repaint_does_not_reset_modes_first() {
         let (stream, mut daemon_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
