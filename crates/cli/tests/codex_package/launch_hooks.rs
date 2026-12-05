@@ -2,6 +2,8 @@
 //! (issue #2553, rows X2 and X3). The real-Codex tests need a `codex` on `PATH`
 //! and the opt-in `POHUNEK_CODEX_E2E=1`, like the other tests of the file.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 /// The trust hash Codex derives for the command hook `command` of the event
