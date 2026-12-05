@@ -603,10 +603,44 @@ is therefore one more completed turn: the record stays `completed`, takes a new
 revision, and its `updated_at_ms` and `finished_at_ms` are the time the stop
 reached the worker, while `started_at_ms` keeps the first run. The record is the
 newest terminal one for the history bound, so a chatty child stays in recent
-history and the oldest other terminal child drops first. A Codex child shows as
-`running` only between its start and its next stop: a follow-up or a resumed
-turn is recorded when it ends, not while it runs, because Codex fires no hook
-at the start of every such turn (a `multi_agent_v2` follow-up fires none). A stop older than the recorded claim, as a delayed hook of an
+history and the oldest other terminal child drops first. Codex also fires
+a `PreModelRequest` hook before every model request, and for a child's request
+the input carries its `agent_id` and `agent_type`. The Codex state hook reports it as a
+start of that child, so a follow-up or a resumed turn reopens a terminal row as
+`running` (a start newer than the recorded claim does that, keeping the row's
+first start, parent and type) and the turn's stop completes it again. A request
+without an `agent_id` is the root's and claims nothing. A turn that is
+interrupted fires no `SubagentStop`. When the interrupt lands while a model
+request is streaming, that request ends with a `PostModelRequest` of status
+`cancelled`, and the hook reports it as a stop with the outcome `cancelled`, so
+the row ends as `cancelled` and not `running`. A `PostModelRequest` that completed
+claims nothing, because it ends one request and not the turn. A request that
+failed ends with status `failed` and no `SubagentStop`; the hook reports it as a
+stop with the outcome `failed`, and a retry of the same turn fires its own
+`PreModelRequest`, which reopens the row (subject to the ordering window below).
+Two endings
+still leave a reopened row `running` until a later stop or the end of the runtime
+(which retires it as `lost`): an interrupt that lands while a tool runs, because
+that turn's last request already completed and no hook fires on the abort; and a
+child closed while its request runs, whose cancelled
+`PostModelRequest` is delivered only when its async hook starts before the
+process exits. Both hooks are registered `async`, because Codex awaits a
+synchronous `PreModelRequest` hook before it sends the request and holds tool
+dispatch for a synchronous `PostModelRequest` hook. Claims are ordered by the
+sequence the hook script reads from the monotonic clock once its interpreter has
+started, which Codex does not tie to the event: an async hook does not wait for
+the other hooks. A `PreModelRequest` whose interpreter starts later than the
+whole request, as under heavy host load, therefore reopens a row that the turn's
+stop already completed and leaves it `running` until a later stop or the end of
+the runtime. The same happens when a request ends within about 15 ms of its own
+`PreModelRequest`, as a stream that fails to open does: if the cancelled or
+failed `PostModelRequest` is read before that `PreModelRequest`, the row ends as
+`cancelled` or `failed` and is then reopened as `running`, and a turn that gave
+up without a stop leaves it `running` until a later stop or the end of the
+runtime. A cancelled or failed `PostModelRequest` that is read after the
+`PreModelRequest` of an immediately following turn shows that turn as
+`cancelled` or `failed` until its stop. The exact order needs `turn_id` on the
+subagent claim, which is not taken. A stop older than the recorded claim, as a delayed hook of an
 earlier turn is, changes nothing. The rule belongs to the reporting provider,
 so a shell session that hosts Codex gets it too.
 

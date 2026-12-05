@@ -379,7 +379,13 @@ fn the_embedded_scripts_accept_only_arguments_the_registration_table_maps() {
         (
             CODEX_HOOK_ASSET.as_str(),
             ScriptRole::State,
-            vec!["session", "subagent-start", "subagent-stop"],
+            vec![
+                "model-request-post",
+                "model-request-pre",
+                "session",
+                "subagent-start",
+                "subagent-stop",
+            ],
         ),
         (
             CLAUDE_NOTIFY_HOOK_ASSET.as_str(),

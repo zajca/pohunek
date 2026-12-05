@@ -43,6 +43,7 @@ mod doctor;
 mod handler;
 mod homes;
 pub mod launch_input;
+mod model_request;
 mod muse;
 mod pi;
 #[cfg(test)]
@@ -263,6 +264,8 @@ const CODEX_MANAGED_TRUST_EVENTS: &[&str] = &[
     CODEX_STOP_TRUST_EVENT,
     CODEX_SUBAGENT_START_TRUST_EVENT,
     CODEX_SUBAGENT_STOP_TRUST_EVENT,
+    model_request::PRE_TRUST_EVENT,
+    model_request::POST_TRUST_EVENT,
 ];
 /// Action argument passed to notification hook scripts for approval prompts.
 const PERMISSION_REQUEST_ACTION: &str = "permission_request";
@@ -1449,7 +1452,7 @@ fn inspect_codex_registration(
     recovery: &mut IntegrationRecovery,
 ) -> (bool, bool) {
     let hooks_path = config_dir.join("hooks.json");
-    let specs = vec![
+    let mut specs = vec![
         HookSpec {
             label: "Codex SessionStart".to_owned(),
             event: SESSION_START_EVENT,
@@ -1486,6 +1489,7 @@ fn inspect_codex_registration(
             trust_event: Some(CODEX_STOP_TRUST_EVENT),
         },
     ];
+    specs.extend(model_request::specs(state_path));
     let hooks = inspect_hook_file(
         StatusAgent::Codex,
         &hooks_path,
@@ -1653,11 +1657,7 @@ fn hook_registration_matches(
         Some(matcher) => group.get("matcher").and_then(Value::as_str) == Some(matcher),
         None => group.get("matcher").is_none(),
     };
-    let expected = json!({
-        "type": "command",
-        "command": spec.command,
-        "timeout": HOOK_TIMEOUT_SECS,
-    });
+    let expected = model_request::command_handler(spec.event, &spec.command);
     let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
         return false;
     };
@@ -2265,14 +2265,7 @@ fn stage_codex(codex_dir: &Path) -> Result<StagedCodex, ProtocolError> {
     )?;
     let hooks = ensure_hooks_object(&mut hooks_file, &hooks_path)?;
     let hooks_before = hooks.clone();
-    remove_owned_command_hooks(
-        hooks,
-        &[
-            hook_command(&hook_path, HOOK_ACTION),
-            hook_command(&hook_path, SUBAGENT_START_ACTION),
-            hook_command(&hook_path, SUBAGENT_STOP_ACTION),
-        ],
-    );
+    remove_owned_command_hooks(hooks, &model_request::codex_state_hook_commands(&hook_path));
     remove_owned_command_hooks(hooks, &codex_notify_hook_commands(&notify_hook_path));
     // Codex exposes `Stop` for turn completion, not session/process exit. Do
     // not wire state release to it; procwatch is the lifecycle backstop.
@@ -2462,9 +2455,9 @@ struct CodexManagedHook {
     command: String,
 }
 
-/// The five hooks the Codex installer registers, in registration order.
-fn codex_managed_hooks(hook_path: &Path, notify_hook_path: &Path) -> [CodexManagedHook; 5] {
-    [
+/// The hooks the Codex installer registers, in registration order.
+fn codex_managed_hooks(hook_path: &Path, notify_hook_path: &Path) -> Vec<CodexManagedHook> {
+    let mut hooks = vec![
         CodexManagedHook {
             event: SESSION_START_EVENT,
             trust_event: CODEX_SESSION_START_TRUST_EVENT,
@@ -2490,7 +2483,9 @@ fn codex_managed_hooks(hook_path: &Path, notify_hook_path: &Path) -> [CodexManag
             trust_event: CODEX_STOP_TRUST_EVENT,
             command: hook_command(notify_hook_path, STOP_ACTION),
         },
-    ]
+    ];
+    hooks.extend(model_request::managed_hooks(hook_path));
+    hooks
 }
 
 /// The `(trust event, trusted hash)` pairs of the managed hooks.
@@ -2624,7 +2619,7 @@ fn codex_command_hook_trusted_hash(
                 command: command.to_owned(),
                 command_windows: None,
                 timeout_sec: Some(timeout_sec),
-                r#async: false,
+                r#async: model_request::trust_event_runs_async(event_name),
                 status_message: None,
             }],
         },
@@ -2710,8 +2705,8 @@ fn script_action(role: ScriptRole, argument: &str) -> Option<HookAction> {
         ScriptRole::State => match argument {
             HOOK_ACTION => Some(HookAction::IdentityReport),
             HOOK_RELEASE_ACTION => Some(HookAction::IdentityRelease),
-            SUBAGENT_START_ACTION => Some(HookAction::SubagentStart),
-            SUBAGENT_STOP_ACTION => Some(HookAction::SubagentStop),
+            SUBAGENT_START_ACTION | model_request::PRE_ACTION => Some(HookAction::SubagentStart),
+            SUBAGENT_STOP_ACTION | model_request::POST_ACTION => Some(HookAction::SubagentStop),
             SUBAGENT_SNAPSHOT_ACTION => Some(HookAction::SubagentSnapshot),
             PROMPT_SUBMIT_ACTION => Some(HookAction::PromptAccepted),
             _ => None,
@@ -2938,7 +2933,7 @@ fn ensure_command_hook(
     }
     entry.insert(
         "hooks".to_string(),
-        json!([{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECS }]),
+        json!([model_request::command_handler(event, command)]),
     );
     entries.push(Value::Object(entry));
     Ok(())
@@ -3597,7 +3592,7 @@ mod tests {
     /// State-hook requests expected from a successful release callback.
     const STATE_RELEASE_REQUEST_COUNT: usize = 1;
     /// Version header every managed state hook asset carries.
-    const STATE_ASSET_VERSION_HEADER: &str = "# POHUNEK_INTEGRATION_VERSION=18";
+    const STATE_ASSET_VERSION_HEADER: &str = "# POHUNEK_INTEGRATION_VERSION=19";
     /// Writable inheritable ACL used to prove mode bits alone are insufficient on macOS.
     #[cfg(target_os = "macos")]
     const WRITABLE_INHERITABLE_ACL: &str = "everyone allow read,write,execute,delete,append,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit";
