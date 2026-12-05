@@ -5,7 +5,11 @@
 //! CI, so this guard reads the setup sources and fails on a daemon call that
 //! keeps the default.
 
-const SETUP_SOURCES: [(&str, &str); 4] = [
+const SETUP_SOURCES: [(&str, &str); 5] = [
+    (
+        "commands/service.rs",
+        include_str!("../src/commands/service.rs"),
+    ),
     (
         "commands/upgrade_assistant.rs",
         include_str!("../src/commands/upgrade_assistant.rs"),

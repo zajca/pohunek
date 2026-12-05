@@ -326,7 +326,12 @@ pub(crate) async fn assistant_state(
     paths: Result<Paths, CliError>,
 ) -> report::AssistantPackageReport {
     let listed = async {
-        let mut client = Client::connect(LOCAL_HOST, &paths?).await?;
+        let mut client = Client::connect_with_request_timeout(
+            LOCAL_HOST,
+            &paths?,
+            crate::commands::setup_host::SETUP_RESPONSE_TIMEOUT,
+        )
+        .await?;
         plugin::list(&mut client).await
     }
     .await;
