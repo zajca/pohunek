@@ -1378,17 +1378,33 @@ async fn start_agent(installation: &Installation, profile: &str, cwd: &Path) -> 
 
 /// Waits until the session reports `native` as its provider-native id. The
 /// daemon learns it only from the `SessionStart` hook the agent fired.
-async fn wait_native_reference(installation: &Installation, session: &str, native: &str) {
-    native::eventually(&format!("{session} reports {native}"), || async {
-        installation
+/// The failure carries the fake agents' log, which says what each launch
+/// received and what its hook did.
+async fn wait_native_reference(
+    installation: &Installation,
+    session: &str,
+    native: &str,
+    log: &Path,
+) {
+    let deadline = std::time::Instant::now() + native::WAIT;
+    loop {
+        let reported = installation
             .client()
             .await
             .call::<method::SessionInspect>(SessionId(session.to_owned()))
             .await
             .ok()
-            .filter(|info| info.native_session_id.as_deref() == Some(native))
-    })
-    .await;
+            .filter(|info| info.native_session_id.as_deref() == Some(native));
+        if reported.is_some() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {session} reports {native}; agent log:\n{}",
+            fs::read_to_string(log).unwrap_or_else(|error| format!("unreadable: {error}"))
+        );
+        tokio::time::sleep(native::POLL).await;
+    }
 }
 
 /// Stops a session the scenario started, so no agent writes into the
@@ -1626,8 +1642,8 @@ async fn first_run_sets_up_claude_and_codex(host: &FreshHost) {
 
     let claude = start_agent(&host.installation, "claude", &host.home).await;
     let codex = start_agent(&host.installation, "codex", &host.home).await;
-    wait_native_reference(&host.installation, &claude, CLAUDE_NATIVE_ID).await;
-    wait_native_reference(&host.installation, &codex, CODEX_NATIVE_ID).await;
+    wait_native_reference(&host.installation, &claude, CLAUDE_NATIVE_ID, &host.log).await;
+    wait_native_reference(&host.installation, &codex, CODEX_NATIVE_ID, &host.log).await;
     let launches = fs::read_to_string(&host.log).expect("the agent log");
     for native in [CLAUDE_NATIVE_ID, CODEX_NATIVE_ID] {
         assert!(

@@ -38,6 +38,7 @@ state_hook="$FAKE_AGENT_HOOK_DIR/pohunek-agent-state.sh"
 registered_command=''
 previous=''
 for argument do
+    printf 'argv: %s\n' "$argument" >>"$FAKE_AGENT_LOG"
     if [ "$previous" = --settings ]; then
         state_hook="${argument%/*}/launch-input.claude-state.sh"
     fi
@@ -50,11 +51,22 @@ for argument do
     fi
     previous=$argument
 done
+# The hook reports its parent process as the agent, so the shell that runs the
+# registered command is replaced by it (`exec`) instead of staying between them.
+printf 'agent pid=%s registered=%s state_hook=%s\n' "$$" "$registered_command" "$state_hook" >>"$FAKE_AGENT_LOG"
 if [ -n "$registered_command" ]; then
-    sh -c "$registered_command" <"$hook_input" || exit 1
+    sh -c "exec $registered_command" <"$hook_input"
 else
-    "$state_hook" session <"$hook_input" || exit 1
+    "$state_hook" session <"$hook_input"
 fi
+hook_status=$?
+printf 'hook status=%s trace=%s\n' "$hook_status" "${POHUNEK_HOOK_TRACE_PATH:-none}" >>"$FAKE_AGENT_LOG"
+if [ -n "${POHUNEK_HOOK_TRACE_PATH:-}" ] && [ -r "$POHUNEK_HOOK_TRACE_PATH" ]; then
+    tail -n 20 "$POHUNEK_HOOK_TRACE_PATH" | while IFS= read -r trace_line; do
+        printf 'trace: %s\n' "$trace_line" >>"$FAKE_AGENT_LOG"
+    done
+fi
+[ "$hook_status" -eq 0 ] || exit 1
 printf 'fake-agent ready native=%s\n' "$FAKE_AGENT_NATIVE_ID"
 
 while IFS= read -r line; do
