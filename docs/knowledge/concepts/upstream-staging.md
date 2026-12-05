@@ -70,8 +70,12 @@ which must reach `node`, plus private `HOME`, cache and empty user and global np
 files, so no token or registry setting of the host reaches npm), `--ignore-scripts`
 unless the lock says otherwise, and the registry of the lockfile. A registry socket
 that stays idle for 30 seconds is cut, and a failed attempt is repeated (up to 3
-attempts in all) only when npm's debug log names a network error; every attempt
-shares one 15-minute limit. A failed attempt prints the runtime's name and the tail
+attempts in all) only when npm's debug log names a network error, or when `npm ci`
+exited 0 without installing an optional package the lockfile lists for the host
+(`optional: true` with an `os`, `cpu` or `libc` list that matches the host; `!` entries
+block, and `libc` only matches on Linux; npm skips a failed optional fetch with a
+warning). When the attempts run out the stage fails naming that package and the
+platform. Every attempt shares one 15-minute limit. A failed attempt prints the runtime's name and the tail
 of npm's debug log, which names the packages in flight. The limits and their budget
 are documented next to `INSTALL_TIMEOUT` in `crates/xtask/src/upstream_stage.rs`.
 Then it checks the installed release and root integrity, the optional native digest,

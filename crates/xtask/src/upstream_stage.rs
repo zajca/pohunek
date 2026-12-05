@@ -467,6 +467,19 @@ pub enum StageError {
         /// How it ended.
         outcome: Outcome,
     },
+    /// `npm ci` exited 0 but left optional packages of this platform out: npm
+    /// treats a failed fetch of an optional dependency as a warning.
+    OptionalMissing {
+        /// Runtime whose install skipped the packages.
+        runtime: String,
+        /// Platform the lockfile's `os`, `cpu` and `libc` fields were matched
+        /// against, as `<os>-<cpu>` in npm's spelling.
+        platform: String,
+        /// The first missing lockfile key, relative to the npm project.
+        package: String,
+        /// Number of further missing packages not listed.
+        more: usize,
+    },
     /// The upstream binary printed a banner other than the locked release's.
     Banner {
         /// The banner the lock requires.
@@ -501,6 +514,22 @@ impl fmt::Display for StageError {
                 Outcome::Exit(None) => write!(f, "{step} of `{runtime}` was killed by a signal"),
                 Outcome::TimedOut => write!(f, "{step} of `{runtime}` exceeded its time limit"),
             },
+            Self::OptionalMissing {
+                runtime,
+                platform,
+                package,
+                more,
+            } => {
+                write!(
+                    f,
+                    "npm ci of `{runtime}` exited 0 without installing `{package}`, \
+                     the optional package the lockfile lists for {platform}"
+                )?;
+                if *more > 0 {
+                    write!(f, " (and {more} more)")?;
+                }
+                Ok(())
+            }
             Self::Banner { expected, actual } => write!(
                 f,
                 "the upstream binary printed {actual}, the lock requires {expected:?}"
@@ -807,6 +836,121 @@ pub(crate) struct Project {
     registry: String,
     /// Path of the executable inside the npm package, from the lockfile.
     bin_path: String,
+    /// The lockfile's optional packages, which npm skips on a platform they do
+    /// not name and, silently, when their fetch fails.
+    optional: Vec<OptionalPackage>,
+}
+
+/// A lockfile entry marked `optional: true`, with the platform fields npm
+/// matches against the host.
+#[derive(Debug)]
+struct OptionalPackage {
+    /// The lockfile key, `node_modules/...`, relative to the npm project.
+    key: String,
+    os: Vec<String>,
+    cpu: Vec<String>,
+    libc: Vec<String>,
+}
+
+/// The host in the spelling of npm's `os`, `cpu` and `libc` package fields.
+#[derive(Debug, Eq, PartialEq)]
+struct NpmPlatform {
+    os: &'static str,
+    cpu: &'static str,
+    libc: &'static str,
+}
+
+impl NpmPlatform {
+    fn host() -> Self {
+        Self {
+            os: match std::env::consts::OS {
+                "macos" => "darwin",
+                other => other,
+            },
+            cpu: match std::env::consts::ARCH {
+                "x86_64" => "x64",
+                "aarch64" => "arm64",
+                other => other,
+            },
+            libc: if cfg!(target_env = "musl") {
+                "musl"
+            } else {
+                "glibc"
+            },
+        }
+    }
+
+    fn label(&self) -> String {
+        format!("{}-{}", self.os, self.cpu)
+    }
+
+    /// Whether npm installs `package` here. A field that is absent or empty
+    /// allows every value, except that a package naming a `libc` is skipped
+    /// outside Linux, where npm reports no libc.
+    fn installs(&self, package: &OptionalPackage) -> bool {
+        let libc = if self.os == "linux" {
+            allows(&package.libc, self.libc)
+        } else {
+            package.libc.is_empty()
+        };
+        allows(&package.os, self.os) && allows(&package.cpu, self.cpu) && libc
+    }
+}
+
+/// npm's rule for an `os`, `cpu` or `libc` list: a `!`-prefixed entry blocks
+/// its value, and when no entry blocks, a list of plain entries must name it.
+fn allows(list: &[String], value: &str) -> bool {
+    if list
+        .iter()
+        .any(|entry| entry.strip_prefix('!') == Some(value))
+    {
+        return false;
+    }
+    let mut allowed = list
+        .iter()
+        .filter(|entry| !entry.starts_with('!'))
+        .peekable();
+    allowed.peek().is_none() || allowed.any(|entry| entry == value)
+}
+
+/// The lockfile entry as an [`OptionalPackage`], or `None` when it is not
+/// marked `optional: true` or names no platform. An optional entry without
+/// `os`, `cpu` and `libc` may be one npm leaves out for a reason other than
+/// the host (a dependency of a platform package, an unmet `engines`), so only
+/// the platform packages are required.
+fn optional_package(
+    key: &str,
+    entry: &Value,
+    subject: &str,
+) -> Result<Option<OptionalPackage>, XtaskError> {
+    if entry.get("optional").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let package = OptionalPackage {
+        key: key.to_owned(),
+        os: platform_field(entry, "os", subject)?,
+        cpu: platform_field(entry, "cpu", subject)?,
+        libc: platform_field(entry, "libc", subject)?,
+    };
+    let names_platform =
+        !(package.os.is_empty() && package.cpu.is_empty() && package.libc.is_empty());
+    Ok(names_platform.then_some(package))
+}
+
+/// The string list of an optional lockfile field.
+fn platform_field(entry: &Value, field: &str, subject: &str) -> Result<Vec<String>, XtaskError> {
+    let Some(value) = entry.get(field) else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(|| refuse(subject, Fault::Malformed))
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, XtaskError> {
@@ -1072,6 +1216,7 @@ fn read_project(
 
     let mut origins = BTreeSet::new();
     let mut script_packages = BTreeSet::new();
+    let mut optional = Vec::new();
     for (key, entry) in packages.iter().filter(|(key, _)| !key.is_empty()) {
         let subject = format!("npm/package-lock.json {key}");
         let resolved = entry.get("resolved").and_then(Value::as_str);
@@ -1089,6 +1234,7 @@ fn read_project(
             return Err(refuse(subject, Fault::Malformed));
         }
         origins.insert(origin);
+        optional.extend(optional_package(key, entry, &subject)?);
         if entry.get("hasInstallScript").and_then(Value::as_bool) == Some(true) {
             script_packages.insert(key.as_str());
         }
@@ -1130,6 +1276,7 @@ fn read_project(
         lockfile,
         registry,
         bin_path,
+        optional,
     })
 }
 
@@ -1881,6 +2028,7 @@ fn install(
         "--ignore-scripts"
     };
     let deadline = Instant::now() + ci.tools.install_limit;
+    let platform = NpmPlatform::host();
     let mut attempt = 1;
     loop {
         // Every attempt starts from the committed bytes: `scan_tree` hashes the
@@ -1923,7 +2071,10 @@ fn install(
             );
         let remaining = deadline.saturating_duration_since(Instant::now());
         let error = match run_bounded(&mut command, remaining, false, 0, ci.runtime, "npm ci") {
-            Ok(_) => break,
+            Ok(_) => match missing_optional(&lib, ci.runtime, ci.project, &platform) {
+                None => break,
+                Some(error) => error,
+            },
             Err(XtaskError::UpstreamStage(error)) => error,
             Err(other) => return Err(other),
         };
@@ -1963,10 +2114,37 @@ fn reset_project(lib: &Path, project: &Project) -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// Whether a failed attempt may be repeated. A timeout has no budget left, and
-/// a signal or an error without a network code is not transient; an unreadable
-/// log fails closed.
+/// The error for the lockfile's optional packages this platform installs that
+/// `npm ci` left out of `lib/node_modules`, or `None` when all are present.
+fn missing_optional(
+    lib: &Path,
+    runtime: &str,
+    project: &Project,
+    platform: &NpmPlatform,
+) -> Option<StageError> {
+    let mut missing = project
+        .optional
+        .iter()
+        .filter(|package| platform.installs(package))
+        .filter(|package| !lib.join(&package.key).join("package.json").is_file())
+        .map(|package| package.key.clone());
+    let package = missing.next()?;
+    Some(StageError::OptionalMissing {
+        runtime: runtime.to_owned(),
+        platform: platform.label(),
+        package,
+        more: missing.count(),
+    })
+}
+
+/// Whether a failed attempt may be repeated. A skipped optional package is a
+/// failed fetch npm did not report. A timeout has no budget left, and a signal
+/// or an error without a network code is not transient; an unreadable log
+/// fails closed.
 fn is_transient(error: &StageError, logs: &Path) -> bool {
+    if matches!(error, StageError::OptionalMissing { .. }) {
+        return true;
+    }
     let StageError::Command {
         outcome: Outcome::Exit(Some(_)),
         ..
