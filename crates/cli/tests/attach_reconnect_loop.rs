@@ -177,6 +177,35 @@ mod frames {
         .expect("encode the output frame")
     }
 
+    /// A complete snapshot frame whose repaint payload is `payload`.
+    pub(super) fn snapshot(watermark: u64, payload: &[u8]) -> Vec<u8> {
+        let snapshot = protocol::AttachSnapshot {
+            watermark: protocol::OutputOffset::new(watermark),
+            dimensions: protocol::TerminalDimensions::new(80, 24).expect("dimensions"),
+            cursor: protocol::TerminalCursor {
+                row: 0,
+                col: 0,
+                visible: true,
+            },
+            alternate_screen: false,
+            model: None,
+            format_version: None,
+            title: None,
+            progress: None,
+            visible_lines: Vec::new(),
+        };
+        protocol::AttachStreamFrame::with_payload(
+            protocol::AttachStreamFrameKind::Snapshot {
+                snapshot: Box::new(snapshot),
+                fragment: None,
+            },
+            payload,
+        )
+        .expect("snapshot frame")
+        .encode()
+        .expect("encode the snapshot frame")
+    }
+
     /// A gap frame: the range `start..end` is no longer retained.
     pub(super) fn gap(start: u64, end: u64) -> Vec<u8> {
         protocol::AttachStreamFrame::metadata(protocol::AttachStreamFrameKind::Gap {
@@ -992,6 +1021,54 @@ fn the_cleanup_debt_survives_the_small_terminal_reset() {
         count,
         1,
         "the shell gets the mode cleanup exactly once: {}",
+        outcome.text()
+    );
+}
+
+/// A terminal the previous stream kept is reset before the snapshot repaint of
+/// an attach that presents no resume point: the repaint never switches mouse,
+/// focus or the alternate screen off, so a mode the old stream set would
+/// otherwise stay on. (#2715)
+#[test]
+fn a_small_terminal_reattach_resets_the_kept_modes_before_the_repaint() {
+    let scenario = Scenario::start(
+        vec![
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(0, b"\x1b[?1000hBEFORE-SHRINK"),
+            ])
+            .held(Vec::new()),
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::snapshot(100, b"\x1b[2J\x1b[HREPAINT"),
+            ]),
+        ],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"BEFORE-SHRINK", "the first stream's bytes on the terminal");
+    scenario.resize(SHORT_ROWS);
+    scenario.release(0);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    assert_eq!(
+        resume_of(&outcome.attaches[1]),
+        None,
+        "the small terminal presents no resume point: {:?}",
+        outcome.attaches[1]
+    );
+    let first = outcome
+        .position(b"BEFORE-SHRINK")
+        .expect("the first stream's bytes");
+    let repaint = outcome.position(b"REPAINT").expect("the repaint bytes");
+    assert!(
+        find(&outcome.output[first..repaint], MODE_CLEANUP).is_some(),
+        "the kept terminal's modes are reset before the repaint: {}",
         outcome.text()
     );
 }
