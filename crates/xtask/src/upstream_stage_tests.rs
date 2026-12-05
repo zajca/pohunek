@@ -1474,13 +1474,12 @@ fn add_optional_packages(fixture: &Fixture) {
     let other_libc = if host.libc == "musl" { "glibc" } else { "musl" };
     fixture.edit_lockfile(|lockfile| {
         let packages = lockfile["packages"].as_object_mut().expect("packages");
-        packages.insert(
-            HOST_OPTIONAL.into(),
-            entry(
-                "up-host",
-                json!({"os": [host.os], "cpu": [host.cpu], "libc": [host.libc]}),
-            ),
-        );
+        // npm reports no libc outside Linux and skips a package that names one.
+        let mut host_fields = json!({"os": [host.os], "cpu": [host.cpu]});
+        if host.os == "linux" {
+            host_fields["libc"] = json!([host.libc]);
+        }
+        packages.insert(HOST_OPTIONAL.into(), entry("up-host", host_fields));
         packages.insert(
             "node_modules/@fake/up-other-os".into(),
             entry("up-other-os", json!({"os": ["plan9"], "cpu": [host.cpu]})),
