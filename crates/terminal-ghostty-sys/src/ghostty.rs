@@ -54,6 +54,20 @@ pub struct GhosttyError {
     pub name: &'static str,
 }
 
+#[cfg(feature = "fault-injection")]
+use crate::fault::injected_read_fault;
+
+/// Without the `fault-injection` feature a read is never failed on purpose.
+#[cfg(not(feature = "fault-injection"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the feature-gated injector"
+)]
+#[inline]
+fn injected_read_fault(_operation: &'static str) -> Result<(), GhosttyError> {
+    Ok(())
+}
+
 fn check(operation: &'static str, code: ffi::GhosttyResult) -> Result<(), GhosttyError> {
     if code == ffi::SUCCESS {
         return Ok(());
@@ -312,6 +326,7 @@ impl HeadlessTerminal {
     }
 
     fn get<T: Default>(&self, key: c_int, name: &'static str) -> Result<T, GhosttyError> {
+        injected_read_fault(name)?;
         let mut out = T::default();
         // SAFETY: `handle` is live; every key used here documents an output
         // of exactly `T` (u16, bool, u8, usize or c_int).
@@ -444,6 +459,7 @@ impl HeadlessTerminal {
     }
 
     fn grid_ref(&self, row: u16, col: u16) -> Result<ffi::GridRef, GhosttyError> {
+        injected_read_fault("grid_ref")?;
         let point = ffi::Point {
             tag: ffi::POINT_TAG_ACTIVE,
             value: ffi::PointValue {

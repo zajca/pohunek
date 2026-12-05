@@ -35,7 +35,7 @@ const REPAINT_CLEAR: &[u8] = b"\x1b[2J\x1b[H";
 /// finding 8). [`TerminalTracker::try_snapshot`] reports it;
 /// [`TerminalTracker::snapshot`] degrades to an error snapshot instead of
 /// panicking under the worker's output lock.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SnapshotError {
     /// The library error; only the libghostty backend can produce one.
     #[cfg(feature = "libghostty")]
@@ -209,21 +209,44 @@ impl ScreenBackend {
         }
     }
 
-    fn size(&self) -> (u16, u16) {
+    // Fallible only with the libghostty backend; the vt100 arm always succeeds.
+    #[cfg_attr(
+        not(feature = "libghostty"),
+        allow(clippy::unnecessary_wraps, reason = "the vt100-only build cannot fail")
+    )]
+    fn size(&self) -> Result<(u16, u16), SnapshotError> {
         match self {
-            Self::Vt100(parser) => parser.screen().size(),
+            Self::Vt100(parser) => Ok(parser.screen().size()),
             #[cfg(feature = "libghostty")]
-            Self::Ghostty(screen) => screen.size(),
+            Self::Ghostty(screen) => screen.size().map_err(SnapshotError::libghostty),
         }
     }
 
     /// Applies a completed OSC 8 sequence to the shared anchor record, at the
     /// cursor the backend has after the bytes fed so far.
-    fn apply_hyperlink(&mut self, anchors: &mut AnchorLog, hyperlink: Hyperlink) {
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend read failure; the record is then incomplete.
+    // Fallible only with the libghostty backend; the vt100 arm always succeeds.
+    #[cfg_attr(
+        not(feature = "libghostty"),
+        allow(clippy::unnecessary_wraps, reason = "the vt100-only build cannot fail")
+    )]
+    fn apply_hyperlink(
+        &mut self,
+        anchors: &mut AnchorLog,
+        hyperlink: Hyperlink,
+    ) -> Result<(), SnapshotError> {
         match self {
-            Self::Vt100(parser) => anchors.apply(parser.screen(), hyperlink),
+            Self::Vt100(parser) => {
+                let Ok(()) = anchors.apply(parser.screen(), hyperlink);
+                Ok(())
+            }
             #[cfg(feature = "libghostty")]
-            Self::Ghostty(screen) => anchors.apply(&screen.anchor_view(), hyperlink),
+            Self::Ghostty(screen) => anchors
+                .apply(&screen.anchor_view(), hyperlink)
+                .map_err(SnapshotError::libghostty),
         }
     }
 
@@ -296,6 +319,12 @@ pub struct TerminalTracker {
     /// reports it, because on the error path a failed backend cannot be asked
     /// (issue #2593 finding 8).
     size: std::cell::Cell<(u16, u16)>,
+    /// The read failure that left the anchor record incomplete, set when
+    /// applying an OSC 8 sequence failed. [`links`](TerminalTracker::links)
+    /// reports it instead of a list that silently lacks the anchor; the
+    /// record is rebuilt from nothing, and the fault cleared, when the
+    /// anchors are cleared (resize, buffer switch).
+    anchor_fault: Option<SnapshotError>,
 }
 
 impl std::fmt::Debug for TerminalTracker {
@@ -305,6 +334,7 @@ impl std::fmt::Debug for TerminalTracker {
             .field("osc", &self.osc)
             .field("anchors", &self.anchors)
             .field("tracked_size", &self.size.get())
+            .field("anchor_fault", &self.anchor_fault)
             .finish()
     }
 }
@@ -336,7 +366,14 @@ impl TerminalTracker {
             osc: OscTracker::new(),
             anchors: AnchorLog::default(),
             size: std::cell::Cell::new((rows, cols)),
+            anchor_fault: None,
         }
+    }
+
+    /// Forgets every anchor and the fault that made the record incomplete.
+    fn clear_anchors(&mut self) {
+        self.anchors.clear();
+        self.anchor_fault = None;
     }
 
     /// The screen model this tracker runs.
@@ -389,9 +426,15 @@ impl TerminalTracker {
             fed = at;
             match boundary {
                 FeedBoundary::Event(_, TrackerEvent::Hyperlink(hyperlink)) => {
-                    self.backend.apply_hyperlink(&mut self.anchors, hyperlink);
+                    if let Err(error) = self.backend.apply_hyperlink(&mut self.anchors, hyperlink) {
+                        tracing::warn!(
+                            error = %error,
+                            "applying a hyperlink failed; links are unavailable until the next resize or buffer switch"
+                        );
+                        self.anchor_fault.get_or_insert(error);
+                    }
                 }
-                FeedBoundary::Event(_, TrackerEvent::BufferSwitch) => self.anchors.clear(),
+                FeedBoundary::Event(_, TrackerEvent::BufferSwitch) => self.clear_anchors(),
                 FeedBoundary::Query(completed_at) => {
                     let cursor = if completed_at.query == Query::Cursor {
                         self.backend.cursor().ok()
@@ -430,14 +473,30 @@ impl TerminalTracker {
     /// buffer switch drops them, on both backends (the anchor record is
     /// byte-driven and shared). Nothing is restored when the buffer is
     /// switched back.
-    #[must_use]
-    pub fn links(&self, max_url_bytes: usize) -> Vec<ScreenLink> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend read failure, or the failure that left the OSC 8
+    /// record incomplete, until a resize or buffer switch rebuilds the record.
+    /// Never a list that silently lacks links: the caller can tell that links
+    /// are unavailable. The vt100 backend cannot fail.
+    // Fallible only with the libghostty backend; the vt100 arm always succeeds.
+    #[cfg_attr(
+        not(feature = "libghostty"),
+        allow(clippy::unnecessary_wraps, reason = "the vt100-only build cannot fail")
+    )]
+    pub fn links(&self, max_url_bytes: usize) -> Result<Vec<ScreenLink>, SnapshotError> {
+        if let Some(error) = &self.anchor_fault {
+            return Err(error.clone());
+        }
         match &self.backend {
             ScreenBackend::Vt100(parser) => {
-                screen_links(parser.screen(), &self.anchors, max_url_bytes)
+                Ok(screen_links(parser.screen(), &self.anchors, max_url_bytes))
             }
             #[cfg(feature = "libghostty")]
-            ScreenBackend::Ghostty(screen) => screen.links(&self.anchors, max_url_bytes),
+            ScreenBackend::Ghostty(screen) => screen
+                .links(&self.anchors, max_url_bytes)
+                .map_err(SnapshotError::libghostty),
         }
     }
 
@@ -454,7 +513,7 @@ impl TerminalTracker {
     /// Updates the modeled terminal dimensions.
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.backend.resize(rows, cols);
-        self.anchors.clear();
+        self.clear_anchors();
         // The degraded error snapshot reports this size: on the error path a
         // failed backend cannot be asked, so this is the freshest size known
         // without a fallible read. A rejected ghostty resize leaves the

@@ -1849,7 +1849,7 @@ async fn terminal_snapshot_request(
     let (terminal, links) = match link_url_bytes {
         Some(max) => pty
             .output()
-            .terminal_snapshot_with_links(usize::try_from(max).unwrap_or(usize::MAX)),
+            .terminal_snapshot_with_links(usize::try_from(max).unwrap_or(usize::MAX))?,
         None => (pty.output().terminal_snapshot(), Vec::new()),
     };
     let mut snapshot = wire_terminal(&terminal)

@@ -41,6 +41,7 @@ pub use query::{cursor_reply, CompletedQuery, Query, ATTRIBUTES_REPLY, STATUS_RE
 #[doc(inline)]
 pub use screen::{ScreenObservation, ScreenRegion, ScreenTracker};
 pub use snapshot::{
-    ModelKind, ScreenModelId, TerminalSnapshot, TerminalTracker, CURRENT_FORMAT_VERSION,
+    ModelKind, ScreenModelId, SnapshotError, TerminalSnapshot, TerminalTracker,
+    CURRENT_FORMAT_VERSION,
 };
 pub use vt100::{MouseProtocolEncoding, MouseProtocolMode};

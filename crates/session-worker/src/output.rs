@@ -15,8 +15,8 @@ use pohunek_terminal::{
     TerminalTracker, ATTRIBUTES_REPLY, STATUS_REPLY,
 };
 use pohunek_worker_protocol::{
-    MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES, OUTPUT_SEARCH_PATTERN_BYTES,
-    OUTPUT_SEARCH_REGEX_SIZE_LIMIT,
+    ControlCode, ControlError, MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES,
+    OUTPUT_SEARCH_PATTERN_BYTES, OUTPUT_SEARCH_REGEX_SIZE_LIMIT,
 };
 
 use crate::query::{AttachedStreams, QueryReplies};
@@ -775,14 +775,27 @@ impl OutputHub {
     /// The links are computed on demand rather than with every snapshot, which
     /// the output path rebuilds after each feed. Both come from one lock hold,
     /// so they describe the same terminal state.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable `RuntimeFault` when the links cannot be read: a
+    /// failed hyperlink record persists until the next resize or buffer switch,
+    /// and the snapshot is not served without links, so the caller can tell.
     pub fn terminal_snapshot_with_links(
         &self,
         max_url_bytes: usize,
-    ) -> (TerminalSnapshot, Vec<ScreenLink>) {
+    ) -> Result<(TerminalSnapshot, Vec<ScreenLink>), ControlError> {
         let mut state = lock(&self.inner);
         let snapshot = (*state.current_snapshot()).clone();
-        (snapshot, state.terminal.links(max_url_bytes))
+        let links = state
+            .terminal
+            .links(max_url_bytes)
+            .map_err(|error| ControlError {
+                code: ControlCode::RuntimeFault,
+                message: error.to_string(),
+                retryable: false,
+            })?;
+        Ok((snapshot, links))
     }
 }
 

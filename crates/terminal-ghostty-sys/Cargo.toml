@@ -12,6 +12,10 @@ description = "Safe Rust bindings to the pinned libghostty-vt static library (is
 # C library are needed to build this crate or anything that does not enable it.
 default = []
 libghostty = []
+# Test-only: lets a test make the terminal reads of its own thread fail, so
+# the seam's error handling can be driven (see `fault`). Never enabled by a
+# product build; inert without `libghostty`.
+fault-injection = []
 
 [dependencies]
 thiserror = { workspace = true }
