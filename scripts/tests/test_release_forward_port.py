@@ -118,6 +118,7 @@ class ReleaseForwardPortTest(unittest.TestCase):
         self.assertIn("main is at workspace version 0.1.0, below 0.1.1", result.stderr)
         self.assertIn("no '## 0.1.1' section", result.stderr)
         self.assertIn(FRAGMENT, result.stderr)
+        self.assertIn("set only the version of [workspace.package] in Cargo.toml to 0.1.1", result.stderr)
         self.assertIn("cargo update --workspace --offline", result.stderr)
         self.assertIn("never check out the tag's Cargo.toml or Cargo.lock", result.stderr)
         self.assertNotIn("git checkout v0.1.1", result.stderr)
@@ -138,6 +139,22 @@ class ReleaseForwardPortTest(unittest.TestCase):
         result = self.script("--check-forward-port", "v0.1.1")
 
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_main_above_the_tag_with_a_missing_section_gets_a_remedy_without_the_version(self):
+        # v0.1.1 cut from a maintenance branch after main moved on to 0.2.0.
+        self.carry_release_on_main("0.2.0", log_section=False, drop_fragment=False)
+
+        result = self.script("--check-forward-port", "v0.1.1")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no '## 0.1.1' section", result.stderr)
+        self.assertIn(FRAGMENT, result.stderr)
+        remedy = result.stderr[result.stderr.index("do only what is missing"):]
+        self.assertIn('copy the "## 0.1.1" section', remedy)
+        self.assertIn("git rm only the fragments", remedy)
+        self.assertNotIn("version", remedy.replace("version order", ""))
+        self.assertNotIn("Cargo", remedy)
+        self.assertNotIn("below 0.1.1", result.stderr)
 
     def test_a_bump_without_the_log_section_is_refused(self):
         self.carry_release_on_main("0.1.1", log_section=False)

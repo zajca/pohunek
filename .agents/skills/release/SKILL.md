@@ -93,14 +93,21 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    against `origin/main` (`POHUNEK_MAIN_REF` overrides the ref; no network, so
    `git fetch origin main` first) and exits non-zero while `main` lacks any of
    the three. The release is not done until it passes. Open a PR to `main` that
-   sets only the `version` of `[workspace.package]` in `Cargo.toml` to `X.Y.Z`
-   and runs `cargo update --workspace --offline` (never check out the tag's
-   `Cargo.toml` or `Cargo.lock`: that reverts the members and dependencies
-   `main` gained since the branch was cut), copies the `## X.Y.Z`
-   section of `docs/knowledge/log.md` into `main`'s log in version order and
-   `git rm`s exactly the fragments the check names (never the whole `log.d`,
-   which holds unreleased fragments). Merge it, fetch, and rerun the check. The next release from `main` also refuses while its
-   workspace version is below the highest published tag.
+   does only what the check names as missing:
+   - only when the check reports `main` below the tag: set the `version` of
+     `[workspace.package]` in `Cargo.toml` to `X.Y.Z` and run
+     `cargo update --workspace --offline` (never check out the tag's
+     `Cargo.toml` or `Cargo.lock`: that reverts the members and dependencies
+     `main` gained since the branch was cut). When `main` is already at or
+     above `X.Y.Z` (for example v0.43.2 cut after 0.44.0 shipped) leave the
+     version alone: setting it would downgrade `main` below a published tag.
+   - only when the log section is missing: copy the `## X.Y.Z` section of
+     `docs/knowledge/log.md` into `main`'s log in version order.
+   - only for fragments the check names: `git rm` exactly those (never the whole
+     `log.d`, which holds unreleased fragments).
+
+   Merge it, fetch, and rerun the check. The next release from `main` also
+   refuses while its workspace version is below the highest published tag.
 
 5. **Publish the notes.** The compatibility notes of step 1 are published with
    the release post: step 8 puts them after the end marker and sets the whole

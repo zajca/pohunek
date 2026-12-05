@@ -127,15 +127,20 @@ pohunek_check_forward_port() {
   git -C "$repo_root" rev-parse -q --verify "$cfp_ref^{commit}" >/dev/null ||
     pohunek_fail "cannot resolve $cfp_ref; run 'git fetch origin main' or set POHUNEK_MAIN_REF"
   cfp_problems=""
+  cfp_steps=""
   cfp_main_version="$(git -C "$repo_root" show "$cfp_ref:Cargo.toml" | pohunek_manifest_version)"
   [ -n "$cfp_main_version" ] || pohunek_fail "could not read the workspace version of $cfp_ref"
   if ! pohunek_version_at_least "$cfp_main_version" "$cfp_version"; then
     cfp_problems="$cfp_problems
   - $cfp_ref is at workspace version $cfp_main_version, below $cfp_version: bump Cargo.toml and Cargo.lock to $cfp_version"
+    cfp_steps="$cfp_steps
+  - set only the version of [workspace.package] in Cargo.toml to $cfp_version and run cargo update --workspace --offline (never check out the tag's Cargo.toml or Cargo.lock: that reverts what main gained since the branch was cut)"
   fi
   if ! git -C "$repo_root" show "$cfp_ref:docs/knowledge/log.md" 2>/dev/null | grep -qxF "## $cfp_version"; then
     cfp_problems="$cfp_problems
   - $cfp_ref has no '## $cfp_version' section in docs/knowledge/log.md: copy it from $cfp_tag"
+    cfp_steps="$cfp_steps
+  - copy the \"## $cfp_version\" section of docs/knowledge/log.md from $cfp_tag into main's log.md in version order"
   fi
   cfp_stale=""
   cfp_folded="$(git -C "$repo_root" diff --name-only --diff-filter=D "$cfp_tag^" "$cfp_tag" -- docs/knowledge/log.d)" ||
@@ -148,10 +153,12 @@ pohunek_check_forward_port() {
   if [ -n "$cfp_stale" ]; then
     cfp_problems="$cfp_problems
   - $cfp_ref still holds log.d fragments that $cfp_tag folded, so the next fold would duplicate them; delete:$cfp_stale"
+    cfp_steps="$cfp_steps
+  - git rm only the fragments named above"
   fi
   if [ -n "$cfp_problems" ]; then
     printf 'pohunek: %s is not forward-ported to %s:%s\n' "$cfp_tag" "$cfp_ref" "$cfp_problems" >&2
-    printf 'pohunek: on a branch off %s: set only the version of [workspace.package] in Cargo.toml to %s and run cargo update --workspace --offline (never check out the tag'"'"'s Cargo.toml or Cargo.lock: that reverts what main gained since the branch was cut), copy the "## %s" section of docs/knowledge/log.md from %s into main'"'"'s log.md in version order, and git rm only the fragments named above; merge that to main, fetch, then rerun scripts/release --check-forward-port %s\n' "$cfp_ref" "$cfp_version" "$cfp_version" "$cfp_tag" "$cfp_tag" >&2
+    printf 'pohunek: on a branch off %s, do only what is missing:%s\n  - merge that to main, fetch, then rerun scripts/release --check-forward-port %s\n' "$cfp_ref" "$cfp_steps" "$cfp_tag" >&2
     exit 1
   fi
   pohunek_info "forward-port check: $cfp_ref carries $cfp_tag (version $cfp_main_version, log section, no folded fragments)"
