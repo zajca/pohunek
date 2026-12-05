@@ -4,6 +4,7 @@
 //! never written to a log: [`ScreenLink`] redacts it in `Debug` output.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt::{Debug, Formatter};
 
 // Rust guideline compliant 2026-11-26
@@ -192,11 +193,18 @@ pub(crate) fn valid_uri(uri: &str) -> bool {
 /// The view of a screen the anchor log needs: size, cursor, and the text
 /// between two cells. Implemented for the vt100 screen and for the libghostty
 /// backend's view, so both models drive the same byte-driven anchor record.
+///
+/// A read can fail on the libghostty model; the failure is reported through
+/// [`Self::Error`], never replaced by a default value. The vt100 screen cannot
+/// fail, so its error is [`Infallible`].
 pub(crate) trait AnchorScreen {
+    /// Why a read of the screen failed.
+    type Error;
+
     /// Rows and columns of the visible screen.
-    fn size(&self) -> (u16, u16);
+    fn size(&self) -> Result<(u16, u16), Self::Error>;
     /// Where the next printed character lands.
-    fn cursor_position(&self) -> (u16, u16);
+    fn cursor_position(&self) -> Result<(u16, u16), Self::Error>;
     /// The text between two cells, as the model reports it.
     fn contents_between(
         &self,
@@ -204,16 +212,18 @@ pub(crate) trait AnchorScreen {
         start_col: u16,
         end_row: u16,
         end_col: u16,
-    ) -> String;
+    ) -> Result<String, Self::Error>;
 }
 
 impl AnchorScreen for vt100::Screen {
-    fn size(&self) -> (u16, u16) {
-        vt100::Screen::size(self)
+    type Error = Infallible;
+
+    fn size(&self) -> Result<(u16, u16), Infallible> {
+        Ok(vt100::Screen::size(self))
     }
 
-    fn cursor_position(&self) -> (u16, u16) {
-        vt100::Screen::cursor_position(self)
+    fn cursor_position(&self) -> Result<(u16, u16), Infallible> {
+        Ok(vt100::Screen::cursor_position(self))
     }
 
     fn contents_between(
@@ -222,8 +232,10 @@ impl AnchorScreen for vt100::Screen {
         start_col: u16,
         end_row: u16,
         end_col: u16,
-    ) -> String {
-        vt100::Screen::contents_between(self, start_row, start_col, end_row, end_col)
+    ) -> Result<String, Infallible> {
+        Ok(vt100::Screen::contents_between(
+            self, start_row, start_col, end_row, end_col,
+        ))
     }
 }
 
@@ -236,10 +248,19 @@ pub(crate) struct AnchorLog {
 
 impl AnchorLog {
     /// Applies one hyperlink sequence at the cursor of `screen`.
-    pub(crate) fn apply<S: AnchorScreen>(&mut self, screen: &S, hyperlink: Hyperlink) {
-        let cursor = screen.cursor_position();
+    ///
+    /// # Errors
+    ///
+    /// Returns the screen's read failure. The record is then incomplete: the
+    /// caller must not report links from it until it is cleared.
+    pub(crate) fn apply<S: AnchorScreen>(
+        &mut self,
+        screen: &S,
+        hyperlink: Hyperlink,
+    ) -> Result<(), S::Error> {
+        let cursor = screen.cursor_position()?;
         if let Some(open) = self.open.take() {
-            if let Some(anchor) = close(screen, open, cursor) {
+            if let Some(anchor) = close(screen, open, cursor)? {
                 // The latest write to a cell wins: older anchors it overlaps
                 // are stale and would otherwise reappear.
                 self.closed
@@ -253,9 +274,10 @@ impl AnchorLog {
         if let Hyperlink::Open(url) = hyperlink {
             self.open = Some(OpenAnchor {
                 url,
-                start: text_start(screen, cursor),
+                start: text_start(screen, cursor)?,
             });
         }
+        Ok(())
     }
 
     /// Forgets every anchor; the recorded cells no longer exist.
@@ -265,25 +287,27 @@ impl AnchorLog {
     }
 
     /// Returns the anchors whose recorded text is still where it was.
-    pub(crate) fn live<S: AnchorScreen>(&self, screen: &S) -> Vec<ScreenLink> {
-        let open = self
-            .open
-            .clone()
-            .and_then(|open| close(screen, open, screen.cursor_position()));
-        self.closed
-            .iter()
-            .cloned()
-            .chain(open)
-            .filter(|anchor| {
-                anchor_text(screen, anchor.start, anchor.end).as_deref() == Some(&anchor.text)
-            })
-            .map(|anchor| ScreenLink {
-                url: anchor.url,
-                source: LinkSource::Osc8,
-                row: anchor.start.0,
-                col: anchor.start.1,
-            })
-            .collect()
+    ///
+    /// # Errors
+    ///
+    /// Returns the screen's read failure; no partial list is returned.
+    pub(crate) fn live<S: AnchorScreen>(&self, screen: &S) -> Result<Vec<ScreenLink>, S::Error> {
+        let open = match self.open.clone() {
+            Some(open) => close(screen, open, screen.cursor_position()?)?,
+            None => None,
+        };
+        let mut live = Vec::new();
+        for anchor in self.closed.iter().cloned().chain(open) {
+            if anchor_text(screen, anchor.start, anchor.end)?.as_deref() == Some(&anchor.text) {
+                live.push(ScreenLink {
+                    url: anchor.url,
+                    source: LinkSource::Osc8,
+                    row: anchor.start.0,
+                    col: anchor.start.1,
+                });
+            }
+        }
+        Ok(live)
     }
 }
 
@@ -291,34 +315,41 @@ impl AnchorLog {
 ///
 /// After a write to the last column the VT model keeps the cursor one past it
 /// (a pending wrap), and the next character goes to column 0 of the next row.
-fn text_start<S: AnchorScreen>(screen: &S, cursor: (u16, u16)) -> (u16, u16) {
-    let (_, cols) = screen.size();
-    if cursor.1 >= cols {
+fn text_start<S: AnchorScreen>(screen: &S, cursor: (u16, u16)) -> Result<(u16, u16), S::Error> {
+    let (_, cols) = screen.size()?;
+    Ok(if cursor.1 >= cols {
         (cursor.0.saturating_add(1), 0)
     } else {
         cursor
-    }
+    })
 }
 
 /// Closes `open` at `end`, or `None` when it covers no visible text.
-fn close<S: AnchorScreen>(screen: &S, open: OpenAnchor, end: (u16, u16)) -> Option<Anchor> {
-    let text = anchor_text(screen, open.start, end)?;
-    Some(Anchor {
+fn close<S: AnchorScreen>(
+    screen: &S,
+    open: OpenAnchor,
+    end: (u16, u16),
+) -> Result<Option<Anchor>, S::Error> {
+    Ok(anchor_text(screen, open.start, end)?.map(|text| Anchor {
         url: open.url,
         start: open.start,
         end,
         text,
-    })
+    }))
 }
 
 /// Returns the text between two cells when it is a usable anchor.
 ///
 /// `None` for an empty or whitespace-only span, a span outside the screen,
 /// or one longer than [`MAX_ANCHOR_TEXT_BYTES`].
-fn anchor_text<S: AnchorScreen>(screen: &S, start: (u16, u16), end: (u16, u16)) -> Option<String> {
-    let (rows, cols) = screen.size();
+fn anchor_text<S: AnchorScreen>(
+    screen: &S,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> Result<Option<String>, S::Error> {
+    let (rows, cols) = screen.size()?;
     if start >= end || start.0 >= rows || end.0 >= rows || start.1 >= cols || end.1 > cols {
-        return None;
+        return Ok(None);
     }
     // A span of more cells than the text limit has no usable text, so it is
     // rejected before the screen is walked to build it.
@@ -326,10 +357,10 @@ fn anchor_text<S: AnchorScreen>(screen: &S, start: (u16, u16), end: (u16, u16)) 
         + usize::from(end.1)
         - usize::from(start.1);
     if cells > MAX_ANCHOR_TEXT_BYTES {
-        return None;
+        return Ok(None);
     }
-    let text = screen.contents_between(start.0, start.1, end.0, end.1);
-    (!text.trim().is_empty() && text.len() <= MAX_ANCHOR_TEXT_BYTES).then_some(text)
+    let text = screen.contents_between(start.0, start.1, end.0, end.1)?;
+    Ok((!text.trim().is_empty() && text.len() <= MAX_ANCHOR_TEXT_BYTES).then_some(text))
 }
 
 /// Collects the links on `screen`: OSC 8 anchors and plain-text URLs.
@@ -342,7 +373,7 @@ pub(crate) fn screen_links(
     anchors: &AnchorLog,
     max_url_bytes: usize,
 ) -> Vec<ScreenLink> {
-    let (rows, cols) = screen.size();
+    let (rows, cols) = vt100::Screen::size(screen);
     let wrapped: Vec<bool> = (0..rows).map(|row| screen.row_wrapped(row)).collect();
     let text = text_links(
         rows,
@@ -360,7 +391,9 @@ pub(crate) fn screen_links(
         },
         max_url_bytes,
     );
-    combine_links(anchors.live(screen), text, max_url_bytes)
+    // The vt100 screen cannot fail a read, so `live` has no error to report.
+    let Ok(osc8) = anchors.live(screen);
+    combine_links(osc8, text, max_url_bytes)
 }
 
 /// Joins OSC 8 anchors and plain-text matches into the reported link list.

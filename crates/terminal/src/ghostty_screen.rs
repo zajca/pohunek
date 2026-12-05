@@ -87,10 +87,12 @@ impl GhosttyScreen {
     }
 
     /// Rows and columns of the active screen.
-    pub(crate) fn size(&self) -> (u16, u16) {
-        self.terminal
-            .size()
-            .expect("libghostty read the screen size")
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`GhosttyError`] when the read fails.
+    pub(crate) fn size(&self) -> Result<(u16, u16), GhosttyError> {
+        self.terminal.size()
     }
 
     /// The cursor position of the active screen, zero based.
@@ -153,35 +155,47 @@ impl GhosttyScreen {
     /// shared [`AnchorLog`] records (same record as the vt100 backend, so a
     /// scroll, clear, overwrite, resize or buffer switch drops them on either
     /// model), plus plain-text URLs in the cell text.
-    pub(crate) fn links(&self, anchors: &AnchorLog, max_url_bytes: usize) -> Vec<ScreenLink> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`GhosttyError`] of a failed read. No partial list is
+    /// returned: a caller that cannot get the links must be able to tell.
+    pub(crate) fn links(
+        &self,
+        anchors: &AnchorLog,
+        max_url_bytes: usize,
+    ) -> Result<Vec<ScreenLink>, GhosttyError> {
         let terminal = &self.terminal;
-        let (rows, cols) = self.size();
+        let (rows, cols) = terminal.size()?;
         let mut wrapped = Vec::with_capacity(usize::from(rows));
         for row in 0..rows {
-            wrapped.push(
-                terminal
-                    .row_wrapped(row)
-                    .expect("libghostty read the row wrap flag"),
-            );
+            wrapped.push(terminal.row_wrapped(row)?);
         }
-        let osc8 = anchors.live(&self.anchor_view());
+        let osc8 = anchors.live(&self.anchor_view())?;
+        // `text_links` takes an infallible cell reader, where `None` means a
+        // wide-cell continuation; a failed read is captured here and reported
+        // after the call, so it is never mistaken for a skipped cell.
+        let read_error = std::cell::Cell::new(None);
         let text = text_links(
             rows,
             cols,
             &wrapped,
-            &|row, col| {
-                let cell = terminal.cell(row, col).expect("libghostty read a cell");
-                if cell.spacer_tail {
+            &|row, col| match terminal.cell(row, col) {
+                Ok(cell) if cell.spacer_tail => None,
+                Ok(cell) if cell.text.is_empty() => Some(" ".to_owned()),
+                Ok(cell) => Some(cell.text),
+                Err(error) => {
+                    let first = read_error.take().unwrap_or(error);
+                    read_error.set(Some(first));
                     None
-                } else if cell.text.is_empty() {
-                    Some(" ".to_owned())
-                } else {
-                    Some(cell.text)
                 }
             },
             max_url_bytes,
         );
-        combine_links(osc8, text, max_url_bytes)
+        if let Some(error) = read_error.take() {
+            return Err(error);
+        }
+        Ok(combine_links(osc8, text, max_url_bytes))
     }
 }
 
@@ -193,30 +207,22 @@ pub(crate) struct AnchorView<'a> {
 }
 
 impl AnchorView<'_> {
-    fn wrapped(&self, row: u16) -> bool {
-        self.terminal
-            .row_wrapped(row)
-            .expect("libghostty read the row wrap flag")
+    fn wrapped(&self, row: u16) -> Result<bool, GhosttyError> {
+        self.terminal.row_wrapped(row)
     }
 
     /// The text of `width` cells of `row` from `start_col`, with vt100's
     /// `Row::write_contents` layout: gap fill by column, a wide cell advances
     /// two columns and its spacer emits nothing.
-    fn row_text(&self, row: u16, start_col: u16, width: u16) -> String {
-        let (_, cols) = self
-            .terminal
-            .size()
-            .expect("libghostty read the screen size");
+    fn row_text(&self, row: u16, start_col: u16, width: u16) -> Result<String, GhosttyError> {
+        let (_, cols) = self.terminal.size()?;
         let end = start_col.saturating_add(width).min(cols);
         let mut text = String::new();
         let mut prev_was_wide = false;
         let mut prev_col = start_col;
         let mut col = start_col;
         while col < end {
-            let cell = self
-                .terminal
-                .cell(row, col)
-                .expect("libghostty read a cell");
+            let cell = self.terminal.cell(row, col)?;
             if prev_was_wide {
                 prev_was_wide = false;
                 col += 1;
@@ -233,30 +239,26 @@ impl AnchorView<'_> {
             }
             col += 1;
         }
-        text
+        Ok(text)
     }
 }
 
 impl AnchorScreen for AnchorView<'_> {
-    fn size(&self) -> (u16, u16) {
-        self.terminal
-            .size()
-            .expect("libghostty read the screen size")
+    type Error = GhosttyError;
+
+    fn size(&self) -> Result<(u16, u16), GhosttyError> {
+        self.terminal.size()
     }
 
-    fn cursor_position(&self) -> (u16, u16) {
-        let (row, col) = self.terminal.cursor().expect("libghostty read the cursor");
-        if self
-            .terminal
-            .cursor_pending_wrap()
-            .expect("libghostty read the cursor pending wrap")
-        {
+    fn cursor_position(&self) -> Result<(u16, u16), GhosttyError> {
+        let (row, col) = self.terminal.cursor()?;
+        if self.terminal.cursor_pending_wrap()? {
             // vt100 reports a pending-wrap cursor one past the last column,
             // which the anchor log maps to the first cell of the next row.
-            let (_, cols) = self.size();
-            (row, cols)
+            let (_, cols) = self.size()?;
+            Ok((row, cols))
         } else {
-            (row, col)
+            Ok((row, col))
         }
     }
 
@@ -266,38 +268,38 @@ impl AnchorScreen for AnchorView<'_> {
         start_col: u16,
         end_row: u16,
         end_col: u16,
-    ) -> String {
-        let (_, cols) = self.size();
+    ) -> Result<String, GhosttyError> {
+        let (_, cols) = self.size()?;
         match start_row.cmp(&end_row) {
             std::cmp::Ordering::Less => {
                 let mut contents = String::new();
                 let mut row = start_row;
                 while row <= end_row {
                     if row == start_row {
-                        contents.push_str(&self.row_text(row, start_col, cols - start_col));
-                        if !self.wrapped(row) {
+                        contents.push_str(&self.row_text(row, start_col, cols - start_col)?);
+                        if !self.wrapped(row)? {
                             contents.push('\n');
                         }
                     } else if row == end_row {
-                        contents.push_str(&self.row_text(row, 0, end_col));
+                        contents.push_str(&self.row_text(row, 0, end_col)?);
                     } else {
-                        contents.push_str(&self.row_text(row, 0, cols));
-                        if !self.wrapped(row) {
+                        contents.push_str(&self.row_text(row, 0, cols)?);
+                        if !self.wrapped(row)? {
                             contents.push('\n');
                         }
                     }
                     row += 1;
                 }
-                contents
+                Ok(contents)
             }
             std::cmp::Ordering::Equal => {
                 if start_col < end_col {
                     self.row_text(start_row, start_col, end_col - start_col)
                 } else {
-                    String::new()
+                    Ok(String::new())
                 }
             }
-            std::cmp::Ordering::Greater => String::new(),
+            std::cmp::Ordering::Greater => Ok(String::new()),
         }
     }
 }

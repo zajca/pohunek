@@ -20,6 +20,8 @@
 
 #[cfg(feature = "libghostty")]
 pub mod config;
+#[cfg(all(feature = "libghostty", feature = "fault-injection"))]
+pub mod fault;
 #[cfg(feature = "libghostty")]
 pub(crate) mod ffi;
 #[cfg(feature = "libghostty")]

@@ -11,8 +11,8 @@ use pohunek_worker_protocol::OutputSearchHit;
 use tokio::sync::Notify;
 
 use pohunek_terminal::{
-    cursor_reply, CompletedQuery, ProbeGuard, ProbeSpan, Query, ScreenLink, TerminalSnapshot,
-    TerminalTracker, ATTRIBUTES_REPLY, STATUS_REPLY,
+    cursor_reply, CompletedQuery, ProbeGuard, ProbeSpan, Query, ScreenLink, SnapshotError,
+    TerminalSnapshot, TerminalTracker, ATTRIBUTES_REPLY, STATUS_REPLY,
 };
 use pohunek_worker_protocol::{
     MAX_DATA_PAYLOAD_BYTES, OUTPUT_SEARCH_EXCERPT_BYTES, OUTPUT_SEARCH_PATTERN_BYTES,
@@ -775,14 +775,19 @@ impl OutputHub {
     /// The links are computed on demand rather than with every snapshot, which
     /// the output path rebuilds after each feed. Both come from one lock hold,
     /// so they describe the same terminal state.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns the screen read failure when the links cannot be read; the
+    /// snapshot is not served without them, so the caller can tell.
     pub fn terminal_snapshot_with_links(
         &self,
         max_url_bytes: usize,
-    ) -> (TerminalSnapshot, Vec<ScreenLink>) {
+    ) -> Result<(TerminalSnapshot, Vec<ScreenLink>), SnapshotError> {
         let mut state = lock(&self.inner);
         let snapshot = (*state.current_snapshot()).clone();
-        (snapshot, state.terminal.links(max_url_bytes))
+        let links = state.terminal.links(max_url_bytes)?;
+        Ok((snapshot, links))
     }
 }
 

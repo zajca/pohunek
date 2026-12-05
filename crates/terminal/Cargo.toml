@@ -26,6 +26,8 @@ vt100 = { workspace = true }
 vte = { workspace = true }
 
 [dev-dependencies]
+# Test-only read fault injection; inert when the `libghostty` feature is off.
+pohunek-terminal-ghostty-sys = { workspace = true, features = ["fault-injection"] }
 pohunek-test-support = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

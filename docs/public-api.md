@@ -2646,6 +2646,13 @@ logged.
   full of fragments does not report the links after them.
 - Only `session.screen` asks for links; `session.read` and `session.wait` do
   not compute them.
+- When the terminal model cannot read the screen for the links, or a read
+  failed while an OSC 8 hyperlink was recorded, `session.screen` fails instead
+  of returning a list that lacks links (the daemon answers
+  `session_terminal_unavailable`, the same code as for a stopped session). A
+  failed hyperlink record keeps failing until the next resize or screen-buffer
+  switch rebuilds it. The libghostty model is the only one whose reads can
+  fail.
 
 A reported URL is untrusted program output and `osc8` accepts any scheme (for
 example `file:` or `javascript:`). A client must allowlist the schemes it is
