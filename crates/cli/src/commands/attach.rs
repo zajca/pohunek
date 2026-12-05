@@ -1320,7 +1320,10 @@ async fn run_attach_once(
 ) -> Result<AttachStreamEnd, CliError> {
     let initial_dimensions = current_terminal_dimensions();
     let resume_point = framed_resume.resume_point();
-    let resumed = resume_point.is_some();
+    // The terminal still carries the modes of the previous stream when that
+    // stream kept it (`cleanup_owed`), whether or not this attach presents a
+    // resume point: a small terminal drops the point but not the debt.
+    let kept_terminal = resume_point.is_some() || *cleanup_owed;
     let attach_request = build_attach_request(
         target,
         initial_dimensions,
@@ -1370,7 +1373,7 @@ async fn run_attach_once(
                 shadow_compositor,
                 program_status,
                 framed,
-                resumed,
+                kept_terminal,
                 cleanup_owed,
                 first_output_at,
                 AttachStreamTransport::Local,
@@ -1390,7 +1393,7 @@ async fn run_attach_once(
                 shadow_compositor,
                 program_status,
                 framed,
-                resumed,
+                kept_terminal,
                 cleanup_owed,
                 first_output_at,
                 AttachStreamTransport::Remote,
@@ -1501,7 +1504,7 @@ async fn attach_over_stream<S>(
     shadow_compositor: &mut Option<Compositor>,
     program_status: &mut ProgramStatus,
     framed: bool,
-    resumed: bool,
+    kept_terminal: bool,
     cleanup_owed: &mut bool,
     first_output_at: &mut Option<Instant>,
     transport: AttachStreamTransport,
@@ -1566,7 +1569,7 @@ where
         framed_resume,
         shadow_compositor,
         framed,
-        resumed,
+        kept_terminal,
         cleanup_owed,
         first_output_at,
     )
@@ -3265,7 +3268,7 @@ async fn forward_attached_stream<S, I, O>(
     framed_resume: &mut FramedResume,
     shadow_compositor: &mut Option<Compositor>,
     framed: bool,
-    resumed: bool,
+    kept_terminal: bool,
     cleanup_owed: &mut bool,
     first_output_at: &mut Option<Instant>,
 ) -> Result<AttachStreamEnd, CliError>
@@ -3302,11 +3305,10 @@ where
 
     let mut stream_input = PendingStreamInput::default();
     let mut framed_decoder = framed.then(FramedDecoder::new);
-    // A resume point the daemon cannot serve (it answered a raw stream, so the
-    // repaint never comes) still leaves the terminal modes of the kept stream
-    // set. Reset them before the first raw byte so the shell never inherits
-    // them. (#2536 R20)
-    if resumed && !framed {
+    // A raw stream carries no repaint, so a terminal the previous stream kept
+    // still has that stream's modes set. Reset them before the first raw byte
+    // so the shell never inherits them. (#2536 R20)
+    if kept_terminal && !framed {
         restore_terminal_output_modes(&mut stdout).await?;
     }
     let outcome: Result<AttachStreamEnd, CliError> = async {
@@ -3392,9 +3394,9 @@ where
                     let args = (&control.target, &mut terminal);
                     if framed_decoder.is_some() {
                         let events = feed_framed_events(input, &mut framed_decoder, framed_resume)?;
-                        // A repaint on a resumed stream means the daemon fell
-                        // back to the snapshot seed: the terminal was kept
-                        // across the reconnect, so reset its modes before the
+                        // A repaint on a kept terminal means the daemon seeded
+                        // from a snapshot. The seed only switches modes on, so
+                        // reset the modes of the previous stream before the
                         // repaint, exactly once.
                         let mut repaint_reset = false;
                         for event in events {
@@ -3469,7 +3471,7 @@ where
                                         // Cut inside the repaint: no resume point.
                                         framed_resume.last_offset = None;
                                     }
-                                    if resumed && !repaint_reset {
+                                    if kept_terminal && !repaint_reset {
                                         repaint_reset = true;
                                         restore_terminal_output_modes(&mut stdout).await?;
                                     }
