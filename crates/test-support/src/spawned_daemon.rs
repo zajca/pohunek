@@ -100,6 +100,10 @@ pub fn daemon_under_held_host_lock_tokio(command: &mut tokio::process::Command) 
 /// must not run beside it. A process whose environment sets
 /// [`HOST_LOCK_HELD_VARIABLE`] was started by a test that already holds the
 /// lock exclusively and takes nothing.
+///
+/// Blocks until the lock is held, which takes as long as an exclusive holder
+/// keeps it; a caller on a startup path uses [`begin_host_lock_shared`] and
+/// leaves the wait to the first sweep.
 pub fn hold_host_lock_shared() {
     use crate::host_lock::{HostLock, UNREADABLE_HOLDERS};
 
@@ -108,6 +112,18 @@ pub fn hold_host_lock_shared() {
         (!lock_held_by_parent())
             .then(|| HostLock::acquire_shared(UNREADABLE_HOLDERS, "a registry on the real host"))
     });
+}
+
+/// Starts taking the shared host lock on a background thread and returns at
+/// once, so a daemon's readiness never waits for an exclusive holder.
+///
+/// A sweep of the real process table calls [`hold_host_lock_shared`] first,
+/// which waits for that thread to finish.
+pub fn begin_host_lock_shared() {
+    std::thread::Builder::new()
+        .name("host-lock-shared".to_owned())
+        .spawn(hold_host_lock_shared)
+        .expect("spawn the shared host lock thread");
 }
 
 /// Makes a spawned test daemon observe the host through the test-host view.

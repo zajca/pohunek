@@ -1,16 +1,19 @@
 //! Keeps unreadable-holder producers and real-host consumers on one lock.
 //!
 //! A test that starts a non-dumpable process (a producer) takes the host lock
-//! exclusively; a registry that sweeps the real process table (a consumer) takes
-//! it shared inside `SessionRegistry::new_production`, so every consumer reaches
-//! the lock through that one constructor. Three rules keep the two sides honest;
+//! exclusively; a registry that sweeps the real process table (a consumer) gets
+//! its host view from `production_host` in `SessionRegistry::new_production`,
+//! which starts the shared lock in the background and waits for it before a
+//! sweep, so every consumer reaches the lock through that one constructor.
+//! Three rules keep the two sides honest;
 //! comments never satisfy a rule, string literals do count:
 //!
 //! 1. A test file that clears the dumpable flag calls `HostLock::acquire(`.
 //! 2. A test file that holds the lock exclusively and spawns the daemon marks
 //!    the daemon with `daemon_under_held_host_lock`, or the daemon would wait
 //!    for its own parent.
-//! 3. `SessionRegistry::new_production` still takes the shared lock.
+//! 3. `SessionRegistry::new_production` still takes `production_host`, which
+//!    begins the shared lock, and the gated view waits for it before a sweep.
 //!
 //! Not covered: a test that sweeps the real table without a registry (a direct
 //! `HostInspector` call) and the in-process worker's own sweep; neither goes
@@ -45,7 +48,16 @@ const DAEMON_SPAWNS: &[&str] = &["\"pohunekd\"", "daemon_executable()", "DAEMON_
 const CHOKEPOINT_FILE: &str = "crates/daemon/src/session/mod.rs";
 
 /// What the chokepoint's constructor must call.
-const CHOKEPOINT_CALL: &str = "hold_host_lock_shared();";
+const CHOKEPOINT_CALL: &str = "production_host()";
+
+/// The host view that starts the acquisition on a background thread, so a
+/// daemon's readiness never waits for an exclusive holder.
+const HOST_VIEW_FILE: &str = "crates/daemon/src/procwatch/mod.rs";
+const HOST_VIEW_CALL: &str = "begin_host_lock_shared();";
+
+/// The view whose sweeps wait for the lock.
+const GATED_VIEW_FILE: &str = "crates/daemon/src/procwatch/lock_gated_host.rs";
+const GATED_VIEW_CALL: &str = "hold_host_lock_shared();";
 
 /// The supervised-lifecycle tests hold the lock exclusively and start every
 /// daemon through this helper.
@@ -139,10 +151,35 @@ fn chokepoint_violation(files: &BTreeMap<String, String>) -> Option<Violation> {
     let start = code.find("pub fn new_production(")?;
     let body = &code[start..];
     let end = body.find("\n    }\n").unwrap_or(body.len());
-    (!body[..end].contains(CHOKEPOINT_CALL)).then(|| Violation {
-        path: CHOKEPOINT_FILE.to_owned(),
-        rule: "SessionRegistry::new_production must call hold_host_lock_shared",
-    })
+    if !body[..end].contains(CHOKEPOINT_CALL) {
+        return Some(Violation {
+            path: CHOKEPOINT_FILE.to_owned(),
+            rule: "SessionRegistry::new_production must take its host view from production_host",
+        });
+    }
+    for (file, call, rule) in [
+        (
+            HOST_VIEW_FILE,
+            HOST_VIEW_CALL,
+            "production_host must call begin_host_lock_shared",
+        ),
+        (
+            GATED_VIEW_FILE,
+            GATED_VIEW_CALL,
+            "the lock-gated host view must call hold_host_lock_shared before a sweep",
+        ),
+    ] {
+        let has = files
+            .get(file)
+            .is_some_and(|text| xtask::test_code::views(text).code.contains(call));
+        if !has {
+            return Some(Violation {
+                path: file.to_owned(),
+                rule,
+            });
+        }
+    }
+    None
 }
 
 fn scan_files(files: &BTreeMap<String, String>) -> Vec<Violation> {
@@ -216,7 +253,19 @@ fn a_chokepoint_that_stops_taking_the_lock_is_refused() {
     let without = "pub fn new_production(a: A) -> B {\n        Self::go(a)\n    }\n";
     let files = BTreeMap::from([(CHOKEPOINT_FILE.to_owned(), without.to_owned())]);
     assert!(chokepoint_violation(&files).is_some());
-    let with = "pub fn new_production(a: A) -> B {\n        hold_host_lock_shared();\n        Self::go(a)\n    }\n";
-    let files = BTreeMap::from([(CHOKEPOINT_FILE.to_owned(), with.to_owned())]);
+    let with =
+        "pub fn new_production(a: A) -> B {\n        Self::go(a, production_host())\n    }\n";
+    let mut files = BTreeMap::from([(CHOKEPOINT_FILE.to_owned(), with.to_owned())]);
+    // The view files must carry their calls as well.
+    assert!(chokepoint_violation(&files).is_some());
+    files.insert(
+        HOST_VIEW_FILE.to_owned(),
+        "begin_host_lock_shared();".to_owned(),
+    );
+    assert!(chokepoint_violation(&files).is_some());
+    files.insert(
+        GATED_VIEW_FILE.to_owned(),
+        "hold_host_lock_shared();".to_owned(),
+    );
     assert!(chokepoint_violation(&files).is_none());
 }
