@@ -454,8 +454,7 @@ fn a_long_scrollback_does_not_exceed_the_output_limit() {
     // The repaint body covers the active screen rows only, like `visible_text`:
     // the history rows the library retained are not replayed (issue #2596
     // finding 17, #2593 finding 11). This 405,000-byte flood repaints as
-    // 1,966 bytes (the screen plus prologue and extras); the formatter that
-    // covered the whole screen repainted 405,103 bytes of retained history.
+    // 1,966 bytes: the screen plus prologue and extras.
     let repaint = String::from_utf8_lossy(&ghostty_snapshot.ansi);
     assert!(
         ghostty_snapshot.ansi.len() <= bound,
@@ -541,7 +540,7 @@ fn the_ansi_repaint_round_trips_through_a_fresh_tracker_of_the_same_model() {
 }
 
 /// S2: same round trip through the libghostty backend; its repaint body is
-/// `format_vt(unwrap = true, trim = false)` with the attach extras (no
+/// `format_vt_active(unwrap = true, trim = false)` with the attach extras (no
 /// palette), behind the shared prologue (screen switch + `CSI 2J CSI H`).
 #[test]
 #[cfg(feature = "libghostty")]

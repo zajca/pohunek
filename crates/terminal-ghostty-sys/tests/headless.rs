@@ -101,8 +101,7 @@ fn visible_text_is_the_active_rows_and_format_plain_the_history() {
 }
 
 /// The attach repaint formatter: `format_vt` replays the retained history,
-/// `format_vt_active` only the active screen rows, and both end on the same
-/// screen content.
+/// `format_vt_active` only the active screen rows.
 #[test]
 fn format_vt_active_leaves_out_the_history_rows() {
     let mut terminal =
