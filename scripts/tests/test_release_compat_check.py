@@ -93,6 +93,13 @@ class ReleaseCompatCheckTest(unittest.TestCase):
             capture_output=True, text=True, env=self.env,
         )
 
+    def tag_release(self, version):
+        """Tags a release whose commit carries its own workspace version."""
+        write(self.repo, "Cargo.toml", f'[workspace.package]\nversion = "{version}"\n')
+        self.git("add", "-A")
+        self.commit(f"Release v{version}")
+        self.git("tag", "-a", f"v{version}", "-m", f"v{version}")
+
     def change(self, store, protocol):
         self.set_constants(store, protocol)
         self.git("add", "-A")
@@ -157,7 +164,7 @@ class ReleaseCompatCheckTest(unittest.TestCase):
         )
         self.git("add", "-A")
         self.commit("minimum follows the maximum")
-        self.git("tag", "-a", "v0.1.1", "-m", "v0.1.1")
+        self.tag_release("0.1.1")
         write(
             self.repo, PROTOCOL_FILE,
             "pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(6);\n"
@@ -177,7 +184,7 @@ class ReleaseCompatCheckTest(unittest.TestCase):
               "pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(5);\n" + minimum)
         self.git("add", "-A")
         self.commit("window below the maximum")
-        self.git("tag", "-a", "v0.1.1", "-m", "v0.1.1")
+        self.tag_release("0.1.1")
         write(self.repo, PROTOCOL_FILE,
               "pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(6);\n" + minimum)
         self.git("add", "-A")
@@ -194,7 +201,7 @@ class ReleaseCompatCheckTest(unittest.TestCase):
               "pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(5);\n" + minimum)
         self.git("add", "-A")
         self.commit("single-version window")
-        self.git("tag", "-a", "v0.1.1", "-m", "v0.1.1")
+        self.tag_release("0.1.1")
         write(self.repo, PROTOCOL_FILE,
               "pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(6);\n" + minimum)
         self.git("add", "-A")
@@ -223,7 +230,7 @@ class ReleaseCompatCheckTest(unittest.TestCase):
         (self.repo / STORE_FILE).unlink()
         self.git("add", "-A")
         self.commit("drop store constant")
-        self.git("tag", "-a", "v0.1.1", "-m", "v0.1.1")
+        self.tag_release("0.1.1")
         write(
             self.repo, STORE_FILE,
             "pub const STORE_SCHEMA_VERSION: u32 = 2;\n",
