@@ -148,6 +148,25 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    aarch64. A failure there stops the release before `publish`, so it is safe,
    but expect it to be untested on the first aarch64 release night (#2557).
 
+   **Also confirm the tap CI of the bump.** The published release dispatches
+   `zajca/homebrew-pohunek`, whose `bump.yml` rewrites the formula, pushes to
+   `main` and now starts the tap CI for that commit itself — a `GITHUB_TOKEN`
+   push starts no workflow, so the tap dispatches `ci.yml` explicitly, once per
+   bump run and only when a formula changed. Check the newest tap run:
+
+   ```bash
+   gh run list --repo zajca/homebrew-pohunek --workflow=ci.yml --limit 3 \
+     --json headSha,conclusion,url
+   ```
+
+   A red tap run blocks nothing here, but it means brew users install what the
+   tap CI could not verify. When every surface is red, suspect protocol drift
+   between the core and the surface packages before anything else:
+   `scripts/check-compatible` compares the installed core's protocol range with
+   the version the surface was built against, and it is right to fail. Raising
+   `SURFACE_PROTOCOL` to match the core makes that check lie; the fix is to
+   release surfaces that speak the new protocol (#1922).
+
 8. **Release post (required).** pohunek.dev shows only the part of the release
    body between `<!-- pohunek-changelog:start -->` and
    `<!-- pohunek-changelog:end -->` (ecosystem changelog contract, #1588), so
