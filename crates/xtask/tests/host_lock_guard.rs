@@ -35,6 +35,9 @@ const EXCLUSIVE_ACQUIRE: &str = "HostLock::acquire(";
 /// The call that marks a spawned daemon as started by the exclusive holder.
 const HELD_MARKER: &str = "daemon_under_held_host_lock";
 
+/// What marks a daemon that a service manager starts from a job definition.
+const JOB_MARKER: &str = "held_host_lock_job_environment";
+
 /// Spellings of a spawn of the real daemon binary.
 const DAEMON_SPAWNS: &[&str] = &["\"pohunekd\"", "daemon_executable()", "DAEMON_NAME"];
 
@@ -86,14 +89,23 @@ fn violations_in(file: &SourceFile) -> Vec<Violation> {
     }
     if file.path() == SUPERVISED_SPAWN_FILE {
         // The one place the supervised-lifecycle tests spawn the daemon.
-        return if file.views().code.contains(HELD_MARKER) {
-            Vec::new()
-        } else {
-            vec![Violation {
+        let code = &file.views().code;
+        let mut missing = Vec::new();
+        if !code.contains(HELD_MARKER) {
+            missing.push(Violation {
                 path: file.path().to_owned(),
                 rule: "the supervised daemon spawn must call daemon_under_held_host_lock",
-            }]
-        };
+            });
+        }
+        // The service manager starts the installed daemon with only the job's
+        // environment, so the marker must be part of the job definition too.
+        if !code.contains(JOB_MARKER) {
+            missing.push(Violation {
+                path: file.path().to_owned(),
+                rule: "the supervised daemon job must call held_host_lock_job_environment",
+            });
+        }
+        return missing;
     }
     if file.path() == SUPERVISED_TESTS_FILE {
         // Its daemons start through `SUPERVISED_SPAWN_FILE`, checked above.
@@ -188,6 +200,15 @@ fn an_exclusive_holder_that_spawns_the_daemon_must_mark_it() {
     assert_eq!(analyze("crates/demo/tests/t.rs", unmarked).len(), 1);
     let marked = "#[test]\nfn t() {\n    let _l = HostLock::acquire(U, \"x\");\n    let mut c = Command::new(\"pohunekd\");\n    daemon_under_held_host_lock(&mut c);\n}\n";
     assert!(analyze("crates/demo/tests/t.rs", marked).is_empty());
+}
+
+#[test]
+fn a_supervised_job_that_does_not_carry_the_marker_is_refused() {
+    let spawn = "daemon_under_held_host_lock_tokio(&mut command);\n";
+    assert_eq!(analyze(SUPERVISED_SPAWN_FILE, spawn).len(), 1);
+    let both =
+        "daemon_under_held_host_lock_tokio(&mut c);\nheld_host_lock_job_environment(&mut e);\n";
+    assert!(analyze(SUPERVISED_SPAWN_FILE, both).is_empty());
 }
 
 #[test]
