@@ -66,10 +66,7 @@ const SESSION_FLAGS_SOURCE: &str = "/<session-flags>/config.toml";
 /// It finds the private directory from the first script path the `hooks=`
 /// override names.
 const AGENT_SCRIPT: &str = r#"#!/bin/sh
-for argument do
-  printf '%s\037' "$argument" >> '@LAUNCHES@'
-done
-printf '\n' >> '@LAUNCHES@'
+@RECORD@
 private=''
 for argument do
   case "$argument" in
@@ -197,7 +194,13 @@ impl Rig {
         write_executable(
             &script,
             &AGENT_SCRIPT
-                .replace("@LAUNCHES@", &launches.display().to_string())
+                .replace(
+                    "@RECORD@",
+                    &append_launch_record(
+                        &launches,
+                        "for argument do printf '%s\\037' \"$argument\"; done; printf '\\n'",
+                    ),
+                )
                 .replace("@COMMANDS@", &commands_path.display().to_string())
                 .replace("@ACK@", &ack.display().to_string())
                 .replace("@STATE@", STATE_SCRIPT),
@@ -292,9 +295,8 @@ impl Rig {
 
     /// The arguments of every launch the fixture agent logged.
     fn launched(&self) -> Vec<Vec<String>> {
-        fs::read_to_string(&self.launches)
-            .unwrap_or_default()
-            .lines()
+        let log = fs::read_to_string(&self.launches).unwrap_or_default();
+        complete_lines(&log)
             .map(|line| {
                 line.split(ARG_END)
                     .filter(|argument| !argument.is_empty())
