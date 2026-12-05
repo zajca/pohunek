@@ -101,7 +101,7 @@ MACOS_BUCKETS = {
         " or ".join((
             "(binary_id(=pohunek-platform) and test(/(^|::)hold$/))",
             "(binary(=executable_trust_root) and test(=an_unprivileged_process_applies_the_admin_group_rule_to_the_fixtures))",
-            "(package(=pohunek-daemon) and test(/(^|::)hold$/))",
+            "(package(=pohunek-daemon) and test(/(^|::)(hold|unreadable_holder)$/))",
             "(binary_id(=pohunek-cli) and test(/(^|::)hold$/))",
             "(binary(=launchd) and test(/(^|::)fixture_entry$/))",
             "(binary(=process_lineage) and test(/(^|::)(hold|orphan)$/))",
