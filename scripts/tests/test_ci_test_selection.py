@@ -446,6 +446,47 @@ class CiTestSelectionTests(unittest.TestCase):
         self.assert_head_restored(repo, head)
         self.assertEqual((repo.dir / "a" / "x").read_text(), "untracked\n")
 
+    def stale_merge_ref_repo(self):
+        """A pull request changing `a/x` whose recorded base is behind `main`.
+
+        `main` gained `b/pipe` (a path the selector does not know) after the
+        pull request's base commit; the checkout is the merge ref GitHub builds,
+        a merge of the pull request into the current `main`.
+        """
+        repo = self.repo(selector("base", ["a/", "selector.py"]))
+        stale_base = repo.git("rev-parse", "main")
+        repo.commit({"a/x": "docs-only change of the pull request\n"}, "pull request")
+        repo.git("checkout", "--quiet", "main")
+        repo.commit({"b/pipe": "landed on main later\n"}, "main moves on")
+        repo.git("checkout", "--quiet", "--detach", "main")
+        repo.git("merge", "--quiet", "--no-ff", "-m", "merge ref", "topic")
+        return repo, stale_base
+
+    def test_a_base_that_moved_since_the_event_does_not_put_main_s_changes_in_the_diff(self):
+        repo, stale_base = self.stale_merge_ref_repo()
+        head = repo.git("rev-parse", "HEAD")
+        selection, outputs, _ = repo.run("--base", stale_base)
+        self.assertEqual(selection["files"], ["a/x"])
+        self.assertEqual(selection["full_causes"], [])
+        self.assertEqual(outputs["mode"], "packages")
+        self.assertEqual(selection["base"], repo.git("rev-parse", "HEAD^1"))
+        self.assert_head_restored(repo, head)
+
+    def test_a_head_that_is_no_merge_ref_diffs_from_the_given_base(self):
+        repo = self.repo(selector("base", ["a/", "selector.py"]))
+        repo.commit({"a/x": "changed\n"}, "change a/")
+        selection, _, _ = repo.run("--base", "main")
+        self.assertEqual(selection["base"], "main")
+
+    def test_a_merge_commit_whose_first_parent_does_not_descend_from_the_base_keeps_it(self):
+        repo = self.repo(selector("base", ["a/", "selector.py"]))
+        repo.commit({"a/x": "changed\n"}, "change a/")
+        repo.git("checkout", "--quiet", "--orphan", "unrelated")
+        repo.commit({"c/z": "z\n"}, "unrelated history")
+        repo.git("merge", "--quiet", "--no-ff", "--allow-unrelated-histories", "-m", "m", "topic")
+        selection, _, _ = repo.run("--base", "main")
+        self.assertEqual(selection["base"], "main")
+
     def test_a_full_selection_names_its_cause_in_every_output(self):
         repo = self.repo(selector("base", ["a/"]))
         selection, outputs, summary = repo.run("--full", "push to main runs every test")
