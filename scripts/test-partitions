@@ -4,7 +4,11 @@
 By default nextest builds the workspace test binaries. With `--archive-file`
 every nextest call instead extracts a prebuilt `cargo nextest archive` into
 this checkout's `target/` and lists or runs from it without compiling, which
-is how CI shares one build across the shard jobs.
+is how CI shares one build across the shard jobs. Later invocations in the
+same checkout reuse that extraction while the provenance record next to it
+(`target/nextest/extraction-provenance.json`: the archive's SHA-256 and the
+extracted metadata's) matches the archive they are given; otherwise they
+extract again.
 
 `--selection` takes the `selection.json` of `cargo xtask affected ci`: `plan`
 prints the CI test jobs it starts, `run` narrows a shard to its selected
@@ -32,6 +36,7 @@ job's own condition.
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -570,35 +575,108 @@ def validate_macos_coverage(universe, groups, scope_packages):
         )
 
 
+# Where an extraction records the archive it came from. A later invocation
+# reuses the extracted binaries only while this record matches its archive.
+PROVENANCE_FILE = Path("target") / "nextest" / "extraction-provenance.json"
+PROVENANCE_VERSION = 1
+# The extracted metadata files nextest reads to list and run without the archive.
+EXTRACTED_METADATA = ("binaries-metadata.json", "cargo-metadata.json")
+DIGEST_CHUNK_BYTES = 1024 * 1024
+
+
+def file_digest(path):
+    """The SHA-256 of the file at `path`, read in chunks."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(DIGEST_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 class Archive:
     """A nextest archive, extracted into this checkout by its first use.
 
     The first nextest call extracts the archive (about 1.4 GB, seconds of
-    work); every later call of the same invocation reuses the extracted
-    binaries through the metadata files the archive carries, so `check`
-    extracts once instead of once per shard.
+    work); every later call reuses the extracted binaries through the metadata
+    files the archive carries, so `check` extracts once instead of once per
+    shard. After a list succeeds, the extraction records the archive's digest
+    and the digests of the metadata files; a later invocation in the same
+    checkout reuses the extraction only while that record matches the archive
+    it is given, so the extraction of another archive, or an interrupted one,
+    is never reused.
     """
 
     def __init__(self, file):
         self.file = Path(file)
         self.extracted = False
+        self.digest = None
+
+    def store(self):
+        return ROOT / "target" / "nextest"
+
+    def archive_digest(self):
+        if self.digest is None:
+            self.digest = file_digest(self.file)
+        return self.digest
+
+    def reusable(self):
+        """Whether the checkout holds a complete extraction of exactly this archive."""
+        try:
+            record = json.loads((ROOT / PROVENANCE_FILE).read_text())
+            metadata = record["metadata"]
+            if (record["version"] != PROVENANCE_VERSION or record["root"] != str(ROOT)
+                    or set(metadata) != set(EXTRACTED_METADATA)):
+                return False
+            if any(file_digest(self.store() / name) != metadata[name] for name in metadata):
+                return False
+            return record["archive_sha256"] == self.archive_digest()
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
     def arguments(self):
-        """The nextest options selecting the build; extracts on the first call."""
+        """The nextest options selecting the build; extracts on the first call.
+
+        The first call reuses an earlier invocation's extraction when it is
+        `reusable`; otherwise it removes the record, so an interrupted
+        extraction is never trusted, and extracts.
+        """
         if not self.extracted:
             self.extracted = True
-            return [
-                "--archive-file", str(self.file),
-                "--extract-to", str(ROOT), "--extract-overwrite",
-                "--workspace-remap", str(ROOT),
-            ]
-        store = ROOT / "target" / "nextest"
+            if self.reusable():
+                print("test-partitions: reusing the extraction of this archive", file=sys.stderr)
+            else:
+                (ROOT / PROVENANCE_FILE).unlink(missing_ok=True)
+                return [
+                    "--archive-file", str(self.file),
+                    "--extract-to", str(ROOT), "--extract-overwrite",
+                    "--workspace-remap", str(ROOT),
+                ]
+        store = self.store()
         return [
             "--binaries-metadata", str(store / "binaries-metadata.json"),
             "--cargo-metadata", str(store / "cargo-metadata.json"),
             "--workspace-remap", str(ROOT),
             "--target-dir-remap", str(ROOT / "target"),
         ]
+
+    def record_extraction(self):
+        """Record the archive this checkout's extraction came from.
+
+        Called after a list that may have extracted succeeded; does nothing
+        while a record exists, which is the case for a reused extraction.
+        """
+        path = ROOT / PROVENANCE_FILE
+        if path.exists():
+            return
+        record = {
+            "version": PROVENANCE_VERSION,
+            "root": str(ROOT),
+            "archive_sha256": self.archive_digest(),
+            "metadata": {name: file_digest(self.store() / name) for name in EXTRACTED_METADATA},
+        }
+        temporary = path.with_name(f"{path.name}.{os.getpid()}")
+        temporary.write_text(json.dumps(record))
+        os.replace(temporary, path)
 
 
 def nextest_command(subcommand, profile, archive):
@@ -631,6 +709,8 @@ def list_document(expression=None, archive=None, run_ignored="all", profile="ci"
     if expression is not None:
         command.extend(["-E", expression])
     result = subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE)
+    if archive is not None:
+        archive.record_extraction()
     return json.loads(result.stdout)
 
 
