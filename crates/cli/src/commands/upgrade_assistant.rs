@@ -14,6 +14,7 @@ use crate::commands::plugin::{self, Error};
 use crate::commands::plugin_index;
 use crate::commands::service::assistant_state;
 use crate::commands::setup_assistant::{self, Decision, PACKAGE_ID, UPDATE_COMMAND};
+use crate::commands::setup_host::SETUP_RESPONSE_TIMEOUT;
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::service::report::{
@@ -116,17 +117,20 @@ async fn attempt(
         // do and asks no index. One the owner disabled, or that is revoked
         // or faulted, does not serve, so the step still runs and reports
         // the hold, the refusal or the repair instead of staying silent.
-        let serves = match Client::connect(LOCAL_HOST, paths).await {
-            Ok(mut client) => match plugin::list(&mut client).await {
-                Ok(listed) => listed.packages.iter().any(|info| {
-                    info.package.id.to_string() == PACKAGE_ID
-                        && info.selected
-                        && setup_assistant::serves(info)
-                }),
+        let serves =
+            match Client::connect_with_request_timeout(LOCAL_HOST, paths, SETUP_RESPONSE_TIMEOUT)
+                .await
+            {
+                Ok(mut client) => match plugin::list(&mut client).await {
+                    Ok(listed) => listed.packages.iter().any(|info| {
+                        info.package.id.to_string() == PACKAGE_ID
+                            && info.selected
+                            && setup_assistant::serves(info)
+                    }),
+                    Err(_) => return None,
+                },
                 Err(_) => return None,
-            },
-            Err(_) => return None,
-        };
+            };
         if serves {
             return None;
         }
@@ -142,10 +146,12 @@ async fn install(
     paths: &Paths,
     options: &Options<'_>,
 ) -> AssistantInstall {
-    let mut client = match Client::connect(LOCAL_HOST, paths).await {
-        Ok(client) => client,
-        Err(error) => return failed(error.to_string()),
-    };
+    let mut client =
+        match Client::connect_with_request_timeout(LOCAL_HOST, paths, SETUP_RESPONSE_TIMEOUT).await
+        {
+            Ok(client) => client,
+            Err(error) => return failed(error.to_string()),
+        };
     let listed = match plugin::list(&mut client).await {
         Ok(listed) => listed,
         Err(error) => return failed(error.to_string()),

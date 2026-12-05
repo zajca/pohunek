@@ -444,7 +444,7 @@ pub(crate) async fn run_install(
     skill: bool,
     json: bool,
 ) -> Result<bool, CliError> {
-    let result = install_with_options(paths, agent, home, skill).await?;
+    let result = install_with_options(paths, agent, home, skill, None).await?;
 
     if json {
         print!("{}", crate::commands::render_json(&result)?);
@@ -472,7 +472,14 @@ pub(crate) async fn install_hooks(
     agent: Option<HookAgentArg>,
     home: &HomeSelectionArgs,
 ) -> Result<IntegrationInstallResult, CliError> {
-    install_with_options(paths, agent, home, false).await
+    install_with_options(
+        paths,
+        agent,
+        home,
+        false,
+        Some(crate::commands::setup_host::SETUP_RESPONSE_TIMEOUT),
+    )
+    .await
 }
 
 /// [`install_hooks`] that also installs the agent skill when `skill` is set,
@@ -487,6 +494,7 @@ async fn install_with_options(
     agent: Option<HookAgentArg>,
     home: &HomeSelectionArgs,
     skill: bool,
+    request_timeout: Option<std::time::Duration>,
 ) -> Result<IntegrationInstallResult, CliError> {
     let params = IntegrationInstallParams {
         skill,
@@ -497,7 +505,10 @@ async fn install_with_options(
     // Installing hooks is inherently a *local* daemon operation: it writes into
     // this machine's agent config dirs. Always use the local transport regardless
     // of any `--host` flag.
-    let mut client = Client::connect(LOCAL_HOST, paths).await?;
+    let mut client = match request_timeout {
+        Some(timeout) => Client::connect_with_request_timeout(LOCAL_HOST, paths, timeout).await?,
+        None => Client::connect(LOCAL_HOST, paths).await?,
+    };
     if skill {
         require_skill_support(&mut client).await?;
     }
