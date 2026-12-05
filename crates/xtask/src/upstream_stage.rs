@@ -885,9 +885,14 @@ impl NpmPlatform {
     }
 
     /// Whether npm installs `package` here. A field that is absent or empty
-    /// allows every value; `libc` is only consulted on Linux, as in npm.
+    /// allows every value, except that a package naming a `libc` is skipped
+    /// outside Linux, where npm reports no libc.
     fn installs(&self, package: &OptionalPackage) -> bool {
-        let libc = self.os != "linux" || allows(&package.libc, self.libc);
+        let libc = if self.os == "linux" {
+            allows(&package.libc, self.libc)
+        } else {
+            package.libc.is_empty()
+        };
         allows(&package.os, self.os) && allows(&package.cpu, self.cpu) && libc
     }
 }
@@ -909,7 +914,10 @@ fn allows(list: &[String], value: &str) -> bool {
 }
 
 /// The lockfile entry as an [`OptionalPackage`], or `None` when it is not
-/// marked `optional: true`.
+/// marked `optional: true` or names no platform. An optional entry without
+/// `os`, `cpu` and `libc` may be one npm leaves out for a reason other than
+/// the host (a dependency of a platform package, an unmet `engines`), so only
+/// the platform packages are required.
 fn optional_package(
     key: &str,
     entry: &Value,
@@ -918,12 +926,15 @@ fn optional_package(
     if entry.get("optional").and_then(Value::as_bool) != Some(true) {
         return Ok(None);
     }
-    Ok(Some(OptionalPackage {
+    let package = OptionalPackage {
         key: key.to_owned(),
         os: platform_field(entry, "os", subject)?,
         cpu: platform_field(entry, "cpu", subject)?,
         libc: platform_field(entry, "libc", subject)?,
-    }))
+    };
+    let names_platform =
+        !(package.os.is_empty() && package.cpu.is_empty() && package.libc.is_empty());
+    Ok(names_platform.then_some(package))
 }
 
 /// The string list of an optional lockfile field.

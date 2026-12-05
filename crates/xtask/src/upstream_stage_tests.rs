@@ -1493,6 +1493,16 @@ fn add_optional_packages(fixture: &Fixture) {
             "node_modules/@fake/up-other-cpu".into(),
             entry("up-other-cpu", json!({"cpu": ["vax"]})),
         );
+        packages.insert(
+            "node_modules/@fake/up-no-platform".into(),
+            entry("up-no-platform", json!({})),
+        );
+        if host.os != "linux" {
+            packages.insert(
+                "node_modules/@fake/up-libc-off-linux".into(),
+                entry("up-libc-off-linux", json!({"libc": ["glibc"]})),
+            );
+        }
         if host.os == "linux" {
             packages.insert(
                 "node_modules/@fake/up-other-libc".into(),

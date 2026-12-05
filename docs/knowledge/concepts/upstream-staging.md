@@ -72,8 +72,9 @@ unless the lock says otherwise, and the registry of the lockfile. A registry soc
 that stays idle for 30 seconds is cut, and a failed attempt is repeated (up to 3
 attempts in all) only when npm's debug log names a network error, or when `npm ci`
 exited 0 without installing an optional package the lockfile lists for the host
-(`optional: true` with matching `os`, `cpu` and `libc`; npm skips a failed optional
-fetch with a warning). The last attempt then fails naming that package and the
+(`optional: true` with an `os`, `cpu` or `libc` list that matches the host; `!` entries
+block, and `libc` only matches on Linux; npm skips a failed optional fetch with a
+warning). When the attempts run out the stage fails naming that package and the
 platform. Every attempt shares one 15-minute limit. A failed attempt prints the runtime's name and the tail
 of npm's debug log, which names the packages in flight. The limits and their budget
 are documented next to `INSTALL_TIMEOUT` in `crates/xtask/src/upstream_stage.rs`.
