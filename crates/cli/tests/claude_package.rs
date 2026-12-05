@@ -47,6 +47,8 @@ use protocol::{
 };
 use serde_json::Value;
 
+#[path = "support/background_shell.rs"]
+mod background_shell;
 #[path = "support/capture.rs"]
 mod capture;
 #[path = "support/messages_stub.rs"]
@@ -2086,35 +2088,6 @@ impl Fixture {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    /// Starts a session that runs a background shell until `gate` exists, and
-    /// returns once the main turn's `Stop` listed the shell.
-    async fn launch_background_shell(&self, name: &str, gate: &Path) -> String {
-        assert!(
-            gate.to_str()
-                .is_some_and(|path| path.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '_' | '-')
-                })),
-            "the stub reads a plain gate path: {}",
-            gate.display()
-        );
-        let id = self.new_session_id(name).await;
-        self.wait_activity(&id, "idle").await;
-        self.input(
-            &id,
-            &format!(
-                "{} {}",
-                messages_stub::BACKGROUND_SHELL_MARKER,
-                gate.display()
-            ),
-        )
-        .await;
-        wait_until("the background shell in the snapshot", || async {
-            (self.background_kinds(&id).await == ["shell"]).then_some(())
-        })
-        .await;
-        id
     }
 
     /// The inventory entry `host inspect local` reports for `profile`.
