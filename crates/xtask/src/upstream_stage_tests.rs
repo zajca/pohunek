@@ -1423,6 +1423,170 @@ fn a_failure_without_a_network_code_is_not_retried() {
     assert!(!diagnostics.contains("attempt 2"), "{diagnostics}");
 }
 
+/// Lockfile key of the optional package of the host platform.
+const HOST_OPTIONAL: &str = "node_modules/@fake/up-host";
+
+/// The host in the spelling of npm's `os`, `cpu` and `libc` package fields.
+struct HostPlatform {
+    os: &'static str,
+    cpu: &'static str,
+    libc: &'static str,
+}
+
+fn host_platform() -> HostPlatform {
+    HostPlatform {
+        os: if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            std::env::consts::OS
+        },
+        cpu: match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            other => other,
+        },
+        libc: if cfg!(target_env = "musl") {
+            "musl"
+        } else {
+            "glibc"
+        },
+    }
+}
+
+/// Adds the host's optional package to the lockfile and the prebuilt install
+/// tree, plus lockfile entries of packages npm skips on this host by design;
+/// none of those is in the tree.
+fn add_optional_packages(fixture: &Fixture) {
+    let host = host_platform();
+    let entry = |name: &str, platform: Value| {
+        let mut entry = json!({
+            "version": RELEASE,
+            "resolved": format!("{REGISTRY}{name}/-/pkg-{RELEASE}.tgz"),
+            "integrity": sri('C'),
+            "optional": true
+        });
+        entry
+            .as_object_mut()
+            .expect("entry object")
+            .extend(platform.as_object().expect("platform object").clone());
+        entry
+    };
+    let other_libc = if host.libc == "musl" { "glibc" } else { "musl" };
+    fixture.edit_lockfile(|lockfile| {
+        let packages = lockfile["packages"].as_object_mut().expect("packages");
+        packages.insert(
+            HOST_OPTIONAL.into(),
+            entry(
+                "up-host",
+                json!({"os": [host.os], "cpu": [host.cpu], "libc": [host.libc]}),
+            ),
+        );
+        packages.insert(
+            "node_modules/@fake/up-other-os".into(),
+            entry("up-other-os", json!({"os": ["plan9"], "cpu": [host.cpu]})),
+        );
+        packages.insert(
+            "node_modules/@fake/up-blocked-os".into(),
+            entry("up-blocked-os", json!({"os": [format!("!{}", host.os)]})),
+        );
+        packages.insert(
+            "node_modules/@fake/up-other-cpu".into(),
+            entry("up-other-cpu", json!({"cpu": ["vax"]})),
+        );
+        if host.os == "linux" {
+            packages.insert(
+                "node_modules/@fake/up-other-libc".into(),
+                entry(
+                    "up-other-libc",
+                    json!({"os": ["linux"], "libc": [other_libc]}),
+                ),
+            );
+        }
+    });
+    let package = fixture.tree().join(HOST_OPTIONAL);
+    fs::create_dir_all(&package).expect("host package dir");
+    write_file(
+        package.join("package.json"),
+        json!({"name": "@fake/up-host", "version": RELEASE}).to_string(),
+    )
+    .expect("host package.json");
+}
+
+/// A shim that installs the tree without the host's optional package, and
+/// exits 0 as npm does when that fetch fails, while `skip_when` holds.
+fn write_skipping_shim(fixture: &Fixture, skip_when: &str) {
+    let skipping = format!(
+        "  cp -R '{tree}/node_modules' node_modules\n\
+           rm -rf node_modules/{package}\n\
+           exit 0",
+        tree = fixture.tree().display(),
+        package = HOST_OPTIONAL.trim_start_matches("node_modules/"),
+    );
+    fixture.write_shim(&counting_shim(
+        &fixture.log("attempts"),
+        skip_when,
+        &skipping,
+    ));
+}
+
+#[test]
+fn an_optional_package_of_the_host_that_is_present_stages_on_the_first_attempt() {
+    let fixture = Fixture::new();
+    add_optional_packages(&fixture);
+    write_skipping_shim(&fixture, "false");
+    let (result, diagnostics) = fixture.run_stage_with_limit(INSTALL_TIMEOUT);
+    result.expect("a complete install stages");
+    assert_eq!(attempts_run(&fixture), 1);
+    assert!(diagnostics.is_empty(), "{diagnostics}");
+    fixture.verify().expect("the stage verifies");
+}
+
+#[test]
+fn a_skipped_optional_package_is_retried_until_an_attempt_installs_it() {
+    let fixture = Fixture::new();
+    add_optional_packages(&fixture);
+    write_skipping_shim(&fixture, "[ \"$count\" -le 2 ]");
+    let (result, diagnostics) = fixture.run_stage_with_limit(INSTALL_TIMEOUT);
+    result.expect("the third attempt installs the package");
+    assert_eq!(attempts_run(&fixture), 3);
+    for attempt in 1..=2 {
+        assert!(
+            diagnostics.contains(&format!(
+                "[{RUNTIME}] npm ci attempt {attempt} of {NPM_CI_ATTEMPTS} failed: \
+                 npm ci of `{RUNTIME}` exited 0 without installing `{HOST_OPTIONAL}`"
+            )),
+            "attempt {attempt} names the package: {diagnostics}"
+        );
+    }
+    fixture.verify().expect("the retried stage verifies");
+}
+
+#[test]
+fn an_optional_package_that_stays_skipped_fails_naming_it_and_the_platform() {
+    let fixture = Fixture::new();
+    add_optional_packages(&fixture);
+    write_skipping_shim(&fixture, "true");
+    let (result, diagnostics) = fixture.run_stage_with_limit(INSTALL_TIMEOUT);
+    let error = npm_ci_failure(result);
+    let platform = host_platform();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "npm ci of `{RUNTIME}` exited 0 without installing `{HOST_OPTIONAL}`, \
+             the optional package the lockfile lists for {}-{}",
+            platform.os, platform.cpu
+        )
+    );
+    assert_eq!(attempts_run(&fixture), NPM_CI_ATTEMPTS);
+    assert!(
+        diagnostics.contains(&format!(
+            "attempt {NPM_CI_ATTEMPTS} of {NPM_CI_ATTEMPTS} failed"
+        )),
+        "{diagnostics}"
+    );
+    assert_eq!(fixture.out().read_dir().unwrap().count(), 0);
+}
+
 #[test]
 fn an_existing_stage_is_never_overwritten() {
     let fixture = Fixture::new();
