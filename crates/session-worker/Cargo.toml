@@ -54,7 +54,7 @@ harness = false
 [dev-dependencies]
 # The worker's own `test-util` seams for its integration tests: the crate
 # itself, with the feature on, so `cargo test` sees them.
-pohunek-session-worker = { path = ".", features = ["test-util"] }
+pohunek-session-worker = { path = ".", default-features = false, features = ["test-util"] }
 # Criterion harness of the `OutputHub::push` hot path (issue #2247).
 criterion = { workspace = true }
 # `resource` reads process CPU time for the idle-session resource evidence;

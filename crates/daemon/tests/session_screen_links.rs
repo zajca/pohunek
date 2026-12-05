@@ -494,8 +494,15 @@ async fn screen_model_and_format_version_reach_the_session_screen_reply() {
     let model = screen["screen_model"]
         .as_str()
         .expect("screen_model is a string");
-    assert!(
-        model == "vt100" || model == "libghostty",
+    // The worker runs the build's default model: the fallback build must
+    // report vt100, the default build libghostty.
+    let expected = if cfg!(feature = "libghostty") {
+        "libghostty"
+    } else {
+        "vt100"
+    };
+    assert_eq!(
+        model, expected,
         "the worker's model reaches the reply unchanged: {screen}"
     );
     assert_eq!(screen["format_version"], json!(1), "{screen}");

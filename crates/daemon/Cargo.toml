@@ -80,7 +80,7 @@ notify = { version = "8", default-features = false, features = ["macos_fsevent"]
 # readiness-deadline hold travels in `SessionRegistryConfig` because tests
 # reach the registry only through the server. A self dev-dependency edge,
 # so the non-test `pohunekd` build never enables it.
-pohunek-daemon = { path = ".", features = ["test-util"] }
+pohunek-daemon = { path = ".", default-features = false, features = ["test-util"] }
 # `test-util` enables tokio's paused clock (`start_paused`) so the attention
 # debounce coordinator tests advance time deterministically instead of sleeping.
 tokio = { workspace = true, features = ["test-util"] }

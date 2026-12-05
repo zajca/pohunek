@@ -5036,6 +5036,25 @@ jobs:
           cargo build -p pohunek-daemon --no-default-features
           cargo build -p pohunek-plugin-kit --no-default-features --features daemon
 
+      # The worker and daemon scenarios run on the fallback model too: the
+      # hub snapshot rows and the daemon screen/links boundary report vt100
+      # (the daemon test pins the reported model to the build's default).
+      - name: Test the worker and daemon screen scenarios on vt100
+        run: |
+          set -euo pipefail
+          # A self dev-dependency with default features would unify the
+          # libghostty feature back in: refuse a test tree that links the sys crate.
+          for package in pohunek-session-worker pohunek-daemon; do
+            if cargo tree -p "$package" --no-default-features -e normal,dev --prefix none | grep -q '^pohunek-terminal-ghostty-sys '; then
+              echo "::error::the $package test tree links pohunek-terminal-ghostty-sys"
+              exit 1
+            fi
+          done
+          cargo build -p pohunek-test-support --bin pohunek-test-reaper
+          cargo build -p pohunek-session-worker --no-default-features --bin pohunek-sessiond
+          cargo test -p pohunek-session-worker --no-default-features --test output_snapshot
+          cargo test -p pohunek-daemon --no-default-features --test session_screen_links
+
       - name: Assert no product package has a ghostty crate in its tree
         run: |
           set -euo pipefail
