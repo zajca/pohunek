@@ -26,8 +26,9 @@ with `package_runtime_not_claimable`. Since release 0.34.2 every Linux daemon
 archive ships the package as `runtime/packages/codex.tar.zst` with a signed
 `runtime/runtime-catalog.json` whose signer matches the shipped trust anchor;
 [installing official packages](runtime-packages.md#install-official-packages-from-a-release)
-has the procedure. The Codex hook handler (`codex-hook-v1`) and its reporter
-template stay compiled into core; the descriptor and detection manifest come
+has the procedure. The Codex hook handlers (`codex-launch-hook-v1`, which the
+package names, and `codex-hook-v1`) and their reporter template stay compiled
+into core; the descriptor and detection manifest come
 only from the package.
 
 The release catalog lists the package for the Linux x86_64 and aarch64 glibc
@@ -107,10 +108,11 @@ copies of that descriptor and its detection manifest in
   for releases below `min`), and `below` is the next major, because hosts update the Codex CLI
   independently of pohunek and a refused launch breaks every Codex session.
   Releases above 0.164.0 are accepted by policy, not verified.
-- Launch arguments: `args = []`; the `codex-hook-v1` handler adds `--no-daemon`
-  to every launch as per-launch input (create and resume), after the
-  frozen arguments and before the native resume arguments, so a relaunch runs
-  `codex <frozen args> --no-daemon resume <id>`. A frozen argument list that
+- Launch arguments: `args = []`; the `codex-launch-hook-v1` handler adds
+  `--no-daemon` to every launch as per-launch input (create and resume), after
+  the frozen arguments and before the native resume arguments, so a relaunch
+  runs `codex <frozen args> --no-daemon -c hooks=<...> resume <id>`
+  ([hook delivery](#hook-delivery)). A frozen argument list that
   already holds `--no-daemon` gets no second copy. Every Codex release in the
   range auto-starts a managed app-server daemon per `CODEX_HOME` and attaches
   later TUIs to it (measured on 0.164.0). A second Pohunek Codex session on the
@@ -127,9 +129,12 @@ copies of that descriptor and its detection manifest in
   the flag in that position, so the wrapper has to pass it on to `codex`. Needs a core release; the descriptor carries no
   argument.
 - Native reference: `strategy = "hook"`; resume is `codex resume <id>`.
-- Integration: handler `codex-hook-v1` with hook schema `identity-subagent-v1`.
-  The package names the compiled handler and schema; the hook reporter scripts
-  stay core-owned, so the archive carries no asset.
+- Integration: handler `codex-launch-hook-v1` (runtime feature
+  `integration-codex-launch-hook-v1`, since 0.46.0) with hook schema
+  `identity-subagent-v1`. The package names the compiled handler and schema;
+  the hook reporter scripts stay core-owned, so the archive carries no asset.
+  Package versions before 1.11.0 name `codex-hook-v1`, which installs the hooks
+  into the config home.
 - Config home: `CODEX_HOME`, else `~/.codex`.
 - Detection (`detect.toml`): process matchers are the kernel name `codex` or a
   command line whose program is `codex`. Codex reports its state through the
@@ -237,9 +242,100 @@ composer.
 - `codex resume <id>` against a fresh home restores the conversation from
   Codex's own session store (checked by hand; the id is the one in
   `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`).
-- Hook trust: the records pohunek's integration installer writes
-  (`[hooks.state."<hooks.json>:<event>:0:0"] trusted_hash`) are accepted, and the
-  SessionStart hook reports the conversation id to the daemon.
+- Hook trust (`codex-hook-v1`): the records pohunek's integration installer
+  writes (`[hooks.state."<hooks.json>:<event>:0:0"] trusted_hash`) are
+  accepted, and the SessionStart hook reports the conversation id to the daemon.
+- Hook trust (`codex-launch-hook-v1`): the trust records the launch carries in
+  its own `-c hooks=...` override (`hooks.state."/<session-flags>/config.toml:<event>:0:0"`)
+  are accepted for the hooks of that override, a hook whose record is absent or
+  carries a different hash is not run, and the user's own hooks in
+  `hooks.json` keep running beside the injected ones with the trust records the
+  user holds in `config.toml`, which the launch never touches
+  (`a_real_codex_runs_the_users_trusted_hooks_beside_the_injected_ones`). With
+  one injected record's hash corrupted, Codex stops at its "Hooks need review"
+  prompt for that one hook and does not run it
+  (`a_real_codex_holds_back_an_injected_hook_with_a_corrupted_trust_record`).
+
+## Hook delivery
+
+Every launch of the package's `codex`, create and resume alike, gets the hooks
+without writing anything into the Codex config home:
+
+- The daemon places two files in the session's private state directory
+  (`<worker state>/<session>/`, mode 0700): the state and notify reporter
+  scripts (`launch-input.codex-state.sh`, `launch-input.codex-notify.sh`, mode
+  0500). They are rebuilt from the running daemon on every launch, a stale
+  `launch-input.*` file is removed, and they are deleted with the session.
+- Codex starts with `--no-daemon -c hooks=<inline table>` after the profile's
+  own arguments and before the native resume arguments. The table registers the
+  seven managed hooks (`SessionStart`, `SubagentStart`, `SubagentStop`,
+  `PermissionRequest`, `Stop`, and the asynchronous `PreModelRequest` and
+  `PostModelRequest`) against the private scripts, one group with one handler
+  per event.
+- The `-c` override forms Codex's own `SessionFlags` config layer. Codex
+  discovers hooks per layer and runs all of them, so a hook in the user's
+  `hooks.json` or `config.toml` keeps running beside the injected ones.
+- A hook that is not managed must be trusted before it runs, and trust is read
+  from the user layer and the `SessionFlags` layer. The same override therefore
+  carries `hooks.state."/<session-flags>/config.toml:<event>:0:0"` with the
+  `trusted_hash` of each injected handler, computed by the code that computes
+  the v1 installer's records. The user's own `hooks.state` records and
+  `hooks.json` are never read for trust and never written. The launch never
+  passes `--dangerously-bypass-hook-trust`, which would also run the untrusted
+  `.codex/hooks.json` of a cloned repository, and injects no `notify`, because
+  `-c notify` would replace the user's own array.
+- The override is one launch argument and must stay below the launch-input
+  bound of 4096 bytes; each of the seven commands names the private directory
+  once, and a scenario asserts the room for a private directory path of 150
+  bytes with 100 bytes to spare per command.
+- Profile arguments that already set the `hooks` key (`-c hooks=...`, `-c
+  hooks.Stop=...`, `--config hooks=...`, `--config=hooks...`, `-chooks=...`, `-c=hooks...`)
+  refuse the launch with `integration_launch_arg_conflict` before a worker
+  starts; other `-c` overrides pass. Put extra hooks into the user's
+  `hooks.json` or `config.toml` instead.
+- Codex runs hooks unless the user's `config.toml` sets `features.hooks =
+  false`, which the launch never overrides: it carries a `hook` warning and the
+  doctor reports `codex_hooks_feature_disabled` (severity `warning`).
+- Nothing secret is rendered: the files hold fixed code, the private paths and
+  the hook timeouts; the hooks find the session through the daemon's
+  `POHUNEK_*` handshake environment.
+
+`pohunek integration install --agent codex` writes no hooks for this handler and
+reports success; with `--skill` it installs only the agent skill. `status`
+reports `current` with no asset paths, and the doctor reports neither
+`hooks_not_installed` nor `install_drift`.
+
+### Hooks an earlier install left behind
+
+A host that ran `pohunek integration install --agent codex` before 0.46 still
+has those hooks registered in `hooks.json`. Because the injected commands name
+session-private paths, Codex would run both sets and every event would reach the
+daemon twice. So while `hooks.json` of the launch's config home (the profile's
+`CODEX_HOME` for a profile) registers any command the earlier installer owned,
+current or outdated:
+
+- the launch injects only `--no-daemon`, and the installed hooks are used
+  instead (if their scripts are missing or broken, nothing reports);
+- the session carries a `hook` warning naming `pohunek integration uninstall
+  --agent codex` (with `--profile <name>` for a profile);
+- the doctor reports `legacy_hooks_installed` (severity `warning`, `ok` stays
+  true) with the same remedy.
+
+Run the uninstall once per config home, once no session or host profile still
+uses a Codex package version before 1.11.0: such a session reports only
+through the installed hooks. It removes only the entries, scripts and trust
+records the earlier installer owned and keeps every other key, hook and trust
+record byte for byte; the next launch injects. Nothing is uninstalled
+automatically.
+
+A `hooks.json` or `config.toml` the bounded inspection cannot read or parse (a
+symlink, a foreign owner, a group- or world-writable mode, malformed content)
+does not block the launch, and the launch carries a `hook` warning naming the
+file to repair (the doctor reports it as a `provider_config_invalid` warning).
+The hooks are injected unless the earlier installer's scripts are still in the
+home: then the file may still register them for Codex, so the launch injects
+only `--no-daemon` until the file is repaired and `integration uninstall` has
+run.
 
 ## Gaps found
 
@@ -428,10 +524,10 @@ absence of egress).
   unpinned `base = "codex"` profile are refused with the install hint (and the
   migration for the profile), and after the catalog install the bare runtime
   launches pinned to the package and the migrated profile launches. A third
-  installs the hooks into the hermetic `~/.codex` through the package,
-  uninstalls the package, and checks that `integration status`, `doctor` and
-  `uninstall --agent codex` still report and remove them while `integration
-  install` is refused. A fourth does the same for two host profiles over
+  seeds the hooks an earlier release installed into the hermetic `~/.codex`
+  through the v1 installer, uninstalls the package, and checks that
+  `integration status`, `doctor` and `uninstall --agent codex` still report and
+  remove them while `integration install` is refused. A fourth does the same for two host profiles over
   `codex` with their own `CODEX_HOME`, first pinned and then rewritten
   without a pin as an earlier release wrote them: `--profile` removes one
   profile's hooks and `--all-profiles` the rest, with no home left behind.
@@ -440,14 +536,14 @@ absence of egress).
   the fixture's root (the session worker, Codex and the detached app-server)
   before the directories are removed. Two tests pin the guard, including a panic
   after a detached process started.
-- Three `#[ignore]`d tests drive a real `codex` through the installed package
+- `#[ignore]`d tests drive a real `codex` through the installed package
   with a fresh `CODEX_HOME` and the loopback Responses stub
   (`crates/cli/tests/support/responses_stub.rs`): the banner against the probe
   template, launch and detection through the daemon (the inventory shows the
   package's probe accepted the real release; screens and titles are read through
-  the package manifest as well), and the approval prompt. The hook trust comes
-  from `pohunek integration install --agent codex --profile …`, which resolves
-  the profile's `CODEX_HOME` so the real home is never touched. Run them with
+  the package manifest as well), the approval prompt, and the hook delivery.
+  The hooks and their trust come from the launch's own `-c hooks=...` override,
+  so the real home is never touched. Run them with
   `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli --test all --
   --include-ignored --test-threads 1 codex_package::`; without the variable and a `codex` on
   `PATH` they fail by name instead of skipping.

@@ -44,8 +44,7 @@ use crate::procwatch::{
 };
 use crate::project::detect::project_id;
 use crate::runtime::{Worker, WorkerError};
-use crate::session::event_concerns_other_session;
-use crate::session::{TurnEdge, TurnId, TurnVerdict};
+use crate::session::{event_concerns_other_session, TurnEdge, TurnId, TurnVerdict};
 use pohunek_test_support::wait::{guard, wait_until, HANG_GUARD};
 
 use super::{
@@ -61,6 +60,7 @@ use crate::events::{EventOrigin, ProducedEvent};
 
 mod claude_launch_hook;
 mod cline_hook;
+mod codex_launch_hook;
 mod codex_no_daemon;
 mod conflict_cleanup;
 mod data_root_recovery;

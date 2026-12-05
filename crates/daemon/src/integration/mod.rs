@@ -36,12 +36,15 @@ use pohunek_platform::filesystem::{
 mod agent_skill;
 mod claude_launch;
 mod cline;
+mod codex_launch;
 #[cfg(unix)]
 mod commit;
 #[cfg(unix)]
 mod doctor;
 mod handler;
 mod homes;
+mod launch_warning;
+pub use launch_warning::session_hook_warning;
 pub mod launch_input;
 mod model_request;
 mod muse;
@@ -468,14 +471,21 @@ fn outdated_warning_from(
 }
 
 /// Whether package versions naming handler `a` and handler `b` may be served
-/// side by side: the same handler, or the Claude install and launch
-/// deliveries, which share their hooks' schema and never fire both.
+/// side by side: the same handler, or the install and launch deliveries of one
+/// runtime, which share their hooks' schema and never fire both.
 pub(crate) fn handlers_coexist(a: &str, b: &str) -> bool {
-    let launch = (
-        claude_launch::HANDLER_ID,
-        claude_launch::COEXISTING_HANDLER_ID,
-    );
-    a == b || (a, b) == launch || (b, a) == launch
+    [
+        (
+            claude_launch::HANDLER_ID,
+            claude_launch::COEXISTING_HANDLER_ID,
+        ),
+        (
+            codex_launch::HANDLER_ID,
+            codex_launch::COEXISTING_HANDLER_ID,
+        ),
+    ]
+    .into_iter()
+    .any(|pair| a == b || (a, b) == pair || (b, a) == pair)
 }
 
 /// Whether handler `id` installs nothing into a config home and contributes
@@ -519,66 +529,6 @@ pub(crate) fn injects_hooks_at_launch(
                 .first()
                 .is_some_and(|target| target.resolved.handler.injects_hooks_at_launch())
         })
-}
-
-/// The launch warning of `agent`'s runtime: the outdated-asset warning of a
-/// v1 handler, or the legacy-registration warning of a launch handler.
-///
-/// A launch handler must not inject while an earlier delivery's hooks are
-/// still registered, because the agent would then fire every event twice, so
-/// its warning names the uninstall that switches the runtime to launch
-/// injection instead of an install.
-///
-/// The branch follows the handler of the definition the launch's home
-/// resolves through (a profile's pinned package, else the runtime's selected
-/// one), the same one status inspects with. The inspection reads a few small
-/// files off the async runtime and is best effort: a home that cannot be
-/// resolved yields no warning and never fails the launch.
-#[must_use]
-pub fn session_hook_warning(
-    homes: &ConfigHomes,
-    agent: &RuntimeRef,
-    profile: Option<String>,
-) -> Option<protocol::SessionWarning> {
-    let label = agent.as_wire().to_owned();
-    let selection = HomeSelection::from_params(profile.clone(), false).ok()?;
-    let targets = homes.existing_targets(Some(agent), &selection).ok()?;
-    let target = targets.first()?;
-    let status = handler::inspect_target(target);
-    if !target.resolved.handler.injects_hooks_at_launch() {
-        return outdated_warning_from(&status, &label, profile);
-    }
-    let warning = status.warnings.iter().find(|warning| {
-        warning.starts_with(claude_launch::LEGACY_HOOKS_WARNING_PREFIX)
-            || warning.starts_with(claude_launch::HOOKS_DISABLED_WARNING_PREFIX)
-            || warning.starts_with(claude_launch::UNINSPECTED_WARNING_PREFIX)
-    })?;
-    if warning.starts_with(claude_launch::UNINSPECTED_WARNING_PREFIX) {
-        return Some(protocol::SessionWarning {
-            kind: protocol::SessionWarningKind::Hook,
-            message: format!(
-                "{warning}: repair the agent's settings.json by hand (owner, mode, type, contents)"
-            ),
-            detail: None,
-        });
-    }
-    if warning.starts_with(claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {
-        return Some(protocol::SessionWarning {
-            kind: protocol::SessionWarningKind::Hook,
-            message: String::from(
-                "the user's Claude settings disable all hooks (`disableAllHooks`), so the agent reports nothing: remove the key from the agent's settings.json",
-            ),
-            detail: None,
-        });
-    }
-    let scope = profile.map_or_else(String::new, |name| format!(" --profile {name}"));
-    Some(protocol::SessionWarning {
-        kind: protocol::SessionWarningKind::Hook,
-        message: format!(
-            "the installed {label} hook scripts are still registered in the agent's settings, so the launch does not inject hooks and the installed ones are used instead: run `pohunek integration uninstall --agent {label}{scope}` on the daemon host to switch to launch injection, once no session or host profile still uses a Claude package version that installs its hooks (`claude-hook-v1`), whose sessions report only through them"
-        ),
-        detail: None,
-    })
 }
 
 /// Start of the status warning of a config home that does not resolve; the

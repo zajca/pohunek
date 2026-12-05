@@ -27,10 +27,11 @@ const HERMES_REPORTED_ACTIONS: &[HookAction] = &[
 ];
 
 /// The closed handler registry, in a stable order.
-pub(super) static REGISTRY: [Handler; 7] = [
+pub(super) static REGISTRY: [Handler; 8] = [
     Handler::Daemon(&CodexHook),
     Handler::Daemon(&ClaudeHook),
     Handler::Daemon(&super::claude_launch::CLAUDE_LAUNCH_HOOK),
+    Handler::Daemon(&super::codex_launch::CODEX_LAUNCH_HOOK),
     Handler::CliRun(&HERMES_HOOK),
     Handler::Daemon(&super::muse::MUSE_HOOK),
     Handler::Daemon(&super::cline::CLINE_HOOK),
@@ -47,18 +48,23 @@ struct CodexHook;
 /// environment and stopping the first session strands the others.
 const NO_DAEMON_ARG: &str = "--no-daemon";
 
+/// The root arguments that add [`NO_DAEMON_ARG`] unless the frozen `args`
+/// already carry it, so a profile that sets it itself is not given a second
+/// copy.
+pub(super) fn no_daemon_args(args: &[String]) -> Vec<String> {
+    if args.iter().any(|arg| arg == NO_DAEMON_ARG) {
+        Vec::new()
+    } else {
+        vec![NO_DAEMON_ARG.to_owned()]
+    }
+}
+
 impl LaunchContributor for CodexHook {
     /// Adds [`NO_DAEMON_ARG`] to every launch unless the frozen
-    /// arguments already carry it, so a profile that sets it itself is not
-    /// given a second copy.
+    /// arguments already carry it.
     fn contribute(&self, ctx: &LaunchInputContext<'_>) -> Result<LaunchInput, ProtocolError> {
-        let present = ctx.args.iter().any(|arg| arg == NO_DAEMON_ARG);
         Ok(LaunchInput {
-            root_args: if present {
-                Vec::new()
-            } else {
-                vec![NO_DAEMON_ARG.to_owned()]
-            },
+            root_args: no_daemon_args(ctx.args),
             ..LaunchInput::default()
         })
     }

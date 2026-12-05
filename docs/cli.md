@@ -380,7 +380,16 @@ preview, the `--json` result and `--dry-run --json` list only the selected
 homes (`integrations`, `hermes_homes` and the `gaps` about the config home of a
 selected profile; a gap about the runtime or its default home is always
 listed), and the apply touches no other agent
-home: `--hooks none` leaves every agent home byte-identical. Packages, profile
+home: `--hooks none` leaves every agent home byte-identical. A home whose hooks
+are injected per launch (Claude through `claude-launch-hook-v1`, Codex through
+`codex-launch-hook-v1`) is listed and may be selected like any other, but the
+daemon reports it `current` with nothing installed, so setup writes nothing to
+it, selected or not; the selection still decides which Hermes homes and which
+homes with an installed hook handler setup acts on. A selected home the daemon
+reports `current` with a warning (such as a Codex config with
+`features.hooks = false`, which no launch overrides) is left as it is and the
+warning is printed as `hook gap: <home>: <warning>` and listed in the result's
+`verdict.hook_gaps`. Packages, profile
 pins and config files do not depend on the selection. A selection naming an
 agent or profile that has no home on this host fails with the usage exit status
 2 and the code `setup_hooks_unknown` before anything is changed; the message
@@ -873,14 +882,17 @@ A Codex or Claude agent reads its settings and hook registration from a config
 home: the runtime's declared variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) as the
 launched agent sees it, else `~/.claude` / `~/.codex`. A host profile can point
 that variable somewhere else in its `[env]`, which is how one machine keeps
-separate subscriptions. A runtime whose handler installs hooks (Codex, and
-Claude packages before 2.4.0) needs them in each home an agent can run with.
-The Claude package 2.4.0 injects its hooks per launch instead
-([Claude package: hook delivery](knowledge/guides/claude-package.md#hook-delivery)):
-`integration install --agent claude` writes no hooks for it (`--skill` still
-installs the skill), and `integration uninstall --agent claude` removes hooks an
-earlier release installed, which every Claude launch warns about until they are
-gone. The commands below address homes the same way for both kinds:
+separate subscriptions. A runtime whose handler installs hooks (Claude
+packages before 2.4.0, Codex packages before 1.11.0) needs them in each home an
+agent can run with. The Claude package 2.4.0 and the Codex package 1.11.0
+inject their hooks per launch instead
+([Claude package: hook delivery](knowledge/guides/claude-package.md#hook-delivery),
+[Codex package: hook delivery](knowledge/guides/codex-package.md#hook-delivery)):
+`integration install --agent claude|codex` writes no hooks for them (`--skill`
+still installs the skill), and `integration uninstall --agent claude|codex`
+removes hooks an earlier release installed, which every launch of that runtime
+warns about until they are gone. The commands below address homes the same way
+for both kinds:
 
 ```bash
 # The runtime's own home (no profile).
