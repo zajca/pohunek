@@ -228,10 +228,22 @@ def main():
         # An extraction leaves the metadata files a later call reads; they
         # carry the archive's bytes, so two archives never extract alike.
         archive = Path(argv[argv.index("--archive-file") + 1]).read_bytes().decode("latin-1")
-        store = Path(argv[argv.index("--extract-to") + 1]) / "target" / "nextest"
+        target = Path(argv[argv.index("--extract-to") + 1]) / "target"
+        store = target / "nextest"
         store.mkdir(parents=True, exist_ok=True)
-        for name in ("binaries-metadata.json", "cargo-metadata.json"):
-            (store / name).write_text(json.dumps({"name": name, "archive": archive}))
+        (target / "debug" / "deps").mkdir(parents=True, exist_ok=True)
+        for name in ("pohunek-sessiond", "pohunek-test-reaper", "deps/test-binary"):
+            (target / "debug" / name).write_text("binary " + name + " of " + archive)
+        (store / "cargo-metadata.json").write_text(json.dumps({"archive": archive}))
+        (store / "binaries-metadata.json").write_text(json.dumps({
+            "archive": archive,
+            "rust-build-meta": {
+                "target-directory": "/built/elsewhere/target",
+                "base-output-directories": ["debug"],
+                "non-test-binaries": {"pkg": [{"name": "pohunek-sessiond", "path": "debug/pohunek-sessiond"}]},
+            },
+            "rust-binaries": {"test-binary": {"binary-path": "debug/deps/test-binary"}},
+        }))
     for option in ("--binaries-metadata", "--cargo-metadata"):
         if option in argv and not Path(argv[argv.index(option) + 1]).is_file():
             raise SystemExit("fake nextest: no extracted metadata at " + argv[argv.index(option) + 1])
@@ -729,16 +741,47 @@ class SharedExtractionTests(ScriptScenario):
 
     def test_a_missing_or_unreadable_record_is_extracted_again(self):
         self.assertEqual(self.check_parts().returncode, 0)
-        for damage in (
-            lambda: self.provenance.write_text("not json"),
-            lambda: self.provenance.write_text(json.dumps({"version": 0})),
-            lambda: self.provenance.unlink(),
+        def altered(**changes):
+            # A complete record with one field changed: only that field can refuse it.
+            def write():
+                self.provenance.write_text(json.dumps({**json.loads(self.provenance.read_text()), **changes}))
+            return write
+
+        for name, damage in (
+            ("not json", lambda: self.provenance.write_text("not json")),
+            ("missing keys", lambda: self.provenance.write_text(json.dumps({"version": 1}))),
+            ("another root", altered(root=str(self.root / "elsewhere"))),
+            ("another version", altered(version=0)),
+            ("no binaries", altered(binaries={})),
+            ("another archive digest", altered(archive_sha256="0" * 64)),
+            ("removed", lambda: self.provenance.unlink()),
         ):
-            with self.subTest(damage=damage):
+            with self.subTest(damage=name):
+                if name != "removed" and not self.provenance.exists():
+                    self.assertEqual(self.check_parts().returncode, 0)
                 damage()
                 before = len(self.extractions())
                 self.assertEqual(self.check_parts().returncode, 0)
                 self.assertEqual(len(self.extractions()), before + 1)
+
+    def test_a_rewritten_extracted_binary_is_extracted_again(self):
+        # A cargo build between two invocations rewrites the binaries the
+        # extraction wrote: a test binary, a non-test one, and an include file
+        # that only the output directory listing names.
+        debug = self.root / "target" / "debug"
+        for name in ("deps/test-binary", "pohunek-sessiond", "pohunek-test-reaper"):
+            with self.subTest(binary=name):
+                self.assertEqual(self.check_parts().returncode, 0)
+                before = len(self.extractions())
+                (debug / name).write_text("rebuilt by cargo")
+                self.assertEqual(self.check_parts().returncode, 0)
+                self.assertEqual(len(self.extractions()), before + 1)
+                self.assertNotEqual((debug / name).read_text(), "rebuilt by cargo")
+
+    def test_an_untouched_extraction_is_reused_across_many_invocations(self):
+        for _ in range(3):
+            self.assertEqual(self.check_parts().returncode, 0)
+        self.assertEqual(len(self.extractions()), 1)
 
     def test_a_failed_extraction_leaves_nothing_to_reuse(self):
         self.assertEqual(self.check_parts().returncode, 0)
