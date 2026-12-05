@@ -4,7 +4,11 @@
 By default nextest builds the workspace test binaries. With `--archive-file`
 every nextest call instead extracts a prebuilt `cargo nextest archive` into
 this checkout's `target/` and lists or runs from it without compiling, which
-is how CI shares one build across the shard jobs.
+is how CI shares one build across the shard jobs. Later invocations in the
+same checkout reuse that extraction while the provenance record next to it
+(`target/nextest/extraction-provenance.json`: the archive's SHA-256 and the
+extracted metadata's) matches the archive they are given; otherwise they
+extract again.
 
 `--selection` takes the `selection.json` of `cargo xtask affected ci`: `plan`
 prints the CI test jobs it starts, `run` narrows a shard to its selected
@@ -32,6 +36,7 @@ job's own condition.
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -570,35 +575,171 @@ def validate_macos_coverage(universe, groups, scope_packages):
         )
 
 
+# Where an extraction records the archive it came from. A later invocation
+# reuses the extracted binaries only while this record matches its archive.
+PROVENANCE_FILE = Path("target") / "nextest" / "extraction-provenance.json"
+PROVENANCE_VERSION = 1
+# The extracted metadata files nextest reads to list and run without the archive.
+EXTRACTED_METADATA = ("binaries-metadata.json", "cargo-metadata.json")
+DIGEST_CHUNK_BYTES = 1024 * 1024
+
+
+def file_digest(path):
+    """The SHA-256 of the file at `path`, read in chunks."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(DIGEST_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_fingerprint(path):
+    """`[size, inode, mtime_ns, ctime_ns]` of the file at `path`, without reading it.
+
+    The extraction is gigabytes of binaries, so reuse compares their stat
+    instead of hashing them. A rewrite changes the ctime, which no write can
+    set back, and a replacement by rename changes the inode.
+    """
+    status = Path(path).stat()
+    return [status.st_size, status.st_ino, status.st_mtime_ns, status.st_ctime_ns]
+
+
 class Archive:
     """A nextest archive, extracted into this checkout by its first use.
 
     The first nextest call extracts the archive (about 1.4 GB, seconds of
-    work); every later call of the same invocation reuses the extracted
-    binaries through the metadata files the archive carries, so `check`
-    extracts once instead of once per shard.
+    work); every later call reuses the extracted binaries through the metadata
+    files the archive carries, so `check` extracts once instead of once per
+    shard. After a list succeeds, the extraction records the archive's digest
+    and the metadata files' digests, and the stat fingerprint (size, inode,
+    mtime, ctime) of every binary it extracted; a later invocation in the same
+    checkout reuses the extraction only while that record matches the archive it
+    is given and the files on disk, so the extraction of another archive, an
+    interrupted one, or one whose binaries a build has rewritten since, is
+    never reused. The fingerprint cannot see a write that restores size, inode
+    and mtime and also sets the ctime back, which needs the system clock to be
+    changed; it is not a defense against a hostile local user.
     """
 
     def __init__(self, file):
         self.file = Path(file)
         self.extracted = False
+        self.digest = None
+
+    def store(self):
+        return ROOT / "target" / "nextest"
+
+    def archive_digest(self):
+        if self.digest is None:
+            self.digest = file_digest(self.file)
+        return self.digest
+
+    @staticmethod
+    def below_target(relative):
+        """`relative` (a Path) when it stays below `target/`; ValueError otherwise."""
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"extracted path outside target/: {relative}")
+        return relative
+
+    def extracted_binaries(self):
+        """The paths below `target/` of the binaries the extraction wrote, sorted.
+
+        The test binaries and non-test binaries the metadata lists, and the
+        files directly in each output directory (the archive's `include` files
+        `pohunek-sessiond` and `pohunek-test-reaper` live there).
+        """
+        metadata = json.loads((self.store() / "binaries-metadata.json").read_text())
+        build = metadata["rust-build-meta"]
+        built_in = Path(build["target-directory"])
+        listed = {binary["binary-path"] for binary in metadata["rust-binaries"].values()}
+        for binaries in build["non-test-binaries"].values():
+            listed.update(binary["path"] for binary in binaries)
+        found = set()
+        for name in listed:
+            path = Path(name)
+            found.add(self.below_target(path.relative_to(built_in) if path.is_absolute() else path))
+        for directory in build["base-output-directories"]:
+            below = self.below_target(Path(directory))
+            found.update(
+                entry.relative_to(ROOT / "target") for entry in (ROOT / "target" / below).iterdir()
+                if entry.is_file())
+        return sorted(str(path) for path in found)
+
+    def reusable(self):
+        """Whether the checkout holds a complete, untouched extraction of exactly this archive."""
+        try:
+            record = json.loads((ROOT / PROVENANCE_FILE).read_text())
+            metadata = record["metadata"]
+            binaries = record["binaries"]
+            if (record["version"] != PROVENANCE_VERSION or record["root"] != str(ROOT)
+                    or set(metadata) != set(EXTRACTED_METADATA) or not binaries):
+                return False
+            if any(file_digest(self.store() / name) != metadata[name] for name in metadata):
+                return False
+            if record["archive_sha256"] != self.archive_digest():
+                return False
+            return all(
+                file_fingerprint(ROOT / "target" / self.below_target(Path(name))) == fingerprint
+                for name, fingerprint in binaries.items())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
 
     def arguments(self):
-        """The nextest options selecting the build; extracts on the first call."""
+        """The nextest options selecting the build; extracts on the first call.
+
+        The first call reuses an earlier invocation's extraction when it is
+        `reusable`; otherwise it removes the record, so an interrupted
+        extraction is never trusted, and extracts.
+        """
         if not self.extracted:
             self.extracted = True
-            return [
-                "--archive-file", str(self.file),
-                "--extract-to", str(ROOT), "--extract-overwrite",
-                "--workspace-remap", str(ROOT),
-            ]
-        store = ROOT / "target" / "nextest"
+            if self.reusable():
+                print("test-partitions: reusing the extraction of this archive", file=sys.stderr)
+            else:
+                (ROOT / PROVENANCE_FILE).unlink(missing_ok=True)
+                # The archive's digest is taken before nextest reads the archive.
+                self.archive_digest()
+                return [
+                    "--archive-file", str(self.file),
+                    "--extract-to", str(ROOT), "--extract-overwrite",
+                    "--workspace-remap", str(ROOT),
+                ]
+        store = self.store()
         return [
             "--binaries-metadata", str(store / "binaries-metadata.json"),
             "--cargo-metadata", str(store / "cargo-metadata.json"),
             "--workspace-remap", str(ROOT),
             "--target-dir-remap", str(ROOT / "target"),
         ]
+
+    def record_extraction(self):
+        """Record the archive this checkout's extraction came from.
+
+        Called after a list that may have extracted succeeded; does nothing
+        while a record exists, which is the case for a reused extraction. An
+        extraction whose files cannot all be read gets no record, so the next
+        invocation extracts again.
+        """
+        path = ROOT / PROVENANCE_FILE
+        if path.exists():
+            return
+        try:
+            record = {
+                "version": PROVENANCE_VERSION,
+                "root": str(ROOT),
+                "archive_sha256": self.archive_digest(),
+                "metadata": {name: file_digest(self.store() / name) for name in EXTRACTED_METADATA},
+                "binaries": {
+                    name: file_fingerprint(ROOT / "target" / name)
+                    for name in self.extracted_binaries()},
+            }
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            print(f"test-partitions: the extraction is not recorded for reuse: {error}",
+                  file=sys.stderr)
+            return
+        temporary = path.with_name(f"{path.name}.{os.getpid()}")
+        temporary.write_text(json.dumps(record))
+        os.replace(temporary, path)
 
 
 def nextest_command(subcommand, profile, archive):
@@ -631,6 +772,8 @@ def list_document(expression=None, archive=None, run_ignored="all", profile="ci"
     if expression is not None:
         command.extend(["-E", expression])
     result = subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE)
+    if archive is not None:
+        archive.record_extraction()
     return json.loads(result.stdout)
 
 
