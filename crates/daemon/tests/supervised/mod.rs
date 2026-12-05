@@ -397,7 +397,8 @@ impl Installation {
         environment: &[(&str, String)],
     ) -> tokio::process::Child {
         let log = std::fs::File::create(self.root.join("daemon.log")).expect("daemon log");
-        let child = tokio::process::Command::new(self.config.daemon_executable())
+        let mut command = tokio::process::Command::new(self.config.daemon_executable());
+        command
             .arg("--service-config")
             .arg(&self.config_path)
             .env_clear()
@@ -408,9 +409,9 @@ impl Installation {
             .stdin(std::process::Stdio::null())
             .stdout(log.try_clone().expect("daemon log handle"))
             .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn the daemon");
+            .kill_on_drop(true);
+        pohunek_test_support::spawned_daemon::daemon_under_held_host_lock_tokio(&mut command);
+        let child = command.spawn().expect("spawn the daemon");
         eventually("daemon socket", || async {
             let mut client = Client::connect_local(&self.paths.socket).await.ok()?;
             client

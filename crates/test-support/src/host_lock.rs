@@ -41,6 +41,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -117,7 +118,55 @@ const FOREIGN_WRITE_BITS: u32 = 0o022;
 /// A held host-wide lock; dropping it releases the lock.
 #[derive(Debug)]
 pub struct HostLock {
-    _file: File,
+    file: File,
+    exclusive: bool,
+}
+
+/// How a holder takes the lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Exclusive,
+    Shared,
+}
+
+impl Mode {
+    fn nonblocking(self) -> FlockOperation {
+        match self {
+            Self::Exclusive => FlockOperation::NonBlockingLockExclusive,
+            Self::Shared => FlockOperation::NonBlockingLockShared,
+        }
+    }
+
+    fn blocking(self) -> FlockOperation {
+        match self {
+            Self::Exclusive => FlockOperation::LockExclusive,
+            Self::Shared => FlockOperation::LockShared,
+        }
+    }
+}
+
+impl Drop for HostLock {
+    /// Clears an exclusive holder's record before the kernel releases the lock,
+    /// so a later waiter never reads a finished holder as a hung one.
+    fn drop(&mut self) {
+        if self.exclusive {
+            let _ = self.file.set_len(0);
+            EXCLUSIVE_HELD.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Exclusive holds of this process that are live.
+static EXCLUSIVE_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether this process holds a lock of this module exclusively.
+///
+/// A process that starts a daemon while it does, and that daemon takes the lock
+/// shared, would wait for its own parent; see
+/// [`crate::spawned_daemon::daemon_under_held_host_lock`].
+#[must_use]
+pub fn holds_exclusive() -> bool {
+    EXCLUSIVE_HELD.load(Ordering::SeqCst) > 0
 }
 
 impl HostLock {
@@ -137,7 +186,33 @@ impl HostLock {
     /// holder.
     #[must_use]
     pub fn acquire(name: &str, holder: &str) -> Self {
-        Self::acquire_with(name, holder, WaitPolicy::HOST, &mut |line| {
+        Self::acquire_with(
+            name,
+            holder,
+            Mode::Exclusive,
+            WaitPolicy::HOST,
+            &mut |line| {
+                eprintln!("{line}");
+            },
+        )
+    }
+
+    /// Blocks until this process holds the host-wide lock `name` shared.
+    ///
+    /// Any number of shared holders coexist; none coexists with an exclusive
+    /// holder ([`Self::acquire`]). A test that runs a real process-table sweep
+    /// (a consumer) takes it shared, so it never overlaps a test that starts an
+    /// unreadable process (a producer) yet runs beside other consumers. A
+    /// shared holder records nothing in the lock file, so a waiter reports an
+    /// unnamed holder and is bounded by [`TOTAL_WAIT_GUARD`] only.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::acquire`], except that the per-holder bounds apply to a named
+    /// exclusive holder only.
+    #[must_use]
+    pub fn acquire_shared(name: &str, holder: &str) -> Self {
+        Self::acquire_with(name, holder, Mode::Shared, WaitPolicy::HOST, &mut |line| {
             eprintln!("{line}");
         })
     }
@@ -145,6 +220,7 @@ impl HostLock {
     fn acquire_with(
         name: &str,
         holder: &str,
+        mode: Mode,
         policy: WaitPolicy,
         report: &mut dyn FnMut(&str),
     ) -> Self {
@@ -160,18 +236,26 @@ impl HostLock {
             .custom_flags(libc_o_nofollow())
             .open(&path)
             .unwrap_or_else(|error| panic!("open the host lock {}: {error}", path.display()));
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        match flock(&file, mode.nonblocking()) {
             Ok(()) => {}
             Err(Errno::WOULDBLOCK | Errno::INTR) => {
-                wait_for_lock(&path, &mut file, policy, report);
+                wait_for_lock(&path, &mut file, mode, policy, report);
             }
             Err(error) => panic!("lock the host lock {}: {error}", path.display()),
         }
-        file.set_len(0)
-            .and_then(|()| file.seek(SeekFrom::Start(0)))
-            .and_then(|_| file.write_all(record.as_bytes()))
-            .unwrap_or_else(|error| panic!("record the holder of {}: {error}", path.display()));
-        Self { _file: file }
+        if mode == Mode::Exclusive {
+            file.set_len(0)
+                .and_then(|()| file.seek(SeekFrom::Start(0)))
+                .and_then(|_| file.write_all(record.as_bytes()))
+                .unwrap_or_else(|error| panic!("record the holder of {}: {error}", path.display()));
+        }
+        if mode == Mode::Exclusive {
+            EXCLUSIVE_HELD.fetch_add(1, Ordering::SeqCst);
+        }
+        Self {
+            file,
+            exclusive: mode == Mode::Exclusive,
+        }
     }
 }
 
@@ -181,14 +265,20 @@ impl HostLock {
 /// open file, so this process holds it once that call returns. A waiter that
 /// gives up leaves that call running; it releases the lock as soon as it gets
 /// it, since nothing else keeps the open file then.
-fn wait_for_lock(path: &Path, file: &mut File, policy: WaitPolicy, report: &mut dyn FnMut(&str)) {
+fn wait_for_lock(
+    path: &Path,
+    file: &mut File,
+    mode: Mode,
+    policy: WaitPolicy,
+    report: &mut dyn FnMut(&str),
+) {
     let blocking = file
         .try_clone()
         .unwrap_or_else(|error| panic!("open a second handle on {}: {error}", path.display()));
     let (locked_tx, locked_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let locked = loop {
-            match flock(&blocking, FlockOperation::LockExclusive) {
+            match flock(&blocking, mode.blocking()) {
                 Err(Errno::INTR) => {}
                 other => break other,
             }
@@ -222,8 +312,11 @@ fn wait_for_lock(path: &Path, file: &mut File, policy: WaitPolicy, report: &mut 
             path.display(),
             since.elapsed()
         ));
+        // Shared holders leave no record and change as they finish, so only
+        // the whole-wait bound applies to an unnamed holder.
+        let named = holder != UNNAMED_HOLDER;
         assert!(
-            since.elapsed() < policy.holder_stall,
+            !named || since.elapsed() < policy.holder_stall,
             "the host lock {} is still held after {:?} by one holder, which is hung: {holder}",
             path.display(),
             since.elapsed()
@@ -235,7 +328,7 @@ fn wait_for_lock(path: &Path, file: &mut File, policy: WaitPolicy, report: &mut 
             started.elapsed()
         );
         assert!(
-            holder_is_alive(&holder) || since.elapsed() < policy.orphaned_hold,
+            !named || holder_is_alive(&holder) || since.elapsed() < policy.orphaned_hold,
             "the host lock {} is still held {:?} after its recorded holder ended; \
              another process keeps its descriptor: {holder}",
             path.display(),
@@ -243,6 +336,9 @@ fn wait_for_lock(path: &Path, file: &mut File, policy: WaitPolicy, report: &mut 
         );
     }
 }
+
+/// What a waiter reports when the lock file names no holder.
+const UNNAMED_HOLDER: &str = "an unnamed holder";
 
 /// The record of this process as the lock's holder: its pid, the test
 /// `holder`, and the test executable, which names the worktree it was built in.
@@ -281,7 +377,7 @@ fn current_holder(file: &mut File) -> String {
         .and_then(|_| file.read_to_string(&mut holder))
     {
         Ok(_) if !holder.is_empty() => holder,
-        Ok(_) => "an unnamed holder".to_owned(),
+        Ok(_) => UNNAMED_HOLDER.to_owned(),
         Err(error) => format!("unknown ({error})"),
     }
 }
@@ -385,7 +481,7 @@ mod tests {
         let (report_tx, report_rx) = mpsc::channel();
         let name = name.to_owned();
         let waiter = std::thread::spawn(move || {
-            HostLock::acquire_with(&name, "waiter", policy, &mut |line| {
+            HostLock::acquire_with(&name, "waiter", Mode::Exclusive, policy, &mut |line| {
                 let _ = report_tx.send(line.to_owned());
             })
         });
@@ -414,6 +510,38 @@ mod tests {
                     .map(|text| (*text).to_owned())
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn shared_holders_coexist_and_an_exclusive_holder_waits_for_all_of_them() {
+        let lock = TestLock::new("shared");
+        let first = HostLock::acquire_shared(&lock.0, "consumer-1");
+        let second = HostLock::acquire_shared(&lock.0, "consumer-2");
+        let policy = WaitPolicy {
+            report_interval: TEST_REPORT_INTERVAL,
+            holder_stall: TEST_HOLDER_STALL,
+            orphaned_hold: HANG_GUARD,
+            total_wait: HANG_GUARD,
+        };
+        let (producer, reports) = spawn_waiter(&lock.0, policy);
+
+        // Two reports while both consumers hold: the producer is blocked, and
+        // the unnamed shared holders never trip the per-holder bounds.
+        next_report_naming(&reports, UNNAMED_HOLDER);
+        drop(first);
+        next_report_naming(&reports, UNNAMED_HOLDER);
+        assert!(!producer.is_finished(), "one consumer still holds the lock");
+        drop(second);
+
+        let exclusive = producer.join().expect("the producer gets the lock");
+        assert!(holds_exclusive(), "the producer's hold is counted");
+        // A consumer now waits for the producer and takes the lock after it.
+        let consumer = std::thread::spawn({
+            let name = lock.0.clone();
+            move || HostLock::acquire_shared(&name, "consumer-3")
+        });
+        drop(exclusive);
+        drop(consumer.join().expect("the consumer gets the lock"));
     }
 
     #[test]
