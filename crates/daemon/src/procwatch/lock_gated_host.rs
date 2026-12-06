@@ -125,9 +125,12 @@ mod tests {
     use crate::procwatch::production_host;
 
     /// How long a read that must wait is observed before it counts as waiting.
+    // The short window is the policy under test: a marker read that returned while the lock
+    // was held would break the guarantee, so the bound stays far below the hang guard.
+    // timing-allowed: #2710 the observation window is the guarantee under test
     const WAIT_OBSERVATION: Duration = Duration::from_millis(500);
     /// Upper bound for a call that must not wait or must end once the lock drops.
-    const PROMPT: Duration = Duration::from_secs(30);
+    const PROMPT: Duration = pohunek_test_support::wait::HANG_GUARD;
 
     /// Runs `read` on its own thread and reports its result on the channel.
     fn spawn_read<T: Send + 'static>(
