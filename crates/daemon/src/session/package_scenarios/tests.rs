@@ -65,8 +65,10 @@ async fn a_pohunek_package_id_cannot_install_by_explicit_digest() {
                 .packages()
                 .package_install(params)
                 .await
-                .expect_err("the official namespace is refused"),
-            PackageErrorKind::PackageIdReserved
+                .expect_err("the official namespace is refused")
+                .kind()
+                .code(),
+            "package_id_reserved"
         );
         assert!(!fixture.root(&package.digest).exists());
     }
@@ -107,7 +109,7 @@ async fn a_linked_directory_cannot_claim_a_pohunek_package_id() {
         .await
         .expect_err("the official namespace is refused");
 
-    assert_eq!(refused, PackageErrorKind::PackageIdReserved);
+    assert_eq!(refused.kind().code(), "package_id_reserved");
     assert_eq!(fixture.snapshot(), before);
 }
 

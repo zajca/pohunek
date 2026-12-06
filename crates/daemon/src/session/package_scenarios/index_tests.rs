@@ -561,8 +561,10 @@ async fn a_pohunek_package_id_installs_only_through_the_index() {
             .packages()
             .package_install(explicit(&path, &package, true, true))
             .await
-            .expect_err("local trust refuses the official namespace"),
-        PackageErrorKind::PackageIdReserved
+            .expect_err("local trust refuses the official namespace")
+            .kind()
+            .code(),
+        "package_id_reserved"
     );
     assert!(!fixture.root(&package.digest).exists());
 
