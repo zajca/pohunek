@@ -148,6 +148,77 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    aarch64. A failure there stops the release before `publish`, so it is safe,
    but expect it to be untested on the first aarch64 release night (#2557).
 
+   **Also confirm the tap CI of the bump.** The published release dispatches
+   `zajca/homebrew-pohunek`, whose `bump.yml` rewrites the formula, pushes to
+   `main` and now starts the tap CI for that commit itself — a `GITHUB_TOKEN`
+   push starts no workflow, so the tap dispatches `ci.yml` explicitly, once per
+   bump run and only when a formula changed. Do not look for the newest tap run,
+   and do not take the newest commit that touches `Formula/pohunek.rb` either: at
+   this point in the procedure the `notify-tap` → `bump` → `ci` chain is still
+   running, so the newest formula commit is the *previous* release's bump — and
+   that one has a dispatch run of its own, so "a run exists" proves nothing.
+   Wait for this release's bump and select it by the message it writes
+   (`Update pohunek to X.Y.Z`). An empty result means the tap has not bumped yet:
+   watch the `bump.yml` run instead of concluding anything — and do not run the
+   `ci.yml` lookup with an empty value, because `--commit ""` drops the filter
+   and lists the previous release's runs:
+
+   ```bash
+   gh run list --repo zajca/homebrew-pohunek --workflow=bump.yml --limit 3 \
+     --json databaseId,status,conclusion,createdAt
+   bump=$(gh api 'repos/zajca/homebrew-pohunek/commits?path=Formula/pohunek.rb&per_page=10' \
+     --jq '[.[] | select(.commit.message | startswith("Update pohunek to X.Y.Z"))][0].sha')
+   if [ -z "$bump" ]; then
+     echo "the tap has not bumped to X.Y.Z yet: watch its bump.yml run"
+   else
+     gh run list --repo zajca/homebrew-pohunek --workflow=ci.yml \
+       --event workflow_dispatch --limit 10 \
+       --json databaseId,status,conclusion,headSha,createdAt,url
+   fi
+   ```
+
+   Substitute the version being released for `X.Y.Z` in both places. Pick the run
+   whose `headSha` **is** `$bump` or a descendant of it — the tap dispatches with
+   `--ref main`, so the run carries tap `main`'s tip at dispatch time, which is
+   normally the bump commit but not always (a second formula bump or a hand-made
+   push in between moves it). Settle a candidate with:
+
+   ```bash
+   gh api "repos/zajca/homebrew-pohunek/compare/$bump...<headSha>" --jq .status
+   # identical or ahead: this run includes the bump. behind or diverged: it does not.
+   ```
+
+   Only when no dispatch run from this window includes the bump is the dispatch
+   itself the thing that did not happen: read the `bump` run's conclusion before
+   going further. Do not filter with `--commit "$bump"` — a run that includes the
+   bump as an ancestor does not match it exactly, and you would discard the run
+   that actually tested this release.
+
+   A red tap run blocks nothing in this repository, but it means brew users
+   install what the tap CI could not verify, so read the run's jobs **and the
+   steps that failed in them** rather than its overall conclusion:
+
+   ```bash
+   gh run view <id> --repo zajca/homebrew-pohunek --json jobs \
+     --jq '.jobs[] | "\(.conclusion)\t\(.name)\t\([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"'
+   ```
+
+   `formula (pohunek)` and `formula (pohunek-companion)` passing is the bar: those
+   are the formulae this release actually moves. A red surface leg
+   (`formula (pohunek-gui)`, `formula (pohunek-web)`) is the known protocol drift
+   only when the failed step is **Check that the installed core supports the
+   surface protocol** (the step that runs `scripts/check-compatible`); a surface
+   leg that failed at Audit, Install, Test or the attestation is a real defect,
+   and so is any red core leg. Those get fixed or hotfixed rather than noted.
+
+   `SURFACE_PROTOCOL` in the tap `ci.yml` records what the released surface
+   formulae speak, and `scripts/check-compatible` checks the installed core
+   against exactly that number. It is raised in the same change that bumps those
+   formulae to releases speaking the new protocol — raising it before such a
+   release would make the check pass for binaries that still speak the old one.
+   While it says 3 and the core speaks 5..5, the surface legs fail and that is
+   the truth about the tap, not a misconfiguration (#1922).
+
 8. **Release post (required).** pohunek.dev shows only the part of the release
    body between `<!-- pohunek-changelog:start -->` and
    `<!-- pohunek-changelog:end -->` (ecosystem changelog contract, #1588), so
