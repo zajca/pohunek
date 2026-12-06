@@ -205,6 +205,28 @@ No release of this repository needs a new anchor or channel for the verified
 tier: the anchor and the channel name the primary root, which endorses both
 tiers' keys, and the tier lives in the documents.
 
+### The verified tier
+
+The index repository signs a second tier with its own key and environment:
+`keys/verified.record.json` endorsed by the same primary, the environment
+`index-sign-verified` (branch `main` only, administrator bypass off) and its
+secret `INDEX_SIGNING_KEY_VERIFIED`:
+
+```sh
+gh secret set INDEX_SIGNING_KEY_VERIFIED --env index-sign-verified \
+  --repo pohunekd/pohunek-plugin-index < "$d/verified-index.key"
+shred -u "$d/verified-index.key"; rmdir "$d"
+```
+
+The `sign-verified` job of `sign.yml` is inert by construction and never fails
+a run over a missing half of the setup: it does nothing while
+`keys/verified.record.json` is not admitted or while the environment holds no
+secret, it refuses a seed whose derived public key differs from that record,
+and it signs the two verified documents into the same `index-<sequence>`
+release as the official pair. Until the verified scope lands (#1619), the
+verified tier signs the same `official/` entries as the official tier: it is a
+second signature by a second key, not a second package list.
+
 ## 3. Rotate or revoke after a leak or loss
 
 Revoke `K`, introduce its replacement `K'` and swap the secret in one step, so

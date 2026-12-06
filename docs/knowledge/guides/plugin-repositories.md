@@ -419,6 +419,15 @@ every checkbox links one doc line:
   verifier rules, and per-kind key scopes remain the next step if the residual
   risk is not acceptable (see the
   [plugin index](../concepts/runtime-catalog.md#plugin-index)).
+  The index repository's `sign.yml` already signs a second tier with a second
+  endorsed key: `build-verified`, `sign-verified` in the `index-sign-verified`
+  environment and `attach-verified` publish `verified-index-v1.json` and
+  `verified-index-v2.json` beside the official pair. The tier is inert while
+  `keys/verified.record.json` is not admitted or the environment holds no
+  `INDEX_SIGNING_KEY_VERIFIED`, and until the scope lands it signs the same
+  `official/` entries, so it is a second signature rather than a second
+  package list. The `verified/<package_id>/<version>.toml` tree, its admission
+  and the host-side resolution of the verified documents stay in #1619.
 - Key records are their own type: `IndexKeyRecord` (`plugin_index.rs:210`)
   under its own signature domain `pohunek-plugin-index-key-record-v1`
   (`plugin_index.rs:128`), never a catalog key record.
