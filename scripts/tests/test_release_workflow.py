@@ -123,9 +123,7 @@ PINNED = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
 LOCAL_ACTION = re.compile(r"^\./\.github/actions/[a-z-]+$")
 
 PERMISSIONS_LINE = re.compile(r"^\s*['\"]?permissions['\"]?\s*:", re.M)
-# The two OIDC scopes mint a token; a read grant (`attestations: read`) does
-# not, so the guard matches the write forms only.
-OIDC_SCOPE = re.compile(r"^\s*['\"]?(id-token|attestations)['\"]?\s*:\s*write\s*$", re.M)
+OIDC_SCOPE = re.compile(r"^\s*['\"]?(id-token|attestations)['\"]?\s*:", re.M)
 WRITE_BLOCK = re.compile(r"^    permissions:\n      contents: write$", re.M)
 READ_BLOCK = r"    permissions:\n      contents: read\n(?!      \S)"
 WRITE_BLOCK_FULL = r"    permissions:\n      contents: write\n(?!      \S)"
@@ -137,12 +135,8 @@ OIDC_BLOCK = (
 TIER_READ_BLOCK = (
     r"    permissions:\n      contents: read\n      actions: read\n(?!      \S)"
 )
-# The staging jobs read this run's artifacts and their attestations.
-STAGE_READ_BLOCK = (
-    r"    permissions:\n      actions: read\n      attestations: read\n(?!      \S)"
-)
 CANONICAL_PERMISSIONS = re.compile(
-    "^(?:" + "|".join((READ_BLOCK, WRITE_BLOCK_FULL, EMPTY_BLOCK, OIDC_BLOCK, TIER_READ_BLOCK, STAGE_READ_BLOCK)) + ")", re.M
+    "^(?:" + "|".join((READ_BLOCK, WRITE_BLOCK_FULL, EMPTY_BLOCK, OIDC_BLOCK, TIER_READ_BLOCK)) + ")", re.M
 )
 
 # A plain scalar value: its first character may not open a flow collection,
@@ -813,6 +807,41 @@ class SigningTests(ReleaseWorkflowFiles):
         step = assemble.split("      - name: Sign and assemble the bundle\n", 1)[1].split("\n      - name:", 1)[0]
         self.assertIn(f"          {SIGNING_SECRET}: ${{{{ secrets.{SIGNING_SECRET} }}}}\n", step)
         self.assertIn("scripts/release-workflow/assemble", step)
+
+    def test_no_job_requests_a_permission_its_caller_did_not_grant(self):
+        """A called workflow may only downgrade the caller's token.
+
+        GitHub rejects the whole workflow at startup when a job of a called
+        workflow asks for a scope the calling job does not grant, so the
+        caller's run dies with zero jobs and no message in the API. The proof
+        of #1618 asked for `actions: read` and cost a day of bisecting: keep the
+        rule mechanical.
+        """
+        callers = {
+            "release.yml": self.release_jobs["evidence"],
+            "ci.yml": jobs(self.ci)[CI_CALLER],
+        }
+        scope = re.compile(r"(?m)^      ([a-z-]+): (read|write)$")
+        for caller_file, caller in callers.items():
+            granted = set(scope.findall(caller.split("permissions:\n", 1)[1].split("    with:", 1)[0]))
+            granted_names = {name for name, _ in granted}
+            with self.subTest(caller=caller_file):
+                self.assertTrue(granted_names)
+                for name, block in self.evidence_jobs.items():
+                    requested = set(scope.findall(block))
+                    self.assertEqual(
+                        sorted({scope_name for scope_name, _ in requested} - granted_names),
+                        [],
+                        f"{name} requests a scope {caller_file} does not grant",
+                    )
+                    for scope_name, level in sorted(requested):
+                        if scope_name not in granted_names:
+                            continue
+                        caller_level = dict(granted)[scope_name]
+                        self.assertTrue(
+                            level == "read" or caller_level == "write",
+                            f"{name} escalates {scope_name} past {caller_file}",
+                        )
 
     def test_every_secret_and_input_the_workflow_reads_is_declared(self):
         """A `workflow_call` workflow may read only what it declares.

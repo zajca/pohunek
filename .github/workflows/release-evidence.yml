@@ -559,7 +559,12 @@ jobs:
   # repository. The plugin repositories cannot read this run's artifacts
   # without a reverse token, so the candidate must be public; core has attested
   # it and the plugin side checks the digest and the attestation again. A
-  # rehearsal stages `rc-rehearsal-*` and deletes it afterwards.
+  # rehearsal stages `rc-rehearsal-*` and deletes it afterwards. The tag carries
+  # the run id and the attempt, so two runs never stage the same release and the
+  # job needs no `concurrency` group. The job token stays `contents: read`, the
+  # scope the caller grants: a called workflow may not request a scope its caller
+  # did not grant (GitHub then rejects the whole workflow at startup), and the
+  # artifacts, the attestations and the kit write all travel over the App token.
   stage:
     name: Stage the candidate kit bundles
     needs: [plugin-lock, attest, attest-kit]
@@ -567,11 +572,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: plugin-kit-publish
-    concurrency:
-      group: plugin-kit-stage
     permissions:
-      actions: read
-      attestations: read
+      contents: read
     outputs:
       tag: ${{ steps.select.outputs.tag }}
       kit_sha256_linux: ${{ steps.bundles.outputs.kit_sha256_linux }}
@@ -694,7 +696,6 @@ jobs:
     environment: plugin-release-prove
     permissions:
       contents: read
-      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
