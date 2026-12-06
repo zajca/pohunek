@@ -15,6 +15,7 @@ their own fixture root.
 """
 
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -221,6 +222,31 @@ def main():
             "tmpdir_mode": Path(os.environ["TMPDIR"]).stat().st_mode & 0o777
                 if argv[1] == "run" and os.environ.get("TMPDIR") else None,
         }) + "\\n")
+    if "--archive-file" in argv and os.environ.get("PARTITIONS_FAIL_EXTRACT"):
+        raise SystemExit("fake nextest: the archive failed to extract")
+    if "--extract-to" in argv:
+        # An extraction leaves the metadata files a later call reads; they
+        # carry the archive's bytes, so two archives never extract alike.
+        archive = Path(argv[argv.index("--archive-file") + 1]).read_bytes().decode("latin-1")
+        target = Path(argv[argv.index("--extract-to") + 1]) / "target"
+        store = target / "nextest"
+        store.mkdir(parents=True, exist_ok=True)
+        (target / "debug" / "deps").mkdir(parents=True, exist_ok=True)
+        for name in ("pohunek-sessiond", "pohunek-test-reaper", "deps/test-binary"):
+            (target / "debug" / name).write_text("binary " + name + " of " + archive)
+        (store / "cargo-metadata.json").write_text(json.dumps({"archive": archive}))
+        (store / "binaries-metadata.json").write_text(json.dumps({
+            "archive": archive,
+            "rust-build-meta": {
+                "target-directory": "/built/elsewhere/target",
+                "base-output-directories": ["debug"],
+                "non-test-binaries": {"pkg": [{"name": "pohunek-sessiond", "path": "debug/pohunek-sessiond"}]},
+            },
+            "rust-binaries": {"test-binary": {"binary-path": "debug/deps/test-binary"}},
+        }))
+    for option in ("--binaries-metadata", "--cargo-metadata"):
+        if option in argv and not Path(argv[argv.index(option) + 1]).is_file():
+            raise SystemExit("fake nextest: no extracted metadata at " + argv[argv.index(option) + 1])
     if argv[1] != "list":
         if os.environ.get("PARTITIONS_LOCKED_TREE"):
             locked = Path(os.environ["TMPDIR"]) / "locked" / "inside"
@@ -655,6 +681,151 @@ class ArchiveActionTests(ScriptScenario):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nextest archive not found", result.stderr)
         self.assertEqual(self.nextest_calls(), [])
+
+
+class SharedExtractionTests(ScriptScenario):
+    """Separate invocations on one checkout extract one archive once.
+
+    CI proves the partition (`check --parts`) and then runs the heavy part in
+    another process; the second reuses the first's extraction only while a
+    provenance record proves it came from that very archive.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.archive = self.root / "built-elsewhere.tar.zst"
+        self.archive.write_bytes(b"cargo nextest archive built at another path")
+        self.set_inventory(nextest_inventory())
+        self.provenance = self.root / "target" / "nextest" / "extraction-provenance.json"
+
+    def check_parts(self, extra_env=None):
+        return self.run_script(
+            "check", "--archive-file", str(self.archive), "--parts", "3",
+            extra_env=extra_env)
+
+    def run_heavy(self, extra_env=None):
+        return self.run_script(
+            "run", "heavy", "--archive-file", str(self.archive), "--part", "1/3",
+            extra_env=extra_env)
+
+    def extractions(self):
+        return [call for call in self.nextest_calls() if "--extract-to" in call["argv"]]
+
+    def test_check_then_run_extracts_once_and_the_run_uses_the_extracted_metadata(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        result = self.run_heavy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reusing the extraction of this archive", result.stderr)
+        self.assertEqual(len(self.extractions()), 1)
+        run = self.nextest_calls()[-1]["argv"]
+        self.assertEqual(run[1], "run")
+        self.assertNotIn("--archive-file", run)
+        store = self.root / "target" / "nextest"
+        self.assertEqual(
+            run[run.index("--binaries-metadata") + 1], str(store / "binaries-metadata.json"))
+        self.assertEqual(run[run.index("--partition") + 1], "hash:1/3")
+
+    def test_a_different_archive_is_extracted_again(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        self.archive.write_bytes(b"another archive at the same path")
+        self.assertEqual(self.check_parts().returncode, 0)
+        self.assertEqual(len(self.extractions()), 2)
+        record = json.loads(self.provenance.read_text())
+        self.assertEqual(record["archive_sha256"], hashlib.sha256(self.archive.read_bytes()).hexdigest())
+
+    def test_changed_extracted_metadata_is_extracted_again(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        (self.root / "target" / "nextest" / "binaries-metadata.json").write_text("{}")
+        self.assertEqual(self.run_heavy().returncode, 0)
+        self.assertEqual(len(self.extractions()), 2)
+
+    def test_a_missing_or_unreadable_record_is_extracted_again(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        def altered(**changes):
+            # A complete record with one field changed: only that field can refuse it.
+            def write():
+                self.provenance.write_text(json.dumps({**json.loads(self.provenance.read_text()), **changes}))
+            return write
+
+        for name, damage in (
+            ("not json", lambda: self.provenance.write_text("not json")),
+            ("missing keys", lambda: self.provenance.write_text(json.dumps({"version": 1}))),
+            ("another root", altered(root=str(self.root / "elsewhere"))),
+            ("another version", altered(version=0)),
+            ("no binaries", altered(binaries={})),
+            ("another archive digest", altered(archive_sha256="0" * 64)),
+            ("removed", lambda: self.provenance.unlink()),
+        ):
+            with self.subTest(damage=name):
+                if name != "removed" and not self.provenance.exists():
+                    self.assertEqual(self.check_parts().returncode, 0)
+                damage()
+                before = len(self.extractions())
+                self.assertEqual(self.check_parts().returncode, 0)
+                self.assertEqual(len(self.extractions()), before + 1)
+
+    def test_a_rewritten_extracted_binary_is_extracted_again(self):
+        # A cargo build between two invocations rewrites the binaries the
+        # extraction wrote: a test binary, a non-test one, and an include file
+        # that only the output directory listing names.
+        debug = self.root / "target" / "debug"
+        for name in ("deps/test-binary", "pohunek-sessiond", "pohunek-test-reaper"):
+            with self.subTest(binary=name):
+                self.assertEqual(self.check_parts().returncode, 0)
+                before = len(self.extractions())
+                (debug / name).write_text("rebuilt by cargo")
+                self.assertEqual(self.check_parts().returncode, 0)
+                self.assertEqual(len(self.extractions()), before + 1)
+                self.assertNotEqual((debug / name).read_text(), "rebuilt by cargo")
+
+    def test_a_same_size_rewrite_that_restores_the_mtime_is_extracted_again(self):
+        # The ctime moves on any write and cannot be set back from user space.
+        binary = self.root / "target" / "debug" / "deps" / "test-binary"
+        self.assertEqual(self.check_parts().returncode, 0)
+        original = binary.read_bytes()
+        status = binary.stat()
+        binary.write_bytes(b"x" * len(original))
+        os.utime(binary, ns=(status.st_atime_ns, status.st_mtime_ns))
+        self.assertEqual(binary.stat().st_size, status.st_size)
+        self.assertEqual(binary.stat().st_mtime_ns, status.st_mtime_ns)
+        self.assertEqual(self.check_parts().returncode, 0)
+        self.assertEqual(len(self.extractions()), 2)
+
+    def test_a_removed_extracted_binary_is_extracted_again(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        (self.root / "target" / "debug" / "pohunek-test-reaper").unlink()
+        self.assertEqual(self.check_parts().returncode, 0)
+        self.assertEqual(len(self.extractions()), 2)
+
+    def test_an_untouched_extraction_is_reused_across_many_invocations(self):
+        for _ in range(3):
+            self.assertEqual(self.check_parts().returncode, 0)
+        self.assertEqual(len(self.extractions()), 1)
+
+    def test_a_failed_extraction_leaves_nothing_to_reuse(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        self.archive.write_bytes(b"a corrupt archive")
+        self.assertNotEqual(self.check_parts({"PARTITIONS_FAIL_EXTRACT": "1"}).returncode, 0)
+        self.assertFalse(self.provenance.exists())
+        self.assertEqual(self.run_heavy().returncode, 0)
+        self.assertEqual(len(self.extractions()), 3)
+
+    def test_a_failed_proof_runs_no_test_and_the_extraction_stays_valid(self):
+        result = self.check_parts({"PARTITIONS_DROP_PART_TEST": "source_map::drift"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(all(call["argv"][1] == "list" for call in self.nextest_calls()))
+        self.assertEqual(self.run_heavy().returncode, 0)
+        self.assertEqual(len(self.extractions()), 1)
+
+    def test_a_leaked_worker_after_a_reused_extraction_fails_and_is_reaped(self):
+        self.assertEqual(self.check_parts().returncode, 0)
+        pid_file = self.root / "worker.pid"
+        result = self.run_heavy({"PARTITIONS_SPAWN_WORKER_PID_FILE": str(pid_file)})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        pids = json.loads(pid_file.read_text())
+        self.assertIn(f"leaked pohunek-sessiond worker: pid {pids['worker']}", result.stderr)
+        wait_for(lambda: gone_or_zombie(pids["worker"]))
+        self.assertEqual(len(self.extractions()), 1)
 
 
 class PartActionTests(ScriptScenario):
