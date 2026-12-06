@@ -28,6 +28,7 @@ use pohunek_daemon::agent::{
 };
 use pohunek_daemon::detect::{DetectionConfig, Detector, DetectorConfig};
 use pohunek_daemon::procwatch::{ProcessFact, StartIdentity};
+use pohunek_test_support::catalog::test_key;
 use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::workspace_root;
 use protocol::{AgentActivity, BindingProvenance, StateSource};
@@ -37,6 +38,8 @@ use serde_json::Value;
 mod capture;
 #[path = "support/model_stub.rs"]
 mod model_stub;
+#[path = "support/pi_catalog.rs"]
+mod pi_catalog;
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
 
@@ -1815,17 +1818,26 @@ struct Fixture {
     digest: PackageDigest,
     archive: PathBuf,
     sessions_dir: PathBuf,
+    key: ed25519_dalek::SigningKey,
 }
 
 impl Fixture {
     async fn start() -> Self {
-        Self::over(Harness::start().await)
+        let key = test_key();
+        Self::over(
+            Harness::start_with_trust(pi_catalog::trust(&key)).await,
+            key,
+        )
     }
 
     /// [`Self::start`] over a durable daemon, so a restart on the same root
     /// keeps the session records and adopts the workers still running.
     async fn start_durable() -> Self {
-        Self::over(Harness::start_durable().await)
+        let key = test_key();
+        Self::over(
+            Harness::start_durable_with_trust(pi_catalog::trust(&key)).await,
+            key,
+        )
     }
 
     /// Restarts the daemon on the same root. The installed package, the Pi
@@ -1838,6 +1850,7 @@ impl Fixture {
             digest,
             archive,
             sessions_dir,
+            key,
         } = self;
         Self {
             harness: harness.restart().await,
@@ -1845,12 +1858,13 @@ impl Fixture {
             digest,
             archive,
             sessions_dir,
+            key,
         }
     }
 
     /// A fixture over `harness`: a loopback model stub, the Pi configuration
     /// that points at it, and the package archive written to the root.
-    fn over(harness: Harness) -> Self {
+    fn over(harness: Harness, key: ed25519_dalek::SigningKey) -> Self {
         let stub = ModelStub::start();
         let agent_dir = harness.env.home().join(".pi/agent");
         fs::create_dir_all(&agent_dir).expect("create the Pi agent directory");
@@ -1903,28 +1917,14 @@ impl Fixture {
             stub,
             digest,
             archive,
+            key,
         }
     }
 
-    /// Installs the package with explicit-digest trust, as an owner would.
+    /// Installs the package through a signed catalog, the way a host with the
+    /// release's catalog trust anchor installs the official package.
     async fn install(&self) {
-        let (code, installed) = self
-            .harness
-            .json(&[
-                "plugin",
-                "install",
-                path_str(&self.archive),
-                "--sha256",
-                self.digest.as_str(),
-                "--yes",
-            ])
-            .await;
-        assert_eq!(code, 0, "{installed}");
-        assert_eq!(installed["ok"]["status"], "installed", "{installed}");
-        assert_eq!(
-            installed["ok"]["package"]["origin"], "explicit_digest",
-            "a local install is never official: {installed}"
-        );
+        pi_catalog::install(&self.harness, &self.archive, &self.digest, &self.key).await;
     }
 
     /// Writes the profile the sessions launch through: it pins the installed

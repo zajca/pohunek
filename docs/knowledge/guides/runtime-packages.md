@@ -1044,7 +1044,10 @@ repeating the command; the CLI never retries an install on its own.
   the `pohunek.` namespace with `package_id_reserved`, a package without a
   runtime (a context or commands package) included: that namespace installs
   only from the signed release catalog or the signed official plugin index. The
-  check runs before anything is written, so a dry run is refused too. A local
+  check runs before anything is written, so a dry run is refused too. The
+  release's own archive (`runtime/packages/<runtime>.tar.zst`) installs with
+  `--catalog runtime/runtime-catalog.json`; naming that same archive with
+  `--sha256` is local trust and is refused. A local
   install additionally refuses reserved runtime ids (`package_runtime_not_claimable`).
   The kit's isolated `smoke` and `prove` roots use their own throwaway anchor,
   read only from beside the daemon executable, so plugin CI tests a
