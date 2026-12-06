@@ -21,13 +21,24 @@
 #             archive and check its digest, and write one evidence file.
 #
 # The evidence file is the release's record of the proof: one object per locked
-# plugin with the run URL and the verified digests. Any non-pass fails the run,
-# so a core release never publishes with an unproven locked plugin.
+# plugin with the run URL and the verified digests, and a `status` that says
+# whether anything was proved at all. Any non-pass fails the run, so a core
+# release never publishes with an unproven locked plugin.
 #
 # Interface:
+#   prove-plugins check --lock FILE [--api-url URL]
 #   prove-plugins run --lock FILE --core-version X.Y.Z --core-commit SHA \
 #     --kit-tag TAG --kit-sha-linux HEX --kit-sha-macos HEX \
 #     --run-id ID --run-attempt N --out-dir DIR [--api-url URL]
+#
+# `check` reads the plugin side of the protocol before anything is dispatched:
+# it asks every locked repository for `.github/workflows/release-proof.yml` at
+# the locked tag. Exit 0 means every locked tag carries it; exit 3 means at
+# least one does not, and each missing one is printed with the reason (a plugin
+# tag is immutable, so the caller arrives only with a new plugin release that
+# pins a core tag carrying `.github/workflows/plugin-proof.yml`). A caller in
+# release mode fails on exit 3; a rehearsal that gets it records the protocol as
+# inert and says so by name instead of dispatching a run that would 404.
 #
 # GH_TOKEN must hold the token of the `pohunek-release-prover` App installation
 # (actions: write, the locked repositories only). The script never prints it.
@@ -45,7 +56,7 @@ fail() {
 }
 
 usage() {
-  sed -n '3,40p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,52p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 proof_poll_seconds="${PROOF_POLL_SECONDS:-60}"
@@ -100,7 +111,7 @@ run() {
   local entries
   entries="$(jq -c '.entries[]' "$lock")" || fail "the lock file $lock is not the official plugin snapshot"
   local evidence="$out_dir/plugin-proof-evidence.json"
-  printf '{"schema_version":1,"plugins":[]}' > "$evidence"
+  printf '{"schema_version":1,"status":"proved","plugins":[]}' > "$evidence"
 
   # The stage tag the plugin repositories download the kit from is the
   # correlation prefix of every dispatch: one candidate kit, one release.
@@ -308,8 +319,62 @@ prove() {
   collect "$id"
 }
 
+# Whether the locked tag of `$1` carries the plugin-side proof workflow.
+#
+# Sets `workflow_status` to `present` or `missing`; a read that fails for any
+# other reason is a named failure, never a silent "missing".
+workflow_at_tag() {
+  local repo="$1" tag="$2" response code
+  response="$(gh api --include \
+    "$api_url/repos/$repo/contents/.github/workflows/release-proof.yml?ref=$tag" \
+    2>&1)" || true
+  code="$(printf '%s\n' "$response" | sed -n '1s|^HTTP/[0-9.]* \([0-9][0-9][0-9]\).*|\1|p')"
+  case "$code" in
+    2[0-9][0-9]) workflow_status=present ;;
+    404) workflow_status=missing ;;
+    *) fail "the plugin side of $repo at $tag could not be read (HTTP ${code:-none}): $response" ;;
+  esac
+}
+
+# The plugin side of the protocol, before anything is dispatched. Prints one
+# line per locked repository whose tag carries no `release-proof.yml`.
+check() {
+  local lock="" api_url="https://api.github.com"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --lock) need_value "$1" "$#"; lock="$2"; shift 2 ;;
+      --api-url) need_value "$1" "$#"; api_url="$2"; shift 2 ;;
+      *) fail "unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$lock" ] || fail "check needs --lock"
+  [ -f "$lock" ] || fail "the lock file $lock does not exist"
+
+  local pairs line repo tag missing=0 total=0
+  pairs="$(jq -r '.entries[] | "\(.repo) \(.tag)"' "$lock" | sort -u)"
+  [ -n "$pairs" ] || fail "the official plugin lock lists no plugin"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    total=$((total + 1))
+    repo="${line% *}"
+    tag="${line##* }"
+    workflow_at_tag "$repo" "$tag"
+    [ "$workflow_status" = present ] && continue
+    missing=$((missing + 1))
+    printf '%s at %s has no release-proof.yml: the plugin side of the protocol has not landed at that tag, and a plugin tag is immutable, so its caller arrives only with a new plugin release that pins a core tag carrying .github/workflows/plugin-proof.yml\n' \
+      "$repo" "$tag"
+  done <<< "$pairs"
+  if [ "$missing" -gt 0 ]; then
+    printf 'prove-plugins: %s of %s locked tags carry no release-proof.yml\n' "$missing" "$total" >&2
+    return 3
+  fi
+  printf 'prove-plugins: all %s locked tags carry release-proof.yml\n' "$total"
+  return 0
+}
+
 case "${1:-}" in
   run) shift; run "$@" ;;
+  check) shift; check "$@" ;;
   -h | --help | "") usage ;;
   *) fail "unknown command: $1" ;;
 esac

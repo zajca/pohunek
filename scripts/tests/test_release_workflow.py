@@ -1084,9 +1084,12 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertIn('no result from Rows on', verdict)
         self.assertIn('elif $result.status == "pass" then empty', verdict)
         self.assertIn("    permissions: {}\n", verdict)
-        # Both checks run whatever the download did; neither replaces the other.
-        self.assertEqual(verdict.count("        if: ${{ !cancelled() }}\n"), 2)
+        # All checks run whatever the download did; none replaces another. Two
+        # of them read the row results and the mode, the other two name what the
+        # plugin proof record actually says (#1618).
+        self.assertEqual(verdict.count("        if: ${{ !cancelled() }}\n"), 4)
         self.assertLess(verdict.index("Name every row that did not pass"), verdict.index("Require the jobs of the mode"))
+        self.assertLess(verdict.index("Require the jobs of the mode"), verdict.index("Name the plugin proof status"))
 
     def test_the_release_never_consults_a_baseline_or_a_selection(self):
         # The tag builds, tests and attests every official package from its

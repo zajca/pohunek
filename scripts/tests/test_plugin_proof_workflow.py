@@ -26,6 +26,8 @@ import tempfile
 import unittest
 import zipfile
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "release-evidence.yml"
 SCRIPT = ROOT / "scripts" / "release-workflow" / "prove-plugins"
@@ -104,6 +106,12 @@ if args[0] == "api":
         save()
         print("{}")
         sys.exit(0)
+    if "/contents/" in url:
+        answer = take("contents", {"status": 404})
+        print("HTTP/2.0 {} {}".format(answer["status"], answer.get("reason", "")))
+        print()
+        print(json.dumps(answer.get("body", {"message": "Not Found"})))
+        sys.exit(0 if answer["status"] == 200 else 1)
     if "/actions/runs/" in url and url.endswith("/artifacts"):
         print(json.dumps(plan.get("artifacts", {"artifacts": []})))
         sys.exit(0)
@@ -228,6 +236,109 @@ class WorkflowTests(unittest.TestCase):
             verdict,
         )
 
+    def test_the_proof_is_inert_by_name_until_the_plugin_side_lands(self):
+        # No locked plugin tag carries `release-proof.yml`, and a plugin tag is
+        # immutable, so the protocol must say so instead of dispatching a run
+        # that 404s. A release stops; a rehearsal records the protocol as inert.
+        prove = self.job("prove")
+        self.assertIn("prove-plugins check", prove)
+        self.assertIn("packaging/official-plugins.lock.json", prove)
+        self.assertIn('inert=true', prove)
+        self.assertIn("steps.plugin_side.outputs.inert != 'true'", prove)
+        self.assertIn("steps.plugin_side.outputs.inert == 'true'", prove)
+        self.assertIn('status: "inert"', prove)
+        self.assertIn("a release never publishes with an unproven locked plugin", prove)
+        # The mint must not run when nothing is dispatched, and the App check
+        # belongs to the same branch.
+        self.assertIn(
+            "- name: Mint the release prover token\n        id: app\n        if: ${{ steps.plugin_side.outputs.inert != 'true' }}",
+            prove,
+        )
+
+    def test_the_verdict_names_the_proof_record_and_never_assumes_one(self):
+        verdict = self.job("verdict")
+        self.assertIn("plugin-proof-evidence", verdict)
+        self.assertIn("name: Name the plugin proof status", verdict)
+        self.assertIn("no plugin proof record in this mode", verdict)
+        self.assertIn("nothing was dispatched and no plugin is claimed as proved", verdict)
+        self.assertIn("a release never publishes with an unproven locked plugin", verdict)
+        self.assertIn("unknown proof record status", verdict)
+
+
+class PluginProofWorkflowTests(unittest.TestCase):
+    """The reusable plugin-side workflow this repository ships (#1618 step 3)."""
+
+    TEXT = (ROOT / ".github" / "workflows" / "plugin-proof.yml").read_text()
+    DOCUMENT = yaml.safe_load(TEXT)
+
+    def test_it_is_a_reusable_workflow_with_the_dispatched_inputs(self):
+        # `on: workflow_call` with exactly the inputs the dispatch sends, so the
+        # plugin repository's caller can pass them straight through.
+        self.assertEqual(list(self.DOCUMENT[True]), ["workflow_call"])
+        inputs = self.DOCUMENT[True]["workflow_call"]["inputs"]
+        self.assertEqual(
+            sorted(inputs),
+            [
+                "core_commit",
+                "core_version",
+                "correlation_id",
+                "kit_sha256_linux",
+                "kit_sha256_macos",
+                "kit_tag",
+                "package_sha256",
+            ],
+        )
+        for name, spec in inputs.items():
+            with self.subTest(input=name):
+                self.assertTrue(spec["required"], name)
+
+    def test_it_proves_both_locked_platforms_on_their_own_runners(self):
+        job = self.DOCUMENT["jobs"]["prove"]
+        platforms = {entry["platform"]: entry["runner"] for entry in job["strategy"]["matrix"]["include"]}
+        self.assertEqual(
+            platforms,
+            {"x86_64-unknown-linux-gnu": "ubuntu-24.04", "aarch64-apple-darwin": "macos-15"},
+        )
+        self.assertFalse(job["strategy"]["fail-fast"])
+
+    def test_it_checks_the_kit_by_digest_and_by_attestation(self):
+        prove = self.DOCUMENT["jobs"]["prove"]
+        steps = "\n".join(step.get("run", "") for step in prove["steps"])
+        self.assertIn("gh release download", steps)
+        self.assertIn('--repo "$KIT_REPO"', steps)
+        self.assertIn("gh attestation verify", steps)
+        self.assertIn("$CORE_REPO/.github/workflows/release-evidence.yml", steps)
+        self.assertIn("--deny-self-hosted-runners", steps)
+        self.assertIn("the kit bundle of $KIT_HOST has digest", steps)
+        self.assertIn("the release asset has digest", steps)
+
+    def test_the_merged_evidence_carries_what_core_verifies(self):
+        job = self.DOCUMENT["jobs"]["evidence"]
+        merge = next(step for step in job["steps"] if step.get("name") == "Merge the evidence")
+        for key in (
+            "correlation_id",
+            "core_version",
+            "core_commit",
+            "kit_tag",
+            "kit_sha256_linux",
+            "kit_sha256_macos",
+            "package_sha256",
+            "platforms",
+        ):
+            with self.subTest(key=key):
+                self.assertIn(key, merge["run"])
+        upload = next(step for step in job["steps"] if step.get("name") == "Upload the release proof")
+        self.assertEqual(upload["with"]["name"], "release-proof-${{ inputs.correlation_id }}")
+        attest = next(step for step in job["steps"] if step.get("name") == "Attest the evidence")
+        self.assertIn("attest-build-provenance", attest["uses"])
+
+    def test_the_evidence_signer_is_this_repositorys_own_workflow(self):
+        # Core verifies with `--signer-workflow <repo>/.github/workflows/release-proof.yml`
+        # and `--source-ref refs/tags/<tag>`, so the merged evidence must be
+        # attested by the plugin repository's caller, which this file documents.
+        self.assertIn("release-proof.yml", self.TEXT)
+        self.assertIn("uses: zajca/pohunek/.github/workflows/plugin-proof.yml@vX.Y.Z", self.TEXT)
+
 
 class ProofTests(unittest.TestCase):
     """The dispatch, wait and collect protocol against a stand-in `gh`."""
@@ -334,6 +445,52 @@ class ProofTests(unittest.TestCase):
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def run_check(self, directory, bin_dir):
+        return subprocess.run(
+            [
+                str(SCRIPT),
+                "check",
+                "--lock",
+                str(directory / "lock.json"),
+            ],
+            capture_output=True,
+            text=True,
+            env={
+                "PATH": "{}:{}".format(bin_dir, os.environ["PATH"]),
+                "HOME": os.environ.get("HOME", "/"),
+                "FAKE_GH_PLAN": str(directory / "plan.json"),
+                "FAKE_GH_LOG": str(directory / "gh.log"),
+                "FAKE_GH_STATE": str(directory / "state.json"),
+                "GH_TOKEN": "test-token",
+            },
+            check=False,
+        )
+
+    def test_check_names_every_locked_tag_that_carries_no_proof_workflow(self):
+        directory, bin_dir = self.fixture(contents=[{"status": 404}])
+        result = self.run_check(directory, bin_dir)
+        # 3 is the inert code: the protocol has nothing to dispatch, and the
+        # caller decides between a named release failure and a loud rehearsal.
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(
+            "pohunekd/plugin-muse-code at v0.2.0 has no release-proof.yml",
+            result.stdout,
+        )
+        self.assertIn("1 of 1 locked tags", result.stderr)
+
+    def test_check_passes_when_the_locked_tag_carries_the_workflow(self):
+        directory, bin_dir = self.fixture(contents=[{"status": 200, "body": {}}])
+        result = self.run_check(directory, bin_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("all 1 locked tags carry release-proof.yml", result.stdout)
+
+    def test_a_failed_plugin_side_read_is_a_named_failure_not_a_missing_one(self):
+        directory, bin_dir = self.fixture(contents=[{"status": 500}])
+        result = self.run_check(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not be read (HTTP 500)", result.stderr)
+        self.assertNotIn("has no release-proof.yml", result.stdout)
 
     def test_a_locked_plugin_is_dispatched_proved_and_recorded(self):
         directory, bin_dir = self.fixture()

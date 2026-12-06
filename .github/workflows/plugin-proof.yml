@@ -1,0 +1,282 @@
+name: Plugin release proof
+
+# The plugin-side half of the release proof (issue #1618, protocol step 3).
+#
+# The reusable workflow lives here, in core, and a plugin repository pins it by
+# core tag from its own small caller at `.github/workflows/release-proof.yml`:
+#
+#   on:
+#     workflow_dispatch:
+#       inputs: {core_version, core_commit, kit_tag, kit_sha256_linux,
+#                kit_sha256_macos, package_sha256, correlation_id}
+#   jobs:
+#     proof:
+#       uses: zajca/pohunek/.github/workflows/plugin-proof.yml@vX.Y.Z
+#       with:
+#         core_version: ${{ inputs.core_version }}
+#         ... (the other inputs)
+#
+# The caller cannot be added to a release that already exists: a plugin tag is
+# immutable, so a locked tag gains the caller only through a new plugin release
+# whose caller pins a core tag that carries this file. Until such a release is
+# admitted, `prove` in release-evidence.yml names the missing caller per
+# repository and treats the protocol as inert rather than dispatching a run
+# that would 404.
+#
+# What one proof does on each locked platform: download the candidate kit
+# bundle of that host from the staged kit prerelease, check its digest and its
+# attestation by core's evidence workflow, download this repository's own
+# release asset and check the locked digest, then run
+# `pohunek-plugin-kit prove` over the archive with the entry the index admitted
+# (`packaging/entry.json`). The runtime program of the package never runs.
+#
+# The evidence signer is this repository's own workflow at the locked tag, so
+# core verifies the merged `evidence.json` against
+# `<repo>/.github/workflows/release-proof.yml` and the tag ref, and re-checks
+# every digest itself.
+
+on:
+  workflow_call:
+    inputs:
+      core_version:
+        description: Core version X.Y.Z whose kit proves the plugin
+        type: string
+        required: true
+      core_commit:
+        description: Full sha of the core commit under test
+        type: string
+        required: true
+      kit_tag:
+        description: Staged kit prerelease tag the bundles come from
+        type: string
+        required: true
+      kit_sha256_linux:
+        description: Expected sha256 of the Linux kit bundle
+        type: string
+        required: true
+      kit_sha256_macos:
+        description: Expected sha256 of the macOS kit bundle
+        type: string
+        required: true
+      package_sha256:
+        description: Expected `sha256:<hex>` of this repository's release asset
+        type: string
+        required: true
+      correlation_id:
+        description: "`<core run id>-<attempt>-<package id>`, named in the artifact and the evidence"
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  KIT_REPO: pohunekd/pohunek-plugin-kit
+  CORE_REPO: zajca/pohunek
+
+jobs:
+  prove:
+    name: Prove ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      # Reading this repository's release asset and the kit attestation only.
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            kit_host: x86_64-unknown-linux-gnu
+            kit_digest_input: kit_sha256_linux
+          - platform: aarch64-apple-darwin
+            runner: macos-15
+            kit_host: aarch64-apple-darwin
+            kit_digest_input: kit_sha256_macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Download the kit bundle of this host
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_TAG: ${{ inputs.kit_tag }}
+          KIT_HOST: ${{ matrix.kit_host }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kit"
+          # The staged tag names the candidate, the asset names the version:
+          # `rc-v<version>-<run>-<attempt>` bundles `<version>`.
+          version="$(printf '%s' "$KIT_TAG" | sed -E 's/^rc-(v[0-9]+\.[0-9]+\.[0-9]+)-.*/\1/' | sed 's/^v//')"
+          test -n "$version" || { echo "::error::cannot read the kit version from $KIT_TAG"; exit 1; }
+          asset="pohunek-plugin-kit-$version-$KIT_HOST.tar.zst"
+          gh release download "$KIT_TAG" --repo "$KIT_REPO" --pattern "$asset" --dir "$RUNNER_TEMP/kit"
+          test -f "$RUNNER_TEMP/kit/$asset" || { echo "::error::the staged kit has no $asset"; exit 1; }
+          ( cd "$RUNNER_TEMP/kit" && tar --zstd -xf "$asset" )
+
+      - name: Check the kit digest and its attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_TAG: ${{ inputs.kit_tag }}
+          KIT_HOST: ${{ matrix.kit_host }}
+          KIT_SHA256_LINUX: ${{ inputs.kit_sha256_linux }}
+          KIT_SHA256_MACOS: ${{ inputs.kit_sha256_macos }}
+        run: |
+          set -euo pipefail
+          case "$KIT_HOST" in
+            x86_64-unknown-linux-gnu) expected="$KIT_SHA256_LINUX" ;;
+            aarch64-apple-darwin) expected="$KIT_SHA256_MACOS" ;;
+            *) echo "::error::no kit digest for $KIT_HOST"; exit 1 ;;
+          esac
+          case "$expected" in
+            ????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::the kit digest input for $KIT_HOST is not a sha256 hex: $expected"; exit 1 ;;
+          esac
+          bundle="$(find "$RUNNER_TEMP/kit" -maxdepth 1 -type f -name 'pohunek-plugin-kit-*.tar.zst' | head -1)"
+          test -n "$bundle" || { echo "::error::the kit bundle did not unpack"; exit 1; }
+          if command -v sha256sum >/dev/null 2>&1; then
+            got="$(sha256sum "$bundle" | cut -d' ' -f1)"
+          else
+            got="$(shasum -a 256 "$bundle" | cut -d' ' -f1)"
+          fi
+          test "$got" = "$expected" ||
+            { echo "::error::the kit bundle of $KIT_HOST has digest $got, not the dispatched $expected"; exit 1; }
+          gh attestation verify "$bundle" --repo "$CORE_REPO" \
+            --signer-workflow "$CORE_REPO/.github/workflows/release-evidence.yml" \
+            --deny-self-hosted-runners
+
+      - name: Download this repository's release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/package"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.tar.zst' --dir "$RUNNER_TEMP/package"
+          count="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | wc -l)"
+          test "$count" = 1 || { echo "::error::the release at $GITHUB_REF_NAME must carry exactly one archive, found $count"; exit 1; }
+
+      - name: Check the package digest
+        shell: bash
+        env:
+          PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
+          if command -v sha256sum >/dev/null 2>&1; then
+            got="$(sha256sum "$archive" | cut -d' ' -f1)"
+          else
+            got="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          fi
+          test "sha256:$got" = "$PACKAGE_SHA256" ||
+            { echo "::error::the release asset has digest sha256:$got, not the locked $PACKAGE_SHA256"; exit 1; }
+
+      - name: Prove the archive on this platform
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CORE_VERSION: ${{ inputs.core_version }}
+        run: |
+          set -euo pipefail
+          kit="$(find "$RUNNER_TEMP/kit" -maxdepth 2 -type f -name 'pohunek-plugin-kit' | head -1)"
+          test -n "$kit" || { echo "::error::the kit bundle carries no pohunek-plugin-kit binary"; exit 1; }
+          archive="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
+          # The release tree holds nothing but the core binaries the proof needs:
+          # the kit extracts them from the code under test, not from an install.
+          mkdir -p "$RUNNER_TEMP/release"
+          "$kit" prove --archive "$archive" --entry packaging/entry.json \
+            --release-dir "$RUNNER_TEMP/release" \
+            --evidence "$RUNNER_TEMP/evidence-$PLATFORM.json" --json >&2
+
+      - name: Upload the platform evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-evidence-${{ matrix.platform }}
+          path: ${{ runner.temp }}/evidence-${{ matrix.platform }}.json
+          if-no-files-found: error
+
+  evidence:
+    name: Merge and attest the evidence
+    needs: prove
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Download the platform evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: platform-evidence-*
+          path: ${{ runner.temp }}/platforms
+
+      - name: Merge the evidence
+        shell: bash
+        env:
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          CORE_VERSION: ${{ inputs.core_version }}
+          CORE_COMMIT: ${{ inputs.core_commit }}
+          KIT_TAG: ${{ inputs.kit_tag }}
+          KIT_SHA256_LINUX: ${{ inputs.kit_sha256_linux }}
+          KIT_SHA256_MACOS: ${{ inputs.kit_sha256_macos }}
+          PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/platforms/*/*.json)
+          test "${#files[@]}" -gt 0 || { echo "::error::no platform evidence to merge"; exit 1; }
+          platforms='{}'
+          for file in "${files[@]}"; do
+            platform="$(jq -r '.platform' "$file")"
+            result="$(jq -r '.result' "$file")"
+            test -n "$platform" && test "$platform" != null ||
+              { echo "::error::$file names no platform"; exit 1; }
+            test -n "$result" && test "$result" != null ||
+              { echo "::error::$file names no result"; exit 1; }
+            case "$platform" in
+              x86_64-unknown-linux-gnu | aarch64-apple-darwin) ;;
+              *) echo "::error::$file proved an unexpected platform: $platform"; exit 1 ;;
+            esac
+            case "$result" in
+              pass) ;;
+              *) echo "::error::the proof of $platform ended $result: $(jq -c '.failed_step' "$file")"; exit 1 ;;
+            esac
+            platforms="$(jq -c --arg platform "$platform" --argjson doc "$(cat "$file")" \
+              '. + {($platform): {status: "pass", evidence: $doc}}' <<<"$platforms")"
+          done
+          jq -n \
+            --arg correlation_id "$CORRELATION_ID" \
+            --arg core_version "$CORE_VERSION" \
+            --arg core_commit "$CORE_COMMIT" \
+            --arg kit_tag "$KIT_TAG" \
+            --arg kit_linux "$KIT_SHA256_LINUX" \
+            --arg kit_macos "$KIT_SHA256_MACOS" \
+            --arg package_sha256 "$PACKAGE_SHA256" \
+            --argjson platforms "$platforms" \
+            '{schema_version: 1, correlation_id: $correlation_id,
+              core_version: $core_version, core_commit: $core_commit,
+              kit_tag: $kit_tag,
+              kit_sha256_linux: "sha256:" + $kit_linux,
+              kit_sha256_macos: "sha256:" + $kit_macos,
+              package_sha256: $package_sha256, platforms: $platforms}' \
+            > "$RUNNER_TEMP/evidence.json"
+          jq -e . "$RUNNER_TEMP/evidence.json" >/dev/null
+
+      - name: Attest the evidence
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: ${{ runner.temp }}/evidence.json
+
+      - name: Upload the release proof
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-proof-${{ inputs.correlation_id }}
+          path: ${{ runner.temp }}/evidence.json
+          if-no-files-found: error

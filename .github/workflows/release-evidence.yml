@@ -707,9 +707,59 @@ jobs:
           test -n "$repositories" || { echo "::error::the official plugin lock lists no repository"; exit 1; }
           echo "repositories=$repositories" >> "$GITHUB_OUTPUT"
 
-      # The prover App is owner setup in this job's environment, so the names are
-      # checked here and not in `plugin-lock`, which cannot see them.
+      # The plugin side of the protocol, before a single dispatch: every locked
+      # repository must carry `.github/workflows/release-proof.yml` at its locked
+      # tag. None does today, and a plugin tag is immutable, so the caller can
+      # only arrive with a new plugin release whose caller pins a core tag that
+      # carries `.github/workflows/plugin-proof.yml`. A release fails here with
+      # one named line per plugin (it never publishes an unproven locked
+      # plugin); a rehearsal records the protocol as inert and says the same
+      # lines as warnings, because a nightly that stays red forever would stop
+      # the kit publication anyway and silence would hide why.
+      - name: Check the plugin side of the protocol
+        id: plugin_side
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/plugin-side.txt"
+          set +e
+          scripts/release-workflow/prove-plugins check \
+            --lock packaging/official-plugins.lock.json > "$out" 2>&1
+          rc=$?
+          set -e
+          case "$rc" in
+            0)
+              cat "$out"
+              echo "inert=false" >> "$GITHUB_OUTPUT"
+              ;;
+            3)
+              cat "$out"
+              if [ "$MODE" = release ]; then
+                while IFS= read -r line; do
+                  echo "::error title=plugin side::$line"
+                done < "$out"
+                echo "::error::a release never publishes with an unproven locked plugin, so it stops here; the lines above name every locked plugin whose tag carries no release-proof.yml"
+                exit 1
+              fi
+              while IFS= read -r line; do
+                echo "::warning title=plugin side::$line"
+              done < "$out"
+              echo "::warning::the plugin proof is inert in this rehearsal: nothing was dispatched and nothing is claimed as proved; the nightly turns into a real proof on the first run after a plugin release pins a core tag that carries .github/workflows/plugin-proof.yml"
+              cp "$out" "$RUNNER_TEMP/plugin-side-inert.txt"
+              echo "inert=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              cat "$out"
+              echo "::error::the plugin side of the protocol could not be read (exit $rc)"
+              exit 1
+              ;;
+          esac
+
       - name: Require the release prover App
+        if: ${{ steps.plugin_side.outputs.inert != 'true' }}
         shell: bash
         env:
           PROVER_APP: ${{ vars.RELEASE_PROVER_APP_ID }}
@@ -726,6 +776,7 @@ jobs:
 
       - name: Mint the release prover token
         id: app
+        if: ${{ steps.plugin_side.outputs.inert != 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_PROVER_APP_ID }}
@@ -735,6 +786,7 @@ jobs:
           permission-actions: write
 
       - name: Dispatch, wait for and collect every proof
+        if: ${{ steps.plugin_side.outputs.inert != 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
@@ -757,6 +809,19 @@ jobs:
             --run-id "$RUN_ID" \
             --run-attempt "$RUN_ATTEMPT" \
             --out-dir "$RUNNER_TEMP/proof"
+
+      - name: Record the inert protocol
+        if: ${{ steps.plugin_side.outputs.inert == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proof"
+          reasons="$RUNNER_TEMP/plugin-side-inert.txt"
+          jq -Rn '[inputs] | {schema_version: 1, status: "inert", plugins: [], unproven: .}' \
+            < "$reasons" > "$RUNNER_TEMP/proof/plugin-proof-evidence.json"
+          jq -e '.status == "inert" and (.unproven | length > 0)' \
+            "$RUNNER_TEMP/proof/plugin-proof-evidence.json" >/dev/null || {
+            echo "::error::the inert evidence names no unproven plugin"; exit 1; }
 
       - name: Upload the proof evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1258,3 +1323,51 @@ jobs:
               and all($want.skipped[]; . as $n | $needs[$n].result == "skipped")
               and (if $mode == "rehearsal" then $scenarios == "success" else true end)
           ' >/dev/null || { echo "::error::the evidence jobs of mode $MODE did not all succeed (external archive-scenario result: ${SCENARIOS:-<none>})"; exit 1; }
+
+      # The proof record says what actually happened. A rehearsal whose plugin
+      # side has not landed carries `status: inert` and names every plugin it did
+      # not prove, so no run can inherit the word "proved" from a job that only
+      # skipped the work; a release that reaches here with anything but a proved
+      # record fails instead of publishing.
+      - name: Download the plugin proof evidence
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: plugin-proof-evidence
+          path: ${{ runner.temp }}/plugin-proof
+
+      - name: Name the plugin proof status
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          NIGHTLY: ${{ inputs.nightly }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/plugin-proof/plugin-proof-evidence.json"
+          if [ ! -f "$file" ]; then
+            echo "::notice title=plugin proof::no plugin proof record in this mode: a main-tier or pull-request rehearsal does not run the protocol"
+            exit 0
+          fi
+          status="$(jq -r '.status // "unknown"' "$file")"
+          count="$(jq -r '(.plugins // []) | length' "$file")"
+          case "$status" in
+            proved)
+              echo "::notice title=plugin proof::proved $count locked plugin(s)"
+              ;;
+            inert)
+              while IFS= read -r line; do
+                echo "::warning title=plugin proof (inert)::$line"
+              done <<< "$(jq -r '.unproven[]?' "$file")"
+              if [ "$MODE" = release ]; then
+                echo "::error title=plugin proof::a release never publishes with an unproven locked plugin"
+                exit 1
+              fi
+              echo "::warning title=plugin proof::inert: nothing was dispatched and no plugin is claimed as proved"
+              ;;
+            *)
+              echo "::error title=plugin proof::unknown proof record status: $status"
+              exit 1
+              ;;
+          esac
