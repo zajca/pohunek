@@ -235,6 +235,24 @@ class WorkflowTests(unittest.TestCase):
         rehearsal = self.job("assemble-rehearsal")
         self.assertIn("needs: [rows, plugin-lock, prove]", rehearsal)
 
+    def test_a_rehearsal_that_skips_the_protocol_still_assembles(self):
+        # A job-level `if:` is never evaluated when a job it needs was skipped,
+        # so a rehearsal whose `plugin-lock`/`prove` jobs do not run (a
+        # main-tier or pull-request rehearsal) would skip the assembly the
+        # verdict requires. `!cancelled()` breaks that cascade; the nightly
+        # still needs a successful proof.
+        rehearsal = self.job("assemble-rehearsal")
+        self.assertIn("if: ${{ !cancelled() &&", rehearsal)
+        self.assertIn(
+            "inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success')",
+            rehearsal,
+        )
+        # Every job that depends on a job it needs only conditionally must
+        # guard against the skip cascade the same way.
+        for name in ("stage", "prove", "smoke"):
+            with self.subTest(job=name):
+                self.assertIn("!cancelled()", self.job(name))
+
     def test_public_reads_of_a_plugin_repository_use_the_runs_own_token(self):
         # The prover App holds Actions only, so the two contents reads run under
         # the run's own token and the App token stays for dispatch, poll and
@@ -286,6 +304,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("nothing was dispatched and no plugin is claimed as proved", verdict)
         self.assertIn("a release never publishes with an unproven locked plugin", verdict)
         self.assertIn("unknown proof record status", verdict)
+        # A mode that runs the protocol must never pass with a missing record:
+        # the absence is a notice only where the protocol does not run.
+        self.assertIn(
+            "if [ \"$MODE\" = release ] || [ \"$NIGHTLY\" = true ]; then", verdict
+        )
+        self.assertIn("this mode runs the proof protocol but its record is missing", verdict)
+        # And the download is attempted only where the record can exist, so a
+        # pull-request rehearsal shows no failed download.
+        self.assertNotIn("continue-on-error: true\n        uses: actions/download-artifact", verdict)
+        self.assertIn(
+            "if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}",
+            verdict,
+        )
 
 
 class PluginProofWorkflowTests(unittest.TestCase):

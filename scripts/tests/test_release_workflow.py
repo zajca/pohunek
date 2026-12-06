@@ -939,7 +939,7 @@ class SigningTests(ReleaseWorkflowFiles):
         block = self.evidence_jobs["assemble-rehearsal"]
         self.assertNotIn("secrets.", block)
         self.assertNotIn("environment:", block)
-        self.assertIn("    if: ${{ inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}\n", block)
+        self.assertIn("    if: ${{ !cancelled() && inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}\n", block)
         self.assertNotIn("id-token", block)
         script = (SCRIPTS / "assemble").read_text()
         self.assertIn("a rehearsal must not see the release signing key", script)
@@ -1086,8 +1086,13 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertIn("    permissions: {}\n", verdict)
         # All checks run whatever the download did; none replaces another. Two
         # of them read the row results and the mode, the other two name what the
-        # plugin proof record actually says (#1618).
-        self.assertEqual(verdict.count("        if: ${{ !cancelled() }}\n"), 4)
+        # plugin proof record actually says (#1618). The proof record download
+        # runs only in a mode that has one.
+        self.assertEqual(verdict.count("        if: ${{ !cancelled() }}\n"), 3)
+        self.assertIn(
+            "        if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}\n",
+            verdict,
+        )
         self.assertLess(verdict.index("Name every row that did not pass"), verdict.index("Require the jobs of the mode"))
         self.assertLess(verdict.index("Require the jobs of the mode"), verdict.index("Name the plugin proof status"))
 

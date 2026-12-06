@@ -1015,7 +1015,11 @@ jobs:
   # (nothing is attested in a rehearsal), and the bundle is never published.
   assemble-rehearsal:
     name: Assemble the rehearsal bundle
-    if: ${{ inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}
+    # `!cancelled()` keeps a rehearsal that does not run the protocol intact: a
+    # job-level `if:` is not evaluated when a needed job was skipped, so
+    # without it the skipped `plugin-lock`/`prove` of a main-tier or
+    # pull-request rehearsal would skip the assembly the verdict requires.
+    if: ${{ !cancelled() && inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}
     needs: [rows, plugin-lock, prove]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1367,8 +1371,7 @@ jobs:
       # skipped the work; a release that reaches here with anything but a proved
       # record fails instead of publishing.
       - name: Download the plugin proof evidence
-        if: ${{ !cancelled() }}
-        continue-on-error: true
+        if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plugin-proof-evidence
@@ -1384,6 +1387,13 @@ jobs:
           set -euo pipefail
           file="$RUNNER_TEMP/plugin-proof/plugin-proof-evidence.json"
           if [ ! -f "$file" ]; then
+            # Only a mode that does not run the protocol may be missing this
+            # file: a release or a nightly that ran `prove` but produced no
+            # record fails here instead of passing with nothing named.
+            if [ "$MODE" = release ] || [ "$NIGHTLY" = true ]; then
+              echo "::error title=plugin proof::this mode runs the proof protocol but its record is missing; the job that stores it failed before writing it"
+              exit 1
+            fi
             echo "::notice title=plugin proof::no plugin proof record in this mode: a main-tier or pull-request rehearsal does not run the protocol"
             exit 0
           fi
