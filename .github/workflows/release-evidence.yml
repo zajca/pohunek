@@ -777,6 +777,7 @@ jobs:
       - name: Mint the release prover token
         id: app
         if: ${{ steps.plugin_side.outputs.inert != 'true' }}
+        continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_PROVER_APP_ID }}
@@ -785,11 +786,34 @@ jobs:
           repositories: ${{ steps.repos.outputs.repositories }}
           permission-actions: write
 
+      # The token request fails for the whole set when the App is installed on
+      # some locked repository but not all of them, and the action reports the
+      # request, not the repository. Name them, so the operator does not have to
+      # guess which installation is missing before the dispatch can even ask.
+      - name: Name the locked repositories the token could not reach
+        if: ${{ steps.plugin_side.outputs.inert != 'true' && steps.app.outcome != 'success' }}
+        shell: bash
+        env:
+          REPOS: ${{ steps.repos.outputs.repositories }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REPOS:-}" ]; then
+            echo "::error::the official plugin lock lists no repository, so no proof token was requested"
+            exit 1
+          fi
+          IFS=, read -ra list <<< "$REPOS"
+          for repo in "${list[@]}"; do
+            echo "::error title=prover App::$repo: the pohunek-release-prover App must be installed here with Actions write; the token request for the whole set failed, so this is one of the locked repositories it could not cover"
+          done
+          echo "::error::no proof token: this failure names every locked repository; install the App on the missing one (owner setup, #1610) and the dispatch names it again if the App is still uninstalled"
+          exit 1
+
       - name: Dispatch, wait for and collect every proof
         if: ${{ steps.plugin_side.outputs.inert != 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          READ_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ inputs.commit }}
           KIT_TAG: ${{ needs.stage.outputs.tag }}

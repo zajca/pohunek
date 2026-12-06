@@ -46,6 +46,8 @@ import json, os, pathlib, sys
 plan = json.load(open(os.environ["FAKE_GH_PLAN"]))
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
+with open(os.environ["FAKE_GH_LOG"] + ".tokens", "a") as tokens:
+    tokens.write(json.dumps([sys.argv[1], os.environ.get("GH_TOKEN")]) + "\n")
 state_path = pathlib.Path(os.environ["FAKE_GH_STATE"])
 state = json.loads(state_path.read_text()) if state_path.exists() else {}
 
@@ -228,6 +230,22 @@ class WorkflowTests(unittest.TestCase):
         rehearsal = self.job("assemble-rehearsal")
         self.assertIn("needs: [rows, plugin-lock, prove]", rehearsal)
 
+    def test_public_reads_of_a_plugin_repository_use_the_runs_own_token(self):
+        # The prover App holds Actions only, so the two contents reads run under
+        # the run's own token and the App token stays for dispatch, poll and
+        # cancel (finding 15).
+        prove = self.job("prove")
+        self.assertIn("READ_TOKEN: ${{ github.token }}", prove)
+        self.assertIn("steps.app.outcome != 'success'", prove)
+        self.assertIn(
+            "the pohunek-release-prover App must be installed here with Actions write",
+            prove,
+        )
+        script = (ROOT / "scripts" / "release-workflow" / "prove-plugins").read_text()
+        self.assertIn('GH_TOKEN="$(read_token)"', script)
+        self.assertIn("with_read_token gh release download", script)
+        self.assertIn("with_read_token gh attestation verify", script)
+
     def test_the_verdict_requires_the_protocol_of_each_mode(self):
         verdict = self.job("verdict")
         self.assertIn('"plugin-lock","stage","prove","cleanup-stage"', verdict)
@@ -397,6 +415,120 @@ class ProofTests(unittest.TestCase):
         gh.write_text(FAKE_GH)
         gh.chmod(0o755)
         return directory, bin_dir
+
+    def two_plugins(self, directory, plan_overrides):
+        # A second locked plugin, so the parallel dispatch and the cancel-on-first
+        # -failure policy are observable: the fixture lock has one entry.
+        lock = json.loads((directory / "lock.json").read_text())
+        second = dict(lock["entries"][0])
+        second.update(
+            {
+                "repo": "pohunekd/plugin-two",
+                "repo_id": 1002,
+                "tag": "v0.3.0",
+                "package_id": "pohunek.runtime.two",
+                "runtime_id": "two",
+                "version": "0.3.0",
+            }
+        )
+        lock["entries"].append(second)
+        (directory / "lock.json").write_text(json.dumps(lock))
+        plan = json.loads((directory / "plan.json").read_text())
+        plan.update(plan_overrides)
+        (directory / "plan.json").write_text(json.dumps(plan))
+        return directory, directory / "bin"
+
+    def tokens(self, directory):
+        path = directory / "gh.log.tokens"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_every_plugin_is_dispatched_before_any_of_them_is_waited_for(self):
+        directory, bin_dir = self.fixture()
+        directory, bin_dir = self.two_plugins(
+            directory,
+            {
+                "dispatch": [
+                    {"status": 200, "body": {"workflow_run_id": 4242}},
+                    {"status": 403, "body": {"message": "Forbidden"}},
+                ]
+            },
+        )
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "the pohunek-release-prover App is not installed on pohunekd/plugin-two",
+            result.stderr,
+        )
+        calls = self.logs(directory)
+        dispatches = [index for index, entry in enumerate(calls) if "/dispatches" in " ".join(entry)]
+        waits = [
+            index
+            for index, entry in enumerate(calls)
+            if "/actions/runs/" in " ".join(entry) and "dispatches" not in " ".join(entry)
+        ]
+        # Both dispatches happen before the first poll: the remote proofs overlap
+        # instead of queuing behind one plugin's 120 minutes.
+        self.assertEqual(len(dispatches), 2)
+        self.assertEqual(waits, [])
+
+    def test_the_first_failed_proof_cancels_the_runs_still_going(self):
+        directory, bin_dir = self.fixture()
+        directory, bin_dir = self.two_plugins(
+            directory,
+            {
+                "dispatch": [
+                    {"status": 200, "body": {"workflow_run_id": 4242}},
+                    {"status": 200, "body": {"workflow_run_id": 4343}},
+                ],
+                "runs": [{"status": "completed", "conclusion": "failure"}],
+            },
+        )
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("concluded failure", result.stderr)
+        cancelled = [" ".join(entry) for entry in self.logs(directory) if "/cancel" in " ".join(entry)]
+        # The run that is still going must not keep burning a remote runner.
+        self.assertTrue(
+            any("repos/pohunekd/plugin-two/actions/runs/4343/cancel" in entry for entry in cancelled),
+            cancelled,
+        )
+
+    def test_a_secondary_rate_limit_403_is_retried(self):
+        directory, bin_dir = self.fixture(
+            dispatch=[
+                {"status": 403, "body": {"message": "You have exceeded a secondary rate limit"}},
+                {"status": 200, "body": {"workflow_run_id": 4242}},
+            ]
+        )
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dispatches = [entry for entry in self.logs(directory) if "/dispatches" in " ".join(entry)]
+        self.assertEqual(len(dispatches), 2)
+        self.assertIn("secondary rate limit", result.stderr)
+
+    def test_three_attempts_are_named_as_attempts(self):
+        directory, bin_dir = self.fixture(
+            dispatch=[
+                {"status": 503, "body": {"message": "unavailable"}},
+                {"status": 503, "body": {"message": "unavailable"}},
+                {"status": 503, "body": {"message": "unavailable"}},
+            ]
+        )
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("after 3 attempts (the first try and 2 retries)", result.stderr)
+
+    def test_public_reads_use_the_runs_own_token_not_the_app_token(self):
+        directory, bin_dir = self.fixture(dispatch=[{"status": 200, "body": {"workflow_run_id": 4242}}])
+        result = self.run_proof(directory, bin_dir, READ_TOKEN="read-token")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tokens = self.tokens(directory)
+        self.assertIn(["api", "test-token"], tokens)
+        for command in ("attestation", "release"):
+            with self.subTest(command=command):
+                self.assertIn([command, "read-token"], tokens)
 
     def run_proof(self, directory, bin_dir, **env):
         base = {
