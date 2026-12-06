@@ -294,6 +294,7 @@ impl Installation {
     /// The daemon's job definition, as `pohunek service install` renders it.
     pub(crate) fn daemon_definition(&self) -> JobDefinition {
         let deadlines = self.config.deadlines();
+        pohunek_test_support::spawned_daemon::held_host_lock_job_environment(&self.environment);
         JobDefinition::new(JobSpec {
             executable: self.config.daemon_executable(),
             arguments: vec![
@@ -397,7 +398,8 @@ impl Installation {
         environment: &[(&str, String)],
     ) -> tokio::process::Child {
         let log = std::fs::File::create(self.root.join("daemon.log")).expect("daemon log");
-        let child = tokio::process::Command::new(self.config.daemon_executable())
+        let mut command = tokio::process::Command::new(self.config.daemon_executable());
+        command
             .arg("--service-config")
             .arg(&self.config_path)
             .env_clear()
@@ -408,9 +410,9 @@ impl Installation {
             .stdin(std::process::Stdio::null())
             .stdout(log.try_clone().expect("daemon log handle"))
             .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn the daemon");
+            .kill_on_drop(true);
+        pohunek_test_support::spawned_daemon::daemon_under_held_host_lock_tokio(&mut command);
+        let child = command.spawn().expect("spawn the daemon");
         eventually("daemon socket", || async {
             let mut client = Client::connect_local(&self.paths.socket).await.ok()?;
             client

@@ -2950,11 +2950,7 @@ impl SessionRegistry {
         config: SessionRegistryConfig,
         supervisor: Arc<dyn WorkerLauncher>,
     ) -> Result<Self, ProtocolError> {
-        Self::new_production_with_inspector(
-            config,
-            supervisor,
-            Arc::new(crate::procwatch::HostInspector::new()),
-        )
+        Self::new_production_with_inspector(config, supervisor, crate::procwatch::production_host())
     }
 
     /// [`Self::new_production`] with an injected process inspector.
