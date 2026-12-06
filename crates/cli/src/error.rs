@@ -52,6 +52,18 @@ pub(crate) enum CliError {
     #[error("daemon error: {0}")]
     Protocol(#[from] ProtocolError),
 
+    /// A command that runs on this machine received a remote `--host`.
+    #[error(
+        "{command} runs on the machine whose daemon it reaches; --host {host:?} is not \
+         supported"
+    )]
+    LocalOnlyCommand {
+        /// The command that is local by definition.
+        command: &'static str,
+        /// The rejected effective host.
+        host: String,
+    },
+
     /// The SDK client layer returned a typed client error.
     #[error(transparent)]
     Client(#[from] SdkClientError),
@@ -793,6 +805,15 @@ impl CliError {
                 error.code(),
                 error.to_string(),
                 Some(error.hint().to_owned()),
+            ),
+            CliError::LocalOnlyCommand { command, host } => ProtocolError::new(
+                ErrorClass::Configuration,
+                "local_only_command",
+                format!(
+                    "{command} runs on the machine whose daemon it reaches; --host {host:?} is \
+                     not supported"
+                ),
+                Some(format!("run `{command}` without --host on that machine")),
             ),
             CliError::Spawn(msg) => ProtocolError::new(
                 ErrorClass::Daemon,

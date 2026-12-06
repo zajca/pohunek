@@ -14,28 +14,47 @@ pub(crate) use pohunek_client::RawStream;
 ///
 /// A remote host is pinned to the peer identity its name selected when the
 /// operation started; `label` keeps the name the user typed for errors and
-/// output.
+/// output. An explicit SSH host is pinned to its configured route instead: the
+/// same `ssh <destination> pohunek bridge` process is spawned for every
+/// connection of the operation.
 #[derive(Debug, Clone)]
 pub(crate) struct PinnedHost {
-    resolved: pohunek_client::ResolvedHost,
+    route: PinnedRoute,
     label: String,
+}
+
+/// What one operation pinned its host to.
+#[derive(Debug, Clone)]
+enum PinnedRoute {
+    /// The local daemon, or an overlay peer of the configured provider.
+    Overlay(pohunek_client::ResolvedHost),
+    /// An owner-configured SSH host.
+    Ssh(pohunek_client::SshHost),
 }
 
 impl PinnedHost {
     /// Resolve `host` once. This machine's own names and `local` need no lookup.
+    ///
+    /// A host the owner configured as SSH is pinned to that route and never
+    /// consulted on an overlay, even when the overlay would report the name as
+    /// this machine's own; every other name resolves as before.
     pub(crate) async fn resolve(host: &str) -> Result<Self, CliError> {
-        let resolved = if crate::target::is_local_host(host) {
-            pohunek_client::ResolvedHost::Local
+        let route = if crate::target::is_local_host(host) {
+            PinnedRoute::Overlay(pohunek_client::ResolvedHost::Local)
+        } else if let Some(ssh) = crate::hosts::ssh_route(host)? {
+            PinnedRoute::Ssh(ssh)
         } else {
             let timeout = pohunek_client::ClientOptions::default().connect_timeout;
             let config_dir = crate::paths::Paths::config_dir_only()?;
             let registry = crate::overlays::registry_at(&config_dir)?;
-            pohunek_client::resolve_host_target_in(host, timeout, &registry)
-                .await
-                .map_err(map_connect_error)?
+            PinnedRoute::Overlay(
+                pohunek_client::resolve_host_target_in(host, timeout, &registry)
+                    .await
+                    .map_err(map_connect_error)?,
+            )
         };
         Ok(Self {
-            resolved,
+            route,
             label: host.to_owned(),
         })
     }
@@ -47,7 +66,13 @@ impl PinnedHost {
     pub(crate) async fn resolve_read(host: &str, paths: &Paths) -> Result<Self, CliError> {
         if crate::target::is_local_host(host) {
             return Ok(Self {
-                resolved: pohunek_client::ResolvedHost::Local,
+                route: PinnedRoute::Overlay(pohunek_client::ResolvedHost::Local),
+                label: host.to_owned(),
+            });
+        }
+        if let Some(ssh) = crate::hosts::ssh_route(host)? {
+            return Ok(Self {
+                route: PinnedRoute::Ssh(ssh),
                 label: host.to_owned(),
             });
         }
@@ -55,7 +80,7 @@ impl PinnedHost {
         let resolved =
             resolve_within_connect_budget(host, budget, paths.overlay_registry()?).await?;
         Ok(Self {
-            resolved,
+            route: PinnedRoute::Overlay(resolved),
             label: host.to_owned(),
         })
     }
@@ -64,7 +89,7 @@ impl PinnedHost {
     #[cfg(test)]
     pub(crate) fn local() -> Self {
         Self {
-            resolved: pohunek_client::ResolvedHost::Local,
+            route: PinnedRoute::Overlay(pohunek_client::ResolvedHost::Local),
             label: crate::target::LOCAL_HOST.to_owned(),
         }
     }
@@ -98,6 +123,12 @@ impl Client {
         if crate::target::is_local_host(host) {
             return Self::connect_with_options(host, paths, options_for(paths)).await;
         }
+        if let Some(ssh) = crate::hosts::ssh_route(host)? {
+            let inner = pohunek_client::Client::connect_ssh(&ssh, paths.read_options()?)
+                .await
+                .map_err(map_connect_error)?;
+            return Ok(Self { inner });
+        }
         let options = paths.read_options()?;
         let registry = paths.overlay_registry()?;
         let resolved =
@@ -118,19 +149,29 @@ impl Client {
     /// A local route never consults `overlays.toml`: an invalid file cannot
     /// break a local command, and the connection keeps the client defaults.
     pub(crate) async fn connect_pinned(host: &PinnedHost, paths: &Paths) -> Result<Self, CliError> {
-        if matches!(host.resolved, pohunek_client::ResolvedHost::Local) {
-            return Self::connect_local(paths).await;
+        match &host.route {
+            PinnedRoute::Overlay(pohunek_client::ResolvedHost::Local) => {
+                Self::connect_local(paths).await
+            }
+            PinnedRoute::Ssh(ssh) => {
+                let inner = pohunek_client::Client::connect_ssh(ssh, options_for(paths))
+                    .await
+                    .map_err(map_connect_error)?;
+                Ok(Self { inner })
+            }
+            PinnedRoute::Overlay(resolved) => {
+                let registry = paths.overlay_registry()?;
+                let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
+                    resolved,
+                    &paths.socket,
+                    registry,
+                    options_for(paths),
+                )
+                .await
+                .map_err(map_connect_error)?;
+                Ok(Self { inner })
+            }
         }
-        let registry = paths.overlay_registry()?;
-        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
-            &host.resolved,
-            &paths.socket,
-            registry,
-            options_for(paths),
-        )
-        .await
-        .map_err(map_connect_error)?;
-        Ok(Self { inner })
     }
 
     /// Connect to a pinned host for a single-shot read-only call.
@@ -141,19 +182,29 @@ impl Client {
         host: &PinnedHost,
         paths: &Paths,
     ) -> Result<Self, CliError> {
-        if matches!(host.resolved, pohunek_client::ResolvedHost::Local) {
-            return Self::connect_local(paths).await;
+        match &host.route {
+            PinnedRoute::Overlay(pohunek_client::ResolvedHost::Local) => {
+                Self::connect_local(paths).await
+            }
+            PinnedRoute::Ssh(ssh) => {
+                let inner = pohunek_client::Client::connect_ssh(ssh, paths.read_options()?)
+                    .await
+                    .map_err(map_connect_error)?;
+                Ok(Self { inner })
+            }
+            PinnedRoute::Overlay(resolved) => {
+                let registry = paths.overlay_registry()?;
+                let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
+                    resolved,
+                    &paths.socket,
+                    registry,
+                    paths.read_options()?,
+                )
+                .await
+                .map_err(map_connect_error)?;
+                Ok(Self { inner })
+            }
         }
-        let registry = paths.overlay_registry()?;
-        let inner = pohunek_client::Client::connect_resolved_with_registry_and_options(
-            &host.resolved,
-            &paths.socket,
-            registry,
-            paths.read_options()?,
-        )
-        .await
-        .map_err(map_connect_error)?;
-        Ok(Self { inner })
     }
 
     /// The local daemon with the client defaults, never reading `overlays.toml`.
@@ -186,6 +237,14 @@ impl Client {
         } else {
             host
         };
+        // An explicit SSH host never touches an overlay: the configured route is
+        // the whole transport, and a broken or absent overlay cannot break it.
+        if let Some(ssh) = crate::hosts::ssh_route(host)? {
+            let inner = pohunek_client::Client::connect_ssh(&ssh, options)
+                .await
+                .map_err(map_connect_error)?;
+            return Ok(Self { inner });
+        }
         // A local connection never consults an overlay, so a broken
         // `overlays.toml` keeps local commands working.
         let inner = if pohunek_client::is_local_host(host) {
@@ -352,7 +411,7 @@ async fn resolve_within_connect_budget(
     }
 }
 
-fn map_connect_error(err: pohunek_client::ClientError) -> CliError {
+pub(crate) fn map_connect_error(err: pohunek_client::ClientError) -> CliError {
     match err {
         pohunek_client::ClientError::DaemonUnreachable { socket, source } => {
             CliError::DaemonUnreachable { socket, source }

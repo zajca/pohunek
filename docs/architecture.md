@@ -2475,6 +2475,7 @@ Configuration under the user config directory:
 ~/.config/pohunek/
   config.toml
   overlays.toml            # optional overlay provider and remote port (0600)
+  hosts.toml               # optional explicit host transports: overlay or ssh (0600)
 ```
 
 Runtime state under the user data directory:

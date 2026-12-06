@@ -61,6 +61,20 @@ positioning; [architecture.md](architecture.md) is the authoritative design.
   NetBird is the default provider and Tailscale a supported opt-in provider
   (see the [Tailscale guide](knowledge/guides/tailscale.md)); local access is an
   owner-only Unix socket.
+- **SSH is an alternative remote transport, no overlay required**: a host the
+  owner lists as `transport = "ssh"` in the owner-private `hosts.toml` is
+  reached by running `ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes
+  <host> pohunek bridge`, which forwards the channel to that machine's
+  owner-only Unix socket. No listener is opened for it and discovery never
+  lists it; the remote daemon sees an ordinary local owner connection, so the
+  wire protocol and the authentication model are unchanged. The host key policy
+  pins the two decisive keys: `BatchMode=yes` and `StrictHostKeyChecking=yes`
+  are always sent first, and an entry's `options` may only name keys that cannot
+  influence which host key is trusted (an allowlist with no opt-in, which also
+  refuses a key the transport derives itself). What the pinning does not reach
+  is the user's own `~/.ssh/config`: `ssh` still honours a trust key set there,
+  so the [Remote hosts guide](knowledge/guides/remote-hosts.md#ssh-hosts) says so
+  explicitly.
 - **Tokenless discovery**: `pohunek host discover` aggregates configured
   overlay peers and probes which run a reachable daemon. It needs provider-local
   state but not local `pohunekd`, and uses a short owner-private cache;

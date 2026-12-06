@@ -10,7 +10,7 @@ agent-facing operating guide for the same commands.
 Every command accepts `--host <name>` (default `local`), and nearly all of
 them `--json` for machine-readable output.
 
-The commands without `--json` are `attach`, `completions`, `daemon start`, `plugin run`, `prompt render` and `service lock`.
+The commands without `--json` are `attach`, `bridge`, `completions`, `daemon start`, `plugin run`, `prompt render` and `service lock`.
 
 Session targets are `<session-id>` or
 `<host>/<session-id>`. A discovered route uses
@@ -24,7 +24,11 @@ port is retained.
 A host name resolves in this order:
 
 1. `local` or an empty name: this machine's daemon, with no overlay lookup.
-2. This machine's own overlay identity, which the overlay client reports in its
+2. A host the owner configured as SSH in `hosts.toml` (see [SSH
+   hosts](#ssh-hosts)): the configured SSH destination, never an overlay
+   lookup. Such a name is also excluded from the own-overlay-name check below,
+   so a peer that carries the same name cannot claim it.
+3. This machine's own overlay identity, which the overlay client reports in its
    own status (for `NetBird`, the root `fqdn` and `netbirdIp`; never the OS
    hostname). It matches by exact fqdn, own overlay IP, or short name (first
    DNS label), and `<overlay>:<name>` matches on that overlay only. Such a name
@@ -35,9 +39,9 @@ A host name resolves in this order:
    message lists the matching hosts (`this machine (<fqdn>)`, `peer <fqdn>`) and
    its hint the selector that names each (`<overlay>:<selector>`, or `local` for this machine). A
    `@<port>` route and a typed `peer~` or `fqdn~` selector always name a peer.
-3. A peer of a configured overlay, dialed over its route.
-4. Anything else: `host_unknown`. When the overlay status cannot be read, steps
-   2 and 3 are skipped and the error is the one the connection reports.
+4. A peer of a configured overlay, dialed over its route.
+5. Anything else: `host_unknown`. When the overlay status cannot be read, steps
+   3 and 4 are skipped and the error is the one the connection reports.
 
 Only the hosts a command selects are resolved: each target's host, a
 positional host such as `host inspect <host>`, and `--host` where the command
@@ -199,6 +203,7 @@ static peers. Errors and output keep the name you typed.
 | `pohunek assistant [intent] [request…]` | Launch the self-help assistant with the knowledge bundle of the assistant context package (`pohunek.context.assistant`, installed by digest; when the daemon reports it missing the CLI installs the version the signed plugin index lists through daemon verification and retries once, or names `pohunek assistant setup` when it cannot) + launch snapshot (launch metadata only); `--from-remote` and `--reset-diverged` start its worktree from `origin/<branch>` as for `session new`; `--request-stdin` reads the request from stdin, `--request-timeout-ms`, `--request-id` and `--meta k=v` as on `session new`. A local launch without `--project` or `--repo` starts its session with `cwd` `<data-dir>/assistant`, which the launcher creates at mode 0700 when missing (an existing path that is not a user-owned directory, or is group- or world-writable, is refused with `assistant_workdir_unusable` before any daemon is started or dialed; the launcher never chmods or replaces it). |
 | `pohunek agent-skill` | Print the complete bundled agent skill; `--json` wraps the skill text and its `content_sha256` in the process envelope. Fully local — `--host` is accepted and ignored. |
 | `pohunek prompt render / link` | Render provider prompt templates and work-item link metadata (called by external launchers). |
+| `pohunek bridge` | Forward this process's standard streams to the owner-only daemon socket of the machine it runs on. It is the remote half of an SSH host — the CLI runs `ssh -o BatchMode=yes <host> pohunek bridge` — so the daemon sees an ordinary local owner connection. Purely local: a remote `--host` is refused with `local_only_command`. Nothing is parsed or rewritten: one byte pipe carries the control protocol and an attach stream alike, and a missing or refused socket fails with the existing `daemon_unreachable`. |
 
 `--preflight-budget <SECONDS>` (1 to 300, default 20) sets the probe and reference-check budget of this release's upgrade preflight only. A rollback judges with the previous release's daemon, which does not take the flag, so the rollback's preflight always uses the default budget.
 
@@ -258,6 +263,120 @@ The `host_hooks:` line names the events the host-global hook layer has a script
 for (`none` when it has none), and `--json` carries the same as `host_hooks`, one
 boolean per event; neither names a path. A client that refuses a pull-request
 head checkout while a host `post-create` would run in it reads that field.
+
+#### SSH hosts
+
+A machine the owner already reaches with `ssh` needs no overlay. An entry in the
+owner-private `~/.config/pohunek/hosts.toml`
+(`$XDG_CONFIG_HOME/pohunek/hosts.toml`) names the transport of a host:
+
+```toml
+[[host]]
+name = "box"                 # typed after --host, never "local"
+transport = "ssh"
+ssh_host = "box.example.net" # the ssh destination
+ssh_user = "owner"           # optional; becomes owner@box.example.net
+ssh_port = 2222              # optional; passed as -p
+options = ["IdentitiesOnly=yes"]  # optional; see the admitted list below
+```
+
+```toml
+[[host]]
+name = "mesh-box"
+transport = "overlay"       # explicit, and the same as an unconfigured name
+```
+
+An SSH host is reached by running the `ssh` client with one fixed command line:
+
+```text
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=<s> \
+    [-p <port>] [-o <Key=Value>...] <destination> pohunek bridge
+```
+
+`pohunek bridge` on the other machine forwards its standard streams to that
+machine's owner-only daemon socket, so the remote daemon sees a local owner
+connection: no wire verb, no new authentication mode and no TCP listener are
+involved. No listener is opened for an SSH host, and overlay discovery never
+reports it (`host discover`/`host list` list overlay peers only). An
+`--all-hosts` fan-out does include every host configured as SSH, because it is
+explicit configuration rather than a discovered peer.
+
+The two decisive keys are fixed and this file cannot change them.
+`BatchMode=yes` and `StrictHostKeyChecking=yes` are always sent first, OpenSSH
+keeps the first value it is given, and a command-line value wins over
+`~/.ssh/config`, so neither key can be switched off by `hosts.toml` or by your own
+config. That pinning covers those two keys and nothing more: `ssh` still reads
+the rest of your `~/.ssh/config` for this destination, and a trust key set there
+— `KnownHostsCommand`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+`HostKeyAlias`, `RevokedHostKeys`, `HostKeyAlgorithms`, `ProxyCommand`,
+`ProxyJump` — is honoured, and can change which key
+`StrictHostKeyChecking=yes` accepts or where it looks it up. This client does not
+read, police or override that file; whoever sets such a key there has decided
+what that `ssh` trusts.
+
+The `options` list is an allowlist, not a denylist: only keys that cannot
+influence **which host key the `ssh` client trusts** are admitted, because every
+OpenSSH release may add a key that changes trust and a list of forbidden names
+would admit it by default. Admitted, each for the reason beside it:
+
+| Option | Why it is safe |
+|---|---|
+| `ConnectionAttempts` | how often a connect is retried, inside the connect budget |
+| `ServerAliveInterval` | how often a silent server is probed |
+| `ServerAliveCountMax` | how many silent probes are tolerated |
+| `TCPKeepAlive` | whether the socket keeps itself alive |
+| `IdentityFile` | which private key the client offers, never the host's key |
+| `IdentitiesOnly` | whether only the named identities are offered |
+| `CertificateFile` | which certificate the client presents |
+
+The same list is `pohunek_client::ADMITTED_OPTION_KEYS`. Any other key, including
+`StrictHostKeyChecking`, `BatchMode`, `UserKnownHostsFile`,
+`GlobalKnownHostsFile`, `KnownHostsCommand`, `HostKeyAlias`, `RevokedHostKeys`,
+`VerifyHostKeyDNS`, `CheckHostIP`, `UpdateHostKeys`, `HostKeyAlgorithms`,
+`ProxyCommand` and `ProxyJump`, is refused when the file is read with
+`ssh_option_not_allowed`, which names the key (never a value from the file) and
+points at this list. There is no opt-in that admits it.
+
+`ConnectTimeout` is refused for a different reason and with the same error. The
+transport derives it from the caller's own connect budget and always sends it
+first, so an entry's value would load and then be silently ignored, and a connect
+budget longer than the caller's deadline is not something an entry may ask for.
+A key the transport emits itself therefore never counts as admitted.
+
+An owner who needs one of those keys cannot pass it through `hosts.toml`. `ssh`
+may still apply one that your own config sets for that destination, and this
+client neither honours nor checks that choice: `ssh` applies it, so
+`StrictHostKeyChecking=yes` verifies against whatever key source your config
+points at. That is your decision, not a policy this transport can enforce. To
+reach a host this account does not know yet, add its key to the file `ssh`
+actually reads for it — by default `~/.ssh/known_hosts` — after verifying the
+fingerprint out of band, for example with
+`ssh-keyscan -p <port> <destination> >> ~/.ssh/known_hosts`. This client never
+trusts a key on the owner's behalf and never writes to `known_hosts`.
+
+The file follows the `overlays.toml` rules: absent means no configured host and
+nothing is inspected; when anything exists there, the directory path holds no
+symlink and is owned by you and not writable by other accounts, and the file is
+a regular file owned by you with mode `0600`, UTF-8, at most 64 KiB, with no
+unknown key. A problem is `host_configuration_invalid` and names the file and at
+most a line number. A local command never reads it, so a broken or absent file
+cannot break a local operation, and a host name configured as SSH never
+consults the overlay, so a broken overlay cannot break it either. A missing or
+unstartable `ssh` client is `ssh_unavailable`.
+
+```bash
+pohunek --host box session list
+pohunek --host box session new --agent shell --project demo --yes
+pohunek --host box attach s-01J00000000000000000000000
+pohunek notifications watch --all-hosts
+```
+
+An SSH host answers every command the same way an overlay peer does, including
+`--json`, `attach` with `Ctrl-]` and its automatic reattach, and the per-host
+`--all-hosts` output. The machine that runs `pohunek bridge` needs the release's
+`pohunek` binary on the `PATH` of the `ssh` session (a non-interactive
+`ssh <host> printf ok` must find it) and a running daemon whose socket the
+account of that session owns.
 
 ### Host setup
 

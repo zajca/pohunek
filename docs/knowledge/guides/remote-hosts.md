@@ -302,6 +302,96 @@ identity-pinned route, so the SDK holds no copy of the rules. The method is
 served on the local Unix socket only. `resolveHost`, `connectHost` and the remote
 form of `attachRaw` use it (`docs/public-api.md`, TypeScript SDK).
 
+## SSH hosts
+
+A machine the owner already reaches with `ssh` needs no overlay. The
+owner-private file `~/.config/pohunek/hosts.toml`
+(`$XDG_CONFIG_HOME/pohunek/hosts.toml`) names the transport of such a host:
+
+```toml
+[[host]]
+name = "box"                  # typed after --host
+transport = "ssh"
+ssh_host = "box.example.net"  # the ssh destination
+ssh_user = "owner"            # optional; becomes owner@box.example.net
+ssh_port = 2222               # optional; passed as -p
+options = ["IdentitiesOnly=yes"]   # optional; must be an admitted key, see below
+```
+
+A `transport = "overlay"` entry is also accepted and behaves exactly like an
+unconfigured name. Every connection of an SSH host runs
+
+```text
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=<s> \
+    [-p <port>] [-o <Key=Value>...] <destination> pohunek bridge
+```
+
+and `pohunek bridge` on that machine forwards its standard streams to the
+machine's owner-only daemon socket. The remote daemon therefore accepts an
+ordinary local owner connection: no listener, no new wire verb and no new
+authentication mode exist for SSH, and the only access control beyond the
+socket's own permissions is the SSH server's. Discovery is unchanged — `host
+discover` and `host list` list overlay peers only — and an SSH host is never
+resolved through an overlay, while `--all-hosts` fan-outs do include every host
+configured as SSH.
+
+**Host key policy.** The two `-o` values above are always sent first, OpenSSH
+keeps the first value it is given, and a command-line value wins over
+`~/.ssh/config`, so neither `BatchMode` nor `StrictHostKeyChecking` can be
+switched off by `hosts.toml` or by your own config.
+
+That is the whole of the guarantee. `ssh` still reads the rest of your
+`~/.ssh/config` for the destination, and a trust key set there —
+`KnownHostsCommand`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+`HostKeyAlias`, `RevokedHostKeys`, `HostKeyAlgorithms`, `ProxyCommand`,
+`ProxyJump` — is honoured, and can change which key
+`StrictHostKeyChecking=yes` accepts or where it is looked up. This client does
+not read, police or override that file: whoever sets such a key there has
+decided what that `ssh` trusts, and this transport's pinning does not reach it.
+
+
+The `options` list is an allowlist of keys that cannot influence which host key
+the `ssh` client trusts: `ConnectionAttempts`, `ServerAliveInterval`,
+`ServerAliveCountMax`, `TCPKeepAlive`, `IdentityFile`, `IdentitiesOnly` and
+`CertificateFile` (`pohunek_client::ADMITTED_OPTION_KEYS`).
+Every other key is refused when the file is read with `ssh_option_not_allowed`,
+which names the key and never a value from the file; that includes
+`StrictHostKeyChecking`, `BatchMode`, `UserKnownHostsFile`,
+`GlobalKnownHostsFile`, `KnownHostsCommand`, `HostKeyAlias`, `RevokedHostKeys`,
+`VerifyHostKeyDNS`, `CheckHostIP`, `UpdateHostKeys`, `HostKeyAlgorithms`,
+`ProxyCommand` and `ProxyJump`. There is no opt-in: a denylist of trust keys
+would go stale with the next OpenSSH release, so the list is built the other way
+round. A key the transport emits itself is refused the same way: `ConnectTimeout`
+is derived from the caller's connect budget and sent first, so an entry value
+would be shadowed without a word. A host this account does not know yet is added
+to the file `ssh` reads for it — by default `~/.ssh/known_hosts` — after the
+fingerprint is verified out of band; this client never trusts a key on the
+owner's behalf and never writes `known_hosts`.
+
+The file follows the `overlays.toml` rules: absent means no configured host and
+nothing is inspected; when it exists, the directory path holds no symlink and is
+owned by you and not writable by other accounts, and the file is a regular file
+owned by you with mode `0600`, UTF-8, at most 64 KiB, no unknown key, at most 64
+entries. A refusal is `host_configuration_invalid` and names the file and at
+most a line number. A local command never reads the file, and a host configured
+as SSH never consults the overlay, so neither a broken overlay nor a broken
+`hosts.toml` can break the other route. A missing `ssh` client is
+`ssh_unavailable`.
+
+The account of the SSH session must own the remote daemon's socket, and the
+release's `pohunek` binary must be on that session's `PATH`, because the ssh
+server runs `pohunek bridge` there.
+
+```bash
+pohunek --host box session list
+pohunek --host box attach s-01J00000000000000000000000
+pohunek notifications watch --all-hosts
+```
+
+An SSH host answers every command as an overlay peer does, including `--json`,
+the `attach` menu, `Ctrl-]`, the automatic reattach after a dropped stream and
+the per-host `--all-hosts` output.
+
 ## macOS hosts
 
 A Mac is a first-class host on the same direct overlay path; there is no

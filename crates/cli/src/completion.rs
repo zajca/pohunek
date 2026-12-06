@@ -514,28 +514,40 @@ fn complete_hosts(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return Vec::new();
     };
-    let Some(records) = run_bounded(async {
+    let mut hosts = run_bounded(async {
         let cache_dir = Paths::cache_dir_only().ok()?;
         crate::commands::host::fetch_records(&cache_dir, false)
             .await
             .ok()
-    }) else {
-        return local_host_candidate(current);
-    };
+    })
+    .map_or_else(
+        || vec![LOCAL_HOST.to_owned()],
+        |records| host_names(&records),
+    );
+    // A host the owner configured needs no discovery to be offered.
+    hosts.extend(configured_host_names());
+    hosts.sort();
+    hosts.dedup();
 
-    host_names(&records)
+    hosts
         .into_iter()
         .filter(|host| host.starts_with(current))
         .map(CompletionCandidate::new)
         .collect()
 }
 
-fn local_host_candidate(current: &str) -> Vec<CompletionCandidate> {
-    if LOCAL_HOST.starts_with(current) {
-        vec![CompletionCandidate::new(LOCAL_HOST)]
-    } else {
-        Vec::new()
-    }
+/// Host names the owner configured in `hosts.toml`, whichever transport.
+fn configured_host_names() -> Vec<String> {
+    let Ok(config_dir) = Paths::config_dir_only() else {
+        return Vec::new();
+    };
+    let Ok(config) = crate::hosts::config_at(&config_dir) else {
+        return Vec::new();
+    };
+    config
+        .entries()
+        .map(|entry| entry.name().to_owned())
+        .collect()
 }
 
 fn complete_targets(current: &OsStr, context: &CompletionContext) -> Vec<CompletionCandidate> {
@@ -596,6 +608,14 @@ async fn local_and_host_candidates(current: &str) -> Option<Vec<CompletionCandid
                 .map(|target| CompletionCandidate::new(target).help(Some("host".into()))),
         );
     }
+    // A configured host needs no discovery to be offered.
+    candidates.extend(
+        configured_host_names()
+            .into_iter()
+            .map(|host| format!("{host}/"))
+            .filter(|target| target.starts_with(current))
+            .map(|target| CompletionCandidate::new(target).help(Some("host".into()))),
+    );
     Some(candidates)
 }
 

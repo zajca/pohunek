@@ -1400,6 +1400,28 @@ async fn run_attach_once(
             ))
             .await
         }
+        RawStream::Ssh(stream) => {
+            Box::pin(attach_over_stream(
+                stream,
+                client,
+                &attach.stream_id,
+                host,
+                paths,
+                target,
+                initial_dimensions,
+                framed_resume,
+                shadow_compositor,
+                program_status,
+                framed,
+                kept_terminal,
+                cleanup_owed,
+                first_output_at,
+                // The ssh channel is a network path: a read error means the
+                // link died, not that the daemon refused the stream.
+                AttachStreamTransport::Ssh,
+            ))
+            .await
+        }
         _ => unreachable!("unsupported raw attach stream transport"),
     }
 }
@@ -3232,13 +3254,15 @@ enum AttachStreamTransport {
     Local,
     /// The overlay TCP path to a remote daemon.
     Remote,
+    /// The SSH channel to a remote daemon: `ssh <host> pohunek bridge`.
+    Ssh,
 }
 
 impl AttachStreamTransport {
     /// Whether a transport error of the stream means the path died rather than
     /// the daemon refusing the stream.
     fn reconnects_on_loss(self) -> bool {
-        matches!(self, Self::Remote)
+        matches!(self, Self::Remote | Self::Ssh)
     }
 }
 

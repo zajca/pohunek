@@ -862,6 +862,15 @@ Protocol contracts and transport:
 - `crates/daemon/src/api/handler/subscribe.rs` — `subscribe` params and the
   `heartbeat_ms` bounds check.
 - `crates/client/src/overlay_config.rs`
+- `crates/client/src/ssh.rs` — `hosts.toml`, the fixed `ssh` command line with
+  its strict host key policy, the `ADMITTED_OPTION_KEYS` allowlist an entry's
+  `options` is checked against, and the spawned `ssh <destination> pohunek
+  bridge` stream.
+- `crates/cli/src/hosts.rs` — the per-invocation `hosts.toml` cache and the SSH
+  route lookup the CLI and its completion use.
+- `crates/cli/src/commands/bridge.rs` — `pohunek bridge`, the remote half of an
+  SSH host: the owner-only daemon socket forwarded to the process's standard
+  streams.
 - `crates/client/src/notifications.rs`
 - `crates/client/src/transport.rs`
 - `crates/client/src/error.rs`

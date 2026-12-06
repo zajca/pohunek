@@ -12,6 +12,7 @@ use crate::error::CliError;
 pub(crate) mod agent_skill;
 pub(crate) mod assistant;
 pub(crate) mod attach;
+pub(crate) mod bridge;
 pub(crate) mod daemon;
 pub(crate) mod discovery_cache;
 pub(crate) mod doctor;

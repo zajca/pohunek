@@ -17,6 +17,7 @@ mod commands;
 mod completion;
 mod error;
 mod hermes_integration;
+mod hosts;
 mod overlays;
 mod paths;
 mod process;
@@ -122,9 +123,11 @@ use crate::target::{Target, LOCAL_HOST};
 #[command(name = "pohunek", version, about, long_about = None)]
 struct Cli {
     /// Target host for the command. `local` (the default) and this machine's own
-    /// overlay name use this machine; any other name is resolved to a peer of the
-    /// configured overlay and dialed over it. A `<host>/<session-id>` target's host
-    /// overrides this flag for that command.
+    /// overlay name use this machine; a name configured in `hosts.toml` uses the
+    /// transport that entry names (an overlay peer, or `ssh <host> pohunek
+    /// bridge`); any other name is resolved to a peer of the configured overlay
+    /// and dialed over it. A `<host>/<session-id>` target's host overrides this
+    /// flag for that command.
     #[arg(long, global = true, default_value = LOCAL_HOST)]
     host: String,
 
@@ -149,6 +152,15 @@ enum Commands {
         #[arg(long)]
         take: bool,
     },
+
+    /// Forward this process's standard streams to the local daemon socket.
+    ///
+    /// This is the remote half of an SSH host: the CLI runs
+    /// `ssh -o BatchMode=yes <host> pohunek bridge` and speaks the daemon
+    /// protocol over that channel, so the remote daemon sees a local owner
+    /// connection. It is purely local and takes no `--host`: it runs on the
+    /// machine whose daemon it reaches.
+    Bridge,
 
     /// Generate shell completion for Bash, Zsh, or Fish.
     Completions {
@@ -1709,9 +1721,10 @@ impl Commands {
             }
             Commands::Subscribe { json } | Commands::AgentSkill { json } => *json,
             Commands::Prompt { action } => action.wants_json(),
-            Commands::Attach { .. } | Commands::Completions { .. } | Commands::Daemon { .. } => {
-                false
-            }
+            Commands::Attach { .. }
+            | Commands::Bridge
+            | Commands::Completions { .. }
+            | Commands::Daemon { .. } => false,
         }
     }
 
@@ -1729,6 +1742,7 @@ impl Commands {
             Commands::Notifications { action } => action.uses_read_budget(),
             Commands::Project { action } => action.uses_read_budget(),
             Commands::Attach { .. }
+            | Commands::Bridge
             | Commands::Completions { .. }
             | Commands::AgentSkill { .. }
             | Commands::Doctor { .. }
@@ -1748,6 +1762,7 @@ impl Commands {
             Commands::Notifications { action } => action.uses_all_hosts(),
             Commands::Session { action } => action.uses_all_hosts(),
             Commands::Attach { .. }
+            | Commands::Bridge
             | Commands::Completions { .. }
             | Commands::AgentSkill { .. }
             | Commands::Doctor { .. }
@@ -2008,6 +2023,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let host = effective_host(&global_host, Some(&target));
             // Box the large attach future to keep this dispatch arm small.
             Box::pin(commands::attach::run_attach(&host, &paths, &target, take)).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Bridge => {
+            // The bridge is local by definition; a remote `--host` would make
+            // this machine's socket answer for another one.
+            if !crate::target::is_local_host(&global_host) {
+                return Err(crate::error::CliError::LocalOnlyCommand {
+                    command: "bridge",
+                    host: global_host.clone(),
+                });
+            }
+            let paths = Paths::resolve()?;
+            commands::bridge::run(&paths).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Completions { shell, dynamic } => {
@@ -3000,7 +3028,8 @@ fn effective_host(global: &str, target: Option<&Target>) -> String {
 fn command_line_hosts(cli: &Cli) -> Vec<&str> {
     let global = cli.host.as_str();
     match &cli.command {
-        Commands::Completions { .. }
+        Commands::Bridge
+        | Commands::Completions { .. }
         | Commands::AgentSkill { .. }
         | Commands::Doctor { .. }
         | Commands::Daemon { .. }

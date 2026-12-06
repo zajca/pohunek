@@ -117,7 +117,11 @@ pub(crate) async fn resolve_targets(
         FanOutMode::One { .. } => Ok(targets_for_records(mode, &[])),
         FanOutMode::AllHosts | FanOutMode::AllHostsIncludingUnreachable => {
             let records = fetch_records(paths).await?;
-            Ok(targets_for_records(mode, &records))
+            let mut targets = targets_for_records(mode, &records);
+            targets.extend(configured_ssh_targets(paths)?);
+            targets.sort_by(|left, right| left.host_id.cmp(&right.host_id));
+            targets.dedup_by(|left, right| left.host_id == right.host_id);
+            Ok(targets)
         }
     }
 }
@@ -204,6 +208,20 @@ async fn fetch_records(paths: &Paths) -> Result<Vec<HostRecord>, CliError> {
         paths.overlay_registry()?,
     )
     .await
+}
+
+/// The hosts the owner configured as SSH, which discovery never reports.
+///
+/// An SSH host is explicit configuration rather than an overlay peer, so an
+/// `--all-hosts` fan-out has to add it here: discovery lists overlay peers only,
+/// and the configured name is also the transport target.
+fn configured_ssh_targets(paths: &Paths) -> Result<Vec<HostTarget>, CliError> {
+    let config = crate::hosts::config_at(&paths.config_dir)?;
+    Ok(config
+        .entries()
+        .filter(|entry| entry.transport() == pohunek_client::HostTransport::Ssh)
+        .map(|entry| HostTarget::new(entry.name(), entry.name()))
+        .collect())
 }
 
 /// The fan-out target of a reachable peer record.

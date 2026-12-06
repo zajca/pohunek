@@ -162,12 +162,15 @@ changing an existing method's result shape, or changing attach stream framing.
 
 ## Transports
 
-The daemon exposes the same protocol on two transports:
+The daemon exposes the same protocol on two transports, and a client either
+dials its owner-only socket directly or reaches it through one of two remote
+routes:
 
 | Transport | Endpoint | Security boundary |
 |---|---|---|
 | Local | Unix socket at the configured runtime path | Owner-only socket directory and mode |
-| Remote | One TCP listener per configured overlay, bound to that provider's validated local member address and port, which must also be the address the provider reports at bind time. The provider and the port come from the owner-private `overlays.toml` (see "Overlay configuration" below); without the file the host works over NetBird on port 18722 | Overlay reachability and provider policy. NetBird is the default provider and Tailscale a supported opt-in provider. The listener authenticates nothing beyond overlay reachability, so the overlay's policy (NetBird policies, tailnet ACLs) is the access control |
+| Remote (overlay) | One TCP listener per configured overlay, bound to that provider's validated local member address and port, which must also be the address the provider reports at bind time. The provider and the port come from the owner-private `overlays.toml` (see "Overlay configuration" below); without the file the host works over NetBird on port 18722 | Overlay reachability and provider policy. NetBird is the default provider and Tailscale a supported opt-in provider. The listener authenticates nothing beyond overlay reachability, so the overlay's policy (NetBird policies, tailnet ACLs) is the access control |
+| Remote (SSH) | No listener at all. The client runs the owner's `ssh` client and, on the remote machine, the real `pohunek bridge`, which forwards the SSH channel byte for byte to that machine's owner-only Unix socket. The client side adds no wire verb, no request field and no authentication mode: the remote daemon accepts an ordinary local owner connection, so this transport has the **local** security boundary, narrowed by the SSH server's own authentication and host key policy | The remote account owns the daemon socket and runs the bridge; SSH authentication, the SSH server's policy and the owner's strict host key settings decide who gets there. An SSH host is explicit owner configuration in `hosts.toml` (see "Host configuration" below), never an overlay peer, so discovery neither finds nor lists it |
 
 **Audit log.** Every request that changes a session writes one `info` entry on
 the `audit.session_change` tracing target of the daemon log: `session.new`,
@@ -5751,6 +5754,21 @@ Public exports:
   `diagnose_overlays(registry, budget)` returns the `OverlayDiagnostic` of every
   configured overlay, a provider that has not answered within `budget` reported
   as unavailable.
+- `ClientError::HostConfiguration { path, reason }`: `hosts.toml` exists but
+  cannot be used. The mapping is `host_configuration_invalid`
+  (`configuration` class); `reason` names the cause, at most a line number, and
+  never a value from the file.
+- `ClientError::SshOptionNotAllowed { host, option }`: a configured SSH host sets
+  an `-o` key outside `ADMITTED_OPTION_KEYS`, the allowlist of keys an entry may
+  set: keys that cannot influence which host key the `ssh` client trusts and that
+  the transport does not emit itself (`ConnectTimeout` is derived from the
+  caller's budget and is always sent first, so it is refused with the same code).
+  No process is started; the mapping is `ssh_option_not_allowed`
+  (`configuration` class), `msg` names the option key and `recover` points at the
+  documented admitted list. There is no opt-in that admits the key.
+- `ClientError::SshUnavailable { host, provider, source }`: the `ssh` client
+  could not be started. The mapping is `ssh_unavailable` (`transport` class) and
+  `recover` names installing an OpenSSH client on `PATH`.
 - `ClientError::HostIdentityMismatch { host, overlay, address, expected, reported }`: a static peer's daemon reported a host id other than the one pinned in `overlays.toml`. The connection is dropped and no other request was served; the mapping is `host_identity_mismatch` (`discovery` class). `OverlayConfig::registry_without_static_peers()` builds the daemon registry without static peers, so `host.resolve` through the daemon never names a static peer, and `discover_peers`/`discover_snapshot`/`host discover`/`host list` never list one.
 - `ClientError::HostUnreachable { host, overlay, address, port, source }`: a
   connection to a resolved peer failed. `overlay` is `None` when the caller
@@ -5864,7 +5882,25 @@ Public exports:
   the environment (a request built with an explicit origin keeps it).
   `DiscoveryOptions::with_origin_source` selects it for discovery probes.
 - `Subscription`: raw event-line stream after a successful `subscribe`.
-- `RawStream`: local Unix or remote TCP raw byte stream for attach.
+- `RawStream`: local Unix, remote TCP or remote SSH raw byte stream for attach.
+  The SSH variant carries the stdin/stdout of the spawned `ssh` process.
+- `HostConfig`, `HostEntry`, `HostTransport` and `SshHost`: the explicit owner
+  host configuration. `HostConfig::load()`/`load_from(dir)` read `hosts.toml`
+  (see "Host configuration" below); `HostConfig::ssh(name)` returns the SSH
+  route of a configured host and `has_ssh_hosts()` tells a caller whether it has
+  to read the file at all. `SshHost::new(name, destination)`,
+  `with_user`, `with_port` and `with_options` build a route and validate every
+  value that reaches the command line; `args(timeout)` is the complete `ssh`
+  argument line, always starting with the fixed
+  `-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=<s>`
+  prefix. `ADMITTED_OPTION_KEYS` is the allowlist `with_options` enforces, one
+  `(key, why it cannot influence host key trust)` pair each; a key the transport
+  emits itself never appears in it.
+- `Client::connect_ssh(&SshHost, options)`, `connect_raw_ssh`,
+  `connect_raw_ssh_with_options`, `attach_raw_ssh` and
+  `attach_raw_ssh_with_options`: connect a client or a raw stream through a
+  spawned `ssh <destination> pohunek bridge`. The child is killed when the
+  stream is dropped, so a dropped link never leaves a process behind.
 - `ClientError`: SDK error enum with `to_protocol_error()` for structured
   rendering. An elapsed response deadline maps to `request_timeout`, distinct
   from connection and daemon-discovery failures; the timed-out mutation may
@@ -5872,7 +5908,9 @@ Public exports:
   `session_stop` or `session_remove` whose deadline elapses is
   `SessionResumeOutcomeUnknown`,
   `SessionStopOutcomeUnknown` or `SessionRemoveOutcomeUnknown` instead; see
-  `ClientOptions` above.
+  `ClientOptions` above. The SSH transport reports `HostConfiguration`
+  (`host_configuration_invalid`), `SshOptionNotAllowed`
+  (`ssh_option_not_allowed`) and `SshUnavailable` (`ssh_unavailable`).
 - `next_request_id(method)`: shared correlation-id generator used by SDK-backed
   clients.
 - `remote_host_with_port(host, port)`: formats a provider-resolved selector
@@ -5896,6 +5934,66 @@ Public exports:
   overlay that reports its identity, and clients that fan out add their
   Unix-socket target explicitly and skip that record.
 - Raw and attach helpers: `connect_raw*` and `attach_raw*`.
+
+Host configuration: `hosts.toml` in the same owner-private config directory
+(`<config>/pohunek/hosts.toml`) names the transport of a host the owner
+configured explicitly:
+
+```toml
+[[host]]
+name = "box"                 # typed after --host; never "local"
+transport = "ssh"            # "ssh" or "overlay"
+ssh_host = "box.example.net"
+ssh_user = "owner"           # optional
+ssh_port = 2222              # optional
+options = ["IdentitiesOnly=yes"]  # optional; must be an admitted key
+```
+
+A `transport = "overlay"` entry takes no `ssh_*` key and behaves exactly like
+an unconfigured name: it is resolved through the configured overlay and may
+still be this machine. An SSH entry is explicit configuration, not a peer: it
+never appears in `host discover`, `host list` or `host.resolve`, it opens no
+listener, and a name configured as SSH is never checked against the overlay for
+this machine's own identity. The file follows the `overlays.toml` rules: absent
+means no configured host and nothing is inspected; when anything exists there,
+the directory path holds no symlink and is owned by the user and not writable by
+other accounts, and the file is a regular file owned by the user with mode
+`0600`, UTF-8, at most 64 KiB, no unknown key, at most 64 entries. A refusal is
+`host_configuration_invalid` and names the file and at most a line number, never
+a value.
+
+The SSH command line is fixed and its two decisive keys cannot be switched off:
+`BatchMode=yes` and `StrictHostKeyChecking=yes` are always sent first, OpenSSH
+keeps the first value it is given, and a command-line value wins over
+`~/.ssh/config`, so neither key can be relaxed from `hosts.toml` or from the
+user's config. The pinning reaches exactly those two keys. The `ssh` client still
+reads the user's `~/.ssh/config` for the destination, and a trust key set there
+(`KnownHostsCommand`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+`HostKeyAlias`, `RevokedHostKeys`, `HostKeyAlgorithms`, `ProxyCommand`,
+`ProxyJump`) is honoured and can change which key
+`StrictHostKeyChecking=yes` accepts or where it is looked up. This client neither
+reads nor polices that file.
+
+The `options` list is an allowlist of keys that cannot influence which host key
+the `ssh` client trusts: `ConnectionAttempts`, `ServerAliveInterval`,
+`ServerAliveCountMax`, `TCPKeepAlive`, `IdentityFile`, `IdentitiesOnly` and
+`CertificateFile`, exported as `ADMITTED_OPTION_KEYS` with the reason each one is
+safe. Every other key is refused at load time with `ssh_option_not_allowed`,
+which names the key and never a value from the file; that includes
+`StrictHostKeyChecking`, `BatchMode`, `UserKnownHostsFile`,
+`GlobalKnownHostsFile`, `KnownHostsCommand`, `HostKeyAlias`, `RevokedHostKeys`,
+`VerifyHostKeyDNS`, `CheckHostIP`, `UpdateHostKeys`, `HostKeyAlgorithms`,
+`ProxyCommand` and `ProxyJump`. The list is an allowlist because a denylist of
+trust keys is stale by construction: every OpenSSH release may add a key that
+changes trust. A key the transport derives itself is refused the same way:
+`ConnectTimeout` comes from the caller's connect budget and is always sent first,
+so an entry value would be shadowed without a word. There is no opt-in that
+admits a refused key. `HostConfig::load_from` is the only constructor, so a
+refused key never reaches a spawned `ssh`. A host this account does not know yet
+is added to the file `ssh` reads for it, by default `~/.ssh/known_hosts`, after
+the fingerprint is verified out of band, because this client never trusts a key
+on the owner's behalf. The remote command is always `pohunek bridge`; no
+configured value can name another program on the far side.
 
 Overlay configuration: `default_overlay_registry()` builds the registry that
 the CLI, the daemon and external Rust clients share. It reads
