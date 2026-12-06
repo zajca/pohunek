@@ -890,11 +890,24 @@ jobs:
             rc-v* | rc-rehearsal-*) ;;
             *) echo "::error::refusing to delete a release that is not a staged candidate: $TAG"; exit 1 ;;
           esac
-          if gh release view "$TAG" --repo pohunekd/pohunek-plugin-kit >/dev/null 2>&1; then
-            gh release delete "$TAG" --repo pohunekd/pohunek-plugin-kit --yes --cleanup-tag
-          else
-            echo "no staged release $TAG to delete"
-          fi
+          # Only a 404 means the staged prerelease is absent. Any other error is
+          # a staging that may still be published, and reporting it as "nothing
+          # to delete" would leave it public while the job says it cleaned up.
+          response="$(gh api --include \
+            "repos/pohunekd/pohunek-plugin-kit/releases/tags/$TAG" 2>&1)" || true
+          code="$(printf '%s\n' "$response" | sed -n '1s|^HTTP/[0-9.]* \([0-9][0-9][0-9]\).*|\1|p')"
+          case "$code" in
+            2[0-9][0-9])
+              gh release delete "$TAG" --repo pohunekd/pohunek-plugin-kit --yes --cleanup-tag
+              ;;
+            404)
+              echo "no staged release $TAG to delete"
+              ;;
+            *)
+              echo "::error::the staged release $TAG could not be read (HTTP ${code:-none}), so it may still be published: $response"
+              exit 1
+              ;;
+          esac
 
   # Release assembly: the only job that reads the signing secret, and only in
   # its signing step. The key is written to tmpfs and shredded by

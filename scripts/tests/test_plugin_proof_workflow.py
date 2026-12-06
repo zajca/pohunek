@@ -222,6 +222,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: ${{ always()", job)
         self.assertIn("gh release delete", job)
         self.assertIn("--cleanup-tag", job)
+        # Only a 404 means the revision is gone; any other read error must fail
+        # the job instead of leaving an `rc-*` prerelease published.
+        self.assertIn("404)", job)
+        self.assertIn("so it may still be published", job)
+        self.assertNotIn("gh release view", job)
 
     def test_the_assembly_requires_a_successful_proof(self):
         assemble = self.job("assemble")
