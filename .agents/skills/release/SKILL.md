@@ -152,36 +152,44 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    `zajca/homebrew-pohunek`, whose `bump.yml` rewrites the formula, pushes to
    `main` and now starts the tap CI for that commit itself — a `GITHUB_TOKEN`
    push starts no workflow, so the tap dispatches `ci.yml` explicitly, once per
-   bump run and only when a formula changed. Do not look for the newest tap run:
-   at this point in the procedure the dispatch has usually not finished, and the
-   tap also has push, pull-request, cron and surface-bump runs. Find the commit
-   the bump pushed and then the run for it:
+   bump run and only when a formula changed. Do not look for the newest tap run,
+   and do not take the newest commit that touches `Formula/pohunek.rb` either: at
+   this point in the procedure the `notify-tap` → `bump` → `ci` chain is still
+   running, so the newest formula commit is the *previous* release's bump — and
+   that one has a dispatch run of its own, so "a run exists" proves nothing.
+   Wait for this release's bump and select it by the message it writes
+   (`Update pohunek to X.Y.Z`):
 
    ```bash
-   bump=$(gh api 'repos/zajca/homebrew-pohunek/commits?path=Formula/pohunek.rb&per_page=1' \
-     --jq '.[0].sha')
+   gh run list --repo zajca/homebrew-pohunek --workflow=bump.yml --limit 3 \
+     --json databaseId,status,conclusion,createdAt
+   bump=$(gh api 'repos/zajca/homebrew-pohunek/commits?path=Formula/pohunek.rb&per_page=10' \
+     --jq '[.[] | select(.commit.message | startswith("Update pohunek to X.Y.Z"))][0].sha')
    gh run list --repo zajca/homebrew-pohunek --workflow=ci.yml \
      --commit "$bump" --event workflow_dispatch --json databaseId,status,conclusion,url
    ```
 
-   No run for that commit means the dispatch did not happen — the tap `bump.yml`
-   failed, or the formula did not change. Watch the run it names.
+   Substitute the version being released for `X.Y.Z` in both places. An empty
+   `$bump` means the tap has not bumped yet — watch the `bump.yml` run instead of
+   concluding anything. No `ci.yml` run for that commit means the dispatch did
+   not happen: read the `bump` run's conclusion before going further.
 
    A red tap run blocks nothing in this repository, but it means brew users
-   install what the tap CI could not verify, so read the run's jobs rather than
-   its overall conclusion:
+   install what the tap CI could not verify, so read the run's jobs **and the
+   steps that failed in them** rather than its overall conclusion:
 
    ```bash
    gh run view <id> --repo zajca/homebrew-pohunek --json jobs \
-     --jq '.jobs[] | "\(.conclusion)\t\(.name)"'
+     --jq '.jobs[] | "\(.conclusion)\t\(.name)\t\([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"'
    ```
 
    `formula (pohunek)` and `formula (pohunek-companion)` passing is the bar: those
    are the formulae this release actually moves. A red surface leg
    (`formula (pohunek-gui)`, `formula (pohunek-web)`) is the known protocol drift
-   only when the step that failed is `scripts/check-compatible`; a red leg for any
-   other reason, and any red core leg, is a defect to fix or hotfix rather than
-   something to note and move on.
+   only when the failed step is **Check that the installed core supports the
+   surface protocol** (the step that runs `scripts/check-compatible`); a surface
+   leg that failed at Audit, Install, Test or the attestation is a real defect,
+   and so is any red core leg. Those get fixed or hotfixed rather than noted.
 
    `SURFACE_PROTOCOL` in the tap `ci.yml` records what the released surface
    formulae speak, and `scripts/check-compatible` checks the installed core
