@@ -12,12 +12,26 @@
 // Rust guideline compliant 2026-12-05
 
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Stdio};
 
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::host_lock::{HostLock, UNREADABLE_HOLDERS};
 use pohunek_test_support::wait::poll_until;
 use pohunek_test_support::{bin_exe, worker_binary};
+
+/// Kills and reaps the daemon on every exit path, including a panic in the poll.
+///
+/// The exclusive holder is released while this guard still owns the child, so a
+/// daemon that outlived the test could take the shared lock afterwards and stall
+/// every later holder in the group. `std::process::Child` kills nothing on drop.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[test]
 fn an_unmarked_daemon_is_ready_while_the_host_lock_is_held_exclusively() {
@@ -25,7 +39,10 @@ fn an_unmarked_daemon_is_ready_while_the_host_lock_is_held_exclusively() {
     let env = TestEnv::new().expect("create short test environment");
     let runtime = env.root().join("r");
     let socket = runtime.join("pohunek/daemon.sock");
-    let mut command = Command::new(bin_exe("pohunekd"));
+    // `env.command` keeps the scrubbed environment and the fixture cwd, so the
+    // daemon neither reads the developer's config homes nor escapes the root the
+    // owner reaper sweeps.
+    let mut command = env.command(bin_exe("pohunekd"));
     command
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_STATE_HOME", env.state_home())
@@ -35,20 +52,17 @@ fn an_unmarked_daemon_is_ready_while_the_host_lock_is_held_exclusively() {
         .env("POHUNEK_WORKER_BIN", worker_binary())
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    let mut child = command.spawn().expect("spawn pohunekd");
+    let mut child = KillOnDrop(command.spawn().expect("spawn pohunekd"));
 
     let ready = poll_until(
         "the unmarked daemon to become ready behind the host lock",
         || {
             assert!(
-                child.try_wait().expect("inspect daemon").is_none(),
+                child.0.try_wait().expect("inspect daemon").is_none(),
                 "daemon exited before readiness"
             );
             UnixStream::connect(&socket).ok()
         },
     );
     drop(ready);
-
-    child.kill().expect("stop the daemon");
-    let _ = child.wait();
 }
