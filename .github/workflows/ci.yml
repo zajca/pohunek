@@ -2476,6 +2476,26 @@ jobs:
           name: nextest-archive
           path: ${{ runner.temp }}/nextest-archive
 
+      # The audit runs the whole archive, the `cli` shard included, and that
+      # shard holds the attach liveness kernel row: it enters its private
+      # network namespace with `unshare -rn` as the user who runs the shard, and
+      # it refuses the `sudo`-root fallback under CI. This runner ships
+      # `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses that call
+      # with `write failed /proc/self/uid_map: Operation not permitted`, so the
+      # knob is lifted here as `fast-tests` and the gate's `tests` job lift it;
+      # the runner is ephemeral and the knob is per boot. Without the step the
+      # audit failed on that one row every night (#2518).
+      - name: Allow unprivileged user namespaces (attach liveness kernel row)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          value="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
+          if [ "$value" != 0 ]; then
+            echo "::error::kernel.apparmor_restrict_unprivileged_userns is $value after the write; the attach liveness kernel row needs unprivileged user namespaces"
+            exit 1
+          fi
+
       - name: Run every package from its own sparse tree
         shell: bash
         run: |
