@@ -200,5 +200,7 @@ mod setup_deadline_policy;
 mod setup_host;
 #[path = "setup_host_native.rs"]
 mod setup_host_native;
+#[path = "ssh_transport.rs"]
+mod ssh_transport;
 #[path = "standalone_discovery.rs"]
 mod standalone_discovery;

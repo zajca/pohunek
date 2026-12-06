@@ -89,6 +89,9 @@ async fn own_overlay_names<'a>(
     let candidates = hosts
         .into_iter()
         .filter(|host| !pohunek_client::is_local_host(host))
+        // An explicit SSH host is never an overlay peer, so it is not checked
+        // against one: a hostile or absent overlay cannot claim it.
+        .filter(|host| !crate::hosts::is_ssh_host(host))
         .collect::<BTreeSet<_>>();
     let mut aliases = BTreeSet::new();
     if candidates.is_empty() {

@@ -4,11 +4,13 @@
 # A file that cannot be split declares its raise instead:
 # `# raised: <workspace-relative path> <count> #<issue> <reason>`.
 # Regenerate with the ignored `regenerate_file_size_baseline` test.
-# raised: crates/cli/src/commands/attach.rs 7550 #2715 the kept-terminal mode reset and its four stream scenarios belong to the attach loop; the split of the already 7.3k-line file is tracked in #2729
+# raised: crates/cli/src/commands/attach.rs 7574 #2729 the kept-terminal mode reset, its four stream scenarios and now the SSH raw-stream arm belong to the attach loop; the split of the already 7.5k-line file is tracked in #2729
+# raised: crates/cli/src/lib.rs 3438 #2554 the SSH host transport adds the `bridge` subcommand and its dispatch arm; the split of the CLI tree into command modules is planned in the pull request of #2554, because this delivery may not open a new split issue
+# raised: crates/client/src/transport.rs 4395 #2554 the SSH host transport adds the third client, subscription, endpoint and raw-stream variant with its connect helpers; the split by route (local/overlay/ssh) is planned in the pull request of #2554, because this delivery may not open a new split issue
 # raised: crates/daemon/tests/package_methods.rs 6904 #2702 the Codex pre-release probe adds tests; the split is planned there
-crates/cli/src/commands/attach.rs 7550
+crates/cli/src/commands/attach.rs 7574
 crates/cli/src/commands/session.rs 5261
-crates/cli/src/lib.rs 3409
+crates/cli/src/lib.rs 3438
 crates/cli/src/service/engine.rs 4803
 crates/cli/src/service/engine_tests.rs 13445
 crates/cli/tests/claude_package.rs 6357
@@ -16,7 +18,7 @@ crates/cli/tests/codex_package.rs 5888
 crates/cli/tests/hermes_package.rs 3958
 crates/cli/tests/pi_package.rs 3682
 crates/cli/tests/session_process_api.rs 3763
-crates/client/src/transport.rs 4289
+crates/client/src/transport.rs 4395
 crates/daemon/src/detect/mod.rs 4151
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471

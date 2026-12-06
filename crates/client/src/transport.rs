@@ -275,6 +275,8 @@ pub enum RawStream {
     Local(UnixStream),
     /// Remote overlay TCP transport.
     Remote(TcpStream),
+    /// Remote SSH transport: the stdout and stdin of `ssh <host> pohunek bridge`.
+    Ssh(crate::ssh::SshStream),
 }
 
 /// Where an SDK connection takes its request origin from.
@@ -393,6 +395,7 @@ impl ClientOptions {
 enum ClientInner {
     Local(Conn<UnixStream>),
     Remote(Conn<TcpStream>),
+    Ssh(Conn<crate::ssh::SshStream>),
 }
 
 /// Reconnectable destination for dedicated bounded wait connections.
@@ -407,12 +410,15 @@ enum Endpoint {
         /// Host id the daemon at `addr` must report, for a static peer.
         expected_host_id: Option<String>,
     },
+    /// An explicit SSH host; the same route spawns every connection.
+    Ssh(crate::ssh::SshHost),
 }
 
 #[derive(Debug)]
 enum SubscriptionInner {
     Local(Conn<UnixStream>),
     Remote(Conn<TcpStream>),
+    Ssh(Conn<crate::ssh::SshStream>),
 }
 
 /// Newline-delimited lines in which only a terminated line is a line.
@@ -700,6 +706,38 @@ impl Client {
         })
     }
 
+    /// Connect to an explicit SSH host.
+    ///
+    /// The connection is the stdin and stdout of `ssh <host> pohunek bridge`,
+    /// so the remote bridge reaches the daemon's owner-only Unix socket and the
+    /// daemon sees a local owner connection. The fixed host key policy and the
+    /// owner options of `host` are part of [`crate::SshHost`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::SshUnavailable`] when `ssh` cannot be started, and
+    /// the usual transport errors otherwise.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "one async connect surface for every transport, so a caller does not change \
+                  when the SSH setup grows a wait"
+    )]
+    pub async fn connect_ssh(
+        host: &crate::ssh::SshHost,
+        options: ClientOptions,
+    ) -> Result<Self, ClientError> {
+        let origin = options.origin_source.resolve()?;
+        let stream = crate::ssh::spawn(host, options.connect_timeout)?;
+        Ok(Self {
+            inner: ClientInner::Ssh(Conn::new(stream, Some(host.name().to_owned()), options)),
+            endpoint: Endpoint::Ssh(host.clone()),
+            options,
+            selected_version: None,
+            origin,
+        })
+    }
+
     /// Connect to a daemon on a caller-validated `addr`.
     ///
     /// This explicit escape hatch preserves `host` for remote errors. Callers
@@ -781,6 +819,7 @@ impl Client {
         match &self.inner {
             ClientInner::Local(conn) => conn.poisoned.is_some(),
             ClientInner::Remote(conn) => conn.poisoned.is_some(),
+            ClientInner::Ssh(conn) => conn.poisoned.is_some(),
         }
     }
 
@@ -803,24 +842,27 @@ impl Client {
         match &mut self.inner {
             ClientInner::Local(conn) => conn.request(request, &mut self.selected_version).await,
             ClientInner::Remote(conn) => conn.request(request, &mut self.selected_version).await,
+            ClientInner::Ssh(conn) => conn.request(request, &mut self.selected_version).await,
         }
     }
 
     /// Route of the remote host this client talks to, `None` for the local daemon.
     fn remote_host(&self) -> Option<&str> {
         match &self.endpoint {
-            Endpoint::Local(_) => None,
             Endpoint::Remote { host, .. } => Some(host),
+            Endpoint::Local(_) => None,
+            Endpoint::Ssh(host) => Some(host.name()),
         }
     }
 
-    /// The host-id pin of the endpoint, `None` for the local daemon.
+    /// The host-id pin of the endpoint, `None` for the local daemon and for an
+    /// SSH host, which carries no pin.
     fn expected_host_id(&self) -> Option<&str> {
         match &self.endpoint {
-            Endpoint::Local(_) => None,
             Endpoint::Remote {
                 expected_host_id, ..
             } => expected_host_id.as_deref(),
+            Endpoint::Local(_) | Endpoint::Ssh(_) => None,
         }
     }
 
@@ -853,6 +895,7 @@ impl Client {
                     ..
                 } => (host.clone(), overlay.clone(), addr.ip()),
                 Endpoint::Local(_) => unreachable!("the pin check runs only on a remote endpoint"),
+                Endpoint::Ssh(_) => unreachable!("an SSH host carries no host-id pin"),
             };
             Err(ClientError::HostIdentityMismatch {
                 host,
@@ -1787,6 +1830,20 @@ impl Client {
                 }
                 Ok(client)
             }
+            Endpoint::Ssh(host) => {
+                let stream = crate::ssh::spawn(host, options.connect_timeout)?;
+                Ok(Self {
+                    inner: ClientInner::Ssh(Conn::new(
+                        stream,
+                        Some(host.name().to_owned()),
+                        options,
+                    )),
+                    endpoint: Endpoint::Ssh(host.clone()),
+                    options,
+                    selected_version: self.inherited_version(),
+                    origin: self.origin.clone(),
+                })
+            }
         }
     }
 
@@ -1863,6 +1920,13 @@ impl Client {
                     selected_version,
                 })
             }
+            ClientInner::Ssh(mut conn) => {
+                let selected_version = conn.subscribe(&request, &mut selected_version).await?;
+                Ok(Subscription {
+                    inner: SubscriptionInner::Ssh(conn),
+                    selected_version,
+                })
+            }
         }
     }
 
@@ -1882,6 +1946,7 @@ impl Client {
             Endpoint::Local(socket_path) => {
                 connect_raw_local_with_options(socket_path, self.options).await?
             }
+            Endpoint::Ssh(host) => connect_raw_ssh_with_options(host, self.options).await?,
             Endpoint::Remote {
                 host,
                 overlay,
@@ -2044,6 +2109,7 @@ impl Subscription {
         match &mut self.inner {
             SubscriptionInner::Local(conn) => conn.next_adapted_line(self.selected_version).await,
             SubscriptionInner::Remote(conn) => conn.next_adapted_line(self.selected_version).await,
+            SubscriptionInner::Ssh(conn) => conn.next_adapted_line(self.selected_version).await,
         }
     }
 
@@ -2057,6 +2123,7 @@ impl Subscription {
         match &mut self.inner {
             SubscriptionInner::Local(conn) => conn.next_event(self.selected_version).await,
             SubscriptionInner::Remote(conn) => conn.next_event(self.selected_version).await,
+            SubscriptionInner::Ssh(conn) => conn.next_event(self.selected_version).await,
         }
     }
 }
@@ -2477,6 +2544,44 @@ pub async fn connect_raw_local_with_options(
     ))
 }
 
+/// Open a raw, unframed connection to an explicit SSH host.
+pub async fn connect_raw_ssh(host: &crate::ssh::SshHost) -> Result<RawStream, ClientError> {
+    connect_raw_ssh_with_options(host, ClientOptions::default()).await
+}
+
+/// Open a raw, unframed connection to an explicit SSH host with explicit
+/// transport settings.
+pub async fn connect_raw_ssh_with_options(
+    host: &crate::ssh::SshHost,
+    options: ClientOptions,
+) -> Result<RawStream, ClientError> {
+    options.origin_source.resolve()?;
+    Ok(RawStream::Ssh(crate::ssh::spawn(
+        host,
+        options.connect_timeout,
+    )?))
+}
+
+/// Open an SSH attach byte stream and write the daemon's attach prelude before
+/// returning the raw transport to the caller.
+pub async fn attach_raw_ssh(
+    host: &crate::ssh::SshHost,
+    stream_id: &str,
+) -> Result<RawStream, ClientError> {
+    attach_raw_ssh_with_options(host, stream_id, ClientOptions::default()).await
+}
+
+/// Open an SSH attach byte stream with explicit transport settings.
+pub async fn attach_raw_ssh_with_options(
+    host: &crate::ssh::SshHost,
+    stream_id: &str,
+    options: ClientOptions,
+) -> Result<RawStream, ClientError> {
+    let mut stream = connect_raw_ssh_with_options(host, options).await?;
+    stream.write_attach_header(stream_id).await?;
+    Ok(stream)
+}
+
 /// Open a raw, unframed TCP connection to a daemon on `addr`.
 pub async fn connect_raw_tcp_addr(
     host: impl Into<String>,
@@ -2578,6 +2683,7 @@ impl RawStream {
         match self {
             RawStream::Local(stream) => write_attach_header(stream, stream_id).await,
             RawStream::Remote(stream) => write_attach_header(stream, stream_id).await,
+            RawStream::Ssh(stream) => write_attach_header(stream, stream_id).await,
         }
     }
 }

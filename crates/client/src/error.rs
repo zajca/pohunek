@@ -132,6 +132,41 @@ pub enum ClientError {
         reason: String,
     },
 
+    /// The explicit host configuration file is unusable.
+    ///
+    /// The reason never quotes a value from the file.
+    #[error("host configuration {path} is invalid: {reason}", path = .path.display())]
+    HostConfiguration {
+        /// The configuration file, whether or not it exists.
+        path: PathBuf,
+        /// Why the configuration cannot be used, by cause only.
+        reason: String,
+    },
+
+    /// A configured SSH host sets an option outside the admitted list.
+    #[error(
+        "host '{host}' sets ssh option '{option}', which is not one of the options that cannot \
+         influence host key trust"
+    )]
+    SshOptionNotAllowed {
+        /// Configured host name.
+        host: String,
+        /// The option key; never a value from the file.
+        option: String,
+    },
+
+    /// The `ssh` client of an SSH host could not be started.
+    #[error("cannot start {provider} for host '{host}': {source}")]
+    SshUnavailable {
+        /// Configured host name.
+        host: String,
+        /// The program that was spawned.
+        provider: String,
+        /// Why the process could not start.
+        #[source]
+        source: io::Error,
+    },
+
     /// One provider failed before a remote daemon could be dialed.
     #[error(transparent)]
     Overlay(#[from] overlay::OverlayError),
@@ -450,6 +485,38 @@ impl ClientError {
                 Some(format!(
                     "fix or remove {} and retry; POHUNEK_REMOTE_PORT must be unset or a port number",
                     path.display()
+                )),
+            ),
+            ClientError::HostConfiguration { path, reason } => ProtocolError::new(
+                ErrorClass::Configuration,
+                "host_configuration_invalid",
+                format!("host configuration {} is invalid: {reason}", path.display()),
+                Some(format!("fix or remove {} and retry", path.display())),
+            ),
+            ClientError::SshOptionNotAllowed { host, option } => ProtocolError::new(
+                ErrorClass::Configuration,
+                "ssh_option_not_allowed",
+                format!(
+                    "host '{host}' sets ssh option '{option}', which is not one of the options an \
+                     ssh host may set"
+                ),
+                Some(format!(
+                    "remove that option from host '{host}' in hosts.toml; the admitted options and \
+                     the reason each one is safe are listed in the ssh hosts section of \
+                     docs/cli.md"
+                )),
+            ),
+            ClientError::SshUnavailable {
+                host,
+                provider,
+                source,
+            } => ProtocolError::new(
+                ErrorClass::Transport,
+                "ssh_unavailable",
+                format!("cannot start {provider} for host '{host}': {source}"),
+                Some(format!(
+                    "install an OpenSSH client whose `{provider}` is on PATH, then retry host \
+                     '{host}'"
                 )),
             ),
             ClientError::Overlay(error) => overlay_error_to_protocol(error),
