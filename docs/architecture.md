@@ -2089,15 +2089,20 @@ runtime features, the integration handlers, the plugin kit, the reusable plugin
 workflows, the index format and verifier, and the release catalog. A plugin that
 needs a new core capability gets it in a core pull request first, behind a
 runtime feature. Admission happens in the index, not in a core release: a core
-release bundles the official set of its day from
+release takes the official set of its day from
 `packaging/official-plugins.lock.json`, the snapshot
 `cargo xtask plugin sync-lock` takes from the published signed index, and
 before it publishes it proves every locked plugin against its exact release
 artifacts by dispatching the plugin repository's own `release-proof.yml` at the
-locked tag and verifying the returned evidence. So an offline install of a
-release carries the official plugins that were proven with it, a plugin
-admitted after the snapshot installs from the index, and a release whose lock
-the index no longer authorizes never publishes
+locked tag and verifying the returned evidence. The reusable plugin-side proof
+workflow ships here (`.github/workflows/plugin-proof.yml`) and each plugin
+repository pins it by core tag from its caller, so a locked tag can carry a
+proof only after a plugin release pins a core tag that contains it; while no
+locked tag carries the caller, a rehearsal records the protocol as inert by
+name and a release stops before it publishes. This slice does not yet bundle the
+locked plugin archives into the release archive or the signed catalog: a host
+installs those plugins from the plugin's own release through the index, and a
+release whose lock the index no longer authorizes never publishes
 ([the guide](knowledge/guides/plugin-repositories.md#release-snapshot)). The
 four official runtimes (Pi, Codex, Claude Code and Hermes)
 are the only directories under `runtime-packages/` and `compat/`, and

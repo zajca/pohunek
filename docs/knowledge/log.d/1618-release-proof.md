@@ -30,8 +30,19 @@
   requires a successful proof, and the verdict requires the protocol of each
   mode.
 - The plugin side is the plugin repository's own `release-proof.yml` at the
-  locked tag, with the required evidence shape; the
-  [plugin repositories guide](guides/plugin-repositories.md#release-snapshot)
+  locked tag, with the required evidence shape. The reusable proof logic ships
+  here as `.github/workflows/plugin-proof.yml`, and a plugin pins it by core tag
+  from its own caller, so a locked tag gains the caller only through a new
+  plugin release that pins a core tag carrying it; no locked tag carries one
+  today. `prove` therefore asks each locked tag for the caller before it
+  dispatches anything, names every repository that has none, records the
+  protocol as `inert` in a rehearsal (never as a proof) and stops a release.
+  The [plugin repositories guide](guides/plugin-repositories.md#release-snapshot)
   states it, the owner setup it needs (the `plugin-release-prove` environment,
   the `pohunek-release-prover` App, its variable and secret), and that the
   rehearsal now stages and deletes one prerelease outside `zajca/pohunek`.
+- Step 6 of the issue (signing the locked entries into the release catalog and
+  bundling their archives under `runtime/`) and the offline-install regression
+  of #1011 and #1013 are not in this change: they are downstream of a proof
+  that cannot run before the plugin side ships, and the catalog and the
+  installer have no plugin-package contract yet.

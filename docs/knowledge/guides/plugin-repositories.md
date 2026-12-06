@@ -469,12 +469,14 @@ every checkbox links one doc line:
 
 ## Release snapshot
 
-From the release that ships the snapshot, a core release bundles the official
-set of its day from `packaging/official-plugins.lock.json`, a snapshot of the
-official tier of the index. The release proves every locked plugin against its
-exact artifacts before it ships, so an offline install of a release carries the
-official plugins that were proven with it. Plugins admitted after the snapshot
-install from the index.
+From the release that ships the snapshot, a core release takes the official set
+of its day from `packaging/official-plugins.lock.json`, a snapshot of the
+official tier of the index, and proves every locked plugin against its exact
+artifacts before it ships. The plugin archives themselves are not bundled into
+the core release archive or its signed catalog yet: a host installs a locked
+plugin from the plugin's own release through the index, exactly as it installs
+one admitted after the snapshot. What the release does with the lock is refuse
+to publish while a locked plugin is unproven.
 
 **The lock.** `packaging/official-plugins.lock.json` (schema 1) is the
 release's reproducible input. One entry per official runtime package, sorted by

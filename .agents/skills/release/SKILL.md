@@ -63,9 +63,9 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    ```
 
    Before it writes anything, review the official plugin snapshot the release
-   bundles. The script runs `cargo xtask plugin sync-lock` on the release tree
+   takes. The script runs `cargo xtask plugin sync-lock` on the release tree
    and commits the rewritten `packaging/official-plugins.lock.json` with the
-   version bump, so the release bundles the official set of its day. Run the
+   version bump, so the release records the official set of its day. Run the
    same command yourself first to see the diff: it reads the published signed
    index, verifies it, and records one entry per official plugin at its highest
    admitted version. `cargo xtask plugin lock-check` prints the drift without
