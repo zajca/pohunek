@@ -1451,7 +1451,6 @@ mod tests {
             PackageErrorKind::TrustAnchorInvalid,
             PackageErrorKind::Incompatible,
             PackageErrorKind::DescriptorInvalid,
-            PackageErrorKind::PackageIdReserved,
             PackageErrorKind::RuntimeNotClaimable,
             PackageErrorKind::RuntimeConflict,
             PackageErrorKind::NotInstalled,
