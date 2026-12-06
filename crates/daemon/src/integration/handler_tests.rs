@@ -169,6 +169,7 @@ fn the_registry_is_a_closed_set_of_unique_ids() {
             CODEX_ID,
             CLAUDE_ID,
             "claude-launch-hook-v1",
+            "codex-launch-hook-v1",
             "hermes-hook-v1",
             "muse-hook-v1",
             "cline-hook-v1",

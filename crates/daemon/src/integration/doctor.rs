@@ -287,6 +287,68 @@ fn warning_finding(
     }
 }
 
+/// Maps a status warning of a launch-injected integration to its finding, or
+/// `None` when `warning` is none of those.
+///
+/// Every one of them is a state with its own fix that the launch survives, so
+/// each is a warning and none names an install.
+fn classify_launch_warning(warning: &str, agent_label: &str) -> Option<IntegrationFinding> {
+    let uninstall = |product: &str, handler: &str| {
+        format!(
+            "run `pohunek integration uninstall --agent {agent_label}` on the daemon host to switch to launch injection, once no session or host profile still uses a {product} package version that installs its hooks (`{handler}`), whose sessions report only through them"
+        )
+    };
+    // The installed hooks are used instead of the injected ones, so a
+    // still-registered earlier delivery is a choice to undo, not a failure.
+    if warning.starts_with(super::claude_launch::LEGACY_HOOKS_WARNING_PREFIX) {
+        return Some(warning_finding(
+            IntegrationFindingCode::LegacyHooksInstalled,
+            warning,
+            uninstall("Claude", super::claude_launch::COEXISTING_HANDLER_ID),
+        ));
+    }
+    if warning.starts_with(super::codex_launch::LEGACY_HOOKS_WARNING_PREFIX) {
+        return Some(warning_finding(
+            IntegrationFindingCode::LegacyHooksInstalled,
+            warning,
+            uninstall("Codex", super::codex_launch::COEXISTING_HANDLER_ID),
+        ));
+    }
+    // The launch still injects, so the file is a repair, never an install.
+    if warning.starts_with(super::claude_launch::UNINSPECTED_WARNING_PREFIX) {
+        return Some(warning_finding(
+            IntegrationFindingCode::ProviderConfigInvalid,
+            warning,
+            "inspect and repair the agent's settings.json by hand (owner, mode, type, contents), then re-run the doctor",
+        ));
+    }
+    if warning.starts_with(super::codex_launch::UNINSPECTED_WARNING_PREFIX) {
+        return Some(warning_finding(
+            IntegrationFindingCode::ProviderConfigInvalid,
+            warning,
+            "inspect and repair the agent's hooks.json and config.toml by hand (owner, mode, type, contents), then re-run the doctor",
+        ));
+    }
+    // The user's own switch, which the daemon never overrides: nothing reports
+    // while it is set, but it is the user's choice to undo, so it never fails
+    // the doctor.
+    if warning.starts_with(super::claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {
+        return Some(warning_finding(
+            IntegrationFindingCode::ClaudeHooksDisabled,
+            warning,
+            "remove the user's `disableAllHooks` from the agent's settings.json, then re-run the doctor",
+        ));
+    }
+    if warning.starts_with(super::codex_launch::HOOKS_DISABLED_WARNING_PREFIX) {
+        return Some(warning_finding(
+            IntegrationFindingCode::CodexHooksFeatureDisabled,
+            warning,
+            "remove `hooks = false` from the `[features]` table of the agent's config.toml, then re-run the doctor",
+        ));
+    }
+    None
+}
+
 /// Maps one status warning to its cause and remediation.
 pub(super) fn classify_warning(
     warning: &str,
@@ -295,9 +357,6 @@ pub(super) fn classify_warning(
 ) -> IntegrationFinding {
     let install =
         format!("run `pohunek integration install --agent {agent_label}` on the daemon host");
-    let uninstall = format!(
-        "run `pohunek integration uninstall --agent {agent_label}` on the daemon host to switch to launch injection, once no session or host profile still uses a Claude package version that installs its hooks (`claude-hook-v1`), whose sessions report only through them"
-    );
     let repair = format!(
         "inspect and repair the file or directory the finding names by hand (owner, mode, type, contents), then {install}"
     );
@@ -306,32 +365,8 @@ pub(super) fn classify_warning(
     } else {
         install.clone()
     };
-    if warning.starts_with(super::claude_launch::LEGACY_HOOKS_WARNING_PREFIX) {
-        // The installed hooks are used instead, so a still-registered earlier
-        // delivery is a choice to undo, not a failure.
-        return warning_finding(
-            IntegrationFindingCode::LegacyHooksInstalled,
-            warning,
-            uninstall,
-        );
-    }
-    if warning.starts_with(super::claude_launch::UNINSPECTED_WARNING_PREFIX) {
-        // The launch still injects, so the file is a repair, never an install.
-        return warning_finding(
-            IntegrationFindingCode::ProviderConfigInvalid,
-            warning,
-            "inspect and repair the agent's settings.json by hand (owner, mode, type, contents), then re-run the doctor",
-        );
-    }
-    if warning.starts_with(super::claude_launch::HOOKS_DISABLED_WARNING_PREFIX) {
-        // The user's own switch, which the daemon never overrides: nothing
-        // reports while it is set, but it is the user's choice to undo, so it
-        // never fails the doctor.
-        return warning_finding(
-            IntegrationFindingCode::ClaudeHooksDisabled,
-            warning,
-            "remove the user's `disableAllHooks` from the agent's settings.json, then re-run the doctor",
-        );
+    if let Some(finding) = classify_launch_warning(warning, agent_label) {
+        return finding;
     }
     let (code, remediation) = if super::is_ambiguous_owner_warning(warning) {
         (

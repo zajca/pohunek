@@ -187,9 +187,10 @@ Never pass `--arg`. In every mode first run the same command with
 create it only after the user accepts (in automatic mode, only with the
 `profiles` grant).
 
-After creating a profile over a runtime that installs its hooks (Codex), its
-home needs hooks; a Claude profile needs none, because the Claude package
-injects them into every launch and its status is already `current`. From
+After creating a profile over a runtime that installs its hooks (a package
+older than Claude 2.4.0 or Codex 1.11.0), its home needs hooks; a profile over
+the current Claude or Codex package needs none, because the package injects
+them into every launch and its status is already `current`. From
 `pohunek integration status --all-profiles --json`, list for the user each
 expected asset path and registration path of the report for that profile's
 home, ask, and only after the user accepts run

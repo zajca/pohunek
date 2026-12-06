@@ -40,6 +40,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ed25519_dalek::SigningKey;
+use futures::FutureExt as _;
 use native::Installation;
 use package::{IndexChannel, ANCHOR_FILE_NAME, INDEX_CHANNEL_FILE_NAME};
 
@@ -58,6 +59,7 @@ use pohunek_platform::supervisor::UnitEnvironment;
 use pohunek_service_config::runtimes::{EnsureReport, PackageStatus};
 use pohunek_test_support::catalog::{key_id, test_key};
 use pohunek_test_support::fs::copy_shell_image;
+use pohunek_test_support::wait::wait_until;
 use pohunek_test_support::workspace_root;
 use protocol::{method, SessionId, SessionNewParams};
 use serde_json::{json, Value};
@@ -1378,8 +1380,16 @@ async fn start_agent(installation: &Installation, profile: &str, cwd: &Path) -> 
 
 /// Waits until the session reports `native` as its provider-native id. The
 /// daemon learns it only from the `SessionStart` hook the agent fired.
-async fn wait_native_reference(installation: &Installation, session: &str, native: &str) {
-    native::eventually(&format!("{session} reports {native}"), || async {
+/// The failure carries the fake agents' log, which says what each launch
+/// received and what its hook did.
+async fn wait_native_reference(
+    installation: &Installation,
+    session: &str,
+    native: &str,
+    log: &Path,
+) {
+    let what = format!("{session} reports {native}");
+    let wait = wait_until(&what, || async {
         installation
             .client()
             .await
@@ -1387,8 +1397,18 @@ async fn wait_native_reference(installation: &Installation, session: &str, nativ
             .await
             .ok()
             .filter(|info| info.native_session_id.as_deref() == Some(native))
-    })
-    .await;
+    });
+    if let Err(panic) = std::panic::AssertUnwindSafe(wait).catch_unwind().await {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("the wait panicked");
+        panic!(
+            "{reason}\nagent log:\n{}",
+            fs::read_to_string(log).unwrap_or_else(|error| format!("unreadable: {error}"))
+        );
+    }
 }
 
 /// Stops a session the scenario started, so no agent writes into the
@@ -1605,8 +1625,8 @@ async fn first_run_sets_up_claude_and_codex(host: &FreshHost) {
         version_dir.join(RUNTIME_DIR).join(CATALOG_FILE).is_file(),
         "the release catalog is installed with the version"
     );
-    // Claude's hooks are injected per launch, so setup registers none in its
-    // home; the launch below still reports through them.
+    // The hooks of Claude and Codex are injected per launch, so setup registers
+    // none in either home; the launches below still report through them.
     let claude_home = host.home.join(".claude");
     assert!(!claude_home.join("hooks").exists());
     assert!(
@@ -1615,12 +1635,19 @@ async fn first_run_sets_up_claude_and_codex(host: &FreshHost) {
             .contains(STATE_HOOK),
         "claude's settings register no hook"
     );
-    assert!(host.home.join(".codex").join(STATE_HOOK).is_file());
+    let codex_home = host.home.join(".codex");
+    assert!(!codex_home.join(STATE_HOOK).exists());
+    assert!(
+        !fs::read_to_string(codex_home.join("hooks.json"))
+            .unwrap_or_default()
+            .contains(STATE_HOOK),
+        "codex's hooks.json registers no hook"
+    );
 
     let claude = start_agent(&host.installation, "claude", &host.home).await;
     let codex = start_agent(&host.installation, "codex", &host.home).await;
-    wait_native_reference(&host.installation, &claude, CLAUDE_NATIVE_ID).await;
-    wait_native_reference(&host.installation, &codex, CODEX_NATIVE_ID).await;
+    wait_native_reference(&host.installation, &claude, CLAUDE_NATIVE_ID, &host.log).await;
+    wait_native_reference(&host.installation, &codex, CODEX_NATIVE_ID, &host.log).await;
     let launches = fs::read_to_string(&host.log).expect("the agent log");
     for native in [CLAUDE_NATIVE_ID, CODEX_NATIVE_ID] {
         assert!(
@@ -1690,19 +1717,22 @@ async fn a_fresh_host_is_set_up_by_one_run_and_a_rerun_changes_nothing() {
     );
 }
 
-/// A positive selection changes only the selected home: with `codex` selected
-/// the Codex hook is installed and the Claude home stays byte-identical
-/// (Claude's hooks are injected per launch, so no run writes there).
+/// A positive selection that names a home whose hooks are injected per launch
+/// is accepted and writes nothing: the plan still lists `codex`, because the
+/// host has that home and its hooks are in effect, but the daemon reports the
+/// home `current`, so no hook is installed and neither the Claude nor the Codex
+/// home changes by a byte.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(
     target_os = "linux",
     ignore = "requires POHUNEK_SYSTEMD_E2E=1, a systemd user manager, and built daemon/worker binaries"
 )]
-async fn a_positive_hook_selection_installs_only_the_selected_home() {
+async fn a_positive_hook_selection_of_a_per_launch_home_is_accepted_and_writes_nothing() {
     let host = FreshHost::new();
     let claude_home = host.home.join(".claude");
     let codex_home = host.home.join(".codex");
-    let claude_before = state_of(std::slice::from_ref(&claude_home));
+    let homes = [claude_home, codex_home];
+    let homes_before = state_of(&homes);
     let selection: HookSelection = "codex".parse().expect("a valid selection");
 
     let planned = plan_selecting(
@@ -1718,21 +1748,62 @@ async fn a_positive_hook_selection_installs_only_the_selected_home() {
         .await
         .expect("the selection applies");
 
-    let attempted: Vec<&str> = outcome
-        .hooks
-        .iter()
-        .map(|hook| hook.integration.as_str())
-        .collect();
-    assert_eq!(attempted, ["codex"], "{:?}", outcome.hooks);
+    assert!(
+        outcome.hooks.is_empty(),
+        "no hook is installed for a home that is current: {:?}",
+        outcome.hooks
+    );
+    assert!(outcome.verdict.hooks_failed.is_empty());
+    assert_eq!(
+        state_of(&homes),
+        homes_before,
+        "neither agent home changes by a byte"
+    );
+}
+
+/// A home whose user switched hooks off (`[features] hooks = false`) is not
+/// overridden by setup: it writes nothing there and reports the daemon's
+/// warning as a hook gap, so the owner sees at setup time that no hook runs.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires POHUNEK_SYSTEMD_E2E=1, a systemd user manager, and built daemon/worker binaries"
+)]
+async fn a_selected_home_with_hooks_switched_off_is_left_alone_and_reported() {
+    let host = FreshHost::new();
+    let codex_home = host.home.join(".codex");
+    let config = codex_home.join("config.toml");
+    fs::write(&config, "[features]\nhooks = false\n").expect("write the user's config.toml");
+    let homes = [codex_home];
+    let homes_before = state_of(&homes);
+    let selection: HookSelection = "codex".parse().expect("a valid selection");
+
+    let planned = plan_selecting(
+        &host.installation.context,
+        &host.release,
+        &host.planner,
+        &selection,
+    )
+    .await
+    .expect("plan the selection");
+    let outcome = apply(&host.installation.context, planned, &host.planner)
+        .await
+        .expect("the selection applies");
+
+    assert_eq!(
+        state_of(&homes),
+        homes_before,
+        "the user's choice is not overridden"
+    );
     assert!(outcome.verdict.hooks_failed.is_empty());
     assert!(
-        codex_home.join(STATE_HOOK).is_file(),
-        "the Codex hook is installed"
-    );
-    assert_eq!(
-        state_of(std::slice::from_ref(&claude_home)),
-        claude_before,
-        "the Claude home is byte-identical"
+        outcome
+            .verdict
+            .hook_gaps
+            .iter()
+            .any(|gap| gap.starts_with("codex: ") && gap.contains("hooks")),
+        "the switched-off hooks are reported: {:?}",
+        outcome.verdict.hook_gaps
     );
 }
 

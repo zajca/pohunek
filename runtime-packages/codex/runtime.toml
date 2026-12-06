@@ -7,17 +7,18 @@
 
 schema = 1
 id = "pohunek.runtime.codex"
-version = "1.10.0"
+version = "1.11.0"
 runtime_api = 1
-requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1"]
+requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1", "integration-codex-launch-hook-v1"]
 
 [runtime]
 id = "codex"
 name = "Codex"
 program = "codex"
-# No launch arguments: the `codex-hook-v1` handler adds `--no-daemon` to every
-# launch (create and resume), profile sessions included. Without it a second session on one CODEX_HOME would
-# attach to the first session's managed daemon and misattribute its hooks.
+# No launch arguments: the `codex-launch-hook-v1` handler adds `--no-daemon` and
+# the hook registration to every launch (create and resume), profile sessions
+# included. Without `--no-daemon` a second session on one CODEX_HOME would attach
+# to the first session's managed daemon and misattribute its hooks.
 args = []
 detect_manifest = "detect.toml"
 prompt_arg = true
@@ -30,8 +31,9 @@ prompt_arg = true
 # minimum or of the first unsupported release.
 version_probe = { parser = "semver-prerelease-line-v1", args = ["--version"], min = "0.164.0", below = "1.0.0", line = "codex-cli {version}" }
 
-# The `codex-hook-v1` handler adds `--no-daemon` to every launch, which keeps
-# the session's app-server a child of its own TUI.
+# The `codex-launch-hook-v1` handler adds `--no-daemon` to every launch, which
+# keeps the session's app-server a child of its own TUI, and contributes the
+# per-launch hook registration, so the local handler stays required.
 [placement]
 mode = "in_process"
 keep_local_handler = true
@@ -61,7 +63,7 @@ args = ["resume", "{reference}"]
 strategy = "hook"
 
 [integration]
-handler = "codex-hook-v1"
+handler = "codex-launch-hook-v1"
 hook_schema = "identity-subagent-v1"
 
 # Where Codex keeps its settings and hook registration: the variable it reads

@@ -59,9 +59,11 @@ Current releases list the Linux x86_64 and aarch64 glibc and musl targets, and A
 (aarch64-apple-darwin). `pohunek doctor` must report the
 `catalog_trust_anchor` check as `ok` first. Installing `codex.tar.zst`,
 `claude.tar.zst` or `hermes.tar.zst` makes the package the only source of that
-runtime (see [Official aliases](#official-aliases)); install the Codex or
-Claude hooks afterwards with `pohunek integration install --agent codex` or
-`--agent claude`, and the Hermes operator plugin as the
+runtime (see [Official aliases](#official-aliases)); the Codex and Claude
+packages inject their hooks into every launch, so they need no hook install (a
+Codex package before 1.11.0 or a Claude package before 2.4.0 still installs its
+hooks with `pohunek integration install --agent codex` or `--agent claude`).
+Install the Hermes operator plugin as the
 [Hermes operator](hermes-operator.md) guide describes.
 `--no-enable` stages a package until `plugin enable`. `docs/install.md` has the complete procedure.
 A `pohunek service upgrade` runs this install for the release's packages it needs
@@ -127,6 +129,7 @@ The features this core implements:
 | `package-setup-v1` | 0.45.0 | `[setup.<name>]` (see [Declaring package setup entries](#declaring-package-setup-entries)) |
 | `transcripts-cline-session-v1` | 0.45.0 | `[transcripts] parser = "cline-session-v1"` (see [Cline session manifests](#cline-session-manifests)) |
 | `integration-claude-launch-hook-v1` | 0.46.0 | `integration.handler = "claude-launch-hook-v1"` |
+| `integration-codex-launch-hook-v1` | 0.46.0 | `integration.handler = "codex-launch-hook-v1"` |
 | `integration-pi-launch-hook-v1` | 0.46.0 | `integration.handler = "pi-launch-hook-v1"` |
 | `placement-owned-helper-v1` | 0.46.0 | `[placement] owned_helpers` |
 | `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
@@ -900,6 +903,22 @@ that uninstall, and the doctor reports `legacy_hooks_installed` (severity
 `warning`). Profile arguments that already set `--settings` are refused with
 `integration_launch_arg_conflict`. The details are in
 [Claude package: hook delivery](claude-package.md#hook-delivery).
+`codex-launch-hook-v1` (feature `integration-codex-launch-hook-v1`, hook
+schema `identity-subagent-v1`) does the same for Codex: every create and resume
+places the two Codex reporter scripts as launch-input files and passes
+`--no-daemon` and one `-c hooks=<inline table>` override that registers the
+seven managed hooks against them and carries their trust records under
+`hooks.state."/<session-flags>/config.toml:<event>:0:0"`, so the hooks run
+trusted as Codex's `SessionFlags` config layer beside the user's own hooks. It
+injects no `notify` and never bypasses hook trust. `install` writes no hooks,
+`status` reports `current` with no asset paths, and `uninstall` removes a
+`codex-hook-v1` install through its own removal rules. While the launch's
+`hooks.json` still registers a command the `codex-hook-v1` installer owns, the
+launch injects only `--no-daemon` and carries a `hook` warning naming that
+uninstall (doctor: `legacy_hooks_installed`). Profile arguments that already
+set the `hooks` key through `-c` or `--config` are refused with
+`integration_launch_arg_conflict`. The details are in
+[Codex package: hook delivery](codex-package.md#hook-delivery).
 `pi-launch-hook-v1` (feature `integration-pi-launch-hook-v1`, hook schema
 `identity-prompt-v1`) writes one session-private extension and passes it with
 `-e`, beside the user's own Pi extensions and without touching the config
@@ -1669,9 +1688,10 @@ references the old version. The integration of a version is the pair of its
 `[integration]` handler id and hook schema id, or none; versions of one package
 are compatible only when the pairs are equal (adding or dropping an integration
 is a difference too), with two exceptions: `claude-hook-v1` and
-`claude-launch-hook-v1` with the same hook schema are compatible, because a
-launch of the launch delivery injects nothing while the install delivery's hooks
-are registered, so a session of either version reports exactly once; and a
+`claude-launch-hook-v1`, and `codex-hook-v1` and `codex-launch-hook-v1`, with
+the same hook schema are compatible, because a launch of the launch delivery
+injects nothing while the install delivery's hooks are registered, so a session
+of either version reports exactly once; and a
 handler that injects its hooks at launch is compatible with a version that
 declares no integration, because that older version installed nothing and the
 launch hook writes only session-private input. A retained version whose

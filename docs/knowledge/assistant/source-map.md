@@ -619,6 +619,7 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/integration/handler.rs`
 - `crates/daemon/src/integration/homes.rs`
 - `crates/daemon/src/integration/provider_handlers.rs`
+- `crates/daemon/src/integration/codex_launch.rs` — `codex-launch-hook-v1`: the per-launch `--no-daemon -c hooks=<inline table>` override that registers the managed Codex hooks with their `SessionFlags` trust records, the `hooks` key conflict refusal, and the legacy-registration and `features.hooks = false` inspection behind `legacy_hooks_installed` and `codex_hooks_feature_disabled`.
 - `crates/daemon/src/integration/claude_launch.rs` — `claude-launch-hook-v1`: the per-launch Claude hook document passed with `--settings`, the `--settings` conflict refusal, and the legacy-registration and `disableAllHooks` inspection behind `legacy_hooks_installed` and `claude_hooks_disabled`.
 - `crates/daemon/src/integration/pi/mod.rs` — `pi-launch-hook-v1`: the per-launch Pi extension passed with `-e`, its install/status/uninstall shape, and the `RootInProcess` identity and prompt-acceptance contract it relies on.
 - `crates/daemon/src/integration/pi/extension.js` — the Pi extension compiled into the daemon: root-process identity, release and prompt-acceptance reports with a bounded worker socket and hook trace.

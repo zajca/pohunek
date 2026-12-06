@@ -31,7 +31,7 @@ The assistant must:
   be real, effective-UID-owned, and not group/world writable. Ancestors above the
   selected root are outside this chain so normal home/XDG paths are not rejected
   solely because a shared system ancestor exists.
-- A handler that injects its hooks per launch (`claude-launch-hook-v1`, `pi-launch-hook-v1`) writes
+- A handler that injects its hooks per launch (`claude-launch-hook-v1`, `codex-launch-hook-v1`, `pi-launch-hook-v1`) writes
   them only into the session's private state directory (directory `0700`,
   reporter scripts `0500`, the hooks-only settings document or the Pi
   extension `0600`), outside the worktree, the session `TMPDIR` and the config

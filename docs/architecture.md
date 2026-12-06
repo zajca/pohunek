@@ -2190,8 +2190,10 @@ Trust boundary:
     id and runtime id (reserved or not, so Pi too) (`RuntimeHost::newer_adopter`, `recovery_definition` in
     `crates/daemon/src/session/resume.rs`);
   - the newer version must keep the integration (or move between the coexisting
-    `claude-hook-v1` and `claude-launch-hook-v1` with the same hook schema), the
-    native reference check and the frozen launch contract;
+    install and launch handlers of one runtime, `claude-hook-v1` and
+    `claude-launch-hook-v1` or `codex-hook-v1` and `codex-launch-hook-v1`, with
+    the same hook schema), the native reference check and the frozen launch
+    contract;
   - a session launched from a profile is adopted only when that profile pins the
     newer version;
   - anything else resolves the exact digest, and a live session is always

@@ -42,9 +42,9 @@ pohunek host discover
 
 # Start Codex on the build box, in a fresh worktree, with its first prompt.
 # Codex (like Claude Code and Hermes) is served only by its official package:
-# install it on buildbox first, then its hooks with `pohunek integration install
-# --agent codex` (docs/install.md, "Install official runtime packages from the
-# release archive").
+# install it on buildbox first; every launch injects its hooks, so nothing is
+# written into ~/.codex (docs/install.md, "Install official runtime packages from
+# the release archive").
 # The project name resolves on buildbox; no filesystem path crosses the wire.
 pohunek session new --host buildbox --project myapp --agent codex \
   --branch feat/parser --input "Fix the parser fuzz failures." --yes
@@ -174,12 +174,13 @@ Rules:
 4. Verify with `pohunek doctor --json`, `pohunek service status --json`,
    `pohunek health --json`, and `pohunek host inspect local --json`. Report
    every warning; fix only what I approve.
-5. Ask me before running `pohunek integration install --agent <runtime>`: it
-   has no dry run and installs a SessionStart hook into that runtime's config
-   home (for Claude Code `~/.claude`, for Codex `~/.codex`). Claude Code and
-   Codex are served only by their official packages, so their hooks install
-   only after the package does. Tell me which runtimes and configuration files
-   it will touch and wait for my approval.
+5. Claude Code and Codex inject their hooks into every launch and write
+   nothing into `~/.claude` or `~/.codex`, so they need no hook install. Ask me
+   before running `pohunek integration install --agent <runtime>` for a runtime
+   whose package still installs its hooks (a Codex package before 1.11.0, a
+   Claude package before 2.4.0): it has no dry run and installs a SessionStart
+   hook into that runtime's config home. Tell me which runtimes and
+   configuration files it will touch and wait for my approval.
 6. Run `pohunek agent-skill` and save its output as a skill or instruction file
    in your own harness, so later sessions know how to drive pohunek. Tell me
    where you saved it.
