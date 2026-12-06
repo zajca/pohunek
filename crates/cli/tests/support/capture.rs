@@ -12,6 +12,7 @@
 
 // Rust guideline compliant 2026-10-13
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -126,6 +127,12 @@ impl RecordingRoot {
         fs::create_dir_all(&path).expect("create a recording directory");
         path
     }
+
+    /// The root itself, for a caller that has to inspect or reap what runs
+    /// below it.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
 }
 
 impl Drop for RecordingRoot {
@@ -161,6 +168,45 @@ pub(crate) fn write_capture(
         )
         .expect("write the title");
     }
+}
+
+/// Writes one captured startup dialog as `<name>.json`: the release it was
+/// captured from, the terminal width, the visible rows and the raw PTY bytes
+/// that drew them (`raw_hex`), so a scenario can replay exactly what the agent
+/// wrote. `root` is replaced by [`NEUTRAL_ROOT`] in the rows and the bytes.
+pub(crate) fn write_dialog_capture(
+    directory: &Path,
+    name: &str,
+    version: &str,
+    columns: u16,
+    root: &str,
+    rows: &[String],
+    raw: &[u8],
+) {
+    fs::create_dir_all(directory).expect("create the capture directory");
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| row.replace(root, NEUTRAL_ROOT))
+        .collect();
+    let raw = replace_bytes(raw, root.as_bytes(), NEUTRAL_ROOT.as_bytes());
+    let mut raw_hex = String::with_capacity(raw.len() * 2);
+    for byte in &raw {
+        write!(raw_hex, "{byte:02x}").expect("write into a string");
+    }
+    let capture = serde_json::json!({
+        "codex_version": version,
+        "columns": columns,
+        "rows": rows,
+        "raw_hex": raw_hex,
+    });
+    fs::write(
+        directory.join(format!("{name}.json")),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&capture).expect("serialize the capture")
+        ),
+    )
+    .expect("write the captured dialog");
 }
 
 /// The raw bytes of a `session output --json` result (its `ok` object or the
@@ -254,6 +300,23 @@ pub(crate) fn write_program_status(directory: &Path, name: &str, raw: &[u8]) {
     .expect("write the program-status golden");
 }
 
+/// `bytes` with every occurrence of `from` replaced by `to`, so a captured PTY
+/// stream stays byte-exact around a replaced path.
+fn replace_bytes(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut replaced = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if !from.is_empty() && bytes[index..].starts_with(from) {
+            replaced.extend_from_slice(to);
+            index += from.len();
+        } else {
+            replaced.push(bytes[index]);
+            index += 1;
+        }
+    }
+    replaced
+}
+
 /// Offset of the first occurrence of `needle` in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
@@ -270,4 +333,53 @@ fn terminator(body: &[u8]) -> Option<(usize, usize)> {
             0x1b if body.get(index + 1) == Some(&b'\\') => Some((index, 2)),
             _ => None,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_bytes_rewrites_every_occurrence_and_leaves_the_rest() {
+        assert_eq!(
+            replace_bytes(b"/a/x and /a/y", b"/a", b"/b"),
+            b"/b/x and /b/y"
+        );
+        assert_eq!(replace_bytes(b"keep /x/y", b"/a", b"/b"), b"keep /x/y");
+        assert_eq!(replace_bytes(b"nothing", b"", b"/b"), b"nothing");
+        // Bytes that are not UTF-8 survive the replacement untouched.
+        assert_eq!(replace_bytes(b"\xff/a\xfe", b"/a", b"/b"), b"\xff/b\xfe");
+    }
+
+    #[test]
+    fn a_dialog_capture_round_trips_through_its_json() {
+        let root = pohunek_test_support::tempdir().expect("tempdir");
+        let rows = [
+            String::from("  /dev/shm/ph-codex/cwd"),
+            String::from("text"),
+        ];
+        write_dialog_capture(
+            root.path(),
+            "trust-80",
+            "0.164.0",
+            80,
+            "/dev/shm/ph-codex",
+            &rows,
+            b"drew /dev/shm/ph-codex/cwd",
+        );
+        let document = fs::read_to_string(root.path().join("trust-80.json"))
+            .expect("read the written capture");
+        let capture: serde_json::Value =
+            serde_json::from_str(&document).expect("parse the capture");
+        assert_eq!(capture["codex_version"], "0.164.0");
+        assert_eq!(capture["columns"], 80);
+        assert_eq!(capture["rows"][0], format!("  {NEUTRAL_ROOT}/cwd"));
+        assert_eq!(capture["rows"][1], "text");
+        let raw_hex = capture["raw_hex"].as_str().expect("raw_hex");
+        let raw: Vec<u8> = (0..raw_hex.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&raw_hex[offset..offset + 2], 16).expect("hex"))
+            .collect();
+        assert_eq!(raw, format!("drew {NEUTRAL_ROOT}/cwd").as_bytes());
+    }
 }

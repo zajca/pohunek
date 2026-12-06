@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use captures::HomeSeed;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use package::directory::build_directory_archive;
@@ -54,6 +55,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 #[cfg(target_os = "linux")]
 #[path = "codex_package/launch_hooks.rs"]
 mod launch_hooks;
+
+#[path = "codex_package/captures.rs"]
+mod captures;
 
 #[path = "support/capture.rs"]
 mod capture;
@@ -112,7 +116,7 @@ const GOLDEN_MANIFEST_NAME: &str = "codex";
 pub(super) const PACKAGE_ID: &str = "pohunek.runtime.codex";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.11.0";
+const PACKAGE_VERSION: &str = "1.12.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -1059,20 +1063,25 @@ fn the_folder_trust_rule_needs_the_dialog_heading_at_the_top_of_the_screen() {
     assert_eq!(screen_activity(&definition, &buried, 80), None);
 }
 
-/// Captures of the startup update popup, copied from the independent real-PTY
-/// recordings behind #1114: `popup_w<columns>.txt` at 80, 100 and 160 columns.
-/// The real popup set no terminal title, so the stale title this rule must
-/// survive is only ever synthetic.
+/// Captures of the startup update popup: `popup_w<columns>.txt` at 80, 100 and
+/// 160 columns. The locked release's captures were written by
+/// `capture_the_real_codex_update_popup`; the previous release's are the
+/// recordings the package kept before, beside the rest of its screen set. The
+/// real popup set no terminal title, so the stale title this rule must survive
+/// is only ever synthetic.
 const POPUP_CAPTURES_DIR: &str = "compat/codex/screens/update-popup";
+
+/// Captures of [`PREVIOUS_RELEASE`]'s popup, beside its other screens.
+const PREVIOUS_POPUP_CAPTURES_DIR: &str = "compat/codex/screens/n-1/update-popup";
 
 /// Columns the popup was captured at, widest to narrowest.
 const POPUP_CAPTURE_COLUMNS: [u16; 3] = [160, 100, 80];
 
 /// The popup rule reads the measured update popup as blocked from the screen
-/// at every captured width, and a synthetic stale idle title under the popup
-/// changes nothing: the screen blocker outranks the title's idle rule. The
-/// grid is as tall as the capturing terminal's visible rows, so feeding the
-/// measured rows cannot scroll the top of the screen away.
+/// at every captured width of both captured releases, and a synthetic stale idle
+/// title under the popup changes nothing: the screen blocker outranks the
+/// title's idle rule. The grid is as tall as the capturing terminal's visible
+/// rows, so feeding the measured rows cannot scroll the top of the screen away.
 #[test]
 fn the_startup_update_prompt_rule_blocks_the_measured_popup_and_outranks_a_stale_title() {
     let definition = installed_definition();
@@ -1090,39 +1099,50 @@ fn the_startup_update_prompt_rule_blocks_the_measured_popup_and_outranks_a_stale
         },
         manifest: Some(Arc::clone(definition.manifest())),
     };
-    for columns in POPUP_CAPTURE_COLUMNS {
-        let capture = fs::read_to_string(
-            workspace_root()
-                .join(POPUP_CAPTURES_DIR)
-                .join(format!("popup_w{columns}.txt")),
-        )
-        .unwrap_or_else(|error| panic!("read the {columns}-column popup capture: {error}"));
-        let rows: Vec<String> = capture.lines().map(str::to_owned).collect();
-        let feed = |title: Option<&str>| {
-            let mut detector = Detector::new(
-                u16::try_from(rows.len()).expect("capture rows"),
-                columns,
-                Instant::now(),
-                config.clone(),
+    let locked = locked_release();
+    for (directory, version) in [
+        (POPUP_CAPTURES_DIR, locked.as_str()),
+        (PREVIOUS_POPUP_CAPTURES_DIR, PREVIOUS_RELEASE),
+    ] {
+        for columns in POPUP_CAPTURE_COLUMNS {
+            let capture = fs::read_to_string(
+                workspace_root()
+                    .join(directory)
+                    .join(format!("popup_w{columns}.txt")),
+            )
+            .unwrap_or_else(|error| panic!("read the {columns}-column popup capture: {error}"));
+            let rows: Vec<String> = capture.lines().map(str::to_owned).collect();
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains(&format!("· {version} →"))),
+                "{directory}/popup_w{columns}.txt was captured on {version}: {rows:?}"
             );
-            detector.feed(Instant::now(), &frame_bytes(title, &rows))
-        };
-        assert_eq!(
-            feed(None)
-                .iter()
-                .rfind(|transition| transition.source == StateSource::Screen)
-                .map(|transition| (transition.activity, transition.source)),
-            Some((AgentActivity::Blocked, StateSource::Screen)),
-            "{columns} columns: the popup is blocked from the screen"
-        );
-        assert_eq!(
-            feed(Some("work"))
-                .iter()
-                .rfind(|transition| transition.source != StateSource::Process)
-                .map(|transition| (transition.activity, transition.source)),
-            Some((AgentActivity::Blocked, StateSource::Screen)),
-            "{columns} columns: the popup outranks a stale idle title"
-        );
+            let feed = |title: Option<&str>| {
+                let mut detector = Detector::new(
+                    u16::try_from(rows.len()).expect("capture rows"),
+                    columns,
+                    Instant::now(),
+                    config.clone(),
+                );
+                detector.feed(Instant::now(), &frame_bytes(title, &rows))
+            };
+            assert_eq!(
+                feed(None)
+                    .iter()
+                    .rfind(|transition| transition.source == StateSource::Screen)
+                    .map(|transition| (transition.activity, transition.source)),
+                Some((AgentActivity::Blocked, StateSource::Screen)),
+                "{directory} at {columns} columns: the popup is blocked from the screen"
+            );
+            assert_eq!(
+                feed(Some("work"))
+                    .iter()
+                    .rfind(|transition| transition.source != StateSource::Process)
+                    .map(|transition| (transition.activity, transition.source)),
+                Some((AgentActivity::Blocked, StateSource::Screen)),
+                "{directory} at {columns} columns: the popup outranks a stale idle title"
+            );
+        }
     }
 
     let quoted = ["1. Update now", "2. Skip", "3. Skip until next version"];
@@ -1145,25 +1165,40 @@ fn the_startup_update_prompt_rule_blocks_the_measured_popup_and_outranks_a_stale
     );
 }
 
-/// Real startup frames must beat cached titles; partial or quoted text must not.
-#[test]
-fn captured_startup_dialogs_require_the_complete_visible_surface() {
-    let definition = installed_definition();
-    for (surface, widths, required) in [
+/// Release the captures in [`PREVIOUS_SCREENS_DIR`] come from: the last release
+/// verified before the package minimum, kept as screen regressions.
+const PREVIOUS_RELEASE: &str = "0.160.0";
+
+/// One captured startup dialog: its surface, the columns it was captured at, the
+/// fragments the manifest must require to read it as blocked, and the fragments
+/// the capture must show without the rule depending on them.
+type CapturedDialog = (
+    &'static str,
+    &'static [u16],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+/// Startup dialogs of the locked release, captured by
+/// `capture_the_real_codex_first_run_dialogs`, `..._folder_trust_dialogs` and
+/// `..._run_without_daemon_dialog`.
+fn locked_startup_dialogs() -> [CapturedDialog; 4] {
+    [
         (
             "login",
-            &[80_u16, 160][..],
+            &[80, 160],
             &[
                 "Welcome to Codex",
                 "1. Sign in with ChatGPT",
                 "2. Sign in with Device Code",
-                "3. Provide your own API key",
+                "3. Use an OpenAI API key",
                 "Press enter to continue",
-            ][..],
+            ],
+            &["Choose how you want to use Codex.", "4. Use Amazon Bedrock"],
         ),
         (
             "api-entry",
-            &[80, 160][..],
+            &[80, 160],
             &[
                 "Welcome to Codex",
                 "Use your own OpenAI API key",
@@ -1171,41 +1206,125 @@ fn captured_startup_dialogs_require_the_complete_visible_surface() {
                 "╭API key",
                 "Press enter to save",
                 "Press esc to go back",
-            ][..],
+            ],
+            &[],
         ),
         (
             "settings",
-            &[80, 160][..],
+            &[80, 160],
+            &[
+                "Background server has incompatible feature settings",
+                "Restart will use these shared feature settings:",
+                "1. Run without daemon this time",
+                "2. Restart with these settings (recommended)",
+                "3. Cancel",
+            ],
+            &["This session requires api_key_model_discovery to be disabled"],
+        ),
+        (
+            "trust",
+            &[20, 30, 80, 160],
+            &["Folder access", "Trust this", "1. Trust and", "2. Quit"],
+            &[],
+        ),
+    ]
+}
+
+/// Startup dialogs of [`PREVIOUS_RELEASE`], the captures of the release before
+/// the package minimum, whose wording differs from the locked release.
+fn previous_startup_dialogs() -> [CapturedDialog; 4] {
+    [
+        (
+            "login",
+            &[80, 160],
+            &[
+                "Welcome to Codex",
+                "1. Sign in with ChatGPT",
+                "2. Sign in with Device Code",
+                "3. Provide your own API key",
+                "Press enter to continue",
+            ],
+            &["or connect an API key for usage-based billing"],
+        ),
+        (
+            "api-entry",
+            &[80, 160],
+            &[
+                "Welcome to Codex",
+                "Use your own OpenAI API key",
+                "Paste or type your API key below.",
+                "╭API key",
+                "Press enter to save",
+                "Press esc to go back",
+            ],
+            &[],
+        ),
+        (
+            "settings",
+            &[80, 160],
             &[
                 "Background server has incompatible feature settings",
                 "Restart will use these shared feature settings:",
                 "1. Run without daemon this time",
                 "2. Restart with these settings",
                 "3. Cancel",
-            ][..],
+            ],
+            &[],
         ),
         (
             "trust",
-            &[20, 30, 80, 160][..],
+            &[20, 30, 80, 160],
             &[
                 "Folder access",
                 "Trust this",
                 "1. Trust and",
                 "2. Back to Agent",
-            ][..],
+            ],
+            &[],
+        ),
+    ]
+}
+
+/// Real startup frames of both captured releases must beat cached titles,
+/// partial or quoted text must not, and every fixture must name the release it
+/// was captured from: the locked set the lock's release, the previous set
+/// [`PREVIOUS_RELEASE`].
+#[test]
+fn captured_startup_dialogs_require_the_complete_visible_surface() {
+    let definition = installed_definition();
+    let locked = locked_release();
+    for (set, version, surfaces) in [
+        (SCREENS_DIR, locked.as_str(), locked_startup_dialogs()),
+        (
+            PREVIOUS_SCREENS_DIR,
+            PREVIOUS_RELEASE,
+            previous_startup_dialogs(),
         ),
     ] {
-        for &columns in widths {
-            check_captured_startup_dialog(&definition, surface, columns, required);
+        for (surface, widths, required, present) in surfaces {
+            for &columns in widths {
+                check_captured_startup_dialog(
+                    &definition,
+                    set,
+                    version,
+                    surface,
+                    columns,
+                    required,
+                    present,
+                );
+            }
         }
     }
 }
 
 fn check_captured_startup_dialog(
     definition: &RuntimeDefinition,
+    set: &str,
+    version: &str,
     surface: &str,
     columns: u16,
     required: &[&str],
+    present: &[&str],
 ) {
     let activity = |rows: &[String], columns| {
         let now = Instant::now();
@@ -1222,10 +1341,21 @@ fn check_captured_startup_dialog(
             .map(|transition| transition.activity)
     };
     let path = workspace_root()
-        .join("compat/codex/screens/startup-dialogs")
+        .join(set)
+        .join("startup-dialogs")
         .join(format!("{surface}-{columns}.json"));
     let capture: Value = serde_json::from_str(&fs::read_to_string(path).expect("read capture"))
         .expect("parse capture");
+    assert_eq!(
+        capture["codex_version"].as_str(),
+        Some(version),
+        "{set}/{surface}-{columns}.json names the release it was captured from"
+    );
+    assert_eq!(
+        capture["columns"].as_u64(),
+        Some(u64::from(columns)),
+        "{set}/{surface}-{columns}.json names the width of its recording"
+    );
     let rows: Vec<String> = capture["rows"]
         .as_array()
         .expect("rows")
@@ -1267,6 +1397,12 @@ fn check_captured_startup_dialog(
         );
     }
     let quoted: Vec<String> = rows.iter().map(|row| format!("| {row}")).collect();
+    for fragment in present {
+        assert!(
+            rows.iter().any(|row| row.contains(fragment)),
+            "{set}/{surface}-{columns} lacks {fragment}"
+        );
+    }
     assert_eq!(
         activity(&quoted, columns),
         None,
@@ -2339,47 +2475,28 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
-        let key = test_key();
-        let anchor =
-            HostTrustAnchor::new(vec![root_of(&key, WINDOW_START, WINDOW_END)], Vec::new())
-                .expect("the test trust anchor");
-        let harness = Harness::start_with_trust(CatalogTrust::Loaded(anchor)).await;
-        let processes = ProcessGuard::new(harness.env.root());
-        let digest = install_package(&harness, &key).await;
-        let stub = ResponsesStub::start();
-        let codex_home = harness.env.root().join("codex-home");
-        fs::create_dir_all(&codex_home).expect("create the Codex home");
-        // Approval and sandbox policy are top-level keys and must precede the
-        // provider table.
-        fs::write(
-            codex_home.join("config.toml"),
-            format!(
-                "model = \"{model}\"\nmodel_provider = \"stub\"\napproval_policy = \"on-request\"\nsandbox_mode = \"read-only\"\ncheck_for_update_on_startup = false\n\n[analytics]\nenabled = false\n\n[features]\n{offline_features}\n\n[model_providers.stub]\nname = \"stub\"\nbase_url = \"{base}\"\nwire_api = \"responses\"\nrequires_openai_auth = false\n",
-                model = responses_stub::MODEL_ID,
-                base = stub.base_url(),
-                offline_features = OFFLINE_FEATURES,
-            ),
-        )
-        .expect("write config.toml");
-        let fixture = Self {
-            processes,
-            harness,
-            stub,
-            codex_home,
-            digest,
-        };
-        fixture.write_profile(PROFILE, None);
-        fixture
+        Self::start_with(HomeSeed::Stub, &[]).await
     }
-
     /// Writes the profile `name`, pinned to the installed package and to the
     /// fixture's Codex home. `program` replaces the runtime's `codex`.
     fn write_profile(&self, name: &str, program: Option<&Path>) {
-        self.write_profile_with_args(name, program, &[]);
+        self.write_profile_with_env(name, program, &[], &[]);
     }
 
     /// [`Self::write_profile`] with the profile's fixed launch arguments.
     fn write_profile_with_args(&self, name: &str, program: Option<&Path>, args: &[String]) {
+        self.write_profile_with_env(name, program, args, &[]);
+    }
+
+    /// [`Self::write_profile`] with the profile's fixed launch arguments and
+    /// environment overrides beside `CODEX_HOME`.
+    fn write_profile_with_env(
+        &self,
+        name: &str,
+        program: Option<&Path>,
+        args: &[String],
+        env: &[(&str, &str)],
+    ) {
         let program = program.map_or_else(String::new, |program| {
             format!("program = \"{}\"\n", path_str(program))
         });
@@ -2393,10 +2510,17 @@ impl Fixture {
                 .join(", ");
             format!("args = [{list}]\n")
         };
+        let mut overrides = String::new();
+        for (key, value) in env {
+            overrides.push_str(key);
+            overrides.push_str(" = \"");
+            overrides.push_str(value);
+            overrides.push_str("\"\n");
+        }
         self.harness.profile(
             name,
             &format!(
-                "base = \"codex\"\npackage = \"{PACKAGE_ID}\"\ndigest = \"{digest}\"\n{program}{args}\n[env]\nCODEX_HOME = \"{home}\"\n",
+                "base = \"codex\"\npackage = \"{PACKAGE_ID}\"\ndigest = \"{digest}\"\n{program}{args}\n[env]\nCODEX_HOME = \"{home}\"\n{overrides}",
                 digest = self.digest.as_str(),
                 home = path_str(&self.codex_home),
             ),
@@ -5175,260 +5299,6 @@ const REDRAW_PAUSE_MS: u64 = 700;
 
 /// Footer text of the working row: the interrupt hint.
 const WORKING_ROW_MARK: &str = "to interrupt)";
-
-impl Fixture {
-    async fn input(&self, id: &str, text: &str) {
-        let (code, sent) = self.harness.json(&["session", "input", id, text]).await;
-        assert_eq!(code, 0, "{sent}");
-    }
-
-    /// Records the session's screen and title as `<name>` below `directory`.
-    async fn capture(&self, directory: &Path, id: &str, name: &str) {
-        let (title, rows) = self.screen(id).await;
-        capture::write_capture(
-            directory,
-            name,
-            path_str(self.harness.env.root()),
-            title.as_deref(),
-            &rows,
-        );
-    }
-
-    async fn resize(&self, id: &str, columns: u16) {
-        let (code, resized) = self
-            .harness
-            .json(&[
-                "session",
-                "resize",
-                id,
-                "--cols",
-                &columns.to_string(),
-                "--rows",
-                capture::CAPTURE_ROWS,
-            ])
-            .await;
-        assert_eq!(code, 0, "{resized}");
-        // timing-allowed: #146 capture-only redraw pause; the screen tracker exposes no redraw-complete signal
-        tokio::time::sleep(Duration::from_millis(REDRAW_PAUSE_MS)).await;
-    }
-
-    /// Records the current state at every width as `widths/<state>_w<columns>`,
-    /// waiting for the screen to stop changing first when `settle`, then
-    /// restores the default width.
-    async fn capture_widths(&self, directory: &Path, id: &str, state: &str, settle: bool) {
-        let widths = directory.join("widths");
-        for columns in capture::CAPTURE_WIDTHS {
-            self.resize(id, columns).await;
-            if settle {
-                let previous = std::cell::RefCell::new(self.screen(id).await);
-                wait_until(&format!("{state} to settle at {columns}"), || async {
-                    // timing-allowed: #146 capture-only redraw pause; the screen tracker exposes no redraw-complete signal
-                    tokio::time::sleep(Duration::from_millis(REDRAW_PAUSE_MS)).await;
-                    let current = self.screen(id).await;
-                    let stable = current == *previous.borrow();
-                    *previous.borrow_mut() = current;
-                    stable.then_some(())
-                })
-                .await;
-            }
-            self.capture(&widths, id, &format!("{state}_w{columns}"))
-                .await;
-        }
-        self.resize(id, DEFAULT_COLUMNS).await;
-    }
-
-    /// Every retained raw output byte of the session's current runtime.
-    async fn raw_output(&self, id: &str) -> Vec<u8> {
-        let (code, inspected) = self.harness.json(&["session", "inspect", id]).await;
-        assert_eq!(code, 0, "{inspected}");
-        let runtime = &inspected["ok"]["runtime"];
-        let worker = runtime["worker_instance_id"].as_str().expect("worker id");
-        let generation = json_scalar(&runtime["runtime_generation"]);
-        let mut bytes = Vec::new();
-        let mut offset = "0".to_owned();
-        loop {
-            let (code, page) = self
-                .harness
-                .json(&[
-                    "session",
-                    "output",
-                    id,
-                    "--worker-instance-id",
-                    worker,
-                    "--runtime-generation",
-                    &generation,
-                    "--after-offset",
-                    &offset,
-                    "--max-bytes",
-                    OUTPUT_PAGE_BYTES,
-                ])
-                .await;
-            assert_eq!(code, 0, "{page}");
-            bytes.extend(capture::output_bytes(&page));
-            offset = json_scalar(&page["ok"]["next_offset"]);
-            if page["ok"]["has_more"] != true {
-                return bytes;
-            }
-        }
-    }
-
-    /// Records the ordered root program-status records seen so far as
-    /// `<name>.program-status`.
-    async fn capture_program_status(&self, directory: &Path, id: &str, name: &str) {
-        let raw = self.raw_output(id).await;
-        capture::write_program_status(directory, name, &raw);
-    }
-}
-
-/// A JSON number or string as a command-line argument.
-fn json_scalar(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_owned)
-}
-
-/// The directory the capture test writes to, from `POHUNEK_CODEX_CAPTURE_DIR`.
-fn capture_directory() -> Option<PathBuf> {
-    let Some(directory) = std::env::var_os(CAPTURE_VARIABLE).map(PathBuf::from) else {
-        eprintln!("{CAPTURE_VARIABLE} is not set; nothing captured");
-        return None;
-    };
-    require_real_codex();
-    assert!(directory.is_absolute(), "{CAPTURE_VARIABLE} is absolute");
-    fs::create_dir_all(&directory).expect("create the capture directory");
-    Some(directory)
-}
-
-/// Records the screens of a real Codex into the directory named by
-/// `POHUNEK_CODEX_CAPTURE_DIR`: idle, a held turn, the screen after a turn and
-/// a tool approval, each at every width, with the program-status sequence of
-/// each scenario. The run needs no network beyond the loopback stub. Without
-/// the variable the test does nothing.
-#[tokio::test]
-#[ignore = "refreshes compat/codex/screens from a real `codex`; run with POHUNEK_CODEX_CAPTURE_DIR and --ignored"]
-async fn capture_the_real_codex_screens() {
-    let Some(directory) = capture_directory() else {
-        return;
-    };
-    let recording = capture::RecordingRoot::new("codex");
-    let fixture = Fixture::start().await;
-
-    let id = fixture
-        .new_session_in("states", &recording.directory("cwd"))
-        .await["id"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
-    fixture.wait_activity(&id, "idle").await;
-    fixture.wait_screen_line(&id, "Ask Codex").await;
-    fixture.capture(&directory, &id, "idle").await;
-    fixture.capture_widths(&directory, &id, "idle", true).await;
-    fixture
-        .capture_program_status(&directory, &id, "idle")
-        .await;
-
-    fixture
-        .input(&id, &format!("{} {PROMPT}", responses_stub::HOLD_MARKER))
-        .await;
-    fixture.wait_activity(&id, "working").await;
-    fixture.wait_screen_line(&id, WORKING_ROW_MARK).await;
-    fixture.capture(&directory, &id, "working_early").await;
-    fixture
-        .wait_screen_line(&id, responses_stub::FIRST_CHUNK)
-        .await;
-    fixture.capture(&directory, &id, "working_stream").await;
-    fixture
-        .capture_widths(&directory, &id, "working_stream", false)
-        .await;
-
-    fixture.stub.open_gate();
-    fixture.wait_activity(&id, "idle").await;
-    fixture
-        .wait_screen_line(&id, responses_stub::SECOND_CHUNK.trim())
-        .await;
-    fixture.capture(&directory, &id, "idle_after_turn").await;
-    fixture
-        .capture_widths(&directory, &id, "idle_after_turn", true)
-        .await;
-    fixture
-        .capture_program_status(&directory, &id, "turn")
-        .await;
-
-    fixture
-        .input(&id, &format!("{} run it", responses_stub::APPROVAL_MARKER))
-        .await;
-    fixture.wait_activity(&id, "blocked").await;
-    fixture
-        .wait_screen_line(&id, "Would you like to run the following command?")
-        .await;
-    fixture.capture(&directory, &id, "approval").await;
-    fixture
-        .capture_widths(&directory, &id, "approval", true)
-        .await;
-    fixture
-        .capture_program_status(&directory, &id, "approval")
-        .await;
-
-    let raw = fixture.raw_output(&id).await;
-    fs::write(
-        directory.join(ALTERNATE_SCREEN_FACT),
-        format!(
-            "{}\n",
-            raw.windows(8).any(|window| window == b"\x1b[?1049h")
-        ),
-    )
-    .expect("write the alternate-screen fact");
-    fixture.stop(&id).await;
-    fixture.finish().await;
-}
-
-/// Records the screens of a real Codex that keeps a background terminal after
-/// its turn: the turn that starts the command, then the idle composer with the
-/// background-terminal footer, with the program-status sequence of the run.
-#[tokio::test]
-#[ignore = "refreshes compat/codex/screens from a real `codex`; run with POHUNEK_CODEX_CAPTURE_DIR and --ignored"]
-async fn capture_the_real_codex_background_terminal_screens() {
-    let Some(directory) = capture_directory() else {
-        return;
-    };
-    // The screens go to `background/`; the program-status sequence stays beside
-    // the other sequences, where the scenarios read it.
-    let screens = directory.join(BACKGROUND_SUBDIR);
-    let recording = capture::RecordingRoot::new("codex");
-    let fixture = Fixture::start().await;
-
-    fixture.run_commands_unsandboxed();
-    let id = fixture
-        .new_session_in("background", &recording.directory("cwd"))
-        .await["id"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
-    fixture.wait_activity(&id, "idle").await;
-    fixture.wait_screen_line(&id, "Ask Codex").await;
-    fixture
-        .input(&id, &format!("{} go", responses_stub::BACKGROUND_MARKER))
-        .await;
-    fixture.wait_activity(&id, "working").await;
-    fixture.wait_screen_line(&id, BACKGROUND_FOOTER_MARK).await;
-    fixture
-        .capture(&screens, &id, "background_terminal_early")
-        .await;
-    fixture.wait_activity(&id, "idle").await;
-    fixture.wait_screen_line(&id, BACKGROUND_FOOTER_MARK).await;
-    fixture.capture(&screens, &id, "background_terminal").await;
-    fixture
-        .capture_widths(&screens, &id, "background_terminal", true)
-        .await;
-    fixture
-        .capture_program_status(&directory, &id, "background_terminal")
-        .await;
-    fixture.stop(&id).await;
-    fixture.finish().await;
-}
-
-/// Subdirectory of the screens that holds the background-terminal captures.
-const BACKGROUND_SUBDIR: &str = "background";
 
 /// Text of the footer Codex shows while a background terminal runs.
 const BACKGROUND_FOOTER_MARK: &str = "background terminal";

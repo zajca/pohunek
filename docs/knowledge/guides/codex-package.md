@@ -106,8 +106,8 @@ copies of that descriptor and its detection manifest in
   other wording, and build metadata, is unsupported. The range is a lower
   bound: `min` is
   the first release verified with `--no-daemon` (0.164.0; the captures of 0.160.0
-  stay in `compat/codex/screens/n-1` and `startup-dialogs` as screen regressions
-  for releases below `min`), and `below` is the next major, because hosts update the Codex CLI
+  stay in `compat/codex/screens/n-1` as screen regressions for releases below
+  `min`), and `below` is the next major, because hosts update the Codex CLI
   independently of pohunek and a refused launch breaks every Codex session.
   Releases above 0.164.0 are accepted by policy, not verified.
 - Launch arguments: `args = []`; the `codex-launch-hook-v1` handler adds
@@ -223,16 +223,55 @@ sequences; `POHUNEK_CODEX_CAPTURE_DIR` names the output directory, and the
 second test writes its screens to `background/` below it). The capture run
 saw Codex enter the alternate screen (`ESC [ ? 1049 h`); the committed fact is
 `alternate-screen.fact`, which `codex_enters_the_alternate_screen` pins; only a
-recapture refreshes it. The question prompt, the sign-in screen, the first-run folder dialog,
-the startup dialogs and the update popup could not be recaptured on 0.164.0
-(no stub marker reaches them, or no newer release exists to announce); they are
-the captures of 0.160.0 in `compat/codex/screens/n-1`, `startup-dialogs` and
-`update-popup`, as are the 0.160.0 versions of every screen above.
-`crates/cli/tests/codex_package.rs` classifies every one of them, of both
-releases, through the package manifest. After a turn Codex 0.164.0 shows no
-selection popup with the hermetic configuration, and the next input reaches the
-composer.
+recapture refreshes it. The question prompt (`askuser`) is the capture of
+0.160.0, as is the whole previous set in `compat/codex/screens/n-1` (idle,
+working, the screen after a turn, tool approval, the question prompt, the login
+and folder-trust dialogs and the update popup), kept as screen regressions for
+releases below `min`.
 
+The startup surfaces of the pinned release come from the same harness, each
+launched by the package and therefore with `--no-daemon`:
+`capture_the_real_codex_first_run_dialogs` writes
+`startup-dialogs/login-80.json` and `login-160.json` from a home Codex has never
+run in, then `api-entry-80.json` and `api-entry-160.json` after the arrow keys
+and Enter on choice 3; `capture_the_real_codex_folder_trust_dialogs` writes
+`startup-dialogs/trust-20.json`, `trust-30.json`, `trust-80.json` and
+`trust-160.json` from a working directory with a project-local
+`.codex/config.toml`; and `capture_the_real_codex_update_popup` writes
+`update-popup/popup_w80.txt`, `popup_w100.txt` and `popup_w160.txt` from the
+newer release Codex's own `version.json` cache names, written fresh so the
+capture makes no network request. A startup-dialog fixture holds the raw PTY
+bytes behind its rows (`raw_hex`) and names the release it was captured from
+(`codex_version`), and the daemon's `codex_captured_*` scenarios replay those
+bytes through a real PTY.
+
+The incompatible-settings dialog is the one surface a Pohunek launch cannot
+reach: Codex draws it only when it attaches to a managed daemon whose feature
+settings differ from its own, and every package launch carries `--no-daemon`.
+`capture_the_real_codex_run_without_daemon_dialog` therefore drives the real
+binary directly and records both sides of the answer. The same launch with
+`--no-daemon` and a mismatched `features.api_key_model_discovery` override goes
+straight to the composer and never draws the dialog; without the flag it
+attaches to the managed daemon and draws it, which is
+`startup-dialogs/settings-80.json` and `settings-160.json`. So the
+`startup_incompatible_settings_prompt` rule stays: a Codex started without the
+flag, such as one launched by a core release before 0.46.0 or started outside
+pohunek, still shows that dialog. `crates/cli/tests/codex_package.rs`
+classifies every one of these captures, of both releases, through the package
+manifest. After a turn Codex 0.164.0 shows no selection popup with the hermetic
+configuration, and the next input reaches the composer.
+
+- Startup dialogs: 0.164.0 changed the wording the rules must accept. Its login
+  list offers `1. Sign in with ChatGPT`, `2. Sign in with Device Code`,
+  `3. Use an OpenAI API key` and a new `4. Use Amazon Bedrock` under `Choose how
+  you want to use Codex.`; 0.160.0 said `3. Provide your own API key`, so the
+  third choice accepts both and no rule requires the fourth. The API-key entry
+  of 0.164.0 dropped the storage sentence 0.160.0 printed after `Paste or type
+  your API key below.`, so that hint is optional. The way out of the folder
+  dialog is 0.160.0's `2. Back to Agent Command Center` or 0.164.0's `2. Quit`.
+  The incompatible-settings dialog marks its second choice `(recommended)` on
+  0.164.0. The update popup keeps its heading and its three choices in both
+  releases.
 - Title rules: idle, working and blocked are read from the title at every
   captured width; the screen text has no working or idle rule, apart from the
   background-terminal footer above.
@@ -341,11 +380,12 @@ run.
 
 ## Gaps found
 
-- **The startup update popup holds the screen at startup.** When Codex 0.160.0
-  finds a newer release at startup, it draws `Update available · <old> →
-  <new>`, the release-notes line, `› 1. Update now (runs npm install -g
-  @openai/codex)`, `2. Skip` and `3. Skip until next version` over the whole
-  screen, roughly a second after the provisional composer appeared. The popup
+- **The startup update popup holds the screen at startup.** When Codex (0.160.0
+  and 0.164.0 alike) finds a newer release at startup, it draws `Update
+  available · <old> → <new>`, the release-notes line, `› 1. Update now (runs
+  npm install -g @openai/codex)`, `2. Skip` and `3. Skip until next version`
+  over the whole screen, roughly a second after the provisional composer
+  appeared. The popup
   sets no terminal title. Because Codex enables bracketed paste long before,
   `bracketed_paste` readiness released the initial prompt into the popup,
   where the paste is ignored and the separate Enter can select the
@@ -358,28 +398,46 @@ run.
   fresh idle title received after the popup disappears can release it, even
   if the value repeats; title arrival is ordered against screen updates
   within each PTY chunk. The rule is verified against captures at 80, 100
-  and 160 columns (`compat/codex/screens/update-popup/`); a title left over
-  from before the popup is only ever synthetic — the measured popup set no
+  and 160 columns of both releases (`compat/codex/screens/update-popup/` for
+  0.164.0, `compat/codex/screens/n-1/update-popup/` for 0.160.0); a title left
+  over from before the popup is only ever synthetic — the measured popup set no
   title. The additional visible startup dialogs below use the same strict
   blocker/freshness behavior.
 - **Visible login and incompatible-settings dialogs hold initial input.**
-  Package 1.2.2 recognizes the captured Codex 0.160.0 login selection at
-  80/160 columns by its welcome heading, all three sign-in/API-key choices
-  and continue hint. API-key entry requires the welcome and entry headings,
-  storage hint, input-box heading and both save/back hints. The incompatible
-  background-server-settings dialog requires its heading, shared-settings
-  hint and all three run/restart/cancel choices. These visible blockers
-  outrank an idle title; no credentials or model calls are needed to test them.
-- **The folder dialog is blocked from 20 columns.** Codex 0.160.0 shows `Trust
-  this folder? Codex can read, edit, and run files here…` with `1. Trust and
-  continue` and `2. Back to Agent Command Center` when the working directory
-  carries a project-local `.codex/config.toml`. The `folder_trust_prompt`
-  requires `Folder access` at the beginning of the top 32 nonempty lines,
+  Package 1.2.2 introduced the rule that recognizes the captured login
+  selection at 80/160 columns by its welcome heading, all three
+  sign-in/API-key choices and continue hint; 1.12.0 recaptured it on 0.164.0,
+  whose third choice is `Use an OpenAI API key` and whose list adds `4. Use
+  Amazon Bedrock`, so the rule accepts both wordings and requires neither the
+  new choice nor the storage hint 0.164.0 dropped from API-key entry (that
+  surface still requires the welcome and entry headings, the input-box heading
+  and both save/back hints). The incompatible background-server-settings dialog
+  requires its heading, shared-settings hint and all three
+  run/restart/cancel choices, with or without 0.164.0's `(recommended)` suffix.
+  These visible blockers outrank an idle title; no credentials or model calls
+  are needed to test them.
+- **The folder dialog is blocked from 20 columns.** Codex 0.160.0 and 0.164.0
+  show `Folder access` and `Trust this folder? Codex can read, edit, and run
+  files here…` when the working directory carries a project-local
+  `.codex/config.toml`; 0.160.0 offers `1. Trust and continue` and `2. Back to
+  Agent Command Center`, 0.164.0 `1. Trust and continue` and `2. Quit`. The
+  `folder_trust_prompt` rule requires `Folder access` at the beginning of the top 32 nonempty lines,
   the question and both complete choices, allowing line wrapping. Real
-  captures cover 20/30/80/160 columns. The older `Do you trust the contents of
+  captures cover 20/30/80/160 columns of both releases. The older `Do you trust the contents of
   this directory?` wording, `allow command?` and `yes (y)` appear in no release
   since 0.160.0 and have no rule. Quoted transcripts and incomplete dialogs do
   not establish these blockers.
+- **The `Run without daemon this time` dialog belongs to a launch without
+  `--no-daemon`.** 0.164.0 still draws `Background server has incompatible
+  feature settings` with `1. Run without daemon this time`, `2. Restart with
+  these settings (recommended)` and `3. Cancel`, but only for a launch that
+  attaches to a managed daemon whose feature list differs from its own; every
+  package launch carries `--no-daemon`, attaches to no daemon and goes straight
+  to the composer. Measured both ways on 0.164.0 by
+  `capture_the_real_codex_run_without_daemon_dialog`. The
+  `startup_incompatible_settings_prompt` rule is kept for a Codex started
+  without the flag, such as one launched by a core release before 0.46.0 or
+  started outside pohunek.
 - **These rules recognize visible dialogs, not completed startup.** The held
   dialogs set no title; a stale idle title in regressions is synthetic.
   `manifest_idle` still permits title evidence without a positive initialized
@@ -494,10 +552,12 @@ absence of egress).
   title and synthetic dialog). Those comparisons leave out the package's
   package-only folder, update, login, API-key and settings rules and the
   corresponding captures; separate tests read every captured
-  folder dialog frame, and every popup capture with and without a synthetic
-  stale idle title, with the package manifest. The startup-dialog JSON fixtures
-  retain exact hexadecimal PTY prefixes and 40 rendered rows from isolated
-  Codex 0.160.0 captures; API-key entry is empty. Daemon API scenarios replay
+  folder dialog frame, and every popup capture of both recorded releases with
+  and without a synthetic stale idle title, with the package manifest. The
+  startup-dialog JSON fixtures retain the raw hexadecimal PTY bytes and 40
+  rendered rows of the release they name (`codex_version`), from isolated
+  real-Codex captures (`codex_package/captures.rs`, which also writes them);
+  API-key entry is empty. Daemon API scenarios replay
   those bytes through a real PTY, require refusal/rollback with zero task
   bytes while held (with and without a stale title), then explicitly dismiss
   the dialog and require exactly one delivery after fresh idle evidence.
@@ -553,15 +613,44 @@ absence of egress).
   (`@openai/codex@0.164.0`), builds the archive with `cargo xtask package build`
   and runs that file.
 
-Update procedure for a new Codex release: install it from the locked npm tree,
-move the current captures to `compat/codex/screens/n-1` (the older set is
-deleted), rerun the real-Codex tests,
-then recapture the screens and program-status sequences with
-`POHUNEK_CODEX_CAPTURE_DIR` set to the absolute path of `compat/codex/screens`
-(`POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli --test all -- --include-ignored
---test-threads 1 codex_package::capture_the_real`). The two capture tests also
-serialise on a lock beside their fixed recording root `/dev/shm/ph-codex`. A
-recapture of 0.164.0 reproduced the committed layout (including `background/`
-and `alternate-screen.fact`); only the clock times, elapsed seconds and the
-spinner glyph of the captured rows and titles differed. Move the lock and the
-descriptor's `below` together, and bump the package `version`.
+Update procedure for a new Codex release: install it from the locked npm tree
+and put it first on `PATH`, move the current captures to
+`compat/codex/screens/n-1` (replacing the older set, its `startup-dialogs/` and
+`update-popup/` included), rerun the real-Codex tests, then recapture with
+`POHUNEK_CODEX_CAPTURE_DIR` set to the absolute path of `compat/codex/screens`:
+
+```bash
+cargo build -p pohunek-session-worker --bin pohunek-sessiond
+PATH=<npm prefix>/bin:$PATH POHUNEK_CODEX_E2E=1 \
+  POHUNEK_CODEX_CAPTURE_DIR=$PWD/compat/codex/screens \
+  POHUNEK_WORKER_BIN=$PWD/target/debug/pohunek-sessiond \
+  cargo test -p pohunek-cli --test all -- --include-ignored --test-threads 1 \
+  codex_package::captures::capture_the_real
+```
+
+`POHUNEK_WORKER_BIN` is what the CI job sets and what the agent tests need:
+`cargo test --test all` runs a binary the `pohunek-cli` build script writes, not
+one under a Cargo profile `deps` directory, so the test support cannot derive
+the worker beside it.
+
+That runs the six capture tests, all in
+`crates/cli/tests/codex_package/captures.rs`:
+`capture_the_real_codex_screens` (idle, a held
+turn, a streaming reply, the screen after a turn, a tool approval, each at every
+width, with the program-status sequences and `alternate-screen.fact`),
+`..._background_terminal_screens` (`background/`),
+`..._first_run_dialogs` (`startup-dialogs/login-*.json` and `api-entry-*.json`),
+`..._folder_trust_dialogs` (`startup-dialogs/trust-*.json`),
+`..._update_popup` (`update-popup/popup_w*.txt`) and
+`..._run_without_daemon_dialog` (`startup-dialogs/settings-*.json`). The first
+five launch through the package and therefore with `--no-daemon`; the last one
+drives the real binary directly because that dialog is reachable only without
+the flag, and it asserts both outcomes before it records the frame. The
+recordings serialise on a lock beside their fixed recording root
+`/dev/shm/ph-codex`, so they run one at a time. A recapture of 0.164.0
+reproduced the committed layout (including `background/` and
+`alternate-screen.fact`); the clock times, elapsed seconds and the spinner glyph
+of the captured rows and titles differ, and so can the OSC 7501 record sequence
+of a startup that happens to catch the MCP-startup window. Move the lock and the
+descriptor's `below` together, update `verified_with` and the
+`PREVIOUS_RELEASE` the test names, and bump the package `version`.
