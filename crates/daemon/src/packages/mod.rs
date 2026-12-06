@@ -50,9 +50,9 @@ use package::registry::{
 };
 use package::revoked_digests::RevokedDigests;
 use package::{
-    archive_digest, parse_index_envelope, read_archive, read_archive_with_digest,
-    IndexVerifierState, Limits, LocalTrust, LocalTrustError, PackageDigest, RootKey,
-    VerifiedCatalog, VerifiedIndex, MAX_CATALOG_BYTES, MAX_INDEX_BYTES,
+    archive_digest, authorize_local_package_id, parse_index_envelope, read_archive,
+    read_archive_with_digest, IndexVerifierState, Limits, LocalTrust, LocalTrustError,
+    PackageDigest, RootKey, VerifiedCatalog, VerifiedIndex, MAX_CATALOG_BYTES, MAX_INDEX_BYTES,
 };
 use protocol::{
     CommandErrorKind, CommandInfo, PackageChangeResult, PackageDoctorResult, PackageErrorKind,
@@ -1246,6 +1246,7 @@ fn prepare_local(
     let bytes = read_archive_file(path, &limits)?;
     let (digest, descriptor) = read_authorized(&bytes, pinned, &limits)?;
     let identity = descriptor.identity().clone();
+    require_local_package_id(&identity.id)?;
     let (definition, commands, setup) = descriptor.into_parts();
     let Some(definition) = definition else {
         // The archive was read against `pinned`, so the exact-digest trust is
@@ -1266,6 +1267,7 @@ fn prepare_local(
         .authorize(definition.runtime_id(), &digest)
         .map_err(|error| match error {
             LocalTrustError::ReservedRuntime => PackageErrorKind::RuntimeNotClaimable,
+            LocalTrustError::ReservedNamespace => PackageErrorKind::PackageIdReserved,
             LocalTrustError::DigestMismatch => PackageErrorKind::ArchiveInvalid,
         })?;
     // Refuse a local package only when the accumulated reserved ids cover
@@ -1489,6 +1491,7 @@ fn prepare_directory(context: &Context, directory: &str) -> Result<Candidate, Pa
         rejection_kind(&rejection)
     })?;
     let identity = descriptor.identity().clone();
+    require_local_package_id(&identity.id)?;
     let (definition, commands, setup) = descriptor.into_parts();
     let Some(definition) = definition else {
         return Ok(Candidate::Commands(Box::new(CommandsPrepared {
@@ -1787,15 +1790,34 @@ pub(crate) fn is_reserved_runtime_id(
     reserved_runtime_ids.contains(runtime_id)
 }
 
+/// Refuses a local install of a package id only official authorization may use.
+///
+/// A package id inside the official `pohunek.` namespace installs from the
+/// signed release catalog or the signed official plugin index. Both local
+/// paths, an explicit owner digest and a linked developer directory, call this
+/// before anything is written, for a runtime package and for a package without
+/// a runtime alike.
+fn require_local_package_id(package_id: &PackageId) -> Result<(), PackageErrorKind> {
+    if authorize_local_package_id(package_id).is_err() {
+        warn!(
+            package = %package_id,
+            "a local package was refused: its id is reserved for official authorization"
+        );
+        return Err(PackageErrorKind::PackageIdReserved);
+    }
+    Ok(())
+}
+
 /// Refuses a local (digest/link) package whose declared runtime id was
 /// reserved by a verified official index.
 ///
 /// The check is data-driven only: the runtime id the descriptor declares
 /// must be in the accumulated `reserved_runtime_ids`. The package id is
-/// irrelevant, so the guard cannot be bypassed by renaming the package.
+/// irrelevant here, so the guard cannot be bypassed by renaming the package.
 /// The compiled floor (`shell`, `codex`, `claude`, `hermes`) is refused by
-/// `LocalTrust` independently of any stored index; the Pi `--sha256` flow
-/// works until a verified index has listed `pi`.
+/// `LocalTrust` independently of any stored index, and an id inside the
+/// official `pohunek.` namespace is refused earlier by
+/// [`require_local_package_id`].
 fn refuse_reserved_runtime(
     context: &Context,
     package_id: &PackageId,

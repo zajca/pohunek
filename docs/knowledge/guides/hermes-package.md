@@ -36,7 +36,9 @@ integration lifecycle.
 `hermes` is a reserved runtime id. A package serves it only with official
 trust: a `--catalog` install whose signed catalog entry binds the package id,
 runtime id and digest, verified against the host's catalog trust anchor. An
-install trusted by `--sha256` is refused with `package_runtime_not_claimable`.
+install trusted by `--sha256`, or a `plugin link` of
+`pohunek.runtime.hermes`, is refused with `package_id_reserved`: the official
+namespace installs only from the catalog or the official index.
 
 Releases build the package like every other official package
 (`pohunek-runtime-hermes-<version>.tar.zst` from `runtime-packages/hermes`).
@@ -206,7 +208,7 @@ digest.
     range equal to `compat/hermes/compatibility-lock.json`, the probe accepting
     the locked banner and a later 0.x release and refusing
     `Hermes Agent v1.0.0 (future)`, and a
-    `--sha256` install (`package_runtime_not_claimable`) and a corrupt archive
+    `--sha256` install (`package_id_reserved`) and a corrupt archive
     whose digest the catalog does not list (`package_untrusted`, refused before
     decoding) that leave the selection unchanged.
   - `package_backed_install_writes_the_selected_package_bytes`: the installed

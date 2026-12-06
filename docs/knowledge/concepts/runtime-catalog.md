@@ -492,9 +492,10 @@ copy), and refreshes first otherwise. A failed refresh falls back to an
 unexpired stored copy with a warning, and without one returns the refresh
 error; a fresh copy that does not list the package triggers one refresh.
 `--index-url` bypasses the stored copy for that install. A local
-(`--sha256`/`link`) install whose declared runtime id is in
-`reserved_runtime_ids` is refused with `package_runtime_not_claimable`
-(data-driven, no package-id prefix check). An `index-state.json` that is
+(`--sha256`/`link`) install of any `pohunek.` package id is refused with
+`package_id_reserved` before the runtime-id check; one whose declared runtime
+id is in `reserved_runtime_ids` is refused with `package_runtime_not_claimable`.
+An `index-state.json` that is
 damaged, of an unsupported schema or has the wrong mode or owner refuses local
 installs, links and refreshes with `package_index_state_unreadable`.
 `pohunek plugin index refresh --repair-state` repairs a damaged or

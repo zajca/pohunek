@@ -1,28 +1,41 @@
 //! Integration test: `assistant.materialize` over the real control server.
 //!
-//! The assistant bundle lives in a context package installed by digest. A
-//! Unix `ControlServer` serves a registry over a real plugin root, and each
+//! The assistant bundle lives in a context package installed through a signed
+//! index (its id is in the official `pohunek.` namespace). A Unix
+//! `ControlServer` serves a registry over a real plugin root, and each
 //! scenario installs, disables or omits the package before it materializes.
 
 // Rust guideline compliant 2026-11-09
 
 mod support;
 
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::{Signer as _, SigningKey};
 use futures::{SinkExt, StreamExt};
-use package::{build_archive, read_archive, ArchiveEntry, Limits, PackageDigest};
+use package::{
+    build_archive, index_key_record_signing_message, index_signing_message, read_archive,
+    revocation_signing_message, ArchiveEntry, CatalogSignature, IndexBody, IndexEntry,
+    IndexEntryKind, IndexEnvelope, IndexKeyRecord, Limits, PackageDigest, RevocationBody,
+    SignedRevocations, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
+};
 use pohunek_daemon::api::{ControlServer, DaemonState, HealthInfo};
+use pohunek_daemon::catalog_anchor::{CatalogTrust, IndexTrust};
 use pohunek_daemon::governance::HostGovernanceService;
 use pohunek_daemon::runtime::{SubprocessWorkerEnvironment, SubprocessWorkerLauncher};
-use pohunek_daemon::session::{SessionRegistry, SessionRegistryConfig};
+use pohunek_daemon::session::{HostTrustAnchor, SessionRegistry, SessionRegistryConfig};
+use pohunek_test_support::catalog::{
+    host_platform, key_id, root_of, test_key, ANY_CORE, WINDOW_END, WINDOW_START,
+};
 use pohunek_test_support::process_env::ProcessEnv;
 use pohunek_test_support::worker_binary;
 use protocol::{
-    method, AssistantMaterializeResult, PackageInstallResult, ProtocolError,
-    Request as ProtocolRequest, Response, ASSISTANT_CONTEXT_PACKAGE_ID,
+    method, AssistantMaterializeResult, PackageId, PackageInstallResult, PackageVersion,
+    ProtocolError, Request as ProtocolRequest, Response, ASSISTANT_CONTEXT_PACKAGE_ID,
 };
 use serde_json::{json, Value};
 use sha2::Digest as _;
@@ -35,6 +48,111 @@ const CONTRACT: &str = "---\ntype: PromptTemplate\nid: assistant/system\ntitle: 
 
 const CONCEPT: &str = "---\ntype: Guide\nid: guide-overview\ntitle: Overview\ndescription: Explains the bundle.\nsource_kind: manual\nintents: [help]\n---\n\n# Overview\n";
 
+/// One day in seconds, the lifetime of a fixture index.
+const DAY: u64 = 24 * 60 * 60;
+
+/// How far before now a fixture index key opens.
+const KEY_BACK_DATE: u64 = 1_000;
+
+/// How long a fixture index key stays valid.
+const KEY_WINDOW: u64 = 100 * DAY;
+
+/// A throwaway index trust: one root and the index key it endorses.
+struct IndexSigner {
+    root: SigningKey,
+    key: SigningKey,
+}
+
+impl IndexSigner {
+    fn new() -> Self {
+        Self {
+            root: test_key(),
+            key: test_key(),
+        }
+    }
+
+    /// The trust the server config carries: the anchor holds the root and the
+    /// channel names it as the index endorser.
+    fn trust(&self) -> CatalogTrust {
+        let root = root_of(&self.root, WINDOW_START, WINDOW_END);
+        let anchor = HostTrustAnchor::new(vec![root.clone()], Vec::new()).expect("anchor");
+        CatalogTrust::Loaded(anchor.with_index(IndexTrust::Loaded(Box::new(root))))
+    }
+
+    /// A schema 2 index that lists one `context` entry for the archive.
+    fn document(&self, package_id: &str, version: &str, digest: &PackageDigest) -> Vec<u8> {
+        let now = now();
+        let body = IndexBody {
+            schema_version: INDEX_SCHEMA_VERSION_2,
+            scope: "official".to_owned(),
+            sequence: now,
+            expires_at: now + DAY,
+            entries: vec![IndexEntry {
+                package_id: PackageId::parse(package_id).expect("package id"),
+                kind: Some(IndexEntryKind::Context),
+                runtime_id: None,
+                version: PackageVersion::parse(version).expect("version"),
+                digest: digest.clone(),
+                url: "https://localhost/assistant.tar.zst".to_owned(),
+                platforms: vec![host_platform()],
+                core: ANY_CORE.to_owned(),
+            }],
+        };
+        let message = index_signing_message(&body).expect("index message");
+        let start = now - KEY_BACK_DATE;
+        let mut record = IndexKeyRecord {
+            key_id: key_id(&self.key),
+            public_key: hex(self.key.verifying_key().as_bytes()),
+            scope: "official".to_owned(),
+            not_before: start,
+            not_after: start + KEY_WINDOW,
+            endorsed_by: key_id(&self.root),
+            signature: String::new(),
+        };
+        record.signature = hex(&self
+            .root
+            .sign(&index_key_record_signing_message(&record))
+            .to_bytes());
+        let revocations = RevocationBody {
+            schema_version: INDEX_SCHEMA_VERSION,
+            sequence: 1,
+            revoked_key_ids: Vec::new(),
+        };
+        let revocation_message = revocation_signing_message(&revocations).expect("revocations");
+        serde_json::to_vec(&IndexEnvelope {
+            schema_version: INDEX_SCHEMA_VERSION_2,
+            index: body,
+            key_records: vec![record],
+            signatures: vec![CatalogSignature {
+                key_id: key_id(&self.key),
+                signature: hex(&self.key.sign(&message).to_bytes()),
+            }],
+            revocations: SignedRevocations {
+                revocations,
+                signature: CatalogSignature {
+                    key_id: key_id(&self.root),
+                    signature: hex(&self.root.sign(&revocation_message).to_bytes()),
+                },
+            },
+        })
+        .expect("serialize the index")
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        write!(text, "{byte:02x}").expect("writing to a String");
+        text
+    })
+}
+
 struct Servers {
     socket: PathBuf,
     plugins: PathBuf,
@@ -44,6 +162,7 @@ struct Servers {
     /// Restores the XDG variables the handler resolves its runtime root from.
     _env: ProcessEnv,
     dirs: (tempfile::TempDir, tempfile::TempDir),
+    signer: IndexSigner,
 }
 
 impl Servers {
@@ -100,6 +219,7 @@ async fn spawn_servers_over(
         .set("XDG_CONFIG_HOME", socket_dir.path().join("xdg-config"))
         .set("XDG_CACHE_HOME", socket_dir.path().join("xdg-cache"))
         .set("HOME", socket_dir.path().join("home"));
+    let signer = IndexSigner::new();
     let config = SessionRegistryConfig {
         socket_path: Some(socket.clone()),
         store_path: Some(socket_dir.path().join("metadata.jsonl")),
@@ -109,6 +229,7 @@ async fn spawn_servers_over(
         worker_runtime_root: Some(environment.runtime_home.join("pohunek/workers")),
         worker_state_root: Some(environment.state_home.join("pohunek/workers")),
         supervision: Some(environment.supervision(worker_binary())),
+        catalog_trust: signer.trust(),
         ..support::hermetic_registry_config()
     };
     let registry =
@@ -150,6 +271,7 @@ async fn spawn_servers_over(
         task,
         _env: env,
         dirs: (socket_dir, worker_home_dir),
+        signer,
     }
 }
 
@@ -209,20 +331,24 @@ fn bundle_entries(contract: &str) -> Vec<ArchiveEntry> {
     ]
 }
 
-/// Installs `entries` by digest through `package.install`, the way a client
-/// that cannot show commands for consent does (no `accept_commands`).
+/// Statically installs the assistant package through the fixture index and
+/// returns its digest.
 async fn install(
     framed: &mut Framed<UnixStream, LinesCodec>,
-    plugins: &Path,
+    servers: &Servers,
     entries: &[ArchiveEntry],
 ) -> Result<PackageDigest, ProtocolError> {
-    install_selected(framed, plugins, entries, true).await
+    install_selected(framed, servers, entries, true).await
 }
 
 /// Like [`install`], with the choice of selecting the package.
+///
+/// A package id inside the official `pohunek.` namespace installs through the
+/// signed fixture index; any other id installs by the owner's digest, the way a
+/// client that cannot show commands for consent does (no `accept_commands`).
 async fn install_selected(
     framed: &mut Framed<UnixStream, LinesCodec>,
-    plugins: &Path,
+    servers: &Servers,
     entries: &[ArchiveEntry],
     select: bool,
 ) -> Result<PackageDigest, ProtocolError> {
@@ -231,14 +357,26 @@ async fn install_selected(
         .expect("archive reads")
         .digest()
         .clone();
-    let archive_path = plugins.with_file_name("assistant.tar.zst");
+    let archive_path = servers.plugins.with_file_name("assistant.tar.zst");
     std::fs::write(&archive_path, &bytes).expect("write the archive");
+    let (package_id, version) = descriptor_identity(entries);
+    let trust = if package_id.starts_with("pohunek.") {
+        let index_path = servers.plugins.with_file_name("assistant-index.json");
+        std::fs::write(
+            &index_path,
+            servers.signer.document(&package_id, &version, &digest),
+        )
+        .expect("write the index");
+        json!({ "kind": "index", "index_path": index_path })
+    } else {
+        json!({ "kind": "explicit_digest", "digest": digest })
+    };
     exchange(
         framed,
         method::PACKAGE_INSTALL,
         json!({
             "archive_path": archive_path,
-            "trust": { "kind": "explicit_digest", "digest": digest },
+            "trust": trust,
             "enable": true,
             "select": select,
             "dry_run": false
@@ -250,6 +388,28 @@ async fn install_selected(
         let _: PackageInstallResult = serde_json::from_value(value).expect("install result");
         digest
     })
+}
+
+/// The package id and version the archive's `runtime.toml` declares.
+fn descriptor_identity(entries: &[ArchiveEntry]) -> (String, String) {
+    let descriptor = entries
+        .iter()
+        .find(|entry| entry.path == "runtime.toml")
+        .expect("the archive holds a descriptor");
+    let table: toml::Table = std::str::from_utf8(&descriptor.contents)
+        .expect("the descriptor is UTF-8")
+        .parse()
+        .expect("the descriptor is TOML");
+    (
+        table["id"]
+            .as_str()
+            .expect("the descriptor names an id")
+            .to_owned(),
+        table["version"]
+            .as_str()
+            .expect("the descriptor names a version")
+            .to_owned(),
+    )
 }
 
 #[tokio::test]
@@ -282,7 +442,7 @@ async fn an_installed_package_serves_the_bundle_and_the_contract_to_a_legacy_req
     }
     let servers = spawn_servers("asst-served").await;
     let mut client = connect(&servers.socket).await;
-    let digest = install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    let digest = install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("the context package installs without a command opt-in");
 
@@ -322,7 +482,7 @@ async fn a_request_id_keeps_the_first_snapshot_and_another_id_gets_its_own() {
     }
     let servers = spawn_servers("asst-keyed").await;
     let mut client = connect(&servers.socket).await;
-    install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("install");
 
@@ -362,7 +522,7 @@ async fn a_disabled_package_is_refused_until_it_is_enabled_again() {
     }
     let servers = spawn_servers("asst-disabled").await;
     let mut client = connect(&servers.socket).await;
-    let digest = install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    let digest = install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("install");
 
@@ -423,14 +583,9 @@ async fn an_installed_but_unselected_package_is_refused_with_the_select_command(
     }
     let servers = spawn_servers("asst-unselected").await;
     let mut client = connect(&servers.socket).await;
-    install_selected(
-        &mut client,
-        &servers.plugins,
-        &bundle_entries(CONTRACT),
-        false,
-    )
-    .await
-    .expect("install");
+    install_selected(&mut client, &servers, &bundle_entries(CONTRACT), false)
+        .await
+        .expect("install");
 
     let error = materialize(&mut client, json!({ "snapshot": "{}" }))
         .await
@@ -455,7 +610,7 @@ async fn a_package_whose_files_were_modified_after_install_is_refused() {
     }
     let servers = spawn_servers("asst-modified").await;
     let mut client = connect(&servers.socket).await;
-    install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("install");
     materialize(&mut client, json!({ "snapshot": "{}" }))
@@ -506,7 +661,7 @@ async fn files_left_by_an_earlier_release_are_never_served() {
         .expect_err("the earlier bundle cache is not a fallback");
     assert_eq!(error.code, "assistant_package_missing", "{error:?}");
 
-    install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("install");
     let probe = materialize(
@@ -564,7 +719,7 @@ async fn a_package_with_a_malformed_contract_is_refused() {
     let mut client = connect(&servers.socket).await;
     install(
         &mut client,
-        &servers.plugins,
+        &servers,
         &bundle_entries(&CONTRACT.replace("- Never print secrets.", "prose is not a rule")),
     )
     .await
@@ -616,7 +771,7 @@ async fn a_context_descriptor_that_mixes_exports_or_names_nothing_is_refused_at_
         ),
     ];
     for (name, entries) in cases {
-        let error = install(&mut client, &servers.plugins, &entries)
+        let error = install(&mut client, &servers, &entries)
             .await
             .expect_err(name);
         assert_eq!(
@@ -692,7 +847,7 @@ async fn a_pinned_session_keeps_the_context_package_installed_until_it_is_remove
     }
     let servers = spawn_servers("asst-pin").await;
     let mut client = connect(&servers.socket).await;
-    let first = install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    let first = install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("install the first release");
     let served = materialize(&mut client, json!({ "snapshot": "{}" }))
@@ -713,7 +868,7 @@ async fn a_pinned_session_keeps_the_context_package_installed_until_it_is_remove
     assert_eq!(refused.code, "package_referenced", "{refused:?}");
     assert!(Path::new(&served.bundle_path).join("index.md").is_file());
     // A later release replaces the selection; the pinned release stays.
-    let second = install(&mut client, &servers.plugins, &bundle_entries_v2())
+    let second = install(&mut client, &servers, &bundle_entries_v2())
         .await
         .expect("install and select the second release");
     assert_ne!(first, second);
@@ -770,10 +925,10 @@ async fn a_launch_that_pins_a_package_the_assistant_cannot_read_creates_no_sessi
         );
         entries
     };
-    let foreign = install(&mut client, &servers.plugins, &other_id)
+    let foreign = install(&mut client, &servers, &other_id)
         .await
         .expect("install a context package of another id");
-    let assistant = install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    let assistant = install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("install the assistant package");
 
@@ -836,7 +991,7 @@ async fn a_stopped_session_still_pins_the_package_after_a_daemon_restart() {
     }
     let first_run = spawn_servers("asst-pin-restart").await;
     let mut client = connect(&first_run.socket).await;
-    let digest = install(&mut client, &first_run.plugins, &bundle_entries(CONTRACT))
+    let digest = install(&mut client, &first_run, &bundle_entries(CONTRACT))
         .await
         .expect("install");
     let cwd = first_run
@@ -882,7 +1037,7 @@ async fn a_keyed_launch_replays_only_with_the_digest_it_pinned() {
     }
     let servers = spawn_servers("asst-pin-replay").await;
     let mut client = connect(&servers.socket).await;
-    let digest = install(&mut client, &servers.plugins, &bundle_entries(CONTRACT))
+    let digest = install(&mut client, &servers, &bundle_entries(CONTRACT))
         .await
         .expect("install");
     let cwd = servers.plugins.parent().expect("plugin root parent");

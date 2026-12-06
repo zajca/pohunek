@@ -1347,7 +1347,11 @@ fn kit_lint_refuses_a_package_with_neither_table() {
 }
 
 /// Package id of the commands-only packages the scenarios write.
-const COMMANDS_PACKAGE_ID: &str = "pohunek.commands.kitfixture";
+///
+/// A commands-only package has no official authorization path, so its id stays
+/// outside the reserved `pohunek.` namespace, which only the release catalog
+/// or the official index may install.
+const COMMANDS_PACKAGE_ID: &str = "acme.commands.kitfixture";
 
 /// Writes a commands-only package named `name` below the kit's temp root: one
 /// command `host-state` running `bin/fleet-state` with `body` as its script.

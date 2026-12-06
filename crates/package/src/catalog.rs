@@ -38,6 +38,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::canonical_json::{canonical_bytes, parse_strict, JsonError};
+use crate::plugin_index::OFFICIAL_NAMESPACE;
 use crate::release::{
     check_attestations, validate_release, Attestation, Release, ReleaseRejection, VerifiedRelease,
     MAX_ATTESTATIONS_PER_ENTRY, MAX_BINARY_SETS,
@@ -1185,6 +1186,10 @@ pub enum LocalTrustError {
     /// The archive digest differs from the owner-supplied digest.
     #[error("archive digest does not match the owner-supplied digest")]
     DigestMismatch,
+    /// The package id is inside the official `pohunek.` namespace; only the
+    /// signed catalog or the signed plugin index can authorize those.
+    #[error("package id is reserved for official authorization")]
+    ReservedNamespace,
     /// The runtime id is `shell` or an official alias; only the signed catalog
     /// can authorize those.
     #[error("runtime id is reserved for the official catalog")]
@@ -1203,6 +1208,25 @@ pub enum LocalAuthorization {
 pub enum LocalTrust {
     /// Trust exactly the archive with this digest.
     ExplicitDigest(PackageDigest),
+}
+
+/// Refuses a local install of a package id only official authorization may use.
+///
+/// A [`PackageId`] inside [`OFFICIAL_NAMESPACE`] (`pohunek.`) installs from the
+/// signed release catalog or the signed official plugin index, never from an
+/// owner-supplied digest or a linked developer directory. The check applies to
+/// every package shape, a context or commands package included.
+///
+/// # Errors
+///
+/// Returns [`LocalTrustError::ReservedNamespace`] for an id inside the official
+/// namespace.
+pub fn authorize_local_package_id(package_id: &PackageId) -> Result<(), LocalTrustError> {
+    if package_id.as_str().starts_with(OFFICIAL_NAMESPACE) {
+        Err(LocalTrustError::ReservedNamespace)
+    } else {
+        Ok(())
+    }
 }
 
 impl LocalTrust {

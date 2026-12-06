@@ -21,8 +21,10 @@ generic commands and [Pi](pi-package.md) for the package this one mirrors.
 `codex` is a reserved runtime id. A package serves it only with official trust:
 a `--catalog` install whose signed catalog entry binds the package id, runtime
 id and digest, verified against the host's catalog trust anchor (see [runtime
-packages](runtime-packages.md)). An install trusted by `--sha256` is refused
-with `package_runtime_not_claimable`. Since release 0.34.2 every Linux daemon
+packages](runtime-packages.md)). An install trusted by `--sha256`, or a
+`plugin link` of `pohunek.runtime.codex`, is refused with
+`package_id_reserved`: the official namespace installs only from the catalog or
+the official index. Since release 0.34.2 every Linux daemon
 archive ships the package as `runtime/packages/codex.tar.zst` with a signed
 `runtime/runtime-catalog.json` whose signer matches the shipped trust anchor;
 [installing official packages](runtime-packages.md#install-official-packages-from-a-release)

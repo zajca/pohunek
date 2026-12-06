@@ -13,7 +13,9 @@ use protocol::{
     PackageUninstallParams,
 };
 
-use super::test_fixture::{explicit, Fixture, Package, INERT_PROGRAM, PACKAGE, RUNTIME};
+use super::test_fixture::{
+    explicit, Fixture, Package, HOST_STATE_COMMAND, INERT_PROGRAM, PACKAGE, RUNTIME,
+};
 use crate::agent::host::RESERVED_RUNTIME_IDS;
 use crate::session::tests::{
     assigned_agent_script, durable_recovery, params, recorded_launch, temp_dir, temp_store_path,
@@ -45,6 +47,68 @@ fn aliases() -> Vec<&'static str> {
         .into_iter()
         .filter(|id| *id != protocol::RuntimeId::SHELL)
         .collect()
+}
+
+#[tokio::test]
+async fn a_pohunek_package_id_cannot_install_by_explicit_digest() {
+    let fixture = Fixture::new("package-namespace-digest");
+    let before = fixture.snapshot();
+    let runtime = Package::build("pohunek.runtime.local", "1.0.0", "localfix", INERT_PROGRAM);
+    let commands = Package::commands_only("pohunek.commands.local", "1.0.0", HOST_STATE_COMMAND);
+    for package in [&runtime, &commands] {
+        let path = fixture.write_archive(package);
+        let mut params = explicit(&path, package, true, true);
+        params.accept_commands = true;
+        assert_eq!(
+            fixture
+                .registry
+                .packages()
+                .package_install(params)
+                .await
+                .expect_err("the official namespace is refused"),
+            PackageErrorKind::PackageIdReserved
+        );
+        assert!(!fixture.root(&package.digest).exists());
+    }
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[tokio::test]
+async fn a_linked_directory_cannot_claim_a_pohunek_package_id() {
+    let fixture = Fixture::new("package-namespace-link");
+    let before = fixture.snapshot();
+    let directory = fixture.dir.join("developer");
+    fs::create_dir(&directory).expect("developer directory");
+    let document = crate::agent::host::fixture::pi_shaped_document(
+        std::path::Path::new(INERT_PROGRAM),
+        crate::agent::host::fixture::PI_SHAPED_NO_CHECK,
+    )
+    .replace("id = \"acme.runtime.pi\"", "id = \"pohunek.runtime.local\"")
+    .replace("id = \"pi\"", "id = \"localfix\"")
+    .replace(
+        "detect_manifest = \"any\"",
+        "detect_manifest = \"detect.toml\"",
+    );
+    fs::write(directory.join("runtime.toml"), document).expect("descriptor");
+    fs::write(
+        directory.join("detect.toml"),
+        "[[rules]]\nid = \"idle_prompt\"\nstate = \"idle\"\npriority = 100\nregion = \"whole_recent\"\nany = [{ contains = \"ready\" }]\n",
+    )
+    .expect("manifest");
+
+    let refused = fixture
+        .registry
+        .packages()
+        .package_link(PackageLinkParams {
+            directory: directory.to_str().expect("utf-8").to_owned(),
+            dry_run: false,
+            accept_commands: false,
+        })
+        .await
+        .expect_err("the official namespace is refused");
+
+    assert_eq!(refused, PackageErrorKind::PackageIdReserved);
+    assert_eq!(fixture.snapshot(), before);
 }
 
 #[tokio::test]

@@ -224,26 +224,20 @@ async fn s6_index_for_another_core_names_the_daemon_version() {
 #[tokio::test]
 async fn s3b_installed_but_disabled_package_installs_nothing() {
     let rig = Rig::start().await;
-    rig.publish("0.42.0");
-    // The same bytes the index lists, so the manual install matches the
+    let archive = rig.publish("0.42.0");
+    // The index lists exactly these bytes, so the manual install matches the
     // published digest and the plan sees an installed but disabled package.
-    let archive = assistant_index::assistant_archive("0.42.0", "0.42.0");
-    let path = rig
-        .install
-        .write("assistant-disabled.tar.zst", &archive.bytes);
-    let hex = archive
-        .digest
-        .as_str()
-        .trim_start_matches("sha256:")
-        .to_owned();
+    let reference = format!("{ASSISTANT_PACKAGE}@0.42.0");
+    let url = rig.url();
     let (code, document) = rig
         .install
         .json(&[
             "plugin",
             "install",
-            path.to_str().expect("UTF-8 path"),
-            "--sha256",
-            &hex,
+            &reference,
+            "--index-url",
+            &url,
+            "--no-enable",
             "--yes",
         ])
         .await;

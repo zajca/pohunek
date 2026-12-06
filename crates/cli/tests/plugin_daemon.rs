@@ -40,11 +40,6 @@ const RUNTIME: &str = "pi";
 /// through a signed catalog.
 const OFFICIAL_CODEX_ID: &str = "pohunek.runtime.codex";
 
-/// Package id of the fixture archive that serves the official `pi` runtime.
-/// The daemon refuses an explicit digest for `codex`, `claude` and `hermes`
-/// unless a catalog authorizes it, so the digest path uses `pi`.
-const OFFICIAL_PI_ID: &str = "pohunek.runtime.pi";
-
 /// Programs the fixture runtime launches; it only has to exist.
 const PROGRAM: &str = "/bin/sh";
 
@@ -1202,13 +1197,16 @@ async fn update_refuses_an_older_official_version_and_rollback_is_explicit() {
 
 #[tokio::test]
 async fn update_by_digest_refuses_an_older_official_archive() {
+    // The catalog authorizes this package id; only an id inside `pohunek.` is
+    // refused to a local install, so an explicit digest can preview this one.
+    const RECORDED_ID: &str = "acme.runtime.pi";
     let key = test_key();
     let anchor = HostTrustAnchor::new(vec![root_of(&key, WINDOW_START, WINDOW_END)], Vec::new())
         .expect("the test trust anchor");
     let harness = Harness::start_with_trust(CatalogTrust::Loaded(anchor)).await;
-    let old = harness.archive_of(OFFICIAL_PI_ID, "pi", "1.0.0");
-    let new = harness.archive_of(OFFICIAL_PI_ID, "pi", "1.0.1");
-    let first = official_catalog(&harness, &key, 1, OFFICIAL_PI_ID, "pi", &[("1.0.0", &old)]);
+    let old = harness.archive_of(RECORDED_ID, "pi", "1.0.0");
+    let new = harness.archive_of(RECORDED_ID, "pi", "1.0.1");
+    let first = official_catalog(&harness, &key, 1, RECORDED_ID, "pi", &[("1.0.0", &old)]);
     let (code, installed) = harness
         .json(&[
             "plugin",
@@ -1225,7 +1223,7 @@ async fn update_by_digest_refuses_an_older_official_archive() {
         &harness,
         &key,
         2,
-        OFFICIAL_PI_ID,
+        RECORDED_ID,
         "pi",
         &[("1.0.0", &old), ("1.0.1", &new)],
     );
@@ -1233,7 +1231,7 @@ async fn update_by_digest_refuses_an_older_official_archive() {
         .json(&[
             "plugin",
             "update",
-            OFFICIAL_PI_ID,
+            RECORDED_ID,
             path_str(&new.path),
             "--catalog",
             path_str(&second),
@@ -1241,7 +1239,7 @@ async fn update_by_digest_refuses_an_older_official_archive() {
         ])
         .await;
     assert_eq!(code, 0, "{updated}");
-    let id: PackageId = OFFICIAL_PI_ID.parse().expect("package id");
+    let id: PackageId = RECORDED_ID.parse().expect("package id");
     assert_eq!(harness.registry().selected(&id), Some(&new.digest));
 
     // An explicit digest carries no catalog origin, but the archive is the
@@ -1250,7 +1248,7 @@ async fn update_by_digest_refuses_an_older_official_archive() {
         .json(&[
             "plugin",
             "update",
-            OFFICIAL_PI_ID,
+            RECORDED_ID,
             path_str(&old.path),
             "--sha256",
             old.digest.as_str(),

@@ -527,7 +527,18 @@ fn run_package_steps(
     no_enable: bool,
     pre_install: Option<&Path>,
 ) -> Result<Host, Verdict> {
-    let trust = write_trust(entry, root).map_err(fail(Step::Trust))?;
+    // A refused pre-install input is reported at the install step, after the
+    // daemon has answered its version, so the evidence names the core like
+    // every other install failure.
+    let pre_install_entry = pre_install
+        .map(|archive| pre_install_entry(entry, archive))
+        .transpose();
+    let trust = write_trust(
+        entry,
+        pre_install_entry.as_ref().ok().and_then(Option::as_ref),
+        root,
+    )
+    .map_err(fail(Step::Trust))?;
     let mut host = Host::prepare(
         root,
         release_dir,
@@ -537,19 +548,26 @@ fn run_package_steps(
     .map_err(fail(Step::Host))?;
     outcome.core_version = Some(host.core_version().map_err(fail(Step::Host))?);
     host.launch_local_only(root).map_err(fail(Step::Host))?;
+    let pre_install_entry = pre_install_entry.map_err(fail(Step::Install))?;
 
     let archive_path = write_archive(archive, root, ARCHIVE_FILE).map_err(fail(Step::Install))?;
-    if let Some(pre_install) = pre_install {
-        pre_install_archive(&mut host, entry, pre_install).map_err(fail(Step::Install))?;
+    if let (Some(pre_entry), Some(pre_archive)) = (pre_install_entry.as_ref(), pre_install) {
+        install_pre_install(&mut host, &trust, pre_entry, pre_archive)
+            .map_err(fail(Step::Install))?;
     }
     install(&mut host, entry, &archive_path, &trust, no_enable).map_err(fail(Step::Install))?;
     inspect(&mut host, entry).map_err(fail(Step::Inspect))?;
     Ok(host)
 }
 
-/// Step 2: the throwaway trust that signs exactly this entry. Returns the
-/// directory that holds the anchor, the channel and the signed index.
-fn write_trust(entry: &package::IndexEntry, root: &Root) -> Result<PathBuf, String> {
+/// Step 2: the throwaway trust that signs the proved entry and, when one is
+/// given, the pre-installed entry beside it. Returns the directory that holds
+/// the anchor, the channel and the signed index.
+fn write_trust(
+    entry: &package::IndexEntry,
+    extra: Option<&package::IndexEntry>,
+    root: &Root,
+) -> Result<PathBuf, String> {
     let trust = root.path().join(TRUST_DIRECTORY);
     create_directory(&trust)?;
     let schema_version = if entry.kind() == package::IndexEntryKind::Context {
@@ -560,17 +578,96 @@ fn write_trust(entry: &package::IndexEntry, root: &Root) -> Result<PathBuf, Stri
     // The entry may come from a schema 2 file while the trust signs schema
     // 1: a schema 1 runtime entry carries no kind, so normalize it before
     // the throwaway validates the kind/`runtime_id` pairing.
-    let mut entry = entry.clone();
+    let mut entries = vec![entry.clone()];
+    if let Some(extra) = extra {
+        entries.push(extra.clone());
+    }
     if schema_version != package::INDEX_SCHEMA_VERSION_2 {
-        entry.kind = None;
+        for entry in &mut entries {
+            entry.kind = None;
+        }
     }
     throwaway::write(&ThrowawayArgs {
-        entries: vec![entry],
+        entries,
         output: trust.clone(),
         schema_version,
     })
     .map_err(|error| error.to_string())?;
     Ok(trust)
+}
+
+/// Reads the pre-installed archive and returns the throwaway-index entry for
+/// it, so the same signed index authorizes both the proved package and the
+/// version it runs beside.
+fn pre_install_entry(
+    entry: &package::IndexEntry,
+    archive: &Path,
+) -> Result<package::IndexEntry, String> {
+    // A capped no-follow read like every other input read: the file is
+    // caller-controlled, so it must not grow the proof without a bound.
+    let bytes = read_input(archive, Limits::DEFAULT.max_compressed_bytes)
+        .map_err(|error| format!("cannot read the pre-installed archive: {error}"))?;
+    let verified = read_archive(&bytes, &Limits::DEFAULT)
+        .map_err(|error| format!("the pre-installed archive is not a valid package: {error}"))?;
+    let (package_id, version) =
+        archive_package(&verified, archive).map_err(|error| error.to_string())?;
+    if package_id != entry.package_id {
+        return Err(format!(
+            "the pre-installed archive names `{package_id}`, not the entry's `{}`",
+            entry.package_id
+        ));
+    }
+    let runtime_id = match entry.kind() {
+        package::IndexEntryKind::Context => None,
+        package::IndexEntryKind::Runtime => Some(
+            archive_identity(&verified, archive)
+                .map_err(|error| error.to_string())?
+                .runtime_id,
+        ),
+    };
+    let platform = host_platform()
+        .ok_or_else(|| "this platform has no plugin index platform name".to_owned())?;
+    Ok(package::IndexEntry {
+        package_id,
+        kind: Some(entry.kind()),
+        runtime_id,
+        version,
+        digest: verified.digest().clone(),
+        url: "https://localhost/kit-prove".to_owned(),
+        platforms: vec![platform],
+        core: ">=0.0.0".to_owned(),
+    })
+}
+
+/// Step 4 setup: installs the pre-installed archive through the same throwaway
+/// index, so the proof runs alongside another installed version of the same
+/// package. The proved version installs from its own entry and digest; this
+/// install only stages the unselected state the `install` and `inspect` flag
+/// checks must refuse.
+fn install_pre_install(
+    host: &mut Host,
+    trust: &Path,
+    entry: &package::IndexEntry,
+    archive: &Path,
+) -> Result<(), String> {
+    let index_name = if entry.kind() == package::IndexEntryKind::Context {
+        OFFICIAL_INDEX_FILE_NAME_V2
+    } else {
+        OFFICIAL_INDEX_FILE_NAME
+    };
+    let index = trust.join(index_name);
+    let archive = archive.to_string_lossy();
+    let index = index.to_string_lossy();
+    let output = host.cli(&[
+        "plugin", "install", &archive, "--index", &index, "--yes", "--json",
+    ])?;
+    let installed = json_result(&output, "`pohunek plugin install --index`")?;
+    if installed["status"] != "installed" || installed["package"]["origin"] != "official" {
+        return Err(
+            "the pre-installed archive was not installed as an official package".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn create_directory(path: &Path) -> Result<(), String> {
@@ -591,39 +688,6 @@ fn write_archive(archive: &[u8], root: &Root, name: &str) -> Result<PathBuf, Str
         .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(ARCHIVE_MODE)))
         .map_err(|error| format!("cannot write the archive copy: {error}"))?;
     Ok(path)
-}
-
-/// Step 4 setup: installs an extra archive through a digest trust, so the
-/// proof runs alongside another installed version of the same package. Only
-/// the proved version goes through the entry's index path; this install only
-/// stages the unselected state the `install` and `inspect` flag checks must
-/// refuse.
-fn pre_install_archive(
-    host: &mut Host,
-    entry: &package::IndexEntry,
-    archive: &Path,
-) -> Result<(), String> {
-    // A capped no-follow read like every other input read: the file is
-    // caller-controlled, so it must not grow the proof without a bound.
-    let bytes = read_input(archive, Limits::DEFAULT.max_compressed_bytes)
-        .map_err(|error| format!("cannot read the pre-installed archive: {error}"))?;
-    let verified = read_archive(&bytes, &Limits::DEFAULT)
-        .map_err(|error| format!("the pre-installed archive is not a valid package: {error}"))?;
-    let (package_id, _version) =
-        archive_package(&verified, archive).map_err(|error| error.to_string())?;
-    if package_id != entry.package_id {
-        return Err(format!(
-            "the pre-installed archive names `{package_id}`, not the entry's `{}`",
-            entry.package_id
-        ));
-    }
-    let digest = format!("sha256:{}", hex(&Sha256::digest(&bytes)));
-    let stored = archive.to_string_lossy().into_owned();
-    let output = host.cli(&[
-        "plugin", "install", &stored, "--sha256", &digest, "--yes", "--json",
-    ])?;
-    let _ = json_result(&output, "`pohunek plugin install --sha256`")?;
-    Ok(())
 }
 
 /// The `ok` member of a `--json` document, or the failure the document names.
