@@ -11,9 +11,9 @@ crates/cli/src/commands/session.rs 5261
 crates/cli/src/lib.rs 3409
 crates/cli/src/service/engine.rs 4803
 crates/cli/src/service/engine_tests.rs 13445
-crates/cli/tests/claude_package.rs 6360
-crates/cli/tests/codex_package.rs 5891
-crates/cli/tests/hermes_package.rs 3990
+crates/cli/tests/claude_package.rs 6357
+crates/cli/tests/codex_package.rs 5888
+crates/cli/tests/hermes_package.rs 3958
 crates/cli/tests/pi_package.rs 3682
 crates/cli/tests/session_process_api.rs 3763
 crates/client/src/transport.rs 4289

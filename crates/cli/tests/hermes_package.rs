@@ -58,6 +58,9 @@ mod worker_identity_answers;
 #[path = "support/assistant_index.rs"]
 mod assistant_index;
 
+#[path = "support/hermes_assistant.rs"]
+mod hermes_assistant;
+
 use hermes_provider::{write_home, HermesProvider};
 use hermes_warmup::{launch_env_with_pycache, warm_hermes_bytecode};
 use plugin_harness::{path_str, Harness};
@@ -260,7 +263,7 @@ fn package_entries() -> Vec<ArchiveEntry> {
 }
 
 /// Builds archive entries into their canonical archive and content digest.
-fn archive_of(entries: &[ArchiveEntry]) -> (Vec<u8>, PackageDigest) {
+pub(crate) fn archive_of(entries: &[ArchiveEntry]) -> (Vec<u8>, PackageDigest) {
     let bytes = build_archive(entries, &Limits::DEFAULT).expect("the package archive builds");
     let digest = read_archive(&bytes, &Limits::DEFAULT)
         .expect("the archive reads")
@@ -352,75 +355,6 @@ async fn select_package(harness: &Harness, digest: &PackageDigest) {
         .json(&["plugin", "select", PACKAGE_ID, "--digest", digest.as_str()])
         .await;
     assert_eq!(code, 0, "select Hermes package: {selected:#}");
-}
-
-/// Installs the assistant context package of `version` through a signed index;
-/// with `update` it installs next to the selected version and selects the new
-/// one, which `plugin install` plus `plugin select` does for an official
-/// package whose version may not be semantic.
-async fn install_assistant_context_package(
-    harness: &Harness,
-    dir: &Path,
-    version: &str,
-    update: bool,
-    key: &ed25519_dalek::SigningKey,
-) {
-    let manifest = format!("schema = 1\nid = \"pohunek.context.assistant\"\nversion = \"{version}\"\nruntime_api = 1\nrequires = [\"package-context-v1\"]\n\n[context]\ndir = \"bundle\"\n");
-    let context = [
-        ArchiveEntry {
-            path: "runtime.toml".to_owned(),
-            contents: manifest.into_bytes(),
-            executable: false,
-        },
-        ArchiveEntry {
-            path: "bundle/index.md".to_owned(),
-            contents: b"# Index\n".to_vec(),
-            executable: false,
-        },
-        ArchiveEntry {
-            path: "bundle/assistant/system.md".to_owned(),
-            contents: b"---\ntype: PromptTemplate\nid: assistant/system\ntitle: Contract\ndescription: Fixture contract.\nsource_kind: manual\nintents: [help]\n---\n\n## Safety\n\n- Never print secrets.\n\n## Navigation\n\n1. Start at the index.\n".to_vec(),
-            executable: false,
-        },
-    ];
-    let (context_bytes, context_digest) = archive_of(&context);
-    let context_archive = dir.join(format!("assistant-context-{version}.tar.zst"));
-    fs::write(&context_archive, context_bytes.clone()).expect("write the context archive");
-    let archive = assistant_index::Archive {
-        bytes: context_bytes,
-        digest: context_digest.clone(),
-    };
-    let keys = assistant_index::Keys::with_root(key.clone());
-    let entry = assistant_index::assistant_entry(
-        &archive,
-        version,
-        "https://localhost/assistant.tar.zst".to_owned(),
-    );
-    let index = dir.join(format!("assistant-index-{version}.json"));
-    fs::write(&index, keys.signed(vec![entry])).expect("write the assistant index");
-    let arguments = [
-        "plugin",
-        "install",
-        path_str(&context_archive),
-        "--index",
-        path_str(&index),
-        "--yes",
-    ];
-    let (code, installed) = harness.json(&arguments).await;
-    assert_eq!(code, 0, "{installed}");
-    if update {
-        let digest = context_digest.as_str().to_owned();
-        let (code, selected) = harness
-            .json(&[
-                "plugin",
-                "select",
-                "pohunek.context.assistant",
-                "--digest",
-                &digest,
-            ])
-            .await;
-        assert_eq!(code, 0, "{selected}");
-    }
 }
 
 /// Reports which package the daemon selected for the reserved `hermes` id.
@@ -3386,7 +3320,7 @@ async fn hermes_launches_only_from_the_installed_official_package() {
     // A bundle older than the serving daemon (which reports `0.0.0-test`)
     // names the command that updates it; one at the daemon's version carries
     // no note.
-    install_assistant_context_package(&harness, &cwd, "0.0.0-alpha.1", false, &key).await;
+    hermes_assistant::install(&harness, &cwd, "0.0.0-alpha.1", false, &key).await;
     let (code, picked) = assistant().await;
     assert_eq!(code, 0, "{picked}");
     assert_eq!(picked["ok"]["agent"], "hermes", "{picked}");
@@ -3412,14 +3346,14 @@ async fn hermes_launches_only_from_the_installed_official_package() {
         "the note stays off stdout: {human:?}"
     );
     // A bundle version that is not semantic never counts as older.
-    install_assistant_context_package(&harness, &cwd, "nightly", true, &key).await;
+    hermes_assistant::install(&harness, &cwd, "nightly", true, &key).await;
     let (code, unordered) = assistant().await;
     assert_eq!(code, 0, "{unordered}");
     assert!(
         unordered["ok"].get("knowledge_bundle_note").is_none(),
         "{unordered}"
     );
-    install_assistant_context_package(&harness, &cwd, "0.0.0-test", true, &key).await;
+    hermes_assistant::install(&harness, &cwd, "0.0.0-test", true, &key).await;
     let (code, current) = assistant().await;
     assert_eq!(code, 0, "{current}");
     assert!(
