@@ -62,6 +62,20 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    scripts/release <patch|minor|major|X.Y.Z> [--notes FILE]
    ```
 
+   Before it writes anything, review the official plugin snapshot the release
+   bundles. The script runs `cargo xtask plugin sync-lock` on the release tree
+   and commits the rewritten `packaging/official-plugins.lock.json` with the
+   version bump, so the release bundles the official set of its day. Run the
+   same command yourself first to see the diff: it reads the published signed
+   index, verifies it, and records one entry per official plugin at its highest
+   admitted version. `cargo xtask plugin lock-check` prints the drift without
+   writing (it fails when the index no longer authorizes a locked archive, and
+   warns when the index admits a newer one). `--skip-plugin-lock` keeps the
+   committed snapshot when the release must run offline; the check still runs.
+   A plugin that cannot pass the release proof is not deleted by a flag here:
+   the index revokes or re-admits it, and a core pull request updates the lock
+   (see [Release snapshot](../../docs/knowledge/guides/plugin-repositories.md#release-snapshot)).
+
    The script files the `docs/knowledge/log.d/` fragments under `## X.Y.Z` in
    `docs/knowledge/log.md` and removes them (`cargo xtask docs log fold`),
    folds the `changelog.d/` fragments into a `## X.Y.Z - <UTC date>` section of
@@ -502,6 +516,11 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
 
 - Never publish from a red commit; the workflow will block it, so catch it
   locally.
+- The release runs `cargo xtask plugin sync-lock` and commits the rewritten
+  official plugin snapshot; do not hand-edit
+  `packaging/official-plugins.lock.json`. A failing `plugin lock-check` (the
+  index revoked a locked archive) stops the release: sync the lock, review the
+  diff and release from a commit that carries it.
 - Do not hand-edit versions or push a tag of this repository outside
   `scripts/release`. Step 9 edits and tags `pohunekd/plugin-assistant`, a
   separate repository; steps 10 and 10b change other repositories only through their

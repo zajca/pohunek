@@ -26,6 +26,10 @@
 #   --notes FILE Release-notes file with one line naming each schema or protocol
 #                constant that changed since the previous tag (required when
 #                any changed; see the compatibility check below).
+#   --skip-plugin-lock
+#                Do not rewrite packaging/official-plugins.lock.json from the
+#                published official plugin index (offline release runs only;
+#                the release then keeps the committed snapshot as it is).
 #   --check-forward-port TAG
 #                Verify, without the network, that the main ref carries the
 #                release TAG: its workspace version is not below TAG, its
@@ -61,6 +65,7 @@ notes_file=""
 expect_notes=false
 expect_check_tag=false
 check_tag=""
+plugin_lock=true
 
 for arg in "$@"; do
   if [ "$expect_notes" = true ]; then
@@ -78,13 +83,14 @@ for arg in "$@"; do
     --check-forward-port) expect_check_tag=true ;;
     --dry-run) dry_run=true ;;
     --no-push) push=false ;;
+    --skip-plugin-lock) plugin_lock=false ;;
     patch | minor | major) bump="$arg" ;;
     [0-9]*.[0-9]*.[0-9]*) bump="$arg" ;;
     -h | --help)
       sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
-    *) pohunek_fail "unknown argument: $arg (use patch|minor|major|X.Y.Z, --dry-run, --no-push, --notes FILE)" ;;
+    *) pohunek_fail "unknown argument: $arg (use patch|minor|major|X.Y.Z, --dry-run, --no-push, --notes FILE, --skip-plugin-lock)" ;;
   esac
 done
 
@@ -351,6 +357,29 @@ pohunek_apply_release_edits() {
   ( cd "$1" && cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null )
 }
 
+# Rewrites the official plugin snapshot from the published signed index, so the
+# release bundles the official set of its day. The command verifies the index
+# against the committed anchor and channel, and rewrites the lock only when it
+# changed. `--skip-plugin-lock` keeps the committed snapshot (offline runs); the
+# lock check below still runs against it.
+pohunek_sync_plugin_lock() {
+  if [ "$plugin_lock" = false ]; then
+    pohunek_info "keeping the committed official plugin snapshot (--skip-plugin-lock)"
+    return 0
+  fi
+  ( cd "$1" && cargo xtask plugin sync-lock ) ||
+    pohunek_fail "cargo xtask plugin sync-lock failed ($2); nothing was committed or pushed"
+}
+
+# Fails when the published index no longer authorizes a locked plugin archive
+# (its digest was revoked, or another digest was admitted under it). A lock the
+# index outgrew only warns, so the release still ships the official set of its
+# day.
+pohunek_check_plugin_lock() {
+  ( cd "$1" && cargo xtask plugin lock-check ) ||
+    pohunek_fail "cargo xtask plugin lock-check failed ($2): the published official plugin index revokes a locked archive; run 'cargo xtask plugin sync-lock' and commit the result before releasing"
+}
+
 # Refuses a tree that still holds knowledge-log or changelog fragments, or whose
 # CHANGELOG.md has no folded section for $next. A path the fold removes, such
 # as docs/knowledge/log.d, fails here instead of on main after the push, and a
@@ -386,7 +415,8 @@ pohunek_dry_run_check() {
 
 # Between the fold and the release commit the script edits tracked files of a
 # tree it verified clean: the version in Cargo.toml and Cargo.lock, the
-# knowledge log and its fragments, and the changelog and its fragments. A failing step restores exactly those paths
+# knowledge log and its fragments, the changelog and its fragments, and the
+# official plugin snapshot. A failing step restores exactly those paths
 # and removes the bump's temporary file, so the release can be repeated from
 # the same commit; a path that cannot be restored is named.
 release_edits_pending=false
@@ -395,7 +425,7 @@ pohunek_restore_release_edits() {
   [ "$release_edits_pending" = true ] || return 0
   unrestored=""
   rm -f "$manifest.tmp" || unrestored=" Cargo.toml.tmp"
-  for path in Cargo.toml Cargo.lock docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d; do
+  for path in Cargo.toml Cargo.lock docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
     git -C "$repo_root" cat-file -e "HEAD:$path" 2>/dev/null || continue
     git -C "$repo_root" restore --source=HEAD --staged --worktree -- "$path" || unrestored="$unrestored $path"
   done
@@ -412,6 +442,9 @@ if [ "$dry_run" = true ]; then
   pohunek_dry_run_check
   pohunek_info "dry run: the folded and bumped tree passes cargo xtask docs check"
   pohunek_info "dry run: would bump $manifest to $next, refresh Cargo.lock, fold the knowledge-log and changelog fragments, commit, push the candidate, verify main and nightly CI evidence for the candidate (by commit or by tree), then tag $tag$( [ "$push" = true ] && printf ' and push the tag' )"
+  if [ "$plugin_lock" = true ]; then
+    pohunek_info "dry run: would run cargo xtask plugin sync-lock and commit the rewritten packaging/official-plugins.lock.json with the release"
+  fi
   exit 0
 fi
 
@@ -431,16 +464,18 @@ if [ "$version_already_bumped" = true ]; then
   pohunek_require_folded_candidate "$repo_root"
   pohunek_info "workspace is already at $next; checking this commit as the release candidate"
   pohunek_check_release_docs "$repo_root" "release candidate"
+  pohunek_check_plugin_lock "$repo_root" "release candidate"
 else
   # Fold first: it validates every fragment before it writes, so a refused
   # fragment stops the release with the tree unchanged.
   release_edits_pending=true
   pohunek_apply_release_edits "$repo_root"
+  pohunek_sync_plugin_lock "$repo_root" "folded and bumped"
   pohunek_check_release_docs "$repo_root" "folded and bumped"
   pohunek_require_folded_candidate "$repo_root"
 
   git -C "$repo_root" add Cargo.toml Cargo.lock
-  for path in docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d; do
+  for path in docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
     if git -C "$repo_root" cat-file -e "HEAD:$path" 2>/dev/null; then
       git -C "$repo_root" add -A -- "$path"
     fi

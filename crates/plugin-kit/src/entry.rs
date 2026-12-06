@@ -196,12 +196,44 @@ impl EntryFile {
     }
 }
 
+/// Parses and validates one entry document: TOML shape, `[source]` admission
+/// metadata, and the kind/`runtime_id` pairing.
+///
+/// `what` names the document in every refusal: a path for a file, the URL for
+/// a document the caller fetched (the published entries tree).
+pub fn parse_entry(bytes: &[u8], what: &str) -> Result<EntryFile, Error> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_cause| refuse(format!("`{what}` is not UTF-8")))?;
+    let entry: EntryFile = toml::from_str(text).map_err(|error| {
+        refuse(format!(
+            "`{what}` is not a valid entry file: {}",
+            error.message()
+        ))
+    })?;
+    entry
+        .source
+        .validate(&entry.version)
+        .map_err(|error| refuse(format!("`{what}`: {error}")))?;
+    match (entry.kind(), &entry.runtime_id) {
+        (IndexEntryKind::Runtime, Some(_)) | (IndexEntryKind::Context, None) => {}
+        (IndexEntryKind::Runtime, None) => {
+            return Err(refuse(format!(
+                "`{what}`: a runtime entry needs a runtime_id"
+            )));
+        }
+        (IndexEntryKind::Context, _) => {
+            return Err(refuse(format!(
+                "`{what}`: a context entry has no runtime_id"
+            )));
+        }
+    }
+    Ok(entry)
+}
+
 /// Parses and validates one entry file: TOML shape, `[source]` admission
 /// metadata, and the kind/`runtime_id` pairing.
 pub fn read_entry_file(path: &Path) -> Result<EntryFile, Error> {
     let bytes = read_input(path, MAX_ENTRY_FILE_BYTES)?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_cause| refuse(format!("`{}` is not UTF-8", path.display())))?;
     if !path.file_name().is_some_and(|name| {
         name.to_string_lossy()
             .ends_with(&format!(".{ENTRY_EXTENSION}"))
@@ -211,33 +243,7 @@ pub fn read_entry_file(path: &Path) -> Result<EntryFile, Error> {
             path.display()
         )));
     }
-    let entry: EntryFile = toml::from_str(text).map_err(|error| {
-        refuse(format!(
-            "`{}` is not a valid entry file: {}",
-            path.display(),
-            error.message()
-        ))
-    })?;
-    entry
-        .source
-        .validate(&entry.version)
-        .map_err(|error| refuse(format!("`{}`: {error}", path.display())))?;
-    match (entry.kind(), &entry.runtime_id) {
-        (IndexEntryKind::Runtime, Some(_)) | (IndexEntryKind::Context, None) => {}
-        (IndexEntryKind::Runtime, None) => {
-            return Err(refuse(format!(
-                "`{}`: a runtime entry needs a runtime_id",
-                path.display()
-            )));
-        }
-        (IndexEntryKind::Context, _) => {
-            return Err(refuse(format!(
-                "`{}`: a context entry has no runtime_id",
-                path.display()
-            )));
-        }
-    }
-    Ok(entry)
+    parse_entry(&bytes, &path.display().to_string())
 }
 
 /// The signed entry of the single entry file `path` in a schema 2 document,

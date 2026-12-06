@@ -2088,7 +2088,18 @@ plugins build on: the descriptor and manifest schemas, `runtime_api` and the
 runtime features, the integration handlers, the plugin kit, the reusable plugin
 workflows, the index format and verifier, and the release catalog. A plugin that
 needs a new core capability gets it in a core pull request first, behind a
-runtime feature. The four official runtimes (Pi, Codex, Claude Code and Hermes)
+runtime feature. Admission happens in the index, not in a core release: a core
+release bundles the official set of its day from
+`packaging/official-plugins.lock.json`, the snapshot
+`cargo xtask plugin sync-lock` takes from the published signed index, and
+before it publishes it proves every locked plugin against its exact release
+artifacts by dispatching the plugin repository's own `release-proof.yml` at the
+locked tag and verifying the returned evidence. So an offline install of a
+release carries the official plugins that were proven with it, a plugin
+admitted after the snapshot installs from the index, and a release whose lock
+the index no longer authorizes never publishes
+([the guide](knowledge/guides/plugin-repositories.md#release-snapshot)). The
+four official runtimes (Pi, Codex, Claude Code and Hermes)
 are the only directories under `runtime-packages/` and `compat/`, and
 `cargo xtask docs check` refuses any other (`plugin-directories`); they are
 changed in place until they move to their own repositories

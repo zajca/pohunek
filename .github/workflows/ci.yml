@@ -1888,7 +1888,13 @@ jobs:
               - 'crates/xtask/src/plugin.rs'
               - 'crates/xtask/src/plugin/build.rs'
               - 'crates/xtask/src/plugin/features_check.rs'
+              - 'crates/xtask/src/plugin/lock.rs'
               - 'crates/xtask/src/plugin/prove.rs'
+              - 'crates/xtask/src/plugin_index.rs'
+              - 'crates/xtask/src/plugin_index/admit.rs'
+              - 'crates/xtask/src/plugin_index/build.rs'
+              - 'crates/xtask/src/plugin_index/sign.rs'
+              - 'crates/xtask/src/plugin_index/throwaway.rs'
               - 'crates/xtask/src/release.rs'
               - 'crates/xtask/src/release_inventory.rs'
               - 'crates/xtask/src/release_policy.rs'
@@ -4840,6 +4846,27 @@ jobs:
         run: cargo xtask plugin features-check
         env:
           RUSTFLAGS: -D warnings
+
+      # The official plugin snapshot of #1618. On the nightly tier only: the
+      # check warns when the published index admits a newer plugin than
+      # packaging/official-plugins.lock.json lists, and fails when the index no
+      # longer authorizes a locked archive. A nightly report keeps the drift
+      # visible without turning every pull request red for an index change; a
+      # release refuses a revoked lock through the same command.
+      - name: plugin lock-check (nightly)
+        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'nightly') }}
+        timeout-minutes: 10
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          # A lost transfer is retried like every other network step of this
+          # workflow; exhausted retries mark the job as an infrastructure
+          # failure. A revoked lock is content, not transport: it fails here.
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label plugin-lock \
+            --attempts "$CI_RETRY_ATTEMPTS" \
+            --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS" \
+            --backoff "$CI_RETRY_BACKOFF_SECONDS" -- \
+            cargo xtask plugin lock-check
 
       - name: Cancel the run (fail fast)
         if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')

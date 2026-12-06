@@ -697,12 +697,15 @@ enum TopCommand {
         #[command(subcommand)]
         action: IndexAction,
     },
-    /// Build and prove the archive of a plugin release.
+    /// Build, prove and snapshot the packaging of plugin releases.
     ///
     /// `build` writes the canonical archive of a package directory; `prove`
     /// installs an archive through the plugin index path on an isolated daemon
-    /// and writes the verdict as evidence. Neither reads a key file, and
+    /// and writes the verdict as evidence; `sync-lock` and `lock-check`
+    /// maintain `packaging/official-plugins.lock.json` from the published
+    /// signed official index. None reads a key file or a credential, and
     /// `prove` never launches the runtime program of the package.
+    #[command(visible_alias = "plugins")]
     Plugin {
         #[command(subcommand)]
         action: PluginAction,
@@ -1160,6 +1163,56 @@ enum PluginAction {
         #[arg(long, value_name = "FILE")]
         index: Option<PathBuf>,
     },
+    /// Rewrite the official plugin snapshot from the published signed index.
+    ///
+    /// Reads and verifies the published signed official index with the
+    /// daemon's verifier against the committed trust anchor and channel file,
+    /// reads the source of every runtime entry from the entries tree of the
+    /// same index release (`index-<sequence>`), cross-checks it against the
+    /// signed entry, and rewrites the lock with one entry per package id at
+    /// its highest admitted version. No credential is involved. An unchanged
+    /// lock is not rewritten.
+    SyncLock {
+        /// Published signed index: an https URL, a `file://` URL or a path.
+        #[arg(long, value_name = "FILE-OR-URL")]
+        index: Option<String>,
+        /// Entries tree of the index release: a directory holding `official/`,
+        /// or the base URL of the index repository (the verified
+        /// `index-<sequence>` tag is appended). Defaults to the official
+        /// repository.
+        #[arg(long, value_name = "DIR-OR-URL")]
+        tree: Option<String>,
+        /// Trust anchor the index must verify against.
+        #[arg(long, value_name = "FILE")]
+        anchor: Option<PathBuf>,
+        /// Plugin index channel file naming the endorser root.
+        #[arg(long, value_name = "FILE")]
+        channel: Option<PathBuf>,
+        /// Lock file to rewrite.
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Fail when the index no longer authorizes a locked archive.
+    ///
+    /// Compares the committed lock with the live signed official index: a
+    /// locked version the index dropped, or one it lists under another digest,
+    /// fails; an index that admits a newer version than the lock carries only
+    /// warns, so a nightly run reports the drift. Exits 1 on a refused lock,
+    /// 2 on a refused invocation or an unreadable document.
+    LockCheck {
+        /// Published signed index: an https URL, a `file://` URL or a path.
+        #[arg(long, value_name = "FILE-OR-URL")]
+        index: Option<String>,
+        /// Trust anchor the index must verify against.
+        #[arg(long, value_name = "FILE")]
+        anchor: Option<PathBuf>,
+        /// Plugin index channel file naming the endorser root.
+        #[arg(long, value_name = "FILE")]
+        channel: Option<PathBuf>,
+        /// Lock file to check.
+        #[arg(long, value_name = "FILE")]
+        lock: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1599,6 +1652,58 @@ fn run_plugin(action: PluginAction, root: &Path) -> Result<(), XtaskError> {
                 index,
             })?;
             println!("{report}");
+        }
+        PluginAction::SyncLock {
+            index,
+            tree,
+            anchor,
+            channel,
+            output,
+        } => {
+            let synced = plugin::sync(
+                &plugin::SyncLockArgs {
+                    index,
+                    tree,
+                    anchor,
+                    channel,
+                    output,
+                },
+                root,
+                catalog::unix_now()?,
+            )?;
+            let change = if synced.changed {
+                "rewritten"
+            } else {
+                "unchanged"
+            };
+            println!(
+                "plugin sync-lock ok: {} entries from index sequence {}, {change}",
+                synced.entries, synced.sequence
+            );
+        }
+        PluginAction::LockCheck {
+            index,
+            anchor,
+            channel,
+            lock,
+        } => {
+            let checked = plugin::check(
+                &plugin::LockCheckArgs {
+                    index,
+                    anchor,
+                    channel,
+                    lock,
+                },
+                root,
+                catalog::unix_now()?,
+            )?;
+            for line in &checked.behind {
+                eprintln!("warn: {line}");
+            }
+            println!(
+                "plugin lock-check ok: {} entries against index sequence {}",
+                checked.entries, checked.sequence
+            );
         }
         PluginAction::Prove {
             archive,

@@ -476,6 +476,106 @@ exact artifacts before it ships, so an offline install of a release carries the
 official plugins that were proven with it. Plugins admitted after the snapshot
 install from the index.
 
+**The lock.** `packaging/official-plugins.lock.json` (schema 1) is the
+release's reproducible input. One entry per official runtime package, sorted by
+package id and at the highest admitted version, with `repo`, `repo_id`, `tag`,
+`package_id`, `runtime_id`, `version`, `sha256`, `platforms` and
+`index_sequence` (the official index the entry was taken from). A context
+package serves no runtime and stays out of the lock.
+
+`cargo xtask plugin sync-lock` reads the published signed index, verifies it
+with the daemon's own verifier against the committed trust anchor
+(`packaging/runtime-catalog-anchor.json`) and channel file
+(`packaging/plugin-index-channel.json`), and rewrites the lock. The signed entry
+carries no source metadata: `[source]` is admission-only. The command therefore
+reads the source of every entry from the entries tree of the same index
+release, the tag `index-<sequence>` the index repository publishes with the
+document, and cross-checks it: the repository and the tag must be the ones the
+signed release URL names, the digest, platforms and URL must equal the signed
+entry, and the archive must be `<package_id>-<version>.tar.zst` in that
+release. No credential is involved; the lock is a committed file, so a change
+of the official set is a reviewed core pull request. An unchanged lock is not
+rewritten.
+
+`cargo xtask plugin lock-check` compares the committed lock with the live
+index. A locked archive the index no longer authorizes (its version dropped, or
+another digest admitted under it, which is how a withdrawn release is
+revoked) fails with exit 1; an index that admits a newer version than the lock
+carries only warns. The nightly CI tier runs the check, so the drift is visible
+every day, and the release refuses a revoked lock.
+
+**Release prep.** `scripts/release` runs `sync-lock` on the release tree and
+commits the result with the version bump (a rerun of an already bumped
+tree runs `lock-check` instead). `--skip-plugin-lock` keeps the committed
+snapshot for an offline release; the check still runs.
+
+**Protocol (release and nightly rehearsal).** `.github/workflows/release-evidence.yml`
+runs it for a release and for the nightly tier:
+
+1. **Stage.** In the environment `plugin-kit-publish` the kit publisher token
+   creates `rc-v<X.Y.Z>-<run id>-<attempt>` as a draft, uploads the attested
+   candidate kit bundles and `SHA256SUMS`, and publishes them as a prerelease.
+   A rehearsal uses `rc-rehearsal-<run id>-<attempt>`. The plugin repositories
+   cannot read core's workflow artifacts without a reverse token, so the
+   candidate has to be public; it is digest-pinned and attested by core.
+2. **Dispatch.** In the environment `plugin-release-prove` the job mints a
+   token from the `pohunek-release-prover` App (`owner: pohunekd`,
+   `repositories:` the locked plugin repositories, `permission-actions: write`)
+   and calls `POST /repos/pohunekd/<repo>/actions/workflows/release-proof.yml/dispatches`
+   for every lock entry, with `ref` = the locked tag, the inputs
+   `core_version`, `core_commit`, `kit_tag`, `kit_sha256_linux`,
+   `kit_sha256_macos`, `package_sha256`, `correlation_id =
+   <run id>-<attempt>-<package id>`, and `return_run_details: true`. The
+   endpoint returns the run id; a run listed after the call with the run name
+   `proof <correlation_id>` is the fallback. The dispatch needs Actions write,
+   not contents write.
+3. **Plugin side.** `release-proof.yml` on the locked tag runs from the
+   candidate kit binary, because a reusable `uses:` cannot take a ref computed
+   at run time. It downloads the kit by tag, checks the input digest, runs
+   `gh attestation verify --repo zajca/pohunek --signer-workflow
+   zajca/pohunek/.github/workflows/release-evidence.yml`, downloads its own
+   release asset and checks `package_sha256`, runs `pohunek-plugin-kit prove`
+   per locked platform, merges the evidence, attests `evidence.json` and
+   uploads the artifact `release-proof-<correlation_id>`. The evidence names
+   `correlation_id`, `core_version`, `core_commit`, `kit_tag`,
+   `kit_sha256_linux`, `kit_sha256_macos`, `package_id`, `package_version`,
+   `package_sha256` and one `{"status": "pass"}` per locked platform under
+   `platforms`.
+4. **Wait.** One core job polls each run id every 60 s. A plugin has a
+   120-minute budget, which includes the `pohunekd` macOS queue; on timeout the
+   job cancels the remote run and fails.
+5. **Collect.** The job downloads the artifact and runs `gh attestation verify
+   evidence.json --repo pohunekd/<repo> --signer-workflow
+   pohunekd/<repo>/.github/workflows/release-proof.yml --source-ref
+   refs/tags/<tag> --deny-self-hosted-runners`, then checks the content
+   (correlation id, core commit, kit digests, the package digest equal to the
+   lock, a pass per locked platform) and the digest of the downloaded release
+   asset. The evidence and the run URL become the release evidence. The
+   evidence signer is the plugin repository's own workflow at the locked tag:
+   that repository is owner-controlled, its releases are immutable, and core
+   re-checks every digest itself.
+6. **Failure.** Dispatch errors: a 5xx and a secondary rate limit are retried
+   three times with backoff; a 404 (workflow missing at that tag) and a 403
+   (App not installed on that repository) fail at once with a named error. Any
+   non-pass fails the job, `assemble` does not run and nothing is published. A
+   rerun dispatches again under a new attempt id. An `if: always()` cleanup
+   deletes the `rc-*` prerelease after both outcomes. Release mode has no
+   "skip this plugin" switch: what happens when a plugin cannot pass is the
+   index's revocation path, not a release flag.
+7. **Rehearsal.** The same path on the nightly tier: the rehearsal publishes
+   nothing in `zajca/pohunek`, stages and deletes one `rc-rehearsal-*`
+   prerelease in the kit repository, and is the nightly proof of the lock. A
+   `main`-tier or pull-request rehearsal skips the protocol, because core mints
+   no kit attestation outside the nightly tier and a release tag.
+
+Owner setup for the protocol (the owner creates it; filing an issue does not):
+the `plugin-kit-publish` environment with the kit publisher App (see "Kit
+bundle"), the `plugin-release-prove` environment, the `pohunek-release-prover`
+App installed on every locked plugin repository with Actions write, and the
+`PLUGIN_RELEASE_PROVER_APP_ID` variable plus the
+`PLUGIN_RELEASE_PROVER_APP_PRIVATE_KEY` secret of `plugin-release-prove`. A
+release fails with a named error while either App variable is missing.
+
 ## Documentation split
 
 - A plugin's own repository documents the plugin: what it integrates with, its

@@ -20,6 +20,18 @@ name: Release evidence
 #                     tier (schedule or a `tier=nightly` dispatch, passed as
 #                     the `nightly` input; rehearsal only — see the trust
 #                     model below)
+#   plugin-lock       fail when the published official plugin index revokes a
+#                     locked archive (and, in a release, when the plugin App
+#                     variables the protocol needs are missing)
+#   stage             publish the candidate kit bundles as the public,
+#                     digest-pinned, attested prerelease `rc-<tag>-<run
+#                     id>-<attempt>` of the kit repository (issue #1618 step 1)
+#   prove             dispatch `release-proof.yml` in every locked plugin
+#                     repository at the locked tag, wait for each run, then
+#                     verify the evidence and the locked package digest
+#                     (steps 2 to 5)
+#   cleanup-stage     delete the staged prerelease after either outcome
+#                     (steps 7 and 8)
 #   assemble          verifies provenance with `gh attestation verify`, then
 #                     `cargo xtask release assemble` signs the catalog with the
 #                     CI root key (release only; the environment `release`)
@@ -49,7 +61,10 @@ name: Release evidence
 # would accept for a throwaway-key bundle. Only `assemble` has the
 # environment `release` (deployment policy: tags `v*`) and reads
 # CATALOG_SIGNING_KEY_CI, in its signing step.
-# This workflow never creates or edits a GitHub Release.
+# This workflow never creates or edits a GitHub Release of this repository.
+# The plugin proof (issue #1618) stages one prerelease in the kit repository
+# and deletes it again in `cleanup-stage`; that is the only write outside this
+# repository, and `plugin-kit-publish` and `plugin-release-prove` gate it.
 #
 # The calling job must grant `id-token: write` and `attestations: write` even
 # for a rehearsal: a called workflow cannot hold a scope its caller lacks.
@@ -67,7 +82,7 @@ on:
         type: string
         required: true
       mode:
-        description: "`release` signs with the CI root key; `rehearsal` uses a throwaway key and publishes nothing"
+        description: "`release` signs with the CI root key and proves every locked plugin; `rehearsal` uses a throwaway key, publishes nothing in this repository, and stages and deletes one `rc-rehearsal-*` prerelease in the kit repository on the nightly tier"
         type: string
         required: true
       targets:
@@ -479,14 +494,301 @@ jobs:
             ${{ runner.temp }}/attest-kit-assets/*.tar.zst
             ${{ runner.temp }}/attest-kit-assets/*.sha256
 
+  # The official plugin snapshot (#1618), first half: the lock the release
+  # bundles from must still be authorized by the published index. A locked
+  # archive whose digest the current index revokes fails here, before anything
+  # is staged; a lock the index outgrew only warns. In a release the two App
+  # variables the further jobs need must exist: a release never silently ships
+  # an unproven locked plugin, so an owner-side setup that is missing fails the
+  # run instead of skipping it. A `main`-tier or pull-request rehearsal skips
+  # this job: those runs mint no kit attestation, so the protocol cannot prove
+  # anything there.
+  plugin-lock:
+    name: Verify the official plugin lock
+    if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Build xtask
+        run: cargo build --locked -p xtask --no-default-features
+
+      - name: Require the plugin App variables (release)
+        if: ${{ inputs.mode == 'release' }}
+        shell: bash
+        env:
+          KIT_APP: ${{ vars.PLUGIN_KIT_APP_ID }}
+          PROVER_APP: ${{ vars.PLUGIN_RELEASE_PROVER_APP_ID }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$KIT_APP" ] || missing="$missing PLUGIN_KIT_APP_ID"
+          [ -n "$PROVER_APP" ] || missing="$missing PLUGIN_RELEASE_PROVER_APP_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::a release stages the candidate kit and proves every locked plugin before it publishes; these owner-side App variables are missing:$missing (owner setup, #1610)"
+            exit 1
+          fi
+
+      - name: Check the lock against the published index
+        shell: bash
+        run: |
+          set -euo pipefail
+          XTASK="$PWD/target/debug/xtask" "$XTASK" plugin lock-check
+
+  # The official plugin snapshot (#1618), protocol step 1: stage the candidate
+  # kit bundles as a public, digest-pinned, attested prerelease of the kit
+  # repository. The plugin repositories cannot read this run's artifacts
+  # without a reverse token, so the candidate must be public; core has attested
+  # it and the plugin side checks the digest and the attestation again. A
+  # rehearsal stages `rc-rehearsal-*` and deletes it afterwards.
+  stage:
+    name: Stage the candidate kit bundles
+    needs: [plugin-lock, attest, attest-kit]
+    if: ${{ !cancelled() && needs.plugin-lock.result == 'success' && vars.PLUGIN_KIT_APP_ID != '' && vars.PLUGIN_RELEASE_PROVER_APP_ID != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: plugin-kit-publish
+    concurrency:
+      group: plugin-kit-stage
+    permissions:
+      actions: read
+      attestations: read
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      kit_sha256_linux: ${{ steps.bundles.outputs.kit_sha256_linux }}
+      kit_sha256_macos: ${{ steps.bundles.outputs.kit_sha256_macos }}
+    env:
+      KIT_REPO: pohunekd/pohunek-plugin-kit
+      CORE_REPO: zajca/pohunek
+    steps:
+      - name: Select the staged tag
+        id: select
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = release ]; then
+            tag="rc-v$VERSION-$RUN_ID-$RUN_ATTEMPT"
+          else
+            tag="rc-rehearsal-$RUN_ID-$RUN_ATTEMPT"
+          fi
+          case "$tag" in
+            rc-*) ;;
+            *) echo "::error::unexpected staged tag: $tag"; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download the kit bundles
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: build-kit-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/kit
+
+      - name: Check the kit bundles and write SHA256SUMS
+        id: bundles
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/kit"
+          sha256sum -c ./*.sha256
+          linux="pohunek-plugin-kit-$VERSION-x86_64-unknown-linux-gnu.tar.zst"
+          macos="pohunek-plugin-kit-$VERSION-aarch64-apple-darwin.tar.zst"
+          test -f "$linux" || { echo "::error::the Linux kit bundle is missing"; exit 1; }
+          test -f "$macos" || { echo "::error::the macOS kit bundle is missing"; exit 1; }
+          count="$(find . -maxdepth 1 -type f -name 'pohunek-plugin-kit-*.tar.zst' | wc -l)"
+          test "$count" = 2 || { echo "::error::expected exactly the Linux and macOS kit bundles, found $count"; exit 1; }
+          {
+            echo "kit_sha256_linux=$(sha256sum "$linux" | cut -d' ' -f1)"
+            echo "kit_sha256_macos=$(sha256sum "$macos" | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+          sha256sum -- ./*.tar.zst > SHA256SUMS
+
+      - name: Verify the kit provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/kit"
+          if [ "$MODE" = release ]; then
+            source_ref="refs/tags/v$VERSION"
+          else
+            source_ref="refs/heads/main"
+          fi
+          for bundle in pohunek-plugin-kit-*.tar.zst; do
+            gh attestation verify "$bundle" --repo "$CORE_REPO" \
+              --signer-workflow "$CORE_REPO/.github/workflows/release-evidence.yml" \
+              --source-ref "$source_ref" --deny-self-hosted-runners
+          done
+
+      - name: Mint the kit repository token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PLUGIN_KIT_APP_ID }}
+          private-key: ${{ secrets.PLUGIN_KIT_APP_PRIVATE_KEY }}
+          owner: pohunekd
+          repositories: pohunek-plugin-kit
+          permission-contents: write
+
+      - name: Publish the staged prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ steps.select.outputs.tag }}
+          MODE: ${{ inputs.mode }}
+          COMMIT: ${{ inputs.commit }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          notes="Candidate plugin kit of $MODE run $RUN_ID from $COMMIT."
+          # A draft first, so a failed upload never publishes a partial staging.
+          gh release create "$TAG" --repo "$KIT_REPO" --draft --target main \
+            --title "$TAG" --notes "$notes" --prerelease
+          gh release upload "$TAG" --repo "$KIT_REPO" \
+            "$RUNNER_TEMP"/kit/*.tar.zst "$RUNNER_TEMP/kit/SHA256SUMS"
+          gh release edit "$TAG" --repo "$KIT_REPO" --draft=false
+
+  # The official plugin snapshot (#1618), protocol steps 2 to 5: dispatch
+  # `release-proof.yml` in every locked plugin repository at the locked tag
+  # with the `pohunek-release-prover` App token, wait for each run (120 minutes
+  # per plugin, cancelled and failed on timeout), then collect and verify the
+  # evidence: its attestation, the correlation id, the core commit, the kit
+  # digests, the locked package digest and a pass for every locked platform.
+  # One core job polls every run, so the run ids and the token stay in one
+  # place. The job timeout of the caller is 150 minutes for that budget.
+  prove:
+    name: Prove every locked plugin
+    needs: [plugin-lock, stage]
+    if: ${{ !cancelled() && needs.stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    environment: plugin-release-prove
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: List the locked plugin repositories
+        id: repos
+        shell: bash
+        run: |
+          set -euo pipefail
+          repositories="$(jq -r '.entries[].repo' packaging/official-plugins.lock.json | sort -u | paste -sd, -)"
+          test -n "$repositories" || { echo "::error::the official plugin lock lists no repository"; exit 1; }
+          echo "repositories=$repositories" >> "$GITHUB_OUTPUT"
+
+      - name: Mint the release prover token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PLUGIN_RELEASE_PROVER_APP_ID }}
+          private-key: ${{ secrets.PLUGIN_RELEASE_PROVER_APP_PRIVATE_KEY }}
+          owner: pohunekd
+          repositories: ${{ steps.repos.outputs.repositories }}
+          permission-actions: write
+
+      - name: Dispatch, wait for and collect every proof
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          KIT_TAG: ${{ needs.stage.outputs.tag }}
+          KIT_SHA_LINUX: ${{ needs.stage.outputs.kit_sha256_linux }}
+          KIT_SHA_MACOS: ${{ needs.stage.outputs.kit_sha256_macos }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          scripts/release-workflow/prove-plugins run \
+            --lock packaging/official-plugins.lock.json \
+            --core-version "$VERSION" \
+            --core-commit "$COMMIT" \
+            --kit-tag "$KIT_TAG" \
+            --kit-sha-linux "$KIT_SHA_LINUX" \
+            --kit-sha-macos "$KIT_SHA_MACOS" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --out-dir "$RUNNER_TEMP/proof"
+
+      - name: Upload the proof evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: plugin-proof-evidence
+          path: ${{ runner.temp }}/proof/plugin-proof-evidence.json
+          if-no-files-found: error
+
+  # The staged prerelease is deleted after both outcomes (#1618 protocol step 7
+  # and step 8): nothing of the candidate kit stays published, whatever the
+  # proof decided.
+  cleanup-stage:
+    name: Delete the staged kit prerelease
+    needs: [stage, prove]
+    if: ${{ always() && needs.stage.outputs.tag != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: plugin-kit-publish
+    permissions:
+      contents: read
+    steps:
+      - name: Mint the kit repository token
+        id: app
+        if: ${{ vars.PLUGIN_KIT_APP_ID != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PLUGIN_KIT_APP_ID }}
+          private-key: ${{ secrets.PLUGIN_KIT_APP_PRIVATE_KEY }}
+          owner: pohunekd
+          repositories: pohunek-plugin-kit
+          permission-contents: write
+
+      - name: Delete the staged prerelease
+        if: ${{ steps.app.outputs.token != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ needs.stage.outputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            rc-v* | rc-rehearsal-*) ;;
+            *) echo "::error::refusing to delete a release that is not a staged candidate: $TAG"; exit 1 ;;
+          esac
+          if gh release view "$TAG" --repo pohunekd/pohunek-plugin-kit >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo pohunekd/pohunek-plugin-kit --yes --cleanup-tag
+          else
+            echo "no staged release $TAG to delete"
+          fi
+
   # Release assembly: the only job that reads the signing secret, and only in
   # its signing step. The key is written to tmpfs and shredded by
   # scripts/release-workflow/assemble, which runs the xtask built from this
   # very commit. No cache is restored in this job.
   assemble:
     name: Assemble and sign the release bundle
-    if: ${{ inputs.mode == 'release' }}
-    needs: [rows, attest]
+    if: ${{ inputs.mode == 'release' && needs.prove.result == 'success' }}
+    needs: [rows, attest, plugin-lock, prove]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -585,8 +887,8 @@ jobs:
   # (nothing is attested in a rehearsal), and the bundle is never published.
   assemble-rehearsal:
     name: Assemble the rehearsal bundle
-    if: ${{ inputs.mode == 'rehearsal' }}
-    needs: [rows]
+    if: ${{ inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}
+    needs: [rows, plugin-lock, prove]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -861,7 +1163,7 @@ jobs:
   verdict:
     name: Evidence verdict
     if: ${{ always() }}
-    needs: [plan, libghostty-cross, rows, attest, attest-kit, assemble, assemble-rehearsal, attest-bundle, smoke, smoke-scenarios]
+    needs: [plan, libghostty-cross, rows, attest, attest-kit, plugin-lock, stage, prove, cleanup-stage, assemble, assemble-rehearsal, attest-bundle, smoke, smoke-scenarios]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -920,11 +1222,11 @@ jobs:
           printf '%s' "$NEEDS" | jq -e --arg mode "$MODE" --arg nightly "$NIGHTLY" --arg scenarios "$SCENARIOS" '
             . as $needs
             | (if $mode == "release" then
-                 {success: ["plan","libghostty-cross","rows","attest","assemble","attest-bundle","smoke","smoke-scenarios"], skipped: ["assemble-rehearsal","attest-kit"]}
+                 {success: ["plan","libghostty-cross","rows","attest","plugin-lock","stage","prove","cleanup-stage","assemble","attest-bundle","smoke","smoke-scenarios"], skipped: ["assemble-rehearsal","attest-kit"]}
                elif $mode == "rehearsal" and $nightly == "true" then
-                 {success: ["plan","libghostty-cross","rows","assemble-rehearsal","smoke","attest-kit"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios"]}
+                 {success: ["plan","libghostty-cross","rows","plugin-lock","stage","prove","cleanup-stage","assemble-rehearsal","smoke","attest-kit"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios"]}
                elif $mode == "rehearsal" then
-                 {success: ["plan","libghostty-cross","rows","assemble-rehearsal","smoke"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios","attest-kit"]}
+                 {success: ["plan","libghostty-cross","rows","assemble-rehearsal","smoke"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios","attest-kit","plugin-lock","stage","prove","cleanup-stage"]}
                else error("unknown mode") end) as $want
             | all($want.success[]; . as $n | $needs[$n].result == "success")
               and all($want.skipped[]; . as $n | $needs[$n].result == "skipped")
