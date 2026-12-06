@@ -158,21 +158,29 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    running, so the newest formula commit is the *previous* release's bump — and
    that one has a dispatch run of its own, so "a run exists" proves nothing.
    Wait for this release's bump and select it by the message it writes
-   (`Update pohunek to X.Y.Z`):
+   (`Update pohunek to X.Y.Z`). An empty result means the tap has not bumped yet:
+   watch the `bump.yml` run instead of concluding anything — and do not run the
+   `ci.yml` lookup with an empty value, because `--commit ""` drops the filter
+   and lists the previous release's runs:
 
    ```bash
    gh run list --repo zajca/homebrew-pohunek --workflow=bump.yml --limit 3 \
      --json databaseId,status,conclusion,createdAt
    bump=$(gh api 'repos/zajca/homebrew-pohunek/commits?path=Formula/pohunek.rb&per_page=10' \
      --jq '[.[] | select(.commit.message | startswith("Update pohunek to X.Y.Z"))][0].sha')
-   gh run list --repo zajca/homebrew-pohunek --workflow=ci.yml \
-     --commit "$bump" --event workflow_dispatch --json databaseId,status,conclusion,url
+   if [ -z "$bump" ]; then
+     echo "the tap has not bumped to X.Y.Z yet: watch its bump.yml run"
+   else
+     gh run list --repo zajca/homebrew-pohunek --workflow=ci.yml \
+       --commit "$bump" --event workflow_dispatch \
+       --json databaseId,status,conclusion,headSha,url
+   fi
    ```
 
-   Substitute the version being released for `X.Y.Z` in both places. An empty
-   `$bump` means the tap has not bumped yet — watch the `bump.yml` run instead of
-   concluding anything. No `ci.yml` run for that commit means the dispatch did
-   not happen: read the `bump` run's conclusion before going further.
+   Substitute the version being released for `X.Y.Z` in both places. A `ci.yml`
+   run whose `headSha` is not `$bump` is not this release's. No run at all for
+   `$bump` means the dispatch did not happen: read the `bump` run's conclusion
+   before going further.
 
    A red tap run blocks nothing in this repository, but it means brew users
    install what the tap CI could not verify, so read the run's jobs **and the
