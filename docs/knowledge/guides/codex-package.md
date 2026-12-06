@@ -552,11 +552,12 @@ absence of egress).
   title and synthetic dialog). Those comparisons leave out the package's
   package-only folder, update, login, API-key and settings rules and the
   corresponding captures; separate tests read every captured
-  folder dialog frame, and every popup capture with and without a synthetic
-  stale idle title, with the package manifest. The startup-dialog JSON fixtures
-  retain the raw hexadecimal PTY bytes and 40 rendered rows of the release they
-  name (`codex_version`), from isolated real-Codex captures; API-key entry is
-  empty. Daemon API scenarios replay
+  folder dialog frame, and every popup capture of both recorded releases with
+  and without a synthetic stale idle title, with the package manifest. The
+  startup-dialog JSON fixtures retain the raw hexadecimal PTY bytes and 40
+  rendered rows of the release they name (`codex_version`), from isolated
+  real-Codex captures (`codex_package/captures.rs`, which also writes them);
+  API-key entry is empty. Daemon API scenarios replay
   those bytes through a real PTY, require refusal/rollback with zero task
   bytes while held (with and without a stale title), then explicitly dismiss
   the dialog and require exactly one delivery after fresh idle evidence.
@@ -624,7 +625,7 @@ PATH=<npm prefix>/bin:$PATH POHUNEK_CODEX_E2E=1 \
   POHUNEK_CODEX_CAPTURE_DIR=$PWD/compat/codex/screens \
   POHUNEK_WORKER_BIN=$PWD/target/debug/pohunek-sessiond \
   cargo test -p pohunek-cli --test all -- --include-ignored --test-threads 1 \
-  codex_package::capture_the_real
+  codex_package::captures::capture_the_real
 ```
 
 `POHUNEK_WORKER_BIN` is what the CI job sets and what the agent tests need:
@@ -632,7 +633,9 @@ PATH=<npm prefix>/bin:$PATH POHUNEK_CODEX_E2E=1 \
 one under a Cargo profile `deps` directory, so the test support cannot derive
 the worker beside it.
 
-That runs the six capture tests: `capture_the_real_codex_screens` (idle, a held
+That runs the six capture tests, all in
+`crates/cli/tests/codex_package/captures.rs`:
+`capture_the_real_codex_screens` (idle, a held
 turn, a streaming reply, the screen after a turn, a tool approval, each at every
 width, with the program-status sequences and `alternate-screen.fact`),
 `..._background_terminal_screens` (`background/`),

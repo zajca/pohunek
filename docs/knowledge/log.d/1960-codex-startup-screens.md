@@ -7,7 +7,7 @@
   0.160.0 set, startup dialogs and update popup included, moved to
   `compat/codex/screens/n-1/`.
 - The capture harness now covers those surfaces:
-  `crates/cli/tests/codex_package.rs` writes them under
+  `crates/cli/tests/codex_package/captures.rs` writes them under
   `POHUNEK_CODEX_CAPTURE_DIR` (`capture_the_real_codex_first_run_dialogs`,
   `..._folder_trust_dialogs`, `..._update_popup`), and
   `..._run_without_daemon_dialog` records the incompatible-settings dialog with
