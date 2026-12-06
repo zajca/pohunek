@@ -814,6 +814,52 @@ class SigningTests(ReleaseWorkflowFiles):
         self.assertIn(f"          {SIGNING_SECRET}: ${{{{ secrets.{SIGNING_SECRET} }}}}\n", step)
         self.assertIn("scripts/release-workflow/assemble", step)
 
+    def test_every_secret_and_input_the_workflow_reads_is_declared(self):
+        """A `workflow_call` workflow may read only what it declares.
+
+        GitHub rejects an undeclared `secrets.` or `inputs.` reference at
+        startup, so the caller's whole run dies with `startup_failure` and no
+        job at all: the proof of #1618 added two secrets and was dead before
+        its first step. The declaration is the contract.
+        """
+        declaration = self.evidence.split("\npermissions:", 1)[0]
+        declared = {
+            kind: set(re.findall(rf"(?m)^      ([A-Za-z_][A-Za-z0-9_]*):$", section))
+            for kind, section in (
+                ("secrets", declaration.split("    secrets:\n", 1)[1]),
+                (
+                    "inputs",
+                    declaration.split("    inputs:\n", 1)[1].split("    secrets:\n", 1)[0],
+                ),
+            )
+        }
+        body = self.evidence.split("\npermissions:", 1)[1]
+        read = {
+            "secrets": set(re.findall(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)", body)),
+            "inputs": set(re.findall(r"\binputs\.([A-Za-z_][A-Za-z0-9_]*)", body)),
+        }
+        for kind, names in read.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(sorted(names - declared[kind]), [])
+                self.assertEqual(sorted(declared[kind] - names), [])
+        # And every caller passes only declared inputs and secrets.
+        for caller_file, caller in (
+            ("release.yml", self.release_jobs["evidence"]),
+            ("ci.yml", jobs(self.ci).get(CI_CALLER, "")),
+        ):
+            if not caller:
+                continue
+            with self.subTest(caller=caller_file):
+                block = caller.split("uses: " + EVIDENCE_CALL, 1)[1]
+                passed_secrets = set(
+                    re.findall(r"(?m)^      ([A-Za-z_][A-Za-z0-9_]*): \$\{\{ secrets\.", block)
+                )
+                self.assertEqual(sorted(passed_secrets - declared["secrets"]), [])
+                passed_inputs = set(
+                    re.findall(r"(?m)^          ([A-Za-z_][A-Za-z0-9_]*): ", block)
+                )
+                self.assertEqual(sorted(passed_inputs - declared["inputs"]), [])
+
     def test_only_assemble_has_the_release_environment_and_only_in_release_mode(self):
         expected = {
             "release-evidence.yml": [

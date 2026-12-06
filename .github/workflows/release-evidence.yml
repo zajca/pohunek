@@ -104,6 +104,17 @@ on:
       CATALOG_SIGNING_KEY_CI:
         description: CI root seed, used only by the release assembly job
         required: false
+      # The plugin proof (issue #1618). Both are secrets of the environment the
+      # job names (`plugin-kit-publish`, `plugin-release-prove`), so a caller
+      # never forwards them; the declaration is what lets the workflow read
+      # them, and a missing environment secret fails that job with a named
+      # error instead of silently dispatching nothing.
+      PLUGIN_KIT_APP_PRIVATE_KEY:
+        description: Private key of the kit publishing App, read only by the staging jobs
+        required: false
+      PLUGIN_RELEASE_PROVER_APP_PRIVATE_KEY:
+        description: Private key of the plugin release prover App, read only by `prove`
+        required: false
 
 permissions: {}
 
