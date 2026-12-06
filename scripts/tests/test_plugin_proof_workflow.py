@@ -150,13 +150,18 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("\n  {}:\n".format(name), self.text)
 
-    def test_the_lock_gate_runs_the_lock_check_and_fails_a_release_without_the_apps(self):
+    def test_the_lock_gate_runs_the_lock_check_and_fails_without_the_apps(self):
         job = self.job("plugin-lock")
         self.assertIn("plugin lock-check", job)
         self.assertIn("PLUGIN_KIT_APP_ID", job)
         self.assertIn("PLUGIN_RELEASE_PROVER_APP_ID", job)
         self.assertIn("set -euo pipefail", job)
         self.assertIn("exit 1", job)
+        # The gate runs in a release and in the nightly rehearsal alike, so the
+        # missing owner-side setup fails by name in both, not only in a release
+        # (a nightly rehearsal proves nothing without the Apps either).
+        self.assertNotIn("        if: ${{ inputs.mode == 'release' }}\n", job)
+        self.assertIn("inputs.mode == 'release' || inputs.nightly == 'true'", job)
 
     def test_the_stage_publishes_a_digest_pinned_attested_prerelease(self):
         job = self.job("stage")

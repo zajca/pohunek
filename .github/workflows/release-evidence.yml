@@ -508,12 +508,13 @@ jobs:
   # The official plugin snapshot (#1618), first half: the lock the release
   # bundles from must still be authorized by the published index. A locked
   # archive whose digest the current index revokes fails here, before anything
-  # is staged; a lock the index outgrew only warns. In a release the two App
-  # variables the further jobs need must exist: a release never silently ships
-  # an unproven locked plugin, so an owner-side setup that is missing fails the
-  # run instead of skipping it. A `main`-tier or pull-request rehearsal skips
-  # this job: those runs mint no kit attestation, so the protocol cannot prove
-  # anything there.
+  # is staged; a lock the index outgrew only warns. The two App variables the
+  # further jobs need must exist wherever this job runs: a release never
+  # silently ships an unproven locked plugin, and the nightly rehearsal of the
+  # protocol proves nothing without them, so the missing owner-side setup is a
+  # named failure here instead of a generic verdict failure later. A `main`-tier
+  # or pull-request rehearsal skips this job: those runs mint no kit attestation,
+  # so the protocol cannot prove anything there.
   plugin-lock:
     name: Verify the official plugin lock
     if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}
@@ -526,14 +527,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - name: Build xtask
-        run: cargo build --locked -p xtask --no-default-features
-
-      - name: Require the plugin App variables (release)
-        if: ${{ inputs.mode == 'release' }}
+      - name: Require the plugin App variables
         shell: bash
         env:
           KIT_APP: ${{ vars.PLUGIN_KIT_APP_ID }}
@@ -544,9 +538,15 @@ jobs:
           [ -n "$KIT_APP" ] || missing="$missing PLUGIN_KIT_APP_ID"
           [ -n "$PROVER_APP" ] || missing="$missing PLUGIN_RELEASE_PROVER_APP_ID"
           if [ -n "$missing" ]; then
-            echo "::error::a release stages the candidate kit and proves every locked plugin before it publishes; these owner-side App variables are missing:$missing (owner setup, #1610)"
+            echo "::error::the release stages the candidate kit and proves every locked plugin before it publishes, and the nightly rehearsal runs the same protocol; these owner-side App variables are missing:$missing (owner setup, #1610)"
             exit 1
           fi
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Build xtask
+        run: cargo build --locked -p xtask --no-default-features
 
       - name: Check the lock against the published index
         shell: bash
