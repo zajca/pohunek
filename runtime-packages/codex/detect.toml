@@ -13,10 +13,10 @@
 #   of an idle unnamed thread (`<spinner> | <project>`) is not a turn.
 # - osc_title_idle: any other non-empty title means idle. Idle is read from the
 #   absence of the spinner and of "Action Required", not from a title of its own.
-# - folder_trust_prompt: the folder trust dialog Codex 0.160 shows for a
-#   working directory with a project-local .codex/config.toml.
-# - startup_update_prompt: the update popup Codex 0.160 draws over the screen
-#   at startup when a newer release is available; its capture lives in
+# - folder_trust_prompt: the folder trust dialog Codex 0.160 and 0.164 show for
+#   a working directory with a project-local .codex/config.toml.
+# - startup_update_prompt: the update popup Codex 0.160 and 0.164 draw over the
+#   screen at startup when a newer release is available; its capture lives in
 #   compat/codex/screens/update-popup/.
 # - startup_login_prompt, startup_api_key_prompt and
 #   startup_incompatible_settings_prompt: complete visible startup dialogs,
@@ -61,6 +61,7 @@ regex = ['^[\x{2800}-\x{28FF}] [^|\s]']
 # The complete folder dialog can occupy 28 nonempty lines at 20 columns.
 # Require its heading at the start of the bounded region, its question and
 # both complete choices; whitespace can include captured terminal wrapping.
+# 0.160 offers `Back to Agent Command Center` as the way out, 0.164 `Quit`.
 [[rules]]
 id = "folder_trust_prompt"
 state = "blocked"
@@ -71,11 +72,15 @@ all = [
   { regex = ['(?i)\A\s*folder access\s*(?:\n|\z)'] },
   { regex = ['(?im)^\s*trust\s+this\s+folder\?'] },
   { regex = ['(?im)^\s*(?:›|❯)?\s*1\.\s*trust\s+and\s+continue\s*$'] },
-  { regex = ['(?im)^\s*(?:›|❯)?\s*2\.\s*back\s+to\s+agent\s+command\s+center\s*$'] },
+  { regex = ['(?im)^\s*(?:›|❯)?\s*2\.\s*(?:back\s+to\s+agent\s+command\s+center|quit)\s*$'] },
 ]
 
 # These first-run surfaces set no title. Full headings and choices/hints
 # distinguish the captured 80/160-column dialogs from transcript mentions.
+# 0.160 names the third choice `Provide your own API key`, 0.164
+# `Use an OpenAI API key` and adds a fourth (`Use Amazon Bedrock`), which is not
+# required so both captures classify. 0.160 also prints where the key is stored;
+# 0.164 keeps that out of the dialog, so the hint is optional.
 [[rules]]
 id = "startup_login_prompt"
 state = "blocked"
@@ -86,7 +91,7 @@ all = [
   { regex = ["(?i)\\A\\s*welcome to codex, openai's command-line coding agent\\s*(?:\\n|\\z)"] },
   { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*1\.\s*sign in with chatgpt\s*$'] },
   { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*2\.\s*sign in with device code\s*$'] },
-  { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*3\.\s*provide your own api key\s*$'] },
+  { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*3\.\s*(?:provide your own api key|use an openai api key)\s*$'] },
   { line_regex = ['(?i)^\s*press enter to continue\s*$'] },
 ]
 
@@ -99,7 +104,7 @@ visible_blocker = true
 all = [
   { regex = ["(?i)\\A\\s*welcome to codex, openai's command-line coding agent\\s*(?:\\n|\\z)"] },
   { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*use your own openai api key for usage-based billing\s*$'] },
-  { line_regex = ['(?i)^\s*paste or type your api key below\. it will be stored locally in auth\.json\.\s*$'] },
+  { line_regex = ['(?i)^\s*paste or type your api key below\.(?:\s*it will be stored locally in auth\.json\.)?\s*$'] },
   { line_regex = ['(?i)^\s*╭api key─+╮\s*$'] },
   { line_regex = ['(?i)^\s*press enter to save\s*$'] },
   { line_regex = ['(?i)^\s*press esc to go back\s*$'] },
@@ -108,7 +113,11 @@ all = [
 # Codex shows this dialog when it attaches to a running managed daemon whose
 # feature settings differ from its own. A session launched with `--no-daemon`
 # attaches to none, so the dialog cannot appear there; the rule stays for a
-# Codex started without the flag, such as one launched by an older core.
+# Codex started without the flag, such as one launched by an older core or
+# outside pohunek. Measured on 0.164.0: a launch without the flag against a
+# managed daemon whose feature list differs draws exactly this dialog, the same
+# launch with the flag draws only the composer. 0.164 marks the second choice
+# `(recommended)`.
 [[rules]]
 id = "startup_incompatible_settings_prompt"
 state = "blocked"
@@ -119,7 +128,7 @@ all = [
   { regex = ['(?i)\A\s*background server has incompatible feature settings\s*(?:\n|\z)'] },
   { line_regex = ['(?i)^\s*restart will use these shared feature settings:\s*$'] },
   { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*1\.\s*run without daemon this time\s*$'] },
-  { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*2\.\s*restart with these settings\s*$'] },
+  { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*2\.\s*restart with these settings(?:\s*\(recommended\))?\s*$'] },
   { line_regex = ['(?i)^\s*(?:>|›|❯)?\s*3\.\s*cancel\s*$'] },
 ]
 
