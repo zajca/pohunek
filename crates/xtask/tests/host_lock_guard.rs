@@ -79,6 +79,10 @@ const ALLOW_LIST: &[(&str, &str)] = &[
         "crates/platform/src/process/hold.rs",
         "the fixture image; the test that runs it takes the lock",
     ),
+    (
+        "crates/daemon/tests/host_lock_readiness.rs",
+        "holds the lock exclusively and leaves its daemon unmarked on purpose: the scenario proves that daemon is ready behind the holder",
+    ),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -146,16 +150,25 @@ fn violations_in(file: &SourceFile) -> Vec<Violation> {
 }
 
 fn chokepoint_violation(files: &BTreeMap<String, String>) -> Option<Violation> {
-    let source = files.get(CHOKEPOINT_FILE)?;
+    let missing = |rule| {
+        Some(Violation {
+            path: CHOKEPOINT_FILE.to_owned(),
+            rule,
+        })
+    };
+    let Some(source) = files.get(CHOKEPOINT_FILE) else {
+        return missing("the chokepoint file is missing");
+    };
     let code = &xtask::test_code::views(source).code;
-    let start = code.find("pub fn new_production(")?;
+    let Some(start) = code.find("pub fn new_production(") else {
+        return missing("SessionRegistry::new_production is missing or renamed");
+    };
     let body = &code[start..];
     let end = body.find("\n    }\n").unwrap_or(body.len());
     if !body[..end].contains(CHOKEPOINT_CALL) {
-        return Some(Violation {
-            path: CHOKEPOINT_FILE.to_owned(),
-            rule: "SessionRegistry::new_production must take its host view from production_host",
-        });
+        return missing(
+            "SessionRegistry::new_production must take its host view from production_host",
+        );
     }
     for (file, call, rule) in [
         (
@@ -169,9 +182,19 @@ fn chokepoint_violation(files: &BTreeMap<String, String>) -> Option<Violation> {
             "the lock-gated host view must call hold_host_lock_shared before a sweep",
         ),
     ] {
-        let has = files
-            .get(file)
-            .is_some_and(|text| xtask::test_code::views(text).code.contains(call));
+        let has = files.get(file).is_some_and(|text| {
+            let code = &xtask::test_code::views(text).code;
+            if file == GATED_VIEW_FILE {
+                // The wait belongs to the marker read, not anywhere in the file.
+                code.find("fn ownership_markers(").is_some_and(|start| {
+                    let body = &code[start..];
+                    let end = body.find("\n    }\n").unwrap_or(body.len());
+                    body[..end].contains(call)
+                })
+            } else {
+                code.contains(call)
+            }
+        });
         if !has {
             return Some(Violation {
                 path: file.to_owned(),
@@ -184,12 +207,6 @@ fn chokepoint_violation(files: &BTreeMap<String, String>) -> Option<Violation> {
 
 fn scan_files(files: &BTreeMap<String, String>) -> Vec<Violation> {
     let mut found: Vec<Violation> = classify(files).values().flat_map(violations_in).collect();
-    if !files.contains_key(CHOKEPOINT_FILE) {
-        found.push(Violation {
-            path: CHOKEPOINT_FILE.to_owned(),
-            rule: "the chokepoint file is missing",
-        });
-    }
     found.extend(chokepoint_violation(files));
     found
 }
@@ -265,7 +282,32 @@ fn a_chokepoint_that_stops_taking_the_lock_is_refused() {
     assert!(chokepoint_violation(&files).is_some());
     files.insert(
         GATED_VIEW_FILE.to_owned(),
-        "hold_host_lock_shared();".to_owned(),
+        "fn ownership_markers(&self) {\n        hold_host_lock_shared();\n    }\n".to_owned(),
     );
     assert!(chokepoint_violation(&files).is_none());
+}
+
+#[test]
+fn a_renamed_or_missing_constructor_is_a_violation() {
+    let renamed =
+        "pub fn new_production_v2(a: A) -> B {\n        Self::go(a, production_host())\n    }\n";
+    let files = BTreeMap::from([(CHOKEPOINT_FILE.to_owned(), renamed.to_owned())]);
+    assert!(chokepoint_violation(&files).is_some());
+    assert!(chokepoint_violation(&BTreeMap::new()).is_some());
+}
+
+#[test]
+fn a_hold_outside_the_marker_read_is_refused() {
+    let with =
+        "pub fn new_production(a: A) -> B {\n        Self::go(a, production_host())\n    }\n";
+    let elsewhere = "fn same_user_processes(&self) {\n        hold_host_lock_shared();\n    }\n\n    fn ownership_markers(&self) {\n        self.host.read()\n    }\n";
+    let files = BTreeMap::from([
+        (CHOKEPOINT_FILE.to_owned(), with.to_owned()),
+        (
+            HOST_VIEW_FILE.to_owned(),
+            "begin_host_lock_shared();".to_owned(),
+        ),
+        (GATED_VIEW_FILE.to_owned(), elsewhere.to_owned()),
+    ]);
+    assert!(chokepoint_violation(&files).is_some());
 }

@@ -20,10 +20,12 @@ pub(crate) mod scoped_host;
 /// Returns the host process view of a production registry.
 ///
 /// A `test-util` build starts taking the shared host lock of the
-/// unreadable-holder tests and returns a view whose sweeps wait for it, so a
-/// test that starts an unreadable process never overlaps a sweep, while the
-/// daemon's readiness does not wait for that test. A release build returns
-/// the plain [`HostInspector`].
+/// unreadable-holder tests and returns a view whose reads of process ownership
+/// markers wait for it, so a test that starts an unreadable process never
+/// overlaps such a read. Building the registry and listing processes do not
+/// wait; a startup reconciliation of an ended journaled worker reads markers
+/// and does (see the `lock_gated_host` module). A release build returns the
+/// plain [`HostInspector`].
 #[must_use]
 pub fn production_host() -> std::sync::Arc<dyn ProcessInspector> {
     #[cfg(feature = "test-util")]
