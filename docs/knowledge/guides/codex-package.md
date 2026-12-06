@@ -619,11 +619,18 @@ and put it first on `PATH`, move the current captures to
 `POHUNEK_CODEX_CAPTURE_DIR` set to the absolute path of `compat/codex/screens`:
 
 ```bash
+cargo build -p pohunek-session-worker --bin pohunek-sessiond
 PATH=<npm prefix>/bin:$PATH POHUNEK_CODEX_E2E=1 \
   POHUNEK_CODEX_CAPTURE_DIR=$PWD/compat/codex/screens \
+  POHUNEK_WORKER_BIN=$PWD/target/debug/pohunek-sessiond \
   cargo test -p pohunek-cli --test all -- --include-ignored --test-threads 1 \
   codex_package::capture_the_real
 ```
+
+`POHUNEK_WORKER_BIN` is what the CI job sets and what the agent tests need:
+`cargo test --test all` runs a binary the `pohunek-cli` build script writes, not
+one under a Cargo profile `deps` directory, so the test support cannot derive
+the worker beside it.
 
 That runs the six capture tests: `capture_the_real_codex_screens` (idle, a held
 turn, a streaming reply, the screen after a turn, a tool approval, each at every
