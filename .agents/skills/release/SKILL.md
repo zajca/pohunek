@@ -172,15 +172,27 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
      echo "the tap has not bumped to X.Y.Z yet: watch its bump.yml run"
    else
      gh run list --repo zajca/homebrew-pohunek --workflow=ci.yml \
-       --commit "$bump" --event workflow_dispatch \
-       --json databaseId,status,conclusion,headSha,url
+       --event workflow_dispatch --limit 10 \
+       --json databaseId,status,conclusion,headSha,createdAt,url
    fi
    ```
 
-   Substitute the version being released for `X.Y.Z` in both places. A `ci.yml`
-   run whose `headSha` is not `$bump` is not this release's. No run at all for
-   `$bump` means the dispatch did not happen: read the `bump` run's conclusion
-   before going further.
+   Substitute the version being released for `X.Y.Z` in both places. Pick the run
+   whose `headSha` **is** `$bump` or a descendant of it — the tap dispatches with
+   `--ref main`, so the run carries tap `main`'s tip at dispatch time, which is
+   normally the bump commit but not always (a second formula bump or a hand-made
+   push in between moves it). Settle a candidate with:
+
+   ```bash
+   gh api "repos/zajca/homebrew-pohunek/compare/$bump...<headSha>" --jq .status
+   # identical or ahead: this run includes the bump. behind or diverged: it does not.
+   ```
+
+   Only when no dispatch run from this window includes the bump is the dispatch
+   itself the thing that did not happen: read the `bump` run's conclusion before
+   going further. Do not filter with `--commit "$bump"` — a run that includes the
+   bump as an ancestor does not match it exactly, and you would discard the run
+   that actually tested this release.
 
    A red tap run blocks nothing in this repository, but it means brew users
    install what the tap CI could not verify, so read the run's jobs **and the
