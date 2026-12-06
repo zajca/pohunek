@@ -2549,8 +2549,8 @@ async fn a_sha256_update_works_on_a_host_without_the_index_channel() {
 /// `package_runtime_conflict` carries the holder's id in `details.holder`.
 #[tokio::test]
 async fn a_runtime_conflict_names_the_holding_package() {
-    const HOLDER_ID: &str = "pohunek.runtime.duelholder";
-    const CHALLENGER_ID: &str = "pohunek.runtime.duelchallenger";
+    const HOLDER_ID: &str = "acme.runtime.duelholder";
+    const CHALLENGER_ID: &str = "acme.runtime.duelchallenger";
     const RUNTIME_ID: &str = "idxduel";
     let rig = Rig::start().await;
     let holder = archive_of(HOLDER_ID, RUNTIME_ID, "0.1.0");

@@ -9,12 +9,12 @@ use std::fmt::Write as _;
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use package::{
-    catalog_signing_message, key_record_signing_message, verify_catalog, Authorization, Catalog,
-    CatalogEntry, CatalogEntryRejection, CatalogEnvelope, CatalogError, CatalogLimit,
-    CatalogSignature, KeyId, LocalAuthorization, LocalTrust, LocalTrustError, PackageDigest,
-    Release, ReleaseRejection, RootKey, Sha256Digest, SignedKeyRecord, TrustAnchor,
-    TrustAnchorError, CATALOG_SCHEMA_VERSION, MAX_ATTESTATIONS_PER_ENTRY, MAX_BINARY_SETS,
-    MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES,
+    authorize_local_package_id, catalog_signing_message, key_record_signing_message,
+    verify_catalog, Authorization, Catalog, CatalogEntry, CatalogEntryRejection, CatalogEnvelope,
+    CatalogError, CatalogLimit, CatalogSignature, KeyId, LocalAuthorization, LocalTrust,
+    LocalTrustError, PackageDigest, Release, ReleaseRejection, RootKey, Sha256Digest,
+    SignedKeyRecord, TrustAnchor, TrustAnchorError, CATALOG_SCHEMA_VERSION,
+    MAX_ATTESTATIONS_PER_ENTRY, MAX_BINARY_SETS, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES,
 };
 use package::{Attestation, BinarySet};
 use protocol::{PackageId, PackageVersion, RuntimeId};
@@ -863,6 +863,33 @@ fn local_trust_never_authorizes_reserved_runtimes() {
         assert_eq!(
             trust.authorize(&runtime, &digest('a')),
             Err(LocalTrustError::ReservedRuntime)
+        );
+    }
+}
+
+#[test]
+fn local_trust_refuses_only_the_official_namespace() {
+    for package in [
+        "pohunek.runtime.acme",
+        "pohunek.context.acme",
+        "pohunek.commands.acme",
+        "pohunek.",
+    ] {
+        assert_eq!(
+            authorize_local_package_id(&PackageId::parse(package).expect("valid id")),
+            Err(LocalTrustError::ReservedNamespace),
+            "{package}"
+        );
+    }
+    for package in [
+        "acme.runtime.acme",
+        "acme.pohunek.runtime.acme",
+        "pohunekx.runtime.acme",
+    ] {
+        assert_eq!(
+            authorize_local_package_id(&PackageId::parse(package).expect("valid id")),
+            Ok(()),
+            "{package}"
         );
     }
 }

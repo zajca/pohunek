@@ -3512,7 +3512,7 @@ jobs:
   # Official Pi runtime package against the real, locked Pi release. The job
   # installs the npm tree pinned by `compat/pi/npm/package-lock.json`,
   # builds the package with `cargo xtask package build`, installs it into a real
-  # daemon with explicit-digest trust and drives a real `pi` through launch,
+  # daemon through a signed runtime catalog and drives a real `pi` through launch,
   # detection and resume. The model is a loopback stub: no provider, no
   # credential and no model call. The always-running unit tests in the same
   # test binary keep the descriptor, the supported range and the lock in sync;

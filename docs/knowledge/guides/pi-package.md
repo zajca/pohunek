@@ -26,18 +26,19 @@ Since release 0.34.2 every Linux daemon archive ships the Pi package as
 Installing it with `--catalog` makes it an official package; see [installing
 official packages](runtime-packages.md#install-official-packages-from-a-release).
 
-From a checkout, build the archive and install it with the digest it prints:
+From a checkout, build the deterministic archive and install it with the
+release's signed catalog (`runtime/runtime-catalog.json` from the extracted
+daemon archive of the same release). A normal host refuses a `pohunek.*` package
+id by explicit digest (`package_id_reserved`), so a modified checkout is tested
+through the plugin kit's isolated `smoke`/`prove` root, which installs a
+throwaway anchor only beside its own copy of the daemon:
 
 ```bash
 cargo xtask package build runtime-packages/pi --output pi.tar.zst
-pohunek plugin install ./pi.tar.zst --sha256 sha256:<digest> --yes
+pohunek plugin install ./pi.tar.zst --catalog runtime/runtime-catalog.json --yes
 pohunek host inspect local --json
 pohunek session new --agent pi --input "Refactor the parser."
 ```
-
-That trust is local and explicit: the digest you supply authorizes those exact
-bytes, and such an install is never official. The runtime id `pi` is not
-reserved, so either way of installing serves it.
 
 ## What the package declares
 

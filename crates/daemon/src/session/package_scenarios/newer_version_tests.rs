@@ -24,7 +24,7 @@ use protocol::{
 };
 
 use super::catalog_tests::{anchor, catalog, catalog_install, entry, signed_by, signing_key};
-use super::test_fixture::{explicit, Fixture, Package};
+use super::test_fixture::{Fixture, Package};
 use crate::agent::host::fixture::{official_package_identity, official_package_sources};
 use crate::procwatch::HostInspector;
 use crate::session::tests::{
@@ -309,13 +309,17 @@ async fn stopped_as(
     if let Some(version) = version {
         install(&fixture, kind, launched, version, 5).await;
     } else {
-        let path = fixture.write_archive(launched);
+        seed_record_into(
+            &fixture,
+            launched,
+            kind.runtime,
+            package::registry::PackageSource::ExplicitDigest,
+            true,
+        );
         fixture
-            .registry
-            .packages()
-            .package_install(explicit(&path, launched, true, true))
-            .await
-            .expect("a local package of the official package id installs");
+            .host
+            .reload()
+            .expect("reload the seeded local record");
     }
     pin_profile(&fixture.registry, &launched.digest).await;
     let created = fixture
@@ -1028,14 +1032,29 @@ async fn a_local_package_of_a_newer_version_never_adopts_an_official_session() {
     // A package installed by explicit digest declares the official package id
     // at a newer version and is selected. Its record is local, never official.
     let local = PI.newer();
-    let path = session.fixture.write_archive(&local);
+    // A record written outside the install path declares the official package
+    // id at a newer version and is selected. Its record is local, never
+    // official; the install path itself refuses this shape now.
+    seed_record(
+        &session,
+        &local,
+        "pi",
+        package::registry::PackageSource::ExplicitDigest,
+    );
+    session
+        .fixture
+        .host
+        .reload()
+        .expect("reload the seeded local record");
     let installed = session
         .fixture
         .registry
         .packages()
-        .package_install(explicit(&path, &local, true, true))
+        .package_select(PackageSelectParams {
+            digest: local.digest.clone(),
+        })
         .await
-        .expect("a local package of the official package id installs");
+        .expect("select the seeded local record");
     assert_eq!(
         installed.package.origin,
         protocol::PackageOrigin::ExplicitDigest
@@ -1412,15 +1431,28 @@ async fn assert_preset_release_step(tag: &str, new: Package, adopts: bool) {
         .expect("remove the resumed session");
 }
 
-/// Records `package` of `kind` in the registry of `session`'s host with
-/// `source`, as a registry written outside the daemon's install path would
-/// hold it (the install path refuses a reserved runtime id for a local
-/// package). The package is enabled and not selected.
+/// Records `package` of `session`'s host in the registry with `source`, as a
+/// registry written outside the daemon's install path would hold it (the
+/// install path refuses a reserved runtime id for a local package, and the
+/// official namespace for every local package). The package is enabled and not
+/// selected.
 fn seed_record(
     session: &Stopped,
     package: &Package,
     version_package: &str,
     source: package::registry::PackageSource,
+) {
+    seed_record_into(&session.fixture, package, version_package, source, false);
+}
+
+/// Writes one package record of `fixture`'s registry with `source`; `select`
+/// makes it the one bare requests of its package id resolve to.
+fn seed_record_into(
+    fixture: &Fixture,
+    package: &Package,
+    version_package: &str,
+    source: package::registry::PackageSource,
+    select: bool,
 ) {
     let limits = package::Limits::DEFAULT;
     let entries = package::read_archive(&package.bytes, &limits)
@@ -1437,7 +1469,7 @@ fn seed_record(
     else {
         panic!("{version_package} has package provenance");
     };
-    package::registry::Registry::open_at(&session.fixture.plugins, limits)
+    package::registry::Registry::open_at(&fixture.plugins, limits)
         .expect("open the registry")
         .install(&package::registry::InstallRequest {
             archive: &package.bytes,
@@ -1450,7 +1482,7 @@ fn seed_record(
                 package::registry::PackageProvenance::Local
             },
             enabled: true,
-            select: false,
+            select,
             installed_at_unix_seconds: 1,
         })
         .expect("seed the record");

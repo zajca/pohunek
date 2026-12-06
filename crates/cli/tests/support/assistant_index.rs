@@ -265,6 +265,11 @@ impl Server {
         self.state.routes.lock().expect("routes").remove(path);
     }
 
+    /// A document the server currently answers at `path`.
+    pub(crate) fn body(&self, path: &str) -> Option<Vec<u8>> {
+        self.state.routes.lock().expect("routes").get(path).cloned()
+    }
+
     pub(crate) fn requests(&self) -> Vec<String> {
         self.state.requests.lock().expect("requests").clone()
     }

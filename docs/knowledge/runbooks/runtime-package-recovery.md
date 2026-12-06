@@ -58,9 +58,11 @@ JSON log under `~/.local/state/pohunek/logs/` (see the
    `crates/daemon/src/packages/` and
    `crates/package/src/registry.rs`):
    - `root missing`: the package files are gone but the record remains.
-     Reinstall the same archive with the same trust (`--sha256 <digest>` or
-     `--catalog <file>`); the daemon extracts it again and reports
-     `root_restored`. A `--catalog` reinstall restores the root only while the
+     Reinstall the same archive with the trust that authorized it: `--catalog
+     <file>` for an official package, or `--sha256 <digest>` for a third-party
+     package id outside `pohunek.` (an explicit digest of a `pohunek.*` id is
+     refused with `package_id_reserved`); the daemon extracts it again and
+     reports `root_restored`. A `--catalog` reinstall restores the root only while the
      daemon still runs the release whose catalog authorized the package and no
      newer catalog has been accepted; otherwise it is refused with
      `package_incompatible` or `package_untrusted`. In that case release the
@@ -143,6 +145,11 @@ The install is refused before anything is recorded; the registry is unchanged.
 - `package_descriptor_invalid`: the archive is intact but its runtime
   descriptor is not a valid runtime definition for this daemon, for example an
   integration handler or hook schema this core does not provide.
+- `package_id_reserved`: a `--sha256` or `link` install names a package id
+  inside `pohunek.`. That namespace installs only from the signed release
+  catalog or the official plugin index: install it with `--catalog` or by
+  package id (`pohunek plugin install <id>`), and test an unadmitted archive
+  through the plugin kit's isolated root instead of a normal host.
 - `package_runtime_not_claimable`: a `--sha256` or `link` install claims
   `shell`, `codex`, `claude` or `hermes`. `shell` is never claimable; the other
   three are served only by an official package installed with `--catalog`.

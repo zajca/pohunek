@@ -177,8 +177,10 @@ const VERSION_PLACEHOLDER: &str = "{version}";
 /// Directory under `HOME` the head links as a probe package.
 const PROBE_DIRECTORY: &str = "upgrade-probe";
 
-/// Package id of the probe package.
-const PROBE_PACKAGE_ID: &str = "pohunek.upgrade.probe";
+/// Package id of the probe package. It stays outside the official
+/// `pohunek.` namespace: the probe exists to check the head's link format, not
+/// to authorize an official package.
+const PROBE_PACKAGE_ID: &str = "acme.upgrade.probe";
 
 /// Detect manifest path of the probe package.
 const PROBE_DETECT_PATH: &str = "detect.toml";
@@ -186,7 +188,7 @@ const PROBE_DETECT_PATH: &str = "detect.toml";
 /// Descriptor of the probe package: an unreserved runtime that is never
 /// launched, only installed.
 const PROBE_DESCRIPTOR: &str = r#"schema = 1
-id = "pohunek.upgrade.probe"
+id = "acme.upgrade.probe"
 version = "0.1.0"
 runtime_api = 1
 

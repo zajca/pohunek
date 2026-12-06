@@ -3262,10 +3262,7 @@ async fn installing_the_package_by_digest_is_refused_because_codex_is_reserved()
         ])
         .await;
     assert_eq!(code, 1, "{refused}");
-    assert_eq!(
-        refused["err"]["code"], "package_runtime_not_claimable",
-        "{refused}"
-    );
+    assert_eq!(refused["err"]["code"], "package_id_reserved", "{refused}");
     harness.stop().await;
 }
 

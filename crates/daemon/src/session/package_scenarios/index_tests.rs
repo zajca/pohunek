@@ -27,7 +27,9 @@ use protocol::{
 use super::catalog_tests::{anchor, catalog, catalog_install, entry, signed_by, signing_key};
 use std::os::unix::fs::PermissionsExt as _;
 
-use super::test_fixture::{Fixture, Package, HOST_STATE_COMMAND, INERT_PROGRAM, PACKAGE, RUNTIME};
+use super::test_fixture::{
+    explicit, Fixture, Package, HOST_STATE_COMMAND, INERT_PROGRAM, PACKAGE, RUNTIME,
+};
 use crate::agent::host::{ContextError, PackageRejection};
 use crate::catalog_anchor::{CatalogTrust, IndexChannelFault, IndexTrust};
 use crate::packages::{HostTrustAnchor, PackageError};
@@ -543,6 +545,39 @@ async fn an_entry_that_does_not_bind_the_package_is_refused() {
         );
         assert_nothing_recorded(&fixture, &package);
     }
+}
+
+#[tokio::test]
+async fn a_pohunek_package_id_installs_only_through_the_index() {
+    let keys = Keys::new();
+    let fixture = keys.fixture("index-namespace");
+    let sequence = now();
+    let package = idxfix("1.0.0");
+    let path = fixture.write_archive(&package);
+
+    assert_eq!(
+        fixture
+            .registry
+            .packages()
+            .package_install(explicit(&path, &package, true, true))
+            .await
+            .expect_err("local trust refuses the official namespace")
+            .kind()
+            .code(),
+        "package_id_reserved"
+    );
+    assert!(!fixture.root(&package.digest).exists());
+
+    let document = keys.signed(sequence, vec![idxfix_entry(&package, "1.0.0")]);
+    let installed = fixture
+        .registry
+        .packages()
+        .package_install(index_install(&fixture, &package, &document, false))
+        .await
+        .expect("the index authorizes the official package id");
+
+    assert_eq!(installed.package.origin, PackageOrigin::Official);
+    assert_eq!(installed.package.digest, package.digest);
 }
 
 #[tokio::test]
@@ -1284,7 +1319,7 @@ async fn scenario_6_guard_blocks_renamed_ids() {
         })
         .await
         .expect("apply");
-    for id in ["community.aurora", "pohunek.runtime.foo"] {
+    for id in ["community.aurora", "community.aurora-renamed"] {
         let pkg = Package::build(id, "1.0.0", "aurora", INERT_PROGRAM);
         let err = fixture
             .registry
@@ -1443,7 +1478,7 @@ async fn plugin_index_apply_stores_and_accumulates_reserved_ids() {
 async fn namespace_guard_data_driven_both_sides() {
     let keys = Keys::new();
     let fixture = keys.fixture("namespace-guard");
-    let local = Package::build("pohunek.runtime.aurora", "1.0.0", "aurora", INERT_PROGRAM);
+    let local = Package::build("community.runtime.aurora", "1.0.0", "aurora", INERT_PROGRAM);
     let digest = local.digest.clone();
     // Before any stored index: --sha256 works
     let installed = fixture

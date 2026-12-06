@@ -307,6 +307,44 @@ async fn an_explicit_digest_never_yields_an_official_package() {
 }
 
 #[tokio::test]
+async fn a_pohunek_package_id_installs_only_through_the_catalog() {
+    let key = signing_key("root");
+    let fixture = Fixture::with_anchor("catalog-official-namespace", anchor(&[&key], Vec::new()));
+    let package = Package::build("pohunek.runtime.pi", "1.0.0", RUNTIME, INERT_PROGRAM);
+    let path = fixture.write_archive(&package);
+    let document = signed_by(
+        &key,
+        catalog(
+            5,
+            vec![entry(&package, "pohunek.runtime.pi", RUNTIME, "1.0.0")],
+        ),
+    );
+
+    assert_eq!(
+        fixture
+            .registry
+            .packages()
+            .package_install(explicit(&path, &package, true, true))
+            .await
+            .expect_err("local trust refuses the official namespace")
+            .kind()
+            .code(),
+        "package_id_reserved"
+    );
+    assert!(!fixture.root(&package.digest).exists());
+
+    let installed = fixture
+        .registry
+        .packages()
+        .package_install(catalog_install(&fixture, &package, &document, false))
+        .await
+        .expect("the catalog authorizes the official package id");
+
+    assert_eq!(installed.package.origin, PackageOrigin::Official);
+    assert_eq!(fixture.serving(RUNTIME), Some(package.digest));
+}
+
+#[tokio::test]
 async fn catalogs_that_do_not_verify_install_nothing() {
     let key = signing_key("root");
     let outsider = signing_key("outsider");

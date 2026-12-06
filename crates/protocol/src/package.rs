@@ -962,6 +962,9 @@ pub enum PackageErrorKind {
     Incompatible,
     /// The package's runtime descriptor is not a valid runtime definition.
     DescriptorInvalid,
+    /// The package id is inside the reserved official `pohunek.` namespace, so
+    /// it installs only from the release catalog or the official plugin index.
+    PackageIdReserved,
     /// The package claims a runtime id it may not serve.
     RuntimeNotClaimable,
     /// Another package or a built-in runtime serves the runtime id.
@@ -1086,6 +1089,7 @@ impl PackageErrorKind {
             Self::TrustAnchorInvalid => "official_trust_anchor_invalid",
             Self::Incompatible => "package_incompatible",
             Self::DescriptorInvalid => "package_descriptor_invalid",
+            Self::PackageIdReserved => "package_id_reserved",
             Self::RuntimeNotClaimable => "package_runtime_not_claimable",
             Self::RuntimeConflict => "package_runtime_conflict",
             Self::NotInstalled => "package_not_installed",
@@ -1147,6 +1151,9 @@ impl PackageErrorKind {
             }
             Self::Incompatible => "the package does not support this core version or platform",
             Self::DescriptorInvalid => "the package runtime descriptor is not valid",
+            Self::PackageIdReserved => {
+                "the package id is in the reserved official namespace and installs only from the release catalog or the plugin index"
+            }
             Self::RuntimeNotClaimable => "the package may not serve the runtime id it claims",
             Self::RuntimeConflict => "another package or a built-in runtime serves the runtime id",
             Self::NotInstalled => "the package is not installed",
@@ -1255,6 +1262,9 @@ impl PackageErrorKind {
             }
             Self::Incompatible => "install a package built for this release",
             Self::DescriptorInvalid => "fix the package's runtime.toml and rebuild it",
+            Self::PackageIdReserved => {
+                "install the package from the release catalog or through the official plugin index"
+            }
             Self::RuntimeNotClaimable => {
                 "only a catalog-authorized package may serve codex, claude or hermes, and shell is never claimable"
             }

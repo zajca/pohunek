@@ -2844,7 +2844,15 @@ async fn an_installed_assistant_package_with_no_selection_is_held() {
     let mid = assistant_index::assistant_archive("0.41.0", "mid");
     let mid_path = host.installation.root.join("assistant-mid.tar.zst");
     fs::write(&mid_path, &mid.bytes).expect("write the archive");
-    let mid_hex = mid.digest.as_str().trim_start_matches("sha256:");
+    // The assistant package id is inside the official namespace, so a second
+    // version installs through a signed index rather than an explicit digest.
+    let mid_entry = assistant_index::assistant_entry(
+        &mid,
+        "0.41.0",
+        rig.server.url(&assistant_index::archive_path("0.41.0")),
+    );
+    let mid_index = host.installation.root.join("assistant-mid-index.json");
+    fs::write(&mid_index, rig.keys.signed(vec![mid_entry])).expect("write the index");
     let run = |arguments: &[&str]| {
         let output = host.run_cli(arguments);
         assert!(
@@ -2859,8 +2867,8 @@ async fn an_installed_assistant_package_with_no_selection_is_held() {
         "plugin",
         "install",
         mid_path.to_str().expect("UTF-8 path"),
-        "--sha256",
-        mid_hex,
+        "--index",
+        mid_index.to_str().expect("UTF-8 path"),
         "--yes",
         "--no-enable",
     ]);

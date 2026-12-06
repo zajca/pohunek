@@ -515,17 +515,17 @@ on `1.4.0`, with the `1.0.2` captures kept as the previous release); the support
 `compat/pi/compatibility-lock.json`. It needs a
 Pi on the daemon's `PATH` (`npm install --global
 @earendil-works/pi-coding-agent@1.4.0`, Node 22.19 or newer). A release install
-takes the official package from the daemon archive as above; a checkout builds
-the archive and trusts it by its digest instead.
+takes the official package from the daemon archive as above. A checkout builds
+the same deterministic archive, so the release catalog authorizes the built
+bytes too; a normal host refuses a `pohunek.*` package id by explicit digest
+(`package_id_reserved`), so a modified checkout needs the plugin kit's isolated
+`smoke`/`prove` root, which uses its own throwaway anchor.
 
 ```bash
-# From a checkout: build the archive and note the digest it prints.
+# From a checkout and an extracted daemon archive of the same release:
 cargo xtask package build runtime-packages/pi --output pi.tar.zst
-
-# Review what it declares, then install it with that exact digest (local trust,
-# never official). Repeat with --yes to install.
-pohunek plugin install ./pi.tar.zst --sha256 sha256:<digest-printed-above>
-pohunek plugin install ./pi.tar.zst --sha256 sha256:<digest-printed-above> --yes
+pohunek plugin install ./pi.tar.zst --catalog runtime/runtime-catalog.json
+pohunek plugin install ./pi.tar.zst --catalog runtime/runtime-catalog.json --yes
 
 pohunek host inspect local --json     # the pi runtime reports its version and `supported`
 pohunek session new --agent pi --name "refactor-parser" --input "Refactor the parser."

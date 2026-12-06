@@ -1037,26 +1037,30 @@ repeating the command; the CLI never retries an install on its own.
   supplies (`sha256:<64 hex>` or the bare hex `sha256sum` prints). The archive
   carries no signature; the owner vouches for these exact bytes. This trust can
   never authorize an official runtime id such as `codex`, `claude`, or `hermes`.
-  It is also refused (with `package_runtime_not_claimable`) when the declared
+  It is refused (with `package_runtime_not_claimable`) when the declared
   runtime id belongs to a runtime id that a verified stored official index
-  has reserved (`pohunek plugin index refresh` records it); before any
-  verified index has listed `pi`, the documented Pi `--sha256` flow keeps
-  working.
-- A local install (`--sha256` or `plugin link`) refuses reserved runtime ids,
-  not a `pohunek.*` package id. The daemon applies no check to the package id
-  prefix on that path, and a package without a runtime (a context or commands
-  package) meets no reserved-id check at all. A local package therefore can
-  carry a `pohunek.*` id. The `origin` field of `pohunek plugin list --json`
-  and `pohunek plugin inspect --json` tells it apart from an official package:
-  `explicit_digest` or `link` for a local install, `official` only for a
-  package the signed catalog or the signed official index authorized. A
-  local install is refused a runtime id a recorded verified index reserves.
-  A local package installed before that reservation keeps serving, and
-  `pohunek doctor` warns with `runtime_id_reserved_by_official`. While such a
-  local package holds the runtime id, `pohunek plugin install <official id>`
-  is refused with `package_runtime_conflict`, whose `details.holder` names the
-  local package; nothing is replaced, so remove or replace the local package
-  first. Serving
+  has reserved (`pohunek plugin index refresh` records it).
+- A local install (`--sha256` or `plugin link`) refuses every package id inside
+  the `pohunek.` namespace with `package_id_reserved`, a package without a
+  runtime (a context or commands package) included: that namespace installs
+  only from the signed release catalog or the signed official plugin index. The
+  check runs before anything is written, so a dry run is refused too. The
+  release's own archive (`runtime/packages/<runtime>.tar.zst`) installs with
+  `--catalog runtime/runtime-catalog.json`; naming that same archive with
+  `--sha256` is local trust and is refused. A local
+  install additionally refuses reserved runtime ids (`package_runtime_not_claimable`).
+  The kit's isolated `smoke` and `prove` roots use their own throwaway anchor,
+  read only from beside the daemon executable, so plugin CI tests a
+  `pohunek.*` archive before admission without an override on a normal host.
+  The `origin` field of `pohunek plugin list --json` and `pohunek plugin
+  inspect --json` tells a local package from an official one: `explicit_digest`
+  or `link` for a local install, `official` only for a package the signed
+  catalog or the signed official index authorized. A local package installed
+  before a runtime id was reserved keeps serving, and `pohunek doctor` warns
+  with `runtime_id_reserved_by_official`. While such a local package holds the
+  runtime id, `pohunek plugin install <official id>` is refused with
+  `package_runtime_conflict`, whose `details.holder` names the local package;
+  nothing is replaced, so remove or replace the local package first. Serving
   refuses only the four compiled ids `shell`, `codex`, `claude` and `hermes`.
 - `--catalog <file>` authorizes an official package through the signed catalog,
   verified against the trust anchor file shipped beside the daemon (see the
@@ -1297,9 +1301,13 @@ dir = "bundle"   # package-relative directory that holds the files
   no `.` or `..` component) that the manifest lists at least one file below.
   A descriptor that combines `[context]` with a runtime group or `[commands]`
   is `package_descriptor_invalid`.
-- The package serves no runtime and declares no command, so it installs by
-  digest (`--sha256`) or `link`, never through the catalog, needs no command
-  opt-in, and never appears among the supported agents.
+- The package serves no runtime and declares no command, needs no command
+  opt-in, and never appears among the supported agents. A `pohunek.context.*`
+  id installs from the signed official plugin index (schema 2) only, because
+  the whole `pohunek.` namespace is refused to a local install
+  (`package_id_reserved`); the catalog authorizes a runtime and cannot
+  authorize a context package. A context package outside `pohunek.` installs by
+  digest (`--sha256`) or `link`.
 - The daemon verifies the package root against its archive digest each time it
   resolves the files for a request, and uses only the selected, enabled package
   of the id. The files are then read by path, so a launch pins the digest it

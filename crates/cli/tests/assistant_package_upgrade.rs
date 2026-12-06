@@ -18,7 +18,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use package::{build_archive, read_archive, ArchiveEntry, IndexChannel, Limits};
+use package::{build_archive, read_archive, ArchiveEntry, IndexChannel, Limits, PackageDigest};
 use pohunek_cli::service::report::{AcceptanceGroups, AssistantPackageStatus, UpgradeReport};
 use pohunek_cli::service::VERSION;
 use pohunek_cli::upgrade_assistant::{self, Options};
@@ -76,6 +76,24 @@ fn context_archive(dir: &Path, version: &str) -> (PathBuf, String) {
         path,
         digest.as_str().trim_start_matches("sha256:").to_owned(),
     )
+}
+
+/// The version the archive's descriptor declares.
+fn archive_version(archive: &Archive) -> String {
+    let verified = read_archive(&archive.bytes, &Limits::DEFAULT).expect("the archive reads");
+    let descriptor = verified
+        .entries()
+        .iter()
+        .find(|entry| entry.path == "runtime.toml")
+        .expect("the archive holds a descriptor");
+    let table: toml::Table = std::str::from_utf8(&descriptor.contents)
+        .expect("the descriptor is UTF-8")
+        .parse()
+        .expect("the descriptor is TOML");
+    table["version"]
+        .as_str()
+        .expect("the descriptor names a version")
+        .to_owned()
 }
 
 /// An upgrade report that moved the core from `from` to `to`.
@@ -176,23 +194,17 @@ impl Rig {
         self.server.set(INDEX_PATH, self.keys.signed(Vec::new()));
     }
 
-    /// Installs `version` of the package by digest, as the owner would, and
-    /// selects it.
+    /// Installs `version` of the package through a signed index, as the owner
+    /// would, and selects it.
     async fn install_by_digest(&self, version: &str) -> String {
         let dir = self.install.env.root().to_path_buf();
         let (path, digest) = context_archive(&dir, version);
-        let (code, document) = self
-            .install
-            .json(&[
-                "plugin",
-                "install",
-                path.to_str().expect("UTF-8 path"),
-                "--sha256",
-                &digest,
-                "--yes",
-            ])
-            .await;
-        assert_eq!(code, 0, "{document}");
+        let bytes = fs::read(&path).expect("read the context archive");
+        let archive = Archive {
+            bytes,
+            digest: PackageDigest::parse(&format!("sha256:{digest}")).expect("digest"),
+        };
+        self.install_archive(&archive, false).await;
         format!("sha256:{digest}")
     }
 
@@ -209,17 +221,19 @@ impl Rig {
         self.install_archive(archive, false).await;
     }
 
-    /// Installs `archive` by digest; `--no-enable` when `disabled`.
+    /// Installs `archive` through a signed index for that archive alone;
+    /// `--no-enable` when `disabled`.
     async fn install_archive(&self, archive: &Archive, disabled: bool) {
         let path = self
             .install
             .write("assistant-archive.tar.zst", &archive.bytes);
+        let index = self.local_index(archive);
         let mut arguments = vec![
             "plugin",
             "install",
             path.to_str().expect("UTF-8 path"),
-            "--sha256",
-            archive.digest.as_str(),
+            "--index",
+            index.to_str().expect("UTF-8 path"),
             "--yes",
         ];
         if disabled {
@@ -227,6 +241,26 @@ impl Rig {
         }
         let (code, document) = self.install.json(&arguments).await;
         assert_eq!(code, 0, "{document}");
+    }
+
+    /// A signed index that lists only `archive`, at the sequence the server
+    /// index already published, so neither document is a rollback of the
+    /// other. Without a published server index the document is signed now.
+    fn local_index(&self, archive: &Archive) -> PathBuf {
+        let version = archive_version(archive);
+        let entry = assistant_index::assistant_entry(
+            archive,
+            &version,
+            "https://localhost/assistant.tar.zst".to_owned(),
+        );
+        let sequence = self
+            .server
+            .body(INDEX_PATH)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|document| document["index"]["sequence"].as_u64())
+            .unwrap_or_else(now);
+        let document = self.keys.document(&self.keys.key, sequence, vec![entry]);
+        self.install.write("assistant-local-index.json", &document)
     }
 
     /// Installs `version` through the redirected official index, so the
