@@ -1869,6 +1869,7 @@ jobs:
               - '.github/workflows/release.yml'
               - '.github/workflows/release-build.yml'
               - '.github/workflows/release-evidence.yml'
+              - '.github/workflows/plugin-proof.yml'
               - '.github/workflows/release-smoke-scenarios.yml'
               - 'packaging/**'
               - 'scripts/release-workflow/**'
