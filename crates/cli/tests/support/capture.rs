@@ -373,13 +373,13 @@ mod tests {
             serde_json::from_str(&document).expect("parse the capture");
         assert_eq!(capture["codex_version"], "0.164.0");
         assert_eq!(capture["columns"], 80);
-        assert_eq!(capture["rows"][0], "  /tmp/ph-sample/cwd");
+        assert_eq!(capture["rows"][0], format!("  {NEUTRAL_ROOT}/cwd"));
         assert_eq!(capture["rows"][1], "text");
         let raw_hex = capture["raw_hex"].as_str().expect("raw_hex");
         let raw: Vec<u8> = (0..raw_hex.len())
             .step_by(2)
             .map(|offset| u8::from_str_radix(&raw_hex[offset..offset + 2], 16).expect("hex"))
             .collect();
-        assert_eq!(raw, b"drew /tmp/ph-sample/cwd");
+        assert_eq!(raw, format!("drew {NEUTRAL_ROOT}/cwd").as_bytes());
     }
 }
