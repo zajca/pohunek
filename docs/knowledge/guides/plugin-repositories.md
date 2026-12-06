@@ -572,9 +572,13 @@ Owner setup for the protocol (the owner creates it; filing an issue does not):
 the `plugin-kit-publish` environment with the kit publisher App (see "Kit
 bundle"), the `plugin-release-prove` environment, the `pohunek-release-prover`
 App installed on every locked plugin repository with Actions write, and the
-`PLUGIN_RELEASE_PROVER_APP_ID` variable plus the
-`PLUGIN_RELEASE_PROVER_APP_PRIVATE_KEY` secret of `plugin-release-prove`. A
-release fails with a named error while either App variable is missing.
+`RELEASE_PROVER_APP_ID` variable plus the `RELEASE_PROVER_APP_PRIVATE_KEY`
+secret of `plugin-release-prove`. Those two live in the environment, so only
+the `prove` job - the one that names the environment - reads them, in its
+steps; a job-level `if:` runs before the environment is applied, and the
+`plugin-lock` job has no environment at all. The kit App id is a repository
+variable, which `plugin-lock` and the `stage` gate can read. A release fails
+with a named error while either App variable is missing.
 
 ## Documentation split
 

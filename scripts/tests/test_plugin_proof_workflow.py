@@ -150,18 +150,39 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("\n  {}:\n".format(name), self.text)
 
-    def test_the_lock_gate_runs_the_lock_check_and_fails_without_the_apps(self):
+    def test_the_lock_gate_runs_the_lock_check_and_fails_without_the_kit_app(self):
         job = self.job("plugin-lock")
         self.assertIn("plugin lock-check", job)
         self.assertIn("PLUGIN_KIT_APP_ID", job)
-        self.assertIn("PLUGIN_RELEASE_PROVER_APP_ID", job)
         self.assertIn("set -euo pipefail", job)
         self.assertIn("exit 1", job)
         # The gate runs in a release and in the nightly rehearsal alike, so the
         # missing owner-side setup fails by name in both, not only in a release
-        # (a nightly rehearsal proves nothing without the Apps either).
+        # (a nightly rehearsal proves nothing without the App either).
         self.assertNotIn("        if: ${{ inputs.mode == 'release' }}\n", job)
         self.assertIn("inputs.mode == 'release' || inputs.nightly == 'true'", job)
+
+    def test_the_prover_app_is_read_where_its_environment_is_visible(self):
+        # `RELEASE_PROVER_APP_ID` and its key are values of the
+        # `plugin-release-prove` environment (owner setup, #1610). A job-level
+        # `if:` is evaluated before the environment is applied and a job without
+        # an environment cannot see it at all, so the names belong in the `prove`
+        # job's steps and nowhere else: a gate that cannot see its variable is a
+        # gate that is always false.
+        prove = self.job("prove")
+        self.assertIn("environment: plugin-release-prove", prove)
+        self.assertIn("vars.RELEASE_PROVER_APP_ID", prove)
+        self.assertIn("secrets.RELEASE_PROVER_APP_PRIVATE_KEY", prove)
+        for name in ("plugin-lock", "stage", "cleanup-stage"):
+            with self.subTest(job=name):
+                self.assertNotIn("RELEASE_PROVER_APP", self.job(name))
+        self.assertNotIn("PLUGIN_RELEASE_PROVER", self.text)
+        # The stage gate reads only the repository variable, which a job-level
+        # `if:` can see.
+        self.assertIn(
+            "needs.plugin-lock.result == 'success' && vars.PLUGIN_KIT_APP_ID != ''",
+            self.job("stage"),
+        )
 
     def test_the_stage_publishes_a_digest_pinned_attested_prerelease(self):
         job = self.job("stage")

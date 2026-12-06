@@ -783,7 +783,7 @@ class SigningTests(ReleaseWorkflowFiles):
         app_secrets = {
             "release-evidence.yml": {
                 "PLUGIN_KIT_APP_PRIVATE_KEY",
-                "PLUGIN_RELEASE_PROVER_APP_PRIVATE_KEY",
+                "RELEASE_PROVER_APP_PRIVATE_KEY",
             },
         }
         for file, text in self.texts.items():
