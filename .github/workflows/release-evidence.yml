@@ -1019,7 +1019,7 @@ jobs:
     # job-level `if:` is not evaluated when a needed job was skipped, so
     # without it the skipped `plugin-lock`/`prove` of a main-tier or
     # pull-request rehearsal would skip the assembly the verdict requires.
-    if: ${{ !cancelled() && inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}
     needs: [rows, plugin-lock, prove]
     runs-on: ubuntu-24.04
     timeout-minutes: 30

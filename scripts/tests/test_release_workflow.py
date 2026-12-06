@@ -939,7 +939,7 @@ class SigningTests(ReleaseWorkflowFiles):
         block = self.evidence_jobs["assemble-rehearsal"]
         self.assertNotIn("secrets.", block)
         self.assertNotIn("environment:", block)
-        self.assertIn("    if: ${{ !cancelled() && inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}\n", block)
+        self.assertIn("    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}\n", block)
         self.assertNotIn("id-token", block)
         script = (SCRIPTS / "assemble").read_text()
         self.assertIn("a rehearsal must not see the release signing key", script)

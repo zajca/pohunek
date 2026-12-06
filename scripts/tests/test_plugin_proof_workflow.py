@@ -242,7 +242,9 @@ class WorkflowTests(unittest.TestCase):
         # verdict requires. `!cancelled()` breaks that cascade; the nightly
         # still needs a successful proof.
         rehearsal = self.job("assemble-rehearsal")
-        self.assertIn("if: ${{ !cancelled() &&", rehearsal)
+        self.assertIn(
+            "if: ${{ !cancelled() && !contains(needs.*.result, 'failure') &&", rehearsal
+        )
         self.assertIn(
             "inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success')",
             rehearsal,
