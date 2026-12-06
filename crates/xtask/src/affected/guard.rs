@@ -336,11 +336,6 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         "the real registry snapshot and shipped package descriptors the real-tree scenario checks, run with the checkout as its working directory",
     ),
     (
-        "crates/xtask/tests/plugin_lock.rs",
-        &["packaging/official-plugins.lock.json"],
-        "the committed official plugin snapshot, checked for shape without the network",
-    ),
-    (
         "crates/xtask/tests/test_artifact_lookup_guard.rs",
         &["crates"],
         "scan of every crate's Rust sources",
