@@ -16,6 +16,10 @@
 //! - every `[source]` violation, tree shape fault and body fault is refused;
 //! - key material verifies under the channel's endorser, a successor list must
 //!   rise and keep its ids, and a foreign endorser is `UnknownEndorser`;
+//! - the verified tier is built, attached and verified with `--scope verified`,
+//!   the official default refuses a verified document by name, a key record of
+//!   the other tier is refused by the scope it carries, and an unknown scope is
+//!   refused by name;
 //! - the throwaway trust verifies against its own anchor and channel and
 //!   against no release anchor.
 
@@ -129,7 +133,11 @@ impl Tooling {
         };
         tooling.primary = tooling.keygen("primary.key");
         tooling.index_key = tooling.keygen("index.key");
-        tooling.record = tooling.path("index.record.json");
+        // The record the ceremony publishes: the tier's name in the index
+        // repository's `keys/` directory.
+        let keys = tooling.path("keys");
+        std::fs::create_dir_all(&keys).expect("mkdir");
+        tooling.record = keys.join("official.record.json");
         let start = now() - DAY;
         tooling.xtask_ok(&[
             "index",
@@ -1076,7 +1084,9 @@ fn key_material_verifies_under_the_channels_endorser_and_a_successor_list_must_e
         .contains("revocation list signature does not verify"));
 
     // A record endorsed by another root.
-    let foreign_record = tooling.path("foreign.record.json");
+    let foreign = tooling.path("foreign");
+    std::fs::create_dir_all(&foreign).expect("mkdir");
+    let foreign_record = foreign.join("official.record.json");
     tooling.xtask_ok(&[
         "index",
         "endorse",
@@ -1999,4 +2009,291 @@ fn check_entry_never_lets_a_pull_request_name_start_a_log_line() {
         "a log line starts with a workflow command: {stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+// --- The two tiers: official and verified -----------------------------------
+
+/// Runs `args`, which must be refused, and returns what the binary printed on
+/// stderr.
+fn refusal(tooling: &Tooling, args: &[&str]) -> String {
+    let result = tooling.xtask(args);
+    assert!(
+        !result.status.success(),
+        "xtask {args:?} must be refused, but it succeeded"
+    );
+    String::from_utf8_lossy(&result.stderr).into_owned()
+}
+
+/// The verified tier of one ceremony: an index key endorsed with `--scope
+/// verified`, its record, and a verified index of the fixtures tree signed by
+/// that key.
+struct VerifiedTier {
+    key: OwnerKey,
+    record: PathBuf,
+    index: PathBuf,
+}
+
+fn verified_tier(tooling: &Tooling, tree_name: &str) -> VerifiedTier {
+    let key = tooling.keygen("verified-index.key");
+    let record = tooling.path("verified.record.json");
+    let start = now() - DAY;
+    tooling.xtask_ok(&[
+        "index",
+        "endorse",
+        "--endorser-key-file",
+        s(&tooling.primary.file),
+        "--key-file",
+        s(&key.file),
+        "--scope",
+        "verified",
+        // One key signs one tier: the verified ceremony shows the official
+        // record, whose key id differs from this key's.
+        "--other-tier-record",
+        s(&tooling.record),
+        "--not-before",
+        &start.to_string(),
+        "--not-after",
+        &(start + 30 * DAY).to_string(),
+        "--output",
+        s(&record),
+    ]);
+
+    let tree = tooling.tree(tree_name);
+    let unsigned = tooling.path("verified.unsigned.json");
+    let at = now();
+    tooling.xtask_ok(&[
+        "index",
+        "build",
+        "--entries",
+        s(&tree),
+        "--revocations",
+        s(&tooling.revocations),
+        "--key-record",
+        s(&record),
+        "--sequence",
+        &at.to_string(),
+        "--expires-at",
+        &(at + 7 * DAY).to_string(),
+        "--scope",
+        "verified",
+        "--output",
+        s(&unsigned),
+    ]);
+    assert_eq!(read_envelope(&unsigned).index.scope, "verified");
+
+    let message = tooling.path("verified.message.bin");
+    tooling.xtask_ok(&[
+        "index",
+        "message",
+        "--unsigned",
+        s(&unsigned),
+        "--output",
+        s(&message),
+    ]);
+    let signature = tooling.path("verified.sig");
+    let bytes = std::fs::read(&message).expect("message");
+    let signed = key.signing_key().sign(&bytes);
+    std::fs::write(&signature, format!("{}\n", hex(&signed.to_bytes()))).expect("sig");
+    let index = tooling.path("verified-index-v1.json");
+    tooling.xtask_ok(&[
+        "index",
+        "attach",
+        "--unsigned",
+        s(&unsigned),
+        "--key-id",
+        &key.key_id,
+        "--signature",
+        s(&signature),
+        "--scope",
+        "verified",
+        "--anchor",
+        s(&tooling.anchor),
+        "--channel",
+        s(&tooling.channel),
+        "--output",
+        s(&index),
+    ]);
+    VerifiedTier { key, record, index }
+}
+
+#[test]
+fn the_verified_tier_is_built_signed_and_verified_with_its_own_scope() {
+    let tooling = Tooling::new();
+    let verified = verified_tier(&tooling, "verified-tree");
+
+    let accepted = tooling.xtask_ok(&[
+        "index",
+        "verify",
+        "--index",
+        s(&verified.index),
+        "--scope",
+        "verified",
+        "--anchor",
+        s(&tooling.anchor),
+        "--channel",
+        s(&tooling.channel),
+    ]);
+    assert!(
+        accepted.starts_with("index verify ok: sequence="),
+        "{accepted}"
+    );
+    assert!(
+        accepted.contains(&format!("signer={}", verified.key.key_id)),
+        "{accepted}"
+    );
+
+    // The official default, which is the tier the install path names, refuses
+    // the same bytes by the scope the document carries.
+    let refused = refusal(
+        &tooling,
+        &[
+            "index",
+            "verify",
+            "--index",
+            s(&verified.index),
+            "--anchor",
+            s(&tooling.anchor),
+            "--channel",
+            s(&tooling.channel),
+        ],
+    );
+    assert!(
+        refused.contains("index scope mismatch: expected `official`, found verified"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_key_record_of_the_other_tier_is_refused_by_name() {
+    let tooling = Tooling::new();
+    let verified = verified_tier(&tooling, "tier-tree");
+    let at = now();
+
+    // A verified record never enters an official document.
+    let official = tooling.path("official-with-verified-record.json");
+    let refused = refusal(
+        &tooling,
+        &[
+            "index",
+            "build",
+            "--entries",
+            s(&fixtures()),
+            "--revocations",
+            s(&tooling.revocations),
+            "--key-record",
+            s(&verified.record),
+            "--sequence",
+            &at.to_string(),
+            "--expires-at",
+            &(at + 7 * DAY).to_string(),
+            "--output",
+            s(&official),
+        ],
+    );
+    assert!(
+        refused.contains("carries the scope `verified`"),
+        "{refused}"
+    );
+    assert!(!official.exists(), "the refused build wrote a document");
+
+    // An official record never enters a verified document.
+    let mismatched = tooling.path("verified-with-official-record.json");
+    let refused = refusal(
+        &tooling,
+        &[
+            "index",
+            "build",
+            "--entries",
+            s(&fixtures()),
+            "--revocations",
+            s(&tooling.revocations),
+            "--key-record",
+            s(&tooling.record),
+            "--sequence",
+            &at.to_string(),
+            "--expires-at",
+            &(at + 7 * DAY).to_string(),
+            "--scope",
+            "verified",
+            "--output",
+            s(&mismatched),
+        ],
+    );
+    assert!(
+        refused.contains("carries the scope `official`"),
+        "{refused}"
+    );
+    assert!(!mismatched.exists(), "the refused build wrote a document");
+
+    // The material check names the tier the record carries in both directions.
+    let refused = refusal(
+        &tooling,
+        &[
+            "index",
+            "verify",
+            "--record",
+            s(&tooling.record),
+            "--revocations",
+            s(&tooling.revocations),
+            "--scope",
+            "verified",
+            "--anchor",
+            s(&tooling.anchor),
+            "--channel",
+            s(&tooling.channel),
+        ],
+    );
+    assert!(
+        refused.contains("index scope mismatch: expected `verified`, found official"),
+        "{refused}"
+    );
+    let refused = refusal(
+        &tooling,
+        &[
+            "index",
+            "verify",
+            "--record",
+            s(&verified.record),
+            "--revocations",
+            s(&tooling.revocations),
+            "--anchor",
+            s(&tooling.anchor),
+            "--channel",
+            s(&tooling.channel),
+        ],
+    );
+    assert!(
+        refused.contains("index scope mismatch: expected `official`, found verified"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn build_refuses_an_unknown_scope_by_name() {
+    let tooling = Tooling::new();
+    let at = now();
+    let output = tooling.path("community-index.json");
+    let refused = refusal(
+        &tooling,
+        &[
+            "index",
+            "build",
+            "--entries",
+            s(&fixtures()),
+            "--revocations",
+            s(&tooling.revocations),
+            "--key-record",
+            s(&tooling.record),
+            "--sequence",
+            &at.to_string(),
+            "--expires-at",
+            &(at + 7 * DAY).to_string(),
+            "--scope",
+            "community",
+            "--output",
+            s(&output),
+        ],
+    );
+    assert!(refused.contains("`community`"), "{refused}");
+    assert!(!output.exists(), "a refused scope wrote a document");
 }

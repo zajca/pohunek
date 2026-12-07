@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use package::{
     check_index_body, parse_index_envelope, IndexBody, IndexEntry, IndexEntryKind, IndexEnvelope,
-    IndexKeyRecord, SignedRevocations, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
-    MAX_INDEX_BYTES, MAX_INDEX_KEY_RECORDS, OFFICIAL_SCOPE,
+    IndexKeyRecord, IndexScope, SignedRevocations, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
+    MAX_INDEX_BYTES, MAX_INDEX_KEY_RECORDS,
 };
 use plugin_kit::entry::EntryFile;
 
@@ -34,8 +34,9 @@ const KEEP_FILE: &str = ".gitkeep";
 /// Extension of an entry file, as the kit reader requires it.
 const ENTRY_EXTENSION: &str = "toml";
 
-/// Largest accepted `--key-record` file. A record is about 700 bytes.
-const MAX_KEY_RECORD_FILE_BYTES: u64 = 16 * 1024;
+/// Largest accepted key record file (`--key-record`, `--other-tier-record`). A
+/// record is about 700 bytes.
+pub(super) const MAX_KEY_RECORD_FILE_BYTES: u64 = 16 * 1024;
 
 /// The inputs of `index build`.
 pub(crate) struct BuildArgs {
@@ -48,6 +49,9 @@ pub(crate) struct BuildArgs {
     /// Schema of the document: 1 lists runtime entries only, 2 also lists
     /// context entries.
     pub(crate) schema_version: u64,
+    /// Tier of the document: `official` for the documents a host installs from,
+    /// `verified` for the verified tier of the index repository.
+    pub(crate) scope: IndexScope,
 }
 
 fn refuse(reason: String) -> XtaskError {
@@ -192,10 +196,12 @@ pub(super) fn entries_of(root: &Path, schema_version: u64) -> Result<Vec<IndexEn
 
 /// Builds the unsigned index document and writes it to `args.output`.
 ///
-/// The envelope carries `signatures: []`. It is checked with the package
-/// crate's key-free parser and body rules (the daemon's own) before the
-/// output file is created, so a refusal writes nothing. Returns the number of
-/// entries.
+/// The envelope carries `signatures: []` and the tier `args.scope` names. Each
+/// `--key-record` must carry the same tier: a record of the other tier could
+/// never sign the document, so the build refuses it before writing. The result
+/// is checked with the package crate's key-free parser and body rules (the
+/// daemon's own) for that tier before the output file is created, so a refusal
+/// writes nothing. Returns the number of entries.
 pub(crate) fn build(args: &BuildArgs, now: u64) -> Result<usize, XtaskError> {
     if args.key_records.is_empty() || args.key_records.len() > MAX_INDEX_KEY_RECORDS {
         return Err(refuse(format!(
@@ -214,6 +220,14 @@ pub(crate) fn build(args: &BuildArgs, now: u64) -> Result<usize, XtaskError> {
         let bytes = read_input(path, MAX_KEY_RECORD_FILE_BYTES)?;
         let record: IndexKeyRecord = serde_json::from_slice(&bytes)
             .map_err(|_cause| refuse(format!("`{}` is not an index key record", path.display())))?;
+        if record.scope != args.scope.as_str() {
+            return Err(refuse(format!(
+                "`{}` carries the scope `{}`, but the document is built as `{}`",
+                path.display(),
+                record.scope,
+                args.scope
+            )));
+        }
         key_records.push(record);
     }
     let revocation_bytes = read_input(&args.revocations, MAX_REVOCATIONS_FILE_BYTES)?;
@@ -229,7 +243,7 @@ pub(crate) fn build(args: &BuildArgs, now: u64) -> Result<usize, XtaskError> {
         schema_version: args.schema_version,
         index: IndexBody {
             schema_version: args.schema_version,
-            scope: OFFICIAL_SCOPE.to_owned(),
+            scope: args.scope.as_str().to_owned(),
             sequence: args.sequence,
             expires_at: args.expires_at,
             entries,
@@ -238,7 +252,7 @@ pub(crate) fn build(args: &BuildArgs, now: u64) -> Result<usize, XtaskError> {
         signatures: Vec::new(),
         revocations,
     };
-    check_index_body(&envelope.index, now).map_err(XtaskError::Index)?;
+    check_index_body(&envelope.index, args.scope, now).map_err(XtaskError::Index)?;
     let bytes = document_bytes(&envelope)?;
     if bytes.len() > MAX_INDEX_BYTES {
         return Err(XtaskError::Index(package::IndexError::TooLarge));

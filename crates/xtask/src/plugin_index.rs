@@ -24,19 +24,21 @@ pub(crate) use sign::{
 };
 pub(crate) use throwaway::{write as throwaway, ThrowawayArgs};
 
+use build::MAX_KEY_RECORD_FILE_BYTES;
+
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use nix::fcntl::OFlag;
 use package::{
     index_key_record_signing_message, parse_anchor, revocation_signing_message, CatalogSignature,
-    IndexChannel, IndexKeyRecord, KeyId, RevocationBody, SignedRevocations, INDEX_SCHEMA_VERSION,
-    MAX_ANCHOR_BYTES, MAX_INDEX_KEY_WINDOW_SECONDS, MAX_INDEX_LIFETIME_SECONDS, MAX_REVOKED_KEYS,
-    OFFICIAL_SCOPE,
+    IndexChannel, IndexKeyRecord, IndexScope, KeyId, RevocationBody, SignedRevocations,
+    INDEX_SCHEMA_VERSION, MAX_ANCHOR_BYTES, MAX_INDEX_KEY_WINDOW_SECONDS,
+    MAX_INDEX_LIFETIME_SECONDS, MAX_REVOKED_KEYS,
 };
 use zeroize::Zeroizing;
 
@@ -64,6 +66,20 @@ const FIRST_REVOCATION_SEQUENCE: u64 = 1;
 fn parse_key_id(text: &str, what: &str) -> Result<KeyId, XtaskError> {
     KeyId::parse(text)
         .map_err(|_cause| XtaskError::Usage(format!("{what} is not 64 lowercase hex characters")))
+}
+
+/// Parses `--scope`: the tier a key record or an index document belongs to.
+///
+/// An unknown name is refused with the name it gave, so a typo never selects a
+/// tier silently.
+pub(crate) fn parse_scope(text: &str) -> Result<IndexScope, XtaskError> {
+    IndexScope::parse(text).ok_or_else(|| {
+        XtaskError::Usage(format!(
+            "--scope must be `{}` or `{}`, not `{text}`",
+            IndexScope::Official.as_str(),
+            IndexScope::Verified.as_str()
+        ))
+    })
 }
 
 /// Writes `bytes` to the new file `path` with mode 0644, without following a
@@ -133,6 +149,7 @@ pub(crate) struct EndorseArgs {
     pub(crate) endorser_key_file: PathBuf,
     pub(crate) key_file: PathBuf,
     pub(crate) scope: String,
+    pub(crate) other_tier_record: Option<PathBuf>,
     pub(crate) not_before: u64,
     pub(crate) not_after: u64,
     pub(crate) output: PathBuf,
@@ -171,9 +188,13 @@ fn check_window(not_before: u64, not_after: u64, now: u64) -> Result<(), XtaskEr
     Ok(())
 }
 
-/// Checks `record` with the rules the index verifier applies to a key record
-/// endorsed by `endorser`.
-fn verify_record(record: &IndexKeyRecord, endorser: &VerifyingKey) -> Result<(), XtaskError> {
+/// Checks `record` with the rules the index verifier applies to a key record of
+/// the tier `scope`, endorsed by `endorser`.
+fn verify_record(
+    record: &IndexKeyRecord,
+    endorser: &VerifyingKey,
+    scope: IndexScope,
+) -> Result<(), XtaskError> {
     let refuse = |reason: &str| {
         Err(XtaskError::Usage(format!(
             "the endorsement record is invalid: {reason}"
@@ -198,8 +219,8 @@ fn verify_record(record: &IndexKeyRecord, endorser: &VerifyingKey) -> Result<(),
     if record.not_after - record.not_before > MAX_INDEX_KEY_WINDOW_SECONDS {
         return refuse("the window is longer than 366 days");
     }
-    if record.scope != OFFICIAL_SCOPE {
-        return refuse("the scope is not `official`");
+    if record.scope != scope.as_str() {
+        return refuse(&format!("the scope is `{}`, not `{scope}`", record.scope));
     }
     if record.endorsed_by != KeyId::derive(endorser) {
         return refuse("the endorser id does not match the endorser key");
@@ -230,24 +251,210 @@ fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// Endorses the key in `args.key_file` as an official index key.
+/// The tier `scope` does not name.
+fn other_tier(scope: IndexScope) -> IndexScope {
+    match scope {
+        IndexScope::Official => IndexScope::Verified,
+        IndexScope::Verified => IndexScope::Official,
+    }
+}
+
+/// The file name the index repository publishes the record of `scope` under.
 ///
-/// Every refusal and the verification of the signed record happen before the
-/// output file is created.
-pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskError> {
-    if args.scope != OFFICIAL_SCOPE {
+/// The two records are published side by side as `official.record.json` and
+/// `verified.record.json`, so the name says which tier a record in that
+/// directory belongs to. [`published_record_beside`] derives the other tier's
+/// record from exactly this name, and [`refuse_unpublished_output`] requires
+/// every record the ceremony writes to carry it.
+fn record_file_name(scope: IndexScope) -> String {
+    format!("{}.record.json", scope.as_str())
+}
+
+/// The path of the other tier's record beside the record `output` writes.
+///
+/// The index repository publishes both records in one directory, as
+/// `keys/official.record.json` and `keys/verified.record.json`, so the record
+/// being written names where the other tier's record is: an `--output` of
+/// `keys/verified.record.json` implies `keys/official.record.json`. A bare file
+/// name derives its sibling from the working directory, the same way the write
+/// resolves it.
+fn published_record_beside(output: &Path, scope: IndexScope) -> PathBuf {
+    output
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(record_file_name(scope))
+}
+
+/// `path` with its `.` components dropped and its `..` components folded,
+/// without touching the filesystem.
+///
+/// Two spellings of one path compare equal here, which is what
+/// [`refuse_unpublished_output`] needs: it asks whether two names denote one
+/// file, and a path that does not exist yet cannot be canonicalized.
+fn folded_path(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !folded.pop() {
+                    folded.push(Component::ParentDir);
+                }
+            }
+            other => folded.push(other),
+        }
+    }
+    folded
+}
+
+/// Refuses an `--output` that is not the published record of `scope`.
+///
+/// The one-key-one-tier check reads the record [`published_record_beside`]
+/// derives, so the file name of `--output` is part of the rule that check
+/// relies on: `--scope official` writes `official.record.json` and `--scope
+/// verified` writes `verified.record.json`, the two names the index repository
+/// publishes. A record written under the other tier's name would be read as
+/// that tier's record by the next endorsement of it, and a record under any
+/// third name would be invisible to the check in both directions, so the name
+/// is refused before a key file is read or a file is created.
+///
+/// The derived sibling must also be a different file from the record being
+/// written. The name rule already makes it one, because a tier's name is not
+/// the other tier's; the refusal states the invariant, so the check can never
+/// read the file it is about to write if that rule is ever loosened.
+fn refuse_unpublished_output(output: &Path, scope: IndexScope) -> Result<(), XtaskError> {
+    let expected = record_file_name(scope);
+    let name = output.file_name().and_then(std::ffi::OsStr::to_str);
+    if name != Some(expected.as_str()) {
         return Err(XtaskError::Usage(format!(
-            "--scope must be `{OFFICIAL_SCOPE}`"
+            "--output `{}` must be named `{expected}`: the index repository publishes the `{}` \
+             record under that name, and the `{}` record beside it is the one the one-key-one-tier \
+             check reads",
+            output.display(),
+            scope.as_str(),
+            other_tier(scope).as_str()
         )));
     }
+    let published = published_record_beside(output, other_tier(scope));
+    if folded_path(&published) == folded_path(output) {
+        return Err(XtaskError::Usage(format!(
+            "--output `{}` derives the `{}` record the one-key-one-tier check reads as itself, so \
+             the check would read the record it is about to write",
+            output.display(),
+            other_tier(scope).as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a key id whose other-tier record is already endorsed.
+///
+/// One key signs one tier. A verified key that is also endorsed as `official`
+/// would be a second official signer, so the verified signing environment could
+/// sign the official documents, which is the shortcut #2467 rules out. Nothing
+/// in a document can show this: an official document carries only official
+/// records, so the verifier never sees the other endorsement. The ceremony
+/// therefore checks the other tier's record here.
+///
+/// The check needs nothing from the caller. Both records are published side by
+/// side in the directory the new record is written to, so the other tier's
+/// record is read from [`published_record_beside`] on every endorsement of
+/// either scope. `--other-tier-record` only adds a record that is published
+/// somewhere else; it never replaces the one beside the output, so an
+/// endorsement that omits the flag is checked exactly like one that passes it,
+/// and `--scope official` cannot turn a verified key into a second official
+/// signer.
+///
+/// A published record that does not exist is not a bypass. It means that tier
+/// has no record in the directory the new one is written to: the state of a
+/// fresh index repository before section 2b of the runbook, and of a first
+/// endorsement whose other tier has no key yet. There is then no second
+/// endorsement to refuse, and the only record that can authorize the other
+/// tier's signer is the published one this reads, because
+/// [`refuse_unpublished_output`] lets the ceremony write only
+/// `<tier>.record.json` and the ceremony writes that file into the index
+/// repository's `keys/` directory. The command cannot tell that directory from
+/// any other one holding a record of that name: a record written outside the
+/// index repository leaves this check reading a file that does not exist, so
+/// the ceremony never writes one there, and `--other-tier-record` is how an
+/// owner names a record the ceremony cannot derive.
+fn refuse_double_endorsement(
+    output: &Path,
+    other_tier_record: Option<&Path>,
+    key_id: &KeyId,
+    scope: IndexScope,
+) -> Result<(), XtaskError> {
+    let other_scope = other_tier(scope);
+    // A record the caller names must be readable: a wrong path is an error and
+    // never a silently skipped check.
+    if let Some(path) = other_tier_record {
+        refuse_endorsed_key_id(path, key_id, scope, other_scope)?;
+    }
+    let published = published_record_beside(output, other_scope);
+    if other_tier_record != Some(published.as_path()) && published.exists() {
+        refuse_endorsed_key_id(&published, key_id, scope, other_scope)?;
+    }
+    Ok(())
+}
+
+/// Refuses `key_id` when the record at `path` belongs to the tier
+/// `other_scope` and already endorses it.
+fn refuse_endorsed_key_id(
+    path: &Path,
+    key_id: &KeyId,
+    scope: IndexScope,
+    other_scope: IndexScope,
+) -> Result<(), XtaskError> {
+    let bytes = read_input(path, MAX_KEY_RECORD_FILE_BYTES)?;
+    let other: IndexKeyRecord = serde_json::from_slice(&bytes).map_err(|_cause| {
+        XtaskError::Usage(format!("`{}` is not an index key record", path.display()))
+    })?;
+    if IndexScope::parse(&other.scope) == Some(scope) {
+        return Err(XtaskError::Usage(format!(
+            "`{}` carries the scope `{}`, but it must be the `{}` record",
+            path.display(),
+            scope.as_str(),
+            other_scope.as_str()
+        )));
+    }
+    if other.key_id != *key_id {
+        return Ok(());
+    }
+    Err(XtaskError::Usage(format!(
+        "key id {key_id} is already endorsed under `{}` by `{}`, so it cannot be endorsed as \
+         `{}`: one key signs one tier",
+        other_scope.as_str(),
+        path.display(),
+        scope.as_str()
+    )))
+}
+
+/// Endorses the key in `args.key_file` as an index key of `args.scope`.
+///
+/// The record carries the tier `--scope` names, and the record is verified as
+/// that tier before it is written, so a record the daemon would refuse under
+/// the same scope never reaches a file. A key id the other tier already
+/// endorses is refused ([`refuse_double_endorsement`]), wherever the caller's
+/// flags point. Every refusal and the verification of the signed record happen
+/// before the output file is created.
+pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskError> {
+    let scope = parse_scope(&args.scope)?;
+    refuse_unpublished_output(&args.output, scope)?;
     check_window(args.not_before, args.not_after, now)?;
     let endorser = read_signing_key(&args.endorser_key_file)?;
     let index_key = read_signing_key(&args.key_file)?;
 
     let endorser_public = endorser.verifying_key();
     let index_public = index_key.verifying_key();
+    let key_id = KeyId::derive(&index_public);
+    refuse_double_endorsement(
+        &args.output,
+        args.other_tier_record.as_deref(),
+        &key_id,
+        scope,
+    )?;
     let mut record = IndexKeyRecord {
-        key_id: KeyId::derive(&index_public),
+        key_id,
         public_key: hex(&index_public.to_bytes()),
         scope: args.scope.clone(),
         not_before: args.not_before,
@@ -257,7 +464,7 @@ pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskErr
     };
     let signature = endorser.sign(&index_key_record_signing_message(&record));
     record.signature = hex(&signature.to_bytes());
-    verify_record(&record, &endorser_public)?;
+    verify_record(&record, &endorser_public, scope)?;
 
     write_new_document(&args.output, &document_bytes(&record)?)?;
     Ok(Endorsed {

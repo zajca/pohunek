@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use package::catalog_state::CatalogState;
 use package::{
-    verify_catalog, verify_index, Authorization, IndexEntryRefusal, IndexVerifierState, KeyId,
-    PackageDigest, RootKey, TrustAnchor, TrustAnchorError, VerifiedCatalog, VerifiedIndex,
+    verify_catalog, verify_index, Authorization, IndexEntryRefusal, IndexScope, IndexVerifierState,
+    KeyId, PackageDigest, RootKey, TrustAnchor, TrustAnchorError, VerifiedCatalog, VerifiedIndex,
 };
 use protocol::{PackageErrorKind, PackageIdentity, RuntimeId};
 use semver::Version;
@@ -118,9 +118,14 @@ pub(super) fn verify_catalog_document(
     })
 }
 
-/// Verifies a plugin index document against the channel's `endorser`, the
-/// persisted marks and the key ids revoked by the anchor, by catalogs
-/// recorded earlier and by indexes recorded earlier.
+/// Verifies a plugin index document against the channel's `endorser`, the tier
+/// the document belongs to (`scope`), the persisted marks and the key ids
+/// revoked by the anchor, by catalogs recorded earlier and by indexes recorded
+/// earlier.
+///
+/// `scope` is the tier of the document being verified. This host reads the
+/// official tier only, so every caller names [`IndexScope::Official`]; a
+/// document of the verified tier is refused rather than authorized.
 ///
 /// # Errors
 ///
@@ -130,13 +135,14 @@ pub(super) fn verify_catalog_document(
 pub(super) fn verify_index_document(
     bytes: &[u8],
     endorser: &RootKey,
+    scope: IndexScope,
     anchor: &HostTrustAnchor,
     catalog_state: &CatalogState,
     state: &IndexVerifierState,
     now: u64,
 ) -> Result<VerifiedIndex, PackageErrorKind> {
     let base_revoked = verification_base_revoked(anchor, catalog_state);
-    verify_index(bytes, endorser, &base_revoked, state, now).map_err(|error| {
+    verify_index(bytes, endorser, scope, &base_revoked, state, now).map_err(|error| {
         warn!(%error, "a plugin index was refused");
         match error {
             package::IndexError::StaleSequence { .. }
@@ -321,7 +327,7 @@ pub(super) fn host_platform() -> Result<String, PackageErrorKind> {
 }
 
 /// Maps an `IndexError` to the `plugin.index.apply` error kind.
-pub(crate) fn index_apply_kind(error: package::IndexError) -> PackageErrorKind {
+pub(crate) fn index_apply_kind(error: &package::IndexError) -> PackageErrorKind {
     use package::IndexError as E;
     match error {
         E::Expired => PackageErrorKind::IndexExpired,
@@ -351,13 +357,15 @@ pub(crate) fn verification_base_revoked(
 pub(super) fn verify_index_for_apply(
     bytes: &[u8],
     endorser: &RootKey,
+    scope: IndexScope,
     anchor: &HostTrustAnchor,
     catalog_state: &CatalogState,
     state: &IndexVerifierState,
     now: u64,
 ) -> Result<VerifiedIndex, PackageErrorKind> {
     let base_revoked = verification_base_revoked(anchor, catalog_state);
-    verify_index(bytes, endorser, &base_revoked, state, now).map_err(index_apply_kind)
+    verify_index(bytes, endorser, scope, &base_revoked, state, now)
+        .map_err(|error| index_apply_kind(&error))
 }
 
 #[cfg(test)]

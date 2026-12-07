@@ -2,7 +2,7 @@
 type: Runbook
 id: runbook/plugin-index-keys
 title: Plugin index key ceremony and compromise procedure
-description: Owner procedure to create, endorse, install and rotate the online key that signs the official plugin index, and to revoke it after a leak or loss, using the xtask ceremony commands that read every secret from a file.
+description: Owner procedure to create, endorse, install and rotate the online keys that sign the official and the verified plugin index tiers, and to revoke them after a leak or loss, using the xtask ceremony commands that read every secret from a file.
 source_kind: manual
 intents: [update, help]
 since: 0.40.0
@@ -10,13 +10,53 @@ since: 0.40.0
 
 # Plugin Index Key Ceremony
 
-The official plugin index is signed by an online index key `K`. Hosts trust `K`
-only through a record that the offline primary root `P` signed (scope
-`official`, at most 366 days), and they refuse `K` once a revocation list signed
-by `P` names it. This runbook is for the owner. Agents and CI never run a real
+The plugin index has two tiers, `official` and `verified`. An index key of one
+tier signs only documents of that tier, and a host reads the official tier.
+Each tier has its own online index key `K` and its own document family; both
+keys are trusted only through a record that the offline primary root `P` signed
+(at most 366 days), and both are refused once a revocation list signed by `P`
+names them. This runbook is for the owner. Agents and CI never run a real
 ceremony: the commands below touch `P`, which stays offline, and create the
-secret that is installed into the signing environment. The trust model is in
-[Plugin index](../concepts/runtime-catalog.md#plugin-index).
+secrets that are installed into the signing environments. The trust model and
+the scope separation are in [Plugin index](../concepts/runtime-catalog.md#plugin-index).
+
+| Tier | Key record | Documents | Signing environment and secret |
+|---|---|---|---|
+| `official` | `keys/official.record.json` | `official-index-v1.json`, `official-index-v2.json` | `index-sign-official`, `INDEX_SIGNING_KEY_OFFICIAL` |
+| `verified` | `keys/verified.record.json` | `verified-index-v1.json`, `verified-index-v2.json` | `index-sign-verified`, `INDEX_SIGNING_KEY_VERIFIED` |
+
+A key record carries its tier in its `scope` field, inside the endorsement
+signature, and an index body carries it in its `scope` field, inside the index
+signature: neither can be relabelled without breaking the signature that covers
+it. The verifier takes the tier it expects as an input and requires both
+fields to carry it, so an official key never satisfies a verified document and
+a verified key never signs an official one: both key directions are
+`check_key_record` with the other tier expected, and the body is `check_body`,
+in `crates/package/src/plugin_index.rs`. The install path of a host names the
+official tier only.
+
+One key signs one tier. `index endorse` refuses a key id the other tier already
+endorses, which the verifier cannot see (an official document carries only
+official records). It needs nothing from the caller: the other tier's record is
+read from the directory `--output` writes into, because the two records are
+published side by side as `keys/official.record.json` and
+`keys/verified.record.json`. An official record therefore always reads
+`keys/verified.record.json`, a verified record always reads
+`keys/official.record.json`, and a key id either one endorses is refused by
+name. `--other-tier-record` only adds a record published somewhere else; it
+never replaces the one beside the output, so omitting it is not a way past the
+check.
+
+The file name is part of that rule, not only the directory: `index endorse`
+refuses an `--output` that is not named `<tier>.record.json`, so a record never
+carries the other tier's name. The command cannot tell the index repository
+from any other directory, though. A record written as, say,
+`$d/keys/official.record.json`, outside the index repository, leaves the check
+reading `$d/keys/verified.record.json`, which does not exist, and an absent
+record passes: **writing a record outside the index repository skips the
+cross-tier check.** That is why every record in this runbook is written into
+`$index/keys/`, the one directory where the file beside it can be the other
+tier's published record.
 
 All four commands are `cargo xtask` commands run from a checkout at the release
 tag that shipped them:
@@ -24,9 +64,15 @@ tag that shipped them:
 | Command | Writes | Secret it reads |
 |---|---|---|
 | `catalog keygen --output <key-file>` | a new 0600 key file | none (OS randomness) |
-| `index endorse --endorser-key-file <P> --key-file <K> --scope official --not-before <s> --not-after <s> --output <record.json>` | the signed key record of `K` | the seeds of `P` and `K` |
+| `index endorse --endorser-key-file <P> --key-file <K> --scope official-or-verified [--other-tier-record <other-record.json>] --not-before <s> --not-after <s> --output keys/<tier>.record.json` | the signed key record of `K` | the seeds of `P` and `K` |
 | `index revoke --endorser-key-file <P> --sequence <n> [--key-id <id>]... [--previous <revocations.json>] --output <revocations.json>` | the signed revocation list | the seed of `P` |
 | `index channel --anchor <anchor.json> --endorser-key-id <id> --output <channel.json>` | the channel file that names `P` | none |
+
+`--scope` accepts exactly `official` and `verified`; any other name is refused
+with the name that was given. `--other-tier-record` is an optional second
+record of the other tier, for one that is published outside the output's
+directory: a key id it endorses is refused too. A revocation list is shared by
+both tiers: one list names the keys of both.
 
 Rules every command follows:
 
@@ -37,6 +83,10 @@ Rules every command follows:
 - Every output path must not exist yet. A refused input writes nothing, and a
   finished document is never overwritten; move or delete the old file
   deliberately.
+- `index endorse` writes only `<tier>.record.json`: the file name says which
+  tier the record belongs to, because the other tier's record is derived from
+  it. The other tier's name and any third name are refused, as is an output
+  whose derived sibling would be the output itself.
 - Documents are verified with the daemon's rules before they are written. A
   window shorter than one index lifetime (14 days), longer than 366 days, empty
   or already over is refused.
@@ -48,10 +98,14 @@ Rules every command follows:
 
 ## 1. Create and endorse the index key (O4)
 
-Work on the owner's machine, in a private RAM-backed directory:
+Work on the owner's machine: keep the secrets in a private RAM-backed
+directory, and run the commands from a checkout of this repository at the
+release tag, with every public document written into the checkout of the index
+repository:
 
 ```sh
 umask 077; d=$(mktemp -d /dev/shm/pohunek-index-XXXXXX)
+index=../pohunek-plugin-index
 cargo xtask catalog keygen --output "$d/official-index.key"
 ```
 
@@ -67,17 +121,28 @@ now=$(date -u +%s)
 cargo xtask index endorse --endorser-key-file "$d/primary.key" \
   --key-file "$d/official-index.key" --scope official \
   --not-before "$now" --not-after $((now + 31536000)) \
-  --output official.record.json
+  --output "$index/keys/official.record.json"
 cargo xtask index revoke --endorser-key-file "$d/primary.key" --sequence 1 \
-  --output revocations.json
+  --output "$index/revocations/revocations.json"
 shred -u "$d/primary.key"
 ```
 
+Write the record where it is published. The command refuses any `--output` not
+named `official.record.json` here (and `verified.record.json` in section 2b),
+so a record always carries its own tier's name. It reads the other tier's
+record beside `--output` and refuses a key id that record already endorses, so
+`$index/keys/official.record.json` makes it read
+`$index/keys/verified.record.json` with no flag at all. The directory matters
+too, and only this one is right: a record written into another directory leaves
+that check reading a file that does not exist there, which passes, so writing
+outside the index repository skips the cross-tier check (see the introduction).
+A fresh repository has no verified record
+yet, which is why this first endorsement finds an absent sibling and passes.
 `endorse` prints the record's `key_id` and `endorsed_by`; the second must be the
 primary's key id. `shred -u` destroys the staged copy of the primary seed after
-the last command that reads it; put the offline medium away. Open a pull request to
-the index repository that adds `keys/official.record.json` and
-`revocations/revocations.json` (both are public). Keep `$d` for the next step.
+the last command that reads it; put the offline medium away. Commit
+`keys/official.record.json` and `revocations/revocations.json` (both are public)
+and open a pull request to the index repository. Keep `$d` for the next step.
 
 ## 2. Install the signing secret (O5)
 
@@ -91,31 +156,118 @@ gh secret set INDEX_SIGNING_KEY_OFFICIAL --env index-sign-official \
 shred -u "$d/official-index.key"; rmdir "$d"
 ```
 
-The seed never reaches a terminal, an issue, a chat or an agent session. A lost
-key is replaced (sections 1 and 3), never restored.
+The signing secret never reaches a terminal, an issue, a chat or an agent
+session. A lost key is replaced (sections 1 and 3), never restored.
+
+## 2b. The verified tier (O5)
+
+The verified tier is a second key hierarchy of the same index repository. Its
+key signs the `verified-index-v*` documents and can never sign an official one:
+its record carries `scope: "verified"` under the endorsement signature, and the
+verifier of the official tier refuses it. Create and endorse it exactly like
+the official key, with `--scope verified`:
+
+```sh
+umask 077; d=$(mktemp -d /dev/shm/pohunek-verified-XXXXXX)
+index=../pohunek-plugin-index
+cargo xtask catalog keygen --output "$d/verified-index.key"
+cp <offline-medium>/<primary-seed> "$d/primary.key"
+now=$(date -u +%s)
+cargo xtask index endorse --endorser-key-file "$d/primary.key" \
+  --key-file "$d/verified-index.key" --scope verified \
+  --not-before "$now" --not-after $((now + 31536000)) \
+  --output "$index/keys/verified.record.json"
+shred -u "$d/primary.key"
+```
+
+No flag is needed to prove the verified key is not the official one:
+`$index/keys/verified.record.json` names its directory, so the command reads
+`$index/keys/official.record.json` beside it and refuses the key id that record
+endorses, by name. `--other-tier-record` is only for a record published outside
+that directory, and it never replaces the one beside the output.
+
+One key id signs one tier, so the same seed can never be endorsed twice: a key
+id that `$index/keys/official.record.json` endorses is refused here, and the
+reverse is refused when the official record is made, both with no flag from the
+caller.
+
+Commit `keys/verified.record.json` in the same pull request as the official
+record or one of its own. Install its secret into the `index-sign-verified`
+environment (branch `main` only, administrator bypass off) and destroy the file:
+
+```sh
+gh secret set INDEX_SIGNING_KEY_VERIFIED --env index-sign-verified \
+  --repo pohunekd/pohunek-plugin-index < "$d/verified-index.key"
+shred -u "$d/verified-index.key"; rmdir "$d"
+```
+
+No release of this repository needs a new anchor or channel for the verified
+tier: the anchor and the channel name the primary root, which endorses both
+tiers' keys, and the tier lives in the documents.
 
 ## 3. Rotate or revoke after a leak or loss
 
 Revoke `K`, introduce its replacement `K'` and swap the secret in one step, so
-there is no window in which the published index is signed by a revoked key:
+there is no window in which the published index is signed by a revoked key.
+Run the commands of section 1, from the checkout of this repository at the
+release tag, with `index=../pohunek-plugin-index` naming the index repository
+checkout. The record of `K'` replaces the record of `K` in place, so the old
+record is deleted first: every output path must not exist yet, and a record of
+a tier is always published under the tier's own name, never under a temporary
+one.
 
-1. Create `K'` and its record as in section 1 (the private `$d`,
-   `catalog keygen`, the staged `$d/primary.key`, then `index endorse` with a
-   fresh window). Skip section 1's `index revoke` and `shred -u`: the primary
-   seed stays staged until step 2 has run.
+1. Delete the record of `K` from the index repository checkout and create `K'`
+   with its record, the commands of section 1 in the same order, writing the
+   new record to the path the old one had:
+
+   ```sh
+   umask 077; d=$(mktemp -d /dev/shm/pohunek-index-XXXXXX)
+   index=../pohunek-plugin-index
+   ( cd "$index" && rm keys/official.record.json )
+   cargo xtask catalog keygen --output "$d/official-index.key"
+   cp <offline-medium>/<primary-seed> "$d/primary.key"
+   now=$(date -u +%s)
+   cargo xtask index endorse --endorser-key-file "$d/primary.key" \
+     --key-file "$d/official-index.key" --scope official \
+     --not-before "$now" --not-after $((now + 31536000)) \
+     --output "$index/keys/official.record.json"
+   ```
+
+   The deletion is a working-tree change, not a change of its own in the
+   repository: step 3 commits the record of `K'` at the path the record of `K`
+   had, so the pull request replaces the record and the path keeps its name. It
+   is a plain `rm`, not `git rm`: `git rm` also removes the `keys/` directory
+   once it is empty, and the endorsement would then fail because the directory
+   it writes into is gone. A refused endorsement leaves the record deleted and
+   none in its place; `git -C "$index" checkout -- keys/official.record.json`
+   restores the record of `K` before the retry, so a failed rotation leaves the
+   repository as it was. The one-key-one-tier rule applies to `K'` exactly as
+   in section 1: the command reads the record beside its output,
+   `"$index/keys/verified.record.json"`, and refuses `K'` by name if the
+   verified tier already endorses it, so a replacement is always a new key from
+   `catalog keygen`, never a key of the other tier and never a copy of the
+   leaked one. The verified tier rotates the same way, with
+   `rm keys/verified.record.json` and `--scope verified` writing
+   `"$index/keys/verified.record.json"`, which reads
+   `"$index/keys/official.record.json"` beside it. Skip section 1's
+   `index revoke` and `shred -u`: the primary seed stays staged until step 2
+   has run.
 2. Write the next revocation list with the primary, keeping every id of the
    previous list, then destroy the staged primary seed:
 
    ```sh
    cargo xtask index revoke --endorser-key-file "$d/primary.key" \
-     --previous revocations/revocations.json --sequence <n+1> \
+     --previous "$index/revocations/revocations.json" --sequence <n+1> \
      --key-id <K> [--key-id <earlier-revoked-id>]... \
-     --output revocations.next.json
+     --output "$index/revocations/revocations.next.json"
    shred -u "$d/primary.key"
    ```
 
-3. In one pull request to the index repository, add the record of `K'` and
-   replace `revocations/revocations.json` with the new list.
+3. In one pull request to the index repository, commit the record of `K'` at
+   `keys/official.record.json`, replacing the record of `K` deleted in step 1,
+   and replace `revocations/revocations.json` with the new list written in
+   step 2. The pull request carries the new record in place of the old one; the
+   path keeps its name, so nothing is renamed.
 4. Replace `INDEX_SIGNING_KEY_OFFICIAL` with the seed of `K'` (section 2) and
    dispatch the sign workflow.
 
@@ -145,12 +297,35 @@ the workspace, so code built from the workspace never holds it.
 
 | Command | Writes | Checks |
 |---|---|---|
-| `index build --entries <dir> --revocations <file> --key-record <file>... --sequence <s> --expires-at <s> --output <unsigned.json>` | the unsigned index | entry layout and `[source]`, then the daemon's body rules |
+| `index build --entries <dir> --revocations <file> --key-record <file>... --sequence <s> --expires-at <s> [--scope official-or-verified] --output <unsigned.json>` | the unsigned index | entry layout and `[source]`, then the daemon's body rules of that tier; every `--key-record` must carry the same scope |
 | `index message --unsigned <unsigned.json> --output <message.bin>` | the bytes a signature covers | the key-free parse of the daemon |
-| `index attach --unsigned <unsigned.json> --key-id <K> --signature <sig.hex> --anchor <anchor.json> --channel <channel.json> --output <signed.json>` | the signed index | `verify_index` with the signer `K` |
-| `index verify --index <signed.json> --anchor <anchor.json> --channel <channel.json> [--index-high-water <n>] [--revocation-high-water <n>]` | nothing | `verify_index` at the current time |
-| `index verify --record <record.json> --revocations <revocations.json> [--previous-revocations <file>] --anchor <anchor.json> --channel <channel.json>` | nothing | the record, the list signature and, with `--previous-revocations`, a higher sequence and a superset |
+| `index attach --unsigned <unsigned.json> --key-id <K> --signature <sig.hex> [--scope official-or-verified] --anchor <anchor.json> --channel <channel.json> --output <signed.json>` | the signed index | `verify_index` as that tier, with the signer `K` |
+| `index verify --index <signed.json> [--scope official-or-verified] --anchor <anchor.json> --channel <channel.json> [--index-high-water <n>] [--revocation-high-water <n>]` | nothing | `verify_index` as that tier at the current time |
+| `index verify --record <record.json> --revocations <revocations.json> [--scope official-or-verified] [--previous-revocations <file>] --anchor <anchor.json> --channel <channel.json>` | nothing | the record as that tier, the list signature and, with `--previous-revocations`, a higher sequence and a superset |
 | `index throwaway --entries <dir> --output <dir> [--schema-version 2]` | an anchor, a channel and an index of a random root | the index under its own anchor |
+
+`--scope` defaults to `official`, which is what a host reads, so the official
+commands of this runbook stay unchanged. The verified tier is built, signed and
+verified with `--scope verified`:
+
+```sh
+cargo xtask index build --entries . --revocations revocations/revocations.json \
+  --key-record keys/verified.record.json --scope verified \
+  --sequence "$(date -u +%s)" --expires-at <s> --output unsigned.verified.json
+cargo xtask index message --unsigned unsigned.verified.json --output message.bin
+# sign message.bin with the verified key outside the workspace, then:
+cargo xtask index attach --unsigned unsigned.verified.json --key-id <K> \
+  --signature signature.hex --scope verified --anchor packaging/runtime-catalog-anchor.json \
+  --channel packaging/plugin-index-channel.json --output verified-index-v1.json
+cargo xtask index verify --index verified-index-v1.json --scope verified \
+  --anchor packaging/runtime-catalog-anchor.json \
+  --channel packaging/plugin-index-channel.json
+```
+
+Dropping `--scope verified` from that last command is the check that the tiers
+are separate: the same bytes are then refused because the scope the document
+carries (`verified`) is not the scope the caller verifies for (`official`), and
+the refusal names both.
 
 The signer signs `message.bin` as a plain Ed25519 message and writes the
 signature as 128 lowercase hex characters (one optional newline). A signature
@@ -161,7 +336,8 @@ reaches the index; `index build --print-source` is how admission reads it.
 
 `index throwaway` is for proofs only: its root and key exist for the run, its
 output lies outside the checkout, and the committed anchor and channel do not
-name its root, so `index verify` against them fails. The default schema 1
+name its root, so `index verify` against them fails. It always writes an
+official-tier document. The default schema 1
 lists runtime entries only and names the document `official-index-v1.json`;
 `--schema-version 2` also lists `context` entries and names the document
 `official-index-v2.json`, which is what a context proof needs.

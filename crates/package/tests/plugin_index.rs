@@ -12,14 +12,15 @@ use std::fmt::Write as _;
 use ed25519_dalek::{Signer as _, SigningKey};
 use package::{
     index_key_record_signing_message, index_signing_message, parse_index_envelope,
-    revocation_signing_message, sign_catalog, verify_catalog, verify_index, BinarySet, Catalog,
-    CatalogError, CatalogSignature, IndexBody, IndexEntry, IndexEntryKind, IndexEntryRefusal,
-    IndexEntryRejection, IndexEnvelope, IndexError, IndexKeyRecord, IndexLimit, IndexVerifierState,
-    KeyId, PackageDigest, Release, RevocationBody, RootKey, Sha256Digest, SignedRevocations,
-    TrustAnchor, CATALOG_SCHEMA_VERSION, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
-    MAX_ENTRY_URL_BYTES, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_INDEX_KEY_RECORDS,
-    MAX_INDEX_KEY_WINDOW_SECONDS, MAX_INDEX_LIFETIME_SECONDS, MAX_INDEX_SEQUENCE_SKEW_SECONDS,
-    MAX_INDEX_SIGNATURES, MAX_REVOKED_KEYS,
+    revocation_signing_message, sign_catalog, verify_catalog, verify_index,
+    verify_key_record_document, BinarySet, Catalog, CatalogError, CatalogSignature, IndexBody,
+    IndexEntry, IndexEntryKind, IndexEntryRefusal, IndexEntryRejection, IndexEnvelope, IndexError,
+    IndexKeyRecord, IndexLimit, IndexScope, IndexVerifierState, KeyId, PackageDigest, Release,
+    RevocationBody, RootKey, Sha256Digest, SignedRevocations, TrustAnchor, CATALOG_SCHEMA_VERSION,
+    INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2, MAX_ENTRY_URL_BYTES, MAX_INDEX_BYTES,
+    MAX_INDEX_ENTRIES, MAX_INDEX_KEY_RECORDS, MAX_INDEX_KEY_WINDOW_SECONDS,
+    MAX_INDEX_LIFETIME_SECONDS, MAX_INDEX_SEQUENCE_SKEW_SECONDS, MAX_INDEX_SIGNATURES,
+    MAX_REVOKED_KEYS, OFFICIAL_SCOPE, VERIFIED_SCOPE,
 };
 use protocol::{PackageId, PackageVersion, RuntimeId};
 use serde_json::Value;
@@ -198,6 +199,13 @@ impl Fixture {
         })
     }
 
+    /// The same trust as the verified tier: the body and the key record carry
+    /// `verified`, and the body is re-signed by K over that scope.
+    fn verified(mut self) -> Self {
+        self.records = vec![record(&self.r, &self.k, VERIFIED_SCOPE, KEY_START, KEY_END)];
+        self.with_body(|body| VERIFIED_SCOPE.clone_into(&mut body.scope))
+    }
+
     fn envelope(&self) -> IndexEnvelope {
         IndexEnvelope {
             schema_version: self.envelope_schema,
@@ -232,7 +240,31 @@ fn verify_with(
     base_revoked: &BTreeSet<KeyId>,
     state: &IndexVerifierState,
 ) -> Result<package::VerifiedIndex, IndexError> {
-    verify_index(bytes, endorser, base_revoked, state, NOW)
+    verify_index(
+        bytes,
+        endorser,
+        IndexScope::Official,
+        base_revoked,
+        state,
+        NOW,
+    )
+}
+
+/// Verifies the fixture as the tier `scope` names, with no persisted marks.
+fn verify_as(fixture: &Fixture, scope: IndexScope) -> Result<package::VerifiedIndex, IndexError> {
+    verify_index(
+        &fixture.bytes(),
+        &fixture.endorser(),
+        scope,
+        &BTreeSet::new(),
+        &IndexVerifierState::default(),
+        NOW,
+    )
+}
+
+/// The refusal of the fixture verified as the tier `scope` names.
+fn refused_as(fixture: &Fixture, scope: IndexScope) -> IndexError {
+    verify_as(fixture, scope).expect_err("must be rejected")
 }
 
 fn verify_fixture(fixture: &Fixture) -> Result<package::VerifiedIndex, IndexError> {
@@ -326,10 +358,175 @@ fn key_endorsed_by_another_record_is_an_unknown_endorser() {
 #[test]
 fn key_record_with_another_scope_is_a_scope_mismatch() {
     let fixture = Fixture::new();
-    let verified_scope = record(&fixture.r, &fixture.k, "verified", KEY_START, KEY_END);
+    let verified_scope = record(&fixture.r, &fixture.k, VERIFIED_SCOPE, KEY_START, KEY_END);
     let fixture = fixture.with_records(vec![verified_scope]);
 
-    assert_eq!(error_of(&fixture), IndexError::ScopeMismatch);
+    assert_eq!(
+        error_of(&fixture),
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: Some(IndexScope::Verified)
+        }
+    );
+}
+
+// --- The two tiers: official and verified -----------------------------------
+
+/// A verified-tier document is a first-class document: it verifies when the
+/// caller names the verified tier, and the same bytes are refused when the
+/// caller names the official tier, which is what the install path does.
+#[test]
+fn verified_tier_document_verifies_for_the_verified_scope_only() {
+    let fixture = Fixture::new().verified();
+
+    let verified = verify_as(&fixture, IndexScope::Verified).expect("the verified tier verifies");
+    assert_eq!(verified.signer(), &key_id(&fixture.k));
+    assert!(verified.lists(&digest(1)));
+
+    assert_eq!(
+        refused_as(&fixture, IndexScope::Official),
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: Some(IndexScope::Verified)
+        }
+    );
+}
+
+/// The first direction of separation: a verified key cannot sign the official
+/// pair, because its record never carries the official scope.
+#[test]
+fn verified_key_record_cannot_satisfy_an_official_document() {
+    let fixture = Fixture::new();
+    let verified = record(&fixture.r, &fixture.k, VERIFIED_SCOPE, KEY_START, KEY_END);
+    let fixture = fixture.with_records(vec![verified]);
+
+    assert_eq!(
+        refused_as(&fixture, IndexScope::Official),
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: Some(IndexScope::Verified)
+        }
+    );
+}
+
+/// Relabelling a verified record as official is not a way around the record
+/// scope: the endorsement signature covers the scope, so the record no longer
+/// verifies.
+#[test]
+fn verified_record_relabelled_official_breaks_its_endorsement() {
+    let fixture = Fixture::new().verified();
+    let mut relabelled = fixture.records[0].clone();
+    relabelled.scope = OFFICIAL_SCOPE.to_owned();
+    // The body becomes official and is re-signed by K, so only the relabelled
+    // endorsement stands between the document and acceptance.
+    let fixture = fixture
+        .with_records(vec![relabelled])
+        .with_body(|changed| OFFICIAL_SCOPE.clone_into(&mut changed.scope));
+
+    assert_eq!(error_of(&fixture), IndexError::BadEndorsement);
+}
+
+/// The other direction of separation: an official key cannot satisfy a
+/// verified document.
+#[test]
+fn official_key_record_cannot_satisfy_a_verified_document() {
+    let fixture = Fixture::new().verified();
+    let official = record(&fixture.r, &fixture.k, OFFICIAL_SCOPE, KEY_START, KEY_END);
+    let fixture = fixture.with_records(vec![official]);
+
+    assert_eq!(
+        refused_as(&fixture, IndexScope::Verified),
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Verified,
+            found: Some(IndexScope::Official)
+        }
+    );
+}
+
+/// A scope that names no tier is refused, and the refusal does not echo the
+/// document's text: the scope is read before a key record's endorsement is
+/// verified, so that string is unauthenticated where the check runs.
+#[test]
+fn unknown_scope_of_a_record_or_a_body_is_refused_without_echoing_it() {
+    let probe = "community";
+    let fixture = Fixture::new();
+    let community = record(&fixture.r, &fixture.k, probe, KEY_START, KEY_END);
+    let record_error = error_of(&fixture.with_records(vec![community]));
+    assert_eq!(
+        record_error,
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: None
+        }
+    );
+    assert!(!record_error.to_string().contains(probe), "{record_error}");
+
+    let fixture = Fixture::new().with_body(|body| probe.clone_into(&mut body.scope));
+    let body_error = error_of(&fixture);
+    assert_eq!(
+        body_error,
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: None
+        }
+    );
+    assert!(!body_error.to_string().contains(probe), "{body_error}");
+}
+
+/// A forged scope never turns into log volume: whatever the document claims,
+/// the refusal is a fixed sentence, so an unauthenticated 4 KiB scope cannot
+/// put 4 KiB into the daemon log.
+#[test]
+fn a_forged_scope_does_not_reach_the_error_text() {
+    let forged = "test-scope-forgery-".repeat(200);
+    let fixture = Fixture::new();
+    let record = record(&fixture.r, &fixture.k, &forged, KEY_START, KEY_END);
+    let error = error_of(&fixture.with_records(vec![record]));
+
+    assert_eq!(
+        error,
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: None
+        }
+    );
+    let text = error.to_string();
+    assert!(!text.contains("test-scope-forgery"), "{text}");
+    assert!(text.len() < 120, "the refusal is {} bytes", text.len());
+}
+
+/// The material entry point (`index verify --record`) applies the same scope
+/// rule to one record alone.
+#[test]
+fn key_record_document_verifies_for_its_own_tier_only() {
+    let fixture = Fixture::new();
+    let verified_document = serde_json::to_vec(&record(
+        &fixture.r,
+        &fixture.k,
+        VERIFIED_SCOPE,
+        KEY_START,
+        KEY_END,
+    ))
+    .expect("record JSON");
+
+    verify_key_record_document(
+        &verified_document,
+        &fixture.endorser(),
+        IndexScope::Verified,
+    )
+    .expect("the verified record verifies as the verified tier");
+    assert_eq!(
+        verify_key_record_document(
+            &verified_document,
+            &fixture.endorser(),
+            IndexScope::Official
+        )
+        .expect_err("the official tier refuses it"),
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: Some(IndexScope::Verified)
+        }
+    );
 }
 
 #[test]
@@ -742,10 +939,18 @@ fn endorser_outside_its_window_is_rejected() {
 // --- Body: scope, sequence, lifetime ----------------------------------------
 
 #[test]
-fn index_body_with_another_scope_is_a_scope_mismatch() {
-    let fixture = Fixture::new().with_body(|body| body.scope = "verified".to_owned());
+fn index_body_of_another_tier_is_a_scope_mismatch() {
+    // The key records stay official, so the body's scope is the check that
+    // refuses the document.
+    let fixture = Fixture::new().with_body(|body| body.scope = VERIFIED_SCOPE.to_owned());
 
-    assert_eq!(error_of(&fixture), IndexError::ScopeMismatch);
+    assert_eq!(
+        error_of(&fixture),
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: Some(IndexScope::Verified)
+        }
+    );
 }
 
 #[test]

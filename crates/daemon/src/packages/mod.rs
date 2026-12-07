@@ -51,7 +51,7 @@ use package::registry::{
 use package::revoked_digests::RevokedDigests;
 use package::{
     archive_digest, authorize_local_package_id, parse_index_envelope, read_archive,
-    read_archive_with_digest, IndexVerifierState, Limits, LocalTrust, LocalTrustError,
+    read_archive_with_digest, IndexScope, IndexVerifierState, Limits, LocalTrust, LocalTrustError,
     PackageDigest, RootKey, VerifiedCatalog, VerifiedIndex, MAX_CATALOG_BYTES, MAX_INDEX_BYTES,
 };
 use protocol::{
@@ -1364,10 +1364,12 @@ struct IndexTrustInputs<'a> {
     index_state: &'a IndexVerifierState,
 }
 
-/// Prepares an archive that the signed plugin index at `index_path`
-/// authorizes as official.
+/// Prepares an archive that the signed official plugin index at `index_path`
+/// authorizes.
 ///
-/// The verified index must list the raw archive digest before the archive is
+/// The document is verified as the official tier (`IndexScope::Official`), so a
+/// verified-tier document never authorizes a package here. The verified index
+/// must list the raw archive digest before the archive is
 /// decoded; the identity the decoded descriptor declares must then match the
 /// listed entry, and the descriptor must be of the entry's kind: a runtime
 /// package for a `runtime` entry, a context package (no runtime, no commands)
@@ -1387,6 +1389,7 @@ fn prepare_indexed(
     let verified = trust::verify_index_document(
         &document,
         inputs.endorser,
+        IndexScope::Official,
         inputs.anchor,
         inputs.catalog_state,
         inputs.index_state,
@@ -1885,6 +1888,7 @@ impl PackageService {
                         if let Ok(document) = trust::verify_index_for_apply(
                             &stored.bytes,
                             endorser,
+                            IndexScope::Official,
                             anchor,
                             &catalog_state,
                             &package::IndexVerifierState::default(),
@@ -1907,6 +1911,7 @@ impl PackageService {
             let verified = trust::verify_index_for_apply(
                 &bytes,
                 endorser,
+                IndexScope::Official,
                 anchor,
                 &catalog_state,
                 &index_state,

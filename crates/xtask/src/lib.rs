@@ -829,11 +829,18 @@ enum CheckStageArg {
 
 #[derive(Debug, Subcommand)]
 enum IndexAction {
-    /// Endorse an index key: write its signed `official` key record.
+    /// Endorse an index key: write its signed key record.
     ///
-    /// The window must span at least one index lifetime (14 days), at most
-    /// 366 days, and end in the future. The record is verified against the
-    /// endorser's public key before it is written.
+    /// The record carries the scope `--scope` names: `official` for the key that
+    /// signs the documents hosts install from, `verified` for the key of the
+    /// verified tier. A key record can never change tier afterwards, and a key
+    /// of one tier cannot sign a document of the other. One key signs one tier:
+    /// a key id the other tier already endorses is refused by reading that
+    /// tier's record beside `--output` (`official.record.json` /
+    /// `verified.record.json`), and `--other-tier-record` adds a record
+    /// published somewhere else. The window must span at least one index
+    /// lifetime (14 days), at most 366 days, and end in the future. The record
+    /// is verified against the endorser's public key before it is written.
     Endorse {
         /// Key file of the endorsing root (owner-private, 64 hex characters).
         #[arg(long, value_name = "FILE")]
@@ -841,9 +848,16 @@ enum IndexAction {
         /// Key file of the index key to endorse (owner-private).
         #[arg(long, value_name = "FILE")]
         key_file: PathBuf,
-        /// Scope of the record; only `official` exists.
+        /// Scope of the record: `official` or `verified`.
         #[arg(long, value_name = "SCOPE")]
         scope: String,
+        /// Key record of the other tier, for a record published outside the
+        /// output's directory, to refuse a key id endorsed twice.
+        ///
+        /// The other tier's record beside `--output` is always read; this flag
+        /// adds one more and never replaces it.
+        #[arg(long, value_name = "FILE")]
+        other_tier_record: Option<PathBuf>,
         /// First Unix second the index key may sign.
         #[arg(long, value_name = "UNIX_SECONDS")]
         not_before: u64,
@@ -899,6 +913,10 @@ enum IndexAction {
         /// from 0.42.
         #[arg(long, value_name = "VERSION", default_value_t = 1)]
         schema_version: u64,
+        /// Scope of the document: `official` (what a host installs from) or
+        /// `verified` (the second tier). Every `--key-record` must carry it.
+        #[arg(long, value_name = "SCOPE", default_value = "official")]
+        scope: String,
         /// Signed revocation list to embed.
         #[arg(long, value_name = "FILE", required_unless_present = "print_source")]
         revocations: Option<PathBuf>,
@@ -981,6 +999,10 @@ enum IndexAction {
         /// File with the signature in hex.
         #[arg(long, value_name = "FILE")]
         signature: PathBuf,
+        /// Scope of the document: `official` or `verified`; the body and every
+        /// key record must carry it.
+        #[arg(long, value_name = "SCOPE", default_value = "official")]
+        scope: String,
         /// Trust anchor file.
         #[arg(long, value_name = "FILE")]
         anchor: PathBuf,
@@ -1015,6 +1037,9 @@ enum IndexAction {
         /// Previous signed revocation list file.
         #[arg(long, value_name = "FILE", requires = "revocations")]
         previous_revocations: Option<PathBuf>,
+        /// Scope the verified material belongs to: `official` or `verified`.
+        #[arg(long, value_name = "SCOPE", default_value = "official")]
+        scope: String,
         /// Trust anchor file.
         #[arg(long, value_name = "FILE")]
         anchor: PathBuf,
@@ -1380,6 +1405,7 @@ fn run_index_build(action: IndexAction) -> Result<(), XtaskError> {
         entries,
         print_source,
         schema_version,
+        scope,
         revocations,
         key_record,
         sequence,
@@ -1410,6 +1436,7 @@ fn run_index_build(action: IndexAction) -> Result<(), XtaskError> {
                 expires_at,
                 output,
                 schema_version,
+                scope: plugin_index::parse_scope(&scope)?,
             },
             catalog::unix_now()?,
         )?;
@@ -1460,6 +1487,7 @@ fn run_index_tooling(action: IndexAction) -> Result<(), XtaskError> {
             unsigned,
             key_id,
             signature,
+            scope,
             anchor,
             channel,
             output,
@@ -1469,6 +1497,7 @@ fn run_index_tooling(action: IndexAction) -> Result<(), XtaskError> {
                     unsigned,
                     key_id,
                     signature,
+                    scope: plugin_index::parse_scope(&scope)?,
                     anchor,
                     channel,
                     output,
@@ -1477,51 +1506,7 @@ fn run_index_tooling(action: IndexAction) -> Result<(), XtaskError> {
             )?;
             println!("index attach ok");
         }
-        IndexAction::Verify {
-            index,
-            record,
-            revocations,
-            previous_revocations,
-            anchor,
-            channel,
-            index_high_water,
-            revocation_high_water,
-        } => match (index, record, revocations) {
-            (Some(index), None, None) => {
-                let verified = plugin_index::verify_whole(
-                    &plugin_index::VerifyIndexArgs {
-                        index,
-                        anchor,
-                        channel,
-                        index_high_water,
-                        revocation_high_water,
-                    },
-                    catalog::unix_now()?,
-                )?;
-                println!(
-                    "index verify ok: sequence={} expires_at={} signer={} entries={}",
-                    verified.sequence, verified.expires_at, verified.signer, verified.entries
-                );
-            }
-            (None, Some(record), Some(revocations)) => {
-                let verified = plugin_index::verify_material(&plugin_index::VerifyMaterialArgs {
-                    record,
-                    revocations,
-                    previous_revocations,
-                    anchor,
-                    channel,
-                })?;
-                println!(
-                    "material verify ok: key_id={} revocation_sequence={}",
-                    verified.key_id, verified.revocation_sequence
-                );
-            }
-            _ => {
-                return Err(XtaskError::Usage(
-                    "index verify takes --index, or --record with --revocations".into(),
-                ));
-            }
-        },
+        IndexAction::Verify { .. } => run_index_verify(action)?,
         check @ IndexAction::CheckEntry { .. } => run_index_check_entry(check)?,
         IndexAction::Throwaway {
             entries,
@@ -1540,6 +1525,63 @@ fn run_index_tooling(action: IndexAction) -> Result<(), XtaskError> {
         }
         IndexAction::Endorse { .. } | IndexAction::Revoke { .. } | IndexAction::Channel { .. } => {
             unreachable!("run_index sends only the tooling commands here")
+        }
+    }
+    Ok(())
+}
+
+/// `index verify`: the whole index or one key record with its revocation list.
+fn run_index_verify(action: IndexAction) -> Result<(), XtaskError> {
+    let IndexAction::Verify {
+        index,
+        record,
+        revocations,
+        previous_revocations,
+        scope,
+        anchor,
+        channel,
+        index_high_water,
+        revocation_high_water,
+    } = action
+    else {
+        return Ok(());
+    };
+    match (index, record, revocations) {
+        (Some(index), None, None) => {
+            let verified = plugin_index::verify_whole(
+                &plugin_index::VerifyIndexArgs {
+                    index,
+                    scope: plugin_index::parse_scope(&scope)?,
+                    anchor,
+                    channel,
+                    index_high_water,
+                    revocation_high_water,
+                },
+                catalog::unix_now()?,
+            )?;
+            println!(
+                "index verify ok: sequence={} expires_at={} signer={} entries={}",
+                verified.sequence, verified.expires_at, verified.signer, verified.entries
+            );
+        }
+        (None, Some(record), Some(revocations)) => {
+            let verified = plugin_index::verify_material(&plugin_index::VerifyMaterialArgs {
+                record,
+                scope: plugin_index::parse_scope(&scope)?,
+                revocations,
+                previous_revocations,
+                anchor,
+                channel,
+            })?;
+            println!(
+                "material verify ok: key_id={} revocation_sequence={}",
+                verified.key_id, verified.revocation_sequence
+            );
+        }
+        _ => {
+            return Err(XtaskError::Usage(
+                "index verify takes --index, or --record with --revocations".into(),
+            ));
         }
     }
     Ok(())
@@ -1586,6 +1628,7 @@ fn run_index(action: IndexAction) -> Result<(), XtaskError> {
             endorser_key_file,
             key_file,
             scope,
+            other_tier_record,
             not_before,
             not_after,
             output,
@@ -1595,6 +1638,7 @@ fn run_index(action: IndexAction) -> Result<(), XtaskError> {
                     endorser_key_file,
                     key_file,
                     scope,
+                    other_tier_record,
                     not_before,
                     not_after,
                     output,

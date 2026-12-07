@@ -19,8 +19,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use package::{
     index_document_signing_message, index_key_record_signing_message, revocation_signing_message,
     verify_index, AnchorFile, CatalogSignature, IndexBody, IndexChannel, IndexEntry, IndexEnvelope,
-    IndexKeyRecord, IndexVerifierState, KeyId, RevocationBody, RootKey, SignedRevocations,
-    INDEX_CHANNEL_FILE_NAME, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
+    IndexKeyRecord, IndexScope, IndexVerifierState, KeyId, RevocationBody, RootKey,
+    SignedRevocations, INDEX_CHANNEL_FILE_NAME, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
     OFFICIAL_INDEX_FILE_NAME, OFFICIAL_INDEX_FILE_NAME_V2, OFFICIAL_SCOPE,
     SUPPORTED_INDEX_SCHEMA_VERSIONS,
 };
@@ -189,6 +189,7 @@ fn assemble(args: &ThrowawayArgs, now: u64) -> Result<Documents, Error> {
     let verified = verify_index(
         &index,
         &root,
+        IndexScope::Official,
         &BTreeSet::new(),
         &IndexVerifierState::default(),
         now,

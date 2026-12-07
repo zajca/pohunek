@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use package::{
     index_document_signing_message, parse_anchor, parse_index_channel, parse_index_envelope,
     verify_index, verify_key_record_document, verify_revocation_document, CatalogSignature,
-    IndexVerifierState, KeyId, RootKey, MAX_ANCHOR_BYTES, MAX_INDEX_BYTES, MAX_INDEX_CHANNEL_BYTES,
+    IndexScope, IndexVerifierState, KeyId, RootKey, MAX_ANCHOR_BYTES, MAX_INDEX_BYTES,
+    MAX_INDEX_CHANNEL_BYTES,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -85,6 +86,9 @@ pub(crate) struct AttachArgs {
     pub(crate) unsigned: PathBuf,
     pub(crate) key_id: String,
     pub(crate) signature: PathBuf,
+    /// Tier the document belongs to: the verifier requires it of the body and
+    /// of every key record.
+    pub(crate) scope: IndexScope,
     pub(crate) anchor: PathBuf,
     pub(crate) channel: PathBuf,
     pub(crate) output: PathBuf,
@@ -112,9 +116,11 @@ fn malformed_signature(path: &Path) -> XtaskError {
 /// Inserts the external signature of `args.key_id` into the unsigned document
 /// and writes the signed document.
 ///
-/// The signed bytes are verified with the daemon's verifier, the endorser
-/// resolved from the channel and the anchor, no persisted marks and the clock
-/// `now`, and only a document whose signer is `args.key_id` is written.
+/// The signed bytes are verified with the daemon's verifier as the tier
+/// `args.scope` names, the endorser resolved from the channel and the anchor, no
+/// persisted marks and the clock `now`, and only a document whose signer is
+/// `args.key_id` is written. A document of the other tier fails the scope check
+/// the verifier applies to the body and to every key record.
 pub(crate) fn attach(args: &AttachArgs, now: u64) -> Result<(), XtaskError> {
     let key_id = parse_key_id(&args.key_id, "--key-id")?;
     let trust = load_trust(&args.anchor, &args.channel)?;
@@ -143,6 +149,7 @@ pub(crate) fn attach(args: &AttachArgs, now: u64) -> Result<(), XtaskError> {
     let verified = verify_index(
         &signed,
         &trust.endorser,
+        args.scope,
         &trust.base_revoked,
         &IndexVerifierState::default(),
         now,
@@ -160,6 +167,8 @@ pub(crate) fn attach(args: &AttachArgs, now: u64) -> Result<(), XtaskError> {
 /// The inputs of `index verify` for a whole index.
 pub(crate) struct VerifyIndexArgs {
     pub(crate) index: PathBuf,
+    /// Tier the document belongs to.
+    pub(crate) scope: IndexScope,
     pub(crate) anchor: PathBuf,
     pub(crate) channel: PathBuf,
     pub(crate) index_high_water: Option<u64>,
@@ -186,6 +195,7 @@ pub(crate) fn verify_whole(args: &VerifyIndexArgs, now: u64) -> Result<IndexVeri
     let verified = verify_index(
         &read_index(&args.index)?,
         &trust.endorser,
+        args.scope,
         &trust.base_revoked,
         &state,
         now,
@@ -202,6 +212,8 @@ pub(crate) fn verify_whole(args: &VerifyIndexArgs, now: u64) -> Result<IndexVeri
 /// The inputs of `index verify` for key material.
 pub(crate) struct VerifyMaterialArgs {
     pub(crate) record: PathBuf,
+    /// Tier the key record belongs to.
+    pub(crate) scope: IndexScope,
     pub(crate) revocations: PathBuf,
     pub(crate) previous_revocations: Option<PathBuf>,
     pub(crate) anchor: PathBuf,
@@ -214,7 +226,8 @@ pub(crate) struct MaterialVerified {
     pub(crate) revocation_sequence: u64,
 }
 
-/// Verifies a key record and a revocation list under the channel's endorser.
+/// Verifies a key record of the tier `args.scope` and a revocation list under
+/// the channel's endorser.
 ///
 /// With `previous_revocations` the new list must also have a strictly greater
 /// sequence and keep every previously revoked id.
@@ -226,6 +239,7 @@ pub(crate) fn verify_material(args: &VerifyMaterialArgs) -> Result<MaterialVerif
             u64::try_from(MAX_INDEX_BYTES).unwrap_or(u64::MAX),
         )?,
         &trust.endorser,
+        args.scope,
     )
     .map_err(XtaskError::Index)?;
     let revocations = verify_revocation_document(
