@@ -521,8 +521,14 @@ jobs:
 
   prove:
     name: Prove every locked plugin
-    needs: [plugin-lock]
-    if: ${{ !cancelled() && needs.plugin-lock.result == 'success' }}
+    # The proof verifies the kit bundle's attestation, and that attestation is
+    # made by `attest` in release mode and by `attest-kit` on the nightly tier -
+    # both after `rows`, and exactly one of them always runs. Without them in
+    # `needs` the proof could start before the attestation exists and fail every
+    # plugin for a reason that is not the plugin's. One of the two is always
+    # skipped, so the condition accepts a success from either.
+    needs: [plugin-lock, attest, attest-kit]
+    if: ${{ !cancelled() && needs.plugin-lock.result == 'success' && (needs.attest.result == 'success' || needs.attest-kit.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     # The proofs run as dispatches of this repository's own workflow, so the
@@ -1024,11 +1030,10 @@ jobs:
               and (if $mode == "rehearsal" then $scenarios == "success" else true end)
           ' >/dev/null || { echo "::error::the evidence jobs of mode $MODE did not all succeed (external archive-scenario result: ${SCENARIOS:-<none>})"; exit 1; }
 
-      # The proof record says what actually happened. A rehearsal whose plugin
-      # side has not landed carries `status: inert` and names every plugin it did
-      # not prove, so no run can inherit the word "proved" from a job that only
-      # skipped the work; a release that reaches here with anything but a proved
-      # record fails instead of publishing.
+      # The proof record says what actually happened: `prove-plugins` writes
+      # `status: proved` with one record per locked plugin, or it fails. A mode
+      # that does not run the protocol writes no record at all, and a release or
+      # a nightly that reaches here without one fails instead of publishing.
       - name: Download the plugin proof evidence
         if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -1061,13 +1066,6 @@ jobs:
           case "$status" in
             proved)
               echo "::notice title=plugin proof::proved $count locked plugin(s)"
-              ;;
-            inert)
-              while IFS= read -r line; do
-                echo "::error title=plugin proof::$line"
-              done <<< "$(jq -r '.unproven[]?' "$file")"
-              echo "::error title=plugin proof::a release never publishes with an unproven locked plugin, and no mode records an inert protocol any more"
-              exit 1
               ;;
             *)
               echo "::error title=plugin proof::unknown proof record status: $status"

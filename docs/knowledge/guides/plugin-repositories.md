@@ -545,6 +545,9 @@ repository, not in the plugin's, and that is a deliberate trade-off:
    `{schema_version: 1, correlation_id, core_version, core_commit, core_run_id,
    repo, tag, package_id, version, package_sha256, index_sequence, platforms}`,
    where `platforms` maps every locked platform to `{"status": "pass"}`.
+   The job waits for the job that attests the kit (`attest` in a release,
+   `attest-kit` on the nightly tier, exactly one of which always runs), because
+   the kit's attestation is one of the two checks the proof performs.
 4. **Wait.** One core job polls every run every 60 s, with a 120-minute budget
    per plugin measured as wall time (the proofs run at the same time); the first
    failure or timeout cancels every run still going, and a cancel that is

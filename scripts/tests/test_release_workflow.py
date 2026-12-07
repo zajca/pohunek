@@ -1074,15 +1074,28 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertEqual(needs["attest"], ["rows"])
         self.assertEqual(needs["attest-kit"], ["rows"])
         # The plugin proof of #1618 runs before the assembly: the lock gate
-        # first, then the staged candidate kit, then the dispatch and wait.
+        # first, then the proof, which verifies the kit bundle's attestation and
+        # so waits for the job that makes it (`attest` in a release,
+        # `attest-kit` on the nightly tier; exactly one of them always runs).
         self.assertEqual(needs["plugin-lock"], [])
-        self.assertEqual(needs["prove"], ["plugin-lock"])
+        self.assertEqual(needs["prove"], ["plugin-lock", "attest", "attest-kit"])
         self.assertEqual(needs["assemble"], ["rows", "attest", "plugin-lock", "prove"])
         self.assertEqual(needs["assemble-rehearsal"], ["rows", "plugin-lock", "prove"])
         self.assertEqual(needs["smoke"], ["plan", "rows", "assemble", "assemble-rehearsal", "libghostty-cross"])
         # The scenarios read no artifact of the build, the bundle or the rows,
         # so they start as soon as the workflow does (issue #1259, D2).
         self.assertEqual(needs["smoke-scenarios"], [])
+
+    def test_the_proof_accepts_the_attestation_job_of_either_mode(self):
+        # One of the two attestation jobs is always skipped, so a plain
+        # `needs` success chain would skip the proof in every mode. The
+        # condition must accept either one, and must still refuse a mode where
+        # both were skipped.
+        condition = self.evidence_jobs["prove"].split("\n", 1)[1]
+        self.assertIn("needs.attest.result == 'success'", condition)
+        self.assertIn("needs.attest-kit.result == 'success'", condition)
+        self.assertIn("needs.plugin-lock.result == 'success'", condition)
+        self.assertIn("!cancelled()", condition)
 
     def test_the_verdict_requires_every_other_job_of_the_mode(self):
         verdict = self.evidence_jobs["verdict"]
