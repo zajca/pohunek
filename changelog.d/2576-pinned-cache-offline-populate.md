@@ -1,4 +1,0 @@
----
-kind: fixed
----
-CI: the `Pinned cache offline proof` workflow no longer goes red on a correct pull request when the repository cache evicts the main-scope entry it read. Each job now puts its entries in place in the same run — it restores every pinned item online exactly like its `ci.yml` site, where a miss installs from the real hosts and saves — then takes the miss-path download hosts offline and requires every offline restore to hit, so a green run never depends on an entry a previous run saved. The `libghostty-spike` pull request trigger now also selects `.github/actions/libghostty-vt-macos/**`, and the offline-rebuild docs describe the online populate step that makes the proof independent of the cache state. ([#2576](https://github.com/zajca/pohunek/issues/2576), [#2578](https://github.com/zajca/pohunek/issues/2578))

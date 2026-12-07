@@ -5,6 +5,1543 @@ Each change records its entry as its own fragment under `log.d/`, named
 `## Unreleased` sections, and `scripts/release` files them under the release
 heading. Entries are newest first.
 
+## 0.46.0
+
+### 2026-12-07, the verified plugin index tier, #2467
+
+- The plugin index has two tiers, `official` and `verified` (`IndexScope`,
+  `OFFICIAL_SCOPE`, `VERIFIED_SCOPE` in `crates/package/src/plugin_index.rs`).
+  `verify_index`, `verify_key_record_document` and `check_index_body` take the
+  tier they expect as an explicit input instead of hard-coding `official`, and
+  require the body's `scope` (`check_body`) and every key record's `scope`
+  (`check_key_record`) to carry it. A verified key therefore cannot sign an
+  official document and an official key cannot satisfy a verified one, and both
+  scope fields sit inside the signature that covers them, so neither can be
+  relabelled. The official documents, the stored `official-v1.json` /
+  `official-v2.json` copies, the anchor and the channel stay byte-identical;
+  the install path names `IndexScope::Official` and still refuses everything it
+  refused before, proved by `the_install_path_reads_the_official_tier_only`:
+  a document and key record of the verified tier are refused as untrusted and
+  record nothing, while the same key and entry install under the official
+  scope. `IndexError::ScopeMismatch` reports the tier the document names, or
+  `None` when its `scope` names no tier, never the document's own text: the
+  scope check runs before a key record's endorsement is verified, so echoing
+  that string would put unauthenticated document text into the daemon log.
+  `IndexVerifierState` (the high-water marks and the revoked ids) is
+  tier-agnostic; if a host ever reads both tiers, it must keep one state per
+  tier, or a verified sequence would gate the official one.
+- `cargo xtask index endorse --scope` accepts `official` and `verified` and
+  refuses any other name with the name it was given; `index build`,
+  `index attach` and `index verify` take a `--scope` that defaults to
+  `official`, and `index build` refuses a `--key-record` of the other tier.
+  `index endorse` refuses a key id the other tier already endorses: one key
+  signs one tier, which nothing in a document can show, because an official
+  document carries only official records. The check is not optional and takes
+  no flag: both records are published side by side in the index repository as
+  `keys/official.record.json` and `keys/verified.record.json`, so the command
+  reads the other tier's record beside its `--output` whatever the caller
+  passes, and `--other-tier-record` only adds a record published elsewhere.
+  The file name of `--output` is part of the rule the derivation relies on:
+  `index endorse` refuses an output that is not named `<tier>.record.json`, or
+  whose derived sibling would be the output itself, so no record can carry the
+  other tier's name. The command cannot tell the index repository from another
+  directory, so a record written outside it leaves the derived sibling absent
+  and skips the cross-tier check; the key ceremony runbook therefore writes
+  every record into `$index/keys/` and says so.
+  This is what lets `pohunekd/pohunek-plugin-index` create and sign
+  `keys/verified.record.json`, `verified-index-v1.json` and
+  `verified-index-v2.json` in the `index-sign-verified` environment; the index
+  repository side is tracked in #2468, which this change unblocks. The key
+  ceremony runbook and the plugin index concept and admission guide state the
+  tier model and which check enforces it.
+
+### 2026-12-06, official plugin snapshot and release proof, #1618
+
+- The release input is the official plugin snapshot:
+  `packaging/official-plugins.lock.json` (schema 1), one entry per official
+  runtime package with `repo`, `repo_id`, `tag`, `package_id`, `runtime_id`,
+  `version`, `sha256`, `platforms` and `index_sequence`. The committed file is
+  the four official plugins the current index publishes (`agy` 0.1.0,
+  `cline` 0.2.0, `muse` 0.2.0, `vibe` 0.1.0) at index sequence 1796558076; a
+  context package serves no runtime and stays out.
+- `cargo xtask plugin sync-lock` takes the snapshot from the published signed
+  index: it verifies the document with the daemon's own verifier against the
+  committed anchor and channel file, reads each entry's `[source]` from the
+  entries tree of the same `index-<sequence>` release (the signed entry carries
+  no source metadata), refuses a repository, tag, digest, URL or platform list
+  that differs from the signed entry, and rewrites the file atomically only
+  when it changed. `cargo xtask plugin lock-check` fails when the index no
+  longer authorizes a locked archive and warns when it admits a newer version.
+- A hotfix leaves a package out or holds one version through the reviewed
+  `packaging/official-plugins.exclusions.json` (schema 1: `action` `exclude` or
+  `pin`, `package_id`, optional `version`, `reason`), never by hand-editing the
+  lock. `sync-lock` refuses an unknown id, a malformed or duplicate entry, an
+  unsorted list or a missing file by name, records the applied exceptions in
+  the lock's `exclusions` array, and resolves a pin only to a version the
+  current index still lists with the digest the previous lock records; a
+  version the index dropped, or one it now lists with another digest, is
+  refused by name. `lock-check` exempts a pin from the drift warning alone,
+  because holding that version is why the pin exists, and keeps its revocation
+  check like every other entry's. A lock with every package excluded proves
+  zero plugins, so a core-only hotfix ships without the proof gate blocking it;
+  an empty lock whose exclusions do not cover every runtime package the index
+  publishes fails `lock-check`, because that file was truncated or emptied by
+  hand rather than reviewed.
+- The nightly CI tier runs `plugin lock-check`, so drift between the lock and
+  the index is reported every day; `scripts/release` runs `sync-lock` in the
+  release commit and checks the lock when the tree was already bumped.
+- `release-evidence.yml` carries the proof protocol: `plugin-lock` (the lock
+  check) and `prove` (`scripts/release-workflow/prove-plugins`: dispatch this
+  repository's own `plugin-proof.yml` once per locked plugin with the run's own
+  token and `actions: write`, poll every run in one loop, cancel and fail on the
+  120-minute budget, verify the evidence against
+  `zajca/pohunek/.github/workflows/plugin-proof.yml` at the dispatched ref and
+  the locked package digest). `assemble` requires a successful proof, and the
+  verdict requires the protocol of each mode.
+- The proof runs from core: `.github/workflows/plugin-proof.yml` is dispatched
+  per locked plugin, takes the kit bundle and the core daemon archive from the
+  calling run's artifacts, reads the entry from the locked index sequence and
+  verifies the plugin's own release provenance with the index's admission
+  predicate (core's reusable `plugin-release.yml` at the entry's
+  `[source].built_with` tag object, qualified by the source tag and commit). The
+  trade-off is named in the guide: the evidence attestation is core's statement
+  and restates what collect already knows, while the asset's origin stays the
+  plugin repository's own statement, verified through that reusable workflow.
+  The [plugin repositories guide](guides/plugin-repositories.md#release-snapshot)
+  states it, the owner setup it needs (the `plugin-release-prove` environment,
+  the `pohunek-release-prover` App, its variable and secret), and that the
+  rehearsal now stages and deletes one prerelease outside `zajca/pohunek`.
+- Step 6 of the issue (signing the locked entries into the release catalog and
+  bundling their archives under `runtime/`) and the offline-install regression
+  of #1011 and #1013 are not in this change: they are downstream of a proof
+  that cannot run before the plugin side ships, and the catalog and the
+  installer have no plugin-package contract yet.
+
+### 2026-12-06, official package namespace rule, #1659
+
+- A runtime package id inside the official `pohunek.` namespace installs only
+  with official authorization: the signed release catalog or the signed
+  official plugin index. Both local trust paths, an explicit owner digest
+  (`--sha256`) and a linked developer directory (`plugin link`), refuse the
+  archive with `package_id_reserved` before anything is written, a dry run
+  included, and the check covers every package shape, a context or commands
+  package that serves no runtime too. The error keeps the fixed message and
+  recovery text of the package error contract.
+- The plugin kit's isolated `smoke` and `prove` roots keep testing an
+  unadmitted `pohunek.*` archive: they install their own throwaway anchor and
+  index channel only beside their private copy of the daemon, and a normal
+  host reads its anchor only from beside the daemon executable, so there is no
+  override to add.
+- The `prove --pre-install` archive is authorized by the same throwaway index
+  as the proved archive instead of an owner digest, because a second version
+  of a `pohunek.*` package can no longer install locally. The commands-only
+  kit fixture uses a third-party package id for the same reason.
+- `docs/public-api.md` names `package_id_reserved`, and the runtime packages
+  guide, the plugin repositories guide, the architecture's "Runtime Packages
+  and Trust" section, the plugin index concept, the recovery runbook and the
+  Pi install pages describe the namespace rule.
+
+### 2026-12-06, Codex startup screens recaptured on 0.164.0, #1960
+
+- The Codex package's startup captures are the pinned release's own again:
+  `compat/codex/screens/startup-dialogs/` (login, API-key entry, folder trust,
+  incompatible settings) and `compat/codex/screens/update-popup/` were recorded
+  from a real Codex 0.164.0, every launch carrying `--no-daemon`. The previous
+  0.160.0 set, startup dialogs and update popup included, moved to
+  `compat/codex/screens/n-1/`.
+- The capture harness now covers those surfaces:
+  `crates/cli/tests/codex_package/captures.rs` writes them under
+  `POHUNEK_CODEX_CAPTURE_DIR` (`capture_the_real_codex_first_run_dialogs`,
+  `..._folder_trust_dialogs`, `..._update_popup`), and
+  `..._run_without_daemon_dialog` records the incompatible-settings dialog with
+  the flag dropped, after measuring that `--no-daemon` never draws it.
+- The manifest accepts both recorded releases' wording: the login third choice,
+  the dropped API-key storage hint, the folder dialog's `2. Quit` and the
+  settings dialog's `(recommended)` suffix. The
+  `startup_incompatible_settings_prompt` rule stays for a Codex launched without
+  the flag, which is the only launch that can show that dialog.
+
+### 2026-12-06, verified-tier signing for the plugin index, #2468
+
+- The index repository's `sign.yml` gains the verified tier beside the official
+  one: `build-verified` builds the unsigned verified documents with
+  `scripts/sign-build verified`, `sign-verified` runs in the environment
+  `index-sign-verified` with `INDEX_SIGNING_KEY_VERIFIED` and refuses a seed
+  whose derived public key differs from `keys/verified.record.json`, and
+  `attach-verified` attaches and verifies the pair against the core's anchor
+  and channel. `publish` uploads `verified-index-v1.json` and
+  `verified-index-v2.json` into the same `index-<sequence>` release and lists
+  them in `SHA256SUMS`; `verify-live` re-queries them. A failing verified chain
+  never withholds a fresh official index, because `publish` is guarded on the
+  official `attach` alone.
+- The tier is inert by construction: `build-verified` prints `publish=false`
+  and stops when `keys/verified.record.json` is not admitted, and
+  `sign-verified` writes one notice and exits 0 when the environment holds no
+  secret, so no run fails over the missing owner half (#2465 D1-D5).
+- It has never published anything: no `keys/verified.record.json` is
+  committed and `index-sign-verified` holds no secret. Completing the owner
+  half alone still publishes nothing, because the workflow runs `xtask` at its
+  `CORE_TAG` of `v0.45.0`, a release that knows one tier and whose `index
+  build` has no scope check: `build-verified` succeeds and `sign-verified`
+  really signs the verified documents with the verified key, but `attach-verified`
+  then re-verifies the document through `verify_index` -> `check_key_record`
+  (`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
+  record whose scope is not `official`. A signature is produced and never
+  published. The chain starts working when
+  the index repository bumps `CORE_TAG` past `v0.45.0` to a core release that
+  carries the tier-aware `index build`, and passes `--scope verified` to that
+  tier's `index build`, `index attach` and `index verify`; on this core all
+  three default to `official` and refuse the mismatch
+  (`crates/xtask/src/plugin_index/build.rs:223`).
+- Once it signs, the verified tier signs the same `official/` entries as the
+  official tier: a second signature by a second endorsed key, not a second
+  package list. The verified tree needs the core's `index build` to read a
+  second tier directory, so it lands with #1619 and a core release.
+- [The key ceremony runbook](runbooks/plugin-index-keys.md) documents the
+  verified environment and secret, and
+  [plugin repositories](guides/plugin-repositories.md) states what the running
+  job does while the tier is unconfigured.
+
+### 2026-12-06, SSH remote transport, #2554
+
+- An owner can now reach a host over `ssh` instead of an overlay. The
+  owner-private `~/.config/pohunek/hosts.toml` names a host's transport
+  (`overlay` or `ssh`) and, for SSH, the destination, an optional user and port
+  and extra `-o` options. Every connection
+  of an SSH host runs `ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o
+  ConnectTimeout=<s> [-p <port>] [-o <Key=Value>...] <destination> pohunek
+  bridge`; the new `pohunek bridge` subcommand forwards its standard streams to
+  the machine's owner-only daemon socket, so the remote daemon accepts an
+  ordinary local owner connection. No listener is opened for an SSH host, no
+  wire verb, request field or authentication mode is added, and the relay is
+  untouched.
+- The two decisive host key options are fixed and nothing in the file can relax
+  them: `BatchMode=yes` and `StrictHostKeyChecking=yes` are sent first, OpenSSH
+  keeps the first value it is given, and a command-line value wins over
+  `~/.ssh/config`. That pinning covers those two keys only: `ssh` still reads the
+  user's own config for the destination, and a trust key set there
+  (`KnownHostsCommand`, `UserKnownHostsFile`, `HostKeyAlias`, `ProxyCommand` and
+  the rest) is honoured and can change which key
+  `StrictHostKeyChecking=yes` accepts, so the docs say so instead of promising
+  more.
+  An entry's `options` is an allowlist of the keys that cannot influence which
+  host key the client trusts (`ConnectionAttempts`, `ServerAliveInterval`,
+  `ServerAliveCountMax`, `TCPKeepAlive`, `IdentityFile`, `IdentitiesOnly`,
+  `CertificateFile`, exported as `ADMITTED_OPTION_KEYS` with the reason each one
+  is safe). Every other key is refused at load time with
+  `ssh_option_not_allowed`, which names the key and never a value from the file;
+  the list is an allowlist because a denylist of trust keys goes stale with the
+  next OpenSSH release, and there is no opt-in that admits a refused key. A key
+  the transport emits itself is refused the same way: `ConnectTimeout` is derived
+  from the caller's connect budget and always sent first, so an entry value could
+  only be shadowed.
+  `host_configuration_invalid` and `ssh_unavailable` are the other two transport
+  errors; a broken `hosts.toml` or `overlays.toml` never breaks the other route,
+  and neither breaks a local command.
+- Discovery is unchanged for overlay hosts: `host discover` and `host list`
+  report overlay peers only, and an SSH host is never resolved on an overlay
+  (nor checked for this machine's own identity there). An `--all-hosts` fan-out,
+  such as `session list --all-hosts` or `notifications watch --all-hosts`, adds
+  every host configured as SSH, because it is explicit configuration rather than
+  a discovered peer. `pohunek bridge` refuses a remote `--host` with
+  `local_only_command`, since it runs on the machine whose daemon it reaches.
+- Scenarios in `crates/cli/tests/ssh_transport.rs` run the real CLI against a
+  real `pohunekd` in a second home whose daemon serves its owner-only socket
+  alone (`--local-only`), with a fake `ssh` that records its argv and pid and
+  then runs the real `pohunek bridge`: `session new` and `session list` over
+  SSH, attach with the Ctrl-] detach and a reattach, `notifications
+  watch --all-hosts` across the local and the SSH host, a dropped SSH link
+  during an attach, the refusal of a hostile host key option, the documented
+  opt-in, and the absence of the SSH host from overlay discovery. The waits in
+  those scenarios poll through `pohunek_test_support::wait::poll_until`, so the
+  timing ratchet sees no real-time sleep except the one justified keystroke
+  retry cadence after a link drop.
+
+### 2026-12-05, one nextest archive extraction per checkout, #774
+
+- `scripts/test-partitions` extracts a nextest archive once per checkout
+  instead of once per invocation. After a successful list it records the
+  archive's SHA-256, the digests of the extracted metadata files and the stat
+  fingerprint (size, inode, mtime, ctime) of the extracted binaries in `target/nextest/extraction-provenance.json`; a later invocation
+  reuses the extraction only while the record matches the archive it is given
+  and the files on disk (a build that rewrote a binary invalidates it), and
+  otherwise removes the record and extracts again. The heavy CI job's
+  `check --parts`, `check-ignored-buckets` and `run heavy --part` steps share
+  one extraction, as do `check-macos` and `run-macos`.
+
+### 2026-12-05, Codex child row reopens from PreModelRequest, #1807
+
+- The Codex state hook reports `PreModelRequest` as a `subagent_start` and a cancelled `PostModelRequest` as a `subagent_stop` with outcome `cancelled`, for a request that carries an `agent_id`. No worker, schema or wire change: a start newer than the recorded claim already reopens a terminal row and keeps its start time, parent and type, and a stop already carries an outcome. `EXPECTED_INTEGRATION_VERSION` and `POHUNEK_INTEGRATION_VERSION` go 18 to 19 for every managed asset (the marker is shared, so Claude homes also read as outdated until their next install), and existing Codex installs register the two hooks after a reinstall.
+- Why: Codex 0.164.0, the package minimum, fires both hooks around every model request (`codex-rs/hooks/src/events/model_request.rs`). The #916 ruling left a follow-up or resumed turn unrecorded until its stop; the capture in `compat/codex/subagent-hook-sequences.json` now shows a child's `PreModelRequest` before each of its turns and a `PostModelRequest` with status `cancelled` for an interrupt that lands while a request streams. The `PreModelRequest` input has `agent_id` and `agent_type` and no `parent_agent_id`, so a reopen keeps the parent the first start recorded.
+- Check 1, latency: both hooks are registered `async: true` and the trusted hash is computed with `"async":true` (the installer hashed `false` for every hook; a hash for the wrong handler leaves Codex running nothing). In Codex 0.164.0 `core/src/session/turn.rs:2689` sets `defer_tool_dispatch` when the `PostModelRequest` hook mode is `Sync`, and `turn.rs:2723` awaits a `PreModelRequest` hook before it streams the request; an async handler runs on a background task (`hooks/src/engine/dispatcher.rs`, `schedule_async_hook`). A synchronous registration is not the managed one: `integration.doctor` reports it outdated. Real Codex 0.164.0 with the installed hooks passes the `a_real_codex_*` tests of `codex_package.rs`.
+- Check 2, the root: its requests carry no `agent_id`, so each request costs two hook runs (a `PreModelRequest` and a `PostModelRequest`), each one `sh` and one `python3 -I` start that sends nothing. Measured on the development host (24 cores, Python 3.14.10, 500 calls, run twice, wall time per call): 15.4 ms for a root `PreModelRequest`, 15.5 ms for a root `PostModelRequest`, so about 31 ms of host time per root request, against 6.8 ms for a bare `python3 -I -c pass`, 0.6 ms for `sh -c :` and 0.8 ms when `POHUNEK_ENV` is unset (the shell part exits). The hooks are async, so that time runs beside the request and is not added to it; a model request takes seconds. Accepted as is, with no prefilter: skipping the interpreter for a root request would mean parsing the hook input in `sh`.
+- Ordering: the hooks are async, so Codex orders them against nothing (the capture shows `SubagentStop` before the `PostModelRequest` of the same turn). The worker orders claims by the sequence the script reads from `CLOCK_MONOTONIC` after its interpreter has started, about 15 ms after Codex starts the hook, not by the Codex event. Two races follow and are accepted: a `PreModelRequest` whose interpreter starts later than the rest of its request (heavy host load, or a request that ends within milliseconds) reopens a row the turn's stop already completed, and the row stays `running` until a later stop or the end of the runtime; and a cancelled or failed `PostModelRequest` that ends within about 15 ms of its own `PreModelRequest` (a stream that fails to open) can be read before it, so the row ends and is reopened and stays `running` when the turn gives up without a stop; and a cancelled or failed `PostModelRequest` read after the `PreModelRequest` of an immediately following turn shows that turn as `cancelled` until its stop. A `turn_id` carried on the claim would order both exactly; it needs a wire field and is not part of this change. A `PostModelRequest` that completed is not a claim: it ends one request, not the turn. A cancelled `PostModelRequest` that reaches a terminal row of a turn-reporting provider is recorded as one more turn with phase `cancelled`.
+- Not covered, and a row stays `running` until a later stop or the end of the runtime (then `lost`): an interrupt that lands while a tool runs (the turn's last request already completed, and no hook fires on the abort; `core/src/session/turn.rs` runs `SubagentStop` only when a turn ends without a follow-up), and a child closed while its request runs. A failed request (`PostModelRequest` with status `failed`, no `SubagentStop`) is reported as a stop with outcome `failed`; a retry of the same turn fires its own `PreModelRequest` after its backoff and reopens the row, so a retried row shows `failed` for the backoff. Before this change such a follow-up turn kept the row `completed`; now it shows `running`.
+- Capture: `child_model_requests` per flow in `compat/codex/subagent-hook-sequences.json` counts a child's model-request inputs by how the request ended and keeps them out of the ordered lists. `close_running_v1` does not record the cancelled count: it appeared in some captures and not in others, because the process exits under the async hook.
+- Scenarios (`worker_hook_tests/subagent_sequences/model_request_scenarios.rs`, the real Codex state hook against a real worker): a follow-up or resumed turn runs from its `PreModelRequest` and completes at its stop; an interrupted request ends the row `cancelled` and it stays so when the runtime ends, and a turn after an interrupt reopens the row; root requests and a completed request claim nothing and leave no trace line. `codex_model_request_hooks_install_async_and_a_sync_registration_is_not_current` (`integration/model_request_tests.rs`) pins the async registration, its trusted hash and the outdated verdict of a synchronous one. The scenarios deliver hooks one after another, so the two races above have no scenario; the worker's ordering rules they rest on (a start or stop not newer than the recorded claim is ignored) are the existing `StaleSequence` cases.
+
+### 2026-12-05, Codex launch-time hooks, #2553
+
+- The `integration-codex-launch-hook-v1` runtime feature (since 0.46.0) adds
+  the `codex-launch-hook-v1` handler, and the Codex package 1.11.0 names it.
+  Every create and resume places `launch-input.codex-state.sh` and
+  `launch-input.codex-notify.sh` (0500) in the session's private state
+  directory and launches Codex with `--no-daemon -c hooks=<inline table>` after
+  the profile arguments and before the native resume arguments. The table
+  registers the seven managed hooks against those private scripts and carries
+  their trust records under `hooks.state."/<session-flags>/config.toml:<event>:0:0"`,
+  so they run trusted as Codex's own `SessionFlags` config layer, beside the
+  user's `hooks.json` and `config.toml` hooks and without touching the user's
+  trust records (row X3, real Codex 0.164.0,
+  `a_real_codex_runs_the_users_trusted_hooks_beside_the_injected_ones`). The
+  launch injects no `notify` and never uses `--dangerously-bypass-hook-trust`.
+  See [Codex package: hook delivery](guides/codex-package.md#hook-delivery).
+- For this handler `integration install` writes no hooks (with `--skill` only
+  the skill), `status` reports `current` with no asset paths, and the doctor
+  never reports `hooks_not_installed` or `install_drift`. `uninstall` removes
+  the hooks, scripts and trust records an earlier install wrote, through the v1
+  removal rules.
+- While the launch's `hooks.json` still registers a command the v1 installer
+  owned, the launch injects only `--no-daemon` (the two sets would fire every
+  event twice), carries a `hook` session warning naming `pohunek integration
+  uninstall --agent codex` (`--profile <name>` for a profile home), and the
+  doctor reports `legacy_hooks_installed`. A user's `features.hooks = false` is
+  never overridden: the launch warns and the doctor reports
+  `codex_hooks_feature_disabled` as a warning. A `hooks.json` or `config.toml`
+  the bounded inspection cannot read or parse gets a warning naming the file
+  (doctor: `provider_config_invalid`, severity `warning`) and the injection,
+  unless the earlier installer's scripts are still in the home, in which case
+  the launch injects only `--no-daemon`.
+- Profile arguments that set the `hooks` key through `-c` or `--config` (pair,
+  `--config=`, `-c<value>`, dotted `hooks.<x>` forms) refuse the launch with the
+  existing `runtime/integration_launch_arg_conflict` before a worker starts;
+  other `-c` overrides pass, and a profile that carries `--no-daemon` itself is
+  not given a second copy.
+- `codex-hook-v1` and `codex-launch-hook-v1` with the same hook schema are
+  compatible package versions, like the Claude pair. Package versions that name
+  `codex-hook-v1` (1.10.0 and older, pinned in a host profile) keep the install
+  path and its outdated-asset warning.
+
+### 2026-12-05, vt100 fallback lane runs the worker and daemon scenarios, #2593
+
+- The `terminal vt100 fallback (--no-default-features)` CI job now also runs
+  the session-worker `output_snapshot` rows and the daemon
+  `session_screen_links` scenarios on the vt100 model, so the shipped fallback
+  keeps its worker and daemon coverage while the default build runs on
+  libghostty. `screen_model_and_format_version_reach_the_session_screen_reply`
+  pins the model the daemon reply reports to the build's default (vt100
+  without the `libghostty` feature) instead of accepting either.
+
+### 2026-12-05, libghostty repaint limited to the active screen, #2596
+
+- The libghostty backend's repaint (`GhosttyScreen::state`) now formats the
+  active screen rows only: `HeadlessTerminal::format_vt_active` sets the C
+  formatter's `GHOSTTY_FORMATTER_OPT_SELECTION` to the cells from the top-left
+  to the bottom-right of the active area, where `format_vt` covers the whole
+  screen including the history the library retains. An attach or gap repaint
+  therefore grows with the screen, not with the scrollback
+  (`SCROLLBACK_MAX_BYTES`, 8 MiB, bounds the retained text, not the formatted
+  output). Measured at the 5000-line flood of
+  `crates/terminal/tests/screen_backend.rs`: 405,103 bytes before, 1,966 after.
+- `ffi::Selection` mirrors `GhosttySelection`; its 40-byte size is asserted
+  against the header's frozen layout instead of a probed value.
+- The `resize-wrap` and `scrollback` libghostty goldens were regenerated with
+  `cargo test --test screen_backend -- --ignored regenerate_golden`: their
+  repaints no longer replay the rows that scrolled off. libghostty has not
+  shipped in a release, so `CURRENT_FORMAT_VERSION` stays 1.
+
+### 2026-12-05, shared host lock for unreadable-holder tests, #2710
+
+- Test hosts only: a registry that observes the real process table takes the
+  host lock of unreadable-holder tests shared, and a test that starts such a
+  holder takes it exclusively. A `test-util` build of `pohunekd` takes it for
+  the process lifetime on a background thread, so readiness does not wait;
+  only reading process ownership markers waits for an exclusive holder. The
+  release daemon does not compile this. A static guard in `xtask` fails a
+  producer without the exclusive lock.
+
+### 2026-12-05, first resumed reconnect retry line, #2712
+
+- The attach loop decides whether a reconnect resumes from the resume memory
+  the stream left, not from the empty memory the first stream started with, and
+  drops the memory first on a terminal too short for the menu. The first
+  reconnect of a framed attach therefore prints no stderr retry line when the
+  next attach presents a resume point. A later reconnect after a stream that
+  left no resume point (a gap, a new runtime identity or a cut repaint) starts
+  from a snapshot and prints the line once; it is pinned by
+  `a_later_reconnect_after_a_gap_prints_the_retry_line_once`.
+
+### 2026-12-05, kept terminal modes on a snapshot reattach, #2715
+
+- An attach onto a terminal the previous stream kept now resets the terminal
+  modes before the snapshot repaint, whether or not the attach presents a
+  resume point, and again before every later repaint of the same stream (a
+  repaint cut by a subscriber overflow, a `Gap`, then a new repaint). A
+  terminal resized below the menu minimum between two streams drops the resume
+  point but keeps the cleanup debt, so the reattach used to skip the reset.
+  The vt100 repaint writes keypad, cursor-key and bracketed-paste modes
+  absolutely (`screen.rs`, `term.rs` in vt100 0.16.2) but never switches mouse
+  tracking, mouse encoding or focus reporting off, and the alternate screen is
+  only entered by the pohunek prologue (`?1049h`), never left. Those stayed on
+  when the old stream had set them and the session had since turned them off.
+  A repaint split over several frames gets one reset in front of its first
+  frame. A raw stream answered to such an attach resets the modes before its
+  first byte as well. A resumed reconnect served from the output ring still
+  writes nothing.
+
+### 2026-12-05, libghostty scrollback retention, #2722
+
+- The libghostty-backed terminal retains 1 MiB of scrollback
+  (`SCROLLBACK_MAX_BYTES`) instead of the 8 MiB inherited from the spike. No
+  product surface reads history: `visible_text`, the attach and gap repaint,
+  `session.screen` and `session.read` cover the active rows, and
+  `session.search` scans the raw output ring. The one reader is the library's
+  resize, which pushes rows into history on a row shrink and restores them on
+  the grow back (probed: 4 rows shrunk to 2 and grown to 4 show `row-3`,
+  `row-4` with no history and all four with it). Pages are about 400 KB and
+  the limit rounds up to whole pages, so 1 MiB (about 1,050 rows of 80
+  columns) is the smallest effective non-zero value. Measured on a 64 MiB
+  flood into a 24x80 terminal: 11,938 rows and 8.2 MiB resident at 8 MiB,
+  1,051 rows and 1.0 MiB at 1 MiB (512 KiB gives the same), 0 rows and 0.1 MiB
+  at 0. The limit grows only with a product history reader or a window taller
+  than the retained rows.
+
+### 2026-12-05, libghostty links read failures, #2723
+
+- A failed libghostty read while collecting screen links no longer panics under
+  the worker's output lock. `TerminalTracker::links` returns
+  `Result<Vec<ScreenLink>, SnapshotError>`, and the `AnchorScreen` view the
+  OSC 8 record reads through reports a failed read instead of unwrapping it.
+  A read that fails while an OSC 8 sequence is recorded latches on the tracker:
+  `links` keeps returning the error, never a list that silently lacks the
+  anchor, until a resize or buffer switch rebuilds the record. The worker
+  answers a `terminal_snapshot` request that asks for links with a
+  non-retryable `worker_runtime_fault` (`session.screen` then reports
+  `session_terminal_unavailable`) instead of panicking the request. The `size()` read of the
+  libghostty screen is fallible too, so `Debug` formatting of a tracker cannot
+  panic. The libghostty-sys crate gains a test-only `fault-injection` feature
+  that fails the reads of the calling thread, which the new
+  `links_read_failure` scenarios sweep across every read position.
+
+### 2026-12-03, spawned-daemon test isolation, #2592
+
+- A spawned test daemon can observe the host through the same test-host
+  process view as the in-process harnesses. A `test-util` build of `pohunekd`
+  reads `POHUNEK_TEST_HOST_VIEW=readable` and treats a process whose ownership
+  markers cannot be read as one that exited, so another test's non-dumpable
+  fixture process neither refuses its `session.remove` with
+  `runtime_supervision_ambiguous` nor gets signalled. Tests opt in through
+  `pohunek_test_support::spawned_daemon::use_test_host_view`; a release daemon
+  does not compile the switch and keeps the fail-closed production view. A
+  scenario whose subject is an unreadable-marker decision must not set it.
+
+### 2026-12-02, attach grace clock, #2635
+
+- A disconnected attach owner's grace now lapses on the daemon's timer at the
+  deadline instead of on the next ownership read. The promotion and the
+  worker's role update therefore happen before a later terminal query, so a
+  worker and a connected `auto` client can no longer both answer it. See
+  [Sessions](concepts/sessions.md).
+
+### 2026-12-02, provider error condition, #2656
+
+- A turn that ended on a provider error is a session condition instead of a
+  finished turn. Pi reports it on OSC 7501 (`state=error` with the error's first
+  line as `msg`); the daemon maps that line to the closed reason classes
+  `credential`, `rate_limit`, `overloaded` and `other`, keeps the activity at the
+  closest existing state (`idle`: the program is at its prompt), reports
+  `agent_error` (`class` and `at_ms`), and never puts the program's own text on
+  the wire, in a log or in an error. The failure's HTTP status decides the class
+  first, whether it leads the line (`Error: 401 …`) or sits in parentheses
+  before a colon (`Azure OpenAI API error (401): …`, the shape Pi writes
+  whenever a provider passes a prefix, also when it wraps the failure again in
+  a context or compaction step); the provider's error names decide only when no
+  status is named, and a number in the message is prose. A restated record keeps
+  the time the class was first reported, so `agent_error_age` does not reset; a
+  record the program reports again after another recorded state cleared the
+  condition carries a new time, while a dialog only the screen sees hides the
+  condition and returns the same one. `session.list`, `session.inspect`, the
+  `agent_state` event and the `session.wait` turn progress carry the condition,
+  and the client-side condition reads `error` instead of `running`, so a
+  manager, a board or a tray notices without reading screens. It clears on the
+  next turn and a completed turn after it keeps no stale error. The failed turn
+  is a `turn_error` turn event, not a `turn_completed` one, so a watcher that
+  waits on it wakes. The fields are additive, so no protocol version changes.
+  Pi reports the condition in this release. Claude Code has a structured
+  failure signal too, its `StopFailure` hook's typed `error`
+  (`rate_limit`, `overloaded`, `authentication_failed`, `billing_error`,
+  `server_error`, `max_output_tokens`, `unknown`), which already becomes a
+  `turn_error`; mapping it to `agent_error` is follow-up work. See
+  [Sessions](concepts/sessions.md) and the [Pi package](guides/pi-package.md).
+
+### 2026-12-02, Claude StopFailure condition, #2668
+
+- The managed Claude `StopFailure` hook maps the payload's typed `error` to the
+  same closed `agent_error` classes Pi reports: `rate_limit` to `rate_limit`,
+  `overloaded` to `overloaded`, `authentication_failed` and `billing_error` to
+  `credential`, and every other value to `other`. A payload with no `error`
+  sends no class, so the session shows no condition rather than a guessed
+  `other`. The hook never reads `error_details` or `last_assistant_message`, so
+  provider text and key material never reach the daemon, a log, an error or the
+  wire. The condition follows Pi's lifecycle: present from the report until the
+  next turn, cleared by a `working` edge, never stored, and
+  `SessionInfo::condition()` reads `error` while it is set. The integration
+  asset is version 18; `pohunek service upgrade`, or `integration install` on a
+  home with installed hooks, refreshes an older reporter. See
+  [Sessions](concepts/sessions.md), the [Claude package](guides/claude-package.md)
+  and the `agent_error` field in `docs/public-api.md`.
+
+### 2026-12-02, Codex pre-release probe, #2674
+
+- The Codex package 1.10.0 declares `parser = "semver-prerelease-line-v1"` and
+  lists `version-probe-prerelease-v1` in `requires`, so the build channel the
+  ChatGPT desktop app bundles (`codex-cli 0.171.0-alpha.13.2`) passes the
+  version check of `[0.164.0, 1.0.0)`. The parser reads the same `line`
+  templates as `semver-line-v1` with a release token of
+  `MAJOR.MINOR.PATCH-<prerelease>` and orders it by ordinary semver precedence:
+  a pre-release sorts before the release it leads to, so `0.164.0-alpha.1` is
+  below `min = "0.164.0"` and `1.0.0-alpha.1` is outside the range because
+  `1.0.0` is, while the range is never widened for a pre-release of an older
+  release. `min` and `below` are releases: a pre-release bound is rejected as
+  an invalid descriptor. A pre-release of a supported release that sorts below
+  `min` is refused with `agent_runtime_unsupported` and a message that names
+  the suffix, the release it leads to and the minimum
+  (`VersionRefusal::PrereleaseBelowMin`, reported by `pohunek doctor` with the
+  same wording), so the operator is not sent after a broken wrapper; the
+  `recover` hint says the release itself is supported. A pre-release that
+  `host.inspect` reports is also read by a profile option choice's
+  `min_runtime` floor, which stays a release or a revision.
+  `semver-v1`, `semver-line-v1` and `semver-revision-line-v1` keep refusing
+  every suffix, and `AgentRuntime.version` still reports the version as
+  printed. See [the runtime package guide](guides/runtime-packages.md) and the
+  version probe sections of `docs/public-api.md`.
+
+### 2026-12-01, runtime features for a PTY-only OpenCode package, #1950
+
+- `[placement] owned_helpers` (runtime feature `placement-owned-helper-v1`)
+  declares 1 to 4 helper processes an agent starts that leave the PTY's POSIX
+  session on their own, each an exact executable file name and an exact first
+  argument. The worker's placement escape check leaves a declared helper, and
+  any process below it, unreported while its parent chain still reaches the PTY
+  child's session, and re-reads the matched process identities after its walk so
+  a reused process id never excuses a process. A helper whose owner ended is
+  reparented away from the generation and is reported again. See
+  [Session placement](guides/runtime-packages.md#session-placement).
+- `[native_reference] assigned_prefix` (runtime feature
+  `assigned-reference-prefix-v1`) puts 1 to 8 bytes of `[a-z_]` in front of the
+  generated reference tail, so an agent that accepts only its own id shape
+  resumes with `<prefix><hyphenated uuid>`; core stores and passes the whole
+  value as one argv token. The key is valid only with `strategy = "assigned"`.
+  See [Generated session references](guides/runtime-packages.md#generated-session-references).
+
+### 2026-12-01, remote attach detects a half-open overlay connection, #2539
+
+- A remote `pohunek attach` no longer hangs when the overlay connection dies
+  silently. The client sets TCP keepalive on the raw attach stream: idle and
+  probe interval come from `attach_liveness_interval_seconds` and the probe
+  count from `attach_liveness_timeout_seconds`, so a peer that vanished without
+  a close fails the socket after about the timeout. Two new `attach.conf` keys
+  carry the bounds (defaults 10 s and 30 s; the file is the one the reconnect
+  settings already live in, and `pohunek setup config` installs them commented
+  at their defaults). The timeout must be at least twice the interval, both are
+  whole seconds of at most 32767, the pair may not ask for more than 127
+  keepalive probes, and `0` turns the detection off.
+- A transport failure of the attach stream now reconnects instead of ending the
+  attach with an I/O error: a timeout prints
+  `[pohunek] attach connection for session <id> stopped responding; reconnecting`
+  on stderr, a reset or an unreachable route prints
+  `[pohunek] attach connection for session <id> was reset; reconnecting`. The
+  reconnect uses the existing window, interval and attempt cap, and it skips
+  the detach query, which would travel the same dead path. The classification
+  is scoped to the overlay transport's stream read and write errors: a framing
+  or stdout failure, and a reset or a broken pipe of the local Unix socket,
+  stay the fatal errors they were.
+- A reattach that delivered session output starts a fresh reconnect window and
+  attempt count, so a second outage later in the same attach is retried on its
+  own budget instead of ending at the leftover count of the first one. At most
+  eight such resets may follow each other: the daemon answers every reattach
+  with a repaint, so a path that delivers the repaint and dies at once would
+  otherwise reset the budget forever. A stream that outlived the liveness
+  timeout (the reconnect window when the detection is off) proves the path
+  forwards traffic and clears the count, so a long-running attach reconnects
+  for as long as it runs instead of ending at its ninth outage.
+- The client deliberately sets no Linux `TCP_USER_TIMEOUT`: it also aborts a
+  peer that only advertises a zero window, which a program that does not read
+  its input produces, so it would tear down a live session. The bound covers an
+  idle stream; a stream whose input the daemon has not acknowledged is reported
+  only when the kernel stops retransmitting (roughly fifteen minutes). The
+  local unix-socket attach has no keepalive and is unchanged.
+- Regression coverage: `crates/cli/tests/attach_liveness.rs` runs the built CLI
+  over the overlay transport against a loopback fixture daemon; the module is
+  Linux-only, because every overlay row needs the `LD_PRELOAD` interposer. One
+  scenario resets the stream instead of closing it and expects a reconnect, one
+  gives a reattached stream a fresh budget under a one-attempt cap and expects
+  both outages retried, one delivers the repaint and resets every stream and
+  expects the attach to end at `giving up` instead of reconnecting forever, one
+  spends the cap with nine flaps and then keeps the stream up past the recovery
+  bound and expects the attach to reconnect past it, one runs a local
+  Unix-socket attach whose stream resets and expects the plain I/O error
+  without a reconnect, one validates the keys (the pair, the whole-second rule
+  and the `0` off switch), one keeps a receive window closed past the timeout
+  and expects no teardown, and one runs in a user and network namespace with a
+  packet drop on loopback and expects the kernel keepalive to report the loss
+  and the attach to reattach. The row takes the unprivileged `unshare -rn`
+  route, where the mapped uid keeps the run's own filesystem identity and owns
+  the user namespace that grants `CAP_NET_ADMIN`, so `ip` and `nft` work and the
+  hermetic fixtures stay in the runner-owned `TMPDIR` base. Ubuntu 24.04 and
+  later, including the 26.04 CI runner, default to
+  `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses that call with
+  `write failed /proc/self/uid_map: Operation not permitted`, so both workflows
+  that run the shard lift the knob for their ephemeral runner before it runs;
+  the `fast-tests` job of `ci.yml` and the `tests` job of `gate-tests.yml`,
+  because the release gate runs the same shard. A CI run refuses the
+  `sudo -n unshare -n` fallback, which runs the scenario as real root and is
+  nothing a developer host exercises, so a workflow that loses the step fails
+  naming it; on a developer host that fallback stays available, and a host where
+  neither route works fails the row instead of skipping it, with a message
+  naming both commands and the sysctl. The prerequisites (iproute2, `nftables`,
+  the capability, loopback) and the wait for the client's first session byte
+  each assert with the step that did not happen instead of waiting for the hang
+  guard.
+
+### 2026-12-01, Claude launch-time hooks, #2553
+
+- The `integration-claude-launch-hook-v1` runtime feature (since 0.46.0) adds
+  the `claude-launch-hook-v1` handler, and the Claude package 2.4.0 names it.
+  Every create and resume places `launch-input.claude-state.sh`,
+  `launch-input.claude-notify.sh` (0500) and `launch-input.claude-hooks.json`
+  (0600, the only key is `hooks`) in the session's private state directory and
+  launches Claude with `--settings <document>` after the profile arguments and
+  before `--resume`. Claude merges hook entries across settings layers, so the
+  user's own `settings.json` hooks keep running (row C3, real Claude 2.1.309,
+  `a_real_claude_runs_the_user_hooks_beside_the_injected_ones`). See
+  [Claude package: hook delivery](guides/claude-package.md#hook-delivery).
+- For this handler `integration install` writes no hooks (with `--skill` only
+  the skill), `status` reports `current` with no asset paths, and the doctor
+  never reports `hooks_not_installed` or `install_drift`. `uninstall` removes
+  the hooks an earlier install registered, through the v1 removal rules.
+- While the launch's config home still registers a command the v1 installer
+  owned, the launch injects nothing (the two sets would fire every event
+  twice), carries a `hook` session warning naming `pohunek integration
+  uninstall --agent claude` (`--profile <name>` for a profile home), and the
+  doctor reports `legacy_hooks_installed` with the new severity `warning`,
+  which never makes `ok` false. A user's `disableAllHooks: true` is never
+  overridden: the launch warns and the doctor reports `claude_hooks_disabled`
+  (warning: the user's choice to undo). A `settings.json` the bounded inspection cannot read or parse gets a
+  warning naming the file (doctor: `provider_config_invalid`, severity
+  `warning`) and the injection, unless the earlier installer's scripts are
+  still in `hooks/`, in which case the launch injects nothing.
+- `daemon.doctor` (`pohunek doctor`) reports those three states in
+  `agent_integration_claude` as `warn` with their own remedy (the uninstall,
+  removing `disableAllHooks`, repairing `settings.json`), never as `ok`
+  "current" or with an `integration install` remedy.
+- Profile arguments `--settings x` or `--settings=x` refuse the launch with the
+  existing `runtime/integration_launch_arg_conflict` before a worker starts.
+- `IntegrationFindingSeverity::Warning`, `IntegrationFindingCode::LegacyHooksInstalled`
+  and `IntegrationFindingCode::ClaudeHooksDisabled` are additive; an older
+  client reads them as `unknown`.
+- Package versions that name `claude-hook-v1` (2.3.1 and older, pinned in a
+  host profile) keep the install path and its outdated-asset warning.
+
+### 2026-12-01, attach emits the attached session's state as OSC 7501, #2625
+
+- `pohunek attach` writes the attached session's live agent state to its own
+  (outer) terminal as OSC 7501 program-status records. The mapping is the
+  daemon's detection translated one-to-one: `working` → `state=working`,
+  `blocked` with a reported wait → `state=blocked:kind=…` (a blocked without a
+  reported wait sends no `kind`), the first idle → `state=idle`, an idle after
+  a turn → `state=done`, a session that exited or was lost → `state=error`, a
+  purposeful detach → `state=clear`. Every record carries `app=pohunek` and
+  the runtime id (the worker instance id) as a `runtime=` pair — a custom pair
+  the protocol ignores today, because no record key can hold a runtime id: an
+  `id` segment is capped at 32 bytes. Provider subagents are reported as child
+  records `id=sub/<subagent-id>` with a `title` label when the provider names
+  one.
+- The records are the attach client's own output: they are queued with its
+  other terminal output and never written into the attach stream, so they
+  cannot reach the session's PTY input, and they do not touch the worker's
+  OSC 7501 probe answers or the reply order of #2622. While the session
+  runs, a record waits until the forwarded session output is between
+  sequences (no escape sequence or UTF-8 character left open), so it never
+  splits one of the agent's own sequences; only the newest pending body per
+  record is kept, and one that returns to the last written body is dropped.
+  The final `error` or `clear` of an ending attach is written at once. While
+  the attach menu is open, records go out ahead of the session output the
+  menu holds back. Records are
+  written only when the client's stdout is a terminal, and a runtime id
+  outside the worker identifier grammar is left out of the record. The state source is the
+  control-plane subscription the client already holds (`agent_state`,
+  `subagent_state`, `session_*` events) plus a `session.inspect` snapshot
+  taken after the subscription is up (an `agent_state` older than the newest
+  applied activity is skipped; session events carry no activity cursor, so
+  once the client has one the activity of that runtime, while it is live,
+  comes only from `agent_state`; a lagged subscription re-inspects) — the client never reads the
+  screen. The worker does not strip OSC 7501 reports the agent itself prints:
+  they pass through to the outer terminal next to the attach client's
+  records.
+- The emission is on by default (`attach_program_status=false` in
+  `attach.conf` turns it off) because a terminal that does not implement the
+  protocol ignores unknown OSCs; the off switch exists for terminals that
+  misbehave.
+- Regression coverage: `crates/cli/tests/attach_program_status.rs` runs a real
+  session behind the real daemon and a real attach client on a pseudo
+  terminal. One scenario starts from an idle shell, drives
+  `working → blocked → idle` through the terminal title and checks the whole
+  record stream (exact bytes, `idle` first, the driven states in order, no
+  repeated record, `state=clear` on detach last); one starts a raw-mode
+  recorder inside the session and proves the typed bytes arrive exactly and
+  no 7501 opener reaches the session's PTY input while the records flow; one
+  runs a fake agent that reports its own records, so a reported blocked kind
+  rides onto the record and a missing one stays off; one stops the session
+  while attached and expects exactly one `state=error`, last; one sets
+  `attach_program_status=false` and sees no record at all; one runs a fake
+  agent that reports working and leaves a CSI sequence open in the same
+  write, and the record never lands inside that sequence. Subagent child
+  records have no end-to-end scenario yet (#2646).
+
+### 2026-12-01, replay scan widening, #2630
+
+- A framed resume falls back to the snapshot repaint when its replay range
+  holds one of the listed query shapes, matched structurally rather than as
+  literal bytes: an OSC payload ending `?`, a CSI final byte `c` or `n`, a
+  DECRQM `$p`, the kitty `?u` query, XTVERSION `>q`, the XTWINOPS report
+  queries `11`/`13`/`14`/`15`/`16`/`18`/`19`/`20`/`21` t, a DECRQSS `$q` or an
+  XTGETTCAP `+q`, beside the side-effect OSCs `52`/`9`/`777`. It replaces the
+  literal scan list of #2617, so the OSC color and palette queries, the
+  `OSC 7501;?` probe, `CSI ? 6 n`, the window size queries and the DCS queries
+  are caught. Answerable shapes outside the list (DECID, DECRQTSR, DECRQPSR,
+  XTQMODKEYS, XTSMGRAPHICS reads, DECRQCRA, kitty graphics queries) replay.
+  See [Sessions](concepts/sessions.md).
+- The scan starts at the escape sequence that straddles the resume point: the
+  reattaching client kept its terminal, so a query whose head it received
+  before the disconnect would complete from replayed tail bytes and answer a
+  second time. The backward look reaches the ring start, so a head of any
+  length is found; a boundary the retained bytes cannot prove clean of an
+  evicted sequence head falls back to the snapshot.
+- The scan reads the ring in place, so the hub lock never copies the replay
+  range (up to the ring's whole history budget before this change).
+
+### 2026-12-01, Pi launch-time hooks, #2643
+
+- The `integration-pi-launch-hook-v1` runtime feature (since 0.46.0) adds the
+  `pi-launch-hook-v1` handler, and the Pi package 1.5.0 names it with the
+  `identity-prompt-v1` hook schema. Every create and resume places
+  `launch-input.pi-pohunek.js` (0600) in the session's private state directory
+  and launches Pi with `-e <extension>` after the profile arguments and before
+  `--session-id`/`--session`. The extension is compiled into the daemon, so the
+  package keeps its two descriptor files (`crates/daemon/src/integration/pi/`).
+  Pi loads explicit `-e` paths beside discovered extensions and
+  `--no-extensions` does not drop them, so the user's own extensions keep
+  running (real Pi 1.4.0,
+  `a_real_pi_loads_the_user_extension_beside_the_injected_one`). See
+  [Pi package: hook delivery](guides/pi-package.md#hook-delivery).
+- The extension reports from the Pi root process itself: `session_start` sends
+  the native id, `input` from an interactive or RPC prompt (including the
+  positional initial prompt) sends `prompt_accepted`, and `session_shutdown`
+  releases the claim except on `/reload`. A `/reload` starts the extension
+  runtime again and reports `session_start reload`; the old reload shutdown
+  does not release, so the identity survives the reload. The worker
+  verifies each report with `RootInProcess` (`identity-prompt-v1`): only the PTY
+  root, only while it keeps the generation the worker started, and only when
+  the kernel peer of the report is that root. The extension draws nothing and
+  reports no activity, so Pi's program-status records and screen rules keep
+  deciding `working`, `idle` and `blocked`.
+- A repeated active-agent report that carries the same detector configuration
+  no longer reconfigures the detector
+  (`a_repeated_detector_config_does_not_reconfigure_the_detector`). Pi reports
+  its first idle OSC 7501 record before its `session_start` identity report;
+  the reconfigure that the identity report used to trigger dropped that record
+  and left the session on the screen. A report that changes the agent or the
+  configuration still reconfigures as before.
+- For this handler `integration install` writes no hooks (`--skill` still
+  installs the skill), `status` reports `current` with no asset paths,
+  `uninstall` reports `not_installed`, and the doctor never reports
+  `hooks_not_installed` or `install_drift`. Pi declarations add
+  `[config_home] env = "PI_CODING_AGENT_DIR"`, `default = ".pi/agent"`. The
+  launch handler never reads that home, so a missing or symlinked one is not a
+  setup gap (`a_symlinked_launch_only_config_home_is_not_a_gap`) and a `~`
+  value does not refuse a launch
+  (`a_tilde_config_home_is_not_refused_at_launch`).
+- A handler that injects at launch is compatible with a retained version that
+  declares no integration
+  (`a_pi_launch_hook_coexists_with_a_retained_version_without_an_integration`).
+  A live 1.4.0 Pi session or profile pin therefore keeps its version while
+  1.5.0 is selected for new sessions; `adding_or_dropping_an_integration` still
+  holds for install handlers.
+- Package 1.5.0 requires `integration-pi-launch-hook-v1`, so a 0.45 daemon
+  refuses it through the existing feature gate; package 1.4.0 stays installable
+  for pinned profiles.
+
+### 2026-12-01, launch-process rule, #2643
+
+- The worker's launch-process rules gain `RootInProcess` and the registry gains
+  the schema `identity-prompt-v1`. Only the PTY root establishes the launch
+  identity, only while it keeps the PID and kernel start identity the worker
+  started, and only from a report whose kernel peer is the root itself; a
+  descendant is refused (`not_root_peer`). Unlike `FrozenRootEntrypoint`, the
+  rule pins no image and no command line, so an `exec` inside the root keeps
+  the launch identity. The identity-and-prompt schema admits `identity_report`,
+  `identity_release` and `prompt_accepted`, declares no subagent or
+  notification surface, and carries provider lists of its own: `pi` for prompt
+  acceptance, and the six agents every identity schema admits as a foreground
+  identity, which a `pi` session may still host. `identity-v1` and
+  `identity-subagent-v1` keep their rule, actions and provider lists exactly as
+  they were: no shipped runtime gains a provider, `identity-subagent-v1` does
+  not admit `pi` prompt acceptance, and no running session changes rule. A
+  report under this rule may omit the
+  kernel start identity, which the worker fills from the kernel peer; under any
+  other rule an omission is refused as `start_identity_missing`. The Pi
+  package 1.5.0's `pi-launch-hook-v1` handler drives the schema and its
+  `-e` extension, so the daemon registry pairs it with that handler.
+  See
+  [hooks and launch rules](concepts/sessions.md#which-process-may-report-the-conversation-id).
+
+### 2026-12-01, attach duration refusal, #2655
+
+- A duration in `attach.conf` that is too large is refused with the usual
+  configuration diagnostic naming the key, the offending text and the accepted
+  ceiling of 9007199254740991 seconds. That covers both the values that used to
+  abort the parser (`1e20`, `1e400`, `inf`) and the huge ones that fit a
+  duration but used to abort the attach at its first unexpected stream close
+  (`1e19`), where the retry window becomes the reconnect deadline. See
+  [Sessions](concepts/sessions.md).
+
+### 2026-12-01, double take owner, #2661
+
+- A `take` whose token never redeems still restores the owner it displaced, and
+  that now holds for a second `take` minted before the first one redeems:
+  ownership keeps the displaced owners in order instead of one slot, so a
+  released token cannot leave behind an owner with neither an attached client
+  nor a pending token. The session keeps the still-connected owner instead of
+  silently demoting every later `auto` attach to a viewer. See
+  [Sessions](concepts/sessions.md).
+
+### 2026-11-30, detached reply order is a contract, #2622
+
+- While detached, the worker writes every reply it owes the program — the OSC
+  7501 probe reply and the basic-query replies (DA1/DSR 5/CPR, #2535) — in
+  the order the requests arrived in the output stream, from one queue and one
+  writer task. A real terminal answers in arrival order; the order matters to
+  real programs.
+- The measured case: pi 1.4.0 sends `ESC]7501;? ESC\` and `ESC[c` in one
+  startup burst, and never announces `OSC 7501;state=idle` when the DA1 reply
+  is processed before the probe reply (raw-PTY trace, 3/3 runs, 30 s window;
+  probe-first or probe-only announces at ~0.2 s). With the old
+  queries-first queue the DA1 reply always overtook the probe reply, pi
+  skipped the announcement, and the detached session's first idle was decided
+  by screen heuristics (`state_source=screen`) instead of `osc_progress` —
+  the red Pi/Claude locked-release package jobs on the first push of #2622.
+- Regression coverage without the real agent: one input chunk with probe+DA1,
+  DA1+probe, and probe+DSR5+DA1 must produce replies in request order
+  (`crates/session-worker/tests/terminal_queries.rs`); the probe-first rows
+  fail on the pre-fix head, the DA1-first row passes on both.
+
+### 2026-11-30, remote read deadlines, #2626
+
+- A single-shot read-only call now runs on a short budget from `overlays.toml`:
+  `read_connect_timeout_ms` (default 1500) for connection setup and remote
+  resolution and `read_deadline_ms` (default 3000) per daemon request. This
+  covers `session list`, `session inspect`, `session screen`, `session
+  detection`, `host inspect`, `host governance inspect`, `notifications list`,
+  `health`/`status` and `project list`; waiting and streaming calls keep their
+  existing budgets. The name lookup `session inspect`, `session screen` and
+  `session detection` run before the read resolves on the read connection too,
+  so a black-holed peer ends at the read deadline instead of the 5 s defaults. A paged read spends the deadline per page, never as one
+  total. Every other command keeps the client defaults, and its
+  own-overlay-name check too: a provider slower than the read budget never cuts
+  a mutation (`stop`, `rm`, `input`, `resume`, `resize`, `metadata`, `rename`,
+  `adopt`, `session new --host`, `host command run`) or a waiting call. A local
+  command, read or mutation, never loads `overlays.toml` and keeps the 5 s
+  client defaults, so an invalid file cannot break it. A peer that
+  accepts a connection and never answers ends with `request_timeout` at the read
+  deadline; a provider that outlasts the connect budget during resolution fails
+  under its own `<provider>_state_unavailable` code naming the budget, not with
+  a daemon response timeout.
+- A peer whose overlay state is `Disconnected`, or `Connecting` for longer than
+  `connecting_stale_secs` (default 10, measured on the provider's
+  `lastStatusUpdate`/`lastSeen` against the time the snapshot was taken), fails
+  before dialing with `host_unreachable` and the observed state in the message.
+  `Idle` peers stay dialable.
+- One CLI invocation reads `netbird status` once and shares the stamped snapshot
+  across every host it resolves; a command that outlives
+  `connecting_stale_secs` (a long `attach` or `wait`) reads the provider again
+  instead of holding a frozen view. The refresh age is judged on a monotonic
+  clock (`SharedStatus::with_clock`), so a wall clock that steps backwards
+  cannot freeze the snapshot; only the peer-state age stays on the wall clock,
+  because it compares the provider's own timestamps. The snapshot and the
+  direct spawn live in the CLI layer: a registry built from `OverlayConfig` alone
+  (the daemon, the SDK) has no snapshot, observes every provider read, and keeps
+  the `/bin/sh` supervisor that the daemon's probes and Tailscale use. A CLI
+  killed abruptly while its probe runs leaves that one provider process to end
+  on its own.
+- `pohunek session list --all-hosts` queries `local` and every discovered peer
+  in one process, each under the per-request read deadline, and reports one
+  `ok.hosts` entry per host: `host_id`, `transport_target`, `ok`, `elapsed_ms`,
+  then `sessions` or `error_code`/`last_error` (one value, not three optional
+  fields). One unreachable host never fails the command.
+- The three new keys are additive: `deny_unknown_fields` makes a binary from an
+  older release refuse an `overlays.toml` that sets one of them, and its daemon
+  will not start, so a rollback must drop them from the file first (same
+  precedent as `status_timeout_secs`).
+
+### 2026-11-29, ratchets, #2181
+
+The fourth timing ratchet, `crates/xtask/tests/production_deadline_ratchet.rs`,
+flags a test that arms a named production deadline on the real clock. Its
+registry holds the budget-named `Duration`/`_ms` constants of `crates/*/src`
+below the hang guard (harvested automatically, never `crates/test-support`)
+plus every item a `// production-deadline: #<issue> <reason>` comment marks: a
+constant the harvest cannot see, or a carrier `fn` that takes a marked
+deadline to the ambient clock, so a test that calls the carrier runs it. A valid
+marker that names no item (a doc comment or an attribute line in between) is
+itself a failure, like a malformed one. A finding is a registered constant in a
+`tokio::time::timeout` first argument, in a `sleep(..)`/`sleep_until(..)`
+argument, on the right-hand side of a budget-named field, assignment,
+`const`/`static` or `let` binding, in the argument position of a budget-named
+parameter of a call to a same-file `fn` (the `capabilities.rs` probe shape
+`run_semver_probe(&tool, VERSION_PROBE_TIMEOUT, .., &Instant::now)`; exempted by
+`start_paused` unless the call also hands that fn's clock parameter the ambient
+`Instant::now`, and not a finding at all when it hands an injected clock), or a
+registered carrier in call position — plus every call in test code of a
+test-local `fn` whose own body holds such a finding, chains included (the call
+inherits the helper's clock: only an all-tokio-timer helper body is virtualized
+by the caller's `start_paused`). A budget-named field, parameter or argument
+counts only where the same file arms a clock (`Duration::from_*`, an `Instant`,
+`tokio::time::timeout`/`sleep`, `sleep_until`, `thread::sleep`); a config-only
+budget a test only serializes or validates, in a file that never arms a clock,
+is not a finding (the fixture
+`a_config_only_budget_field_is_not_flagged_but_the_armed_one_is`).
+A `start_paused = true` item exempts tokio
+timers and such deadline arguments, but never a carrier (the real carrier runs
+on the std clock with a blocking run) and never `thread::sleep`.
+The per-file baseline may only go down; a test that legitimately arms a
+production deadline on the real clock takes the usual
+`// timing-allowed: #<issue> <reason>` escape.
+
+Inside test code the marker still registers the `const`/`static` it names, but
+never an `fn`. That is what makes the named-constant timer shape governable:
+the record-only `RECORD_WINDOW` of `crates/cli/tests/claude_package.rs` — the
+constant that slipped past the literal deadline ratchets because a timer
+argument names no literal — opts itself into the registry by marker, and its
+one real-clock arming takes the `timing-allowed` escape (#495). An unmarked
+test-defined budget stays outside the registry: the test chose that budget,
+and marking it is the deliberate step that puts its timer and budget uses
+under the ratchet.
+
+Names and calls resolve to what the file itself defines, so a lexical scan
+does not count a namesake: a name the file defines itself (a `const`/`static`/`fn`
+anywhere in it) shadows the cross-file registry unless that same file
+registers the name (its own marker, or its own production harvest) — the local
+`SWEEP_GRACE` of `crates/daemon/tests/systemd_durable_worker.rs` is not the
+`SWEEP_GRACE` of `crates/cli/src/service/settings.rs`. A call resolves to the
+defining item: an associated `fn` counts only through its own impl block
+(`Fixture::new` never makes `Vec::new`/`Command::new` count), and a method
+call `.name(` only when the file defines or imports no other item of that name.
+
+What the ratchet flags and what it does not, per the two #2181 shapes. A
+test-local `fn` whose body arms a real-clock deadline is a helper and its
+callers are flagged (chains included, the call inheriting the helper's clock;
+the `Rig::start` -> `Rig::start_with` fixture mirrors the chain of
+`crates/daemon/tests/health_socket/project_candidates.rs`). The pre-existing
+call sites are flagged: a test that calls the marked carrier by name (the
+`validate_definition_launch` call sites, from daaf6049a) and one that hands the
+constant to a budget-named parameter of a same-file `fn` (the
+`capabilities.rs:1576` probe call, from b26d8edf1). The #2111 shape — the
+indirect reach through `session.new` — is not flagged.
+Not flagged, as known gaps filed as design questions on #2181: the #2169
+shape, where the deadline reaches the test through a `Default` config
+(`..SessionRegistryConfig::default()` -> `CandidateConfig::default()` ->
+`DEFAULT_DEADLINE`, the real pre-fix `Rig::start_with`) and the test file names
+no registered constant — no lexical rule follows the `..T::default()` reach —
+and the indirect RPC reach of #2111, where `package_methods.rs` sends
+`session.new` over a real socket and the daemon's handler reaches the carrier.
+Flagging either needs syn/rust-analyzer resolution or an opt-in carrier marker.
+
+Test-code classification is the layer that decides whether a line is test code
+at all, and a defect there misclassifies production lines as test-code hits: a
+field-level `#[cfg(test)]` inside a struct literal must not extend the test span
+over the following production fields. The classifier rejects a path prefix (`::`)
+when it reads a field (`pohunek_test_support::hold_image!();` is not an
+`ident :` field) and terminates the span at a depth-0 `;` as a safety net
+(`a_cfg_test_field_does_not_extend_over_the_following_struct_fields`); the two
+production lines in `crates/daemon/src/session/mod.rs` that the defect had
+counted are no longer findings.
+
+### 2026-11-29, plugin kit publication, #2466
+
+- Publication of the kit bundles is live: the owner-side setup of #2465
+  (the kit repository `pohunekd/pohunek-plugin-kit`, the GitHub App
+  `pohunek-kit-publisher` and the `plugin-kit-publish` environment with the
+  `PLUGIN_KIT_APP_ID` variable and the private-key secret) exists, so the
+  `plugin-kit-publish` job no longer skips. The first nightly prerelease
+  `nightly-20261127-fb689975ea89` was created as a draft with
+  `SHA256SUMS`, uploaded and published by publish run 45948025900 from the
+  scheduled CI run 45944045960; both bundles verify with
+  `gh attestation verify` against the `release-evidence.yml` signer
+  workflow on `refs/heads/main`. Re-verified at this head: the scheduled
+  CI run 46227831602 published the prerelease
+  `nightly-20261129-99501c11b5b0` (publish run 46230179743), both
+  bundles pass `gh attestation verify` against the same signer
+  workflow on `refs/heads/main` with `--deny-self-hosted-runners`, and
+  a deliberate wrong `--source-ref` fails the check.
+- The kit-bundle section of
+  [plugin repositories](guides/plugin-repositories.md) states the live gate
+  (the job skips while `vars.PLUGIN_KIT_APP_ID` is empty) instead of the
+  stale "publication stays gated until the setup" sentence.
+
+### 2026-11-29, changelog contract, #2479
+
+Changelog contract section 2 (version 2): a folded entry carries its own
+issue link exactly once — the fold appends `([#N](url))` only when the entry
+text does not already contain it, wherever that link sits (end, mid-sentence,
+inside a multi-issue citation). `scripts/changelog` has rendered it this way
+since #2478, and the shared fixture set carries a fragment that ends with its
+own link (`scripts/tests/fixtures/changelog/single/input/changelog.d/21-self-linked.md`)
+with regenerated byte-exact expected outputs, so every implementation's
+byte-exact test now sees the rule. A repository may additionally refuse own
+links in fragments at check time; the shared fixtures cover only the
+rendering rule. The sibling repositories (pohunek-companion,
+pohunek-companion-android, pohunek-work) adopt the amended section and the
+fixture in their own PRs linked on #2479.
+
+### 2026-11-29, attach ownership and offset reattach, #2533
+
+- One attached client is the session's owner: the owner's size drives the PTY
+  and only the owner's input is written; viewers are dropped (input) or refused
+  (`session.resize` with `attach`, `not_attach_owner`). `session.inspect`
+  reports the owner and the attached clients in `attach_ownership`. A CLI
+  attach prints a notice when it attached as a viewer. See [Sessions](concepts/sessions.md).
+- A reattaching client may ask for the framed attach stream
+  (`stream_format: "framed"`) and present a resume point, so a short outage
+  replays only the missing bytes instead of a full repaint; the fallback stays
+  the snapshot repaint. See [Sessions](concepts/sessions.md).
+
+### Review round 2 (PR #2617, Opus review of the 2617 head)
+
+- A framed resume at the ring end (`after_offset == next_offset`) is an empty
+  replay range and starts the stream: the daemon treats a framed resume as
+  started, so the first live `output` frame is accepted instead of failing
+  with "live output before its repaint". (finding 1, R12)
+- The CLI never writes the terminal mode cleanup before a resume: a framed
+  stream that ends closed with a resume point keeps the screen and modes
+  across the reconnect, and no retry line is printed between the streams; the
+  cleanup is written lazily only when the reattach falls back to a snapshot
+  repaint, which then lands on a reset terminal exactly like a fresh attach.
+  (finding 2, R19/R20)
+- The resume point is recorded only after a complete repaint: `snapshot`
+  frames carry their fragment position (`fragment { offset, total_bytes }`,
+  additive in the public window 5..=5, v9 worker wire), and a cut inside the
+  repaint leaves no resume point, so the next attach starts from a snapshot.
+  (finding 3, R14/R25)
+- The CLI decodes frames through `tolerant::from_slice`: a frame kind a newer
+  daemon added maps to `unknown` and is ignored whole while later frames still
+  apply. (finding 4, R24)
+- Ownership: a returning owner re-claims within the grace window through its
+  stable `client_label`; when the grace lapses, the oldest connected viewer is
+  promoted; `pohunek attach --take` is the explicit override; a `take` whose
+  token never redeems restores the displaced owner; clients are recorded at
+  redeem, not mint; ownership entries are pruned on release and on session
+  removal. (finding 5 + LOWs, O7/O8/R28/R29/R30)
+- Resume safety: an offset ahead of the ring, a geometry change (a resize
+  after the resume point or the attach's own dimensions), or a replay range
+  holding `CSI 5 n` / `CSI 6 n` / `CSI c` / `OSC 11;?` / `OSC 52` / `OSC 9` /
+  `OSC 777` falls back to the snapshot seed; the list is the query set the
+  terminal tracker answers, so a query answered while detached is never
+  answered again from replayed bytes (#2622 merge); the scan runs over the
+  contiguous ring range so split sequences are seen whole; resume never
+  replays terminal-side-effect sequences. (findings 6/7, R6-R11)
+- The resume identity is re-checked at redeem (mint AND redeem), and framing
+  is decided once at mint: the echo appears only with a live runtime identity
+  and a resume-capable (v9) worker; a framed token that lost either at redeem
+  is refused with `session_runtime_changed`, never silently raw. (LOWs, R26/R27)
+- A terminal shorter than the menu rows sends no resume point on the next
+  attach (the stderr retry line stays as today). (R21)
+
+### Worker protocol window 8..=10 (main at #2611, worker protocol 10 and session search)
+
+- The private worker protocol moved to version ten for retained-output search,
+  with the window at `8..=10` (`PREVIOUS_VERSION` 8, `CURRENT_VERSION` 10).
+  Attach ownership and the offset resume stay gated on
+  `ATTACH_RESUME_VERSION` (9): a version-nine-or-newer worker carries the
+  `owner` field on `AttachStart` and the `AttachOwnership` stream frame, a
+  version-eight worker gets neither and counts every attach stream as its
+  owner, and the daemon clears the role on a connection that negotiated below
+  nine. The search capability gate is untouched and stays on
+  `OUTPUT_SEARCH_VERSION` (10).
+
+### 2026-11-29, the worker answers basic terminal queries while detached, #2535
+
+- A program running with no client attached used to wait out its own timeout
+  for every basic terminal query it asked (`CSI c`, `CSI 5 n`, `CSI 6 n`):
+  measured at the program's full wait before the change (5.0 s per query for a
+  naive waiter; ~106 ms of nvim's startup), ~0 ms after it.
+- The worker now answers exactly those three, while no attach stream is live:
+  DA1 with the conservative identity `CSI ?62 c` (VT200-class, no optional
+  feature — a program reads its finer capabilities from `TERM`), DSR 5 with
+  `CSI 0 n`, and CPR from the tracked cursor at the query. Each query is
+  answered once; replies are written between input plans and attach frames.
+- The worker answers none while a client is attached: the attached terminal
+  answers its own queries and the pass-through rule is unchanged, so a silent
+  attached terminal behaves as before. The DEC private forms are not answered.
+- Measured with Ghostty 1.4.0 as the reference terminal: it answers DA1 with
+  `CSI ?62;22;52 c` and DSR 5 with `CSI 0 n`, promptly.
+
+### 2026-11-29, pohunek attach reports itself through OSC 7577, #2541
+
+- `pohunek attach` now reports itself to the terminal through OSC 7577, the
+  Program Resume Protocol (rev 0.5): when the terminal set `OSC7577_TOKEN`, the
+  client sends one report naming its own absolute path, `attach` and the
+  session target as the resume command right after the stream is up, and
+  `clear=1` when the user detaches on purpose (Ctrl-] or the menu detach).
+- Without the token the attach sends nothing; the token never leaves the
+  environment, only the mac proves it was read. A stream that ends for any
+  other reason sends nothing — the terminal ending is when the record is still
+  needed.
+- The mac computation is pinned against the specification's four published
+  test vectors (token `dummy-token-replace-me`), and the emitted bytes are
+  pinned end to end: a real `pohunek attach` on a pseudo terminal is captured
+  and its report's mac recomputed in the test from the specification's
+  formula. Terminal-side acceptance and resume are not verified here — no
+  installed terminal implements the protocol yet (Ghostty 1.4.0 sets no
+  `OSC7577_TOKEN`) — so the issue stays open for that confirmation.
+- Pohunek's native resume binding stays the source of truth for sessions; the
+  report only brings the attach client back.
+
+### 2026-11-28, snapshot model id + format_version, #2538 P3a
+
+- Every `TerminalSnapshot` that crosses a wire now carries `model` /
+  `format_version` (issue #2538 P3a), on all three layers:
+  `pohunek_terminal::TerminalSnapshot` (`model: ScreenModelId`,
+  `format_version: u32`, both `#[serde(default)]`, decoding old JSON as
+  `vt100`/1), `worker_protocol::TerminalSnapshot` (`model`/`format_version`
+  as `Option`, `skip_serializing_if` when absent), and the public
+  `protocol::SessionScreenResult` (`screen_model`/`format_version` as
+  `Option` with `ts(optional)`). `ScreenModelId` is `vt100` or `libghostty`
+  (snake_case on the wire) and `CURRENT_FORMAT_VERSION = 1` in
+  `crates/terminal/src/snapshot.rs`; the worker wire stays at version 9
+  (window 8..=9) and the public protocol at 5..=5 — the fields are additive
+  in both directions (no `deny_unknown_fields` on any receiving derive in
+  either window), so no version bump. `wire_terminal`
+  (`crates/session-worker/src/server.rs`) copies both fields into the wire
+  snapshot, and the daemon (`crates/daemon/src/session/observation.rs`)
+  copies them into `session.screen`, omitting them when the worker did not
+  send them, so an N-1 worker produces exactly today's reply shape.
+- The case table (plan `a-31d1b862e65e` §4) is pinned: the 12 behaviour rows
+  in `crates/terminal/tests/screen_backend.rs`, `tests/links.rs` and
+  `crates/session-worker/tests/output_snapshot.rs` each assert the two new
+  fields, and the 5 wire rows (new/old worker x new/old daemon, restart,
+  vt100 reattach) live in `output_snapshot.rs`.
+- Golden fixtures are keyed by `(model, format_version)`:
+  `crates/terminal/tests/fixtures/<trace>.<model>.v<N>.{json,ansi}`, with one
+  ignored `regenerate_golden_*` test per model (run with
+  `cargo test --test screen_backend -- --ignored regenerate_golden`, review
+  the diff, commit; #2596 carries the regen doc).
+- The default model is NOT flipped in this slice: `crates/terminal/Cargo.toml`
+  keeps `default = []`, so `TerminalTracker::new` still runs vt100 and the
+  case-table row expecting `new` to report libghostty stays
+  `#[ignore = "flipped in P3b ..."]` until the P3b flip.
+- Source map: `crates/terminal/src/snapshot.rs`,
+  `crates/worker-protocol/src/data.rs` + `lib.rs`,
+  `crates/protocol/src/session.rs` + `lib.rs`,
+  `crates/session-worker/src/server.rs`,
+  `crates/daemon/src/session/observation.rs`,
+  `crates/terminal/tests/{screen_backend.rs,links.rs}` + `tests/fixtures/`,
+  `crates/session-worker/tests/output_snapshot.rs`, `sdk/ts` regenerated,
+  `docs/public-api.md`, `docs/architecture.md`, `changelog.d/`.
+
+### 2026-11-28, libghostty-vt becomes the default screen model, #2538 P3b
+
+- The default screen model is now libghostty-vt: `crates/terminal` builds with
+  `default = ["libghostty"]`, and `crates/cli`, `crates/daemon`,
+  `crates/session-worker` and `crates/xtask` forward it in their own
+  `default`, so `TerminalTracker::new` runs libghostty in every default build.
+  The case-table row that pins this (`new_reports_libghostty_in_its_snapshot_after_the_p3b_flip`)
+  is live again.
+- The vt100 product is the `--no-default-features` fallback build: no Zig on
+  PATH, no ghostty crate in the worker tree, no C library linked. The new
+  `terminal-vt100-fallback` lane of `ci.yml` proves it
+  (`cargo test -p pohunek-terminal --no-default-features` plus a
+  `cargo tree -p pohunek-session-worker --no-default-features -e normal`
+  assertion) and must never carry the `libghostty-vt` action step; the guard
+  test classifies it as `FALLBACK_LANES`.
+- Every cargo lane of every workflow now provides the pinned library through
+  the `libghostty-vt` / `libghostty-vt-macos` actions; `PENDING_LANES` in
+  `scripts/tests/test_libghostty_vt.py` is empty. The macOS lanes download the
+  cross-built `aarch64-apple-darwin` library as a run artifact from a
+  `libghostty-darwin` producer job (`ci.yml`, `release-evidence.yml`, and one
+  per row of `plugin-ci.yml`).
+- No protocol bump: `screen_model`/`format_version` stay optional on all
+  three wire layers (worker stays 9 with window 8..=9, public stays 5).
+- The seam's red-on-old row S4 (default-build selection) is red on the merge
+  base only by hand, because the base tree does not compile the dual-backend
+  scenario; the concrete mutation its manual how names is the Ghostty
+  backend taking title/progress from `HeadlessTerminal::title()/progress()`
+  instead of the shared byte-driven OSC tracker, which makes the model
+  selection observable in the snapshot (#2593 finding 7).
+- The fallback is the whole product, not just the terminal crate: the root
+  workspace dependency on `pohunek-session-worker` and plugin-kit's
+  `pohunek-daemon` dependency now carry `default-features = false`, and the
+  CLI/daemon forward `pohunek-session-worker/libghostty` in their `libghostty`
+  feature, so `cargo build --workspace --no-default-features` (and per crate
+  cli/daemon/session-worker) succeeds with `LIBGHOSTTY_VT_DIR` unset. The
+  `terminal-vt100-fallback` lane proves it for terminal, session-worker, cli,
+  daemon and the kit: the fallback CLI builds with
+  `--no-default-features --features embed-agent-skill` (the embedded agent
+  skill is not tied to the screen model, #2604 round 3) and the kit with
+  `--no-default-features --features daemon` (its own `libghostty` feature,
+  not hard-wired into `daemon`).
+- Rollback is six manifest lines, not one (the consumers forward the feature
+  in their own defaults): drop `"libghostty"` from `default` in
+  `crates/terminal/Cargo.toml`, `crates/cli`, `crates/daemon`,
+  `crates/session-worker`, `crates/xtask` and `crates/plugin-kit`. Proven by
+  applying exactly those six lines: with `LIBGHOSTTY_VT_DIR` unset the trees
+  of `pohunek-session-worker`, `pohunek-cli` and `pohunek-plugin-kit` (default
+  features) hold no ghostty crate and `pohunek-sessiond` plus the kit build
+  rc=0 with no Zig on PATH.
+- #2602: `gate-tests.yml` (the release gate and the nightly) runs
+  `--all-features`, so it now carries the `Provide libghostty-vt` step right
+  after the checkout, before the first cargo command; the pin lives in
+  `test_libghostty_vt.py`
+  (`test_the_release_gate_provides_the_library_before_its_first_cargo_step`).
+- Source map: `crates/terminal/Cargo.toml` (+ the four consumer manifests),
+  `scripts/tests/test_libghostty_vt.py`, `.github/workflows/{ci,gate-tests,plugin-ci,plugin-release,release-evidence,release}.yml`,
+  `crates/terminal/tests/screen_backend.rs`, `docs/development.md`,
+  `docs/architecture.md`, `docs/public-api.md`, `changelog.d/2538-p3b-default-flip.md`.
+
+### 2026-11-28, session search across output rings, #2556
+
+- `session.search` searches the retained output rings of live sessions with a
+  bounded regex: hit cap (per session and overall), deadline, and a
+  serialized-result ceiling, and a result of per-hit session target, match
+  cursor and line excerpt (clipped at a UTF-8 character boundary), so a
+  client jumps to the cursor with `session output`. Each scan runs on the
+  session's own worker over a snapshot of its ring — one transient ring copy
+  per scan, at most eight in flight — on a dedicated data stream off the
+  worker's control connection (worker protocol 10 adds the capability-gated
+  `SearchOutput` open and the `Search` stream mode, window `8..=10`; version 9
+  never shipped, and the shipped release's workers negotiating at most 8 must
+  stay adoptable), so input, resize and event forwarding never wait behind a
+  search. The daemon fans out over the selected sessions — an empty target
+  list searches every live managed session — skipping a worker that predates
+  the method (`search_unsupported`) or whose scan would start after the
+  deadline (`deadline_truncated`) instead of failing the call. The skip-reason
+  enum is tolerant on clients: an unknown value from a newer daemon decodes as
+  `unknown` and displays as `unknown`. The CLI command is `pohunek session
+  search <regex> [--session <target>]... [--all-hosts] --json`; with targets on
+  several hosts, `--json` prints one `{hosts: [...]}` document. Scrollback
+  stays owner-private: excerpts are returned to the caller only, never logged
+  or persisted.
+
+### 2026-11-28, Linux Arm64 release archives, #2557
+
+- The release publishes `pohunek-cli-*` and `pohunek-daemon-*` archives for
+  `aarch64-unknown-linux-gnu` and `aarch64-unknown-linux-musl`, alongside the
+  x86_64 and Apple Silicon ones. The Arm64 builds run natively on the
+  `ubuntu-24.04-arm` image (still the glibc floor of the shipped binaries, so
+  the `glibc-check` reasoning is unchanged) in a new `binaries-arm` job of
+  `release-build.yml`, kept separate from `binaries` because a job whose
+  `runs-on` is an expression may not use the rust cache and because the arm
+  cache must never restore the x86_64 `ci-` entry. mold and sccache ship
+  x86_64 binaries only, so the arm job links with the default linker and
+  builds without sccache; the rust cache key `release-linux-arm` covers it.
+- The libghostty-vt pin gains the `aarch64-linux-gnu.2.39` and
+  `aarch64-linux-musl` Zig targets. Each workflow's cross-build producer job
+  (`libghostty-cross`, renamed from `libghostty-darwin` in `release-build.yml`
+  and `release-evidence.yml`) cross-builds the Arm64 Linux libraries with the
+  pinned x86_64 Zig and hands them to the arm64 jobs through the new
+  `.github/actions/libghostty-vt-linux-arm` action, which mirrors
+  `libghostty-vt-macos`: download, native `--probe-native`, `--verify`, export
+  `LIBGHOSTTY_VT_DIR`. The ci.yml producer keeps its `libghostty-darwin` id
+  (the reuse machinery pins it) and now runs on every pull request, so the
+  Arm64 lane always has its library.
+- The compatibility machinery declares the two targets: `DECLARED_TARGETS`
+  gains them (`crates/xtask/src/attestation.rs`), `compat/matrix.json` gains
+  the eight rows (four runtimes × two targets), and
+  `scripts/release-workflow/row-matrix` maps them to `ubuntu-24.04-arm` with
+  per-architecture daemon patterns. The row and smoke artifacts carry the
+  runner in the name (`attestation-<runner>`, `release-consumer-<runner>`,
+  `row-results-<runner>`, `matrix-junit-<runner>`) because two Linux runners
+  of different architectures now upload to one run and an artifact name
+  collision fails the upload. The archive smoke runs one leg per daemon
+  architecture, with explicit selectors, so no leg ever runs the other
+  architecture's archive.
+- The release policy (`packaging/release-policy.json`) lists the four new
+  archive slots; everything downstream (assembly, catalog, inventory,
+  attestation) is data-driven from it.
+- CI runs the worker and platform contract tests on an Arm64 Linux runner: the
+  new `worker-contracts-arm` lane runs clippy and nextest for
+  `pohunek-platform`, `pohunek-paths`, `pohunek-worker-protocol` and
+  `pohunek-session-worker`, plus `-p pohunek-cli --test all daemon_packaging` (the
+  `install-daemon.sh` acceptance, exercised natively on the target
+  architecture). It uploads no JUnit report: the same tests already report
+  from the x86_64 lanes, and the duplicate check reads those. The
+  `test-selection-verdict` gates the lane; it never skips but on the docs-only
+  path, and it is not a reuse consumer.
+- `scripts/provision-hermes-compat` gains the pinned CPython
+  (`3.12.13+20260807`, `install_only_stripped`) for `Linux/aarch64`, so the
+  release-mode Hermes verification of the Arm64 archives runs on the arm64
+  builder.
+- The Hermes operator guide (and with it the operator skill of
+  `pohunek.runtime.hermes`, bumped to 1.3.1 so the version gate accepts the
+  changed payload) names the Arm64 Linux attestation targets next to Linux
+  x86_64 and Apple Silicon.
+- The Linux plugin kit bundle stays x86_64-only (`kit-linux`); the tap and
+  Homebrew side is untouched (the issue does not name it).
+
+### 2026-11-28, owner holds in one assistant decision, #2558
+
+- `pohunek setup` and `pohunek service upgrade` take one decision about the
+  assistant package that also honours your hold: a version you selected and
+  disabled, or an installed package with no selected version, is left as it is
+  by both, with a hold (`setup_incomplete`) naming the `plugin enable` (and,
+  where a selection must move, `plugin select`) steps. With no selection the
+  hold names the newest healthy installed version; when every installed
+  version is revoked or faulted it stands only with the listing known and
+  names the undo the listed digest's record gives. Setup used to replace such a selection with the
+  version the index lists; it no longer does, so the promise of
+  [the install guide](guides/setup.md) holds and a launch that finds the
+  package held names the same steps instead of installing. Whether the upgrade
+  step asks the index at all is still decided by the package's status against
+  the core (a current package asks no index); the hold itself lives in the one
+  shared decision. The hold stands only for a healthy listed digest: a listed
+  digest the daemon holds revoked is refused, and a faulted one installed
+  again, even under your hold, because a revoked digest is never something to
+  enable and a faulted install is repaired, not held. Your disable wins even
+  over a revoked or faulted selected version: nothing installs enabled and
+  selected over it, and the hold names an install and select of the healthy
+  listed version, never an `plugin enable` of a revoked digest. When an
+  install restores a faulted root under your hold, both commands re-read the
+  daemon and re-decide, so the upgrade reports the same `held` outcome with
+  the hold's command instead of a failure.
+
+### 2026-11-28, socket endpoint check on TrustedDir validation, #2563
+
+- The local socket resolver's private-endpoint check now reuses the
+  `pohunek-platform` `TrustedDir` validation (one implementation), so it also
+  covers ancestor directories and extended ACLs, not just the entry's own
+  symlink, owner and mode bits. The typed client errors are unchanged;
+  `UnsafeEndpointReason` gains `UnsafeAncestor` and `UnsafeAcl`.
+
+### 2026-11-28, project name cap, #2580
+
+- A custom project display name (`project add --name`, `project rename`) is
+  capped at `MAX_PROJECT_NAME_BYTES` (128 UTF-8 bytes, `crates/protocol`); an
+  over-cap name is refused with `bad_request` naming the cap and the given
+  length, on the daemon and in the CLI before dialing. One maximal record can no
+  longer push a `project.list` reply over the 1 MiB control line.
+
+### 2026-11-28, protocol wording after the 8..=9 window, #2583
+
+- Docs, test names and comments no longer describe a connection that negotiated
+  worker protocol 7: with the window at 8..=9 that cannot happen. The
+  revision-less snapshot shape is now named the journal-snapshot (offline
+  journal) case everywhere, and "worker protocol 8" in prose reads "protocol 8
+  or newer", since a v9 worker negotiates 9.
+
+### 2026-11-27, list count bounds, #1110
+
+- `project.actions` resolves at most 3200 actions (`MAX_PROJECT_ACTIONS` in
+  `crates/daemon/src/project/config.rs`); above the bound, or when the reply
+  would exceed one control line, the daemon answers
+  `runtime/project_actions_too_large` instead of an unframeable line. All
+  config names (action, template, prompt, agent, profile, …) are capped at 128
+  bytes (`MAX_CONFIG_NAME_BYTES` in the same file); an over-cap name is
+  refused with `runtime/invalid_name` and never echoed or truncated, so even
+  a name longer than a control line gets a frameable error reply.
+- The daemon's `host.discover` reply is bounded at 1500 peer records
+  (`MAX_HOST_DISCOVER_RECORDS` in `crates/daemon/src/api/handler/host.rs`) and
+  checked against the control-line limit; above either bound it answers
+  `runtime/host_discover_too_large`. Peer records cap their supplied fields at
+  build time (`MAX_HOST_NAME_BYTES` 63, `MAX_HOST_FQDN_BYTES` 253,
+  `MAX_HOST_PEER_ID_BYTES` 64, `MAX_HOST_DAEMON_VERSION_BYTES` 32 in
+  `crates/protocol/src/discovery.rs`): an over-cap field is omitted and named by
+  the record's bounded `reason` (`identity_too_large`,
+  `daemon_version_too_large`), never echoed, so one hostile peer cannot
+  inflate the reply. The local record's `reason` is a probe code instead
+  (`local_probe_timeout`, `local_probe_failed`, `local_daemon_error`; the
+  probe's error detail stays in the daemon's WARN log). Discovery itself, its
+  cache and its range forwarding are unchanged. Both codes are additive and
+  need no protocol bump.
+- `package.list` keeps its existing registry bound: at most `MAX_PACKAGES`
+  (1024) installed packages (`crates/package/src/registry.rs`), whose records
+  are text-free, so a full registry lists in one control line.
+  `session.runtime_inventory` is not a wire method and stays removed.
+  See [Projects](concepts/projects.md) and [Remote hosts](guides/remote-hosts.md).
+
+### 2026-11-27, worker protocol window 8..=10, #2536
+
+- The private worker protocol window changes: `PREVIOUS_VERSION` is now 8 (was 7)
+  and `CURRENT_VERSION` is now 10 (was 8). Protocol 9 adds the framed attach
+  stream, its resume point, the attach-role fields and the `snapshot` fragment
+  split of #2533 and #2536; protocol 10 adds the capability-gated retained-output
+  search of #2556. A worker whose newest protocol is 7 (started by a 0.35-or-older
+  daemon and still running) is outside the window: the daemon does not adopt it,
+  and the upgrade preflight reports its session as `would_not_be_adopted` with
+  `worker_protocol_incompatible`, so the upgrade refuses without
+  `--accept-runtime-loss`; the session must be relaunched.
+  A worker started by 0.36 through 0.45 speaks `7..=8`, so it negotiates protocol
+  8 and stays adoptable.
+- Protocol 8 is the floor, so the daemon always sends `RecordActiveIdentity` and
+  `ReleaseActiveIdentity`, and the worker snapshot always carries the forwarded
+  claim's label, origin and reported session, the active identity revision, the
+  write acknowledgement's `submit_mark_ns` and the `prompt_accepted_sequence`.
+  The `session.active_identity.not_durable` cause `worker_protocol_v7` is gone.
+
+### 2026-11-27, libghostty-vt screen-model seam, #2538
+
+- `pohunek-terminal`'s `TerminalTracker` now runs one of two screen backends:
+  vt100 (the default in this slice) or libghostty-vt, selected per build with
+  the `libghostty` cargo feature and per tracker with
+  `TerminalTracker::with_model(ModelKind, ..)`; the running model is read back
+  with the public `TerminalTracker::model()`, which the plan accepts:
+  `TerminalTracker::snapshot` fills `TerminalSnapshot::model` from it (#2593
+  finding 10). The FFI moved from the spike
+  into the new `crates/terminal-ghostty-sys` crate, the only crate that may use
+  `unsafe`; `pohunek-terminal` keeps `#![forbid(unsafe_code)]`. OSC title,
+  progress and OSC 7501 probes stay byte-driven and shared between the models,
+  so the worker protocol's snapshot and probe contract does not depend on the
+  screen model. No CLI, protocol or config change: the feature is off by
+  default and no shipped binary links the library yet.
+- Source map: `crates/terminal-ghostty-sys/src/lib.rs` added.
+- `TerminalSnapshot::visible_text` (and therefore `session.screen`'s
+  `visible_lines`) now means the active screen rows only, on both backends:
+  the libghostty backend reads them cell by cell through the sys crate's
+  `HeadlessTerminal::visible_text`, so the scrollback the library retains can
+  no longer grow a snapshot past the screen (the `format_plain` history view
+  stays available to the spike only). Stated for embedders in
+  `docs/public-api.md` under `session.screen`.
+
+### 2026-11-26, project.list paging, #1110
+
+- `project.list` accepts `limit` and `cursor`; a page is ordered by id and `cursor` is
+  the id of its last project, so a rename between pages cannot move a project across
+  the cursor. The client sorts the walked set by label, then id. A result that does not fit one control line answers `runtime/project_list_too_large`
+  instead of a frame the client refuses; the parameters and the code are additive and
+  need no protocol bump.
+- The Rust SDK `Client::project_list` and `pohunek project list` page through the whole
+  set, 200 projects at a time, and halve the page when the daemon reports it too
+  large. The TypeScript SDK does not page yet (tracked in #2570).
+  See [Projects](concepts/projects.md).
+
+### 2026-11-26, session.list paging, #1110
+
+- `session.list` accepts `limit` and `cursor` (the id of the last session of the
+  previous page) and orders sessions by id. A result that does not fit one control
+  line answers `runtime/session_list_too_large` instead of a frame the client
+  refuses; both parameters and the code are additive and need no protocol bump.
+- The Rust SDK `Client::session_list` and `pohunek session list` page through the whole set,
+  200 sessions at a time, and halve the page when the daemon reports it too large.
+  The TypeScript SDK does not page yet (tracked in #2570).
+  See [Sessions](concepts/sessions.md).
+
+### 2026-11-26, external-client contract: subscription lag, heartbeat, local socket resolver, #1314
+
+- `subscribe` streams now send `subscription_lagged {channel, skipped}` before any
+  later event of that channel when a slow subscriber lost events; the client
+  re-seeds with `session.list` (session channel) or `notification.list`
+  (notification channel). A lag is per channel, never per connection.
+- `subscribe` accepts optional `{heartbeat_ms}`; the daemon then sends `heartbeat`
+  events while the stream is quiet. `host.inspect` carries `subscribe_heartbeat
+  {min_ms, max_ms}` on a daemon that serves it; an out-of-range value is
+  `heartbeat_out_of_range`. The new `[subscriptions]` table of `service.toml` holds
+  the channel capacities and the heartbeat bounds.
+- `pohunek-client` exports `local_socket_path()` with typed `local_socket_*` errors
+  and `Client::subscribe_with_options`; `pohunek-paths` checks that an existing
+  runtime directory and socket are private. All changes are additive within the
+  current protocol version.
+- Source map: `concepts/` need no change; `assistant/source-map.md` lists the three
+  new files (`crates/protocol/src/subscription.rs`,
+  `crates/daemon/src/api/handler/subscribe.rs`, `crates/client/src/local_socket.rs`).
+
+### 2026-11-26, service check and assistant upgrade consistency, #2501
+
+- `pohunek service check` refuses a pending `refresh-path` record over a `service.toml` of
+  an earlier schema with `service_refresh_config_schema` and the hint `service upgrade`
+  gives, instead of planning a clean roll back. Both read the file through
+  `refresh::load_installed_config`; the check does so last in `finish_check`, after the
+  adoption preflight, as the upgrade does.
+- `setup_assistant::decide` is the one decision about the listed assistant package for
+  `pohunek setup` and `pohunek service upgrade`. A listed digest the daemon holds revoked
+  is refused by both with the same text (the upgrade reports `failed`), a faulted one is
+  installed again by both, and an enabled but unselected one is held with `plugin select`
+  only; a disabled one names `plugin enable` and `plugin select`. A `package.list` error
+  is a gap in setup, as it is a `failed` result in the upgrade step.
+- The release upgrade harness asserts the `assistant` object of the real
+  `service upgrade --from --no-assistant-package` run. The test-only `upgrade_assistant`
+  library module stays public: the harness stages neither an older selected package, nor a
+  revoked or faulted digest, nor a stopped daemon, nor a loopback index.
+
+### 2026-11-26, operator messages, #2508 #2509 #2540
+
+- `session_cwd_missing` (runtime) carries the recovery hint `the working directory <abs path>
+  does not exist; nothing was started`. When the directory is the assistant working
+  directory (`<data_dir>/assistant`, shared through `pohunek_paths::ASSISTANT_WORKDIR_SUBDIR`),
+  the hint adds that `pohunek assistant` creates it. The error code and JSON shape are unchanged.
+- The `session_input_not_ready` message reads the activity once: a `blocked` agent is a kept
+  create, so the "raise input.initial_startup_grace_ms" sentence never sits next to
+  `last activity: blocked`.
+- `pohunek session new` (human output) prints a `waiting on a dialog` line when the kept session
+  is `blocked` and the daemon reports the initial input as not delivered, with or without
+  `--input-ack-timeout-ms`; it names `pohunek session screen <id>` and `pohunek attach <id>`
+  (`<host>/<id>` for a session on another host).
+- Claude package 2.3.1: `claude-accounts add <name>` reports `<name>` in its success message, and
+  `claude-accounts add` runs on macOS: its wrapper step passes `--` before the mode (`chmod -- 755 file`),
+  because BSD `chmod` reads a `--` after the mode as a file name.
+
+### 2026-11-26, usage-limit sighting budget split by marker class, #2527
+
+- The usage-limit screen journal (`session.program_status.limit_screen`) keeps a separate
+  budget of 16 sightings per runtime launch for the bare phrases (`usage limit`, `weekly
+  limit`) and for the specific phrases. A transcript that quotes a bare phrase can no
+  longer spend the budget a real limit hit needs.
+- The `further usage-limit screen sightings suppressed` line now carries `marker_class`
+  (`generic` or `specific`) and is written once per class.
+- A screen that names a bare phrase and later a specific one is sighted once more, as
+  the specific sighting; a screen that falls back to a bare phrase is not sighted again.
+- The sighting and unmapped-record bounds are per runtime launch, not per session: the
+  detector is rebuilt on create, recover and reconcile. `guides/claude-package.md`,
+  `architecture.md` and `runbooks/claude-canary.md` say so.
+
+### 2026-11-26, libghostty-vt build infrastructure, #2538
+
+- The release and CI builds can provision the pinned libghostty-vt static
+  library (`scripts/libghostty-vt.pin.toml`, built by `scripts/build-libghostty-vt`
+  with the pinned Zig) through the `libghostty-vt` and `libghostty-vt-macos`
+  actions; no Pohunek binary links it yet, so no CLI, protocol or concept
+  changes.
+- The release evidence attests the pin (library version and commit, both
+  tarball sha256, Zig version and sha256, signing key) as
+  `libghostty-vt-evidence`, next to the archive checksums.
+- Source map: no assistant-visible path changed.
+
+### 2026-11-26, session.screen links, #2542
+
+- `session.screen` and `pohunek session screen --json` carry an optional `links`
+  array: `http(s)` URLs matched in the visible text (including a URL wrapped at
+  the right margin) and OSC 8 hyperlinks, each as `{url, source, row, col}`.
+  `host.inspect` reports `session_screen_links_supported`. The links are data
+  only; a URL over the configured length is omitted, and an OSC 8 anchor is
+  dropped once its text scrolls away or is overwritten. See
+  [Sessions](concepts/sessions.md).
+
+### 2026-11-26, session rm of a failed session with split runtime identity, #2543
+
+- `runbooks/debug-session-runtime.md` says that a repeated
+  `session_runtime_commit_stale` from `session rm` on a `failed` session with a `lost`
+  runtime is not a concurrent commit; the daemon now accepts the rewrite when the
+  stored record's two runtime instance copies disagree.
+
+### 2026-11-26, onboarding guide does not probe the disk or git, #2545
+
+- `guides/onboarding.md` (Profiles) takes a second Claude or Codex config home only
+  from the user; `pohunek integration status --all-profiles --json` only excludes
+  homes that a profile already uses. The agent no longer loops over
+  `~/.claude-*` and `~/.codex-*` to test for settings files.
+- `guides/onboarding.md` (Projects, step 5) adds `--base-branch` only when the user
+  names one; the agent no longer runs `git symbolic-ref` for it.
+- Both commands are outside the automatic-mode allowlist and stopped the session on a
+  permission prompt (pohunekd/omarchy#40).
+
 ## 0.45.0
 
 ### 2026-11-26, shell-session agents are not attributed through the transcript store, #2531
