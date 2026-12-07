@@ -62,6 +62,32 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    scripts/release <patch|minor|major|X.Y.Z> [--notes FILE]
    ```
 
+   Before it writes anything, review the official plugin snapshot the release
+   takes. The script runs `cargo xtask plugin sync-lock` on the release tree
+   and commits the rewritten `packaging/official-plugins.lock.json` with the
+   version bump, so the release records the official set of its day. Run the
+   same command yourself first to see the diff: it reads the published signed
+   index, verifies it, and records one entry per official plugin at its highest
+   admitted version. `cargo xtask plugin lock-check` prints the drift without
+   writing (it fails when the index no longer authorizes a locked archive, and
+   warns when the index admits a newer one). `--skip-plugin-lock` keeps the
+   committed snapshot when the release must run offline; the check still runs.
+   A plugin that cannot pass the release proof is not deleted by a flag here:
+   the index revokes or re-admits it, and a core pull request updates the lock
+   (see [Release snapshot](../../docs/knowledge/guides/plugin-repositories.md#release-snapshot)).
+   A hotfix that must leave a plugin out, or hold it at one version, edits the
+   reviewed `packaging/official-plugins.exclusions.json` instead of the lock:
+   `sync-lock` applies it, records the applied exceptions in the lock, and
+   refuses an unknown package id or a malformed entry by name. A pin resolves
+   only to a version the current index still lists with the digest the previous
+   lock records, so a version the index revoked is refused by name instead of
+   being copied across; `lock-check` exempts the pin from the drift warning
+   alone and keeps its revocation check. When every official runtime package is
+   excluded, the lock is empty and the release proves zero plugins, so it ships
+   core only and is not blocked by the proof; `lock-check` fails an empty lock
+   whose exclusions do not cover every package the index publishes, because
+   such a lock was truncated rather than reviewed.
+
    The script files the `docs/knowledge/log.d/` fragments under `## X.Y.Z` in
    `docs/knowledge/log.md` and removes them (`cargo xtask docs log fold`),
    folds the `changelog.d/` fragments into a `## X.Y.Z - <UTC date>` section of
@@ -502,6 +528,14 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
 
 - Never publish from a red commit; the workflow will block it, so catch it
   locally.
+- The release runs `cargo xtask plugin sync-lock` and commits the rewritten
+  official plugin snapshot; do not hand-edit
+  `packaging/official-plugins.lock.json`. An exception goes in
+  `packaging/official-plugins.exclusions.json`, the reviewed input `sync-lock`
+  validates, so the tool stays the only writer of the lock. A failing `plugin
+  lock-check` (the index revoked a locked archive) stops the release: sync the
+  lock, review the diff and release from a commit that carries it. A pin does
+  not exempt an archive from that check.
 - Do not hand-edit versions or push a tag of this repository outside
   `scripts/release`. Step 9 edits and tags `pohunekd/plugin-assistant`, a
   separate repository; steps 10 and 10b change other repositories only through their

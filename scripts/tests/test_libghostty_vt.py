@@ -106,6 +106,7 @@ EXEMPT_LANES = {
     # cache is restored" (issue #2538 P3b).
     "release-evidence.yml:assemble",
     "release-evidence.yml:assemble-rehearsal",
+    "release-evidence.yml:plugin-lock",
     "plugin-release.yml:build",
 }
 # The vt100 fallback lane builds `--no-default-features` on purpose: it must

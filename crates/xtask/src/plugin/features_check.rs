@@ -50,6 +50,7 @@ use package::{
 };
 
 use crate::catalog::{descriptor_package, io_error, read_input, DESCRIPTOR_PATH};
+use crate::plugin::OFFICIAL_INDEX_URL;
 use crate::XtaskError;
 
 /// The registry snapshot, relative to the checkout root: the same file the
@@ -63,11 +64,8 @@ const PACKAGES_DIR: &str = "runtime-packages";
 const DESCRIPTOR_FILE: &str = "runtime.toml";
 
 /// The official index v2, fetched when `--index` names no file. Public, no
-/// token. Same value as `OFFICIAL_INDEX_URL_V2` in
-/// `crates/cli/src/commands/plugin_index.rs`, kept in sync by hand because
-/// `xtask` must not depend on the CLI crate.
-const OFFICIAL_INDEX_URL: &str = "https://github.com/pohunekd/pohunek-plugin-index/releases/latest/download/official-index-v2.json";
-
+/// token; the value lives in [`crate::plugin::OFFICIAL_INDEX_URL`].
+///
 /// Bound for every file read from disk (the snapshot, local descriptors, a
 /// `--index` document): the index limit the package crate enforces.
 const MAX_INPUT_BYTES: u64 = MAX_INDEX_BYTES as u64;
@@ -99,7 +97,7 @@ struct Requirement {
 
 /// A fetch that failed: either the check warns naming the URL and continues
 /// with the other sources, or the content is refused and the check fails.
-enum FetchFailure {
+pub(super) enum FetchFailure {
     /// A lost or refused transfer: warn and continue.
     Warn(String),
     /// Content over a size cap: fail like refused content.
@@ -192,12 +190,12 @@ fn local_requires(root: &Path) -> Result<Vec<Requirement>, XtaskError> {
 }
 
 /// Fetches `url`: a `file://` URL reads the file bounded and without
-/// following a final symlink, but only when the index document came from
-/// `--index <file>` (tests); every other URL must be `https://` and goes
-/// through `curl --fail` with pinned protocols, a timeout and a size cap. A
-/// failure carries the URL: a lost or refused transfer warns and skips, while
-/// content over a size cap fails like refused content.
-fn fetch(url: &str, max_bytes: u64, local_files: bool) -> Result<Vec<u8>, FetchFailure> {
+/// following a final symlink, but only when the caller named a local source
+/// (tests); every other URL must be `https://` and goes through `curl --fail`
+/// with pinned protocols, a timeout and a size cap. A failure carries the
+/// URL: a lost or refused transfer warns and skips, while content over a size
+/// cap fails like refused content.
+pub(super) fn fetch(url: &str, max_bytes: u64, local_files: bool) -> Result<Vec<u8>, FetchFailure> {
     if let Some(path) = url.strip_prefix("file://") {
         if !local_files {
             return Err(FetchFailure::Fail(format!(

@@ -2088,7 +2088,27 @@ plugins build on: the descriptor and manifest schemas, `runtime_api` and the
 runtime features, the integration handlers, the plugin kit, the reusable plugin
 workflows, the index format and verifier, and the release catalog. A plugin that
 needs a new core capability gets it in a core pull request first, behind a
-runtime feature. The four official runtimes (Pi, Codex, Claude Code and Hermes)
+runtime feature. Admission happens in the index, not in a core release: a core
+release takes the official set of its day from
+`packaging/official-plugins.lock.json`, the snapshot
+`cargo xtask plugin sync-lock` takes from the published signed index, and
+before it publishes it proves every locked plugin against its exact release
+artifacts from its own CI: it dispatches `.github/workflows/plugin-proof.yml`
+against each locked plugin's release assets and verifies the returned evidence.
+A plugin tag is immutable and can never gain a caller, so a proof that waited for
+one would stop every core release, a security hotfix included; that is why the
+proof runs from core and needs nothing from the plugin's workflows. The evidence
+attestation is therefore core's statement that these release assets work with
+these core binaries, and the archive's origin stays the plugin repository's own
+statement, verified separately with the index's admission predicate: the signer
+is core's reusable `plugin-release.yml` at the core tag the entry's `[source]`
+records, bound to that tag object and to the source commit. This slice does not
+yet bundle the
+locked plugin archives into the release archive or the signed catalog: a host
+installs those plugins from the plugin's own release through the index, and a
+release whose lock the index no longer authorizes never publishes
+([the guide](knowledge/guides/plugin-repositories.md#release-snapshot)). The
+four official runtimes (Pi, Codex, Claude Code and Hermes)
 are the only directories under `runtime-packages/` and `compat/`, and
 `cargo xtask docs check` refuses any other (`plugin-directories`); they are
 changed in place until they move to their own repositories

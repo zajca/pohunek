@@ -469,12 +469,193 @@ every checkbox links one doc line:
 
 ## Release snapshot
 
-From the release that ships the snapshot, a core release bundles the official
-set of its day from `packaging/official-plugins.lock.json`, a snapshot of the
-official tier of the index. The release proves every locked plugin against its
-exact artifacts before it ships, so an offline install of a release carries the
-official plugins that were proven with it. Plugins admitted after the snapshot
-install from the index.
+From the release that ships the snapshot, a core release takes the official set
+of its day from `packaging/official-plugins.lock.json`, a snapshot of the
+official tier of the index, and proves every locked plugin against its exact
+artifacts before it ships, from its own CI. The plugin archives themselves are not bundled into
+the core release archive or its signed catalog yet: a host installs a locked
+plugin from the plugin's own release through the index, exactly as it installs
+one admitted after the snapshot. What the release does with the lock is refuse
+to publish while a locked plugin is unproven.
+
+**The lock.** `packaging/official-plugins.lock.json` (schema 1) is the
+release's reproducible input. One entry per official runtime package, sorted by
+package id and at the highest admitted version unless the reviewed exclusion
+file pins it, with `repo`, `repo_id`, `tag`, `package_id`, `runtime_id`,
+`version`, `sha256`, `platforms` and `index_sequence` (the official index the
+entry was taken from). A context package serves no runtime and stays out of the
+lock.
+
+`cargo xtask plugin sync-lock` reads the published signed index, verifies it
+with the daemon's own verifier against the committed trust anchor
+(`packaging/runtime-catalog-anchor.json`) and channel file
+(`packaging/plugin-index-channel.json`), and rewrites the lock. The signed entry
+carries no source metadata: `[source]` is admission-only. The command therefore
+reads the source of every entry from the entries tree of the same index
+release, the tag `index-<sequence>` the index repository publishes with the
+document, and cross-checks it: the repository and the tag must be the ones the
+signed release URL names, the digest, platforms and URL must equal the signed
+entry, and the archive must be `<package_id>-<version>.tar.zst` in that
+release. No credential is involved; the lock is a committed file, so a change
+of the official set is a reviewed core pull request. An unchanged lock is not
+rewritten.
+
+`cargo xtask plugin lock-check` compares the committed lock with the live
+index. A locked archive the index no longer authorizes (its version dropped, or
+another digest admitted under it, which is how a withdrawn release is
+revoked) fails with exit 1; an index that admits a newer version than the lock
+carries only warns. The nightly CI tier runs the check, so the drift is visible
+every day, and the release refuses a revoked lock.
+
+**Reviewed exclusions and pins.**
+`packaging/official-plugins.exclusions.json` (schema 1) is the reviewed input
+for a hotfix that must leave an official package out or hold it at one
+version. `sync-lock` reads it, never the other way around, and stays the only
+writer of the lock. Each entry names `action` (`exclude` or `pin`), the
+`package_id`, a `reason`, and for a pin the `version`:
+
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "action": "pin",
+      "package_id": "pohunek.runtime.muse",
+      "version": "0.2.0",
+      "reason": "0.3.0 cannot pass the proof; hold the previous version"
+    },
+    {
+      "action": "exclude",
+      "package_id": "pohunek.runtime.cline",
+      "reason": "owner-approved drop while the plugin catches up with the core fix"
+    }
+  ]
+}
+```
+
+`sync-lock` refuses an unknown package id, a malformed entry, a duplicate, an
+unsorted list or a missing file by name before it writes anything. It records
+the applied exceptions in the lock's `exclusions` array, so the snapshot shows
+why an entry is absent or held. An `exclude` removes the package from the lock;
+a `pin` writes the index entry of that exact version, and only while the
+current index still lists it with the digest the previous lock records. A pin
+holds a version, never an archive the index revoked: a version the index
+dropped, or one it now lists with another digest, is refused by name.
+`lock-check` exempts the pin from the drift warning that the index admits a
+newer version above it, because holding that version is the reason the pin
+exists; its revocation check stays, like every other entry's. When every
+official package is excluded, the lock has no entries and records all the
+exclusions; the proof protocol then proves zero plugins and a core-only hotfix
+can ship. An empty lock whose exclusions do not cover every runtime package the
+index publishes fails `lock-check`: that file was truncated or emptied by hand,
+not reviewed. The proof step itself cannot see the index, so it only requires a
+reviewed exclusion record, and for an empty lock that also had no exclusion it
+is refused as a truncated file.
+
+**Release prep.** `scripts/release` runs `sync-lock` on the release tree and
+commits the result with the version bump (a rerun of an already bumped
+tree runs `lock-check` instead). `--skip-plugin-lock` keeps the committed
+snapshot for an offline release; the check still runs.
+
+**Protocol (release and nightly rehearsal).** `.github/workflows/release-evidence.yml`
+runs it for a release and for the nightly tier. The proof runs in this
+repository, not in the plugin's, and that is a deliberate trade-off:
+
+1. **Lock gate.** `cargo xtask plugin lock-check` fails when the published index
+   no longer authorizes a locked archive, before anything is proved.
+2. **Dispatch.** `scripts/release-workflow/prove-plugins` calls
+   `POST /repos/zajca/pohunek/actions/workflows/plugin-proof.yml/dispatches`
+   once per lock entry, with `ref` = the ref of this run and the inputs
+   `core_ref`, `core_version`, `core_commit`, `core_run_id`, the lock entry
+   (`repo`, `tag`, `package_id`, `version`, `package_sha256`, `platforms`,
+   `index_sequence`) and `correlation_id = <run id>-<attempt>-<package id>`.
+   The job needs `actions: write` and nothing else; no App installation token
+   is involved, and nothing is written outside this repository.
+3. **Proof.** `plugin-proof.yml` runs per locked platform on its own runner. It
+   takes the kit bundle and the core daemon archive from `core_run_id` as
+   ordinary workflow artifacts of this repository (so a proof never waits for a
+   publication), checks the kit bundle's digest and its attestation from
+   `zajca/pohunek/.github/workflows/release-evidence.yml`, downloads the locked
+   release asset and checks `package_sha256`, reads the entry from
+   `index-<sequence>/official/<package_id>/<version>.toml`, verifies the asset's
+   own provenance with the admission predicate above - the signer is core's
+   reusable `zajca/pohunek/.github/workflows/plugin-release.yml`, the signer
+   digest is the object of the `zajca/pohunek` tag `[source].built_with`, and
+   `--source-ref refs/tags/<source.tag>` with `--source-digest <source.commit>`
+   qualify it - and runs `pohunek-plugin-kit prove` with the three core binaries
+   extracted from the daemon archive. The provenance step runs after the entry
+   download because its four values come from that entry, never from a string
+   the lock does not carry. The runtime program of the package never runs. The
+   proof merges the per-platform evidence, attests `evidence.json` and uploads
+   `release-proof-<correlation_id>`. The merged document is
+   `{schema_version: 1, correlation_id, core_version, core_commit, core_run_id,
+   repo, tag, package_id, version, package_sha256, index_sequence, platforms}`,
+   where `platforms` maps every locked platform to `{"status": "pass"}`.
+   The job waits for the job that attests the kit (`attest` in a release,
+   `attest-kit` on the nightly tier, exactly one of which always runs), because
+   the kit's attestation is one of the two checks the proof performs.
+4. **Wait.** One core job polls every run every 60 s, with a 120-minute budget
+   per plugin measured as wall time (the proofs run at the same time); the first
+   failure or timeout cancels every run still going, and a cancel that is
+   refused is reported, never swallowed.
+5. **Collect.** The job downloads the artifact and runs `gh attestation verify
+   evidence.json --repo zajca/pohunek --signer-workflow
+   zajca/pohunek/.github/workflows/plugin-proof.yml --source-ref <the
+   dispatched ref> --deny-self-hosted-runners`, then checks the content:
+   `correlation_id`, `core_version`, `core_commit`, `core_run_id`, `repo`, `tag`,
+   `package_id`, `version`, `package_sha256` equal to the lock entry and
+   `index_sequence` equal to the lock, with a pass for every locked platform.
+   It then checks the digest
+   of the downloaded release asset. The evidence and the run URL become the
+   release evidence.
+6. **Failure.** A 5xx and a secondary rate limit are retried three times with
+   backoff; a 404 (the workflow is missing at that ref) and any other 403 (the
+   job lacks Actions write) fail at once with a named error. Any non-pass fails
+   the job, `assemble` does not run and nothing is published. Release mode has no
+   "skip this plugin" switch: when a plugin cannot pass, the index's revocation
+   path is the answer, not a release flag.
+7. **Rehearsal.** The same path on the nightly tier. A `main`-tier or
+   pull-request rehearsal skips the protocol, because those runs build no kit
+   bundle, and because GitHub serves the dispatch endpoint only for a workflow
+   that exists on the default branch: the file this PR adds can be dispatched
+   from the first nightly after it merges, not from a pull-request rehearsal of
+   the branch that introduces it.
+
+**Trust: which checks carry it.** Two checks inside the proof carry the trust,
+and only one of them is a statement from outside core:
+
+- the kit bundle's attestation, which is core's own statement about the bundle
+  the proof executes;
+- the plugin archive's provenance, signed by core's reusable
+  `zajca/pohunek/.github/workflows/plugin-release.yml` when the plugin
+  repository's release called it at the core tag the entry names, qualified by
+  that tag object and by the entry's source commit. This is the only statement
+  about the archive that does not come from core's own run.
+
+The evidence attestation that core collects afterwards is a third thing, and it
+is **weaker than it looks**: it is produced by
+`zajca/pohunek/.github/workflows/plugin-proof.yml`, a workflow core dispatched
+itself, over an artifact core reads back from the run id it dispatched. It
+restates what collect already knows and adds no trust of its own; it is kept so
+that the record is signed and portable, not because it proves anything about the
+plugin. The evidence says "these exact release assets install and load with
+these exact core binaries on these platforms", which is not a statement made by
+the plugin's maintainers, and the guide does not present it as one. A plugin
+release whose archive carries no such provenance fails the proof by name.
+
+**Why not a caller in each plugin repository.** The earlier shape required
+every plugin repository to carry `.github/workflows/release-proof.yml` at its
+locked tag and dispatched it there. A plugin tag is immutable, so a locked tag
+can never gain that file; the caller could only arrive with a new plugin release
+that pins a core tag carrying the reusable workflow, which needs a core release
+first. That ordering deadlocks every core release, a security hotfix included.
+Running the proof from core removes the ordering entirely.
+
+Owner setup for the protocol: nothing. The proof uses the run's own token with
+`actions: write` granted by the calling job (`ci.yml`, `release.yml`), reads
+public plugin releases, and writes nothing outside `zajca/pohunek`. The kit
+publisher App and its `plugin-kit-publish` environment remain for the kit's own
+publication path ("Kit bundle"), which this protocol does not use.
 
 ## Documentation split
 

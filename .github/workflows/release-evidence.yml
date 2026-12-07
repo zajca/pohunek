@@ -20,6 +20,14 @@ name: Release evidence
 #                     tier (schedule or a `tier=nightly` dispatch, passed as
 #                     the `nightly` input; rehearsal only — see the trust
 #                     model below)
+#   plugin-lock       fail when the published official plugin index revokes a
+#                     locked archive
+#   prove             dispatch this repository's own `plugin-proof.yml` once per
+#                     locked plugin, wait for every run, then verify the evidence
+#                     and the locked package digest (issue #1618 steps 2 to 5).
+#                     The proof runs here, not in the plugin's repository: a
+#                     locked plugin tag is immutable and can never gain a caller,
+#                     so waiting for one would stop every core release.
 #   assemble          verifies provenance with `gh attestation verify`, then
 #                     `cargo xtask release assemble` signs the catalog with the
 #                     CI root key (release only; the environment `release`)
@@ -49,7 +57,9 @@ name: Release evidence
 # would accept for a throwaway-key bundle. Only `assemble` has the
 # environment `release` (deployment policy: tags `v*`) and reads
 # CATALOG_SIGNING_KEY_CI, in its signing step.
-# This workflow never creates or edits a GitHub Release.
+# This workflow never creates or edits a GitHub Release anywhere, and no job
+# holds an App installation token: the proof is a dispatch of this repository's
+# own workflow, and every read of a plugin repository is a public read.
 #
 # The calling job must grant `id-token: write` and `attestations: write` even
 # for a rehearsal: a called workflow cannot hold a scope its caller lacks.
@@ -67,7 +77,7 @@ on:
         type: string
         required: true
       mode:
-        description: "`release` signs with the CI root key; `rehearsal` uses a throwaway key and publishes nothing"
+        description: "`release` signs with the CI root key and proves every locked plugin; `rehearsal` uses a throwaway key and publishes nothing, and the nightly tier proves every locked plugin against the run's own artifacts"
         type: string
         required: true
       targets:
@@ -479,14 +489,99 @@ jobs:
             ${{ runner.temp }}/attest-kit-assets/*.tar.zst
             ${{ runner.temp }}/attest-kit-assets/*.sha256
 
-  # Release assembly: the only job that reads the signing secret, and only in
-  # its signing step. The key is written to tmpfs and shredded by
-  # scripts/release-workflow/assemble, which runs the xtask built from this
-  # very commit. No cache is restored in this job.
+  # The official plugin snapshot (#1618), first half: the lock the release
+  # records must still be authorized by the published index. A locked archive
+  # whose digest the current index revokes fails here, before anything is
+  # proved; a lock the index outgrew only warns. A `main`-tier or pull-request
+  # rehearsal skips this job: those runs build no kit bundle, so the protocol
+  # cannot prove anything there.
+  plugin-lock:
+    name: Verify the official plugin lock
+    if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Build xtask
+        run: cargo build --locked -p xtask --no-default-features
+
+      - name: Check the lock against the published index
+        shell: bash
+        run: |
+          set -euo pipefail
+          XTASK="$PWD/target/debug/xtask" "$XTASK" plugin lock-check
+
+  prove:
+    name: Prove every locked plugin
+    # The proof verifies the kit bundle's attestation, and that attestation is
+    # made by `attest` in release mode and by `attest-kit` on the nightly tier -
+    # both after `rows`, and exactly one of them always runs. Without them in
+    # `needs` the proof could start before the attestation exists and fail every
+    # plugin for a reason that is not the plugin's. One of the two is always
+    # skipped, so the condition accepts a success from either.
+    needs: [plugin-lock, attest, attest-kit]
+    if: ${{ !cancelled() && needs.plugin-lock.result == 'success' && (needs.attest.result == 'success' || needs.attest-kit.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    # The proofs run as dispatches of this repository's own workflow, so the
+    # job writes actions and nothing else; the artifacts, the plugin releases
+    # and the attestations are reads. No App installation token is involved.
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The proof runs here, in this repository, against the plugin's release
+      # assets: a locked plugin tag is immutable, so no caller can ever appear
+      # there, and a proof that waited for one would stop every core release, a
+      # security fix included. `.github/workflows/plugin-proof.yml` states what
+      # the attestation it produces does and does not claim.
+      - name: Dispatch, wait for and collect every proof
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          CORE_REF: ${{ github.ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          scripts/release-workflow/prove-plugins run \
+            --lock packaging/official-plugins.lock.json \
+            --core-version "$VERSION" \
+            --core-commit "$COMMIT" \
+            --core-ref "$CORE_REF" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --out-dir "$RUNNER_TEMP/proof"
+
+      - name: Upload the proof evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: plugin-proof-evidence
+          path: ${{ runner.temp }}/proof/plugin-proof-evidence.json
+          if-no-files-found: error
+
+  # The release assembly: the only job that reads the signing secret, and only
+  # in its signing step. `!cancelled()` plus the explicit result checks keep the
+  # implicit `success()` of a skipped transitive ancestor (`attest-kit` is
+  # release-skipped) from skipping the assembly the verdict requires.
   assemble:
     name: Assemble and sign the release bundle
-    if: ${{ inputs.mode == 'release' }}
-    needs: [rows, attest]
+    if: ${{ !cancelled() && inputs.mode == 'release' && needs.rows.result == 'success' && needs.attest.result == 'success' && needs.plugin-lock.result == 'success' && needs.prove.result == 'success' }}
+    needs: [rows, attest, plugin-lock, prove]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -585,8 +680,12 @@ jobs:
   # (nothing is attested in a rehearsal), and the bundle is never published.
   assemble-rehearsal:
     name: Assemble the rehearsal bundle
-    if: ${{ inputs.mode == 'rehearsal' }}
-    needs: [rows]
+    # `!cancelled()` keeps a rehearsal that does not run the protocol intact: a
+    # job-level `if:` is not evaluated when a needed job was skipped, so
+    # without it the skipped `plugin-lock`/`prove` of a main-tier or
+    # pull-request rehearsal would skip the assembly the verdict requires.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success') }}
+    needs: [rows, plugin-lock, prove]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -861,7 +960,7 @@ jobs:
   verdict:
     name: Evidence verdict
     if: ${{ always() }}
-    needs: [plan, libghostty-cross, rows, attest, attest-kit, assemble, assemble-rehearsal, attest-bundle, smoke, smoke-scenarios]
+    needs: [plan, libghostty-cross, rows, attest, attest-kit, plugin-lock, prove, assemble, assemble-rehearsal, attest-bundle, smoke, smoke-scenarios]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -920,13 +1019,56 @@ jobs:
           printf '%s' "$NEEDS" | jq -e --arg mode "$MODE" --arg nightly "$NIGHTLY" --arg scenarios "$SCENARIOS" '
             . as $needs
             | (if $mode == "release" then
-                 {success: ["plan","libghostty-cross","rows","attest","assemble","attest-bundle","smoke","smoke-scenarios"], skipped: ["assemble-rehearsal","attest-kit"]}
+                 {success: ["plan","libghostty-cross","rows","attest","plugin-lock","prove","assemble","attest-bundle","smoke","smoke-scenarios"], skipped: ["assemble-rehearsal","attest-kit"]}
                elif $mode == "rehearsal" and $nightly == "true" then
-                 {success: ["plan","libghostty-cross","rows","assemble-rehearsal","smoke","attest-kit"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios"]}
+                 {success: ["plan","libghostty-cross","rows","plugin-lock","prove","assemble-rehearsal","smoke","attest-kit"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios"]}
                elif $mode == "rehearsal" then
-                 {success: ["plan","libghostty-cross","rows","assemble-rehearsal","smoke"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios","attest-kit"]}
+                 {success: ["plan","libghostty-cross","rows","assemble-rehearsal","smoke"], skipped: ["attest","assemble","attest-bundle","smoke-scenarios","attest-kit","plugin-lock","prove"]}
                else error("unknown mode") end) as $want
             | all($want.success[]; . as $n | $needs[$n].result == "success")
               and all($want.skipped[]; . as $n | $needs[$n].result == "skipped")
               and (if $mode == "rehearsal" then $scenarios == "success" else true end)
           ' >/dev/null || { echo "::error::the evidence jobs of mode $MODE did not all succeed (external archive-scenario result: ${SCENARIOS:-<none>})"; exit 1; }
+
+      # The proof record says what actually happened: `prove-plugins` writes
+      # `status: proved` with one record per locked plugin, or it fails. A mode
+      # that does not run the protocol writes no record at all, and a release or
+      # a nightly that reaches here without one fails instead of publishing.
+      - name: Download the plugin proof evidence
+        if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: plugin-proof-evidence
+          path: ${{ runner.temp }}/plugin-proof
+
+      - name: Name the plugin proof status
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          NIGHTLY: ${{ inputs.nightly }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/plugin-proof/plugin-proof-evidence.json"
+          if [ ! -f "$file" ]; then
+            # Only a mode that does not run the protocol may be missing this
+            # file: a release or a nightly that ran `prove` but produced no
+            # record fails here instead of passing with nothing named.
+            if [ "$MODE" = release ] || [ "$NIGHTLY" = true ]; then
+              echo "::error title=plugin proof::this mode runs the proof protocol but its record is missing; the job that stores it failed before writing it"
+              exit 1
+            fi
+            echo "::notice title=plugin proof::no plugin proof record in this mode: a main-tier or pull-request rehearsal does not run the protocol"
+            exit 0
+          fi
+          status="$(jq -r '.status // "unknown"' "$file")"
+          count="$(jq -r '(.plugins // []) | length' "$file")"
+          case "$status" in
+            proved)
+              echo "::notice title=plugin proof::proved $count locked plugin(s)"
+              ;;
+            *)
+              echo "::error title=plugin proof::unknown proof record status: $status"
+              exit 1
+              ;;
+          esac

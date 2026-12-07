@@ -2332,11 +2332,15 @@ class FailFastTests(unittest.TestCase):
         # `actions: write` is held exactly by the cancelling set; `actions:
         # read` only by the reuse job and the duplicate check (which reads
         # other runs' artifacts by run id); every other job holds no actions
-        # scope at all.
+        # scope at all. The release rehearsal is the one caller that also
+        # writes actions: its evidence workflow dispatches this repository's
+        # own plugin proof once per locked plugin (#1618), and that dispatch is
+        # the write. It is a caller of a called workflow, not a job that runs
+        # with the fail-fast cancel step.
         jobs = workflow_jobs()
         write = {name for name, job in jobs.items() if self.permissions(job).get("actions") == "write"}
         read = {name for name, job in jobs.items() if self.permissions(job).get("actions") == "read"}
-        self.assertEqual(write, self.cancelling_set())
+        self.assertEqual(write, self.cancelling_set() | {"release-rehearsal"})
         self.assertEqual(read, {"reuse", "test-duplicates"})
 
     def test_no_caller_watcher_jobs_remain(self):

@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "repo": "pohunekd/plugin-antigravity",
+      "repo_id": 1469938026,
+      "tag": "v0.1.0",
+      "package_id": "pohunek.runtime.agy",
+      "runtime_id": "agy",
+      "version": "0.1.0",
+      "sha256": "sha256:9330c02eb6079586fb8c6717cb964d585e968e31ab68378f5feba63f3fb19d56",
+      "platforms": [
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "index_sequence": 1796558076
+    },
+    {
+      "repo": "pohunekd/plugin-cline",
+      "repo_id": 1447506873,
+      "tag": "v0.2.0",
+      "package_id": "pohunek.runtime.cline",
+      "runtime_id": "cline",
+      "version": "0.2.0",
+      "sha256": "sha256:8db92baf5c4e98b958dffee90a7b4fae2b45b60659b0c5b0ebfb47cd6981b9d2",
+      "platforms": [
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "index_sequence": 1796558076
+    },
+    {
+      "repo": "pohunekd/plugin-muse-code",
+      "repo_id": 1434893836,
+      "tag": "v0.2.0",
+      "package_id": "pohunek.runtime.muse",
+      "runtime_id": "muse",
+      "version": "0.2.0",
+      "sha256": "sha256:c768bb36aa230bb55cc0ad71a16fc604abcdb98858124893e8cc81c2bac8d09f",
+      "platforms": [
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "index_sequence": 1796558076
+    },
+    {
+      "repo": "pohunekd/plugin-mistral-vibe",
+      "repo_id": 1465187263,
+      "tag": "v0.1.0",
+      "package_id": "pohunek.runtime.vibe",
+      "runtime_id": "vibe",
+      "version": "0.1.0",
+      "sha256": "sha256:22a60e3829819568560dfe718e0ac3730035408805fefd5de72cc34e766d5a61",
+      "platforms": [
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "index_sequence": 1796558076
+    }
+  ]
+}

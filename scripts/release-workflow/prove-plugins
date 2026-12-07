@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# Prove every plugin of the official snapshot against one candidate core build.
+#
+# The steps of issue #1618, protocol points 2 to 5, in one run:
+#
+#   dispatch  POST /repos/zajca/pohunek/actions/workflows/plugin-proof.yml/dispatches
+#             per lock entry, with `ref` = the ref of this run, the lock entry
+#             (repository, tag, package, version, digest, platforms, index
+#             sequence), the core version, commit and run id the artifacts come
+#             from, and `correlation_id = <run id>-<attempt>-<package id>`. A
+#             5xx or a secondary rate limit is retried with backoff; a 404 (the
+#             workflow is missing at that ref) and any other 403 fail at once
+#             with a named error.
+#   wait      poll every dispatched run every PROOF_POLL_SECONDS until it
+#             completes or the plugin's PROOF_TIMEOUT_SECONDS runs out, then
+#             cancel every run still going and fail.
+#   collect   download the `release-proof-<correlation id>` artifact, verify
+#             `evidence.json` with `gh attestation verify` against
+#             `zajca/pohunek/.github/workflows/plugin-proof.yml` at the
+#             dispatched ref, check its content against the lock and the core
+#             commit, download the locked package archive and check its digest,
+#             and write one evidence file.
+#
+# The proof runs in this repository, not in the plugin's: a locked plugin tag is
+# immutable, so no caller can ever appear there, and a proof that waited for one
+# would stop every core release, a security fix included. What the attestation
+# states, and what it does not, is in the header of
+# `.github/workflows/plugin-proof.yml`: core's CI ran these release assets, and
+# the plugin repository's own release workflow attested the asset's origin.
+#
+# The evidence file is the release's record of the proof: one object per locked
+# plugin with the run URL and the verified digests. Any non-pass fails the run,
+# so a core release never publishes with an unproven locked plugin.
+#
+# Interface:
+#   prove-plugins run --lock FILE --core-version X.Y.Z --core-commit SHA \
+#     --core-ref REF --run-id ID --run-attempt N --out-dir DIR [--api-url URL]
+#
+# GH_TOKEN is the run's own token: dispatching and polling workflows of this
+# repository needs `actions: write`, the reads of a public plugin repository
+# need `contents: read`. No App installation token is involved.
+#
+# Environment knobs (defaults are the CI values; the scenarios lower them):
+#   PROOF_POLL_SECONDS     poll interval of the wait step (60)
+#   PROOF_TIMEOUT_SECONDS  per-plugin wait budget (7200 = 120 minutes)
+#   RETRY_BACKOFF_SECONDS  first backoff of a retried dispatch (10)
+
+set -euo pipefail
+
+fail() {
+  printf 'prove-plugins: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  sed -n '3,50p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+proof_poll_seconds="${PROOF_POLL_SECONDS:-60}"
+proof_timeout_seconds="${PROOF_TIMEOUT_SECONDS:-7200}"
+retry_backoff_seconds="${RETRY_BACKOFF_SECONDS:-10}"
+attempts=3
+core_repo="zajca/pohunek"
+proof_workflow="plugin-proof.yml"
+
+need_value() {
+  [ "$2" -ge 2 ] || fail "$1 needs a value"
+}
+
+run() {
+  local lock="" core_version="" core_commit="" core_ref="" run_id="" run_attempt=""
+  local out_dir="" api_url="https://api.github.com"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --lock) need_value "$1" "$#"; lock="$2"; shift 2 ;;
+      --core-version) need_value "$1" "$#"; core_version="$2"; shift 2 ;;
+      --core-commit) need_value "$1" "$#"; core_commit="$2"; shift 2 ;;
+      --core-ref) need_value "$1" "$#"; core_ref="$2"; shift 2 ;;
+      --run-id) need_value "$1" "$#"; run_id="$2"; shift 2 ;;
+      --run-attempt) need_value "$1" "$#"; run_attempt="$2"; shift 2 ;;
+      --out-dir) need_value "$1" "$#"; out_dir="$2"; shift 2 ;;
+      --api-url) need_value "$1" "$#"; api_url="$2"; shift 2 ;;
+      *) fail "unknown argument: $1" ;;
+    esac
+  done
+  for value in "$lock" "$core_version" "$core_commit" "$core_ref" "$run_id" \
+    "$run_attempt" "$out_dir"; do
+    [ -n "$value" ] || fail "run needs --lock, --core-version, --core-commit, --core-ref, --run-id, --run-attempt and --out-dir"
+  done
+  case "$core_version" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) fail "--core-version must be X.Y.Z, got: $core_version" ;;
+  esac
+  case "$core_commit" in
+    ????????????????????????????????????????) ;;
+    *) fail "--core-commit must be a full commit sha, got: $core_commit" ;;
+  esac
+  case "$core_ref" in
+    refs/heads/* | refs/tags/*) ;;
+    *) fail "--core-ref must be refs/heads/... or refs/tags/..., got: $core_ref" ;;
+  esac
+  [ -f "$lock" ] || fail "the lock file $lock does not exist"
+  mkdir -p "$out_dir"
+
+  local entries
+  entries="$(jq -c '.entries[]' "$lock")" || fail "the lock file $lock is not the official plugin snapshot"
+  local evidence="$out_dir/plugin-proof-evidence.json"
+
+  local -a entry_list=()
+  local entry
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    entry_list+=("$entry")
+  done <<< "$entries"
+  local count="${#entry_list[@]}"
+  # An empty lock is a pass only when it records that a reviewed exclusion
+  # left a package out. Without that record the file was truncated, emptied by
+  # hand or written by a broken sync, and a proof of nothing must not be
+  # recorded as a proof of the official set. That the recorded exclusions cover
+  # every official runtime package is `cargo xtask plugin lock-check`'s check,
+  # which the proof protocol runs before this step; this script cannot see the
+  # index and does not claim to.
+  if [ "$count" -eq 0 ]; then
+    jq -e '(.exclusions // []) as $excluded
+      | ($excluded | length) > 0 and all($excluded[]; .action == "exclude")' \
+      "$lock" >/dev/null ||
+      fail "the lock file $lock lists no plugin and records no reviewed exclusion; an empty official snapshot is not a proof of anything"
+  fi
+
+  # One record per locked plugin, filled from the lock and then kept in step
+  # through the three phases. The proofs run at the same time, so the
+  # per-plugin budget of PROOF_TIMEOUT_SECONDS is wall time shared by all of
+  # them, not a queue: a 150-minute job holds every locked plugin's 120 minutes
+  # instead of only the first one.
+  printf '{"schema_version":1,"status":"proved","plugins":[]}' > "$evidence"
+  local -a repos=() tags=() packages=() versions=() digests=() locks_platforms=()
+  local -a sequences=() correlation_ids=() run_ids=() deadlines=() finished=()
+  local i
+  for ((i = 0; i < count; i++)); do
+    read_entry "${entry_list[$i]}"
+    repos+=("$repo")
+    tags+=("$tag")
+    packages+=("$package_id")
+    versions+=("$version")
+    digests+=("$sha256")
+    locks_platforms+=("$platforms")
+    sequences+=("$index_sequence")
+    correlation_ids+=("$correlation_id")
+    run_ids+=("")
+    deadlines+=("$((SECONDS + proof_timeout_seconds))")
+    finished+=(0)
+  done
+
+  # A run that ends under us must not leave remote proofs burning runners.
+  trap cancel_unfinished EXIT
+
+  # Phase 1: dispatch every plugin before waiting for any of them.
+  for ((i = 0; i < count; i++)); do
+    repo="${repos[$i]}"
+    tag="${tags[$i]}"
+    package_id="${packages[$i]}"
+    version="${versions[$i]}"
+    sha256="${digests[$i]}"
+    platforms="${locks_platforms[$i]}"
+    index_sequence="${sequences[$i]}"
+    correlation_id="${correlation_ids[$i]}"
+    printf 'prove-plugins: dispatching %s %s from %s at %s\n' \
+      "$package_id" "$version" "$repo" "$tag" >&2
+    dispatch
+    run_ids[$i]="$run_id_of_proof"
+    printf 'prove-plugins: dispatched %s as %s\n' "$package_id" "$(run_url "$run_id_of_proof")" >&2
+  done
+
+  # Phase 2: poll every run in one loop. The first failure or timeout cancels
+  # the runs that are still going, so no proof keeps burning a remote runner
+  # after the release has already decided.
+  wait_for_all
+  trap - EXIT
+
+  # Phase 3: collect and verify, in lock order.
+  for ((i = 0; i < count; i++)); do
+    repo="${repos[$i]}"
+    tag="${tags[$i]}"
+    package_id="${packages[$i]}"
+    version="${versions[$i]}"
+    sha256="${digests[$i]}"
+    platforms="${locks_platforms[$i]}"
+    correlation_id="${correlation_ids[$i]}"
+    collect "${run_ids[$i]}"
+  done
+  printf 'prove-plugins ok: %s plugin(s) proved against core %s\n' "$count" "$core_version"
+  printf 'evidence: %s\n' "$evidence"
+}
+
+# Cancels every dispatched run that has not finished. A cancel that is refused
+# is named, never swallowed: the run keeps a remote proof alive otherwise.
+cancel_unfinished() {
+  # `i` must be local: without it this loop would rewrite the caller's index
+  # (bash locals are dynamically scoped), and the caller's next `${packages[$i]}`
+  # would read past the end of the array.
+  local status i
+  for ((i = 0; i < ${#run_ids[@]}; i++)); do
+    if [ -n "${run_ids[$i]}" ] && [ "${finished[$i]}" -eq 0 ]; then
+      if ! gh api --method POST \
+        "$api_url/repos/$core_repo/actions/runs/${run_ids[$i]}/cancel" >/dev/null; then
+        status=$?
+        printf 'prove-plugins: the cancel of the proof run of %s (exit %s) was refused; it may still be running: %s\n' \
+          "${packages[$i]}" "$status" "$(run_url "${run_ids[$i]}")" >&2
+      fi
+      finished[$i]=1
+    fi
+  done
+}
+
+# One read of one proof run; a transient error is retried once before the run
+# is treated as unreadable.
+read_run() {
+  local id="$1" answer attempt=1
+  while :; do
+    if answer="$(gh api "$api_url/repos/$core_repo/actions/runs/$id" 2>&1)"; then
+      printf '%s' "$answer"
+      return 0
+    fi
+    [ "$attempt" -ge 2 ] && return 1
+    sleep "$retry_backoff_seconds"
+    attempt=$((attempt + 1))
+  done
+}
+
+# The wait step of the protocol, for every dispatched run at once.
+wait_for_all() {
+  local i answer status conclusion id pending
+  while :; do
+    pending=0
+    for ((i = 0; i < ${#run_ids[@]}; i++)); do
+      [ "${finished[$i]}" -eq 0 ] || continue
+      pending=1
+      id="${run_ids[$i]}"
+      if ! answer="$(read_run "$id")"; then
+        cancel_unfinished
+        fail "the proof run of ${packages[$i]} could not be read: $(run_url "$id")"
+      fi
+      status="$(jq -r '.status' <<<"$answer")"
+      conclusion="$(jq -r '.conclusion // "-"' <<<"$answer")"
+      if [ "$status" = completed ]; then
+        if [ "$conclusion" = success ]; then
+          finished[$i]=1
+          continue
+        fi
+        cancel_unfinished
+        fail "the proof run of ${packages[$i]} concluded $conclusion: $(run_url "$id")"
+      fi
+      if [ "$SECONDS" -ge "${deadlines[$i]}" ]; then
+        cancel_unfinished
+        fail "the proof run of ${packages[$i]} did not finish within ${proof_timeout_seconds}s; the run was cancelled: $(run_url "$id")"
+      fi
+    done
+    [ "$pending" -eq 1 ] || return 0
+    sleep "$proof_poll_seconds"
+  done
+}
+
+# The fields of one lock entry, as shell variables.
+read_entry() {
+  local entry="$1"
+  repo="$(jq -r '.repo' <<<"$entry")"
+  tag="$(jq -r '.tag' <<<"$entry")"
+  package_id="$(jq -r '.package_id' <<<"$entry")"
+  version="$(jq -r '.version' <<<"$entry")"
+  sha256="$(jq -r '.sha256' <<<"$entry")"
+  platforms="$(jq -c '.platforms' <<<"$entry")"
+  index_sequence="$(jq -r '.index_sequence' <<<"$entry")"
+  for value in "$repo" "$tag" "$package_id" "$version" "$sha256" "$platforms" "$index_sequence"; do
+    [ -n "$value" ] && [ "$value" != null ] ||
+      fail "the lock entry is missing a field: $entry"
+  done
+  case "$repo" in
+    */*/*|/*|*/) fail "the lock entry names no owner/name repository: $repo" ;;
+    */*) ;;
+    *) fail "the lock entry names no owner/name repository: $repo" ;;
+  esac
+  correlation_id="$run_id-$run_attempt-$package_id"
+}
+
+# One dispatch, with the retries of the protocol. Sets `run_id_of_proof`.
+dispatch() {
+  local body response code delay="$retry_backoff_seconds" attempt=1
+  body="$(jq -nc \
+    --arg core_ref "$core_ref" \
+    --arg core_version "$core_version" \
+    --arg core_commit "$core_commit" \
+    --arg core_run_id "$run_id" \
+    --arg repo "$repo" \
+    --arg tag "$tag" \
+    --arg package_id "$package_id" \
+    --arg version "$version" \
+    --arg package_sha256 "$sha256" \
+    --arg platforms "$platforms" \
+    --arg index_sequence "$index_sequence" \
+    --arg correlation_id "$correlation_id" \
+    '{ref: ($core_ref | sub("^refs/(heads|tags)/"; "")), return_run_details: true, inputs: {
+        core_ref: $core_ref, core_version: $core_version, core_commit: $core_commit,
+        core_run_id: $core_run_id, repo: $repo, tag: $tag,
+        package_id: $package_id, version: $version, package_sha256: $package_sha256,
+        platforms: $platforms, index_sequence: $index_sequence,
+        correlation_id: $correlation_id}}')"
+  while :; do
+    response="$(printf '%s' "$body" | gh api --include --method POST \
+      "$api_url/repos/$core_repo/actions/workflows/$proof_workflow/dispatches" \
+      --input - 2>&1)" && status=0 || status=$?
+    code="$(printf '%s\n' "$response" | sed -n '1s|^HTTP/[0-9.]* \([0-9][0-9][0-9]\).*|\1|p')"
+    case "$code" in
+      2[0-9][0-9])
+        run_id_of_proof="$(printf '%s\n' "$response" | sed '1,/^[[:space:]]*$/d' |
+          jq -r '.workflow_run_id // empty' 2>/dev/null || true)"
+        [ -n "$run_id_of_proof" ] || run_id_of_proof="$(find_dispatched_run)"
+        [ -n "$run_id_of_proof" ] ||
+          fail "the dispatch of $package_id returned no run id and no workflow_dispatch run carries 'proof $correlation_id'"
+        return 0
+        ;;
+      404)
+        fail "dispatch of $package_id failed with HTTP 404: $proof_workflow is missing at $core_ref in $core_repo"
+        ;;
+      403)
+        # A secondary rate limit answers 403 too, and issue #1618 step 7 asks
+        # for the retries there; any other 403 is a permission of this run's own
+        # token, which no retry can fix.
+        if printf '%s' "$response" | grep -qi 'rate limit' || printf '%s' "$response" | grep -qi 'abuse' || printf '%s' "$response" | grep -qi 'retry-after'; then
+          if [ "$attempt" -ge "$attempts" ]; then
+            fail "dispatch of $package_id failed with HTTP 403 (secondary rate limit) after $attempts attempts (the first try and $((attempts - 1)) retries)"
+          fi
+          printf 'prove-plugins: dispatch of %s answered HTTP 403 (secondary rate limit); retrying in %s s\n' \
+            "$package_id" "$delay" >&2
+          sleep "$delay"
+          delay=$((delay * 2))
+          attempt=$((attempt + 1))
+          continue
+        fi
+        fail "dispatch of $package_id failed with HTTP 403: the job needs actions: write on $core_repo"
+        ;;
+      5[0-9][0-9] | 429)
+        if [ "$attempt" -ge "$attempts" ]; then
+          fail "dispatch of $package_id failed with HTTP $code after $attempts attempts (the first try and $((attempts - 1)) retries)"
+        fi
+        printf 'prove-plugins: dispatch of %s answered HTTP %s; retrying in %s s\n' \
+          "$package_id" "$code" "$delay" >&2
+        sleep "$delay"
+        delay=$((delay * 2))
+        attempt=$((attempt + 1))
+        ;;
+      "")
+        if [ "$attempt" -ge "$attempts" ]; then
+          fail "dispatch of $package_id failed after $attempts attempts (the first try and $((attempts - 1)) retries): $response"
+        fi
+        sleep "$delay"
+        delay=$((delay * 2))
+        attempt=$((attempt + 1))
+        ;;
+      *)
+        fail "dispatch of $package_id failed with HTTP $code: $response"
+        ;;
+    esac
+  done
+}
+
+# The fallback of the protocol: list the workflow_dispatch runs created after
+# the call and match the `Plugin release proof` run of this correlation id.
+find_dispatched_run() {
+  local since answer
+  since="$(date -u -d '5 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
+  answer="$(gh api "$api_url/repos/$core_repo/actions/runs?event=workflow_dispatch&created=%3E%3D$since" 2>/dev/null)" || return 0
+  jq -r --arg name "proof $correlation_id" \
+    '[.workflow_runs[] | select(.display_title == $name)][0].id // empty' <<<"$answer" 2>/dev/null || true
+}
+
+run_url() {
+  printf 'https://github.com/%s/actions/runs/%s' "$core_repo" "$1"
+}
+
+# Downloads the artifact, verifies the attestation of `evidence.json` and checks
+# its content against the lock entry.
+collect() {
+  local id="$1" work="$out_dir/$package_id"
+  mkdir -p "$work"
+  local artifact
+  artifact="$(gh api "$api_url/repos/$core_repo/actions/runs/$id/artifacts")" ||
+    fail "the artifacts of the proof run of $package_id could not be read: $(run_url "$id")"
+  artifact="$(jq -r --arg name "release-proof-$correlation_id" \
+    '[.artifacts[] | select(.name == $name)][0].id // empty' <<<"$artifact")"
+  [ -n "$artifact" ] ||
+    fail "the proof run of $package_id uploaded no artifact release-proof-$correlation_id"
+  gh api "$api_url/repos/$core_repo/actions/artifacts/$artifact/zip" > "$work/artifact.zip"
+  ( cd "$work" && unzip -o -q artifact.zip && rm artifact.zip )
+  [ -f "$work/evidence.json" ] ||
+    fail "the artifact release-proof-$correlation_id holds no evidence.json"
+
+  gh attestation verify "$work/evidence.json" --repo "$core_repo" \
+    --signer-workflow "$core_repo/.github/workflows/$proof_workflow" \
+    --source-ref "$core_ref" --deny-self-hosted-runners ||
+    fail "the evidence of $package_id is not attested by $core_repo/.github/workflows/$proof_workflow at $core_ref"
+  local passes
+  passes="$(jq -r --arg cid "$correlation_id" --arg commit "$core_commit" \
+    --arg core_version "$core_version" --arg core_run_id "$run_id" \
+    --arg index_sequence "$index_sequence" \
+    --arg repo "$repo" --arg tag "$tag" --arg package "$sha256" \
+    --arg package_id "$package_id" --arg version "$version" \
+    --arg platforms "$platforms" '
+      def digest(x): x | sub("^sha256:"; "");
+      . as $doc
+      | ($doc.correlation_id == $cid)
+        and ($doc.core_version == $core_version)
+        and ($doc.core_commit == $commit)
+        and ($doc.core_run_id == $core_run_id)
+        and ($doc.index_sequence == $index_sequence)
+        and ($doc.repo == $repo)
+        and ($doc.tag == $tag)
+        and ($doc.package_id == $package_id)
+        and ($doc.version == $version)
+        and (digest($doc.package_sha256) == (digest($package)))
+        and (($platforms | fromjson) as $want | $want | all(. as $p | $doc.platforms[$p].status == "pass"))
+    ' "$work/evidence.json")"
+  [ "$passes" = true ] ||
+    fail "the evidence of $package_id does not match the lock, the core run, the index sequence or the locked platforms"
+
+  local asset="$package_id-$version.tar.zst"
+  gh release download "$tag" --repo "$repo" --pattern "$asset" --dir "$work" --clobber ||
+    fail "the release $tag of $repo has no asset $asset"
+  local got
+  got="$(sha256sum "$work/$asset" | cut -d' ' -f1)"
+  [ "sha256:$got" = "$sha256" ] ||
+    fail "the asset $asset of $repo release $tag has digest sha256:$got, not the locked $sha256"
+
+  local record
+  record="$(jq -nc --arg repo "$repo" --arg tag "$tag" --arg package_id "$package_id" \
+    --arg version "$version" --arg sha256 "$sha256" --arg correlation_id "$correlation_id" \
+    --arg run_url "$(run_url "$id")" \
+    '{repo: $repo, tag: $tag, package_id: $package_id, version: $version,
+      sha256: $sha256, correlation_id: $correlation_id, run_url: $run_url}')"
+  jq --argjson record "$record" '.plugins += [$record]' "$evidence" > "$evidence.next"
+  mv "$evidence.next" "$evidence"
+}
+
+case "${1:-}" in
+  run) shift; run "$@" ;;
+  -h | --help | "") usage ;;
+  *) fail "unknown command: $1" ;;
+esac

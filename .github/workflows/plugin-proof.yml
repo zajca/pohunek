@@ -1,0 +1,406 @@
+name: Plugin release proof
+
+# One plugin of the official snapshot, proved by core's own CI against the exact
+# release assets the signed index admits (issue #1618, protocol points 2 to 5).
+#
+# Core dispatches this workflow in its own repository, once per locked plugin,
+# at the ref of the run that needs the proof. Nothing is asked of the plugin
+# repository's workflows, so no caller has to exist at a locked plugin tag: a
+# plugin tag is immutable and can never gain one, and the proof must not wait
+# for a release of another repository. With the proof running here, the
+# attestation that core collect verifies is signed by
+# `zajca/pohunek/.github/workflows/plugin-proof.yml` at that ref, which is a
+# name collect can pin.
+#
+# The trust this buys and what it does not: the attestation says "core's CI ran
+# these exact release assets against these exact core binaries". It is not a
+# statement made by the plugin's maintainers. The origin of the archive stays a
+# plugin-side statement, and this workflow verifies it separately, with the
+# admission predicate the plugin guide states: the asset must carry a
+# provenance attestation from core's reusable release workflow
+# (`zajca/pohunek/.github/workflows/plugin-release.yml`), which the plugin's own
+# release calls at the core tag its index entry names in `[source].built_with`,
+# bound to that tag object and to the source commit the entry names. A plugin
+# release without one is a named failure, never a silent pass.
+
+run-name: proof ${{ inputs.correlation_id }}
+#
+# The inputs describe one lock entry and the run that carries the candidate
+# artifacts. Nothing is downloaded from a published core release, so a proof
+# never waits for one: the kit bundle and the core daemon archive come from
+# `core_run_id` as ordinary workflow artifacts of the same repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: Git ref of the run (`refs/heads/main` or `refs/tags/vX.Y.Z`)
+        type: string
+        required: true
+      core_version:
+        description: Core version X.Y.Z whose binaries and kit prove the plugin
+        type: string
+        required: true
+      core_commit:
+        description: Full sha of the core commit under test
+        type: string
+        required: true
+      core_run_id:
+        description: Run of zajca/pohunek whose artifacts carry the kit and the daemon archives
+        type: string
+        required: true
+      repo:
+        description: Plugin repository of the locked entry (`owner/name`)
+        type: string
+        required: true
+      tag:
+        description: Locked plugin release tag
+        type: string
+        required: true
+      package_id:
+        description: Package id of the locked entry
+        type: string
+        required: true
+      version:
+        description: Version of the locked entry
+        type: string
+        required: true
+      package_sha256:
+        description: "`sha256:<hex>` of the locked release asset"
+        type: string
+        required: true
+      platforms:
+        description: JSON array of the platforms the entry admits
+        type: string
+        required: true
+      index_sequence:
+        description: Index sequence the entry was read from
+        type: string
+        required: true
+      correlation_id:
+        description: "`<core run id>-<attempt>-<package id>`, named in the artifact and the evidence"
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  CORE_REPO: zajca/pohunek
+  INDEX_BASE: https://raw.githubusercontent.com/pohunekd/pohunek-plugin-index
+  INDEX_OFFICIAL_DIR: official
+
+jobs:
+  # The locked platforms are the ones this repository builds core binaries and
+  # a kit bundle for. A lock that names another one stops here, by name, before
+  # any runner is spent on a proof nothing could compare against.
+  plan:
+    name: Check the locked platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse a platform this repository cannot prove
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          test -n "$PLATFORMS" || { echo "::error::the dispatch names no platforms"; exit 1; }
+          unsupported="$(jq -r '[.[] | select(. != "x86_64-unknown-linux-gnu" and . != "aarch64-apple-darwin")] | join(" ")' <<<"$PLATFORMS")"
+          if [ -n "$unsupported" ]; then
+            echo "::error::the locked entry admits platforms this repository does not prove: $unsupported"
+            exit 1
+          fi
+
+  prove:
+    name: Prove ${{ matrix.platform }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      # The artifacts of `core_run_id` and the plugin's public release, its
+      # attestation and this repository's own attestation of the kit.
+      contents: read
+      actions: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            core_target: x86_64-unknown-linux-gnu
+            # The Linux matrices upload one `build-daemon-<target>` each.
+            core_artifact: build-daemon-x86_64-unknown-linux-gnu
+            kit_target: x86_64-unknown-linux-gnu
+          - platform: aarch64-apple-darwin
+            runner: macos-15
+            core_target: aarch64-apple-darwin
+            # The macOS job signs and uploads one archive for both components:
+            # `macos-signed-daemon`, which no `build-daemon-*` name covers.
+            core_artifact: macos-signed-daemon
+            kit_target: aarch64-apple-darwin
+    steps:
+      - name: Download the kit bundle of this host
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_RUN_ID: ${{ inputs.core_run_id }}
+          KIT_TARGET: ${{ matrix.kit_target }}
+          CORE_VERSION: ${{ inputs.core_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kit-raw" "$RUNNER_TEMP/kit"
+          gh run download "$CORE_RUN_ID" --repo "$CORE_REPO" \
+            --name "build-kit-$KIT_TARGET" --dir "$RUNNER_TEMP/kit-raw"
+          bundle="$(find "$RUNNER_TEMP/kit-raw" -type f -name 'pohunek-plugin-kit-*.tar.zst' | head -1)"
+          test -n "$bundle" || { echo "::error::the run carries no kit bundle for $KIT_TARGET"; exit 1; }
+          tar --zstd -xf "$bundle" -C "$RUNNER_TEMP/kit"
+          kit="$(find "$RUNNER_TEMP/kit" -maxdepth 3 -type f -name pohunek-plugin-kit | head -1)"
+          test -n "$kit" || { echo "::error::the kit bundle carries no pohunek-plugin-kit binary"; exit 1; }
+          # The kit bundle is attested by the run that built it: the evidence
+          # workflow of this repository at this ref.
+          gh attestation verify "$bundle" --repo "$CORE_REPO" \
+            --signer-workflow "$CORE_REPO/.github/workflows/release-evidence.yml" \
+            --source-ref "${{ inputs.core_ref }}" --deny-self-hosted-runners
+
+      - name: Download the core binaries of this platform
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_RUN_ID: ${{ inputs.core_run_id }}
+          CORE_TARGET: ${{ matrix.core_target }}
+          CORE_ARTIFACT: ${{ matrix.core_artifact }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/core" "$RUNNER_TEMP/release"
+          gh run download "$CORE_RUN_ID" --repo "$CORE_REPO" \
+            --name "$CORE_ARTIFACT" --dir "$RUNNER_TEMP/core"
+          archive="$(find "$RUNNER_TEMP/core" -type f -name 'pohunek-daemon-*.tar.gz' | head -1)"
+          test -n "$archive" ||
+            { echo "::error::the artifact $CORE_ARTIFACT of the run carries no daemon archive for $CORE_TARGET"; exit 1; }
+          tar -xzf "$archive" -C "$RUNNER_TEMP/core"
+          # The archive holds one directory with the three binaries the proof
+          # installs into its isolated prefix.
+          binaries="$(dirname "$(find "$RUNNER_TEMP/core" -type f -name pohunek-sessiond | head -1)")"
+          test -n "$binaries" || { echo "::error::the daemon archive carries no pohunek-sessiond"; exit 1; }
+          for name in pohunek pohunekd pohunek-sessiond; do
+            test -f "$binaries/$name" || { echo "::error::the daemon archive carries no $name"; exit 1; }
+            cp "$binaries/$name" "$RUNNER_TEMP/release/$name"
+            chmod 0755 "$RUNNER_TEMP/release/$name"
+          done
+
+      - name: Download the locked release asset
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/package"
+          gh release download "$TAG" --repo "$REPO" --pattern '*.tar.zst' \
+            --dir "$RUNNER_TEMP/package"
+          count="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | wc -l | tr -d ' ')"
+          test "$count" = 1 ||
+            { echo "::error::release $TAG of $REPO must carry exactly one archive, found $count"; exit 1; }
+
+      - name: Check the locked digest
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
+          if command -v sha256sum >/dev/null 2>&1; then
+            got="$(sha256sum "$archive" | cut -d' ' -f1)"
+          else
+            got="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          fi
+          test "sha256:$got" = "$PACKAGE_SHA256" ||
+            { echo "::error::the asset has digest sha256:$got, not the locked $PACKAGE_SHA256"; exit 1; }
+
+      - name: Download the index entry of the locked version
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ inputs.package_id }}
+          VERSION: ${{ inputs.version }}
+          SEQUENCE: ${{ inputs.index_sequence }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/entry"
+          url="$INDEX_BASE/index-$SEQUENCE/$INDEX_OFFICIAL_DIR/$PACKAGE_ID/$VERSION.toml"
+          code="$(curl -sS -o "$RUNNER_TEMP/entry/entry.toml" -w '%{http_code}' "$url")"
+          test "$code" = 200 ||
+            { echo "::error::the index sequence $SEQUENCE carries no entry for $PACKAGE_ID $VERSION (HTTP $code): $url"; exit 1; }
+          grep -q "^package_id = \"$PACKAGE_ID\"$" "$RUNNER_TEMP/entry/entry.toml" ||
+            { echo "::error::$url does not name $PACKAGE_ID"; exit 1; }
+
+      # The origin of the archive is the plugin's statement, not core's, and the
+      # admission predicate reads it from the entry's `[source]` table: the
+      # plugin repository's release calls core's reusable release workflow at
+      # the core tag `built_with` names, so the signer is that workflow and the
+      # signer digest is the object of that qualified tag ref.
+      - name: Verify the plugin's own provenance
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          entry="$RUNNER_TEMP/entry/entry.toml"
+          entry_field() {
+            awk -v key="$1" '
+              /^\[source\]/ { inside = 1; next }
+              /^\[/ { inside = 0 }
+              inside && index($0, key " = \"") == 1 {
+                value = $0
+                sub("^[^=]*= *\"", "", value)
+                sub("\".*$", "", value)
+                print value
+                exit
+              }
+            ' "$entry"
+          }
+          source_repo="$(entry_field repo)"
+          source_tag="$(entry_field tag)"
+          source_commit="$(entry_field commit)"
+          built_with="$(entry_field built_with)"
+          for field in "source_repo=$source_repo" "source_tag=$source_tag" \
+            "source_commit=$source_commit" "built_with=$built_with"; do
+            test -n "${field#*=}" ||
+              { echo "::error::the index entry carries no [source] ${field%%=*}"; exit 1; }
+          done
+          test "$source_repo" = "$REPO" ||
+            { echo "::error::the index entry names the source repository $source_repo, not $REPO"; exit 1; }
+          test "$source_tag" = "$TAG" ||
+            { echo "::error::the index entry names the source tag $source_tag, not $TAG"; exit 1; }
+          signer_digest="$(gh api "repos/$CORE_REPO/git/refs/tags/$built_with" --jq .object.sha)"
+          test -n "$signer_digest" ||
+            { echo "::error::$CORE_REPO has no tag $built_with"; exit 1; }
+          archive="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
+          gh attestation verify "$archive" --repo "$REPO" \
+            --signer-workflow "$CORE_REPO/.github/workflows/plugin-release.yml" \
+            --signer-digest "$signer_digest" \
+            --source-ref "refs/tags/$source_tag" \
+            --source-digest "$source_commit" \
+            --deny-self-hosted-runners ||
+            { echo "::error::the asset of $REPO $TAG carries no provenance attestation from $CORE_REPO/.github/workflows/plugin-release.yml at $built_with for $source_repo@$source_commit"; exit 1; }
+
+      - name: Prove the archive on this platform
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CORE_VERSION: ${{ inputs.core_version }}
+          CORE_COMMIT: ${{ inputs.core_commit }}
+        run: |
+          set -euo pipefail
+          kit="$(find "$RUNNER_TEMP/kit" -maxdepth 3 -type f -name pohunek-plugin-kit | head -1)"
+          archive="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
+          "$kit" prove --archive "$archive" --entry "$RUNNER_TEMP/entry/entry.toml" \
+            --release-dir "$RUNNER_TEMP/release" \
+            --evidence "$RUNNER_TEMP/evidence-$PLATFORM.json" --json >&2
+          jq -e --arg platform "$PLATFORM" '.platform == $platform' \
+            "$RUNNER_TEMP/evidence-$PLATFORM.json" >/dev/null ||
+            { echo "::error::the evidence of $PLATFORM does not name this platform"; exit 1; }
+
+      - name: Upload the platform evidence
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: platform-evidence-${{ matrix.platform }}
+          path: ${{ runner.temp }}/evidence-${{ matrix.platform }}.json
+          if-no-files-found: error
+
+  evidence:
+    name: Merge and attest the evidence
+    needs: prove
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Download the platform evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: platform-evidence-*
+          path: ${{ runner.temp }}/platforms
+
+      - name: Merge the evidence
+        shell: bash
+        env:
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          CORE_VERSION: ${{ inputs.core_version }}
+          CORE_COMMIT: ${{ inputs.core_commit }}
+          CORE_RUN_ID: ${{ inputs.core_run_id }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
+          PACKAGE_ID: ${{ inputs.package_id }}
+          VERSION: ${{ inputs.version }}
+          PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+          PLATFORMS: ${{ inputs.platforms }}
+          SEQUENCE: ${{ inputs.index_sequence }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/platforms/*/*.json)
+          test "${#files[@]}" -gt 0 || { echo "::error::no platform evidence to merge"; exit 1; }
+          platforms='{}'
+          for file in "${files[@]}"; do
+            platform="$(jq -r '.platform' "$file")"
+            result="$(jq -r '.result' "$file")"
+            case "$platform" in
+              x86_64-unknown-linux-gnu | aarch64-apple-darwin) ;;
+              *) echo "::error::$file proved an unexpected platform: $platform"; exit 1 ;;
+            esac
+            case "$result" in
+              pass) ;;
+              *) echo "::error::the proof of $platform ended $result: $(jq -c '.failed_step' "$file")"; exit 1 ;;
+            esac
+            platforms="$(jq -c --arg platform "$platform" --argjson doc "$(cat "$file")" \
+              '. + {($platform): {status: "pass", evidence: $doc}}' <<<"$platforms")"
+          done
+          jq -n --argjson platforms "$platforms" --argjson want "$PLATFORMS" \
+            '$want | all(. as $p | $platforms[$p].status == "pass")' >/dev/null \
+            || { echo "::error::the proof did not cover every locked platform"; exit 1; }
+          jq -n \
+            --arg correlation_id "$CORRELATION_ID" \
+            --arg core_version "$CORE_VERSION" \
+            --arg core_commit "$CORE_COMMIT" \
+            --arg core_run_id "$CORE_RUN_ID" \
+            --arg repo "$REPO" --arg tag "$TAG" \
+            --arg package_id "$PACKAGE_ID" --arg version "$VERSION" \
+            --arg package_sha256 "$PACKAGE_SHA256" \
+            --arg index_sequence "$SEQUENCE" \
+            --argjson platforms "$platforms" \
+            '{schema_version: 1, correlation_id: $correlation_id,
+              core_version: $core_version, core_commit: $core_commit,
+              core_run_id: $core_run_id, repo: $repo, tag: $tag,
+              package_id: $package_id, version: $version,
+              package_sha256: $package_sha256, index_sequence: $index_sequence,
+              platforms: $platforms}' > "$RUNNER_TEMP/evidence.json"
+          jq -e . "$RUNNER_TEMP/evidence.json" >/dev/null
+
+      - name: Attest the evidence
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ runner.temp }}/evidence.json
+
+      - name: Upload the release proof
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-proof-${{ inputs.correlation_id }}
+          path: ${{ runner.temp }}/evidence.json
+          if-no-files-found: error
