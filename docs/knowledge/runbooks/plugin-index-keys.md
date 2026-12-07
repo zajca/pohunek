@@ -47,6 +47,17 @@ name. `--other-tier-record` only adds a record published somewhere else; it
 never replaces the one beside the output, so omitting it is not a way past the
 check.
 
+The file name is part of that rule, not only the directory: `index endorse`
+refuses an `--output` that is not named `<tier>.record.json`, so a record never
+carries the other tier's name. The command cannot tell the index repository
+from any other directory, though. A record written as, say,
+`$d/keys/official.record.json`, outside the index repository, leaves the check
+reading `$d/keys/verified.record.json`, which does not exist, and an absent
+record passes: **writing a record outside the index repository skips the
+cross-tier check.** That is why every record in this runbook is written into
+`$index/keys/`, the one directory where the file beside it can be the other
+tier's published record.
+
 All four commands are `cargo xtask` commands run from a checkout at the release
 tag that shipped them:
 
@@ -72,6 +83,10 @@ Rules every command follows:
 - Every output path must not exist yet. A refused input writes nothing, and a
   finished document is never overwritten; move or delete the old file
   deliberately.
+- `index endorse` writes only `<tier>.record.json`: the file name says which
+  tier the record belongs to, because the other tier's record is derived from
+  it. The other tier's name and any third name are refused, as is an output
+  whose derived sibling would be the output itself.
 - Documents are verified with the daemon's rules before they are written. A
   window shorter than one index lifetime (14 days), longer than 366 days, empty
   or already over is refused.
@@ -112,12 +127,16 @@ cargo xtask index revoke --endorser-key-file "$d/primary.key" --sequence 1 \
 shred -u "$d/primary.key"
 ```
 
-Write the record where it is published. `index endorse` reads the other tier's
+Write the record where it is published. The command refuses any `--output` not
+named `official.record.json` here (and `verified.record.json` in section 2b),
+so a record always carries its own tier's name. It reads the other tier's
 record beside `--output` and refuses a key id that record already endorses, so
 `$index/keys/official.record.json` makes it read
-`$index/keys/verified.record.json` with no flag at all; a record written into
-any other directory would leave that check looking at the wrong place, so the
-ceremony never writes one there. A fresh repository has no verified record
+`$index/keys/verified.record.json` with no flag at all. The directory matters
+too, and only this one is right: a record written into another directory leaves
+that check reading a file that does not exist there, which passes, so writing
+outside the index repository skips the cross-tier check (see the introduction).
+A fresh repository has no verified record
 yet, which is why this first endorsement finds an absent sibling and passes.
 `endorse` prints the record's `key_id` and `endorsed_by`; the second must be the
 primary's key id. `shred -u` destroys the staged copy of the primary seed after
