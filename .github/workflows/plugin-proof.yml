@@ -15,10 +15,15 @@ name: Plugin release proof
 # The trust this buys and what it does not: the attestation says "core's CI ran
 # these exact release assets against these exact core binaries". It is not a
 # statement made by the plugin's maintainers. The origin of the archive stays a
-# plugin-side statement, and this workflow verifies it separately: the asset
-# must carry a provenance attestation from the plugin repository's own release
-# workflow at the locked tag. A plugin release without one is a named failure,
-# never a silent pass.
+# plugin-side statement, and this workflow verifies it separately, with the
+# admission predicate the plugin guide states: the asset must carry a
+# provenance attestation from core's reusable release workflow
+# (`zajca/pohunek/.github/workflows/plugin-release.yml`), which the plugin's own
+# release calls at the core tag its index entry names in `[source].built_with`,
+# bound to that tag object and to the source commit the entry names. A plugin
+# release without one is a named failure, never a silent pass.
+
+run-name: proof ${{ inputs.correlation_id }}
 #
 # The inputs describe one lock entry and the run that carries the candidate
 # artifacts. Nothing is downloaded from a published core release, so a proof
@@ -197,13 +202,11 @@ jobs:
           test "$count" = 1 ||
             { echo "::error::release $TAG of $REPO must carry exactly one archive, found $count"; exit 1; }
 
-      - name: Check the locked digest and the plugin's own provenance
+      - name: Check the locked digest
         if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ inputs.repo }}
-          TAG: ${{ inputs.tag }}
           PACKAGE_SHA256: ${{ inputs.package_sha256 }}
         run: |
           set -euo pipefail
@@ -215,13 +218,6 @@ jobs:
           fi
           test "sha256:$got" = "$PACKAGE_SHA256" ||
             { echo "::error::the asset has digest sha256:$got, not the locked $PACKAGE_SHA256"; exit 1; }
-          # The origin of the archive is the plugin's statement, not core's:
-          # without an attestation from the plugin's own release workflow at the
-          # locked tag there is nothing to prove it came from that repository.
-          gh attestation verify "$archive" --repo "$REPO" \
-            --signer-workflow "$REPO/.github/workflows/release.yml" \
-            --source-ref "refs/tags/$TAG" --deny-self-hosted-runners ||
-            { echo "::error::the release $TAG of $REPO carries no provenance attestation from $REPO/.github/workflows/release.yml at that tag"; exit 1; }
 
       - name: Download the index entry of the locked version
         if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
@@ -239,6 +235,59 @@ jobs:
             { echo "::error::the index sequence $SEQUENCE carries no entry for $PACKAGE_ID $VERSION (HTTP $code): $url"; exit 1; }
           grep -q "^package_id = \"$PACKAGE_ID\"$" "$RUNNER_TEMP/entry/entry.toml" ||
             { echo "::error::$url does not name $PACKAGE_ID"; exit 1; }
+
+      # The origin of the archive is the plugin's statement, not core's, and the
+      # admission predicate reads it from the entry's `[source]` table: the
+      # plugin repository's release calls core's reusable release workflow at
+      # the core tag `built_with` names, so the signer is that workflow and the
+      # signer digest is the object of that qualified tag ref.
+      - name: Verify the plugin's own provenance
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          entry="$RUNNER_TEMP/entry/entry.toml"
+          entry_field() {
+            awk -v key="$1" '
+              /^\[source\]/ { inside = 1; next }
+              /^\[/ { inside = 0 }
+              inside && index($0, key " = \"") == 1 {
+                value = $0
+                sub("^[^=]*= *\"", "", value)
+                sub("\".*$", "", value)
+                print value
+                exit
+              }
+            ' "$entry"
+          }
+          source_repo="$(entry_field repo)"
+          source_tag="$(entry_field tag)"
+          source_commit="$(entry_field commit)"
+          built_with="$(entry_field built_with)"
+          for field in "source_repo=$source_repo" "source_tag=$source_tag" \
+            "source_commit=$source_commit" "built_with=$built_with"; do
+            test -n "${field#*=}" ||
+              { echo "::error::the index entry carries no [source] ${field%%=*}"; exit 1; }
+          done
+          test "$source_repo" = "$REPO" ||
+            { echo "::error::the index entry names the source repository $source_repo, not $REPO"; exit 1; }
+          test "$source_tag" = "$TAG" ||
+            { echo "::error::the index entry names the source tag $source_tag, not $TAG"; exit 1; }
+          signer_digest="$(gh api "repos/$CORE_REPO/git/refs/tags/$built_with" --jq .object.sha)"
+          test -n "$signer_digest" ||
+            { echo "::error::$CORE_REPO has no tag $built_with"; exit 1; }
+          archive="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
+          gh attestation verify "$archive" --repo "$REPO" \
+            --signer-workflow "$CORE_REPO/.github/workflows/plugin-release.yml" \
+            --signer-digest "$signer_digest" \
+            --source-ref "refs/tags/$source_tag" \
+            --source-digest "$source_commit" \
+            --deny-self-hosted-runners ||
+            { echo "::error::the asset of $REPO $TAG carries no provenance attestation from $CORE_REPO/.github/workflows/plugin-release.yml at $built_with for $source_repo@$source_commit"; exit 1; }
 
       - name: Prove the archive on this platform
         if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}

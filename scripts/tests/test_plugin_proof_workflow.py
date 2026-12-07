@@ -321,13 +321,51 @@ class PluginProofWorkflowTests(unittest.TestCase):
         self.assertIn("gh attestation verify", steps)
         # The kit came from this repository's own evidence workflow.
         self.assertIn("$CORE_REPO/.github/workflows/release-evidence.yml", steps)
-        # The origin of the archive is the plugin's statement, verified against
-        # the plugin's own release workflow at the locked tag.
-        self.assertIn('--signer-workflow "$REPO/.github/workflows/release.yml"', steps)
-        self.assertIn('--source-ref "refs/tags/$TAG"', steps)
+        # The origin of the archive is the plugin's statement, and the admission
+        # predicate names core's reusable release workflow as the signer, bound
+        # to the core tag object the entry records in [source].built_with.
+        self.assertIn(
+            '--signer-workflow "$CORE_REPO/.github/workflows/plugin-release.yml"', steps
+        )
+        self.assertIn('--signer-digest "$signer_digest"', steps)
+        self.assertIn('--source-ref "refs/tags/$source_tag"', steps)
+        self.assertIn('--source-digest "$source_commit"', steps)
+        self.assertIn('repos/$CORE_REPO/git/refs/tags/$built_with', steps)
         self.assertIn("carries no provenance attestation", steps)
         self.assertIn("--deny-self-hosted-runners", steps)
         self.assertIn("the asset has digest", steps)
+
+    def test_the_provenance_step_reads_the_entry_and_runs_after_its_download(self):
+        # The predicate's values come from the entry's [source] table, so the
+        # check must run after the entry is on disk; before it, the step could
+        # only pin strings the lock does not carry.
+        names = [step.get("name", "") for step in self.DOCUMENT["jobs"]["prove"]["steps"]]
+        entry = next(i for i, n in enumerate(names) if "index entry" in n)
+        provenance = next(i for i, n in enumerate(names) if "provenance" in n)
+        self.assertLess(entry, provenance)
+        steps = "\n".join(step.get("run", "") for step in self.DOCUMENT["jobs"]["prove"]["steps"])
+        for field in ("repo", "tag", "commit", "built_with"):
+            with self.subTest(field=field):
+                self.assertIn(f'$(entry_field {field})', steps)
+        # A plugin workflow is never the signer any more: the round-3 defect.
+        self.assertNotIn('--signer-workflow "$REPO/', steps)
+
+    def test_the_provenance_predicate_matches_the_guide(self):
+        # The guide states the admission predicate; the workflow must not invent
+        # a second one. Both name the same signer workflow and the same four
+        # qualifiers.
+        guide = (ROOT / "docs" / "knowledge" / "guides" / "plugin-repositories.md").read_text(
+            encoding="utf-8"
+        )
+        predicate = guide.split("gh attestation verify <archive>", 1)[1].split("succeeds", 1)[0]
+        for flag in ("--signer-workflow", "--signer-digest", "--source-ref", "--source-digest"):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, predicate)
+        self.assertIn(
+            "zajca/pohunek/.github/workflows/plugin-release.yml", predicate
+        )
+        steps = "\n".join(step.get("run", "") for step in self.DOCUMENT["jobs"]["prove"]["steps"])
+        self.assertIn("plugin-release.yml", steps)
 
     def test_it_proves_against_the_entry_the_index_admitted(self):
         prove = self.DOCUMENT["jobs"]["prove"]

@@ -29,9 +29,12 @@
 - The proof runs from core: `.github/workflows/plugin-proof.yml` is dispatched
   per locked plugin, takes the kit bundle and the core daemon archive from the
   calling run's artifacts, reads the entry from the locked index sequence and
-  verifies the plugin's own release provenance. The trade-off is named in the
-  guide: the evidence attestation is core's statement, and the asset's origin
-  stays the plugin repository's own statement, verified separately.
+  verifies the plugin's own release provenance with the index's admission
+  predicate (core's reusable `plugin-release.yml` at the entry's
+  `[source].built_with` tag object, qualified by the source tag and commit). The
+  trade-off is named in the guide: the evidence attestation is core's statement
+  and restates what collect already knows, while the asset's origin stays the
+  plugin repository's own statement, verified through that reusable workflow.
   The [plugin repositories guide](guides/plugin-repositories.md#release-snapshot)
   states it, the owner setup it needs (the `plugin-release-prove` environment,
   the `pohunek-release-prover` App, its variable and secret), and that the

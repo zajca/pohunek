@@ -2100,8 +2100,10 @@ one would stop every core release, a security hotfix included; that is why the
 proof runs from core and needs nothing from the plugin's workflows. The evidence
 attestation is therefore core's statement that these release assets work with
 these core binaries, and the archive's origin stays the plugin repository's own
-statement, verified separately against its own release workflow at the locked
-tag. This slice does not yet bundle the
+statement, verified separately with the index's admission predicate: the signer
+is core's reusable `plugin-release.yml` at the core tag the entry's `[source]`
+records, bound to that tag object and to the source commit. This slice does not
+yet bundle the
 locked plugin archives into the release archive or the signed catalog: a host
 installs those plugins from the plugin's own release through the index, and a
 release whose lock the index no longer authorizes never publishes

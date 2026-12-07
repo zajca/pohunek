@@ -530,11 +530,16 @@ repository, not in the plugin's, and that is a deliberate trade-off:
    ordinary workflow artifacts of this repository (so a proof never waits for a
    publication), checks the kit bundle's digest and its attestation from
    `zajca/pohunek/.github/workflows/release-evidence.yml`, downloads the locked
-   release asset, checks `package_sha256`, verifies the asset's own provenance
-   against the plugin repository's **own** release workflow at the locked tag,
-   reads the entry from `index-<sequence>/official/<package_id>/<version>.toml`
-   and runs `pohunek-plugin-kit prove` with the three core binaries extracted
-   from the daemon archive. The runtime program of the package never runs. The
+   release asset and checks `package_sha256`, reads the entry from
+   `index-<sequence>/official/<package_id>/<version>.toml`, verifies the asset's
+   own provenance with the admission predicate above - the signer is core's
+   reusable `zajca/pohunek/.github/workflows/plugin-release.yml`, the signer
+   digest is the object of the `zajca/pohunek` tag `[source].built_with`, and
+   `--source-ref refs/tags/<source.tag>` with `--source-digest <source.commit>`
+   qualify it - and runs `pohunek-plugin-kit prove` with the three core binaries
+   extracted from the daemon archive. The provenance step runs after the entry
+   download because its four values come from that entry, never from a string
+   the lock does not carry. The runtime program of the package never runs. The
    proof merges the per-platform evidence, attests `evidence.json` and uploads
    `release-proof-<correlation_id>`. The merged document is
    `{schema_version: 1, correlation_id, core_version, core_commit, core_run_id,
@@ -567,15 +572,27 @@ repository, not in the plugin's, and that is a deliberate trade-off:
    from the first nightly after it merges, not from a pull-request rehearsal of
    the branch that introduces it.
 
-**Trust: what the two attestations state.** The evidence core collects is
-produced by *core's* CI (`zajca/pohunek/.github/workflows/plugin-proof.yml`). It
-says "these exact release assets install and load with these exact core
-binaries on these platforms". It is not a statement made by the plugin's
-maintainers, and the guide does not present it as one. The origin of the archive
-stays a plugin-side statement, and the proof verifies it separately: the asset
-must carry a provenance attestation from the plugin repository's own release
-workflow at the locked tag. A plugin release without one fails the proof by
-name.
+**Trust: which checks carry it.** Two checks inside the proof carry the trust,
+and only one of them is a statement from outside core:
+
+- the kit bundle's attestation, which is core's own statement about the bundle
+  the proof executes;
+- the plugin archive's provenance, signed by core's reusable
+  `zajca/pohunek/.github/workflows/plugin-release.yml` when the plugin
+  repository's release called it at the core tag the entry names, qualified by
+  that tag object and by the entry's source commit. This is the only statement
+  about the archive that does not come from core's own run.
+
+The evidence attestation that core collects afterwards is a third thing, and it
+is **weaker than it looks**: it is produced by
+`zajca/pohunek/.github/workflows/plugin-proof.yml`, a workflow core dispatched
+itself, over an artifact core reads back from the run id it dispatched. It
+restates what collect already knows and adds no trust of its own; it is kept so
+that the record is signed and portable, not because it proves anything about the
+plugin. The evidence says "these exact release assets install and load with
+these exact core binaries on these platforms", which is not a statement made by
+the plugin's maintainers, and the guide does not present it as one. A plugin
+release whose archive carries no such provenance fails the proof by name.
 
 **Why not a caller in each plugin repository.** The earlier shape required
 every plugin repository to carry `.github/workflows/release-proof.yml` at its
