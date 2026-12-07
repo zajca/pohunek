@@ -608,8 +608,10 @@ scripts/stress-changed-tests --base origin/main --count 50 --deadline 45m --prof
 
 The local aliases build no `--all-features`: the loop needs the default
 features plus the ones each crate's own dev-dependency enables (`test-util` of
-the cli, the daemon and the session worker, `fault-injection` of the terminal
-crate, `catalog` of the test support). The flag only ever added
+the cli, the daemon and the session worker, `protocol` and `agent-skill` of the
+knowledge crate, `libghostty` and `fault-injection` of the ghostty bindings,
+`catalog` of the test support), because a narrowed `-p` run would otherwise be
+green with its feature-gated tests not compiled. The flag added
 `pohunek-protocol/ts`, whose export tests write and reformat the committed
 TypeScript bindings on every run; the bindings belong to `cargo xtask ts
 generate`, and CI keeps building every feature.

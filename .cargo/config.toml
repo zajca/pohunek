@@ -3,15 +3,20 @@ xtask = "run -p xtask --"
 # The local loop: the cost-filtered fast tests, then the same profile narrowed
 # to one surface, then the unfiltered suite at four test processes.
 #
-# None of them passes `--all-features`. For these runs that flag only ever added
+# None of them passes `--all-features`. Together with the dev-dependencies
+# below, that keeps every feature a local test needs, and it drops
 # `pohunek-protocol/ts`, whose export tests write the 315 TypeScript bindings
 # into the tree and format them through dprint's parser chain on every run; the
 # bindings belong to `cargo xtask ts generate`, and the every-feature build
 # stays in CI (`build-tests` archives the workspace with `--all-features`, the
 # clippy gate lints it, and the `ts-drift` job runs `cargo xtask ts check`).
-# The features the tests need are enabled by each crate's own dev-dependency
-# (`test-util` of the cli, the daemon and the session worker, `fault-injection`
-# of the terminal crate, `catalog` of the test support), so they stay on.
+# For a `-p <crate>` run the flag also enabled features that no dev-dependency
+# of that crate turned on, so each crate whose own tests need one declares a
+# self dev-dependency for it: `test-util` of the cli, the daemon and the
+# session worker, `protocol` and `agent-skill` of the knowledge crate,
+# `libghostty` and `fault-injection` of the ghostty bindings, `catalog` of the
+# test support. Without those, `cargo t -p <crate>` stays green with its
+# feature-gated tests silently not compiled.
 #
 # Omit --workspace so callers can narrow it with -p. Full/heavy runs need the
 # documented fixtures.

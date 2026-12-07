@@ -539,15 +539,18 @@ the measurement path behind
 `docs/design/test-performance-report.md`.
 
 The local aliases (`cargo t`, `cargo ti`, `cargo tw`) build no `--all-features`.
-For these runs that flag only ever added `pohunek-protocol/ts`, whose export
-tests write the committed TypeScript bindings into the tree and format them
-through dprint's parser chain on every run; they belong to `cargo xtask ts
-generate`. The features the tests need are enabled by each crate's own
-dev-dependency (`test-util` of the cli, the daemon and the session worker,
-`fault-injection` of the terminal crate, `catalog` of the test support), so the
-loop keeps them. Every feature is still built by CI: `build-tests` archives the
-workspace with `--all-features`, the clippy gate lints that build, and the
-`ts-drift` job runs `cargo xtask ts check`.
+For these runs the flag added `pohunek-protocol/ts`, whose export tests write
+the committed TypeScript bindings into the tree and format them through dprint's
+parser chain on every run; they belong to `cargo xtask ts generate`. For a
+narrowed `-p <crate>` run it also enabled features no dev-dependency of that
+crate turned on, so each crate whose own tests need one declares a self
+dev-dependency for it: `test-util` of the cli, the daemon and the session
+worker, `protocol` and `agent-skill` of the knowledge crate, `libghostty` and
+`fault-injection` of the ghostty bindings, `catalog` of the test support.
+Without those a `-p` run is green with its feature-gated tests not compiled.
+Every feature is still built by CI: `build-tests` archives the workspace with
+`--all-features`, the clippy gate lints that build, and the `ts-drift` job runs
+`cargo xtask ts check`.
 
 The loop cost boundary (nextest >= 0.9.131; profiles in `.config/nextest.toml`,
 shard helper requires Python >= 3.11). CI compiles the workspace test binaries

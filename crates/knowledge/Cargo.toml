@@ -24,6 +24,10 @@ protocol = ["dep:pohunek-protocol"]
 test-util = []
 
 [dev-dependencies]
+# `protocol` compiles `tests/protocol_conversion.rs` and `agent-skill` the
+# embedded skill module, so `cargo t -p pohunek-knowledge` covers both without
+# `--all-features`.
+pohunek-knowledge = { path = ".", features = ["protocol", "agent-skill"] }
 pohunek-test-support = { workspace = true }
 
 [lints]

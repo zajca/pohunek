@@ -30,6 +30,9 @@ ed25519-dalek = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `catalog` compiles the throwaway catalog module for this package's own run, so
+# `cargo t -p pohunek-test-support` covers it without `--all-features`.
+pohunek-test-support = { path = ".", features = ["catalog"] }
 # `test-util` provides the paused clock the async wait tests run under.
 tokio = { workspace = true, features = ["test-util"] }
 # Parses `.config/nextest.toml` to check the hang guard against `terminate-after`.
