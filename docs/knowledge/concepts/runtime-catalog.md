@@ -394,7 +394,10 @@ which is what separates the tiers in both directions: a verified key record
 never satisfies an official document, and an official key record never
 satisfies a verified document. Both scope fields are inside the message their
 signature covers, so a record or a body cannot be relabelled to the other tier
-without breaking that signature. A host reads the official tier only: the
+without breaking that signature. One key signs one tier, and
+`cargo xtask index endorse --other-tier-record` refuses a key id the other tier
+already endorses; nothing in a document can show that, because an official
+document carries only official records. A host reads the official tier only: the
 install path verifies `official-index-v1.json`/`official-index-v2.json` and the
 stored `official-v1.json`/`official-v2.json` copies as `IndexScope::Official`
 (`crates/daemon/src/packages/mod.rs`, `doctor.rs`), so a verified-tier document
@@ -498,7 +501,7 @@ is `SignerRevoked`.
 **Verification order** (first failure wins): size, strict parse, schema
 version, typed decode, limits (256 entries, 4 key records, 4 signatures, 64
 revoked ids); endorser window; revocation signature and sequence; revoked set;
-key records (each one's body scope against the expected tier); signatures; body
+key records (each one's scope against the expected tier); signatures; body
 scope against the expected tier, sequence, lifetime, expiry; entry
 structure (platforms, URL of printable ASCII up to 512 bytes, core string of
 1..=128 bytes that is not parsed, no duplicate `(package_id, version)` or

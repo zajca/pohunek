@@ -151,10 +151,13 @@ impl Ceremony {
         endorser: &OwnerKey,
         key: &OwnerKey,
         scope: &str,
+        other_tier_record: Option<&Path>,
         window: (u64, u64),
         output: &Path,
     ) -> Output {
-        self.xtask(&[
+        let not_before = window.0.to_string();
+        let not_after = window.1.to_string();
+        let mut args = vec![
             "index",
             "endorse",
             "--endorser-key-file",
@@ -163,13 +166,20 @@ impl Ceremony {
             key.file.to_str().expect("utf-8"),
             "--scope",
             scope,
+        ];
+        if let Some(other) = other_tier_record {
+            args.push("--other-tier-record");
+            args.push(other.to_str().expect("utf-8"));
+        }
+        args.extend([
             "--not-before",
-            &window.0.to_string(),
+            &not_before,
             "--not-after",
-            &window.1.to_string(),
+            &not_after,
             "--output",
             output.to_str().expect("utf-8"),
-        ])
+        ]);
+        self.xtask(&args)
     }
 
     fn revoke(
@@ -209,11 +219,12 @@ impl Ceremony {
         endorser: &OwnerKey,
         key: &OwnerKey,
         scope: &str,
+        other_tier_record: Option<&Path>,
         window: (u64, u64),
         name: &str,
     ) -> PathBuf {
         let record = self.path(name);
-        let output = self.endorse(endorser, key, scope, window, &record);
+        let output = self.endorse(endorser, key, scope, other_tier_record, window, &record);
         assert!(
             output.status.success(),
             "endorse failed: {}",
@@ -422,6 +433,7 @@ fn an_endorsed_record_and_a_first_revocation_list_pass_the_index_verifier() {
         &primary,
         &index_key,
         "official",
+        None,
         (start, start + 365 * DAY),
         &record_file,
     );
@@ -498,14 +510,27 @@ fn an_endorsed_record_and_a_first_revocation_list_pass_the_index_verifier() {
 fn endorse_writes_a_verified_record_the_verifier_accepts_as_the_verified_tier() {
     let ceremony = Ceremony::new();
     let primary = ceremony.keygen("primary.key");
+    let official_key = ceremony.keygen("index.key");
     let index_key = ceremony.keygen("verified-index.key");
     let start = now() - 60;
+    let window = (start, start + 365 * DAY);
+    // The verified ceremony shows the other tier's record, which endorses a
+    // different key id: one key signs one tier.
+    let official_record = ceremony.endorsed(
+        &primary,
+        &official_key,
+        "official",
+        None,
+        window,
+        "official.record.json",
+    );
     let record_file = ceremony.path("verified.record.json");
 
     let output = ceremony.endorse(
         &primary,
         &index_key,
         "verified",
+        Some(&official_record),
         (start, start + 365 * DAY),
         &record_file,
     );
@@ -549,9 +574,123 @@ fn endorse_writes_a_verified_record_the_verifier_accepts_as_the_verified_tier() 
         .expect_err("the official tier refuses a verified record"),
         package::IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: "verified".to_owned()
+            found: Some(IndexScope::Verified)
         }
     );
+}
+
+/// One key signs one tier: a key id the other tier already endorses is refused
+/// by name, so `--scope official` cannot turn the verified key into a second
+/// official signer. The verifier cannot catch this, because an official
+/// document carries only official records.
+#[test]
+fn endorse_refuses_a_key_id_the_other_tier_already_endorses() {
+    let ceremony = Ceremony::new();
+    let primary = ceremony.keygen("primary.key");
+    let official_key = ceremony.keygen("index.key");
+    let shared = ceremony.keygen("shared.key");
+    let start = now() - 60;
+    let window = (start, start + 365 * DAY);
+
+    let official_record = ceremony.endorsed(
+        &primary,
+        &official_key,
+        "official",
+        None,
+        window,
+        "official.record.json",
+    );
+    let verified_record = ceremony.endorsed(
+        &primary,
+        &shared,
+        "verified",
+        Some(&official_record),
+        window,
+        "verified.record.json",
+    );
+    assert_eq!(read_record(&verified_record).scope, "verified");
+
+    let official_again = ceremony.path("official-again.json");
+    let output = ceremony.endorse(
+        &primary,
+        &shared,
+        "official",
+        Some(&verified_record),
+        window,
+        &official_again,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "one key was endorsed under both scopes"
+    );
+    assert!(stderr.contains(&shared.key_id), "{stderr}");
+    assert!(
+        stderr.contains("already endorsed under `verified`"),
+        "{stderr}"
+    );
+    assert!(
+        !official_again.exists(),
+        "a refused endorsement wrote a record"
+    );
+}
+
+/// `--scope verified` needs the other tier's record, so the one-key-one-tier
+/// check cannot be skipped when the verified record is written.
+#[test]
+fn endorse_requires_the_other_tier_record_for_the_verified_scope() {
+    let ceremony = Ceremony::new();
+    let primary = ceremony.keygen("primary.key");
+    let index_key = ceremony.keygen("verified-index.key");
+    let start = now() - 60;
+    let record = ceremony.path("verified.json");
+
+    let output = ceremony.endorse(
+        &primary,
+        &index_key,
+        "verified",
+        None,
+        (start, start + 365 * DAY),
+        &record,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the missing record was accepted");
+    assert!(stderr.contains("--other-tier-record"), "{stderr}");
+    assert!(!record.exists(), "a refused endorsement wrote a record");
+}
+
+/// The record passed as the other tier must be the other tier's: the same
+/// tier's record is refused instead of passing the check silently.
+#[test]
+fn endorse_refuses_an_other_tier_record_of_the_same_scope() {
+    let ceremony = Ceremony::new();
+    let primary = ceremony.keygen("primary.key");
+    let official_key = ceremony.keygen("index.key");
+    let other = ceremony.keygen("other.key");
+    let start = now() - 60;
+    let window = (start, start + 365 * DAY);
+
+    let official_record = ceremony.endorsed(
+        &primary,
+        &official_key,
+        "official",
+        None,
+        window,
+        "official.record.json",
+    );
+    let record = ceremony.path("other.json");
+    let output = ceremony.endorse(
+        &primary,
+        &other,
+        "official",
+        Some(&official_record),
+        window,
+        &record,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the same tier was accepted");
+    assert!(stderr.contains("must be the `verified` record"), "{stderr}");
+    assert!(!record.exists(), "a refused endorsement wrote a record");
 }
 
 /// A scope that is not a tier is refused by the name the owner gave, so a typo
@@ -568,6 +707,7 @@ fn endorse_refuses_an_unknown_scope_by_name() {
         &primary,
         &index_key,
         "community",
+        None,
         (start, start + 365 * DAY),
         &record,
     );
@@ -592,6 +732,7 @@ fn endorse_refuses_windows_outside_the_floor_and_the_cap() {
             &primary,
             &index_key,
             "official",
+            None,
             (start, start + window),
             &record,
         );
@@ -615,7 +756,7 @@ fn endorse_refuses_windows_outside_the_floor_and_the_cap() {
     ];
     for (n, (window, reason)) in refused.into_iter().enumerate() {
         let record = ceremony.path(&format!("refused-{n}.json"));
-        let output = ceremony.endorse(&primary, &index_key, "official", window, &record);
+        let output = ceremony.endorse(&primary, &index_key, "official", None, window, &record);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "window {window:?} was accepted");
         assert!(stderr.contains(reason), "{window:?}: {stderr}");
@@ -636,7 +777,7 @@ fn endorse_refuses_a_group_readable_key_file_and_writes_nothing() {
         std::fs::set_permissions(&unsafe_key.file, std::fs::Permissions::from_mode(0o640))
             .expect("chmod");
         let record = ceremony.path("unsafe.json");
-        let output = ceremony.endorse(&primary, &index_key, "official", window, &record);
+        let output = ceremony.endorse(&primary, &index_key, "official", None, window, &record);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(
@@ -667,7 +808,7 @@ fn endorse_refuses_an_existing_output_and_a_self_endorsement() {
 
     let existing = ceremony.path("existing.json");
     std::fs::write(&existing, "do not touch\n").expect("write");
-    let output = ceremony.endorse(&primary, &index_key, "official", window, &existing);
+    let output = ceremony.endorse(&primary, &index_key, "official", None, window, &existing);
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&existing).expect("read"), b"do not touch\n");
 
@@ -675,12 +816,12 @@ fn endorse_refuses_an_existing_output_and_a_self_endorsement() {
     std::fs::write(&target, "target\n").expect("write");
     let link = ceremony.path("link.json");
     symlink(&target, &link).expect("symlink");
-    let output = ceremony.endorse(&primary, &index_key, "official", window, &link);
+    let output = ceremony.endorse(&primary, &index_key, "official", None, window, &link);
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&target).expect("read"), b"target\n");
 
     let own = ceremony.path("own.json");
-    let output = ceremony.endorse(&primary, &primary, "official", window, &own);
+    let output = ceremony.endorse(&primary, &primary, "official", None, window, &own);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot endorse itself"));
     assert!(!own.exists());
@@ -697,6 +838,7 @@ fn a_revocation_chain_rises_in_sequence_and_never_drops_an_id() {
         &primary,
         &index_key,
         "official",
+        None,
         (start, start + 365 * DAY),
         "record.json",
     );

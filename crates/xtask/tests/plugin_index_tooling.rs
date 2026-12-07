@@ -2040,6 +2040,10 @@ fn verified_tier(tooling: &Tooling, tree_name: &str) -> VerifiedTier {
         s(&key.file),
         "--scope",
         "verified",
+        // One key signs one tier: the verified ceremony shows the official
+        // record, whose key id differs from this key's.
+        "--other-tier-record",
+        s(&tooling.record),
         "--not-before",
         &start.to_string(),
         "--not-after",

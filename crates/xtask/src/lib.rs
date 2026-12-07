@@ -834,10 +834,12 @@ enum IndexAction {
     /// The record carries the scope `--scope` names: `official` for the key that
     /// signs the documents hosts install from, `verified` for the key of the
     /// verified tier. A key record can never change tier afterwards, and a key
-    /// of one tier cannot sign a document of the other. The window must span
-    /// at least one index lifetime (14 days), at most 366 days, and end in the
-    /// future. The record is verified against the endorser's public key before
-    /// it is written.
+    /// of one tier cannot sign a document of the other. One key signs one tier:
+    /// a key id the other tier already endorses is refused, so the other
+    /// tier's record is passed with `--other-tier-record` (required for
+    /// `--scope verified`). The window must span at least one index lifetime
+    /// (14 days), at most 366 days, and end in the future. The record is
+    /// verified against the endorser's public key before it is written.
     Endorse {
         /// Key file of the endorsing root (owner-private, 64 hex characters).
         #[arg(long, value_name = "FILE")]
@@ -848,6 +850,11 @@ enum IndexAction {
         /// Scope of the record: `official` or `verified`.
         #[arg(long, value_name = "SCOPE")]
         scope: String,
+        /// Key record of the other tier, to refuse a key id endorsed twice.
+        ///
+        /// Required with `--scope verified`; optional with `--scope official`.
+        #[arg(long, value_name = "FILE")]
+        other_tier_record: Option<PathBuf>,
         /// First Unix second the index key may sign.
         #[arg(long, value_name = "UNIX_SECONDS")]
         not_before: u64,
@@ -1618,6 +1625,7 @@ fn run_index(action: IndexAction) -> Result<(), XtaskError> {
             endorser_key_file,
             key_file,
             scope,
+            other_tier_record,
             not_before,
             not_after,
             output,
@@ -1627,6 +1635,7 @@ fn run_index(action: IndexAction) -> Result<(), XtaskError> {
                     endorser_key_file,
                     key_file,
                     scope,
+                    other_tier_record,
                     not_before,
                     not_after,
                     output,

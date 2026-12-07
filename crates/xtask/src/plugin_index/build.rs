@@ -34,8 +34,9 @@ const KEEP_FILE: &str = ".gitkeep";
 /// Extension of an entry file, as the kit reader requires it.
 const ENTRY_EXTENSION: &str = "toml";
 
-/// Largest accepted `--key-record` file. A record is about 700 bytes.
-const MAX_KEY_RECORD_FILE_BYTES: u64 = 16 * 1024;
+/// Largest accepted key record file (`--key-record`, `--other-tier-record`). A
+/// record is about 700 bytes.
+pub(super) const MAX_KEY_RECORD_FILE_BYTES: u64 = 16 * 1024;
 
 /// The inputs of `index build`.
 pub(crate) struct BuildArgs {

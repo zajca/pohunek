@@ -29,10 +29,16 @@ A key record carries its tier in its `scope` field, inside the endorsement
 signature, and an index body carries it in its `scope` field, inside the index
 signature: neither can be relabelled without breaking the signature that covers
 it. The verifier takes the tier it expects as an input and requires both
-fields to carry it, so a verified key never signs an official document
-(`check_key_record` in `crates/package/src/plugin_index.rs`) and an official key
-never satisfies a verified one (`check_body` in the same file). The install path
-of a host names the official tier only.
+fields to carry it, so an official key never satisfies a verified document and
+a verified key never signs an official one: both key directions are
+`check_key_record` with the other tier expected, and the body is `check_body`,
+in `crates/package/src/plugin_index.rs`. The install path of a host names the
+official tier only.
+
+One key signs one tier. `index endorse` refuses a key id the other tier already
+endorses, which the verifier cannot see (an official document carries only
+official records), so the ceremony always shows it the other tier's record with
+`--other-tier-record`; `--scope verified` requires that flag.
 
 All four commands are `cargo xtask` commands run from a checkout at the release
 tag that shipped them:
@@ -40,12 +46,14 @@ tag that shipped them:
 | Command | Writes | Secret it reads |
 |---|---|---|
 | `catalog keygen --output <key-file>` | a new 0600 key file | none (OS randomness) |
-| `index endorse --endorser-key-file <P> --key-file <K> --scope official-or-verified --not-before <s> --not-after <s> --output <record.json>` | the signed key record of `K` | the seeds of `P` and `K` |
+| `index endorse --endorser-key-file <P> --key-file <K> --scope official-or-verified [--other-tier-record <other-record.json>] --not-before <s> --not-after <s> --output <record.json>` | the signed key record of `K` | the seeds of `P` and `K` |
 | `index revoke --endorser-key-file <P> --sequence <n> [--key-id <id>]... [--previous <revocations.json>] --output <revocations.json>` | the signed revocation list | the seed of `P` |
 | `index channel --anchor <anchor.json> --endorser-key-id <id> --output <channel.json>` | the channel file that names `P` | none |
 
 `--scope` accepts exactly `official` and `verified`; any other name is refused
-with the name that was given. A revocation list is shared by both tiers: one
+with the name that was given. `--other-tier-record` is the other tier's key
+record: a key id that record endorses is refused, and the flag is required with
+`--scope verified`. A revocation list is shared by both tiers: one
 list names the keys of both.
 
 Rules every command follows:
@@ -120,7 +128,8 @@ The verified tier is a second key hierarchy of the same index repository. Its
 key signs the `verified-index-v*` documents and can never sign an official one:
 its record carries `scope: "verified"` under the endorsement signature, and the
 verifier of the official tier refuses it. Create and endorse it exactly like
-the official key, with `--scope verified`:
+the official key, with `--scope verified` and the official record as
+`--other-tier-record`, which proves the verified key is not the official one:
 
 ```sh
 umask 077; d=$(mktemp -d /dev/shm/pohunek-verified-XXXXXX)
@@ -129,10 +138,15 @@ cp <offline-medium>/<primary-seed> "$d/primary.key"
 now=$(date -u +%s)
 cargo xtask index endorse --endorser-key-file "$d/primary.key" \
   --key-file "$d/verified-index.key" --scope verified \
+  --other-tier-record keys/official.record.json \
   --not-before "$now" --not-after $((now + 31536000)) \
   --output verified.record.json
 shred -u "$d/primary.key"
 ```
+
+One key id signs one tier, so the same seed can never be endorsed twice: a
+key id that `keys/official.record.json` endorses is refused here, and the
+reverse is refused when the official record is made.
 
 The record goes to `keys/verified.record.json` in the index repository, in the
 same pull request as the official record or its own. Install its secret into

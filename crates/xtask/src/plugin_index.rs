@@ -24,6 +24,8 @@ pub(crate) use sign::{
 };
 pub(crate) use throwaway::{write as throwaway, ThrowawayArgs};
 
+use build::MAX_KEY_RECORD_FILE_BYTES;
+
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -147,6 +149,7 @@ pub(crate) struct EndorseArgs {
     pub(crate) endorser_key_file: PathBuf,
     pub(crate) key_file: PathBuf,
     pub(crate) scope: String,
+    pub(crate) other_tier_record: Option<PathBuf>,
     pub(crate) not_before: u64,
     pub(crate) not_after: u64,
     pub(crate) output: PathBuf,
@@ -248,12 +251,69 @@ fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// Refuses a key id whose other-tier record is already endorsed.
+///
+/// One key signs one tier. A verified key that is also endorsed as `official`
+/// would be a second official signer, so the verified signing environment could
+/// sign the official documents, which is the shortcut #2467 rules out. Nothing
+/// in a document can show this: an official document carries only official
+/// records, so the verifier never sees the other endorsement. The ceremony
+/// therefore checks the other tier's record here.
+///
+/// `--other-tier-record` is required for `--scope verified`, where the official
+/// record of the key already exists; for `--scope official` it is optional,
+/// because the first official ceremony may run before any verified record does.
+fn refuse_double_endorsement(
+    other_tier_record: Option<&Path>,
+    key_id: &KeyId,
+    scope: IndexScope,
+) -> Result<(), XtaskError> {
+    let other_scope = match scope {
+        IndexScope::Official => IndexScope::Verified,
+        IndexScope::Verified => IndexScope::Official,
+    };
+    let Some(path) = other_tier_record else {
+        if scope == IndexScope::Verified {
+            return Err(XtaskError::Usage(format!(
+                "`--scope {}` needs `--other-tier-record`: a key id must not already be endorsed \
+                 under `{}`",
+                scope.as_str(),
+                other_scope.as_str()
+            )));
+        }
+        return Ok(());
+    };
+    let bytes = read_input(path, MAX_KEY_RECORD_FILE_BYTES)?;
+    let other: IndexKeyRecord = serde_json::from_slice(&bytes).map_err(|_cause| {
+        XtaskError::Usage(format!("`{}` is not an index key record", path.display()))
+    })?;
+    let carried = IndexScope::parse(&other.scope);
+    if carried == Some(scope) {
+        return Err(XtaskError::Usage(format!(
+            "`{}` carries the scope `{}`, but it must be the `{}` record",
+            path.display(),
+            scope.as_str(),
+            other_scope.as_str()
+        )));
+    }
+    if other.key_id != *key_id {
+        return Ok(());
+    }
+    Err(XtaskError::Usage(format!(
+        "key id {key_id} is already endorsed under `{}`, so it cannot be endorsed as `{}`: one \
+         key signs one tier",
+        other_scope.as_str(),
+        scope.as_str()
+    )))
+}
+
 /// Endorses the key in `args.key_file` as an index key of `args.scope`.
 ///
 /// The record carries the tier `--scope` names, and the record is verified as
 /// that tier before it is written, so a record the daemon would refuse under
-/// the same scope never reaches a file. Every refusal and the verification of
-/// the signed record happen before the output file is created.
+/// the same scope never reaches a file. A key id the other tier already
+/// endorses is refused ([`refuse_double_endorsement`]). Every refusal and the
+/// verification of the signed record happen before the output file is created.
 pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskError> {
     let scope = parse_scope(&args.scope)?;
     check_window(args.not_before, args.not_after, now)?;
@@ -262,8 +322,10 @@ pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskErr
 
     let endorser_public = endorser.verifying_key();
     let index_public = index_key.verifying_key();
+    let key_id = KeyId::derive(&index_public);
+    refuse_double_endorsement(args.other_tier_record.as_deref(), &key_id, scope)?;
     let mut record = IndexKeyRecord {
-        key_id: KeyId::derive(&index_public),
+        key_id,
         public_key: hex(&index_public.to_bytes()),
         scope: args.scope.clone(),
         not_before: args.not_before,
