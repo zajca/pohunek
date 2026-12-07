@@ -430,15 +430,9 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     | `pohunekd/omarchy` | No pin: `tools/verified-download.bash` installs the newest core release. Check that what the widget reads (`pohunek session list --json`) stays compatible; change and release only when it does not. | The check result is recorded; a needed change is released. |
     | `pohunekd/plugin-assistant` | Step 9. | Its release vX.Y.Z is published and the digest is in the core notes. |
     | `pohunekd/pohunek-plugin-index` | Step 9b: the `CORE_TAG` PR, then the `pohunek.context.assistant/X.Y.Z` entry PR. | The signed `official-index-v2.json` lists the assistant entry. |
-    | `zajca/homebrew-pohunek` | Nothing to change: the published tag dispatches `bump.yml`, which rewrites the formula and pushes `main`. | The tap CI of this release's bump is green, selected and read exactly as step 7 describes. |
+    | `zajca/homebrew-pohunek` | Nothing to change: the published tag dispatches `bump.yml`, which rewrites the formula and pushes `main`. | Step 7's tap check passed for this release's bump. |
     | Hosts that run pohunek for other services (the `pohunekd/autoreview` review hosts) | Their operator gets the version and whether the protocol window requires an upgrade; upgrade on their schedule. | The operator acknowledged. |
     | pohunek.dev | `follow-release` moves the `pohunek` pin in `releases.config.json` and records the post (step 8); a manual run is `gh workflow run follow-release.yml --repo pohunekd/pohunek.dev -f product=pohunek`. The roadmap is hand-written and is reconciled in step 10b. | The site shows vX.Y.Z with the post, the roadmap names vX.Y.Z as released (step 10b), and each downstream release above once it is out. |
-
-    The tap is checked in step 7, not here: that step names the commit selection, the
-    dispatch-versus-push subtlety, the failing-step reading and the
-    `SURFACE_PROTOCOL` drift, and it is the only description of it this guide
-    carries. This row exists so the release coordinator does not treat the tap as
-    out of scope once step 7 has passed.
 
 10b. **Website: changelog and roadmap.** Start with 10b.1 once step 8 has
     published the approved post (the Website check of step 8 needs it), because
