@@ -16,9 +16,9 @@
   },
   {
    "event": "push",
-   "job": "tests (core, fast)",
-   "median_seconds_max": 234,
-   "reason": "Window 2026-11-19..2026-11-20, 16 green push runs of ci.yml on main that ran the shard: wall median 213 s, +10 %. The shard grew from a 119 s median (2026-11-14..2026-11-17) when the plugin-kit smoke and prove tests joined it: 34 tests, +103 s of test time, 61 s of it in kit_smoke_skips_the_script_when_the_screen_check_fails, which waits out the 60 s detector timeout of the smoke (runs 43781689098 vs 44525072744, 44572083050).",
+   "job": "tests (fast)",
+   "median_seconds_max": 588,
+   "reason": "The job runs every fast shard of a full selection in sequence (#2755). Measured wall 534 s on the main-tier dispatch run 47921667430 (2026-12-07), the closest proxy for a push before this lands: 145 s of archive download, 359 s for all three shards, the rest checkout, nextest restore and toolchain. +10 %. The entry it replaces budgeted the `core` shard alone (234 s, 213 s median over 16 push runs of 2026-11-19..2026-11-20); the three shard jobs it replaces took 829 s of runner time in push run 47859245187 and the same work now costs 534 s in one job because the archive is downloaded and extracted once.",
    "step": null
   },
   {

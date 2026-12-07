@@ -7,7 +7,8 @@ reused job's reports from the run its own record entry names (never by
 run age), must never touch the jobs the record does not name (this run's
 own reports are downloaded afterwards and win), and must retry a failing
 `gh` a bounded number of times while failing on an exhausted retry. The
-workflow test below pins the order of the `test-duplicates` steps: reused
+workflow test below pins the order of the duplicate-check steps in the
+verdict job: reused
 reports first, then this run's own reports through the pinned
 `actions/download-artifact`.
 """
@@ -225,7 +226,7 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         listings = [call for call in calls if "/actions/runs/666/artifacts" in " ".join(call)]
         self.assertEqual(len(listings), 3)
         # An always-failing listing exhausts the bound and fails the step,
-        # so `test-duplicates` never checks a silently partial set.
+        # so the duplicate check never checks a silently partial set.
         self.write_fixture({
             "fail_listings": {"666": 99},
             "artifacts": {"666": [{"name": "nextest-junit-fast", "id": 11}]},
