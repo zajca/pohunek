@@ -480,10 +480,11 @@ to publish while a locked plugin is unproven.
 
 **The lock.** `packaging/official-plugins.lock.json` (schema 1) is the
 release's reproducible input. One entry per official runtime package, sorted by
-package id and at the highest admitted version, with `repo`, `repo_id`, `tag`,
-`package_id`, `runtime_id`, `version`, `sha256`, `platforms` and
-`index_sequence` (the official index the entry was taken from). A context
-package serves no runtime and stays out of the lock.
+package id and at the highest admitted version unless the reviewed exclusion
+file pins it, with `repo`, `repo_id`, `tag`, `package_id`, `runtime_id`,
+`version`, `sha256`, `platforms` and `index_sequence` (the official index the
+entry was taken from). A context package serves no runtime and stays out of the
+lock.
 
 `cargo xtask plugin sync-lock` reads the published signed index, verifies it
 with the daemon's own verifier against the committed trust anchor
@@ -505,6 +506,45 @@ another digest admitted under it, which is how a withdrawn release is
 revoked) fails with exit 1; an index that admits a newer version than the lock
 carries only warns. The nightly CI tier runs the check, so the drift is visible
 every day, and the release refuses a revoked lock.
+
+**Reviewed exclusions and pins.**
+`packaging/official-plugins.exclusions.json` (schema 1) is the reviewed input
+for a hotfix that must leave an official package out or hold it at one
+version. `sync-lock` reads it, never the other way around, and stays the only
+writer of the lock. Each entry names `action` (`exclude` or `pin`), the
+`package_id`, a `reason`, and for a pin the `version`:
+
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "action": "pin",
+      "package_id": "pohunek.runtime.muse",
+      "version": "0.2.0",
+      "reason": "0.3.0 cannot pass the proof; hold the previous version"
+    },
+    {
+      "action": "exclude",
+      "package_id": "pohunek.runtime.cline",
+      "reason": "owner-approved drop while the plugin catches up with the core fix"
+    }
+  ]
+}
+```
+
+`sync-lock` refuses an unknown package id, a malformed entry, a duplicate, an
+unsorted list or a missing file by name before it writes anything. It records
+the applied exceptions in the lock's `exclusions` array, so the snapshot shows
+why an entry is absent or held. An `exclude` removes the package from the lock;
+a `pin` writes the exact entry the previous lock records, including a version
+the current index no longer authorizes. `lock-check` accepts that deliberate
+pin instead of reporting it as revoked, and does not warn that the index admits
+a newer version above it, while every other entry keeps the normal revocation
+and drift checks. When every official package is excluded, the lock has no
+entries and records all the exclusions; the proof protocol then proves zero
+plugins and a core-only hotfix can ship. An empty lock without that record is
+still refused as a truncated file.
 
 **Release prep.** `scripts/release` runs `sync-lock` on the release tree and
 commits the result with the version bump (a rerun of an already bumped

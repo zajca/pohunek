@@ -15,6 +15,16 @@
   that differs from the signed entry, and rewrites the file atomically only
   when it changed. `cargo xtask plugin lock-check` fails when the index no
   longer authorizes a locked archive and warns when it admits a newer version.
+- A hotfix leaves a package out or holds one version through the reviewed
+  `packaging/official-plugins.exclusions.json` (schema 1: `action` `exclude` or
+  `pin`, `package_id`, optional `version`, `reason`), never by hand-editing the
+  lock. `sync-lock` refuses an unknown id, a malformed or duplicate entry, an
+  unsorted list or a missing file by name, records the applied exceptions in
+  the lock's `exclusions` array, and keeps a pin from the previous lock entry
+  even after the index withdraws that version. `lock-check` accepts a
+  deliberate pin while every other entry keeps its revocation check; a lock
+  with every package excluded proves zero plugins, so a core-only hotfix ships
+  without the proof gate blocking it.
 - The nightly CI tier runs `plugin lock-check`, so drift between the lock and
   the index is reported every day; `scripts/release` runs `sync-lock` in the
   release commit and checks the lock when the tree was already bumped.
