@@ -419,6 +419,30 @@ every checkbox links one doc line:
   verifier rules, and per-kind key scopes remain the next step if the residual
   risk is not acceptable (see the
   [plugin index](../concepts/runtime-catalog.md#plugin-index)).
+  The index repository's `sign.yml` holds the jobs of a second tier but signs
+  nothing yet: `build-verified`, `sign-verified` in the `index-sign-verified`
+  environment and `attach-verified` are wired to publish
+  `verified-index-v1.json` and `verified-index-v2.json` beside the official
+  pair, and the tier is inert while `keys/verified.record.json` is not admitted
+  or the environment holds no `INDEX_SIGNING_KEY_VERIFIED`. Completing that
+  owner half does not make it publish, though: the workflow runs `xtask` at its
+  `CORE_TAG` of `v0.45.0`, which knows a single tier. At that tag `index build`
+  has no scope check at all, so `build-verified` succeeds and `sign-verified`
+  really signs the verified document with the verified key; the refusal comes one
+  job later, when `attach-verified` re-verifies the document through
+  `verify_index` -> `check_key_record`
+  (`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
+  record whose scope is not `official`. A signature is therefore produced and
+  then never published. The chain starts working once the
+  index repository bumps `CORE_TAG` past `v0.45.0` to a core release that
+  carries the tier-aware `index build`, and passes `--scope verified` to that
+  tier's `index build`, `index attach` and `index verify`; on this core all
+  three default to `official` and refuse the mismatch
+  (`crates/xtask/src/plugin_index/build.rs:223`). When it does publish, the tier
+  signs the same `official/` entries, so it is a second signature rather than
+  a second package list. The `verified/<package_id>/<version>.toml` tree, its
+  admission and the host-side resolution of the verified documents stay in
+  #1619.
 - Key records are their own type: `IndexKeyRecord` (`plugin_index.rs:210`)
   under its own signature domain `pohunek-plugin-index-key-record-v1`
   (`plugin_index.rs:128`), never a catalog key record.
