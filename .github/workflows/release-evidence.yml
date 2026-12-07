@@ -517,7 +517,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          XTASK="$PWD/target/debug/xtask" "$XTASK" plugin lock-check
+          "$PWD/target/debug/xtask" plugin lock-check
 
   prove:
     name: Prove every locked plugin
