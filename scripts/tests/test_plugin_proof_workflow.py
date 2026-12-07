@@ -249,6 +249,70 @@ class WorkflowTests(unittest.TestCase):
         )
 
 
+def producer_artifact_names() -> set[str]:
+    """Every artifact name a job of this repository uploads.
+
+    Matrix- and env-driven names are expanded through the matrix and the env of
+    the job that owns the step, so the set holds the concrete names a run really
+    produces. The proof may only download from this set: a name no job uploads
+    fails the proof for everyone.
+    """
+    names: set[str] = set()
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        workflow_env = document.get("env") or {}
+        for job in (document.get("jobs") or {}).values():
+            matrix = ((job.get("strategy") or {}).get("matrix") or {})
+            if not isinstance(matrix, dict):
+                matrix = {}
+            envs = [job.get("env") or {}, workflow_env]
+            for step in job.get("steps") or []:
+                uses = str(step.get("uses", ""))
+                if not uses.startswith("actions/upload-artifact"):
+                    continue
+                name = str((step.get("with") or {}).get("name", ""))
+                names.update(expand_name(name, matrix, envs))
+    return names
+
+
+def expand_name(name: str, matrix: dict, envs: list[dict]) -> set[str]:
+    """Substitutes `${{ matrix.<key> }}` and `${{ env.<KEY> }}` in a name."""
+    keys = re.findall(r"\$\{\{\s*matrix\.([a-z_]+)\s*\}\}", name)
+    combos: list[dict[str, str]] = [{}]
+    for key in keys:
+        values: list[str] = []
+        include = matrix.get("include")
+        if isinstance(include, list):
+            values = [
+                str(entry[key])
+                for entry in include
+                if isinstance(entry, dict) and key in entry
+            ]
+        elif isinstance(matrix.get(key), list):
+            values = [str(value) for value in matrix[key]]
+        if not values:
+            return {name}
+        combos = [dict(combo, **{key: value}) for combo in combos for value in values]
+    expanded = set()
+    for combo in combos:
+        filled = name
+        for key, value in combo.items():
+            filled = re.sub(r"\$\{\{\s*matrix\." + key + r"\s*\}\}", value, filled)
+        for match in set(re.findall(r"\$\{\{\s*env\.([A-Z_]+)\s*\}\}", filled)):
+            value = next(
+                (str(env[match]) for env in envs if match in env), None
+            )
+            if value is None:
+                continue
+            for key, resolved in combo.items():
+                value = re.sub(
+                    r"\$\{\{\s*matrix\." + key + r"\s*\}\}", resolved, value
+                )
+            filled = re.sub(r"\$\{\{\s*env\." + match + r"\s*\}\}", value, filled)
+        expanded.add(filled)
+    return expanded
+
+
 class PluginProofWorkflowTests(unittest.TestCase):
     """`plugin-proof.yml`, the workflow core dispatches for one locked plugin."""
 
@@ -307,13 +371,39 @@ class PluginProofWorkflowTests(unittest.TestCase):
         # that needs the proof, so a proof never waits for a publication.
         self.assertIn('gh run download "$CORE_RUN_ID" --repo "$CORE_REPO"', steps)
         self.assertIn('--name "build-kit-$KIT_TARGET"', steps)
-        self.assertIn('--name "build-daemon-$CORE_TARGET"', steps)
+        self.assertIn('--name "$CORE_ARTIFACT"', steps)
         self.assertNotIn("gh release download \"$KIT_TAG\"", steps)
         self.assertIn("pohunek-plugin-kit", steps)
-        for binary in ("pohunek", "pohunekd", "pohunek-sessiond"):
-            with self.subTest(binary=binary):
-                self.assertIn("for name in pohunek pohunekd pohunek-sessiond", steps)
-                break
+        self.assertIn("for name in pohunek pohunekd pohunek-sessiond", steps)
+
+    def test_every_downloaded_artifact_is_a_name_a_job_uploads(self):
+        # The round-3 defect: the darwin leg downloaded `build-daemon-<target>`,
+        # which only the Linux matrices upload, so every proof failed before it
+        # started. Every name this workflow downloads is matched against the
+        # `upload-artifact` names the repository's own jobs declare, resolved
+        # through the matrix instead of pinned as a string.
+        producers = producer_artifact_names()
+        self.assertIn("macos-signed-daemon", producers)
+        self.assertIn("build-kit-x86_64-unknown-linux-gnu", producers)
+        self.assertIn("build-daemon-x86_64-unknown-linux-gnu", producers)
+        self.assertNotIn("build-daemon-aarch64-apple-darwin", producers)
+
+        matrix = self.DOCUMENT["jobs"]["prove"]["strategy"]["matrix"]["include"]
+        for entry in matrix:
+            resolved = entry["core_artifact"].replace(
+                "${{ matrix.core_target }}", entry["core_target"]
+            )
+            with self.subTest(platform=entry["platform"]):
+                self.assertIn(resolved, producers)
+        kit = self.DOCUMENT["jobs"]["prove"]["steps"]
+        kit_names = {
+            step["env"]["KIT_TARGET"].replace("${{ matrix.kit_target }}", "")
+            for step in kit if isinstance(step.get("env"), dict) and "KIT_TARGET" in step["env"]
+        }
+        self.assertTrue(kit_names)
+        for entry in matrix:
+            with self.subTest(kit=entry["platform"]):
+                self.assertIn(f"build-kit-{entry['kit_target']}", producers)
 
     def test_it_checks_the_kit_attestation_and_the_plugins_own_provenance(self):
         prove = self.DOCUMENT["jobs"]["prove"]

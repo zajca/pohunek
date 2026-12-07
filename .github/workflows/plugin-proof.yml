@@ -131,10 +131,15 @@ jobs:
           - platform: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
             core_target: x86_64-unknown-linux-gnu
+            # The Linux matrices upload one `build-daemon-<target>` each.
+            core_artifact: build-daemon-x86_64-unknown-linux-gnu
             kit_target: x86_64-unknown-linux-gnu
           - platform: aarch64-apple-darwin
             runner: macos-15
             core_target: aarch64-apple-darwin
+            # The macOS job signs and uploads one archive for both components:
+            # `macos-signed-daemon`, which no `build-daemon-*` name covers.
+            core_artifact: macos-signed-daemon
             kit_target: aarch64-apple-darwin
     steps:
       - name: Download the kit bundle of this host
@@ -168,13 +173,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CORE_RUN_ID: ${{ inputs.core_run_id }}
           CORE_TARGET: ${{ matrix.core_target }}
+          CORE_ARTIFACT: ${{ matrix.core_artifact }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/core" "$RUNNER_TEMP/release"
           gh run download "$CORE_RUN_ID" --repo "$CORE_REPO" \
-            --name "build-daemon-$CORE_TARGET" --dir "$RUNNER_TEMP/core"
+            --name "$CORE_ARTIFACT" --dir "$RUNNER_TEMP/core"
           archive="$(find "$RUNNER_TEMP/core" -type f -name 'pohunek-daemon-*.tar.gz' | head -1)"
-          test -n "$archive" || { echo "::error::the run carries no daemon archive for $CORE_TARGET"; exit 1; }
+          test -n "$archive" ||
+            { echo "::error::the artifact $CORE_ARTIFACT of the run carries no daemon archive for $CORE_TARGET"; exit 1; }
           tar -xzf "$archive" -C "$RUNNER_TEMP/core"
           # The archive holds one directory with the three binaries the proof
           # installs into its isolated prefix.
