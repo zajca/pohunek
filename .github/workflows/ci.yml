@@ -2824,6 +2824,7 @@ jobs:
     uses: ./.github/workflows/release-evidence.yml
     permissions:
       contents: read
+      actions: write
       id-token: write
       attestations: write
     with:

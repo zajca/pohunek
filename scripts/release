@@ -358,7 +358,7 @@ pohunek_apply_release_edits() {
 }
 
 # Rewrites the official plugin snapshot from the published signed index, so the
-# release bundles the official set of its day. The command verifies the index
+# release records the official set of its day. The command verifies the index
 # against the committed anchor and channel, and rewrites the lock only when it
 # changed. `--skip-plugin-lock` keeps the committed snapshot (offline runs); the
 # lock check below still runs against it.

@@ -472,7 +472,7 @@ every checkbox links one doc line:
 From the release that ships the snapshot, a core release takes the official set
 of its day from `packaging/official-plugins.lock.json`, a snapshot of the
 official tier of the index, and proves every locked plugin against its exact
-artifacts before it ships. The plugin archives themselves are not bundled into
+artifacts before it ships, from its own CI. The plugin archives themselves are not bundled into
 the core release archive or its signed catalog yet: a host installs a locked
 plugin from the plugin's own release through the index, exactly as it installs
 one admitted after the snapshot. What the release does with the lock is refuse
@@ -512,75 +512,76 @@ tree runs `lock-check` instead). `--skip-plugin-lock` keeps the committed
 snapshot for an offline release; the check still runs.
 
 **Protocol (release and nightly rehearsal).** `.github/workflows/release-evidence.yml`
-runs it for a release and for the nightly tier:
+runs it for a release and for the nightly tier. The proof runs in this
+repository, not in the plugin's, and that is a deliberate trade-off:
 
-1. **Stage.** In the environment `plugin-kit-publish` the kit publisher token
-   creates `rc-v<X.Y.Z>-<run id>-<attempt>` as a draft, uploads the attested
-   candidate kit bundles and `SHA256SUMS`, and publishes them as a prerelease.
-   A rehearsal uses `rc-rehearsal-<run id>-<attempt>`. The plugin repositories
-   cannot read core's workflow artifacts without a reverse token, so the
-   candidate has to be public; it is digest-pinned and attested by core.
-2. **Dispatch.** In the environment `plugin-release-prove` the job mints a
-   token from the `pohunek-release-prover` App (`owner: pohunekd`,
-   `repositories:` the locked plugin repositories, `permission-actions: write`)
-   and calls `POST /repos/pohunekd/<repo>/actions/workflows/release-proof.yml/dispatches`
-   for every lock entry, with `ref` = the locked tag, the inputs
-   `core_version`, `core_commit`, `kit_tag`, `kit_sha256_linux`,
-   `kit_sha256_macos`, `package_sha256`, `correlation_id =
-   <run id>-<attempt>-<package id>`, and `return_run_details: true`. The
-   endpoint returns the run id; a run listed after the call with the run name
-   `proof <correlation_id>` is the fallback. The dispatch needs Actions write,
-   not contents write.
-3. **Plugin side.** `release-proof.yml` on the locked tag runs from the
-   candidate kit binary, because a reusable `uses:` cannot take a ref computed
-   at run time. It downloads the kit by tag, checks the input digest, runs
-   `gh attestation verify --repo zajca/pohunek --signer-workflow
-   zajca/pohunek/.github/workflows/release-evidence.yml`, downloads its own
-   release asset and checks `package_sha256`, runs `pohunek-plugin-kit prove`
-   per locked platform, merges the evidence, attests `evidence.json` and
-   uploads the artifact `release-proof-<correlation_id>`. The evidence names
-   `correlation_id`, `core_version`, `core_commit`, `kit_tag`,
-   `kit_sha256_linux`, `kit_sha256_macos`, `package_id`, `package_version`,
-   `package_sha256` and one `{"status": "pass"}` per locked platform under
-   `platforms`.
-4. **Wait.** One core job polls each run id every 60 s. A plugin has a
-   120-minute budget, which includes the `pohunekd` macOS queue; on timeout the
-   job cancels the remote run and fails.
+1. **Lock gate.** `cargo xtask plugin lock-check` fails when the published index
+   no longer authorizes a locked archive, before anything is proved.
+2. **Dispatch.** `scripts/release-workflow/prove-plugins` calls
+   `POST /repos/zajca/pohunek/actions/workflows/plugin-proof.yml/dispatches`
+   once per lock entry, with `ref` = the ref of this run and the inputs
+   `core_ref`, `core_version`, `core_commit`, `core_run_id`, the lock entry
+   (`repo`, `tag`, `package_id`, `version`, `package_sha256`, `platforms`,
+   `index_sequence`) and `correlation_id = <run id>-<attempt>-<package id>`.
+   The job needs `actions: write` and nothing else; no App installation token
+   is involved, and nothing is written outside this repository.
+3. **Proof.** `plugin-proof.yml` runs per locked platform on its own runner. It
+   takes the kit bundle and the core daemon archive from `core_run_id` as
+   ordinary workflow artifacts of this repository (so a proof never waits for a
+   publication), checks the kit bundle's digest and its attestation from
+   `zajca/pohunek/.github/workflows/release-evidence.yml`, downloads the locked
+   release asset, checks `package_sha256`, verifies the asset's own provenance
+   against the plugin repository's **own** release workflow at the locked tag,
+   reads the entry from `index-<sequence>/official/<package_id>/<version>.toml`
+   and runs `pohunek-plugin-kit prove` with the three core binaries extracted
+   from the daemon archive. The runtime program of the package never runs. The
+   proof merges the per-platform evidence, attests `evidence.json` and uploads
+   `release-proof-<correlation_id>`.
+4. **Wait.** One core job polls every run every 60 s, with a 120-minute budget
+   per plugin measured as wall time (the proofs run at the same time); the first
+   failure or timeout cancels every run still going, and a cancel that is
+   refused is reported, never swallowed.
 5. **Collect.** The job downloads the artifact and runs `gh attestation verify
-   evidence.json --repo pohunekd/<repo> --signer-workflow
-   pohunekd/<repo>/.github/workflows/release-proof.yml --source-ref
-   refs/tags/<tag> --deny-self-hosted-runners`, then checks the content
-   (correlation id, core commit, kit digests, the package digest equal to the
-   lock, a pass per locked platform) and the digest of the downloaded release
-   asset. The evidence and the run URL become the release evidence. The
-   evidence signer is the plugin repository's own workflow at the locked tag:
-   that repository is owner-controlled, its releases are immutable, and core
-   re-checks every digest itself.
-6. **Failure.** Dispatch errors: a 5xx and a secondary rate limit are retried
-   three times with backoff; a 404 (workflow missing at that tag) and a 403
-   (App not installed on that repository) fail at once with a named error. Any
-   non-pass fails the job, `assemble` does not run and nothing is published. A
-   rerun dispatches again under a new attempt id. An `if: always()` cleanup
-   deletes the `rc-*` prerelease after both outcomes. Release mode has no
-   "skip this plugin" switch: what happens when a plugin cannot pass is the
-   index's revocation path, not a release flag.
-7. **Rehearsal.** The same path on the nightly tier: the rehearsal publishes
-   nothing in `zajca/pohunek`, stages and deletes one `rc-rehearsal-*`
-   prerelease in the kit repository, and is the nightly proof of the lock. A
-   `main`-tier or pull-request rehearsal skips the protocol, because core mints
-   no kit attestation outside the nightly tier and a release tag.
+   evidence.json --repo zajca/pohunek --signer-workflow
+   zajca/pohunek/.github/workflows/plugin-proof.yml --source-ref <the
+   dispatched ref> --deny-self-hosted-runners`, then checks the content
+   (correlation id, core commit, repository, tag, package and version, the
+   package digest equal to the lock, a pass per locked platform) and the digest
+   of the downloaded release asset. The evidence and the run URL become the
+   release evidence.
+6. **Failure.** A 5xx and a secondary rate limit are retried three times with
+   backoff; a 404 (the workflow is missing at that ref) and any other 403 (the
+   job lacks Actions write) fail at once with a named error. Any non-pass fails
+   the job, `assemble` does not run and nothing is published. Release mode has no
+   "skip this plugin" switch: when a plugin cannot pass, the index's revocation
+   path is the answer, not a release flag.
+7. **Rehearsal.** The same path on the nightly tier. A `main`-tier or
+   pull-request rehearsal skips the protocol, because those runs build no kit
+   bundle.
 
-Owner setup for the protocol (the owner creates it; filing an issue does not):
-the `plugin-kit-publish` environment with the kit publisher App (see "Kit
-bundle"), the `plugin-release-prove` environment, the `pohunek-release-prover`
-App installed on every locked plugin repository with Actions write, and the
-`RELEASE_PROVER_APP_ID` variable plus the `RELEASE_PROVER_APP_PRIVATE_KEY`
-secret of `plugin-release-prove`. Those two live in the environment, so only
-the `prove` job - the one that names the environment - reads them, in its
-steps; a job-level `if:` runs before the environment is applied, and the
-`plugin-lock` job has no environment at all. The kit App id is a repository
-variable, which `plugin-lock` and the `stage` gate can read. A release fails
-with a named error while either App variable is missing.
+**Trust: what the two attestations state.** The evidence core collects is
+produced by *core's* CI (`zajca/pohunek/.github/workflows/plugin-proof.yml`). It
+says "these exact release assets install and load with these exact core
+binaries on these platforms". It is not a statement made by the plugin's
+maintainers, and the guide does not present it as one. The origin of the archive
+stays a plugin-side statement, and the proof verifies it separately: the asset
+must carry a provenance attestation from the plugin repository's own release
+workflow at the locked tag. A plugin release without one fails the proof by
+name.
+
+**Why not a caller in each plugin repository.** The earlier shape required
+every plugin repository to carry `.github/workflows/release-proof.yml` at its
+locked tag and dispatched it there. A plugin tag is immutable, so a locked tag
+can never gain that file; the caller could only arrive with a new plugin release
+that pins a core tag carrying the reusable workflow, which needs a core release
+first. That ordering deadlocks every core release, a security hotfix included.
+Running the proof from core removes the ordering entirely.
+
+Owner setup for the protocol: nothing. The proof uses the run's own token with
+`actions: write` granted by the calling job (`ci.yml`, `release.yml`), reads
+public plugin releases, and writes nothing outside `zajca/pohunek`. The kit
+publisher App and its `plugin-kit-publish` environment remain for the kit's own
+publication path ("Kit bundle"), which this protocol does not use.
 
 ## Documentation split
 

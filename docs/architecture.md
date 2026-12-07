@@ -2093,13 +2093,15 @@ release takes the official set of its day from
 `packaging/official-plugins.lock.json`, the snapshot
 `cargo xtask plugin sync-lock` takes from the published signed index, and
 before it publishes it proves every locked plugin against its exact release
-artifacts by dispatching the plugin repository's own `release-proof.yml` at the
-locked tag and verifying the returned evidence. The reusable plugin-side proof
-workflow ships here (`.github/workflows/plugin-proof.yml`) and each plugin
-repository pins it by core tag from its caller, so a locked tag can carry a
-proof only after a plugin release pins a core tag that contains it; while no
-locked tag carries the caller, a rehearsal records the protocol as inert by
-name and a release stops before it publishes. This slice does not yet bundle the
+artifacts from its own CI: it dispatches `.github/workflows/plugin-proof.yml`
+against each locked plugin's release assets and verifies the returned evidence.
+A plugin tag is immutable and can never gain a caller, so a proof that waited for
+one would stop every core release, a security hotfix included; that is why the
+proof runs from core and needs nothing from the plugin's workflows. The evidence
+attestation is therefore core's statement that these release assets work with
+these core binaries, and the archive's origin stays the plugin repository's own
+statement, verified separately against its own release workflow at the locked
+tag. This slice does not yet bundle the
 locked plugin archives into the release archive or the signed catalog: a host
 installs those plugins from the plugin's own release through the index, and a
 release whose lock the index no longer authorizes never publishes

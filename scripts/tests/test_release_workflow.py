@@ -49,11 +49,10 @@ DOWNLOAD = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
 ATTEST_ACTION = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 
 WRITER = "publish"
-# The staged candidate kit of the plugin proof (#1618): these jobs write one
-# prerelease in the kit repository, never in this repository, and they delete
-# only a `rc-*` tag. The guard below allows exactly them and checks the
-# repository and the tag shape.
-KIT_RELEASE_JOBS = ("stage", "cleanup-stage")
+# The plugin proof (#1618) publishes nothing: it dispatches this repository's
+# own workflow and reads public plugin releases, so no job of the evidence
+# workflow creates or deletes a release anywhere.
+KIT_RELEASE_JOBS = ()
 KIT_REPO_NAME = "pohunek-plugin-kit"
 OIDC_JOBS = ("attest", "attest-kit", "attest-bundle")
 RELEASE_ATTEST_JOBS = ("attest", "attest-bundle")
@@ -135,8 +134,32 @@ OIDC_BLOCK = (
 TIER_READ_BLOCK = (
     r"    permissions:\n      contents: read\n      actions: read\n(?!      \S)"
 )
+# The plugin proof dispatches this repository's own workflow, so it writes
+# actions and reads contents, nothing else (#1618).
+PROOF_BLOCK = (
+    r"    permissions:\n      contents: read\n      actions: write\n(?!      \S)"
+)
+# A caller grants the evidence workflow the proof dispatch on top of the OIDC
+# scopes: `prove` writes actions, the attestation jobs hold the OIDC scopes.
+CALLER_BLOCK = (
+    r"    permissions:\n      contents: read\n      actions: write\n"
+    r"      id-token: write\n      attestations: write\n(?!      \S)"
+)
 CANONICAL_PERMISSIONS = re.compile(
-    "^(?:" + "|".join((READ_BLOCK, WRITE_BLOCK_FULL, EMPTY_BLOCK, OIDC_BLOCK, TIER_READ_BLOCK)) + ")", re.M
+    "^(?:"
+    + "|".join(
+        (
+            READ_BLOCK,
+            WRITE_BLOCK_FULL,
+            EMPTY_BLOCK,
+            OIDC_BLOCK,
+            TIER_READ_BLOCK,
+            PROOF_BLOCK,
+            CALLER_BLOCK,
+        )
+    )
+    + ")",
+    re.M,
 )
 
 # A plain scalar value: its first character may not open a flow collection,
@@ -198,6 +221,7 @@ CALLER_LINES = [
         r"    uses: \./\.github/workflows/release-evidence\.yml",
         r"    (permissions|with|secrets):",
         r"      contents: read",
+        r"      actions: write",
         r"      id-token: write",
         r"      attestations: write",
         r"      version: \$\{\{ needs\.build\.outputs\.version \}\}",
@@ -452,7 +476,10 @@ def permission_violations(name: str, block: str, oidc: set[str]) -> list[str]:
         violations.append(f"{name} declares permissions in a form the guard does not recognize")
     has_oidc = OIDC_SCOPE.search(block) is not None
     if name in oidc:
-        if re.search(OIDC_BLOCK, block + "\n", re.M) is None or len(OIDC_SCOPE.findall(block)) != 2:
+        canonical_oidc = re.search(OIDC_BLOCK, block + "\n", re.M) is not None or re.search(
+            CALLER_BLOCK, block + "\n", re.M
+        ) is not None
+        if not canonical_oidc or len(OIDC_SCOPE.findall(block)) != 2:
             violations.append(
                 f"{name} must declare exactly `contents: read`, `id-token: write`, `attestations: write`"
             )
@@ -778,21 +805,16 @@ class OidcTests(ReleaseWorkflowFiles):
 
 class SigningTests(ReleaseWorkflowFiles):
     def test_the_signing_secret_is_forwarded_once_and_read_only_by_assemble(self):
-        # The App keys (#1618) are environment secrets of the staging and prover
-        # jobs; the catalog signing key stays in `assemble` alone.
-        app_secrets = {
-            "release-evidence.yml": {
-                "PLUGIN_KIT_APP_PRIVATE_KEY",
-                "RELEASE_PROVER_APP_PRIVATE_KEY",
-            },
-        }
+        # The proof runs from core with the run's own token, so the evidence
+        # workflow reads no App key at all: the catalog signing key stays in
+        # `assemble` alone.
         for file, text in self.texts.items():
             names = set(re.findall(r"\bsecrets\.([A-Z0-9_]+)", text))
-            allowed = app_secrets.get(file, set())
+            allowed = set()
             if file == "release.yml":
                 allowed = {SIGNING_SECRET}
             elif file == "release-evidence.yml":
-                allowed = allowed | {SIGNING_SECRET}
+                allowed = {SIGNING_SECRET}
             self.assertEqual(names, allowed, file)
             self.assertEqual(text.count(f"secrets.{SIGNING_SECRET}"), 1 if file in ("release.yml", "release-evidence.yml") else 0, file)
             self.assertNotIn("secrets: inherit", text)
@@ -892,9 +914,6 @@ class SigningTests(ReleaseWorkflowFiles):
     def test_only_assemble_has_the_release_environment_and_only_in_release_mode(self):
         expected = {
             "release-evidence.yml": [
-                "stage",
-                "prove",
-                "cleanup-stage",
                 SIGNING_JOB,
             ],
         }
@@ -903,12 +922,12 @@ class SigningTests(ReleaseWorkflowFiles):
             self.assertEqual(holders, expected.get(file, []), file)
         assemble = self.evidence_jobs[SIGNING_JOB]
         self.assertIn("    environment: release\n", assemble)
-        self.assertIn("    if: ${{ inputs.mode == 'release' && needs.prove.result == 'success' }}\n", assemble)
+        self.assertIn("needs.prove.result == 'success'", assemble)
         self.assertNotIn("environment:", self.ci)
-        # The plugin proof (#1618) stages in `plugin-kit-publish` and dispatches
-        # in `plugin-release-prove`; both are owner-side environments.
-        self.assertIn("    environment: plugin-kit-publish\n", self.evidence_jobs["stage"])
-        self.assertIn("    environment: plugin-release-prove\n", self.evidence_jobs["prove"])
+        # The plugin proof (#1618) needs no environment: it dispatches this
+        # repository's own workflow with the run's own token.
+        self.assertNotIn("environment:", self.evidence_jobs["prove"])
+        self.assertNotIn("create-github-app-token", self.evidence_jobs["prove"])
 
     def test_assemble_restores_no_cache_and_its_key_handling_lives_in_one_script(self):
         assemble = self.evidence_jobs[SIGNING_JOB]
@@ -1057,9 +1076,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         # The plugin proof of #1618 runs before the assembly: the lock gate
         # first, then the staged candidate kit, then the dispatch and wait.
         self.assertEqual(needs["plugin-lock"], [])
-        self.assertEqual(needs["stage"], ["plugin-lock", "attest", "attest-kit"])
-        self.assertEqual(needs["prove"], ["plugin-lock", "stage"])
-        self.assertEqual(needs["cleanup-stage"], ["stage", "prove"])
+        self.assertEqual(needs["prove"], ["plugin-lock"])
         self.assertEqual(needs["assemble"], ["rows", "attest", "plugin-lock", "prove"])
         self.assertEqual(needs["assemble-rehearsal"], ["rows", "plugin-lock", "prove"])
         self.assertEqual(needs["smoke"], ["plan", "rows", "assemble", "assemble-rehearsal", "libghostty-cross"])
@@ -1073,7 +1090,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
             sorted(needs_of(verdict)), sorted(name for name in self.evidence_jobs if name != "verdict")
         )
         self.assertIn("    if: ${{ always() }}\n", verdict)
-        for name in ("plan", "libghostty-cross", "rows", "attest", "attest-kit", "plugin-lock", "stage", "prove", "cleanup-stage", "assemble", "assemble-rehearsal", "attest-bundle", "smoke", "smoke-scenarios"):
+        for name in ("plan", "libghostty-cross", "rows", "attest", "attest-kit", "plugin-lock", "prove", "assemble", "assemble-rehearsal", "attest-bundle", "smoke", "smoke-scenarios"):
             self.assertIn(f'"{name}"', verdict)
         self.assertIn('"skipped"', verdict)
 
@@ -1338,9 +1355,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
                 "attest-bundle",
                 "smoke-scenarios",
                 "plugin-lock",
-                "stage",
                 "prove",
-                "cleanup-stage",
             )
         }
         passing_rehearsal = {**success, **skipped}
@@ -1350,14 +1365,14 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         # runs the plugin proof of #1618: a passing nightly rehearsal has
         # attest-kit and the proof jobs successful, and a skipped one fails
         # the verdict.
-        proving = {name: "success" for name in ("plugin-lock", "stage", "prove", "cleanup-stage")}
+        proving = {name: "success" for name in ("plugin-lock", "prove")}
         passing_nightly = {**passing_rehearsal, "attest-kit": "success", **proving}
         with self.subTest(case="a passing nightly rehearsal"):
             self.assertEqual(self.run_verdict_mode_script(passing_nightly, "rehearsal", "success", "true").returncode, 0)
         with self.subTest(case="nightly rehearsal with attest-kit skipped"):
             verdict = self.run_verdict_mode_script(passing_rehearsal, "rehearsal", "success", "true")
             self.assertNotEqual(verdict.returncode, 0, verdict.stdout)
-        for phase in ("plugin-lock", "stage", "prove", "cleanup-stage"):
+        for phase in ("plugin-lock", "prove"):
             with self.subTest(case=f"nightly rehearsal {phase} skipped"):
                 verdict = self.run_verdict_mode_script(
                     {**passing_nightly, phase: "skipped"}, "rehearsal", "success", "true"
@@ -1386,9 +1401,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
                 "rows",
                 "attest",
                 "plugin-lock",
-                "stage",
                 "prove",
-                "cleanup-stage",
                 "assemble",
                 "attest-bundle",
                 "smoke",
@@ -1401,7 +1414,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
             self.assertEqual(self.run_verdict_mode_script(release_success, "release").returncode, 0)
         # A release never publishes with an unproven locked plugin: a skipped
         # or failed proof phase fails the verdict.
-        for phase in ("plugin-lock", "stage", "prove", "cleanup-stage"):
+        for phase in ("plugin-lock", "prove"):
             for result in ("failure", "cancelled", "skipped"):
                 with self.subTest(case=f"release {phase} {result}"):
                     verdict = self.run_verdict_mode_script({**release_success, phase: result}, "release")

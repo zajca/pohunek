@@ -19,24 +19,19 @@
   the index is reported every day; `scripts/release` runs `sync-lock` in the
   release commit and checks the lock when the tree was already bumped.
 - `release-evidence.yml` carries the proof protocol: `plugin-lock` (the lock
-  check, and a release fails when the plugin App variables are missing),
-  `stage` (the candidate kit bundles as the public, digest-pinned, attested
-  prerelease `rc-v<X.Y.Z>-<run id>-<attempt>` or `rc-rehearsal-*` of the kit
-  repository), `prove` (`scripts/release-workflow/prove-plugins`: dispatch
-  `release-proof.yml` in every locked repository at the locked tag with the
-  `pohunek-release-prover` App token, poll every run, cancel and fail on the
-  120-minute budget, verify the evidence and the locked package digest), and
-  `cleanup-stage` (delete the staged prerelease after both outcomes). `assemble`
-  requires a successful proof, and the verdict requires the protocol of each
-  mode.
-- The plugin side is the plugin repository's own `release-proof.yml` at the
-  locked tag, with the required evidence shape. The reusable proof logic ships
-  here as `.github/workflows/plugin-proof.yml`, and a plugin pins it by core tag
-  from its own caller, so a locked tag gains the caller only through a new
-  plugin release that pins a core tag carrying it; no locked tag carries one
-  today. `prove` therefore asks each locked tag for the caller before it
-  dispatches anything, names every repository that has none, records the
-  protocol as `inert` in a rehearsal (never as a proof) and stops a release.
+  check) and `prove` (`scripts/release-workflow/prove-plugins`: dispatch this
+  repository's own `plugin-proof.yml` once per locked plugin with the run's own
+  token and `actions: write`, poll every run in one loop, cancel and fail on the
+  120-minute budget, verify the evidence against
+  `zajca/pohunek/.github/workflows/plugin-proof.yml` at the dispatched ref and
+  the locked package digest). `assemble` requires a successful proof, and the
+  verdict requires the protocol of each mode.
+- The proof runs from core: `.github/workflows/plugin-proof.yml` is dispatched
+  per locked plugin, takes the kit bundle and the core daemon archive from the
+  calling run's artifacts, reads the entry from the locked index sequence and
+  verifies the plugin's own release provenance. The trade-off is named in the
+  guide: the evidence attestation is core's statement, and the asset's origin
+  stays the plugin repository's own statement, verified separately.
   The [plugin repositories guide](guides/plugin-repositories.md#release-snapshot)
   states it, the owner setup it needs (the `plugin-release-prove` environment,
   the `pohunek-release-prover` App, its variable and secret), and that the

@@ -1,65 +1,75 @@
 name: Plugin release proof
 
-# The plugin-side half of the release proof (issue #1618, protocol step 3).
+# One plugin of the official snapshot, proved by core's own CI against the exact
+# release assets the signed index admits (issue #1618, protocol points 2 to 5).
 #
-# The reusable workflow lives here, in core, and a plugin repository pins it by
-# core tag from its own small caller at `.github/workflows/release-proof.yml`:
+# Core dispatches this workflow in its own repository, once per locked plugin,
+# at the ref of the run that needs the proof. Nothing is asked of the plugin
+# repository's workflows, so no caller has to exist at a locked plugin tag: a
+# plugin tag is immutable and can never gain one, and the proof must not wait
+# for a release of another repository. With the proof running here, the
+# attestation that core collect verifies is signed by
+# `zajca/pohunek/.github/workflows/plugin-proof.yml` at that ref, which is a
+# name collect can pin.
 #
-#   on:
-#     workflow_dispatch:
-#       inputs: {core_version, core_commit, kit_tag, kit_sha256_linux,
-#                kit_sha256_macos, package_sha256, correlation_id}
-#   jobs:
-#     proof:
-#       uses: zajca/pohunek/.github/workflows/plugin-proof.yml@vX.Y.Z
-#       with:
-#         core_version: ${{ inputs.core_version }}
-#         ... (the other inputs)
+# The trust this buys and what it does not: the attestation says "core's CI ran
+# these exact release assets against these exact core binaries". It is not a
+# statement made by the plugin's maintainers. The origin of the archive stays a
+# plugin-side statement, and this workflow verifies it separately: the asset
+# must carry a provenance attestation from the plugin repository's own release
+# workflow at the locked tag. A plugin release without one is a named failure,
+# never a silent pass.
 #
-# The caller cannot be added to a release that already exists: a plugin tag is
-# immutable, so a locked tag gains the caller only through a new plugin release
-# whose caller pins a core tag that carries this file. Until such a release is
-# admitted, `prove` in release-evidence.yml names the missing caller per
-# repository and treats the protocol as inert rather than dispatching a run
-# that would 404.
-#
-# What one proof does on each locked platform: download the candidate kit
-# bundle of that host from the staged kit prerelease, check its digest and its
-# attestation by core's evidence workflow, download this repository's own
-# release asset and check the locked digest, then run
-# `pohunek-plugin-kit prove` over the archive with the entry the index admitted
-# (`packaging/entry.json`). The runtime program of the package never runs.
-#
-# The evidence signer is this repository's own workflow at the locked tag, so
-# core verifies the merged `evidence.json` against
-# `<repo>/.github/workflows/release-proof.yml` and the tag ref, and re-checks
-# every digest itself.
+# The inputs describe one lock entry and the run that carries the candidate
+# artifacts. Nothing is downloaded from a published core release, so a proof
+# never waits for one: the kit bundle and the core daemon archive come from
+# `core_run_id` as ordinary workflow artifacts of the same repository.
 
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
+      core_ref:
+        description: Git ref of the run (`refs/heads/main` or `refs/tags/vX.Y.Z`)
+        type: string
+        required: true
       core_version:
-        description: Core version X.Y.Z whose kit proves the plugin
+        description: Core version X.Y.Z whose binaries and kit prove the plugin
         type: string
         required: true
       core_commit:
         description: Full sha of the core commit under test
         type: string
         required: true
-      kit_tag:
-        description: Staged kit prerelease tag the bundles come from
+      core_run_id:
+        description: Run of zajca/pohunek whose artifacts carry the kit and the daemon archives
         type: string
         required: true
-      kit_sha256_linux:
-        description: Expected sha256 of the Linux kit bundle
+      repo:
+        description: Plugin repository of the locked entry (`owner/name`)
         type: string
         required: true
-      kit_sha256_macos:
-        description: Expected sha256 of the macOS kit bundle
+      tag:
+        description: Locked plugin release tag
+        type: string
+        required: true
+      package_id:
+        description: Package id of the locked entry
+        type: string
+        required: true
+      version:
+        description: Version of the locked entry
         type: string
         required: true
       package_sha256:
-        description: Expected `sha256:<hex>` of this repository's release asset
+        description: "`sha256:<hex>` of the locked release asset"
+        type: string
+        required: true
+      platforms:
+        description: JSON array of the platforms the entry admits
+        type: string
+        required: true
+      index_sequence:
+        description: Index sequence the entry was read from
         type: string
         required: true
       correlation_id:
@@ -70,17 +80,44 @@ on:
 permissions: {}
 
 env:
-  KIT_REPO: pohunekd/pohunek-plugin-kit
   CORE_REPO: zajca/pohunek
+  INDEX_BASE: https://raw.githubusercontent.com/pohunekd/pohunek-plugin-index
+  INDEX_OFFICIAL_DIR: official
 
 jobs:
+  # The locked platforms are the ones this repository builds core binaries and
+  # a kit bundle for. A lock that names another one stops here, by name, before
+  # any runner is spent on a proof nothing could compare against.
+  plan:
+    name: Check the locked platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse a platform this repository cannot prove
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          test -n "$PLATFORMS" || { echo "::error::the dispatch names no platforms"; exit 1; }
+          unsupported="$(jq -r '[.[] | select(. != "x86_64-unknown-linux-gnu" and . != "aarch64-apple-darwin")] | join(" ")' <<<"$PLATFORMS")"
+          if [ -n "$unsupported" ]; then
+            echo "::error::the locked entry admits platforms this repository does not prove: $unsupported"
+            exit 1
+          fi
+
   prove:
     name: Prove ${{ matrix.platform }}
+    needs: plan
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
-      # Reading this repository's release asset and the kit attestation only.
+      # The artifacts of `core_run_id` and the plugin's public release, its
+      # attestation and this repository's own attestation of the kit.
       contents: read
+      actions: read
       attestations: read
     strategy:
       fail-fast: false
@@ -88,83 +125,85 @@ jobs:
         include:
           - platform: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
-            kit_host: x86_64-unknown-linux-gnu
-            kit_digest_input: kit_sha256_linux
+            core_target: x86_64-unknown-linux-gnu
+            kit_target: x86_64-unknown-linux-gnu
           - platform: aarch64-apple-darwin
             runner: macos-15
-            kit_host: aarch64-apple-darwin
-            kit_digest_input: kit_sha256_macos
+            core_target: aarch64-apple-darwin
+            kit_target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-
       - name: Download the kit bundle of this host
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          KIT_TAG: ${{ inputs.kit_tag }}
-          KIT_HOST: ${{ matrix.kit_host }}
+          CORE_RUN_ID: ${{ inputs.core_run_id }}
+          KIT_TARGET: ${{ matrix.kit_target }}
+          CORE_VERSION: ${{ inputs.core_version }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/kit"
-          # The staged tag names the candidate, the asset names the version:
-          # `rc-v<version>-<run>-<attempt>` bundles `<version>`.
-          version="$(printf '%s' "$KIT_TAG" | sed -E 's/^rc-(v[0-9]+\.[0-9]+\.[0-9]+)-.*/\1/' | sed 's/^v//')"
-          test -n "$version" || { echo "::error::cannot read the kit version from $KIT_TAG"; exit 1; }
-          asset="pohunek-plugin-kit-$version-$KIT_HOST.tar.zst"
-          gh release download "$KIT_TAG" --repo "$KIT_REPO" --pattern "$asset" --dir "$RUNNER_TEMP/kit"
-          test -f "$RUNNER_TEMP/kit/$asset" || { echo "::error::the staged kit has no $asset"; exit 1; }
-          ( cd "$RUNNER_TEMP/kit" && tar --zstd -xf "$asset" )
-
-      - name: Check the kit digest and its attestation
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KIT_TAG: ${{ inputs.kit_tag }}
-          KIT_HOST: ${{ matrix.kit_host }}
-          KIT_SHA256_LINUX: ${{ inputs.kit_sha256_linux }}
-          KIT_SHA256_MACOS: ${{ inputs.kit_sha256_macos }}
-        run: |
-          set -euo pipefail
-          case "$KIT_HOST" in
-            x86_64-unknown-linux-gnu) expected="$KIT_SHA256_LINUX" ;;
-            aarch64-apple-darwin) expected="$KIT_SHA256_MACOS" ;;
-            *) echo "::error::no kit digest for $KIT_HOST"; exit 1 ;;
-          esac
-          case "$expected" in
-            ????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::the kit digest input for $KIT_HOST is not a sha256 hex: $expected"; exit 1 ;;
-          esac
-          bundle="$(find "$RUNNER_TEMP/kit" -maxdepth 1 -type f -name 'pohunek-plugin-kit-*.tar.zst' | head -1)"
-          test -n "$bundle" || { echo "::error::the kit bundle did not unpack"; exit 1; }
-          if command -v sha256sum >/dev/null 2>&1; then
-            got="$(sha256sum "$bundle" | cut -d' ' -f1)"
-          else
-            got="$(shasum -a 256 "$bundle" | cut -d' ' -f1)"
-          fi
-          test "$got" = "$expected" ||
-            { echo "::error::the kit bundle of $KIT_HOST has digest $got, not the dispatched $expected"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/kit-raw" "$RUNNER_TEMP/kit"
+          gh run download "$CORE_RUN_ID" --repo "$CORE_REPO" \
+            --name "build-kit-$KIT_TARGET" --dir "$RUNNER_TEMP/kit-raw"
+          bundle="$(find "$RUNNER_TEMP/kit-raw" -type f -name 'pohunek-plugin-kit-*.tar.zst' | head -1)"
+          test -n "$bundle" || { echo "::error::the run carries no kit bundle for $KIT_TARGET"; exit 1; }
+          tar --zstd -xf "$bundle" -C "$RUNNER_TEMP/kit"
+          kit="$(find "$RUNNER_TEMP/kit" -maxdepth 3 -type f -name pohunek-plugin-kit | head -1)"
+          test -n "$kit" || { echo "::error::the kit bundle carries no pohunek-plugin-kit binary"; exit 1; }
+          # The kit bundle is attested by the run that built it: the evidence
+          # workflow of this repository at this ref.
           gh attestation verify "$bundle" --repo "$CORE_REPO" \
             --signer-workflow "$CORE_REPO/.github/workflows/release-evidence.yml" \
-            --deny-self-hosted-runners
+            --source-ref "${{ inputs.core_ref }}" --deny-self-hosted-runners
 
-      - name: Download this repository's release asset
+      - name: Download the core binaries of this platform
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          CORE_RUN_ID: ${{ inputs.core_run_id }}
+          CORE_TARGET: ${{ matrix.core_target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/core" "$RUNNER_TEMP/release"
+          gh run download "$CORE_RUN_ID" --repo "$CORE_REPO" \
+            --name "build-daemon-$CORE_TARGET" --dir "$RUNNER_TEMP/core"
+          archive="$(find "$RUNNER_TEMP/core" -type f -name 'pohunek-daemon-*.tar.gz' | head -1)"
+          test -n "$archive" || { echo "::error::the run carries no daemon archive for $CORE_TARGET"; exit 1; }
+          tar -xzf "$archive" -C "$RUNNER_TEMP/core"
+          # The archive holds one directory with the three binaries the proof
+          # installs into its isolated prefix.
+          binaries="$(dirname "$(find "$RUNNER_TEMP/core" -type f -name pohunek-sessiond | head -1)")"
+          test -n "$binaries" || { echo "::error::the daemon archive carries no pohunek-sessiond"; exit 1; }
+          for name in pohunek pohunekd pohunek-sessiond; do
+            test -f "$binaries/$name" || { echo "::error::the daemon archive carries no $name"; exit 1; }
+            cp "$binaries/$name" "$RUNNER_TEMP/release/$name"
+            chmod 0755 "$RUNNER_TEMP/release/$name"
+          done
+
+      - name: Download the locked release asset
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/package"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --pattern '*.tar.zst' --dir "$RUNNER_TEMP/package"
-          count="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | wc -l)"
-          test "$count" = 1 || { echo "::error::the release at $GITHUB_REF_NAME must carry exactly one archive, found $count"; exit 1; }
+          gh release download "$TAG" --repo "$REPO" --pattern '*.tar.zst' \
+            --dir "$RUNNER_TEMP/package"
+          count="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | wc -l | tr -d ' ')"
+          test "$count" = 1 ||
+            { echo "::error::release $TAG of $REPO must carry exactly one archive, found $count"; exit 1; }
 
-      - name: Check the package digest
+      - name: Check the locked digest and the plugin's own provenance
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
           PACKAGE_SHA256: ${{ inputs.package_sha256 }}
         run: |
           set -euo pipefail
@@ -175,27 +214,53 @@ jobs:
             got="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
           fi
           test "sha256:$got" = "$PACKAGE_SHA256" ||
-            { echo "::error::the release asset has digest sha256:$got, not the locked $PACKAGE_SHA256"; exit 1; }
+            { echo "::error::the asset has digest sha256:$got, not the locked $PACKAGE_SHA256"; exit 1; }
+          # The origin of the archive is the plugin's statement, not core's:
+          # without an attestation from the plugin's own release workflow at the
+          # locked tag there is nothing to prove it came from that repository.
+          gh attestation verify "$archive" --repo "$REPO" \
+            --signer-workflow "$REPO/.github/workflows/release.yml" \
+            --source-ref "refs/tags/$TAG" --deny-self-hosted-runners ||
+            { echo "::error::the release $TAG of $REPO carries no provenance attestation from $REPO/.github/workflows/release.yml at that tag"; exit 1; }
+
+      - name: Download the index entry of the locked version
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ inputs.package_id }}
+          VERSION: ${{ inputs.version }}
+          SEQUENCE: ${{ inputs.index_sequence }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/entry"
+          url="$INDEX_BASE/index-$SEQUENCE/$INDEX_OFFICIAL_DIR/$PACKAGE_ID/$VERSION.toml"
+          code="$(curl -sS -o "$RUNNER_TEMP/entry/entry.toml" -w '%{http_code}' "$url")"
+          test "$code" = 200 ||
+            { echo "::error::the index sequence $SEQUENCE carries no entry for $PACKAGE_ID $VERSION (HTTP $code): $url"; exit 1; }
+          grep -q "^package_id = \"$PACKAGE_ID\"$" "$RUNNER_TEMP/entry/entry.toml" ||
+            { echo "::error::$url does not name $PACKAGE_ID"; exit 1; }
 
       - name: Prove the archive on this platform
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
           CORE_VERSION: ${{ inputs.core_version }}
+          CORE_COMMIT: ${{ inputs.core_commit }}
         run: |
           set -euo pipefail
-          kit="$(find "$RUNNER_TEMP/kit" -maxdepth 2 -type f -name 'pohunek-plugin-kit' | head -1)"
-          test -n "$kit" || { echo "::error::the kit bundle carries no pohunek-plugin-kit binary"; exit 1; }
+          kit="$(find "$RUNNER_TEMP/kit" -maxdepth 3 -type f -name pohunek-plugin-kit | head -1)"
           archive="$(find "$RUNNER_TEMP/package" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
-          # The release tree holds nothing but the core binaries the proof needs:
-          # the kit extracts them from the code under test, not from an install.
-          mkdir -p "$RUNNER_TEMP/release"
-          "$kit" prove --archive "$archive" --entry packaging/entry.json \
+          "$kit" prove --archive "$archive" --entry "$RUNNER_TEMP/entry/entry.toml" \
             --release-dir "$RUNNER_TEMP/release" \
             --evidence "$RUNNER_TEMP/evidence-$PLATFORM.json" --json >&2
+          jq -e --arg platform "$PLATFORM" '.platform == $platform' \
+            "$RUNNER_TEMP/evidence-$PLATFORM.json" >/dev/null ||
+            { echo "::error::the evidence of $PLATFORM does not name this platform"; exit 1; }
 
       - name: Upload the platform evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: platform-evidence-${{ matrix.platform }}
           path: ${{ runner.temp }}/evidence-${{ matrix.platform }}.json
@@ -212,7 +277,7 @@ jobs:
       id-token: write
     steps:
       - name: Download the platform evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: platform-evidence-*
           path: ${{ runner.temp }}/platforms
@@ -223,10 +288,14 @@ jobs:
           CORRELATION_ID: ${{ inputs.correlation_id }}
           CORE_VERSION: ${{ inputs.core_version }}
           CORE_COMMIT: ${{ inputs.core_commit }}
-          KIT_TAG: ${{ inputs.kit_tag }}
-          KIT_SHA256_LINUX: ${{ inputs.kit_sha256_linux }}
-          KIT_SHA256_MACOS: ${{ inputs.kit_sha256_macos }}
+          CORE_RUN_ID: ${{ inputs.core_run_id }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
+          PACKAGE_ID: ${{ inputs.package_id }}
+          VERSION: ${{ inputs.version }}
           PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+          PLATFORMS: ${{ inputs.platforms }}
+          SEQUENCE: ${{ inputs.index_sequence }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -236,10 +305,6 @@ jobs:
           for file in "${files[@]}"; do
             platform="$(jq -r '.platform' "$file")"
             result="$(jq -r '.result' "$file")"
-            test -n "$platform" && test "$platform" != null ||
-              { echo "::error::$file names no platform"; exit 1; }
-            test -n "$result" && test "$result" != null ||
-              { echo "::error::$file names no result"; exit 1; }
             case "$platform" in
               x86_64-unknown-linux-gnu | aarch64-apple-darwin) ;;
               *) echo "::error::$file proved an unexpected platform: $platform"; exit 1 ;;
@@ -251,31 +316,34 @@ jobs:
             platforms="$(jq -c --arg platform "$platform" --argjson doc "$(cat "$file")" \
               '. + {($platform): {status: "pass", evidence: $doc}}' <<<"$platforms")"
           done
+          jq -n --argjson platforms "$platforms" --argjson want "$PLATFORMS" \
+            '$want | all(. as $p | $platforms[$p].status == "pass")' >/dev/null \
+            || { echo "::error::the proof did not cover every locked platform"; exit 1; }
           jq -n \
             --arg correlation_id "$CORRELATION_ID" \
             --arg core_version "$CORE_VERSION" \
             --arg core_commit "$CORE_COMMIT" \
-            --arg kit_tag "$KIT_TAG" \
-            --arg kit_linux "$KIT_SHA256_LINUX" \
-            --arg kit_macos "$KIT_SHA256_MACOS" \
+            --arg core_run_id "$CORE_RUN_ID" \
+            --arg repo "$REPO" --arg tag "$TAG" \
+            --arg package_id "$PACKAGE_ID" --arg version "$VERSION" \
             --arg package_sha256 "$PACKAGE_SHA256" \
+            --arg index_sequence "$SEQUENCE" \
             --argjson platforms "$platforms" \
             '{schema_version: 1, correlation_id: $correlation_id,
               core_version: $core_version, core_commit: $core_commit,
-              kit_tag: $kit_tag,
-              kit_sha256_linux: "sha256:" + $kit_linux,
-              kit_sha256_macos: "sha256:" + $kit_macos,
-              package_sha256: $package_sha256, platforms: $platforms}' \
-            > "$RUNNER_TEMP/evidence.json"
+              core_run_id: $core_run_id, repo: $repo, tag: $tag,
+              package_id: $package_id, version: $version,
+              package_sha256: $package_sha256, index_sequence: $index_sequence,
+              platforms: $platforms}' > "$RUNNER_TEMP/evidence.json"
           jq -e . "$RUNNER_TEMP/evidence.json" >/dev/null
 
       - name: Attest the evidence
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: ${{ runner.temp }}/evidence.json
 
       - name: Upload the release proof
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-proof-${{ inputs.correlation_id }}
           path: ${{ runner.temp }}/evidence.json

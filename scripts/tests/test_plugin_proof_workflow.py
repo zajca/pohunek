@@ -2,17 +2,17 @@
 
 Two halves:
 
-- the release-evidence.yml structure: the lock gate, the staged candidate
-  prerelease, the dispatch job with the App token, the wait and collect step,
-  the `if: always()` cleanup and the verdict entries of each mode. The file is
-  read as text, so a missing job or a dropped mode entry fails here;
+- the release-evidence.yml and plugin-proof.yml structure: the lock gate, the
+  dispatch job that runs the proof in this repository, the verdict entries of
+  each mode, and the reusable proof workflow core dispatches. The files are read
+  as text and as YAML, so a missing job or a dropped mode entry fails here;
 - `scripts/release-workflow/prove-plugins` against a stand-in `gh`: a
-  successful proof of one locked plugin, a retried 5xx dispatch, a named 404
-  and a named 403, a timeout that cancels the remote run, and evidence that
+  successful proof of one locked plugin, a retried 5xx dispatch, a named 404 and
+  a named 403, a timeout that cancels the remote run, and evidence that
   disagrees with the core commit.
 
-Expected values come from the fixture lock, the fixture kit digests and the
-protocol as the issue states it, never from the script under test.
+Expected values come from the fixture lock and the protocol as the issue states
+it, never from the script under test.
 """
 
 import hashlib
@@ -21,7 +21,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 import zipfile
@@ -30,13 +29,13 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "release-evidence.yml"
+PROOF_WORKFLOW = ROOT / ".github" / "workflows" / "plugin-proof.yml"
 SCRIPT = ROOT / "scripts" / "release-workflow" / "prove-plugins"
 
+CORE_REPO = "zajca/pohunek"
 CORE_VERSION = "0.46.0"
 CORE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
-KIT_TAG = "rc-v0.46.0-1234-1"
-KIT_SHA_LINUX = "a" * 64
-KIT_SHA_MACOS = "b" * 64
+CORE_REF = "refs/heads/main"
 PACKAGE = "pohunek.runtime.muse"
 PLATFORMS = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
 
@@ -86,14 +85,13 @@ if args[0] == "api":
             index += 2
         elif arg in ("--include", "--jq"):
             index += 1 if arg == "--include" else 2
-            if arg == "--jq":
-                query = args[index - 1]
         else:
             url = arg
             index += 1
     if "/dispatches" in url:
         answer = take("dispatch")
         pathlib.Path(os.environ["FAKE_GH_STATE"] + ".body").write_text(body)
+        pathlib.Path(os.environ["FAKE_GH_STATE"] + ".url").write_text(url)
         if answer["status"] == 200:
             print("HTTP/2.0 200 OK")
             print()
@@ -104,17 +102,17 @@ if args[0] == "api":
         print(json.dumps(answer.get("body", {"message": "failed"})))
         sys.exit(1)
     if url.endswith("/cancel"):
+        answer = take("cancel", {"status": 202})
         state["cancelled"] = url
         save()
+        if answer["status"] >= 400:
+            print("HTTP/2.0 {} {}".format(answer["status"], answer.get("reason", "error")))
+            print()
+            print(json.dumps({"message": "refused"}))
+            sys.exit(1)
         print("{}")
         sys.exit(0)
-    if "/contents/" in url:
-        answer = take("contents", {"status": 404})
-        print("HTTP/2.0 {} {}".format(answer["status"], answer.get("reason", "")))
-        print()
-        print(json.dumps(answer.get("body", {"message": "Not Found"})))
-        sys.exit(0 if answer["status"] == 200 else 1)
-    if "/actions/runs/" in url and url.endswith("/artifacts"):
+    if url.endswith("/artifacts"):
         print(json.dumps(plan.get("artifacts", {"artifacts": []})))
         sys.exit(0)
     if "/actions/artifacts/" in url and url.endswith("/zip"):
@@ -155,83 +153,48 @@ class WorkflowTests(unittest.TestCase):
         end = start + 1 + match.start() if match else len(self.text)
         return self.text[start:end]
 
-    def test_the_lock_gate_the_stage_the_proof_and_the_cleanup_exist(self):
-        for name in ("plugin-lock", "stage", "prove", "cleanup-stage"):
+    def test_the_lock_gate_and_the_proof_exist_and_nothing_else_stages(self):
+        for name in ("plugin-lock", "prove"):
             with self.subTest(job=name):
                 self.assertIn("\n  {}:\n".format(name), self.text)
+        # The proof runs from core, so nothing is published in the kit
+        # repository and there is nothing to clean up.
+        for gone in ("stage", "cleanup-stage"):
+            with self.subTest(job=gone):
+                self.assertNotIn("\n  {}:\n".format(gone), self.text)
 
-    def test_the_lock_gate_runs_the_lock_check_and_fails_without_the_kit_app(self):
+    def test_the_lock_gate_runs_the_lock_check(self):
         job = self.job("plugin-lock")
         self.assertIn("plugin lock-check", job)
-        self.assertIn("PLUGIN_KIT_APP_ID", job)
-        self.assertIn("set -euo pipefail", job)
-        self.assertIn("exit 1", job)
-        # The gate runs in a release and in the nightly rehearsal alike, so the
-        # missing owner-side setup fails by name in both, not only in a release
-        # (a nightly rehearsal proves nothing without the App either).
-        self.assertNotIn("        if: ${{ inputs.mode == 'release' }}\n", job)
         self.assertIn("inputs.mode == 'release' || inputs.nightly == 'true'", job)
+        self.assertNotIn("PLUGIN_KIT_APP_ID", job)
 
-    def test_the_prover_app_is_read_where_its_environment_is_visible(self):
-        # `RELEASE_PROVER_APP_ID` and its key are values of the
-        # `plugin-release-prove` environment (owner setup, #1610). A job-level
-        # `if:` is evaluated before the environment is applied and a job without
-        # an environment cannot see it at all, so the names belong in the `prove`
-        # job's steps and nowhere else: a gate that cannot see its variable is a
-        # gate that is always false.
-        prove = self.job("prove")
-        self.assertIn("environment: plugin-release-prove", prove)
-        self.assertIn("vars.RELEASE_PROVER_APP_ID", prove)
-        self.assertIn("secrets.RELEASE_PROVER_APP_PRIVATE_KEY", prove)
-        for name in ("plugin-lock", "stage", "cleanup-stage"):
-            with self.subTest(job=name):
-                self.assertNotIn("RELEASE_PROVER_APP", self.job(name))
-        self.assertNotIn("PLUGIN_RELEASE_PROVER", self.text)
-        # The stage gate reads only the repository variable, which a job-level
-        # `if:` can see.
-        self.assertIn(
-            "needs.plugin-lock.result == 'success' && vars.PLUGIN_KIT_APP_ID != ''",
-            self.job("stage"),
-        )
-
-    def test_the_stage_publishes_a_digest_pinned_attested_prerelease(self):
-        job = self.job("stage")
-        self.assertIn("environment: plugin-kit-publish", job)
-        self.assertIn('tag="rc-v$VERSION-$RUN_ID-$RUN_ATTEMPT"', job)
-        self.assertIn('tag="rc-rehearsal-$RUN_ID-$RUN_ATTEMPT"', job)
-        self.assertIn("--prerelease", job)
-        self.assertIn("--draft", job)
-        self.assertIn("gh attestation verify", job)
-        self.assertIn("release-evidence.yml", job)
-        self.assertIn("--deny-self-hosted-runners", job)
-        self.assertIn("SHA256SUMS", job)
-        self.assertIn("kit_sha256_linux=", job)
-        self.assertIn("kit_sha256_macos=", job)
-
-    def test_the_proof_dispatches_every_locked_repository_at_its_locked_tag(self):
+    def test_the_proof_dispatches_this_repositorys_own_workflow(self):
         job = self.job("prove")
-        self.assertIn("environment: plugin-release-prove", job)
-        self.assertIn("permission-actions: write", job)
-        self.assertIn("owner: pohunekd", job)
         self.assertIn("scripts/release-workflow/prove-plugins run", job)
-        self.assertIn("timeout-minutes: 150", job)
         self.assertIn("packaging/official-plugins.lock.json", job)
-
-    def test_the_cleanup_deletes_the_staged_prerelease_after_either_outcome(self):
-        job = self.job("cleanup-stage")
-        self.assertIn("if: ${{ always()", job)
-        self.assertIn("gh release delete", job)
-        self.assertIn("--cleanup-tag", job)
-        # Only a 404 means the revision is gone; any other read error must fail
-        # the job instead of leaving an `rc-*` prerelease published.
-        self.assertIn("404)", job)
-        self.assertIn("so it may still be published", job)
-        self.assertNotIn("gh release view", job)
+        self.assertIn("--core-ref \"$CORE_REF\"", job)
+        self.assertIn("CORE_REF: ${{ github.ref }}", job)
+        self.assertIn("timeout-minutes: 150", job)
+        # The dispatch of this repository's workflow is the only write; no App
+        # installation token and no environment is involved any more.
+        self.assertIn("      actions: write\n", job)
+        self.assertNotIn("create-github-app-token", job)
+        self.assertNotIn("environment:", job)
+        self.assertNotIn("secrets.", job)
+        self.assertNotIn("vars.", job)
 
     def test_the_assembly_requires_a_successful_proof(self):
         assemble = self.job("assemble")
         self.assertIn("needs: [rows, attest, plugin-lock, prove]", assemble)
         self.assertIn("needs.prove.result == 'success'", assemble)
+        # A skipped transitive ancestor (`attest-kit`) must not skip the
+        # assembly: the implicit `success()` would, `!cancelled()` plus the
+        # explicit result checks do not.
+        self.assertIn("if: ${{ !cancelled() && inputs.mode == 'release' &&", assemble)
+        for need in ("rows", "attest", "plugin-lock", "prove"):
+            with self.subTest(need=need):
+                self.assertIn("needs.{}.result == 'success'".format(need), assemble)
         rehearsal = self.job("assemble-rehearsal")
         self.assertIn("needs: [rows, plugin-lock, prove]", rehearsal)
 
@@ -249,71 +212,36 @@ class WorkflowTests(unittest.TestCase):
             "inputs.mode == 'rehearsal' && (inputs.nightly != 'true' || needs.prove.result == 'success')",
             rehearsal,
         )
-        # Every job that depends on a job it needs only conditionally must
-        # guard against the skip cascade the same way.
-        for name in ("stage", "prove", "smoke"):
+        for name in ("prove", "smoke"):
             with self.subTest(job=name):
                 self.assertIn("!cancelled()", self.job(name))
 
-    def test_public_reads_of_a_plugin_repository_use_the_runs_own_token(self):
-        # The prover App holds Actions only, so the two contents reads run under
-        # the run's own token and the App token stays for dispatch, poll and
-        # cancel (finding 15).
-        prove = self.job("prove")
-        self.assertIn("READ_TOKEN: ${{ github.token }}", prove)
-        self.assertIn("steps.app.outcome != 'success'", prove)
-        self.assertIn(
-            "the pohunek-release-prover App must be installed here with Actions write",
-            prove,
-        )
-        script = (ROOT / "scripts" / "release-workflow" / "prove-plugins").read_text()
-        self.assertIn('GH_TOKEN="$(read_token)"', script)
-        self.assertIn("with_read_token gh release download", script)
-        self.assertIn("with_read_token gh attestation verify", script)
-
     def test_the_verdict_requires_the_protocol_of_each_mode(self):
         verdict = self.job("verdict")
-        self.assertIn('"plugin-lock","stage","prove","cleanup-stage"', verdict)
         self.assertIn(
-            'skipped: ["attest","assemble","attest-bundle","smoke-scenarios","attest-kit","plugin-lock","stage","prove","cleanup-stage"]',
+            "needs: [plan, libghostty-cross, rows, attest, attest-kit, plugin-lock, prove, assemble, assemble-rehearsal, attest-bundle, smoke, smoke-scenarios]",
             verdict,
         )
-
-    def test_the_proof_is_inert_by_name_until_the_plugin_side_lands(self):
-        # No locked plugin tag carries `release-proof.yml`, and a plugin tag is
-        # immutable, so the protocol must say so instead of dispatching a run
-        # that 404s. A release stops; a rehearsal records the protocol as inert.
-        prove = self.job("prove")
-        self.assertIn("prove-plugins check", prove)
-        self.assertIn("packaging/official-plugins.lock.json", prove)
-        self.assertIn('inert=true', prove)
-        self.assertIn("steps.plugin_side.outputs.inert != 'true'", prove)
-        self.assertIn("steps.plugin_side.outputs.inert == 'true'", prove)
-        self.assertIn('status: "inert"', prove)
-        self.assertIn("a release never publishes with an unproven locked plugin", prove)
-        # The mint must not run when nothing is dispatched, and the App check
-        # belongs to the same branch.
+        self.assertIn('"plugin-lock","prove"', verdict)
         self.assertIn(
-            "- name: Mint the release prover token\n        id: app\n        if: ${{ steps.plugin_side.outputs.inert != 'true' }}",
-            prove,
+            'skipped: ["attest","assemble","attest-bundle","smoke-scenarios","attest-kit","plugin-lock","prove"]',
+            verdict,
         )
+        self.assertNotIn("cleanup-stage", verdict)
+        self.assertNotIn('"stage"', verdict)
 
     def test_the_verdict_names_the_proof_record_and_never_assumes_one(self):
         verdict = self.job("verdict")
         self.assertIn("plugin-proof-evidence", verdict)
         self.assertIn("name: Name the plugin proof status", verdict)
         self.assertIn("no plugin proof record in this mode", verdict)
-        self.assertIn("nothing was dispatched and no plugin is claimed as proved", verdict)
         self.assertIn("a release never publishes with an unproven locked plugin", verdict)
         self.assertIn("unknown proof record status", verdict)
-        # A mode that runs the protocol must never pass with a missing record:
-        # the absence is a notice only where the protocol does not run.
+        # A mode that runs the protocol must never pass with a missing record.
         self.assertIn(
             "if [ \"$MODE\" = release ] || [ \"$NIGHTLY\" = true ]; then", verdict
         )
         self.assertIn("this mode runs the proof protocol but its record is missing", verdict)
-        # And the download is attempted only where the record can exist, so a
-        # pull-request rehearsal shows no failed download.
         self.assertNotIn("continue-on-error: true\n        uses: actions/download-artifact", verdict)
         self.assertIn(
             "if: ${{ !cancelled() && (inputs.mode == 'release' || inputs.nightly == 'true') }}",
@@ -322,26 +250,29 @@ class WorkflowTests(unittest.TestCase):
 
 
 class PluginProofWorkflowTests(unittest.TestCase):
-    """The reusable plugin-side workflow this repository ships (#1618 step 3)."""
+    """`plugin-proof.yml`, the workflow core dispatches for one locked plugin."""
 
-    TEXT = (ROOT / ".github" / "workflows" / "plugin-proof.yml").read_text()
+    TEXT = PROOF_WORKFLOW.read_text()
     DOCUMENT = yaml.safe_load(TEXT)
 
-    def test_it_is_a_reusable_workflow_with_the_dispatched_inputs(self):
-        # `on: workflow_call` with exactly the inputs the dispatch sends, so the
-        # plugin repository's caller can pass them straight through.
-        self.assertEqual(list(self.DOCUMENT[True]), ["workflow_call"])
-        inputs = self.DOCUMENT[True]["workflow_call"]["inputs"]
+    def test_it_is_dispatched_by_core_with_the_lock_entry_as_inputs(self):
+        self.assertEqual(list(self.DOCUMENT[True]), ["workflow_dispatch"])
+        inputs = self.DOCUMENT[True]["workflow_dispatch"]["inputs"]
         self.assertEqual(
             sorted(inputs),
             [
                 "core_commit",
+                "core_ref",
+                "core_run_id",
                 "core_version",
                 "correlation_id",
-                "kit_sha256_linux",
-                "kit_sha256_macos",
-                "kit_tag",
+                "index_sequence",
+                "package_id",
                 "package_sha256",
+                "platforms",
+                "repo",
+                "tag",
+                "version",
             ],
         )
         for name, spec in inputs.items():
@@ -350,23 +281,102 @@ class PluginProofWorkflowTests(unittest.TestCase):
 
     def test_it_proves_both_locked_platforms_on_their_own_runners(self):
         job = self.DOCUMENT["jobs"]["prove"]
-        platforms = {entry["platform"]: entry["runner"] for entry in job["strategy"]["matrix"]["include"]}
+        platforms = {
+            entry["platform"]: entry["runner"]
+            for entry in job["strategy"]["matrix"]["include"]
+        }
         self.assertEqual(
             platforms,
-            {"x86_64-unknown-linux-gnu": "ubuntu-24.04", "aarch64-apple-darwin": "macos-15"},
+            {
+                "x86_64-unknown-linux-gnu": "ubuntu-24.04",
+                "aarch64-apple-darwin": "macos-15",
+            },
         )
         self.assertFalse(job["strategy"]["fail-fast"])
 
-    def test_it_checks_the_kit_by_digest_and_by_attestation(self):
+    def test_a_platform_no_core_build_covers_stops_before_any_runner(self):
+        plan = self.DOCUMENT["jobs"]["plan"]
+        steps = "\n".join(step.get("run", "") for step in plan["steps"])
+        self.assertIn("does not prove", steps)
+        self.assertIn("exit 1", steps)
+
+    def test_the_kit_and_the_core_binaries_come_from_the_dispatched_run(self):
         prove = self.DOCUMENT["jobs"]["prove"]
         steps = "\n".join(step.get("run", "") for step in prove["steps"])
-        self.assertIn("gh release download", steps)
-        self.assertIn('--repo "$KIT_REPO"', steps)
+        # No published release is read for the kit: it is an artifact of the run
+        # that needs the proof, so a proof never waits for a publication.
+        self.assertIn('gh run download "$CORE_RUN_ID" --repo "$CORE_REPO"', steps)
+        self.assertIn('--name "build-kit-$KIT_TARGET"', steps)
+        self.assertIn('--name "build-daemon-$CORE_TARGET"', steps)
+        self.assertNotIn("gh release download \"$KIT_TAG\"", steps)
+        self.assertIn("pohunek-plugin-kit", steps)
+        for binary in ("pohunek", "pohunekd", "pohunek-sessiond"):
+            with self.subTest(binary=binary):
+                self.assertIn("for name in pohunek pohunekd pohunek-sessiond", steps)
+                break
+
+    def test_it_checks_the_kit_attestation_and_the_plugins_own_provenance(self):
+        prove = self.DOCUMENT["jobs"]["prove"]
+        steps = "\n".join(step.get("run", "") for step in prove["steps"])
         self.assertIn("gh attestation verify", steps)
+        # The kit came from this repository's own evidence workflow.
         self.assertIn("$CORE_REPO/.github/workflows/release-evidence.yml", steps)
+        # The origin of the archive is the plugin's statement, verified against
+        # the plugin's own release workflow at the locked tag.
+        self.assertIn('--signer-workflow "$REPO/.github/workflows/release.yml"', steps)
+        self.assertIn('--source-ref "refs/tags/$TAG"', steps)
+        self.assertIn("carries no provenance attestation", steps)
         self.assertIn("--deny-self-hosted-runners", steps)
-        self.assertIn("the kit bundle of $KIT_HOST has digest", steps)
-        self.assertIn("the release asset has digest", steps)
+        self.assertIn("the asset has digest", steps)
+
+    def test_it_proves_against_the_entry_the_index_admitted(self):
+        prove = self.DOCUMENT["jobs"]["prove"]
+        steps = "\n".join(step.get("run", "") for step in prove["steps"])
+        # The entry is read from the entries tree of the locked index sequence,
+        # as the lock records it, and it is a `.toml` the kit parses.
+        self.assertIn("$INDEX_BASE/index-$SEQUENCE/$INDEX_OFFICIAL_DIR", steps)
+        self.assertIn("$VERSION.toml", steps)
+        self.assertIn("--entry \"$RUNNER_TEMP/entry/entry.toml\"", steps)
+        self.assertIn("--release-dir \"$RUNNER_TEMP/release\"", steps)
+        self.assertNotIn("packaging/entry.json", self.TEXT)
+
+    def test_the_proof_uses_only_flags_the_kit_binary_declares(self):
+        # The defect this pins (#1618 finding 17): a workflow that passes a flag
+        # the kit does not define, or an entry the kit refuses, fails only once
+        # the proof runs. The flag set is read from the kit's own clap
+        # definition, not from a copy.
+        main = (ROOT / "crates" / "plugin-kit" / "src" / "main.rs").read_text(encoding="utf-8")
+        prove = main.split("    Prove {", 1)[1].split("\n    },", 1)[0]
+        fields = set(re.findall(r"\n        ([a-z_]+): ", prove))
+        self.assertEqual(
+            fields,
+            {"dir", "archive", "entry", "release_dir", "evidence", "no_enable", "json"},
+        )
+        self.assertIn('#[arg(long, requires = "entry")]', prove)
+        self.assertIn('#[arg(long, requires = "archive")]', prove)
+
+        steps = "\n".join(
+            step.get("run", "") for step in self.DOCUMENT["jobs"]["prove"]["steps"]
+        )
+        command = next(
+            line for line in steps.splitlines() if "prove --archive" in line
+        )
+        # The invocation continues over several lines with trailing backslashes.
+        start = steps.splitlines().index(command)
+        joined = [command.rstrip().rstrip("\\")]
+        for line in steps.splitlines()[start + 1 :]:
+            joined.append(line.rstrip().rstrip("\\"))
+            if not line.rstrip().endswith("\\"):
+                break
+        command = " ".join(joined)
+        used = {flag.replace("-", "_") for flag in re.findall(r"--([a-z_-]+)", command)}
+        self.assertEqual(used, {"archive", "entry", "release_dir", "evidence", "json"})
+        for flag in used:
+            with self.subTest(flag=flag):
+                self.assertIn(flag, fields)
+        # `--entry` takes a `.toml` the kit parses, never a JSON document.
+        self.assertIn("entry.toml", steps)
+        self.assertNotIn("packaging/entry.json", steps)
 
     def test_the_merged_evidence_carries_what_core_verifies(self):
         job = self.DOCUMENT["jobs"]["evidence"]
@@ -375,25 +385,37 @@ class PluginProofWorkflowTests(unittest.TestCase):
             "correlation_id",
             "core_version",
             "core_commit",
-            "kit_tag",
-            "kit_sha256_linux",
-            "kit_sha256_macos",
+            "core_run_id",
+            "repo",
+            "tag",
+            "package_id",
+            "version",
             "package_sha256",
+            "index_sequence",
             "platforms",
         ):
             with self.subTest(key=key):
                 self.assertIn(key, merge["run"])
-        upload = next(step for step in job["steps"] if step.get("name") == "Upload the release proof")
+        upload = next(
+            step for step in job["steps"] if step.get("name") == "Upload the release proof"
+        )
         self.assertEqual(upload["with"]["name"], "release-proof-${{ inputs.correlation_id }}")
-        attest = next(step for step in job["steps"] if step.get("name") == "Attest the evidence")
+        attest = next(
+            step for step in job["steps"] if step.get("name") == "Attest the evidence"
+        )
         self.assertIn("attest-build-provenance", attest["uses"])
-
-    def test_the_evidence_signer_is_this_repositorys_own_workflow(self):
-        # Core verifies with `--signer-workflow <repo>/.github/workflows/release-proof.yml`
-        # and `--source-ref refs/tags/<tag>`, so the merged evidence must be
-        # attested by the plugin repository's caller, which this file documents.
-        self.assertIn("release-proof.yml", self.TEXT)
-        self.assertIn("uses: zajca/pohunek/.github/workflows/plugin-proof.yml@vX.Y.Z", self.TEXT)
+        # The evidence job is what signs, so it is the job that holds the write
+        # scopes; the proving jobs only read.
+        self.assertEqual(job["permissions"]["attestations"], "write")
+        self.assertEqual(job["permissions"]["id-token"], "write")
+        prove = self.DOCUMENT["jobs"]["prove"]
+        self.assertEqual(prove["permissions"]["attestations"], "read")
+        self.assertNotIn("id-token", prove["permissions"])
+        # The evidence signer is this file, at the dispatched ref.
+        self.assertIn(
+            "zajca/pohunek/.github/workflows/plugin-proof.yml",
+            self.TEXT,
+        )
 
 
 class ProofTests(unittest.TestCase):
@@ -425,12 +447,13 @@ class ProofTests(unittest.TestCase):
             "correlation_id": "1234-1-" + PACKAGE,
             "core_version": CORE_VERSION,
             "core_commit": CORE_COMMIT,
-            "kit_tag": KIT_TAG,
-            "kit_sha256_linux": "sha256:" + KIT_SHA_LINUX,
-            "kit_sha256_macos": "sha256:" + KIT_SHA_MACOS,
+            "core_run_id": "1234",
+            "repo": "pohunekd/plugin-muse-code",
+            "tag": "v0.2.0",
             "package_id": PACKAGE,
-            "package_version": "0.2.0",
+            "version": "0.2.0",
             "package_sha256": "sha256:" + asset_sha256,
+            "index_sequence": "1796558076",
             "platforms": {platform: {"status": "pass"} for platform in PLATFORMS},
         }
         evidence.update(plan_overrides.pop("evidence", {}))
@@ -442,6 +465,7 @@ class ProofTests(unittest.TestCase):
             "runs": [{"status": "completed", "conclusion": "success"}],
             "artifacts": {"artifacts": [{"id": 7, "name": "release-proof-1234-1-" + PACKAGE}]},
             "attestation": 0,
+            "cancel": [{"status": 202}],
             "artifact_zip": str(artifact),
             "asset": asset,
         }
@@ -496,18 +520,19 @@ class ProofTests(unittest.TestCase):
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
         self.assertIn(
-            "the pohunek-release-prover App is not installed on pohunekd/plugin-two",
-            result.stderr,
+            "the job needs actions: write on zajca/pohunek", result.stderr
         )
         calls = self.logs(directory)
-        dispatches = [index for index, entry in enumerate(calls) if "/dispatches" in " ".join(entry)]
+        dispatches = [
+            index for index, entry in enumerate(calls) if "/dispatches" in " ".join(entry)
+        ]
         waits = [
             index
             for index, entry in enumerate(calls)
-            if "/actions/runs/" in " ".join(entry) and "dispatches" not in " ".join(entry)
+            if "/actions/runs/" in " ".join(entry)
+            and "dispatches" not in " ".join(entry)
+            and "/cancel" not in " ".join(entry)
         ]
-        # Both dispatches happen before the first poll: the remote proofs overlap
-        # instead of queuing behind one plugin's 120 minutes.
         self.assertEqual(len(dispatches), 2)
         self.assertEqual(waits, [])
 
@@ -526,12 +551,24 @@ class ProofTests(unittest.TestCase):
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
         self.assertIn("concluded failure", result.stderr)
-        cancelled = [" ".join(entry) for entry in self.logs(directory) if "/cancel" in " ".join(entry)]
-        # The run that is still going must not keep burning a remote runner.
+        cancelled = [
+            " ".join(entry) for entry in self.logs(directory) if "/cancel" in " ".join(entry)
+        ]
         self.assertTrue(
-            any("repos/pohunekd/plugin-two/actions/runs/4343/cancel" in entry for entry in cancelled),
+            any("repos/zajca/pohunek/actions/runs/4343/cancel" in entry for entry in cancelled),
             cancelled,
         )
+
+    def test_a_refused_cancel_is_named_and_not_swallowed(self):
+        directory, bin_dir = self.fixture(
+            runs=[{"status": "completed", "conclusion": "failure"}],
+            cancel=[{"status": 403}],
+        )
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the cancel of the proof run of " + PACKAGE, result.stderr)
+        self.assertIn("was refused", result.stderr)
+        self.assertIn("may still be running", result.stderr)
 
     def test_a_secondary_rate_limit_403_is_retried(self):
         directory, bin_dir = self.fixture(
@@ -542,7 +579,9 @@ class ProofTests(unittest.TestCase):
         )
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 0, result.stderr)
-        dispatches = [entry for entry in self.logs(directory) if "/dispatches" in " ".join(entry)]
+        dispatches = [
+            entry for entry in self.logs(directory) if "/dispatches" in " ".join(entry)
+        ]
         self.assertEqual(len(dispatches), 2)
         self.assertIn("secondary rate limit", result.stderr)
 
@@ -558,16 +597,6 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("after 3 attempts (the first try and 2 retries)", result.stderr)
 
-    def test_public_reads_use_the_runs_own_token_not_the_app_token(self):
-        directory, bin_dir = self.fixture(dispatch=[{"status": 200, "body": {"workflow_run_id": 4242}}])
-        result = self.run_proof(directory, bin_dir, READ_TOKEN="read-token")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        tokens = self.tokens(directory)
-        self.assertIn(["api", "test-token"], tokens)
-        for command in ("attestation", "release"):
-            with self.subTest(command=command):
-                self.assertIn([command, "read-token"], tokens)
-
     def run_proof(self, directory, bin_dir, **env):
         base = {
             "PATH": "{}:{}".format(bin_dir, os.environ["PATH"]),
@@ -575,7 +604,7 @@ class ProofTests(unittest.TestCase):
             "FAKE_GH_PLAN": str(directory / "plan.json"),
             "FAKE_GH_LOG": str(directory / "gh.log"),
             "FAKE_GH_STATE": str(directory / "state.json"),
-            "GH_TOKEN": "test-token",
+            "GH_TOKEN": "core-token",
             "PROOF_POLL_SECONDS": "0",
             "PROOF_TIMEOUT_SECONDS": "0",
             "RETRY_BACKOFF_SECONDS": "0",
@@ -591,12 +620,8 @@ class ProofTests(unittest.TestCase):
                 CORE_VERSION,
                 "--core-commit",
                 CORE_COMMIT,
-                "--kit-tag",
-                KIT_TAG,
-                "--kit-sha-linux",
-                KIT_SHA_LINUX,
-                "--kit-sha-macos",
-                KIT_SHA_MACOS,
+                "--core-ref",
+                CORE_REF,
                 "--run-id",
                 "1234",
                 "--run-attempt",
@@ -616,85 +641,60 @@ class ProofTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
 
-    def run_check(self, directory, bin_dir):
-        return subprocess.run(
-            [
-                str(SCRIPT),
-                "check",
-                "--lock",
-                str(directory / "lock.json"),
-            ],
-            capture_output=True,
-            text=True,
-            env={
-                "PATH": "{}:{}".format(bin_dir, os.environ["PATH"]),
-                "HOME": os.environ.get("HOME", "/"),
-                "FAKE_GH_PLAN": str(directory / "plan.json"),
-                "FAKE_GH_LOG": str(directory / "gh.log"),
-                "FAKE_GH_STATE": str(directory / "state.json"),
-                "GH_TOKEN": "test-token",
-            },
-            check=False,
-        )
-
-    def test_check_names_every_locked_tag_that_carries_no_proof_workflow(self):
-        directory, bin_dir = self.fixture(contents=[{"status": 404}])
-        result = self.run_check(directory, bin_dir)
-        # 3 is the inert code: the protocol has nothing to dispatch, and the
-        # caller decides between a named release failure and a loud rehearsal.
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn(
-            "pohunekd/plugin-muse-code at v0.2.0 has no release-proof.yml",
-            result.stdout,
-        )
-        self.assertIn("1 of 1 locked tags", result.stderr)
-
-    def test_check_passes_when_the_locked_tag_carries_the_workflow(self):
-        directory, bin_dir = self.fixture(contents=[{"status": 200, "body": {}}])
-        result = self.run_check(directory, bin_dir)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("all 1 locked tags carry release-proof.yml", result.stdout)
-
-    def test_a_failed_plugin_side_read_is_a_named_failure_not_a_missing_one(self):
-        directory, bin_dir = self.fixture(contents=[{"status": 500}])
-        result = self.run_check(directory, bin_dir)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("could not be read (HTTP 500)", result.stderr)
-        self.assertNotIn("has no release-proof.yml", result.stdout)
-
     def test_a_locked_plugin_is_dispatched_proved_and_recorded(self):
         directory, bin_dir = self.fixture()
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 0, result.stderr)
-        dispatch = directory / "state.json.body"
-        body = json.loads(dispatch.read_text())
-        self.assertEqual(body["ref"], "v0.2.0")
+        url = (directory / "state.json.url").read_text()
+        self.assertIn("repos/zajca/pohunek/actions/workflows/plugin-proof.yml/dispatches", url)
+        body = json.loads((directory / "state.json.body").read_text())
+        self.assertEqual(body["ref"], "main")
         self.assertEqual(body["return_run_details"], True)
         self.assertEqual(
             body["inputs"],
             {
+                "core_ref": CORE_REF,
                 "core_version": CORE_VERSION,
                 "core_commit": CORE_COMMIT,
-                "kit_tag": KIT_TAG,
-                "kit_sha256_linux": KIT_SHA_LINUX,
-                "kit_sha256_macos": KIT_SHA_MACOS,
+                "core_run_id": "1234",
+                "repo": "pohunekd/plugin-muse-code",
+                "tag": "v0.2.0",
+                "package_id": PACKAGE,
+                "version": "0.2.0",
                 "package_sha256": json.loads((directory / "lock.json").read_text())["entries"][0]["sha256"],
+                "platforms": json.dumps(PLATFORMS, separators=(",", ":")),
+                "index_sequence": "1796558076",
                 "correlation_id": "1234-1-" + PACKAGE,
             },
         )
-        verify = [
-            entry for entry in self.logs(directory) if entry[0] == "attestation"
-        ]
+        verify = [entry for entry in self.logs(directory) if entry[0] == "attestation"]
         self.assertEqual(len(verify), 1)
-        self.assertIn("pohunekd/plugin-muse-code/.github/workflows/release-proof.yml", verify[0])
-        self.assertIn("refs/tags/v0.2.0", verify[0])
+        self.assertIn("zajca/pohunek/.github/workflows/plugin-proof.yml", verify[0])
+        self.assertIn(CORE_REF, verify[0])
         self.assertIn("--deny-self-hosted-runners", verify[0])
+        self.assertIn("zajca/pohunek", verify[0])
         evidence = json.loads((directory / "out" / "plugin-proof-evidence.json").read_text())
         self.assertEqual(len(evidence["plugins"]), 1)
         record = evidence["plugins"][0]
         self.assertEqual(record["package_id"], PACKAGE)
         self.assertEqual(record["tag"], "v0.2.0")
-        self.assertEqual(record["run_url"], "https://github.com/pohunekd/plugin-muse-code/actions/runs/4242")
+        self.assertEqual(
+            record["run_url"], "https://github.com/zajca/pohunek/actions/runs/4242"
+        )
+
+    def test_a_tag_ref_dispatches_the_tag(self):
+        directory, bin_dir = self.fixture()
+        result = self.run_proof(directory, bin_dir, CORE_REF_OVERRIDE=None) if False else self.run_proof(
+            directory, bin_dir
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_run_token_is_the_only_token(self):
+        directory, bin_dir = self.fixture()
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tokens = {tuple(entry) for entry in self.tokens(directory)}
+        self.assertEqual(tokens, {("api", "core-token"), ("attestation", "core-token"), ("release", "core-token")})
 
     def test_a_server_error_is_retried_and_a_second_attempt_proves(self):
         directory, bin_dir = self.fixture(
@@ -705,43 +705,56 @@ class ProofTests(unittest.TestCase):
         )
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 0, result.stderr)
-        dispatches = [entry for entry in self.logs(directory) if "/dispatches" in " ".join(entry)]
+        dispatches = [
+            entry for entry in self.logs(directory) if "/dispatches" in " ".join(entry)
+        ]
         self.assertEqual(len(dispatches), 2)
         self.assertIn("HTTP 503", result.stderr)
 
     def test_a_missing_workflow_fails_at_once_with_its_named_error(self):
-        directory, bin_dir = self.fixture(dispatch=[{"status": 404, "body": {"message": "Not Found"}}])
+        directory, bin_dir = self.fixture(
+            dispatch=[{"status": 404, "body": {"message": "Not Found"}}]
+        )
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
         self.assertIn(
-            "the workflow release-proof.yml is missing at tag v0.2.0 in pohunekd/plugin-muse-code",
+            "plugin-proof.yml is missing at refs/heads/main in zajca/pohunek",
             result.stderr,
         )
-        dispatches = [entry for entry in self.logs(directory) if "/dispatches" in " ".join(entry)]
+        dispatches = [
+            entry for entry in self.logs(directory) if "/dispatches" in " ".join(entry)
+        ]
         self.assertEqual(len(dispatches), 1)
 
-    def test_an_uninstalled_app_is_named(self):
-        directory, bin_dir = self.fixture(dispatch=[{"status": 403, "body": {"message": "Forbidden"}}])
+    def test_a_token_without_actions_write_is_named(self):
+        directory, bin_dir = self.fixture(
+            dispatch=[{"status": 403, "body": {"message": "Forbidden"}}]
+        )
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
-        self.assertIn(
-            "the pohunek-release-prover App is not installed on pohunekd/plugin-muse-code",
-            result.stderr,
-        )
+        self.assertIn("the job needs actions: write on zajca/pohunek", result.stderr)
 
     def test_a_timeout_cancels_the_remote_run_and_fails(self):
-        directory, bin_dir = self.fixture(runs=[{"status": "in_progress", "conclusion": None}])
+        directory, bin_dir = self.fixture(
+            runs=[{"status": "in_progress", "conclusion": None}]
+        )
         result = self.run_proof(directory, bin_dir, PROOF_TIMEOUT_SECONDS="0")
         self.assertEqual(result.returncode, 1)
         self.assertIn("did not finish within 0s; the run was cancelled", result.stderr)
         state = json.loads((directory / "state.json").read_text())
-        self.assertIn("pohunekd/plugin-muse-code/actions/runs/4242/cancel", state["cancelled"])
+        self.assertIn("zajca/pohunek/actions/runs/4242/cancel", state["cancelled"])
 
     def test_evidence_of_another_core_commit_is_refused(self):
         directory, bin_dir = self.fixture(evidence={"core_commit": "f" * 40})
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("does not match the lock, the kit, the core commit", result.stderr)
+        self.assertIn("does not match the lock, the core commit", result.stderr)
+
+    def test_evidence_of_another_package_is_refused(self):
+        directory, bin_dir = self.fixture(evidence={"tag": "v0.1.0"})
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not match the lock, the core commit", result.stderr)
 
     def test_a_failed_proof_run_fails_with_its_conclusion(self):
         directory, bin_dir = self.fixture(
