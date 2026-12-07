@@ -918,13 +918,17 @@ class ProofTests(unittest.TestCase):
         (directory / "lock.json").write_text(json.dumps(lock))
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("lists no plugin; an empty official snapshot is not a proof", result.stderr)
+        self.assertIn(
+            "lists no plugin and records no reviewed exclusion", result.stderr
+        )
         self.assertFalse((directory / "out" / "plugin-proof-evidence.json").exists())
 
-    def test_an_empty_lock_that_records_every_package_excluded_is_proved(self):
-        # A core-only hotfix carries an empty lock only when every official
-        # package is deliberately excluded; the record proves zero plugins
-        # instead of turning a truncated file into a pass.
+    def test_an_empty_lock_that_records_a_reviewed_exclusion_is_proved(self):
+        # A core-only hotfix carries an empty lock only when the reviewed
+        # exclusions left every package out. This script cannot see the index,
+        # so it requires the record and `cargo xtask plugin lock-check` - which
+        # the proof protocol runs first - requires the record to cover the
+        # official set; together they keep a truncated file from passing.
         directory, bin_dir = self.fixture()
         lock = json.loads((directory / "lock.json").read_text())
         lock["entries"] = []

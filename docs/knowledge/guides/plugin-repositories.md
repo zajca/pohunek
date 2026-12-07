@@ -537,14 +537,20 @@ writer of the lock. Each entry names `action` (`exclude` or `pin`), the
 unsorted list or a missing file by name before it writes anything. It records
 the applied exceptions in the lock's `exclusions` array, so the snapshot shows
 why an entry is absent or held. An `exclude` removes the package from the lock;
-a `pin` writes the exact entry the previous lock records, including a version
-the current index no longer authorizes. `lock-check` accepts that deliberate
-pin instead of reporting it as revoked, and does not warn that the index admits
-a newer version above it, while every other entry keeps the normal revocation
-and drift checks. When every official package is excluded, the lock has no
-entries and records all the exclusions; the proof protocol then proves zero
-plugins and a core-only hotfix can ship. An empty lock without that record is
-still refused as a truncated file.
+a `pin` writes the index entry of that exact version, and only while the
+current index still lists it with the digest the previous lock records. A pin
+holds a version, never an archive the index revoked: a version the index
+dropped, or one it now lists with another digest, is refused by name.
+`lock-check` exempts the pin from the drift warning that the index admits a
+newer version above it, because holding that version is the reason the pin
+exists; its revocation check stays, like every other entry's. When every
+official package is excluded, the lock has no entries and records all the
+exclusions; the proof protocol then proves zero plugins and a core-only hotfix
+can ship. An empty lock whose exclusions do not cover every runtime package the
+index publishes fails `lock-check`: that file was truncated or emptied by hand,
+not reviewed. The proof step itself cannot see the index, so it only requires a
+reviewed exclusion record, and for an empty lock that also had no exclusion it
+is refused as a truncated file.
 
 **Release prep.** `scripts/release` runs `sync-lock` on the release tree and
 commits the result with the version bump (a rerun of an already bumped

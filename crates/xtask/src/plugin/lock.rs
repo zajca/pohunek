@@ -20,16 +20,19 @@
 //! reviewed file that names the packages a release leaves out or pins. An
 //! unknown package id, a malformed entry or a file that is missing is refused
 //! by name; the applied exceptions are recorded in the lock, so an empty lock
-//! is distinguishable from a truncated one. A pin keeps the exact entry the
-//! previous lock records, even after the index withdraws that version.
+//! is distinguishable from a truncated one. A pin resolves only to a version
+//! the current index still authorizes with the digest the previous lock
+//! records; anything else is refused by name.
 //!
 //! `lock-check` compares the committed lock with the live index: a locked
 //! archive the index no longer authorizes (its version dropped, or another
 //! digest admitted under it) fails, and a lock the index outgrew only warns,
 //! so a nightly run reports the drift and a release refuses a revoked digest.
-//! A deliberate pin is not a revoked archive: the check keeps it out of the
-//! failure and out of the drift warning, while every other entry still fails.
-//! Neither command reads a key file or a credential.
+//! A deliberate pin is exempt from the drift warning alone, because holding a
+//! version is the reason it exists; its revocation check stays. An index
+//! runtime package the lock neither lists nor excludes also fails when the
+//! lock is empty, so a truncated snapshot cannot pass as a reviewed
+//! all-package exclusion. Neither command reads a key file or a credential.
 
 // Rust guideline compliant 2026-11-16
 
@@ -137,8 +140,7 @@ pub(crate) struct LockEntry {
 pub(crate) enum ExclusionAction {
     /// Leave the package out of the snapshot entirely.
     Exclude,
-    /// Hold the package at one exact version, taken from the index or the
-    /// previous lock.
+    /// Hold the package at one exact version the current index still lists.
     Pin,
 }
 
@@ -585,8 +587,13 @@ fn validate_exclusion_ids(
     Ok(())
 }
 
-/// The entry a pin writes: the previous lock's exact entry, or the index entry
-/// of that version when no previous lock carries it.
+/// The entry a pin writes: the index entry of that exact version, provided the
+/// previous lock records it with the same digest.
+///
+/// A pin says "hold this version", not "hold this archive". The index keeps
+/// every superseded version, so an ordinary hold resolves against the current
+/// index; a version the index dropped, or one whose digest it revoked and
+/// replaced, is refused by name instead of being copied from the lock.
 fn pinned_entry(
     package_id: &str,
     version: &str,
@@ -595,14 +602,6 @@ fn pinned_entry(
     tree: &str,
     local_files: bool,
 ) -> Result<LockEntry, XtaskError> {
-    if let Some(entry) = previous.and_then(|lock| {
-        lock.entries
-            .iter()
-            .find(|entry| entry.package_id.as_str() == package_id && entry.version == version)
-            .cloned()
-    }) {
-        return Ok(entry);
-    }
     let index_entry = snapshot
         .entries
         .iter()
@@ -613,9 +612,22 @@ fn pinned_entry(
         })
         .ok_or_else(|| {
             XtaskError::Admission(format!(
-                "the official plugin exclusion pins `{package_id}` `{version}`, which neither the official index nor the committed lock lists"
+                "the official plugin exclusion pins `{package_id}` `{version}`, which the official index does not list: the index revoked that version, so the pin cannot be honoured"
             ))
         })?;
+    if let Some(locked) = previous.and_then(|lock| {
+        lock.entries
+            .iter()
+            .find(|entry| entry.package_id.as_str() == package_id && entry.version == version)
+    }) {
+        if locked.sha256.as_str() != index_entry.digest.as_str() {
+            return Err(XtaskError::Admission(format!(
+                "the official plugin exclusion pins `{package_id}` `{version}`, but the official index lists it with digest `{}`, not the locked `{}`: the index revoked the pinned archive",
+                index_entry.digest.as_str(),
+                locked.sha256
+            )));
+        }
+    }
     let source = tree_entry(tree, snapshot.sequence, index_entry, local_files)?;
     lock_entry(index_entry, &source, snapshot.sequence)
 }
@@ -662,9 +674,11 @@ pub(crate) fn sync(args: &SyncLockArgs, root: &Path, now: u64) -> Result<Synced,
         .output
         .as_deref()
         .map_or_else(|| root.join(COMMITTED_LOCK), Path::to_path_buf);
-    // A pin holds the exact entry the previous lock records, even after the
-    // index withdraws that version. Read the lock this run rewrites; when it
-    // does not exist yet, fall back to the committed one.
+    // The previous lock is read for a second reason: an exclusion may name a
+    // package the current index only lists in a newer version, and the id is
+    // still a known runtime package there. A pin itself no longer comes from
+    // this file. Read the lock this run rewrites; when it does not exist yet,
+    // fall back to the committed one.
     let previous = if output.exists() {
         Some(read_lock(&output)?)
     } else {
@@ -873,6 +887,36 @@ fn validate_lock(lock: &LockFile) -> Result<(), XtaskError> {
     Ok(())
 }
 
+/// Refuses an empty lock that does not account for every runtime package the
+/// index publishes.
+///
+/// An empty lock is the record of a reviewed all-package exclusion: `sync-lock`
+/// writes no entry only for a package it either excluded or pinned, and a pin
+/// always yields an entry. Anything else was truncated or emptied by hand, and
+/// the proof gate would record a proof of nothing as the proof of the official
+/// set.
+fn check_empty_lock_coverage(
+    lock: &LockFile,
+    newest: &BTreeMap<String, &IndexEntry>,
+    excluded: &BTreeSet<&str>,
+) -> Result<(), XtaskError> {
+    if !lock.entries.is_empty() {
+        return Ok(());
+    }
+    let uncovered: Vec<String> = newest
+        .iter()
+        .filter(|(package_id, _)| !excluded.contains(package_id.as_str()))
+        .map(|(package_id, entry)| format!("`{package_id}` `{}`", entry.version))
+        .collect();
+    if uncovered.is_empty() {
+        return Ok(());
+    }
+    Err(XtaskError::Admission(format!(
+        "the official plugin lock lists no entry, but the official index publishes {}: an empty lock must exclude every official runtime package, so this one is truncated and not a reviewed all-package exclusion",
+        uncovered.join(", ")
+    )))
+}
+
 /// Runs `plugin lock-check`: fail when the index no longer authorizes a locked
 /// archive, and report the drift when it admits something newer.
 pub(crate) fn check(args: &LockCheckArgs, root: &Path, now: u64) -> Result<Checked, XtaskError> {
@@ -909,32 +953,34 @@ pub(crate) fn check(args: &LockCheckArgs, root: &Path, now: u64) -> Result<Check
     }
     let newest = newest_entries(&snapshot.entries)?;
     let (pinned, excluded) = exclusion_sets(&exclusions);
+    check_empty_lock_coverage(&lock, &newest, &excluded)?;
 
     let mut revoked = Vec::new();
     let mut behind = Vec::new();
     for entry in &lock.entries {
+        // Every locked archive keeps its revocation check, a pinned one
+        // included: `sync-lock` refuses a pin the index revoked, so a pin that
+        // reaches this loop is still authorized, and one that is not means the
+        // index withdrew it after the lock was written.
+        match authorized.get(&(entry.package_id.as_str(), entry.version.as_str())) {
+            None => revoked.push(format!(
+                "`{}` `{}` is no longer listed by the official index",
+                entry.package_id, entry.version
+            )),
+            Some(digest) if digest.as_str() != entry.sha256 => revoked.push(format!(
+                "`{}` `{}` is listed with digest `{}`, not the locked `{}`",
+                entry.package_id,
+                entry.version,
+                digest.as_str(),
+                entry.sha256
+            )),
+            Some(_digest) => {}
+        }
+        // Holding a version is the reason the pin exists, so the drift warning
+        // stays out of it; every other entry still reports a newer admission.
         let deliberate_pin = pinned
             .get(entry.package_id.as_str())
             .is_some_and(|version| *version == entry.version.as_str());
-        // A deliberate pin is the release's decision, reviewed in the
-        // exclusion file: the index no longer authorizing that exact version
-        // is the reason the pin exists, not a reason to fail the release.
-        if !deliberate_pin {
-            match authorized.get(&(entry.package_id.as_str(), entry.version.as_str())) {
-                None => revoked.push(format!(
-                    "`{}` `{}` is no longer listed by the official index",
-                    entry.package_id, entry.version
-                )),
-                Some(digest) if digest.as_str() != entry.sha256 => revoked.push(format!(
-                    "`{}` `{}` is listed with digest `{}`, not the locked `{}`",
-                    entry.package_id,
-                    entry.version,
-                    digest.as_str(),
-                    entry.sha256
-                )),
-                Some(_digest) => {}
-            }
-        }
         if !deliberate_pin {
             if let Some(admitted) = newest.get(entry.package_id.as_str()) {
                 if admitted.version.as_str() != entry.version {

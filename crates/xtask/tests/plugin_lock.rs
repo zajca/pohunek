@@ -17,6 +17,11 @@
 //! - a lock the index no longer authorizes fails the check, an index that
 //!   admits a newer version only warns, and a lock of another schema is
 //!   refused;
+//! - a pin resolves to the version the current index still lists with the
+//!   locked digest, and a withdrawn version or a revoked digest fails by
+//!   name;
+//! - an empty lock passes only when its exclusions cover every runtime
+//!   package the index publishes;
 //! - the committed snapshot is schema 1, sorted, and records a source and a
 //!   digest for every entry.
 
@@ -127,6 +132,19 @@ const MUSE_NEWER: Entry = Entry {
     repo: "pohunekd/plugin-muse-code",
     repo_id: 1001,
     platforms: ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"],
+};
+
+/// The same version as [`MUSE_OLD`] with another digest: the index revoked the
+/// archive it first admitted under that version.
+const MUSE_OLD_REVOKED: Entry = Entry {
+    package_id: "pohunek.runtime.muse",
+    kind: None,
+    runtime_id: Some("muse"),
+    version: "0.1.0",
+    digest_byte: '9',
+    repo: "pohunekd/plugin-muse-code",
+    repo_id: 1001,
+    platforms: ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
 };
 
 const AURORA: Entry = Entry {
@@ -523,11 +541,10 @@ fn a_dropped_package_stays_out_across_a_sync_lock_run() {
 }
 
 #[test]
-fn a_pinned_version_stays_pinned_across_a_sync_lock_run() {
+fn a_pinned_version_resolves_against_the_current_index() {
     let fixture = Fixture::new();
     let old_tree = fixture.tree("old", &[&MUSE_OLD, &AURORA]);
     let old_trust = fixture.trust("old-trust", &old_tree);
-    let old_sequence = sequence_of(&old_trust.index);
     let lock = fixture.path("official-plugins.lock.json");
     fixture.sync(&old_trust, &old_tree, &lock);
 
@@ -543,6 +560,9 @@ fn a_pinned_version_stays_pinned_across_a_sync_lock_run() {
     fixture.write_exclusions(std::slice::from_ref(&exclusion));
     fixture.sync(&newer_trust, &newer_tree, &lock);
 
+    // The pin holds 0.1.0, but the entry comes from the index that still
+    // authorizes it, not from the previous lock: the hold never freezes an
+    // archive the index has not confirmed.
     let document: Value =
         serde_json::from_slice(&std::fs::read(&lock).expect("read the lock")).expect("lock json");
     assert_eq!(
@@ -550,18 +570,49 @@ fn a_pinned_version_stays_pinned_across_a_sync_lock_run() {
         json!({
             "schema_version": 1,
             "exclusions": [exclusion],
-            "entries": [AURORA.expected(newer_sequence), MUSE_OLD.expected(old_sequence)],
+            "entries": [AURORA.expected(newer_sequence), MUSE_OLD.expected(newer_sequence)],
         })
     );
 
-    // The index withdraws the pinned version: the pin is deliberate, so the
-    // release still passes for it while the other entries keep their check.
+    // The index admits 0.2.0 above the pinned version: holding it is the
+    // reason the pin exists, so the drift warning stays out of it.
+    let result = fixture.check(&newer_trust, &lock);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+
+    // The index withdraws the pinned version: a pin no longer exempts it from
+    // the revocation check, and a sync cannot hold a version the index is
+    // done with. Both fail by name.
     let withdrawn = fixture.tree("withdrawn", &[&MUSE, &AURORA]);
     let withdrawn_trust = fixture.trust("withdrawn-trust", &withdrawn);
     let result = fixture.check(&withdrawn_trust, &lock);
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(result.status.code(), Some(0), "{stderr}");
-    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("`pohunek.runtime.muse` `0.1.0` is no longer listed by the official index"),
+        "{stderr}"
+    );
+
+    fixture.assert_refused(
+        &[
+            "plugin",
+            "sync-lock",
+            "--index",
+            s(&withdrawn_trust.index),
+            "--tree",
+            s(&withdrawn),
+            "--anchor",
+            s(&withdrawn_trust.anchor),
+            "--channel",
+            s(&withdrawn_trust.channel),
+            "--output",
+            s(&lock),
+        ],
+        1,
+        &lock,
+        "the official plugin exclusion pins `pohunek.runtime.muse` `0.1.0`, which the official index does not list",
+    );
 
     let missing = fixture.tree("missing", &[&MUSE]);
     let missing_trust = fixture.trust("missing-trust", &missing);
@@ -572,8 +623,54 @@ fn a_pinned_version_stays_pinned_across_a_sync_lock_run() {
         stderr.contains("`pohunek.runtime.aurora` `0.1.0` is no longer listed"),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_pin_of_a_revoked_digest_is_refused() {
+    let fixture = Fixture::new();
+    let tree = fixture.tree("tree", &[&MUSE_OLD, &AURORA]);
+    let trust = fixture.trust("trust", &tree);
+    let lock = fixture.path("official-plugins.lock.json");
+    let exclusion = json!({
+        "action": "pin",
+        "package_id": "pohunek.runtime.muse",
+        "version": "0.1.0",
+        "reason": "hold the working version while 0.2.0 is fixed",
+    });
+    fixture.write_exclusions(std::slice::from_ref(&exclusion));
+    fixture.sync(&trust, &tree, &lock);
+
+    // The index keeps listing 0.1.0 but under another digest, which is how it
+    // revokes an archive: the pin must not carry the old digest across.
+    let revoked = fixture.tree("revoked", &[&MUSE_OLD_REVOKED, &AURORA]);
+    let revoked_trust = fixture.trust("revoked-trust", &revoked);
+    fixture.assert_refused(
+        &[
+            "plugin",
+            "sync-lock",
+            "--index",
+            s(&revoked_trust.index),
+            "--tree",
+            s(&revoked),
+            "--anchor",
+            s(&revoked_trust.anchor),
+            "--channel",
+            s(&revoked_trust.channel),
+            "--output",
+            s(&lock),
+        ],
+        1,
+        &lock,
+        "the official plugin exclusion pins `pohunek.runtime.muse` `0.1.0`, but the official index lists it with digest",
+    );
+
+    // The same lock checked against that index fails the revocation arm the
+    // pin used to be exempt from.
+    let result = fixture.check(&revoked_trust, &lock);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
     assert!(
-        !stderr.contains("`pohunek.runtime.muse` `0.1.0` is no longer listed"),
+        stderr.contains("`pohunek.runtime.muse` `0.1.0` is listed with digest"),
         "{stderr}"
     );
 }
@@ -659,6 +756,43 @@ fn an_empty_lock_records_a_reviewed_all_package_exclusion() {
         "{stdout}"
     );
     assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn an_empty_lock_must_exclude_every_runtime_package_of_the_index() {
+    let fixture = Fixture::new();
+    let tree = fixture.tree("tree", &[&MUSE, &AURORA]);
+    let trust = fixture.trust("trust", &tree);
+    // One reviewed exclusion plus an entries list emptied by hand: the lock
+    // says "core only" while the index still publishes muse, and a proof of
+    // nothing would be recorded as the proof of the official set.
+    let exclusion = json!({
+        "action": "exclude",
+        "package_id": "pohunek.runtime.aurora",
+        "reason": "owner-approved drop while the plugin catches up with the core fix",
+    });
+    fixture.write_exclusions(std::slice::from_ref(&exclusion));
+    let lock = fixture.path("official-plugins.lock.json");
+    std::fs::write(
+        &lock,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "exclusions": [exclusion],
+            "entries": [],
+        }))
+        .expect("lock json"),
+    )
+    .expect("write lock");
+
+    let result = fixture.check(&trust, &lock);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the official plugin lock lists no entry, but the official index publishes `pohunek.runtime.muse` `0.2.0`"
+        ),
+        "{stderr}"
+    );
 }
 
 #[test]

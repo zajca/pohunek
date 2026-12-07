@@ -114,14 +114,17 @@ run() {
   done <<< "$entries"
   local count="${#entry_list[@]}"
   # An empty lock is a pass only when it records that a reviewed exclusion
-  # left every package out. Without that record the file was truncated,
-  # emptied by hand or written by a broken sync, and a proof of nothing must
-  # not be recorded as a proof of the official set.
+  # left a package out. Without that record the file was truncated, emptied by
+  # hand or written by a broken sync, and a proof of nothing must not be
+  # recorded as a proof of the official set. That the recorded exclusions cover
+  # every official runtime package is `cargo xtask plugin lock-check`'s check,
+  # which the proof protocol runs before this step; this script cannot see the
+  # index and does not claim to.
   if [ "$count" -eq 0 ]; then
     jq -e '(.exclusions // []) as $excluded
       | ($excluded | length) > 0 and all($excluded[]; .action == "exclude")' \
       "$lock" >/dev/null ||
-      fail "the lock file $lock lists no plugin; an empty official snapshot is not a proof unless it records that every package was excluded, so nothing was proved"
+      fail "the lock file $lock lists no plugin and records no reviewed exclusion; an empty official snapshot is not a proof of anything"
   fi
 
   # One record per locked plugin, filled from the lock and then kept in step

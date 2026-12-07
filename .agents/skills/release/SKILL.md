@@ -78,12 +78,15 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    A hotfix that must leave a plugin out, or hold it at one version, edits the
    reviewed `packaging/official-plugins.exclusions.json` instead of the lock:
    `sync-lock` applies it, records the applied exceptions in the lock, and
-   refuses an unknown package id or a malformed entry by name. A pin keeps the
-   previous lock's exact entry even after the index withdraws that version, and
-   `lock-check` accepts that deliberate pin while every other entry keeps its
-   revocation check. When every official plugin is excluded, the lock is empty
-   and the release proves zero plugins, so it ships core only and is not
-   blocked by the proof.
+   refuses an unknown package id or a malformed entry by name. A pin resolves
+   only to a version the current index still lists with the digest the previous
+   lock records, so a version the index revoked is refused by name instead of
+   being copied across; `lock-check` exempts the pin from the drift warning
+   alone and keeps its revocation check. When every official runtime package is
+   excluded, the lock is empty and the release proves zero plugins, so it ships
+   core only and is not blocked by the proof; `lock-check` fails an empty lock
+   whose exclusions do not cover every package the index publishes, because
+   such a lock was truncated rather than reviewed.
 
    The script files the `docs/knowledge/log.d/` fragments under `## X.Y.Z` in
    `docs/knowledge/log.md` and removes them (`cargo xtask docs log fold`),
@@ -530,9 +533,9 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
   `packaging/official-plugins.lock.json`. An exception goes in
   `packaging/official-plugins.exclusions.json`, the reviewed input `sync-lock`
   validates, so the tool stays the only writer of the lock. A failing `plugin
-  lock-check` (the index revoked a locked archive that is not a deliberate pin)
-  stops the release: sync the lock, review the diff and release from a commit
-  that carries it.
+  lock-check` (the index revoked a locked archive) stops the release: sync the
+  lock, review the diff and release from a commit that carries it. A pin does
+  not exempt an archive from that check.
 - Do not hand-edit versions or push a tag of this repository outside
   `scripts/release`. Step 9 edits and tags `pohunekd/plugin-assistant`, a
   separate repository; steps 10 and 10b change other repositories only through their

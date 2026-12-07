@@ -20,11 +20,16 @@
   `pin`, `package_id`, optional `version`, `reason`), never by hand-editing the
   lock. `sync-lock` refuses an unknown id, a malformed or duplicate entry, an
   unsorted list or a missing file by name, records the applied exceptions in
-  the lock's `exclusions` array, and keeps a pin from the previous lock entry
-  even after the index withdraws that version. `lock-check` accepts a
-  deliberate pin while every other entry keeps its revocation check; a lock
-  with every package excluded proves zero plugins, so a core-only hotfix ships
-  without the proof gate blocking it.
+  the lock's `exclusions` array, and resolves a pin only to a version the
+  current index still lists with the digest the previous lock records; a
+  version the index dropped, or one it now lists with another digest, is
+  refused by name. `lock-check` exempts a pin from the drift warning alone,
+  because holding that version is why the pin exists, and keeps its revocation
+  check like every other entry's. A lock with every package excluded proves
+  zero plugins, so a core-only hotfix ships without the proof gate blocking it;
+  an empty lock whose exclusions do not cover every runtime package the index
+  publishes fails `lock-check`, because that file was truncated or emptied by
+  hand rather than reviewed.
 - The nightly CI tier runs `plugin lock-check`, so drift between the lock and
   the index is reported every day; `scripts/release` runs `sync-lock` in the
   release commit and checks the lock when the tree was already bumped.
