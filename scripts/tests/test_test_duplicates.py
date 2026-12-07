@@ -49,10 +49,15 @@ class DuplicateScenario(unittest.TestCase):
     def write_config(self, artifacts, allowed=()):
         self.config.write_text(json.dumps({"artifacts": artifacts, "allowed": list(allowed)}))
 
-    def artifact(self, name, cases, file="junit"):
+    def artifact(self, name, cases, file=None):
+        """Write one artifact's report: `<artifact>` and `junit.xml`, or
+        `<artifact>/<report>` and `<report>.xml` when the source names a
+        report inside a multi-report artifact (`nextest-junit-fast/cli`)."""
+        if file is None and "/" in name:
+            name, file = name.split("/", 1)
         directory = self.reports / name
         directory.mkdir(exist_ok=True)
-        (directory / f"{file}.xml").write_text(report(cases))
+        (directory / f"{file or 'junit'}.xml").write_text(report(cases))
 
     def run_check(self, *arguments, summary=None):
         environment = os.environ.copy()
@@ -270,12 +275,12 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
         # No entry allows two shard sources: a heavy test leaked into the
         # fast shards is a partition bug, not the runtime package overlap.
         name = f"hermes_package::{self.MODULE_CASES['hermes_package']}"
-        self.artifact("nextest-junit-fast", [(self.BINARY, name, 1.0)])
+        self.artifact("nextest-junit-fast/cli", [(self.BINARY, name, 1.0)])
         self.artifact("nextest-junit-heavy-1", [(self.BINARY, name, 2.0)])
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(
-            "1 test(s) of pohunek-cli::all ran on linux in nextest-junit-fast and nextest-junit-heavy-1",
+            "1 test(s) of pohunek-cli::all ran on linux in nextest-junit-fast/cli and nextest-junit-heavy-1",
             result.stderr,
         )
 

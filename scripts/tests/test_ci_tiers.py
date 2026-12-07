@@ -2079,6 +2079,9 @@ class SameOsDuplicateTests(unittest.TestCase):
         for name, job in self.jobs.items():
             for artifact in re.findall(r"(?m)^          name: (.*junit.*)$", job):
                 uploads.setdefault(name, []).append(artifact)
+        # The fast job runs the shards its `FAST_SHARDS` env plans.
+        shards = json.loads(
+            re.search(r"\|\| '(\[[^']+\])'", self.jobs["fast-tests"]).group(1))
         # The fast-tests job names one artifact for its shards and the
         # integration matrix one per heavy part; a full run starts all.
         part_list = re.search(r"(?m)^        part: \[(.+)\]$", self.jobs["integration"]).group(1)
@@ -2092,6 +2095,20 @@ class SameOsDuplicateTests(unittest.TestCase):
                     artifacts.add(artifact)
         config = json.loads((ROOT / "scripts" / "test-duplicates.json").read_text())
         self.assertEqual(set(config["artifacts"]), artifacts)
+        # A source that names a report inside a multi-report artifact (the fast
+        # job uploads one report per shard) is `<artifact>/<report stem>`: the
+        # stem must be a shard the fast job writes, or the allowed entry would
+        # never match the run's report.
+        fast = self.jobs["fast-tests"]
+        self.assertIn('cp target/nextest/ci/junit.xml "$RUNNER_TEMP/junit/$shard.xml"', fast)
+        for entry in config["allowed"]:
+            for source in entry["sources"]:
+                if "/" not in source:
+                    continue
+                artifact, stem = source.split("/", 1)
+                with self.subTest(source=source):
+                    self.assertIn(artifact, config["artifacts"])
+                    self.assertIn(stem, shards)
         # The duplicate check runs in the verdict job: its needs cover every
         # producer whose reports it reads.
         check = self.jobs[TEST_VERDICT]
