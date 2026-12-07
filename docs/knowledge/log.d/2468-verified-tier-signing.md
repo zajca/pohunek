@@ -20,7 +20,7 @@
   half alone still publishes nothing, because the workflow runs `xtask` at its
   `CORE_TAG` of `v0.45.0`, a release that knows one tier and whose `index
   build` has no scope check: `build-verified` succeeds and `sign-verified`
-  really signs the verified record with the verified key, but `attach-verified`
+  really signs the verified documents with the verified key, but `attach-verified`
   then re-verifies the document through `verify_index` -> `check_key_record`
   (`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
   record whose scope is not `official`. A signature is produced and never

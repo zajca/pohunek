@@ -213,7 +213,7 @@ the index repository and `index-sign-verified` holds no
 half. Finishing both halves does not yet make the tier publish: `sign.yml`
 runs `xtask` at its `CORE_TAG`, still `v0.45.0`, a release that knows one tier
 and whose `index build` has no scope check at all, so `build-verified` succeeds
-and `sign-verified` really signs `keys/verified.record.json` with the verified
+and `sign-verified` really signs the verified documents with the verified
 key. The refusal comes one job later: `attach-verified` re-verifies the
 document through `verify_index` -> `check_key_record`
 (`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key

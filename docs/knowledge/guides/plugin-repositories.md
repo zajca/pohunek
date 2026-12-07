@@ -425,7 +425,7 @@ every checkbox links one doc line:
   `verified-index-v1.json` and `verified-index-v2.json` beside the official
   pair, and the tier is inert while `keys/verified.record.json` is not admitted
   or the environment holds no `INDEX_SIGNING_KEY_VERIFIED`. Completing that
-  owner half does not make it sign, though: the workflow runs `xtask` at its
+  owner half does not make it publish, though: the workflow runs `xtask` at its
   `CORE_TAG` of `v0.45.0`, which knows a single tier. At that tag `index build`
   has no scope check at all, so `build-verified` succeeds and `sign-verified`
   really signs the verified document with the verified key; the refusal comes one
@@ -438,7 +438,7 @@ every checkbox links one doc line:
   carries the tier-aware `index build`, and passes `--scope verified` to that
   tier's `index build`, `index attach` and `index verify`; on this core all
   three default to `official` and refuse the mismatch
-  (`crates/xtask/src/plugin_index/build.rs:223`). When it does sign, the tier
+  (`crates/xtask/src/plugin_index/build.rs:223`). When it does publish, the tier
   signs the same `official/` entries, so it is a second signature rather than
   a second package list. The `verified/<package_id>/<version>.toml` tree, its
   admission and the host-side resolution of the verified documents stay in
