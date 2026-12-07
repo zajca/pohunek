@@ -36,7 +36,7 @@ use base64::Engine as _;
 use pohunek_worker_protocol::WorkerInstanceId;
 use protocol::{AgentActivity, BlockedKind, SubagentLifecycle};
 
-use super::AttachStatusSnapshot;
+use super::status::AttachStatusSnapshot;
 
 /// `ESC ] 7501 ;`, the opener of a program-status report.
 const REPORT_OPEN: &[u8] = b"\x1b]7501;";
