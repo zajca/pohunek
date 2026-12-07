@@ -562,7 +562,10 @@ repository, not in the plugin's, and that is a deliberate trade-off:
    path is the answer, not a release flag.
 7. **Rehearsal.** The same path on the nightly tier. A `main`-tier or
    pull-request rehearsal skips the protocol, because those runs build no kit
-   bundle.
+   bundle, and because GitHub serves the dispatch endpoint only for a workflow
+   that exists on the default branch: the file this PR adds can be dispatched
+   from the first nightly after it merges, not from a pull-request rehearsal of
+   the branch that introduces it.
 
 **Trust: what the two attestations state.** The evidence core collects is
 produced by *core's* CI (`zajca/pohunek/.github/workflows/plugin-proof.yml`). It
