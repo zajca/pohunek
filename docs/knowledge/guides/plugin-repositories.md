@@ -426,11 +426,14 @@ every checkbox links one doc line:
   pair, and the tier is inert while `keys/verified.record.json` is not admitted
   or the environment holds no `INDEX_SIGNING_KEY_VERIFIED`. Completing that
   owner half does not make it sign, though: the workflow runs `xtask` at its
-  `CORE_TAG` of `v0.45.0`, whose `index build` has no `--scope` and refuses a
-  key record whose scope is not `official` (at that tag,
-  `crates/xtask/src/plugin_index.rs:201` and
-  `crates/package/src/plugin_index.rs:796`), so `build-verified` fails on the
-  verified record instead of signing it. The chain starts working once the
+  `CORE_TAG` of `v0.45.0`, which knows a single tier. At that tag `index build`
+  has no scope check at all, so `build-verified` succeeds and `sign-verified`
+  really signs the verified document with the verified key; the refusal comes one
+  job later, when `attach-verified` re-verifies the document through
+  `verify_index` -> `check_key_record`
+  (`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
+  record whose scope is not `official`. A signature is therefore produced and
+  then never published. The chain starts working once the
   index repository bumps `CORE_TAG` past `v0.45.0` to a core release that
   carries the tier-aware `index build`, and passes `--scope verified` to that
   tier's `index build`, `index attach` and `index verify`; on this core all

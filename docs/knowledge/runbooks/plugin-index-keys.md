@@ -210,11 +210,15 @@ the index repository and `index-sign-verified` holds no
 `INDEX_SIGNING_KEY_VERIFIED`. While either half is missing the verified jobs of
 `sign.yml` are inert, `build-verified` printing `publish=false` and
 `sign-verified` exiting 0 with one notice, so no run fails over the missing
-half. Finishing both halves does not yet make the tier sign: `sign.yml` runs
-`xtask` at its `CORE_TAG`, still `v0.45.0`, and that release's `index build`
-has no `--scope` and refuses a key record whose scope is not `official`
-(`crates/xtask/src/plugin_index.rs:201` at that tag), so `build-verified` would
-fail on `keys/verified.record.json` instead of signing. The tier signs only
+half. Finishing both halves does not yet make the tier publish: `sign.yml`
+runs `xtask` at its `CORE_TAG`, still `v0.45.0`, a release that knows one tier
+and whose `index build` has no scope check at all, so `build-verified` succeeds
+and `sign-verified` really signs `keys/verified.record.json` with the verified
+key. The refusal comes one job later: `attach-verified` re-verifies the
+document through `verify_index` -> `check_key_record`
+(`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
+record whose scope is not `official`, so the signature is produced and never
+published. The tier publishes only
 after the index repository bumps `CORE_TAG` past `v0.45.0` to a core release
 that carries the tier-aware `index build`, and passes `--scope verified` to
 that tier's `index build`, `index attach` and `index verify`; on this core all

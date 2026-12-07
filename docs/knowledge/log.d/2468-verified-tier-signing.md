@@ -15,13 +15,16 @@
   and stops when `keys/verified.record.json` is not admitted, and
   `sign-verified` writes one notice and exits 0 when the environment holds no
   secret, so no run fails over the missing owner half (#2465 D1-D5).
-- It has never signed and publishes nothing: no `keys/verified.record.json` is
+- It has never published anything: no `keys/verified.record.json` is
   committed and `index-sign-verified` holds no secret. Completing the owner
-  half alone still signs nothing, because the workflow runs `xtask` at its
-  `CORE_TAG` of `v0.45.0`, whose `index build` has no `--scope` and refuses a
-  key record whose scope is not `official`
-  (`crates/xtask/src/plugin_index.rs:201` at that tag): `build-verified` fails
-  on the verified record instead of signing it. The chain starts working when
+  half alone still publishes nothing, because the workflow runs `xtask` at its
+  `CORE_TAG` of `v0.45.0`, a release that knows one tier and whose `index
+  build` has no scope check: `build-verified` succeeds and `sign-verified`
+  really signs the verified record with the verified key, but `attach-verified`
+  then re-verifies the document through `verify_index` -> `check_key_record`
+  (`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
+  record whose scope is not `official`. A signature is produced and never
+  published. The chain starts working when
   the index repository bumps `CORE_TAG` past `v0.45.0` to a core release that
   carries the tier-aware `index build`, and passes `--scope verified` to that
   tier's `index build`, `index attach` and `index verify`; on this core all
