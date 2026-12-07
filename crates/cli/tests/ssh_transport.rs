@@ -74,8 +74,19 @@ const DETACH_BYTE: u8 = 0x1d;
 /// Line the shell session prints while the first attach is open.
 const ATTACH_MARKER: &str = "ssh-attach-marker";
 
+/// The command that makes the shell print [`ATTACH_MARKER`].
+///
+/// The marker is split by quoting so the terminal's echo of the typed command
+/// does not contain it: waiting for the marker then proves the session's own
+/// output reached the client, not merely that the keystrokes arrived.
+const PRINT_ATTACH_MARKER: &str = "echo ssh-attach-\"marker\"\n";
+
 /// Line the shell session prints after the dropped link was replaced.
 const RECONNECT_MARKER: &str = "ssh-reconnect-marker";
+
+/// The command that makes the shell print [`RECONNECT_MARKER`], split by
+/// quoting for the same reason as [`PRINT_ATTACH_MARKER`].
+const PRINT_RECONNECT_MARKER: &str = "echo ssh-reconnect-\"marker\"\n";
 
 /// Record separator the fake ssh writes between recorded arguments.
 const ARGUMENT_SEPARATOR: char = '\u{1f}';
@@ -398,6 +409,11 @@ where
     });
 }
 
+/// Everything `sink` has collected so far, as text.
+fn collected(sink: &Mutex<Vec<u8>>) -> String {
+    String::from_utf8_lossy(&sink.lock().expect("attach output sink")).into_owned()
+}
+
 /// One running attach client on a terminal of this test, and everything it
 /// printed.
 struct Attached {
@@ -414,13 +430,36 @@ impl Attached {
     }
 
     fn output(&self) -> String {
-        String::from_utf8_lossy(&self.output.lock().expect("attach output sink")).into_owned()
+        collected(&self.output)
     }
 
     /// Waits until the attach client printed `needle`. A terminal exposes its
     /// output only by polling, so the condition names what was awaited.
-    fn wait_for(&self, needle: &str, what: &str) {
-        poll_until(what, || self.output().contains(needle).then_some(()));
+    fn wait_for(&mut self, fixture: &Fixture, needle: &str, what: &str) {
+        let output = Arc::clone(&self.output);
+        self.wait_until(fixture, what, || collected(&output).contains(needle));
+    }
+
+    /// Polls `ready` until it holds, and fails the moment the attach client
+    /// exits instead: a client that refused, errored or dropped its stream
+    /// names itself with its status, its terminal and the box daemon's log,
+    /// and never idles here to the hang guard with the cause in a process
+    /// nobody reads.
+    fn wait_until(&mut self, fixture: &Fixture, what: &str, mut ready: impl FnMut() -> bool) {
+        poll_until(what, || {
+            if ready() {
+                return Some(());
+            }
+            if let Some(status) = self.child.try_wait().expect("poll the attach client") {
+                panic!(
+                    "{what}: the attach client exited with {status} before it did; \
+                     its terminal said:\n{}\nbox daemon log:\n{}",
+                    self.output(),
+                    fixture.daemon_log()
+                );
+            }
+            None
+        });
     }
 
     /// Sends the detach shortcut and returns the exit status, bounded by the hang
@@ -672,8 +711,12 @@ fn an_ssh_attach_detaches_with_ctrl_bracket_and_reattaches() {
     let id = fixture.create_session("ssh-attach");
 
     let mut attach = fixture.attach(&id, false);
-    attach.send(format!("echo {ATTACH_MARKER}\n").as_bytes());
-    attach.wait_for(ATTACH_MARKER, "the shell output to reach the attach client");
+    attach.send(PRINT_ATTACH_MARKER.as_bytes());
+    attach.wait_for(
+        &fixture,
+        ATTACH_MARKER,
+        "the shell output to reach the attach client",
+    );
     let status = attach.detach();
     assert!(
         status.success(),
@@ -687,8 +730,9 @@ fn an_ssh_attach_detaches_with_ctrl_bracket_and_reattaches() {
         .any(|session| session["id"].as_str() == Some(id.as_str()));
     assert!(running, "the session runs after the detach: {listed}");
 
-    let again = fixture.attach(&id, false);
+    let mut again = fixture.attach(&id, false);
     again.wait_for(
+        &fixture,
         ATTACH_MARKER,
         "the reattached client to repaint the session",
     );
@@ -707,8 +751,12 @@ fn a_dropped_ssh_link_mid_attach_leaves_the_session_running() {
     let id = fixture.create_session("ssh-drop");
 
     let mut attach = fixture.attach(&id, false);
-    attach.send(format!("echo {ATTACH_MARKER}\n").as_bytes());
-    attach.wait_for(ATTACH_MARKER, "the shell output to reach the attach client");
+    attach.send(PRINT_ATTACH_MARKER.as_bytes());
+    attach.wait_for(
+        &fixture,
+        ATTACH_MARKER,
+        "the shell output to reach the attach client",
+    );
 
     // Every ssh the attach holds dies with the link: the control channel and the
     // attach stream both go away without the daemon closing anything.
@@ -725,9 +773,11 @@ fn a_dropped_ssh_link_mid_attach_leaves_the_session_running() {
     // The attach client reconnects on its own: it notices the lost stream and
     // opens a fresh ssh connection without the operator doing anything. A resumed
     // reconnect writes no retry line, so the new ssh process is the signal.
-    poll_until("the attach client to reconnect over a fresh ssh", || {
-        (fixture.ssh_pids().len() > dropped_count).then_some(())
-    });
+    attach.wait_until(
+        &fixture,
+        "the attach client to reconnect over a fresh ssh",
+        || fixture.ssh_pids().len() > dropped_count,
+    );
     // The dropped client is replaced rather than detached: its relayed keystrokes
     // would race the reconnect it is still running.
     drop(attach);
@@ -759,11 +809,13 @@ fn a_dropped_ssh_link_mid_attach_leaves_the_session_running() {
     // purposeful reattach.
     let mut again = fixture.attach(&id, true);
     again.wait_for(
+        &fixture,
         ATTACH_MARKER,
         "the reattached client to repaint the session",
     );
-    again.send(format!("echo {RECONNECT_MARKER}\n").as_bytes());
+    again.send(PRINT_RECONNECT_MARKER.as_bytes());
     again.wait_for(
+        &fixture,
         RECONNECT_MARKER,
         "the reattached client to forward input after the drop",
     );
