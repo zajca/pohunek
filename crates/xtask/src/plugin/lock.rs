@@ -16,10 +16,19 @@
 //! release-asset URL of that repository at that tag, so the lock can never
 //! record a repository or tag the signed index does not point at.
 //!
+//! Both commands read `packaging/official-plugins.exclusions.json`, the
+//! reviewed file that names the packages a release leaves out or pins. An
+//! unknown package id, a malformed entry or a file that is missing is refused
+//! by name; the applied exceptions are recorded in the lock, so an empty lock
+//! is distinguishable from a truncated one. A pin keeps the exact entry the
+//! previous lock records, even after the index withdraws that version.
+//!
 //! `lock-check` compares the committed lock with the live index: a locked
 //! archive the index no longer authorizes (its version dropped, or another
 //! digest admitted under it) fails, and a lock the index outgrew only warns,
 //! so a nightly run reports the drift and a release refuses a revoked digest.
+//! A deliberate pin is not a revoked archive: the check keeps it out of the
+//! failure and out of the drift warning, while every other entry still fails.
 //! Neither command reads a key file or a credential.
 
 // Rust guideline compliant 2026-11-16
@@ -86,6 +95,18 @@ const COMMITTED_CHANNEL: &str = "packaging/plugin-index-channel.json";
 /// Checkout-relative official plugin snapshot the release bundles from.
 pub(crate) const COMMITTED_LOCK: &str = "packaging/official-plugins.lock.json";
 
+/// Checkout-relative, reviewed exclusions and pins the snapshot must honour.
+const COMMITTED_EXCLUSIONS: &str = "packaging/official-plugins.exclusions.json";
+
+/// Schema version of the exclusion document.
+const EXCLUSIONS_SCHEMA_VERSION: u64 = 1;
+
+/// Largest accepted exclusion document: one short entry per exception.
+const MAX_EXCLUSIONS_BYTES: u64 = 64 * 1024;
+
+/// Largest accepted reason: enough for a review sentence, still bounded.
+const MAX_REASON_BYTES: usize = 1024;
+
 /// One locked official runtime package.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -110,11 +131,45 @@ pub(crate) struct LockEntry {
     pub(crate) index_sequence: u64,
 }
 
+/// What a release does with one official package.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExclusionAction {
+    /// Leave the package out of the snapshot entirely.
+    Exclude,
+    /// Hold the package at one exact version, taken from the index or the
+    /// previous lock.
+    Pin,
+}
+
+/// One reviewed exception: a package a release must leave out or pin.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Exclusion {
+    pub(crate) action: ExclusionAction,
+    pub(crate) package_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) version: Option<String>,
+    pub(crate) reason: String,
+}
+
+/// The exclusion document.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ExclusionFile {
+    schema_version: u64,
+    entries: Vec<Exclusion>,
+}
+
 /// The lock document.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LockFile {
     pub(crate) schema_version: u64,
+    /// The reviewed exceptions applied to `entries`, kept here so an empty
+    /// lock cannot be mistaken for a truncated one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) exclusions: Vec<Exclusion>,
     pub(crate) entries: Vec<LockEntry>,
 }
 
@@ -421,10 +476,174 @@ fn newest_entries(entries: &[IndexEntry]) -> Result<BTreeMap<String, &IndexEntry
     Ok(newest)
 }
 
+/// Refuses an exclusion document the release cannot use.
+fn validate_exclusions(entries: &[Exclusion], source: &str) -> Result<(), XtaskError> {
+    let mut previous: Option<&str> = None;
+    for entry in entries {
+        if let Some(before) = previous {
+            if before > entry.package_id.as_str() {
+                return Err(XtaskError::Usage(format!(
+                    "`{source}` is not sorted by package id"
+                )));
+            }
+            if before == entry.package_id.as_str() {
+                return Err(XtaskError::Usage(format!(
+                    "`{source}` lists `{}` twice",
+                    entry.package_id
+                )));
+            }
+        }
+        previous = Some(entry.package_id.as_str());
+        if entry.package_id.is_empty() {
+            return Err(XtaskError::Usage(format!(
+                "`{source}` names an exclusion without a package id"
+            )));
+        }
+        if entry.reason.trim().is_empty() {
+            return Err(XtaskError::Usage(format!(
+                "`{source}` excludes `{}` without a reason",
+                entry.package_id
+            )));
+        }
+        if entry.reason.len() > MAX_REASON_BYTES {
+            return Err(XtaskError::Usage(format!(
+                "`{source}` gives `{}` a reason over {MAX_REASON_BYTES} bytes",
+                entry.package_id
+            )));
+        }
+        match entry.action {
+            ExclusionAction::Exclude => {
+                if entry.version.is_some() {
+                    return Err(XtaskError::Usage(format!(
+                        "`{source}` excludes `{}` but names a version; use `pin` to hold a version",
+                        entry.package_id
+                    )));
+                }
+            }
+            ExclusionAction::Pin => match entry.version.as_deref() {
+                None => {
+                    return Err(XtaskError::Usage(format!(
+                        "`{source}` pins `{}` without a version",
+                        entry.package_id
+                    )));
+                }
+                Some(version) => {
+                    Version::parse(version).map_err(|error| {
+                        XtaskError::Usage(format!(
+                            "`{source}` pins `{}` at `{version}`: {error}",
+                            entry.package_id
+                        ))
+                    })?;
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Reads and validates the committed exclusion file.
+fn load_exclusions(path: &Path) -> Result<Vec<Exclusion>, XtaskError> {
+    if !path.exists() {
+        return Err(XtaskError::Usage(format!(
+            "the official plugin exclusion file `{}` is missing; commit it with an empty `entries` list to exclude nothing",
+            path.display()
+        )));
+    }
+    let bytes = read_input(path, MAX_EXCLUSIONS_BYTES)?;
+    let file: ExclusionFile = serde_json::from_slice(&bytes).map_err(|_cause| {
+        XtaskError::Usage(format!(
+            "`{}` is not a schema {EXCLUSIONS_SCHEMA_VERSION} official plugin exclusion file",
+            path.display()
+        ))
+    })?;
+    if file.schema_version != EXCLUSIONS_SCHEMA_VERSION {
+        return Err(XtaskError::Usage(format!(
+            "`{}` is schema {}, not {EXCLUSIONS_SCHEMA_VERSION}",
+            path.display(),
+            file.schema_version
+        )));
+    }
+    let source = path.display().to_string();
+    validate_exclusions(&file.entries, &source)?;
+    Ok(file.entries)
+}
+
+/// Refuses an exclusion that names no runtime package the release can see.
+fn validate_exclusion_ids(
+    exclusions: &[Exclusion],
+    known: &BTreeSet<String>,
+) -> Result<(), XtaskError> {
+    for exclusion in exclusions {
+        if !known.contains(&exclusion.package_id) {
+            return Err(XtaskError::Admission(format!(
+                "the official plugin exclusion names `{}`, which is not a runtime package in the official index or the committed lock",
+                exclusion.package_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The entry a pin writes: the previous lock's exact entry, or the index entry
+/// of that version when no previous lock carries it.
+fn pinned_entry(
+    package_id: &str,
+    version: &str,
+    previous: Option<&LockFile>,
+    snapshot: &IndexSnapshot,
+    tree: &str,
+    local_files: bool,
+) -> Result<LockEntry, XtaskError> {
+    if let Some(entry) = previous.and_then(|lock| {
+        lock.entries
+            .iter()
+            .find(|entry| entry.package_id.as_str() == package_id && entry.version == version)
+            .cloned()
+    }) {
+        return Ok(entry);
+    }
+    let index_entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| {
+            entry.kind() == IndexEntryKind::Runtime
+                && entry.package_id.as_str() == package_id
+                && entry.version.as_str() == version
+        })
+        .ok_or_else(|| {
+            XtaskError::Admission(format!(
+                "the official plugin exclusion pins `{package_id}` `{version}`, which neither the official index nor the committed lock lists"
+            ))
+        })?;
+    let source = tree_entry(tree, snapshot.sequence, index_entry, local_files)?;
+    lock_entry(index_entry, &source, snapshot.sequence)
+}
+
+/// The pinned and excluded package ids of an exclusion list.
+fn exclusion_sets(exclusions: &[Exclusion]) -> (BTreeMap<&str, &str>, BTreeSet<&str>) {
+    let pinned = exclusions
+        .iter()
+        .filter_map(|exclusion| match exclusion.action {
+            ExclusionAction::Pin => exclusion
+                .version
+                .as_deref()
+                .map(|version| (exclusion.package_id.as_str(), version)),
+            ExclusionAction::Exclude => None,
+        })
+        .collect();
+    let excluded = exclusions
+        .iter()
+        .filter(|exclusion| exclusion.action == ExclusionAction::Exclude)
+        .map(|exclusion| exclusion.package_id.as_str())
+        .collect();
+    (pinned, excluded)
+}
+
 /// Runs `plugin sync-lock`: verify the published index, read the source of
 /// every runtime entry from the index release's entries tree, and rewrite the
 /// lock file.
 pub(crate) fn sync(args: &SyncLockArgs, root: &Path, now: u64) -> Result<Synced, XtaskError> {
+    let exclusions = load_exclusions(&root.join(COMMITTED_EXCLUSIONS))?;
     let (anchor, channel) = trust_paths(root, args.anchor.as_deref(), args.channel.as_deref());
     let trust = load_trust(&anchor, &channel)?;
     let index_source = args
@@ -438,20 +657,64 @@ pub(crate) fn sync(args: &SyncLockArgs, root: &Path, now: u64) -> Result<Synced,
         .clone()
         .unwrap_or_else(|| INDEX_REPOSITORY.to_owned());
     let newest = newest_entries(&snapshot.entries)?;
-    let mut entries = Vec::with_capacity(newest.len());
-    for entry in newest.values() {
-        let source = tree_entry(&tree, snapshot.sequence, entry, local_files)?;
-        entries.push(lock_entry(entry, &source, snapshot.sequence)?);
-    }
-    let lock = LockFile {
-        schema_version: LOCK_SCHEMA_VERSION,
-        entries,
-    };
-    let bytes = document_bytes(&lock)?;
     let output = args
         .output
         .as_deref()
         .map_or_else(|| root.join(COMMITTED_LOCK), Path::to_path_buf);
+    // A pin holds the exact entry the previous lock records, even after the
+    // index withdraws that version. Read the lock this run rewrites; when it
+    // does not exist yet, fall back to the committed one.
+    let previous = if output.exists() {
+        Some(read_lock(&output)?)
+    } else {
+        let committed = root.join(COMMITTED_LOCK);
+        if committed.exists() {
+            Some(read_lock(&committed)?)
+        } else {
+            None
+        }
+    };
+    let mut known: BTreeSet<String> = newest.keys().cloned().collect();
+    if let Some(previous) = &previous {
+        known.extend(
+            previous
+                .entries
+                .iter()
+                .map(|entry| entry.package_id.clone()),
+        );
+    }
+    validate_exclusion_ids(&exclusions, &known)?;
+    let (pins, excluded) = exclusion_sets(&exclusions);
+
+    let mut entries: BTreeMap<String, LockEntry> = BTreeMap::new();
+    for (package_id, entry) in &newest {
+        if excluded.contains(package_id.as_str()) || pins.contains_key(package_id.as_str()) {
+            continue;
+        }
+        let source = tree_entry(&tree, snapshot.sequence, entry, local_files)?;
+        entries.insert(
+            package_id.clone(),
+            lock_entry(entry, &source, snapshot.sequence)?,
+        );
+    }
+    for (package_id, version) in &pins {
+        let entry = pinned_entry(
+            package_id,
+            version,
+            previous.as_ref(),
+            &snapshot,
+            &tree,
+            local_files,
+        )?;
+        entries.insert((*package_id).to_owned(), entry);
+    }
+    let lock = LockFile {
+        schema_version: LOCK_SCHEMA_VERSION,
+        exclusions,
+        entries: entries.into_values().collect(),
+    };
+    validate_lock(&lock)?;
+    let bytes = document_bytes(&lock)?;
     let changed = write_lock(&output, &bytes)?;
     Ok(Synced {
         entries: lock.entries.len(),
@@ -566,6 +829,46 @@ fn validate_lock(lock: &LockFile) -> Result<(), XtaskError> {
             )));
         }
     }
+
+    validate_exclusions(&lock.exclusions, "the official plugin lock")?;
+    let by_id: BTreeMap<&str, &LockEntry> = lock
+        .entries
+        .iter()
+        .map(|entry| (entry.package_id.as_str(), entry))
+        .collect();
+    for exclusion in &lock.exclusions {
+        match exclusion.action {
+            ExclusionAction::Exclude => {
+                if by_id.contains_key(exclusion.package_id.as_str()) {
+                    return Err(XtaskError::Usage(format!(
+                        "the official plugin lock lists `{}`, which the same document excludes",
+                        exclusion.package_id
+                    )));
+                }
+            }
+            ExclusionAction::Pin => {
+                let version = exclusion
+                    .version
+                    .as_deref()
+                    .expect("a validated pin names a version");
+                match by_id.get(exclusion.package_id.as_str()) {
+                    Some(entry) if entry.version == version => {}
+                    Some(entry) => {
+                        return Err(XtaskError::Usage(format!(
+                            "the official plugin lock pins `{}` at `{version}` but lists `{}`",
+                            exclusion.package_id, entry.version
+                        )));
+                    }
+                    None => {
+                        return Err(XtaskError::Usage(format!(
+                            "the official plugin lock pins `{}` at `{version}` but does not list it",
+                            exclusion.package_id
+                        )));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -576,7 +879,15 @@ pub(crate) fn check(args: &LockCheckArgs, root: &Path, now: u64) -> Result<Check
         .lock
         .as_deref()
         .map_or_else(|| root.join(COMMITTED_LOCK), Path::to_path_buf);
+    let exclusions_path = root.join(COMMITTED_EXCLUSIONS);
+    let exclusions = load_exclusions(&exclusions_path)?;
     let lock = read_lock(&lock_path)?;
+    if lock.exclusions != exclusions {
+        return Err(XtaskError::Usage(format!(
+            "the official plugin lock does not record the exclusions of `{}`; run 'cargo xtask plugin sync-lock' and commit the result",
+            exclusions_path.display()
+        )));
+    }
     let (anchor, channel) = trust_paths(root, args.anchor.as_deref(), args.channel.as_deref());
     let trust = load_trust(&anchor, &channel)?;
     let index_source = args
@@ -596,34 +907,48 @@ pub(crate) fn check(args: &LockCheckArgs, root: &Path, now: u64) -> Result<Check
         );
     }
     let newest = newest_entries(&snapshot.entries)?;
+    let (pinned, excluded) = exclusion_sets(&exclusions);
 
     let mut revoked = Vec::new();
     let mut behind = Vec::new();
     for entry in &lock.entries {
-        match authorized.get(&(entry.package_id.as_str(), entry.version.as_str())) {
-            None => revoked.push(format!(
-                "`{}` `{}` is no longer listed by the official index",
-                entry.package_id, entry.version
-            )),
-            Some(digest) if digest.as_str() != entry.sha256 => revoked.push(format!(
-                "`{}` `{}` is listed with digest `{}`, not the locked `{}`",
-                entry.package_id,
-                entry.version,
-                digest.as_str(),
-                entry.sha256
-            )),
-            Some(_digest) => {}
+        let deliberate_pin = pinned
+            .get(entry.package_id.as_str())
+            .is_some_and(|version| *version == entry.version.as_str());
+        // A deliberate pin is the release's decision, reviewed in the
+        // exclusion file: the index no longer authorizing that exact version
+        // is the reason the pin exists, not a reason to fail the release.
+        if !deliberate_pin {
+            match authorized.get(&(entry.package_id.as_str(), entry.version.as_str())) {
+                None => revoked.push(format!(
+                    "`{}` `{}` is no longer listed by the official index",
+                    entry.package_id, entry.version
+                )),
+                Some(digest) if digest.as_str() != entry.sha256 => revoked.push(format!(
+                    "`{}` `{}` is listed with digest `{}`, not the locked `{}`",
+                    entry.package_id,
+                    entry.version,
+                    digest.as_str(),
+                    entry.sha256
+                )),
+                Some(_digest) => {}
+            }
         }
-        if let Some(admitted) = newest.get(entry.package_id.as_str()) {
-            if admitted.version.as_str() != entry.version {
-                behind.push(format!(
-                    "the official index admits `{}` `{}`, above the locked `{}`",
-                    entry.package_id, admitted.version, entry.version
-                ));
+        if !deliberate_pin {
+            if let Some(admitted) = newest.get(entry.package_id.as_str()) {
+                if admitted.version.as_str() != entry.version {
+                    behind.push(format!(
+                        "the official index admits `{}` `{}`, above the locked `{}`",
+                        entry.package_id, admitted.version, entry.version
+                    ));
+                }
             }
         }
     }
     for package_id in newest.keys() {
+        if excluded.contains(package_id.as_str()) {
+            continue;
+        }
         if !lock
             .entries
             .iter()

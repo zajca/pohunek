@@ -166,11 +166,28 @@ impl Fixture {
         let marker = env.cwd().join("crates/xtask/Cargo.toml");
         std::fs::create_dir_all(marker.parent().expect("parent")).expect("mkdir");
         std::fs::write(marker, "").expect("marker");
-        Self { env }
+        let fixture = Self { env };
+        fixture.write_exclusions(&[]);
+        fixture
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.env.root().join(name)
+    }
+
+    /// Writes the reviewed exclusion file the checkout carries.
+    fn write_exclusions(&self, entries: &[Value]) {
+        let path = self
+            .env
+            .cwd()
+            .join("packaging/official-plugins.exclusions.json");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let document = json!({ "schema_version": 1, "entries": entries });
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&document).expect("exclusions json"),
+        )
+        .expect("write exclusions");
     }
 
     /// Writes an entries tree holding `entries` and returns its root.
@@ -470,6 +487,178 @@ fn lock_check_refuses_a_lock_document_of_another_schema() {
         stderr.contains("the official plugin lock is schema 2, not 1"),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_dropped_package_stays_out_across_a_sync_lock_run() {
+    let fixture = Fixture::new();
+    let tree = fixture.tree("tree", &[&MUSE, &AURORA]);
+    let trust = fixture.trust("trust", &tree);
+    let sequence = sequence_of(&trust.index);
+    let lock = fixture.path("official-plugins.lock.json");
+    fixture.sync(&trust, &tree, &lock);
+
+    let exclusion = json!({
+        "action": "exclude",
+        "package_id": "pohunek.runtime.aurora",
+        "reason": "owner-approved drop while the plugin catches up with the core fix",
+    });
+    fixture.write_exclusions(std::slice::from_ref(&exclusion));
+    let stdout = fixture.sync(&trust, &tree, &lock);
+    assert_eq!(
+        stdout,
+        format!("plugin sync-lock ok: 1 entries from index sequence {sequence}, rewritten\n")
+    );
+
+    let document: Value =
+        serde_json::from_slice(&std::fs::read(&lock).expect("read the lock")).expect("lock json");
+    assert_eq!(
+        document,
+        json!({
+            "schema_version": 1,
+            "exclusions": [exclusion],
+            "entries": [MUSE.expected(sequence)],
+        })
+    );
+}
+
+#[test]
+fn a_pinned_version_stays_pinned_across_a_sync_lock_run() {
+    let fixture = Fixture::new();
+    let old_tree = fixture.tree("old", &[&MUSE_OLD, &AURORA]);
+    let old_trust = fixture.trust("old-trust", &old_tree);
+    let old_sequence = sequence_of(&old_trust.index);
+    let lock = fixture.path("official-plugins.lock.json");
+    fixture.sync(&old_trust, &old_tree, &lock);
+
+    let newer_tree = fixture.tree("newer", &[&MUSE_OLD, &MUSE, &AURORA]);
+    let newer_trust = fixture.trust("newer-trust", &newer_tree);
+    let newer_sequence = sequence_of(&newer_trust.index);
+    let exclusion = json!({
+        "action": "pin",
+        "package_id": "pohunek.runtime.muse",
+        "version": "0.1.0",
+        "reason": "0.2.0 cannot pass the proof; hold the previous version until it is withdrawn",
+    });
+    fixture.write_exclusions(std::slice::from_ref(&exclusion));
+    fixture.sync(&newer_trust, &newer_tree, &lock);
+
+    let document: Value =
+        serde_json::from_slice(&std::fs::read(&lock).expect("read the lock")).expect("lock json");
+    assert_eq!(
+        document,
+        json!({
+            "schema_version": 1,
+            "exclusions": [exclusion],
+            "entries": [AURORA.expected(newer_sequence), MUSE_OLD.expected(old_sequence)],
+        })
+    );
+
+    // The index withdraws the pinned version: the pin is deliberate, so the
+    // release still passes for it while the other entries keep their check.
+    let withdrawn = fixture.tree("withdrawn", &[&MUSE, &AURORA]);
+    let withdrawn_trust = fixture.trust("withdrawn-trust", &withdrawn);
+    let result = fixture.check(&withdrawn_trust, &lock);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+
+    let missing = fixture.tree("missing", &[&MUSE]);
+    let missing_trust = fixture.trust("missing-trust", &missing);
+    let result = fixture.check(&missing_trust, &lock);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("`pohunek.runtime.aurora` `0.1.0` is no longer listed"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("`pohunek.runtime.muse` `0.1.0` is no longer listed"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_unknown_package_id_is_refused_by_name() {
+    let fixture = Fixture::new();
+    let tree = fixture.tree("tree", &[&MUSE]);
+    let trust = fixture.trust("trust", &tree);
+    let lock = fixture.path("official-plugins.lock.json");
+    fixture.write_exclusions(&[json!({
+        "action": "exclude",
+        "package_id": "pohunek.runtime.unknown",
+        "reason": "a typo must be refused before it silently excludes nothing",
+    })]);
+
+    fixture.assert_refused(
+        &[
+            "plugin",
+            "sync-lock",
+            "--index",
+            s(&trust.index),
+            "--tree",
+            s(&tree),
+            "--anchor",
+            s(&trust.anchor),
+            "--channel",
+            s(&trust.channel),
+            "--output",
+            s(&lock),
+        ],
+        1,
+        &lock,
+        "the official plugin exclusion names `pohunek.runtime.unknown`, which is not a runtime package in the official index or the committed lock",
+    );
+}
+
+#[test]
+fn an_empty_lock_records_a_reviewed_all_package_exclusion() {
+    let fixture = Fixture::new();
+    let tree = fixture.tree("tree", &[&MUSE, &AURORA]);
+    let trust = fixture.trust("trust", &tree);
+    let lock = fixture.path("official-plugins.lock.json");
+    let exclusions = [
+        json!({
+            "action": "exclude",
+            "package_id": "pohunek.runtime.aurora",
+            "reason": "all official plugins are held back for this core-only hotfix",
+        }),
+        json!({
+            "action": "exclude",
+            "package_id": "pohunek.runtime.muse",
+            "reason": "all official plugins are held back for this core-only hotfix",
+        }),
+    ];
+    fixture.write_exclusions(&exclusions);
+
+    let stdout = fixture.sync(&trust, &tree, &lock);
+    assert_eq!(
+        stdout,
+        format!(
+            "plugin sync-lock ok: 0 entries from index sequence {}, rewritten\n",
+            sequence_of(&trust.index)
+        )
+    );
+    let document: Value =
+        serde_json::from_slice(&std::fs::read(&lock).expect("read the lock")).expect("lock json");
+    assert_eq!(
+        document,
+        json!({
+            "schema_version": 1,
+            "exclusions": exclusions,
+            "entries": [],
+        })
+    );
+
+    let result = fixture.check(&trust, &lock);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stderr}");
+    assert!(
+        stdout.starts_with("plugin lock-check ok: 0 entries"),
+        "{stdout}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
 }
 
 #[test]
