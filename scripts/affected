@@ -423,6 +423,9 @@ def main(argv):
     base = resolve_base(options.base, root)
     changed = changed_files(base, root)
     seeds, reasons = classify(changed, members)
+    # `selected` stays `None` on the every-test path: the whole-workspace run
+    # builds every member's binaries itself, so nothing has to be placed.
+    selected = None
     if seeds is None:
         command = nextest_command(set(), extra)
         summary = "selection: every test"
@@ -445,7 +448,8 @@ def main(argv):
     print("\n".join(report), file=sys.stderr)
     if command is None:
         return 0
-    place_binaries(placed_binaries(selected, members))
+    if selected:
+        place_binaries(placed_binaries(selected, members))
     return subprocess.run(command, cwd=root).returncode
 
 
