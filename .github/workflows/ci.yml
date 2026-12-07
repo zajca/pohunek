@@ -4897,11 +4897,13 @@ jobs:
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     permissions:
       contents: read
-    # Expensive (issue #125): run only on schedule, push to main, manual
-    # dispatch (always a full run), or when the dependency graph / feature
-    # set / CI workflow changes.
+    # Expensive (issue #125): run only on schedule, manual dispatch (always a
+    # full run), or when the dependency graph / feature set / CI workflow
+    # changes (#2755). A push to main is one of the events the filter decides:
+    # a merge that touches no listed path skips the powerset and waits for the
+    # nightly run, which still runs it unconditionally.
     needs: [changes, reuse]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.feature_matrix == 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'feature-matrix') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.feature_matrix == 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'feature-matrix') }}
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:

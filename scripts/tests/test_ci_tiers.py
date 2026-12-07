@@ -668,6 +668,69 @@ class CiTierWorkflowTests(unittest.TestCase):
                             build == "success" and not cancelled,
                         )
 
+    def test_the_feature_matrix_runs_when_its_inputs_change_on_every_event(self):
+        # #2755: the powerset is expensive, so a push to main lets the
+        # `changes` filter decide it, exactly as a pull request already does;
+        # the daily schedule and a manual dispatch run it whatever their paths
+        # say, because they are the sweep that catches what the filter skips.
+        condition = job_condition("feature-matrix")
+        self.assertNotIn("github.event_name == 'push'", condition)
+        for event, tier, changed, runs in (
+            ("schedule", "", "false", True),
+            ("workflow_dispatch", "main", "false", True),
+            ("workflow_dispatch", "nightly", "false", True),
+            ("push", "", "false", False),
+            ("push", "", "true", True),
+            ("pull_request", "", "false", False),
+            ("pull_request", "", "true", True),
+        ):
+            with self.subTest(event=event, tier=tier, changed=changed):
+                self.assertEqual(
+                    evaluate_job_condition(
+                        condition, event=event, tier=tier,
+                        changes={"feature_matrix": changed},
+                    ),
+                    runs,
+                )
+        # A reused leg stays skipped whatever the filter decided.
+        self.assertFalse(evaluate_job_condition(
+            condition, event="push", changes={"feature_matrix": "true"},
+            reuse_skip=["feature-matrix"],
+        ))
+        # The evidence inventory follows: a routine push may skip the job, so
+        # the main tier does not require it, while the nightly tier, which
+        # always runs it, still does.
+        config = json.loads((ROOT / "scripts" / "ci-evidence.json").read_text())
+        name = "cargo-hack (feature powerset)"
+        self.assertNotIn(name, config["required_jobs"]["main"])
+        self.assertIn(name, config["required_jobs"]["nightly"])
+
+    def test_the_release_rehearsal_never_runs_on_a_push(self):
+        # #1207, kept by #2755 D3: the main tier never rehearses. The nightly
+        # tier (schedule or a `tier=nightly` dispatch) runs it, and a pull
+        # request runs it when its `release_rehearsal` filter matched, so a
+        # merge pays nothing for it and a packaging merge waits for the
+        # night's run instead of rehearsing on every push.
+        for job in ("release-rehearsal-build", "release-rehearsal-scenarios", "release-rehearsal"):
+            condition = job_condition(job).replace(SAME_REPOSITORY_PR, "'same' == 'same'")
+            for event, tier, changed, runs in (
+                ("push", "", "true", False),
+                ("push", "", "false", False),
+                ("schedule", "", "false", True),
+                ("workflow_dispatch", "nightly", "false", True),
+                ("workflow_dispatch", "main", "true", False),
+                ("pull_request", "", "true", True),
+                ("pull_request", "", "false", False),
+            ):
+                with self.subTest(job=job, event=event, tier=tier, changed=changed):
+                    self.assertEqual(
+                        evaluate_job_condition(
+                            condition, event=event, tier=tier,
+                            changes={"release_rehearsal": changed},
+                        ),
+                        runs,
+                    )
+
     def test_every_paths_filter_reacts_to_a_toolchain_change(self):
         for name in filter_names():
             with self.subTest(filter=name):

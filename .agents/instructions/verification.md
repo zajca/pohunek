@@ -221,7 +221,11 @@ of the Claude, Codex, Hermes, and Pi packages. A push to
 `main` runs the main tier: platform contracts, the macOS tier packages, the
 macOS release daemon build, the `macos-15` package job, Hermes macOS, and SDK
 macOS, alongside the Linux jobs
-selected on main. The main tier never runs the release rehearsal (#1207): push
+selected on main. One heavy non-default job is path-filtered on that push as
+it already is on a pull request (#2755): `cargo-hack (feature powerset)` runs
+only when the dependency graph, the feature set, a crate source or the CI
+workflow changed, so a routine merge waits for the nightly run, which starts
+it unconditionally. The main tier never runs the release rehearsal (#1207): push
 to `main` and a `tier=main` dispatch skip it whatever their paths filter
 computed. A new PR push cancels that PR's run in progress. Pushes to `main`
 drain instead (#1209): the running main run always completes, and only the
