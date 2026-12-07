@@ -8,4 +8,4 @@ as an input and requires both to carry it, and `cargo xtask index endorse`,
 `official`). A verified key can never sign an official document and an official
 key can never satisfy a verified one, while the official documents, the anchor
 and the channel stay byte-identical and every host keeps reading the official
-tier. ([#2468](https://github.com/zajca/pohunek/issues/2468))
+tier. ([#2467](https://github.com/zajca/pohunek/issues/2467))

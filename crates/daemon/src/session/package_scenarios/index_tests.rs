@@ -16,7 +16,7 @@ use package::{
     index_key_record_signing_message, index_signing_message, revocation_signing_message,
     ArchiveEntry, CatalogSignature, IndexBody, IndexEntry, IndexEntryKind, IndexEnvelope,
     IndexKeyRecord, KeyId, Limits, RevocationBody, RootKey, SignedRevocations,
-    INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
+    INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2, OFFICIAL_SCOPE, VERIFIED_SCOPE,
 };
 use pohunek_test_support::catalog::host_platform;
 use protocol::{
@@ -115,11 +115,20 @@ impl Keys {
 
     /// The key record of `subject`, endorsed by `endorser`.
     fn record_by(endorser: &SigningKey, subject: &SigningKey) -> IndexKeyRecord {
+        Self::record_by_in_scope(endorser, subject, OFFICIAL_SCOPE)
+    }
+
+    /// The key record of `subject` under `scope`, endorsed by `endorser`.
+    fn record_by_in_scope(
+        endorser: &SigningKey,
+        subject: &SigningKey,
+        scope: &str,
+    ) -> IndexKeyRecord {
         let start = now() - KEY_BACK_DATE;
         let mut record = IndexKeyRecord {
             key_id: key_id(subject),
             public_key: hex(subject.verifying_key().as_bytes()),
-            scope: "official".to_owned(),
+            scope: scope.to_owned(),
             not_before: start,
             not_after: start + KEY_WINDOW,
             endorsed_by: key_id(endorser),
@@ -201,9 +210,35 @@ impl Keys {
         entries: Vec<IndexEntry>,
         revocations: SignedRevocations,
     ) -> Vec<u8> {
+        Self::document_of_schema_in_scope(
+            OFFICIAL_SCOPE,
+            schema_version,
+            signer,
+            key_records,
+            sequence,
+            entries,
+            revocations,
+        )
+    }
+
+    /// An index document of `schema_version` and tier `scope` signed by
+    /// `signer`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fixture builder mirrors the document's fields"
+    )]
+    fn document_of_schema_in_scope(
+        scope: &str,
+        schema_version: u64,
+        signer: &SigningKey,
+        key_records: Vec<IndexKeyRecord>,
+        sequence: u64,
+        entries: Vec<IndexEntry>,
+        revocations: SignedRevocations,
+    ) -> Vec<u8> {
         let body = IndexBody {
             schema_version,
-            scope: "official".to_owned(),
+            scope: scope.to_owned(),
             sequence,
             expires_at: sequence + INDEX_LIFETIME,
             entries,
@@ -364,6 +399,59 @@ async fn a_signed_index_installs_an_official_package_and_persists_its_marks() {
         .package_install(index_install(&fixture, &second, &same, false))
         .await
         .expect("an equal sequence is accepted");
+}
+
+/// The install path of this build reads the official tier only: a document
+/// whose body and key record carry the verified scope is refused as an
+/// untrusted index and records nothing, while the same key and entry carrying
+/// the official scope install. Verification is what separates the tiers, so the
+/// control shows the refusal is the scope and not the key.
+#[tokio::test]
+async fn the_install_path_reads_the_official_tier_only() {
+    let keys = Keys::new();
+    let fixture = keys.fixture("index-verified-tier");
+    let package = idxfix("1.0.0");
+    let sequence = now();
+    let other_key = signing_key("index-other-key");
+
+    let verified = Keys::document_of_schema_in_scope(
+        VERIFIED_SCOPE,
+        INDEX_SCHEMA_VERSION,
+        &other_key,
+        vec![Keys::record_by_in_scope(
+            &keys.root,
+            &other_key,
+            VERIFIED_SCOPE,
+        )],
+        sequence,
+        vec![idxfix_entry(&package, "1.0.0")],
+        Keys::revocations_by(&keys.root, 1, Vec::new()),
+    );
+    assert_eq!(
+        install_refused(&fixture, &package, &verified).await,
+        PackageErrorKind::Untrusted
+    );
+    assert_nothing_recorded(&fixture, &package);
+
+    let official = Keys::document_of_schema_in_scope(
+        OFFICIAL_SCOPE,
+        INDEX_SCHEMA_VERSION,
+        &other_key,
+        vec![Keys::record_by_in_scope(
+            &keys.root,
+            &other_key,
+            OFFICIAL_SCOPE,
+        )],
+        sequence,
+        vec![idxfix_entry(&package, "1.0.0")],
+        Keys::revocations_by(&keys.root, 1, Vec::new()),
+    );
+    fixture
+        .registry
+        .packages()
+        .package_install(index_install(&fixture, &package, &official, false))
+        .await
+        .expect("the same key and entry install under the official scope");
 }
 
 #[tokio::test]
