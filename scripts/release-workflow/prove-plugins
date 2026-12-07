@@ -113,12 +113,16 @@ run() {
     entry_list+=("$entry")
   done <<< "$entries"
   local count="${#entry_list[@]}"
-  # An empty snapshot is never a pass. `sync-lock` always writes at least the
-  # official plugins the index admits, so an empty lock means the file was
-  # truncated, emptied by hand or written by a broken sync - and a proof of
-  # nothing must not be recorded as a proof of the official set.
-  [ "$count" -gt 0 ] ||
-    fail "the lock file $lock lists no plugin; an empty official snapshot is not a proof, so nothing was proved"
+  # An empty lock is a pass only when it records that a reviewed exclusion
+  # left every package out. Without that record the file was truncated,
+  # emptied by hand or written by a broken sync, and a proof of nothing must
+  # not be recorded as a proof of the official set.
+  if [ "$count" -eq 0 ]; then
+    jq -e '(.exclusions // []) as $excluded
+      | ($excluded | length) > 0 and all($excluded[]; .action == "exclude")' \
+      "$lock" >/dev/null ||
+      fail "the lock file $lock lists no plugin; an empty official snapshot is not a proof unless it records that every package was excluded, so nothing was proved"
+  fi
 
   # One record per locked plugin, filled from the lock and then kept in step
   # through the three phases. The proofs run at the same time, so the

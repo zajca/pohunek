@@ -921,6 +921,30 @@ class ProofTests(unittest.TestCase):
         self.assertIn("lists no plugin; an empty official snapshot is not a proof", result.stderr)
         self.assertFalse((directory / "out" / "plugin-proof-evidence.json").exists())
 
+    def test_an_empty_lock_that_records_every_package_excluded_is_proved(self):
+        # A core-only hotfix carries an empty lock only when every official
+        # package is deliberately excluded; the record proves zero plugins
+        # instead of turning a truncated file into a pass.
+        directory, bin_dir = self.fixture()
+        lock = json.loads((directory / "lock.json").read_text())
+        lock["entries"] = []
+        lock["exclusions"] = [
+            {
+                "action": "exclude",
+                "package_id": PACKAGE,
+                "reason": "all official plugins are held back for this core-only hotfix",
+            }
+        ]
+        (directory / "lock.json").write_text(json.dumps(lock))
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("prove-plugins ok: 0 plugin(s) proved", result.stdout)
+        evidence = json.loads(
+            (directory / "out" / "plugin-proof-evidence.json").read_text()
+        )
+        self.assertEqual(evidence["status"], "proved")
+        self.assertEqual(evidence["plugins"], [])
+
     def test_a_failed_proof_run_fails_with_its_conclusion(self):
         directory, bin_dir = self.fixture(
             runs=[{"status": "completed", "conclusion": "failure"}]
