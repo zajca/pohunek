@@ -276,12 +276,15 @@ Use these to shorten the feedback loop (see
 `cargo t`, `cargo tw`, `python3 scripts/test-partitions run <shard>`),
 but always finish with the full set above.
 
-The default inner-loop command is `cargo t`. `cargo ta` (`cargo xtask
-affected`) is the CPU-saving option when several agents or worktrees share
-the host: the fast tests of the crates the branch and working tree touch,
-plus their dependents, escalating to everything for workspace-wide or unmapped paths.
-`cargo ta --print` shows the per-file reasons. It is never a substitute for
-any gate above.
+The default inner-loop command is `cargo t`. `scripts/affected` is
+the CPU-saving option when several agents or worktrees share the host: the fast
+tests of the crates the branch and working tree touch, plus their dependents,
+escalating to everything for workspace-wide or unmapped paths, and it builds
+only the selected packages (`-p`) instead of the whole workspace. It compiles
+no classifier, so switching into the loop costs no rebuild, and it is a script
+rather than a cargo alias because an alias cannot run a program.
+`scripts/affected --print` shows the per-file reasons. It is never a substitute
+for any gate above.
 
 ## Extra CI jobs (only when your change touches deps/features)
 

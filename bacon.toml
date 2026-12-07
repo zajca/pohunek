@@ -32,26 +32,29 @@ need_stdout = false
 
 # `fast` is the cost boundary from .config/nextest.toml: the `ci` profile plus
 # the filter that keeps PTY, PostgreSQL, and Hermes fixtures out of the loop.
+# No `--all-features`, as in the `cargo t` alias: the loop builds the default
+# features plus the ones each crate's own dev-dependency enables, and the
+# every-feature build stays in CI.
 # `--hide-progress-bar` and `--failure-output final` keep the captured output
 # stable for bacon's analyzer and for copying into a report.
 [jobs.nextest-fast]
 command = [
     "cargo", "nextest", "run",
     "--profile", "fast",
-    "--all-features",
     "--hide-progress-bar",
     "--failure-output", "final",
 ]
 need_stdout = true
 analyzer = "nextest"
 
-# `cargo xtask affected`: the `nextest-fast` loop narrowed to the packages the
+# `scripts/affected`: the `nextest-fast` loop narrowed to the packages the
 # branch, staged, unstaged, and untracked changes touch plus their dependents.
 # It re-diffs on every run and escalates to the whole workspace for unmapped or
-# workspace-wide paths; the trailing arguments go to nextest.
+# workspace-wide paths, and it compiles no classifier, so switching to it never
+# rebuilds the crates the loop tests. The trailing arguments go to nextest.
 [jobs.affected]
 command = [
-    "cargo", "xtask", "affected", "--",
+    "scripts/affected",
     "--hide-progress-bar",
     "--failure-output", "final",
 ]

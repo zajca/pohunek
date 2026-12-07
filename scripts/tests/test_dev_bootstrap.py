@@ -1368,7 +1368,7 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
         # each path's list is complete on its own.
         expected_focused = {
             "docs": ["cargo xtask docs check"],
-            "rust": ["cargo xtask affected", "cargo t -p <crate>"],
+            "rust": ["scripts/affected", "cargo t -p <crate>"],
             "sdk": ["bun install --frozen-lockfile", "bun run typecheck",
                     "bun run lint", "bun test", "bun test sdk/ts/scripts"],
             "scripts": [
@@ -1489,7 +1489,7 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
         status, default = self.run_script()
         self.assertEqual(status, 0, default)
         self.assertNotIn("checks:", default)
-        self.assertNotIn("cargo xtask affected", default)
+        self.assertNotIn("scripts/affected", default)
 
         status, explicit = self.run_script("--path", "rust", "--path", "sdk")
         self.assertEqual(status, 1, explicit)
@@ -1497,8 +1497,8 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
         rust_block = explicit.split("path rust:\n", 1)[1].split("path sdk:\n", 1)[0]
         self.assertIn(
             "  checks:\n"
-            "    focused  cargo xtask affected\n"
-            "             `cargo ta`: ",
+            "    focused  scripts/affected\n"
+            "             `scripts/affected`: ",
             rust_block,
         )
         self.assertIn("\n    focused  cargo t -p <crate>\n", rust_block)

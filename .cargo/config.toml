@@ -1,12 +1,33 @@
 [alias]
 xtask = "run -p xtask --"
-# Cost-aware fast loop, including fast integration tests. Omit --workspace so
-# callers can narrow it with -p. Full/heavy runs need the documented fixtures.
-t = "nextest run --profile fast --all-features"
-ti = "nextest run --profile fast -p pohunek-daemon -p pohunek-client -p pohunek-session-worker --all-features"
-# `tw` runs four test processes on plain TMPDIR. The 16-thread gate count
-# goes only through scripts/heavy-run (see the gates skill), never through tw.
-tw = "nextest run --profile local --test-threads 4 --all-features"
-# `cargo t` narrowed to the packages the current change affects plus their
-# dependents; unmapped or workspace-wide changes still run everything.
-ta = "xtask affected"
+# The local loop: the cost-filtered fast tests, then the same profile narrowed
+# to one surface, then the unfiltered suite at four test processes.
+#
+# None of them passes `--all-features`. For these runs that flag only ever added
+# `pohunek-protocol/ts`, whose export tests write the 315 TypeScript bindings
+# into the tree and format them through dprint's parser chain on every run; the
+# bindings belong to `cargo xtask ts generate`, and the every-feature build
+# stays in CI (`build-tests` archives the workspace with `--all-features`, the
+# clippy gate lints it, and the `ts-drift` job runs `cargo xtask ts check`).
+# The features the tests need are enabled by each crate's own dev-dependency
+# (`test-util` of the cli, the daemon and the session worker, `fault-injection`
+# of the terminal crate, `catalog` of the test support), so they stay on.
+#
+# Omit --workspace so callers can narrow it with -p. Full/heavy runs need the
+# documented fixtures.
+t = "nextest run --profile fast"
+ti = "nextest run --profile fast -p pohunek-daemon -p pohunek-client -p pohunek-session-worker"
+# `tw` runs four test processes on plain TMPDIR. The 16-thread gate count goes
+# only through scripts/heavy-run (see the gates skill), never through tw.
+tw = "nextest run --profile local --test-threads 4"
+# `cargo ta` no longer exists: a cargo alias cannot run a program, and a
+# classifier that must be compiled is what made this loop slow. The CPU-saving
+# loop is `scripts/affected`: it selects a superset of `cargo xtask affected`'s
+# reviewed rules, compiles nothing, and narrows the build with -p. A reviewed
+# rule it does not know fails a test instead of dropping out of the loop.
+#
+# No linker is configured here: rustc's default linker for this target is
+# already its bundled rust-lld, and linking the same incremental cli test build
+# through mold measured slower (8.4-9.2 s against 7.4-7.9 s), so a committed
+# `-fuse-ld=mold` would cost the loop time on every machine without buying
+# anything. CI keeps its own RUSTFLAGS for its own runners.

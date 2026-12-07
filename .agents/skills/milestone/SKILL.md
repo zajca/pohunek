@@ -87,9 +87,9 @@ The issue is the spec — there is no `NEXT.md`.
    to an existing suite does not exempt a test from the boundary, so never
    add unit-tier tests to those suites; no coverage targets.
    Iterate with `cargo t`; when several agents or worktrees share the host,
-   `cargo ta` (`cargo xtask affected`) runs only the fast tests of the changed
-   crates and their dependents and saves CPU. Neither replaces the gates in
-   step 8.
+   `scripts/affected` runs only the fast tests of the changed crates and their
+   dependents, builds only those packages, and saves CPU. Neither replaces the
+   gates in step 8.
 7. **Keep the assistant knowledge bundle current.** If the milestone changes a
    CLI command/flag, a protocol method/event, an operating-model
    concept, a safety rule, `docs/public-api.md`, or a path in

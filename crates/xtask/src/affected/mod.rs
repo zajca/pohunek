@@ -1,9 +1,9 @@
 //! `cargo xtask affected`: the tests a change can break.
 //!
-//! One classification serves two callers. The local fast loop (`cargo ta`)
-//! runs the selected fast tests; `cargo xtask affected ci` ([`ci`]) writes the
-//! selection a pull request's CI test jobs run ([`guard`] checks the rules
-//! against the test sources).
+//! One classification serves two callers. The local fast loop
+//! (`scripts/affected`) runs the selected fast tests; `cargo xtask affected ci`
+//! ([`ci`]) writes the selection a pull request's CI test jobs run ([`guard`]
+//! checks the rules against the test sources).
 //!
 //! Every changed file is classified independently:
 //!
@@ -2088,6 +2088,118 @@ mod tests {
                 sources.push(path);
             }
         }
+    }
+
+    /// `scripts/affected` is the local loop's classifier and compiles nothing.
+    ///
+    /// The script mirrors only a coarse part of [`RULES`]: a path inside a
+    /// member selects that member, a manifest or the lockfile selects
+    /// everything, the reviewed non-Rust allowlist selects nothing, `crates/`
+    /// also selects xtask, its own table covers the out-of-package paths the
+    /// rules map to members, and any other path escalates to everything. That
+    /// stays a superset only while every reviewed rule the script does not know
+    /// is one of those escalations, so this test compares both over every
+    /// tracked path: a rule that selects a member the script forgets would
+    /// silently drop that member's tests from the local loop, and fails here
+    /// instead.
+    ///
+    /// The script's own unit tests live in `scripts/tests/test_affected.py`.
+    #[test]
+    fn the_script_selects_a_superset_of_the_reviewed_rules() {
+        let root = pohunek_test_support::workspace_root();
+        let (_, packages) = workspace(&root).expect("workspace members");
+        let listing = command_output(&root, GIT, &["ls-files", "-z"])
+            .expect("list the tracked paths (`git ls-files`)");
+        let tracked: Vec<String> = parse_nul_list(&listing).collect();
+        assert!(
+            tracked.len() > 500,
+            "the tracked path list holds only {} paths; is the working tree a Git checkout?",
+            tracked.len()
+        );
+        let classified = script_selection(&root, &tracked);
+        let mut gaps = Vec::new();
+        for path in &tracked {
+            let reviewed = match classify(path, &packages, Mode::Local).0 {
+                // The script escalates a manifest and every unmapped path.
+                Decision::Everything(_) | Decision::Unmapped | Decision::Dependencies(_) => None,
+                Decision::NoRustTests(_) => Some(BTreeSet::new()),
+                Decision::Packages { names, tests, .. } => Some(
+                    names
+                        .into_iter()
+                        .chain(tests.into_iter().map(|(package, ..)| package))
+                        .collect::<BTreeSet<String>>(),
+                ),
+            };
+            let (everything, selected) = classified
+                .get(path)
+                .unwrap_or_else(|| panic!("scripts/affected did not classify {path}"));
+            if *everything {
+                continue;
+            }
+            match reviewed {
+                None => gaps.push(format!("{path}: the reviewed rules select every test")),
+                Some(reviewed) => {
+                    let missing: Vec<&String> = reviewed.difference(selected).collect();
+                    if !missing.is_empty() {
+                        gaps.push(format!("{path}: the script misses {missing:?}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            gaps.is_empty(),
+            "scripts/affected must select a superset of the reviewed rules; teach it these paths \
+             (or make it escalate them): {gaps:#?}"
+        );
+    }
+
+    /// Runs `scripts/affected --classify` over `paths`.
+    ///
+    /// Each value is the script's "everything" flag and the packages it selects.
+    fn script_selection(
+        root: &Path,
+        paths: &[String],
+    ) -> BTreeMap<String, (bool, BTreeSet<String>)> {
+        use std::io::Write as _;
+
+        let mut child = std::process::Command::new("python3")
+            .arg(root.join("scripts").join("affected"))
+            .arg("--classify")
+            .current_dir(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run scripts/affected --classify; python3 must be on PATH");
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(paths.join("\n").as_bytes())
+            .expect("write the path list");
+        let output = child.wait_with_output().expect("wait for scripts/affected");
+        assert!(
+            output.status.success(),
+            "scripts/affected --classify failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let classified: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("parse the classify output");
+        classified
+            .as_object()
+            .expect("classify output object")
+            .iter()
+            .map(|(path, entry)| {
+                let everything = entry["everything"].as_bool().expect("the everything flag");
+                let packages = entry["packages"]
+                    .as_array()
+                    .expect("the package list")
+                    .iter()
+                    .map(|name| name.as_str().expect("a package name").to_owned())
+                    .collect();
+                (path.clone(), (everything, packages))
+            })
+            .collect()
     }
 
     /// Every `include_str!`/`include_bytes!` that leaves its package must select that package.

@@ -15,10 +15,10 @@ Contribution paths (`--path NAME`, repeatable; `rust` when none is given):
   and runs with the Rust toolchain; it needs no nextest and no Hermes
   interpreter).
 * rust -- the Rust fast loops: `rustc` at the workspace MSRV
-  (`[workspace.package] rust-version`), `rustc-pin`, `cargo-nextest` (every
-  `cargo t`/`cargo ta` alias and the test gates run through it), `python3`
-  (`scripts/test-partitions` and this script import `tomllib`) and the Hermes
-  test interpreter (below) are required;
+  (`[workspace.package] rust-version`), `rustc-pin`, `cargo-nextest` (the
+  `cargo t` aliases and the test gates run through it), `python3`
+  (`scripts/test-partitions`, `scripts/affected` and this script import
+  `tomllib`) and the Hermes test interpreter (below) are required;
   `bacon` (the watcher over `bacon.toml`), `hyperfine`
   (`scripts/measure-dev-loop`) and, on Linux only, `mold` (the CI linker, set
   through CI `RUSTFLAGS` only; `.cargo/config.toml` configures no linker) are
@@ -970,10 +970,11 @@ PATH_CHECKS = {
     ),
     "rust": (
         Check(
-            FOCUSED, "cargo xtask affected",
-            "`cargo ta`: the fast tests of the crates the branch and working "
-            "tree touch, plus their dependents; `cargo ta --print` shows the "
-            "per-file reasons, and `cargo t` runs every fast test",
+            FOCUSED, "scripts/affected",
+            "`scripts/affected`: the fast tests of the crates the branch and "
+            "working tree touch, plus their dependents, building only those "
+            "packages; `scripts/affected --print` shows the per-file reasons, "
+            "and `cargo t` runs every fast test",
         ),
         Check(
             FOCUSED, "cargo t -p <crate>",

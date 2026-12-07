@@ -538,6 +538,17 @@ JUnit execution time, and sccache/rust-cache hit rates from `gh` run data) are
 the measurement path behind
 `docs/design/test-performance-report.md`.
 
+The local aliases (`cargo t`, `cargo ti`, `cargo tw`) build no `--all-features`.
+For these runs that flag only ever added `pohunek-protocol/ts`, whose export
+tests write the committed TypeScript bindings into the tree and format them
+through dprint's parser chain on every run; they belong to `cargo xtask ts
+generate`. The features the tests need are enabled by each crate's own
+dev-dependency (`test-util` of the cli, the daemon and the session worker,
+`fault-injection` of the terminal crate, `catalog` of the test support), so the
+loop keeps them. Every feature is still built by CI: `build-tests` archives the
+workspace with `--all-features`, the clippy gate lints that build, and the
+`ts-drift` job runs `cargo xtask ts check`.
+
 The loop cost boundary (nextest >= 0.9.131; profiles in `.config/nextest.toml`,
 shard helper requires Python >= 3.11). CI compiles the workspace test binaries
 once in `build-tests` (`cargo nextest archive --workspace --all-features`) and
@@ -903,8 +914,8 @@ Rust:
 
 ```bash
 cargo t                                       # default inner loop: cost-filtered fast tests
-cargo ta                                      # CPU-saving loop: fast tests of changed crates + dependents
-cargo ta --print                              # per-file reasons and the command; runs nothing
+scripts/affected                              # CPU-saving loop: fast tests of changed crates + dependents
+scripts/affected --print                      # per-file reasons and the command; runs nothing
 cargo xtask package affected --json          # official runtime packages a change selects (CI package jobs)
 cargo t -p pohunek-daemon                     # fast tests in one crate (alias takes -p)
 cargo nextest run --profile local -p pohunek-cli some_test_name  # one test
@@ -921,28 +932,39 @@ python3 scripts/test-partitions --archive-file A run-macos-tier  # main/nightly 
 python3 scripts/test-partitions --archive-file A audit-sparse --selector target/debug/xtask --report-dir R  # nightly G3: each package from its own sparse tree
 ```
 
-`cargo ta` (`cargo xtask affected [--base REF] [--print] [-- NEXTEST_ARGS]`)
-is the CPU-saving alternative to `cargo t`. It adds about 3 s of xtask start
-and gives no wall-clock gain on an idle host, because the build is identical
-and test time is bounded by the slowest selected test. It runs fewer tests,
-which saves CPU when several agents or worktrees share the host, so prefer it
-there; prefer `cargo t` on an otherwise idle host or for a wide change.
+`scripts/affected [--base REF] [--print] [-- NEXTEST_ARGS]` is the CPU-saving
+alternative to `cargo t`. It compiles no classifier, and it is not a cargo
+alias because a cargo alias cannot run a program. `cargo xtask affected` links
+`pohunek-cli`, so running it rebuilt cli, the daemon chain and xtask itself
+whenever the previous build had unified their features differently — which
+`cargo t` (the whole workspace) always does. The reviewed
+classification stays in `cargo xtask affected`, and it is still the selector
+CI uses (`cargo xtask affected ci`) and the one the read guard checks.
 It diffs against the merge base with `origin/main` (else `main`, else it
 fails; `--base` overrides) and adds staged, unstaged, and untracked files.
-Each file selects the package whose directory contains it;
-paths that crates embed or their tests read from outside their own directory
-(`docs/knowledge`, `compat/`, `scripts/`, `packaging/`, the release workflow)
-select those crates, or only the named tests of them. The selected packages
-are closed over their reverse dependencies (a dev-dependency counts for one
-hop) and it runs `cargo t -E 'package(=a) | ...'`, so dependents run too and
-the fast profile's default filter still applies. A change to `Cargo.lock` or a
-manifest goes through a `cargo metadata --all-features` diff of the merge base
-and the working tree, which selects the members that resolve a changed crate,
-and a diff of the `cargo tree` units each member builds, which also catches a
-feature change of only the host or only the target build of a package.
-It fails safe: a root `Cargo.toml` change outside `[workspace.dependencies]`,
-a failed dependency diff, `.cargo/`, `.config/nextest.toml`, `rust-toolchain*`,
-lint/format configs, and any path no rule covers run everything.
+Each file selects the package whose directory contains it, plus `xtask`, whose
+repository ratchet and guard tests scan `crates/`; a manifest or the lockfile
+selects every test (the dependency diff decides there); the reviewed non-Rust
+allowlist (`docs/` prose, `changelog.d/`, `.github/`, `.agents/`, `assets/`,
+the SDK, root prose) selects nothing; and the reviewed paths that map to
+members although no package directory holds them (the knowledge bundle, the
+public API reference, the SDK fixtures, the CI value checks, the script suite,
+the official package and compatibility trees) are listed in
+`OUT_OF_PACKAGE_RULES`. Any other path runs everything, the same fail-safe
+escalation as `cargo xtask affected`. The selected packages are closed over
+their reverse dependencies (a dev-dependency counts for one hop) and it runs
+`cargo nextest run --profile fast -p <package>...`, so cargo builds those
+packages' test binaries instead of the whole workspace; the four packages
+whose binaries the fixtures spawn (`pohunek`, `pohunekd`, `pohunek-sessiond`,
+`pohunek-test-reaper`) are always in that set. A narrowed build unifies
+features over the selected packages only, so alternating it with a
+whole-workspace run can recompile a dependency whose features differ; `cargo t`
+is the loop that shares its build with the gates.
+The script may select more than the reviewed rules, never less: the xtask unit
+test `the_script_selects_a_superset_of_the_reviewed_rules` compares both over
+every tracked path, so a new rule the script does not know fails there instead
+of silently dropping tests from the loop. Its own unit tests are
+`scripts/tests/test_affected.py`.
 `cargo xtask affected guard` checks that every repository path the test code
 reads through `pohunek_test_support::workspace_root()` or `manifest_dir()`
 selects that test; a test that uses the repository root itself declares the
@@ -1318,7 +1340,7 @@ flaky, and hermetic obligations in this guide still apply.
   then this policy governs every new and touched test.
 
 Validation: while iterating, run the checks the change affects (`cargo t -p <crate>`,
-`cargo ta`, one test file, the relevant Bun, script, or docs check); before declaring
+`scripts/affected`, one test file, the relevant Bun, script, or docs check); before declaring
 work done, run the applicable gate set listed above once, on the final
 revision — a later fix re-runs the checks whose inputs it changed, unchanged checks
 keep their evidence, and CI is the final landing evidence (a gate that cannot run
