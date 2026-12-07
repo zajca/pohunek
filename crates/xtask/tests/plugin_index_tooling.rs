@@ -2152,7 +2152,7 @@ fn the_verified_tier_is_built_signed_and_verified_with_its_own_scope() {
         ],
     );
     assert!(
-        refused.contains("scope `verified` is not the expected index scope `official`"),
+        refused.contains("index scope mismatch: expected `official`, found verified"),
         "{refused}"
     );
 }
@@ -2238,7 +2238,7 @@ fn a_key_record_of_the_other_tier_is_refused_by_name() {
         ],
     );
     assert!(
-        refused.contains("scope `official` is not the expected index scope `verified`"),
+        refused.contains("index scope mismatch: expected `verified`, found official"),
         "{refused}"
     );
     let refused = refusal(
@@ -2257,7 +2257,7 @@ fn a_key_record_of_the_other_tier_is_refused_by_name() {
         ],
     );
     assert!(
-        refused.contains("scope `verified` is not the expected index scope `official`"),
+        refused.contains("index scope mismatch: expected `official`, found verified"),
         "{refused}"
     );
 }

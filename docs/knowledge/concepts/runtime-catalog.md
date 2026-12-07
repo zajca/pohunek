@@ -394,7 +394,10 @@ which is what separates the tiers in both directions: a verified key record
 never satisfies an official document, and an official key record never
 satisfies a verified document. Both scope fields are inside the message their
 signature covers, so a record or a body cannot be relabelled to the other tier
-without breaking that signature. One key signs one tier, and
+without breaking that signature. A tier mismatch is `ScopeMismatch`, which
+reports the tier the document names, or `None` when its `scope` names no tier:
+the check runs before a key record's endorsement is verified, so the document's
+own text is never echoed into the caller's log. One key signs one tier, and
 `cargo xtask index endorse --other-tier-record` refuses a key id the other tier
 already endorses; nothing in a document can show that, because an official
 document carries only official records. A host reads the official tier only: the

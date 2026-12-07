@@ -12,9 +12,15 @@
   `official-v2.json` copies, the anchor and the channel stay byte-identical;
   the install path names `IndexScope::Official` and still refuses everything it
   refused before, proved by `the_install_path_reads_the_official_tier_only`:
-  a document and key record of the verified tier are refused as an invalid
-  index and record nothing, while the same key and entry install under the
-  official scope.
+  a document and key record of the verified tier are refused as untrusted and
+  record nothing, while the same key and entry install under the official
+  scope. `IndexError::ScopeMismatch` reports the tier the document names, or
+  `None` when its `scope` names no tier, never the document's own text: the
+  scope check runs before a key record's endorsement is verified, so echoing
+  that string would put unauthenticated document text into the daemon log.
+  `IndexVerifierState` (the high-water marks and the revoked ids) is
+  tier-agnostic; if a host ever reads both tiers, it must keep one state per
+  tier, or a verified sequence would gate the official one.
 - `cargo xtask index endorse --scope` accepts `official` and `verified` and
   refuses any other name with the name it was given; `index build`,
   `index attach` and `index verify` take a `--scope` that defaults to

@@ -365,7 +365,7 @@ fn key_record_with_another_scope_is_a_scope_mismatch() {
         error_of(&fixture),
         IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: VERIFIED_SCOPE.to_owned()
+            found: Some(IndexScope::Verified)
         }
     );
 }
@@ -387,7 +387,7 @@ fn verified_tier_document_verifies_for_the_verified_scope_only() {
         refused_as(&fixture, IndexScope::Official),
         IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: VERIFIED_SCOPE.to_owned()
+            found: Some(IndexScope::Verified)
         }
     );
 }
@@ -404,7 +404,7 @@ fn verified_key_record_cannot_satisfy_an_official_document() {
         refused_as(&fixture, IndexScope::Official),
         IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: VERIFIED_SCOPE.to_owned()
+            found: Some(IndexScope::Verified)
         }
     );
 }
@@ -438,33 +438,61 @@ fn official_key_record_cannot_satisfy_a_verified_document() {
         refused_as(&fixture, IndexScope::Verified),
         IndexError::ScopeMismatch {
             expected: IndexScope::Verified,
-            found: OFFICIAL_SCOPE.to_owned()
+            found: Some(IndexScope::Official)
         }
     );
 }
 
-/// A scope that is not a tier is refused by the name it carries, so a document
-/// can never be read as a tier by accident.
+/// A scope that names no tier is refused, and the refusal does not echo the
+/// document's text: the scope is read before a key record's endorsement is
+/// verified, so that string is unauthenticated where the check runs.
 #[test]
-fn unknown_scope_of_a_record_or_a_body_is_refused_by_name() {
+fn unknown_scope_of_a_record_or_a_body_is_refused_without_echoing_it() {
+    let probe = "community";
     let fixture = Fixture::new();
-    let community = record(&fixture.r, &fixture.k, "community", KEY_START, KEY_END);
+    let community = record(&fixture.r, &fixture.k, probe, KEY_START, KEY_END);
+    let record_error = error_of(&fixture.with_records(vec![community]));
     assert_eq!(
-        error_of(&fixture.with_records(vec![community])),
+        record_error,
         IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: "community".to_owned()
+            found: None
         }
     );
+    assert!(!record_error.to_string().contains(probe), "{record_error}");
 
-    let fixture = Fixture::new().with_body(|body| "community".clone_into(&mut body.scope));
+    let fixture = Fixture::new().with_body(|body| probe.clone_into(&mut body.scope));
+    let body_error = error_of(&fixture);
     assert_eq!(
-        error_of(&fixture),
+        body_error,
         IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: "community".to_owned()
+            found: None
         }
     );
+    assert!(!body_error.to_string().contains(probe), "{body_error}");
+}
+
+/// A forged scope never turns into log volume: whatever the document claims,
+/// the refusal is a fixed sentence, so an unauthenticated 4 KiB scope cannot
+/// put 4 KiB into the daemon log.
+#[test]
+fn a_forged_scope_does_not_reach_the_error_text() {
+    let forged = "test-scope-forgery-".repeat(200);
+    let fixture = Fixture::new();
+    let record = record(&fixture.r, &fixture.k, &forged, KEY_START, KEY_END);
+    let error = error_of(&fixture.with_records(vec![record]));
+
+    assert_eq!(
+        error,
+        IndexError::ScopeMismatch {
+            expected: IndexScope::Official,
+            found: None
+        }
+    );
+    let text = error.to_string();
+    assert!(!text.contains("test-scope-forgery"), "{text}");
+    assert!(text.len() < 120, "the refusal is {} bytes", text.len());
 }
 
 /// The material entry point (`index verify --record`) applies the same scope
@@ -496,7 +524,7 @@ fn key_record_document_verifies_for_its_own_tier_only() {
         .expect_err("the official tier refuses it"),
         IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: VERIFIED_SCOPE.to_owned()
+            found: Some(IndexScope::Verified)
         }
     );
 }
@@ -920,7 +948,7 @@ fn index_body_of_another_tier_is_a_scope_mismatch() {
         error_of(&fixture),
         IndexError::ScopeMismatch {
             expected: IndexScope::Official,
-            found: VERIFIED_SCOPE.to_owned()
+            found: Some(IndexScope::Verified)
         }
     );
 }

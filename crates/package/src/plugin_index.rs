@@ -166,6 +166,20 @@ impl std::fmt::Display for IndexScope {
     }
 }
 
+/// The scope an [`IndexError::ScopeMismatch`] reports: the tier the document
+/// names, or a fixed label when it names none.
+///
+/// The document's own text is never formatted into an error. Both arms are
+/// fixed strings of this binary.
+#[must_use]
+fn scope_or_unknown(found: Option<IndexScope>) -> &'static str {
+    match found {
+        Some(IndexScope::Official) => OFFICIAL_SCOPE,
+        Some(IndexScope::Verified) => VERIFIED_SCOPE,
+        None => "a scope that names no index tier",
+    }
+}
+
 /// Namespace every authorized package id lives in.
 pub const OFFICIAL_NAMESPACE: &str = "pohunek.";
 
@@ -467,13 +481,22 @@ pub enum IndexError {
     KeyWindowTooLong,
     /// A key record or the index body carries a scope other than the one the
     /// caller verifies for.
-    #[error("scope `{found}` is not the expected index scope `{expected}`")]
+    ///
+    /// `found` is the tier the document names, or `None` when its `scope` names
+    /// no tier. The document's own text never reaches this error: the scope
+    /// check runs before a key record's endorsement is verified, so that string
+    /// is unauthenticated where it is read, and copying it into an error would
+    /// put arbitrary document text into the caller's log on every refusal.
+    #[error(
+        "index scope mismatch: expected `{expected}`, found {}",
+        scope_or_unknown(*found)
+    )]
     ScopeMismatch {
         /// Scope the caller requires, [`IndexScope::Official`] for the install
         /// path of this build.
         expected: IndexScope,
-        /// Scope the document or the key record carries, as written.
-        found: String,
+        /// Tier the document names, or `None` for a scope that names no tier.
+        found: Option<IndexScope>,
     },
     /// A key record is endorsed by a key other than the endorser root.
     #[error("key record endorser is not the designated root")]
@@ -882,10 +905,10 @@ fn check_key_record(
     if record.not_after - record.not_before > MAX_INDEX_KEY_WINDOW_SECONDS {
         return Err(IndexError::KeyWindowTooLong);
     }
-    if record.scope != expected_scope.as_str() {
+    if IndexScope::parse(&record.scope) != Some(expected_scope) {
         return Err(IndexError::ScopeMismatch {
             expected: expected_scope,
-            found: record.scope.clone(),
+            found: IndexScope::parse(&record.scope),
         });
     }
     if &record.endorsed_by != endorser.id() {
@@ -1060,10 +1083,10 @@ fn check_body(
     state: &IndexVerifierState,
     now: u64,
 ) -> Result<(), IndexError> {
-    if body.scope != expected_scope.as_str() {
+    if IndexScope::parse(&body.scope) != Some(expected_scope) {
         return Err(IndexError::ScopeMismatch {
             expected: expected_scope,
-            found: body.scope.clone(),
+            found: IndexScope::parse(&body.scope),
         });
     }
     if let Some(high_water) = state.index_high_water {
