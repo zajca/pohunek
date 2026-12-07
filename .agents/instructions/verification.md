@@ -294,9 +294,13 @@ G3, the `test selection audit (G3)` job of the nightly tier, runs
 `scripts/test-partitions audit-sparse`. For each package it runs that
 package's tests from the archive in the package's own sparse tree, and fails
 when a run fails or runs fewer tests than the full tree lists for the package.
-A red G3 means a test reads a path that its package's selector does not cover.
-Fix it by adding the path to the package's `RULES` entry, never by relaxing
-the test.
+A red G3 usually means a test reads a path that its package's selector does
+not cover: fix that by adding the path to the package's `RULES` entry, never by
+relaxing the test. It can also mean the run failed for a reason no selector
+covers — #2518 was the attach liveness kernel row of the `cli` shard failing
+because the job never lifted
+`kernel.apparmor_restrict_unprivileged_userns` as `fast-tests` and the gate's
+`tests` job do — so read the failing row before touching `RULES`.
 
 Before the final head of a pull request from this repository merges, dispatch
 `ci.yml` once with `tier=main` on the branch (`gh workflow run ci.yml --ref

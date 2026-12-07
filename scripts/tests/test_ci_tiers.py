@@ -5884,6 +5884,96 @@ class SelectionAuditTests(unittest.TestCase):
         self.assertNotIn("test-selection", job_needs(workflow_jobs()[AUDIT_JOB]))
 
 
+# The AppArmor knob that decides whether `unshare -rn` works, which the attach
+# liveness kernel row of the cli shard needs (#2518).
+USERNS_KNOB = "kernel.apparmor_restrict_unprivileged_userns"
+CLI_SHARD_WORKFLOWS = (
+    ROOT / ".github" / "workflows" / "ci.yml",
+    ROOT / ".github" / "workflows" / "gate-tests.yml",
+)
+
+
+def run_steps(job: str) -> dict[str, str]:
+    """The `run:` bodies of a job's named steps, keyed by step name.
+
+    A `uses:` step has no body and is left out.
+    """
+    bodies = {}
+    if "    steps:\n" not in job:
+        # A job that calls a reusable workflow has no steps of its own.
+        return bodies
+    for name, step in job_steps(job).items():
+        try:
+            bodies[name] = step_script(step)
+        except AssertionError:
+            continue
+    return bodies
+
+
+def runs_the_cli_shard(job: str) -> bool:
+    """Whether a job body runs the archived `cli` shard, or every shard.
+
+    The shard is named in three shapes: the audit's `audit-sparse` (every
+    shard), a `for shard in ... cli ...` loop, and a shard matrix whose legs
+    include `cli`, which the job runs through `run "$SHARD"`.
+    """
+    if "audit-sparse" in job:
+        return True
+    for script in run_steps(job).values():
+        if re.search(r"(?m)^[ \t]*for shard in [^\n]*\bcli\b", script):
+            return True
+        if re.search(r'(?m)^.*run "\$\{?SHARD\}?"', script) and re.search(
+            r"""(?m)^[ \t]*shard: [^\n]*["',\[]cli\b""", job
+        ):
+            return True
+    return False
+
+
+class UnprivilegedUserNamespaceTests(unittest.TestCase):
+    """A Linux job that runs the cli shard lifts the AppArmor restriction (#2518).
+
+    The cli shard holds the attach liveness kernel row, which enters a private
+    network namespace with `unshare -rn` as the user who runs the shard and
+    refuses the `sudo`-root fallback under CI. `ubuntu-26.04` ships
+    `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses that call
+    with `write failed /proc/self/uid_map: Operation not permitted`, so such a
+    job has to lift the knob before the shard runs: the runner is ephemeral and
+    the knob is per boot. The nightly audit ran the shard without the step from
+    2026-12-02 and failed on that one row every night.
+    """
+
+    def test_every_linux_job_running_the_cli_shard_lifts_the_restriction(self):
+        checked = {}
+        for path in CLI_SHARD_WORKFLOWS:
+            for name, job in workflow_jobs(path.read_text()).items():
+                if runs_the_cli_shard(job) and re.search(r"(?m)^    runs-on: ubuntu", job):
+                    checked[f"{path.name}:{name}"] = job
+        # A detector that went blind would pass this test, so name the jobs it
+        # has to find: a reshaped step or matrix fails here instead.
+        self.assertEqual(
+            {"ci.yml:fast-tests", "ci.yml:test-selection-audit", "gate-tests.yml:tests"},
+            set(checked),
+        )
+        for job_name, job in checked.items():
+            with self.subTest(job=job_name):
+                steps = run_steps(job)
+                lifting = [
+                    name for name, script in steps.items()
+                    if f"sudo sysctl -w {USERNS_KNOB}=0" in script
+                ]
+                self.assertTrue(
+                    lifting, f"{job_name} runs the cli shard and must lift {USERNS_KNOB}")
+                for name in lifting:
+                    # The write is not the claim: the job proves it took.
+                    self.assertIn(f"sysctl -n {USERNS_KNOB}", steps[name])
+                # And the lift comes before the shard, not after it.
+                lift_at = job.find(f"sudo sysctl -w {USERNS_KNOB}=0")
+                for marker in ("audit-sparse", 'run "$SHARD"', "for shard in"):
+                    run_at = job.find(marker)
+                    if run_at >= 0:
+                        self.assertLess(lift_at, run_at, f"{job_name} lifts the knob too late")
+
+
 def partitions_module():
     loader = importlib.machinery.SourceFileLoader("partitions_wiring", str(ROOT / "scripts" / "test-partitions"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
