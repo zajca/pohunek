@@ -292,22 +292,27 @@ that path too.
 
 - `test selection verdict` is the aggregate. It fails when a test job, a gate
   job, the macOS lane or the Hermes macOS job that the selection requires did
-  not pass. Its `needs` are `required jobs (paths filter)`, `test selection`,
-  `test selection check`, `build tests (nextest archive)`, the fast shards (`tests (<shard>, fast)`),
+  not pass. It also runs the same-OS duplicate check of the run (see the test
+  duplicates paragraph in the verification guide, which is why the tier
+  producers `macOS tier packages (arm64)` and the runtime package jobs are
+  among its `needs`). Its `needs` are `required jobs (paths filter)`,
+  `test selection`, `test selection check`, `build tests (nextest archive)`,
+  the one fast job (`tests (fast)`, which runs every selected shard),
   the heavy parts (`tests (heavy 1/3, PTY + Hermes)`, `tests (heavy 2/3, PTY + Hermes)`,
   `tests (heavy 3/3, PTY + Hermes)`), `script regressions`,
-  `fmt + clippy`, `file-size ratchet (merge base)`,
+  `fmt + clippy`, `docs check (schema + drift + source-map + runbooks + secrets +
+  release)` (which also runs the file-size ratchet),
   `macOS lint from Linux (aarch64-apple-darwin clippy)`,
   `doctests`, `build bins (pohunekd + pohunek-sessiond + pohunek)`,
   `SDK workspace`, `cargo-audit (RustSec advisories)`,
   `cargo-shear (unused dependencies)`, `platform contracts (arm64)`,
-  `worker + platform contracts (aarch64-linux)`,
-  `macOS release daemon build (macos-15)` and
-  `pinned Hermes compatibility (macOS arm64, model-free)`.
+  `worker + platform contracts (aarch64-linux)`, `macOS tier packages (arm64)`,
+  `macOS release daemon build (macos-15)`,
+  `pinned Hermes compatibility (macOS arm64, model-free)`, and the
+  `pinned Hermes compatibility (model-free)`, Pi, Codex and Claude Code runtime
+  package jobs (for their JUnit reports only).
 - These jobs decide the pull request by their own result, outside the
-  verdict: `docs check (schema + drift + source-map + runbooks + secrets +
-  release)`, `changelog fragment or no-changelog label` (workflow
-  `Changelog guard`), `package version bump`, `runtime package selection` with
+  verdict: `package version bump`, `runtime package selection` with
   `pinned Hermes compatibility (model-free)` and the Pi, Codex and Claude Code
   runtime package jobs, `real systemd supervision`, and the paths-filtered
   `TS binding drift (xs check)`, `upgrade from the previous release`,
@@ -465,10 +470,13 @@ and names all of them in its report. `scripts/ci-evidence` re-verifies age again
 the evidence run (per source leg) and requires each reused job to be `success`
 in its own source run. A nightly or schedule run never reuses;
 `cargo-audit` is never allowlisted, because the advisory database changes
-independently of the tree. For the dynamic-matrix `fast-tests` job the allowlist names
-every full-selection leg (`tests (core|daemon|cli, fast)`, the `FAST_SHARDS`
-the workflow plans); such a job is `selection_dependent`, so a narrowed
-source never reuses any of them.
+independently of the tree. The `docs` job carries the file-size ratchet,
+whose baseline is the base commit's and not the tree's, so it is not
+allowlisted either: a push compares against a different base than the reused
+pull request did. For the `fast-tests` job the allowlist names the one job
+(`tests (fast)`) that runs every shard of a full selection, planned into
+`FAST_SHARDS` from the selection's `fast_shards`; such a job is
+`selection_dependent`, so a narrowed source never reuses it.
 
 **The push paths filter.** `dorny/paths-filter` on a `push` diffs the event,
 `github.event.before..after`, which holds only that push's own commits. GitHub
@@ -718,15 +726,21 @@ tool cache; `astral-sh/setup-uv` then finds that exact version there, so no job
 fetches the uv version manifest. Raising the pin means changing `UV_VERSION`
 and the four checksums of `uv-<target>.tar.gz.sha256` together.
 
-CI runs three fast matrix shards, three heavy matrix parts and a separate
+CI runs one fast-tests job that runs every selected fast shard, three heavy
+matrix parts and a separate
 script-regressions job without waiting for
-Clippy or release builds. Each heavy part runs its `hash:K/N` partition from
+Clippy or release builds. The fast job downloads the archive once, runs the
+shards one after another from that extract and reports every shard that failed
+at the end; the subsequent shards reuse the extraction through the provenance
+record of `scripts/test-partitions`. Each heavy part runs its `hash:K/N`
+partition from
 the archive. Before that, part 1 proves on the whole tree, ahead of any
 narrowing, that every discovered test is in exactly one shard and that the
 union of the parts is the heavy shard (`check --parts N`); heavy parts use
 four test processes and the real worker binary. The full `ci`/`local` profiles remain unfiltered. Existing ignored tests retain
-their opt-in status. Each CI shard uploads a uniquely named JUnit artifact;
-sequential local fast shards overwrite `target/nextest/ci/junit.xml`, while heavy
+their opt-in status. The fast job uploads one JUnit artifact holding a report
+per shard, so a report always names the shard that wrote it; sequential local
+fast shards overwrite `target/nextest/ci/junit.xml`, while heavy
 writes `target/nextest/heavy/junit.xml`. The runtime package jobs run their
 `<runtime>_package` binary with `--run-ignored all` under the `package` profile
 (one test at a time, no retries, no fail-fast, a hung test killed after two

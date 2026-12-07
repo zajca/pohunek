@@ -201,7 +201,7 @@
       "conclusion": "success"
     },
     {
-      "name": "tests (core, fast)",
+      "name": "tests (fast)",
       "status": "completed",
       "conclusion": "success"
     },
@@ -231,17 +231,7 @@
       "conclusion": "success"
     },
     {
-      "name": "tests (cli, fast)",
-      "status": "completed",
-      "conclusion": "success"
-    },
-    {
       "name": "script regressions",
-      "status": "completed",
-      "conclusion": "success"
-    },
-    {
-      "name": "tests (daemon, fast)",
       "status": "completed",
       "conclusion": "success"
     },

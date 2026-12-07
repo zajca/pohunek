@@ -802,6 +802,29 @@ class SharedExtractionTests(ScriptScenario):
             self.assertEqual(self.check_parts().returncode, 0)
         self.assertEqual(len(self.extractions()), 1)
 
+    def test_a_completed_run_records_the_extraction_for_the_next_shard(self):
+        # The one fast job runs its selected shards in sequence (#2755): the
+        # first run extracts the archive and records it, so the next shard
+        # reuses the extraction instead of extracting it again.
+        first = self.run_script("run", "core", "--archive-file", str(self.archive))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(self.provenance.exists())
+        second = self.run_script("run", "cli", "--archive-file", str(self.archive))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("reusing the extraction of this archive", second.stderr)
+        self.assertEqual(len(self.extractions()), 1)
+        run = self.nextest_calls()[-1]["argv"]
+        self.assertEqual(run[1], "run")
+        self.assertNotIn("--archive-file", run)
+
+    def test_a_failed_run_leaves_no_record_for_the_next_shard(self):
+        # A run that did not complete proves nothing about the extraction.
+        result = self.run_script(
+            "run", "core", "--archive-file", str(self.archive),
+            extra_env={"PARTITIONS_FAKE_RUN_STATUS": "100"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.provenance.exists())
+
     def test_a_failed_extraction_leaves_nothing_to_reuse(self):
         self.assertEqual(self.check_parts().returncode, 0)
         self.archive.write_bytes(b"a corrupt archive")
@@ -859,13 +882,14 @@ class PartActionTests(ScriptScenario):
                 result = self.run_part("--part", f"{index}/3")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = self.nextest_calls()
-                # The part's single run is the only nextest call: it extracts
-                # the archive on its first (and only) use, like every archive run.
+                # The part's single run is the only nextest call: the first
+                # part extracts the archive, and the later parts on the same
+                # checkout reuse that extraction.
                 self.assertEqual(len(calls), 1)
                 argv = calls[0]["argv"]
                 self.assertEqual(argv[1], "run")
                 self.assertEqual(argv[argv.index("--partition") + 1], f"hash:{index}/3")
-                self.assertIn("--extract-to", argv)
+                self.assertEqual("--extract-to" in argv, index == 1)
                 self.assertNotIn("Coverage OK", result.stdout)
 
     def test_check_with_parts_proves_the_partition_and_the_part_union(self):

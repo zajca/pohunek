@@ -268,14 +268,14 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
 
     def test_a_test_of_the_consolidated_binary_in_two_shards_stays_rejected(self):
         # No entry allows two shard sources: a heavy test leaked into the
-        # fast shard is a partition bug, not the runtime package overlap.
+        # fast shards is a partition bug, not the runtime package overlap.
         name = f"hermes_package::{self.MODULE_CASES['hermes_package']}"
-        self.artifact("nextest-junit-cli", [(self.BINARY, name, 1.0)])
+        self.artifact("nextest-junit-fast", [(self.BINARY, name, 1.0)])
         self.artifact("nextest-junit-heavy-1", [(self.BINARY, name, 2.0)])
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(
-            "1 test(s) of pohunek-cli::all ran on linux in nextest-junit-cli and nextest-junit-heavy-1",
+            "1 test(s) of pohunek-cli::all ran on linux in nextest-junit-fast and nextest-junit-heavy-1",
             result.stderr,
         )
 

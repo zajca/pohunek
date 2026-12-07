@@ -41,11 +41,7 @@ JOB_JUNIT: dict[str, tuple[str, ...]] = {
     "platform-contracts": ("macos-lane-junit",),
     "macos-tier": ("macos-tier-junit",),
     "hermes-compatibility-macos": ("hermes-macos-junit",),
-    "fast-tests": (
-        "nextest-junit-core",
-        "nextest-junit-daemon",
-        "nextest-junit-cli",
-    ),
+    "fast-tests": ("nextest-junit-fast",),
     "integration": ("nextest-junit-heavy-1", "nextest-junit-heavy-2", "nextest-junit-heavy-3"),
 }
 

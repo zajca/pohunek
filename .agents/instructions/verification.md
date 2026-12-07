@@ -67,7 +67,8 @@ because the Hermes macOS job runs in every run that starts the tier, and the
 lane passes it under the Hermes macOS job's own condition, so neither repeats
 what that job runs. Whenever the lane leaves those tests out, the `test
 selection verdict` fails a run whose Hermes macOS job did not pass. The `test
-duplicates (same OS)` job of the main and nightly tiers reads the JUnit
+selection verdict` job also runs the same-OS duplicate check in the main and
+nightly tiers: it reads the JUnit
 report of every `ci.yml` test job with `scripts/test-duplicates` and fails on
 a test that two jobs of the same OS ran, unless `scripts/test-duplicates.json`
 allows it with a reason. A new JUnit artifact must be named there with its OS
@@ -763,8 +764,8 @@ them with the ignored `regenerate_lifecycle_result_baseline` and
 3,000 lines in `file_size_ratchet_baseline.txt`; a listed file may only shrink
 and a new file may not cross the limit (lower the baseline with the ignored
 `regenerate_file_size_baseline` test). The committed baseline cannot tell a
-split from an entry that was raised by hand, so the `file-size ratchet (merge
-base)` job runs `cargo xtask file-size --base <the base commit>` on every
+split from an entry that was raised by hand, so the `docs check` job runs
+`cargo xtask file-size --base <the base commit>` beside the docs check on every
 event: no entry may exceed the count the baseline held at the merge base, and
 the hermetic test of the committed baseline runs beside it. A file that
 genuinely cannot be split declares the raise with
