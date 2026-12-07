@@ -835,11 +835,12 @@ enum IndexAction {
     /// signs the documents hosts install from, `verified` for the key of the
     /// verified tier. A key record can never change tier afterwards, and a key
     /// of one tier cannot sign a document of the other. One key signs one tier:
-    /// a key id the other tier already endorses is refused, so the other
-    /// tier's record is passed with `--other-tier-record` (required for
-    /// `--scope verified`). The window must span at least one index lifetime
-    /// (14 days), at most 366 days, and end in the future. The record is
-    /// verified against the endorser's public key before it is written.
+    /// a key id the other tier already endorses is refused by reading that
+    /// tier's record beside `--output` (`official.record.json` /
+    /// `verified.record.json`), and `--other-tier-record` adds a record
+    /// published somewhere else. The window must span at least one index
+    /// lifetime (14 days), at most 366 days, and end in the future. The record
+    /// is verified against the endorser's public key before it is written.
     Endorse {
         /// Key file of the endorsing root (owner-private, 64 hex characters).
         #[arg(long, value_name = "FILE")]
@@ -850,9 +851,11 @@ enum IndexAction {
         /// Scope of the record: `official` or `verified`.
         #[arg(long, value_name = "SCOPE")]
         scope: String,
-        /// Key record of the other tier, to refuse a key id endorsed twice.
+        /// Key record of the other tier, for a record published outside the
+        /// output's directory, to refuse a key id endorsed twice.
         ///
-        /// Required with `--scope verified`; optional with `--scope official`.
+        /// The other tier's record beside `--output` is always read; this flag
+        /// adds one more and never replaces it.
         #[arg(long, value_name = "FILE")]
         other_tier_record: Option<PathBuf>,
         /// First Unix second the index key may sign.

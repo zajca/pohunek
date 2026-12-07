@@ -398,9 +398,15 @@ without breaking that signature. A tier mismatch is `ScopeMismatch`, which
 reports the tier the document names, or `None` when its `scope` names no tier:
 the check runs before a key record's endorsement is verified, so the document's
 own text is never echoed into the caller's log. One key signs one tier, and
-`cargo xtask index endorse --other-tier-record` refuses a key id the other tier
-already endorses; nothing in a document can show that, because an official
-document carries only official records. A host reads the official tier only: the
+`cargo xtask index endorse` refuses a key id the other tier already endorses;
+nothing in a document can show that, because an official document carries only
+official records. The check needs nothing from the caller: the two records are
+published side by side as `keys/official.record.json` and
+`keys/verified.record.json`, so the command reads the other tier's record beside
+its `--output` and refuses a key id that record endorses
+(`crates/xtask/src/plugin_index.rs`, `refuse_double_endorsement`).
+`--other-tier-record` only adds a record published outside that directory. A host
+reads the official tier only: the
 install path verifies `official-index-v1.json`/`official-index-v2.json` and the
 stored `official-v1.json`/`official-v2.json` copies as `IndexScope::Official`
 (`crates/daemon/src/packages/mod.rs`, `doctor.rs`), so a verified-tier document

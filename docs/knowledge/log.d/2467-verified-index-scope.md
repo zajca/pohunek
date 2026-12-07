@@ -25,10 +25,14 @@
   refuses any other name with the name it was given; `index build`,
   `index attach` and `index verify` take a `--scope` that defaults to
   `official`, and `index build` refuses a `--key-record` of the other tier.
-  `index endorse --other-tier-record` refuses a key id the other tier already
-  endorses (required with `--scope verified`): one key signs one tier, which
-  nothing in a document can show, because an official document carries only
-  official records. This is what lets `pohunekd/pohunek-plugin-index` create and sign
+  `index endorse` refuses a key id the other tier already endorses: one key
+  signs one tier, which nothing in a document can show, because an official
+  document carries only official records. The check is not optional and takes
+  no flag: both records are published side by side in the index repository as
+  `keys/official.record.json` and `keys/verified.record.json`, so the command
+  reads the other tier's record beside its `--output` whatever the caller
+  passes, and `--other-tier-record` only adds a record published elsewhere.
+  This is what lets `pohunekd/pohunek-plugin-index` create and sign
   `keys/verified.record.json`, `verified-index-v1.json` and
   `verified-index-v2.json` in the `index-sign-verified` environment; the index
   repository side is tracked in #2468, which this change unblocks. The key
