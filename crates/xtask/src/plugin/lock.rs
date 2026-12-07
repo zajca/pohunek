@@ -40,7 +40,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use package::{
-    parse_anchor, parse_index_channel, verify_index, IndexEntry, IndexEntryKind,
+    parse_anchor, parse_index_channel, verify_index, IndexEntry, IndexEntryKind, IndexScope,
     IndexVerifierState, KeyId, PackageDigest, RootKey, MAX_ANCHOR_BYTES, MAX_INDEX_BYTES,
     MAX_INDEX_CHANNEL_BYTES, MAX_PLATFORM_BYTES,
 };
@@ -292,6 +292,7 @@ fn read_index(
     let verified = verify_index(
         &bytes,
         &trust.endorser,
+        IndexScope::Official,
         &trust.base_revoked,
         &IndexVerifierState::default(),
         now,
