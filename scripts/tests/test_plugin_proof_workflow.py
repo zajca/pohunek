@@ -235,8 +235,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("plugin-proof-evidence", verdict)
         self.assertIn("name: Name the plugin proof status", verdict)
         self.assertIn("no plugin proof record in this mode", verdict)
-        self.assertIn("a release never publishes with an unproven locked plugin", verdict)
+        # No record status other than `proved` passes, and the step no longer
+        # carries a branch for the `inert` status that nothing writes.
         self.assertIn("unknown proof record status", verdict)
+        self.assertNotIn("inert", verdict)
         # A mode that runs the protocol must never pass with a missing record.
         self.assertIn(
             "if [ \"$MODE\" = release ] || [ \"$NIGHTLY\" = true ]; then", verdict
@@ -905,6 +907,19 @@ class ProofTests(unittest.TestCase):
         self.assertIn(
             "does not match the lock, the core run, the index sequence", result.stderr
         )
+
+    def test_an_empty_lock_is_refused_by_name(self):
+        # A truncated or hand-emptied lock must never be recorded as a proof of
+        # the official set: round 2's gate refused it, and a proof of nothing is
+        # not a proof.
+        directory, bin_dir = self.fixture()
+        lock = json.loads((directory / "lock.json").read_text())
+        lock["entries"] = []
+        (directory / "lock.json").write_text(json.dumps(lock))
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("lists no plugin; an empty official snapshot is not a proof", result.stderr)
+        self.assertFalse((directory / "out" / "plugin-proof-evidence.json").exists())
 
     def test_a_failed_proof_run_fails_with_its_conclusion(self):
         directory, bin_dir = self.fixture(

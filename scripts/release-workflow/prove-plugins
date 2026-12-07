@@ -105,7 +105,6 @@ run() {
   local entries
   entries="$(jq -c '.entries[]' "$lock")" || fail "the lock file $lock is not the official plugin snapshot"
   local evidence="$out_dir/plugin-proof-evidence.json"
-  printf '{"schema_version":1,"status":"proved","plugins":[]}' > "$evidence"
 
   local -a entry_list=()
   local entry
@@ -114,17 +113,19 @@ run() {
     entry_list+=("$entry")
   done <<< "$entries"
   local count="${#entry_list[@]}"
-  if [ "$count" -eq 0 ]; then
-    printf 'prove-plugins: the official snapshot lists no plugin; nothing to prove\n'
-    printf 'evidence: %s\n' "$evidence"
-    return 0
-  fi
+  # An empty snapshot is never a pass. `sync-lock` always writes at least the
+  # official plugins the index admits, so an empty lock means the file was
+  # truncated, emptied by hand or written by a broken sync - and a proof of
+  # nothing must not be recorded as a proof of the official set.
+  [ "$count" -gt 0 ] ||
+    fail "the lock file $lock lists no plugin; an empty official snapshot is not a proof, so nothing was proved"
 
   # One record per locked plugin, filled from the lock and then kept in step
   # through the three phases. The proofs run at the same time, so the
   # per-plugin budget of PROOF_TIMEOUT_SECONDS is wall time shared by all of
   # them, not a queue: a 150-minute job holds every locked plugin's 120 minutes
   # instead of only the first one.
+  printf '{"schema_version":1,"status":"proved","plugins":[]}' > "$evidence"
   local -a repos=() tags=() packages=() versions=() digests=() locks_platforms=()
   local -a sequences=() correlation_ids=() run_ids=() deadlines=() finished=()
   local i
