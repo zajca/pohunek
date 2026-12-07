@@ -32,6 +32,13 @@
   `keys/official.record.json` and `keys/verified.record.json`, so the command
   reads the other tier's record beside its `--output` whatever the caller
   passes, and `--other-tier-record` only adds a record published elsewhere.
+  The file name of `--output` is part of the rule the derivation relies on:
+  `index endorse` refuses an output that is not named `<tier>.record.json`, or
+  whose derived sibling would be the output itself, so no record can carry the
+  other tier's name. The command cannot tell the index repository from another
+  directory, so a record written outside it leaves the derived sibling absent
+  and skips the cross-tier check; the key ceremony runbook therefore writes
+  every record into `$index/keys/` and says so.
   This is what lets `pohunekd/pohunek-plugin-index` create and sign
   `keys/verified.record.json`, `verified-index-v1.json` and
   `verified-index-v2.json` in the `index-sign-verified` environment; the index

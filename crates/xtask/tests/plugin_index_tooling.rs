@@ -133,7 +133,11 @@ impl Tooling {
         };
         tooling.primary = tooling.keygen("primary.key");
         tooling.index_key = tooling.keygen("index.key");
-        tooling.record = tooling.path("index.record.json");
+        // The record the ceremony publishes: the tier's name in the index
+        // repository's `keys/` directory.
+        let keys = tooling.path("keys");
+        std::fs::create_dir_all(&keys).expect("mkdir");
+        tooling.record = keys.join("official.record.json");
         let start = now() - DAY;
         tooling.xtask_ok(&[
             "index",
@@ -1080,7 +1084,9 @@ fn key_material_verifies_under_the_channels_endorser_and_a_successor_list_must_e
         .contains("revocation list signature does not verify"));
 
     // A record endorsed by another root.
-    let foreign_record = tooling.path("foreign.record.json");
+    let foreign = tooling.path("foreign");
+    std::fs::create_dir_all(&foreign).expect("mkdir");
+    let foreign_record = foreign.join("official.record.json");
     tooling.xtask_ok(&[
         "index",
         "endorse",

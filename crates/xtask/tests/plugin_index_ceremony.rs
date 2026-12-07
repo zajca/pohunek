@@ -14,10 +14,11 @@
 //!   parent;
 //! - endorse writes a record the index verifier accepts under the scope it was
 //!   given and refuses windows outside 14..=366 days, an empty or elapsed
-//!   window, a scope that is not a tier, a group-readable key file, an existing
-//!   output, self-endorsement and a key id the other tier's published record
-//!   already endorses (read beside `--output`, with or without the caller
-//!   passing `--other-tier-record`);
+//!   window, a scope that is not a tier, an `--output` that is not named
+//!   `<tier>.record.json`, a group-readable key file, an existing output,
+//!   self-endorsement and a key id the other tier's published record already
+//!   endorses (read beside `--output`, with or without the caller passing
+//!   `--other-tier-record`);
 //! - revoke chains documents with a rising sequence that never drop an id, and
 //!   refuses a forged or tampered previous document, more than 64 ids and the
 //!   endorser's own id;
@@ -89,6 +90,18 @@ impl Ceremony {
 
     fn path(&self, name: &str) -> PathBuf {
         self.env.root().join(name)
+    }
+
+    /// The path the index repository publishes the record of `scope` under, in
+    /// a directory of its own.
+    ///
+    /// `index endorse` refuses any other name, and each scenario keeps its
+    /// records in one directory, so the other tier's record beside them is the
+    /// one that scenario wrote.
+    fn published(&self, case: &str, scope: &str) -> PathBuf {
+        let directory = self.path(case);
+        std::fs::create_dir_all(&directory).expect("mkdir");
+        directory.join(format!("{scope}.record.json"))
     }
 
     fn xtask(&self, args: &[&str]) -> Output {
@@ -226,6 +239,7 @@ impl Ceremony {
         name: &str,
     ) -> PathBuf {
         let record = self.path(name);
+        std::fs::create_dir_all(record.parent().expect("parent")).expect("mkdir");
         let output = self.endorse(endorser, key, scope, other_tier_record, window, &record);
         assert!(
             output.status.success(),
@@ -454,7 +468,7 @@ fn an_endorsed_record_and_a_first_revocation_list_pass_the_index_verifier() {
     assert_eq!(mode_of(&record_file), 0o644);
 
     // The mode holds under the strict umask of the ceremony shell.
-    let strict = ceremony.path("strict.record.json");
+    let strict = ceremony.published("strict", "official");
     let status = ceremony
         .env
         .command("/bin/sh")
@@ -780,9 +794,9 @@ fn endorse_refuses_an_other_tier_record_of_the_same_scope() {
         "official",
         None,
         window,
-        "official.record.json",
+        "same-scope/official.record.json",
     );
-    let record = ceremony.path("other.json");
+    let record = ceremony.published("other", "official");
     let output = ceremony.endorse(
         &primary,
         &other,
@@ -822,6 +836,51 @@ fn endorse_refuses_an_unknown_scope_by_name() {
     assert!(!record.exists(), "a refused scope wrote a record");
 }
 
+/// A record is written under the name of its own tier only. The
+/// one-key-one-tier check reads the file the other tier's name denotes, so an
+/// official record published as `keys/verified.record.json` would be read as
+/// the verified record by the next verified endorsement and the verified record
+/// it replaced would be missed by the official one. The name is refused before
+/// a key file is read, and nothing is written.
+#[test]
+fn endorse_refuses_an_output_named_for_the_other_tier() {
+    let ceremony = Ceremony::new();
+    let primary = ceremony.keygen("primary.key");
+    let index_key = ceremony.keygen("index.key");
+    let start = now() - 60;
+    let window = (start, start + 365 * DAY);
+    let keys = ceremony.path("keys");
+    std::fs::create_dir_all(&keys).expect("mkdir");
+
+    let wrong = keys.join("verified.record.json");
+    let output = ceremony.endorse(&primary, &index_key, "official", None, window, &wrong);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an official record was written as the verified one"
+    );
+    assert!(
+        stderr.contains("must be named `official.record.json`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("verified.record.json"),
+        "the refusal names the output: {stderr}"
+    );
+    assert!(!wrong.exists(), "a refused endorsement wrote a record");
+
+    // The same directory under the tier's own name is accepted, and it reads
+    // the verified record beside it, which does not exist yet.
+    let right = keys.join("official.record.json");
+    let output = ceremony.endorse(&primary, &index_key, "official", None, window, &right);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read_record(&right).scope, "official");
+}
+
 #[test]
 fn endorse_refuses_windows_outside_the_floor_and_the_cap() {
     let ceremony = Ceremony::new();
@@ -831,7 +890,7 @@ fn endorse_refuses_windows_outside_the_floor_and_the_cap() {
 
     let accepted = [14 * DAY, 366 * DAY];
     for (n, window) in accepted.into_iter().enumerate() {
-        let record = ceremony.path(&format!("accepted-{n}.json"));
+        let record = ceremony.published(&format!("window-accepted-{n}"), "official");
         let output = ceremony.endorse(
             &primary,
             &index_key,
@@ -859,7 +918,7 @@ fn endorse_refuses_windows_outside_the_floor_and_the_cap() {
         ((start - 400 * DAY, start - 33 * DAY), "longer than"),
     ];
     for (n, (window, reason)) in refused.into_iter().enumerate() {
-        let record = ceremony.path(&format!("refused-{n}.json"));
+        let record = ceremony.published(&format!("window-refused-{n}"), "official");
         let output = ceremony.endorse(&primary, &index_key, "official", None, window, &record);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "window {window:?} was accepted");
@@ -880,7 +939,7 @@ fn endorse_refuses_a_group_readable_key_file_and_writes_nothing() {
         let seed = std::fs::read_to_string(&unsafe_key.file).expect("seed");
         std::fs::set_permissions(&unsafe_key.file, std::fs::Permissions::from_mode(0o640))
             .expect("chmod");
-        let record = ceremony.path("unsafe.json");
+        let record = ceremony.published("unsafe", "official");
         let output = ceremony.endorse(&primary, &index_key, "official", None, window, &record);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
@@ -910,21 +969,21 @@ fn endorse_refuses_an_existing_output_and_a_self_endorsement() {
     let start = now() - 60;
     let window = (start, start + 365 * DAY);
 
-    let existing = ceremony.path("existing.json");
+    let existing = ceremony.published("existing", "official");
     std::fs::write(&existing, "do not touch\n").expect("write");
     let output = ceremony.endorse(&primary, &index_key, "official", None, window, &existing);
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&existing).expect("read"), b"do not touch\n");
 
+    let link = ceremony.published("link", "official");
     let target = ceremony.path("target.json");
     std::fs::write(&target, "target\n").expect("write");
-    let link = ceremony.path("link.json");
     symlink(&target, &link).expect("symlink");
     let output = ceremony.endorse(&primary, &index_key, "official", None, window, &link);
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&target).expect("read"), b"target\n");
 
-    let own = ceremony.path("own.json");
+    let own = ceremony.published("own", "official");
     let output = ceremony.endorse(&primary, &primary, "official", None, window, &own);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot endorse itself"));
@@ -944,7 +1003,7 @@ fn a_revocation_chain_rises_in_sequence_and_never_drops_an_id() {
         "official",
         None,
         (start, start + 365 * DAY),
-        "record.json",
+        "chain/official.record.json",
     );
 
     let first = ceremony.revoked(&primary, 1, &[&other.key_id], None, "first.json");

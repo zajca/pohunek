@@ -405,7 +405,15 @@ published side by side as `keys/official.record.json` and
 `keys/verified.record.json`, so the command reads the other tier's record beside
 its `--output` and refuses a key id that record endorses
 (`crates/xtask/src/plugin_index.rs`, `refuse_double_endorsement`).
-`--other-tier-record` only adds a record published outside that directory. A host
+`--other-tier-record` only adds a record published outside that directory. The
+file name of `--output` is part of the rule, because it is what the derivation
+reads: `index endorse` refuses a name other than `<tier>.record.json`, or a
+derived sibling that would be the output itself (`refuse_unpublished_output`),
+so a record never carries the other tier's name. The command cannot tell the
+index repository from any other directory, though: a record written outside the
+repository as `<tier>.record.json` leaves the derived sibling absent, and an
+absent sibling passes, so writing a record outside the index repository skips
+the cross-tier check. A host
 reads the official tier only: the
 install path verifies `official-index-v1.json`/`official-index-v2.json` and the
 stored `official-v1.json`/`official-v2.json` copies as `IndexScope::Official`

@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use nix::fcntl::OFlag;
@@ -259,6 +259,17 @@ fn other_tier(scope: IndexScope) -> IndexScope {
     }
 }
 
+/// The file name the index repository publishes the record of `scope` under.
+///
+/// The two records are published side by side as `official.record.json` and
+/// `verified.record.json`, so the name says which tier a record in that
+/// directory belongs to. [`published_record_beside`] derives the other tier's
+/// record from exactly this name, and [`refuse_unpublished_output`] requires
+/// every record the ceremony writes to carry it.
+fn record_file_name(scope: IndexScope) -> String {
+    format!("{}.record.json", scope.as_str())
+}
+
 /// The path of the other tier's record beside the record `output` writes.
 ///
 /// The index repository publishes both records in one directory, as
@@ -271,7 +282,69 @@ fn published_record_beside(output: &Path, scope: IndexScope) -> PathBuf {
     output
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!("{}.record.json", scope.as_str()))
+        .join(record_file_name(scope))
+}
+
+/// `path` with its `.` components dropped and its `..` components folded,
+/// without touching the filesystem.
+///
+/// Two spellings of one path compare equal here, which is what
+/// [`refuse_unpublished_output`] needs: it asks whether two names denote one
+/// file, and a path that does not exist yet cannot be canonicalized.
+fn folded_path(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !folded.pop() {
+                    folded.push(Component::ParentDir);
+                }
+            }
+            other => folded.push(other),
+        }
+    }
+    folded
+}
+
+/// Refuses an `--output` that is not the published record of `scope`.
+///
+/// The one-key-one-tier check reads the record [`published_record_beside`]
+/// derives, so the file name of `--output` is part of the rule that check
+/// relies on: `--scope official` writes `official.record.json` and `--scope
+/// verified` writes `verified.record.json`, the two names the index repository
+/// publishes. A record written under the other tier's name would be read as
+/// that tier's record by the next endorsement of it, and a record under any
+/// third name would be invisible to the check in both directions, so the name
+/// is refused before a key file is read or a file is created.
+///
+/// The derived sibling must also be a different file from the record being
+/// written. The name rule already makes it one, because a tier's name is not
+/// the other tier's; the refusal states the invariant, so the check can never
+/// read the file it is about to write if that rule is ever loosened.
+fn refuse_unpublished_output(output: &Path, scope: IndexScope) -> Result<(), XtaskError> {
+    let expected = record_file_name(scope);
+    let name = output.file_name().and_then(std::ffi::OsStr::to_str);
+    if name != Some(expected.as_str()) {
+        return Err(XtaskError::Usage(format!(
+            "--output `{}` must be named `{expected}`: the index repository publishes the `{}` \
+             record under that name, and the `{}` record beside it is the one the one-key-one-tier \
+             check reads",
+            output.display(),
+            scope.as_str(),
+            other_tier(scope).as_str()
+        )));
+    }
+    let published = published_record_beside(output, other_tier(scope));
+    if folded_path(&published) == folded_path(output) {
+        return Err(XtaskError::Usage(format!(
+            "--output `{}` derives the `{}` record the one-key-one-tier check reads as itself, so \
+             the check would read the record it is about to write",
+            output.display(),
+            other_tier(scope).as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses a key id whose other-tier record is already endorsed.
@@ -297,11 +370,14 @@ fn published_record_beside(output: &Path, scope: IndexScope) -> PathBuf {
 /// fresh index repository before section 2b of the runbook, and of a first
 /// endorsement whose other tier has no key yet. There is then no second
 /// endorsement to refuse, and the only record that can authorize the other
-/// tier's signer is the published one this reads, because the ceremony writes
-/// every record of a tier into that directory under that name. A record kept
-/// outside it is not a published record of the index repository, so it is not
-/// the shortcut this refuses, and `--other-tier-record` is how an owner names a
-/// record the ceremony cannot derive.
+/// tier's signer is the published one this reads, because
+/// [`refuse_unpublished_output`] lets the ceremony write only
+/// `<tier>.record.json` and the ceremony writes that file into the index
+/// repository's `keys/` directory. The command cannot tell that directory from
+/// any other one holding a record of that name: a record written outside the
+/// index repository leaves this check reading a file that does not exist, so
+/// the ceremony never writes one there, and `--other-tier-record` is how an
+/// owner names a record the ceremony cannot derive.
 fn refuse_double_endorsement(
     output: &Path,
     other_tier_record: Option<&Path>,
@@ -363,6 +439,7 @@ fn refuse_endorsed_key_id(
 /// before the output file is created.
 pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskError> {
     let scope = parse_scope(&args.scope)?;
+    refuse_unpublished_output(&args.output, scope)?;
     check_window(args.not_before, args.not_after, now)?;
     let endorser = read_signing_key(&args.endorser_key_file)?;
     let index_key = read_signing_key(&args.key_file)?;
