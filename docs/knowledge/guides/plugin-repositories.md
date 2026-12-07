@@ -536,7 +536,10 @@ repository, not in the plugin's, and that is a deliberate trade-off:
    and runs `pohunek-plugin-kit prove` with the three core binaries extracted
    from the daemon archive. The runtime program of the package never runs. The
    proof merges the per-platform evidence, attests `evidence.json` and uploads
-   `release-proof-<correlation_id>`.
+   `release-proof-<correlation_id>`. The merged document is
+   `{schema_version: 1, correlation_id, core_version, core_commit, core_run_id,
+   repo, tag, package_id, version, package_sha256, index_sequence, platforms}`,
+   where `platforms` maps every locked platform to `{"status": "pass"}`.
 4. **Wait.** One core job polls every run every 60 s, with a 120-minute budget
    per plugin measured as wall time (the proofs run at the same time); the first
    failure or timeout cancels every run still going, and a cancel that is
@@ -544,9 +547,11 @@ repository, not in the plugin's, and that is a deliberate trade-off:
 5. **Collect.** The job downloads the artifact and runs `gh attestation verify
    evidence.json --repo zajca/pohunek --signer-workflow
    zajca/pohunek/.github/workflows/plugin-proof.yml --source-ref <the
-   dispatched ref> --deny-self-hosted-runners`, then checks the content
-   (correlation id, core commit, repository, tag, package and version, the
-   package digest equal to the lock, a pass per locked platform) and the digest
+   dispatched ref> --deny-self-hosted-runners`, then checks the content:
+   `correlation_id`, `core_version`, `core_commit`, `core_run_id`, `repo`, `tag`,
+   `package_id`, `version`, `package_sha256` equal to the lock entry and
+   `index_sequence` equal to the lock, with a pass for every locked platform.
+   It then checks the digest
    of the downloaded release asset. The evidence and the run URL become the
    release evidence.
 6. **Failure.** A 5xx and a secondary rate limit are retried three times with

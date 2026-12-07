@@ -392,13 +392,18 @@ collect() {
     fail "the evidence of $package_id is not attested by $core_repo/.github/workflows/$proof_workflow at $core_ref"
   local passes
   passes="$(jq -r --arg cid "$correlation_id" --arg commit "$core_commit" \
+    --arg core_version "$core_version" --arg core_run_id "$run_id" \
+    --arg index_sequence "$index_sequence" \
     --arg repo "$repo" --arg tag "$tag" --arg package "$sha256" \
     --arg package_id "$package_id" --arg version "$version" \
     --arg platforms "$platforms" '
       def digest(x): x | sub("^sha256:"; "");
       . as $doc
       | ($doc.correlation_id == $cid)
+        and ($doc.core_version == $core_version)
         and ($doc.core_commit == $commit)
+        and ($doc.core_run_id == $core_run_id)
+        and ($doc.index_sequence == $index_sequence)
         and ($doc.repo == $repo)
         and ($doc.tag == $tag)
         and ($doc.package_id == $package_id)
@@ -407,7 +412,7 @@ collect() {
         and (($platforms | fromjson) as $want | $want | all(. as $p | $doc.platforms[$p].status == "pass"))
     ' "$work/evidence.json")"
   [ "$passes" = true ] ||
-    fail "the evidence of $package_id does not match the lock, the core commit or the locked platforms"
+    fail "the evidence of $package_id does not match the lock, the core run, the index sequence or the locked platforms"
 
   local asset="$package_id-$version.tar.zst"
   gh release download "$tag" --repo "$repo" --pattern "$asset" --dir "$work" --clobber ||

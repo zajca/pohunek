@@ -748,13 +748,35 @@ class ProofTests(unittest.TestCase):
         directory, bin_dir = self.fixture(evidence={"core_commit": "f" * 40})
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("does not match the lock, the core commit", result.stderr)
+        self.assertIn(
+            "does not match the lock, the core run, the index sequence", result.stderr
+        )
 
     def test_evidence_of_another_package_is_refused(self):
         directory, bin_dir = self.fixture(evidence={"tag": "v0.1.0"})
         result = self.run_proof(directory, bin_dir)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("does not match the lock, the core commit", result.stderr)
+        self.assertIn(
+            "does not match the lock, the core run, the index sequence", result.stderr
+        )
+
+    def test_evidence_from_another_index_sequence_is_refused(self):
+        # The evidence must name the sequence the lock was taken from, so a proof
+        # of an older admission cannot stand in for the locked one.
+        directory, bin_dir = self.fixture(evidence={"index_sequence": "1796558075"})
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "does not match the lock, the core run, the index sequence", result.stderr
+        )
+
+    def test_evidence_of_another_core_run_is_refused(self):
+        directory, bin_dir = self.fixture(evidence={"core_run_id": "9999"})
+        result = self.run_proof(directory, bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "does not match the lock, the core run, the index sequence", result.stderr
+        )
 
     def test_a_failed_proof_run_fails_with_its_conclusion(self):
         directory, bin_dir = self.fixture(
