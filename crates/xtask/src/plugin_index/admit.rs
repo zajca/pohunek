@@ -17,9 +17,9 @@
 use std::path::{Path, PathBuf};
 
 use package::{
-    check_index_body, parse_core_range, IndexBody, IndexEntry, IndexEntryKind,
+    check_index_body, parse_core_range, IndexBody, IndexEntry, IndexEntryKind, IndexScope,
     INDEX_REFUSED_RUNTIME_IDS, INDEX_SCHEMA_VERSION_2, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES,
-    OFFICIAL_CONTEXT_PACKAGE_PREFIX, OFFICIAL_RUNTIME_PACKAGE_PREFIX, OFFICIAL_SCOPE,
+    OFFICIAL_CONTEXT_PACKAGE_PREFIX, OFFICIAL_RUNTIME_PACKAGE_PREFIX,
 };
 use semver::{Comparator, Op, Version};
 
@@ -345,6 +345,9 @@ fn version_order(added: &EntryFile, existing: &[EntryFile]) -> Result<(), XtaskE
 }
 
 /// Runs the daemon's structural entry rules over `entries`.
+///
+/// Admission admits official entries only, so the probe document is the official
+/// tier.
 fn probe(entries: &[IndexEntry]) -> Result<(), XtaskError> {
     if entries.len() > MAX_INDEX_ENTRIES {
         return Err(XtaskError::Usage(format!(
@@ -355,12 +358,12 @@ fn probe(entries: &[IndexEntry]) -> Result<(), XtaskError> {
     let now = unix_now()?;
     let body = IndexBody {
         schema_version: INDEX_SCHEMA_VERSION_2,
-        scope: OFFICIAL_SCOPE.to_owned(),
+        scope: IndexScope::Official.as_str().to_owned(),
         sequence: now,
         expires_at: now + PROBE_LIFETIME_SECONDS,
         entries: entries.to_vec(),
     };
-    check_index_body(&body, now).map_err(XtaskError::Index)?;
+    check_index_body(&body, IndexScope::Official, now).map_err(XtaskError::Index)?;
     let bytes = serde_json::to_vec(&body).map_err(XtaskError::Json)?;
     if bytes.len() > MAX_INDEX_BYTES {
         return Err(XtaskError::Index(package::IndexError::TooLarge));

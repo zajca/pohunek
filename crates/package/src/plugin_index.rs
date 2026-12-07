@@ -6,10 +6,24 @@
 //! verifies as an index signature and the reverse.
 //!
 //! Trust is exactly two levels deep. The caller names one `endorser` root.
-//! That root endorses index key records directly (scope `official`) and signs
-//! the revocation list embedded in every index document. An index signature
-//! counts only when it comes from such a record; a root key never signs an
-//! index. [`verify_index`] never consults the catalog key chain.
+//! That root endorses index key records directly and signs the revocation list
+//! embedded in every index document. An index signature counts only when it
+//! comes from such a record; a root key never signs an index. [`verify_index`]
+//! never consults the catalog key chain.
+//!
+//! The index has two tiers, [`OFFICIAL_SCOPE`] and [`VERIFIED_SCOPE`]. They are
+//! the same document family, the same key record type and the same verifier,
+//! and the tier lives in two signed places: the body's `scope` (covered by the
+//! index signature) and each key record's `scope` (covered by the endorsement
+//! signature). A scope therefore cannot be relabelled without breaking the
+//! signature that covers it. The caller names the tier it is verifying as
+//! [`IndexScope`]; the verifier takes that expected scope as an explicit input
+//! and requires the body and every key record to carry exactly it. That one
+//! input is what separates the tiers in both directions: a verified key record
+//! never signs an official document (its scope is not the expected one) and an
+//! official key record never satisfies a verified document. The install path of
+//! this build names [`IndexScope::Official`] only, so a verified document never
+//! authorizes a package here.
 //!
 //! The verifier is pure and clock-free: `now` and the persisted marks
 //! ([`IndexVerifierState`]) are explicit inputs. Document validity
@@ -98,8 +112,59 @@ pub const OFFICIAL_RUNTIME_PACKAGE_PREFIX: &str = "pohunek.runtime.";
 /// The prefix belongs to `context` entries; a `runtime` entry never carries it.
 pub const OFFICIAL_CONTEXT_PACKAGE_PREFIX: &str = "pohunek.context.";
 
-/// The only scope an index key record and an index document carry.
+/// The scope of the official tier: the key records and the documents the
+/// official index of `pohunekd/pohunek-plugin-index` is made of.
 pub const OFFICIAL_SCOPE: &str = "official";
+
+/// The scope of the verified tier: a second key hierarchy of the same index
+/// repository, whose key records and documents this build's install path never
+/// reads.
+pub const VERIFIED_SCOPE: &str = "verified";
+
+/// Which tier an index key record and an index body belong to.
+///
+/// The scope is not looked up anywhere: the verifier takes it as an explicit
+/// input, next to the endorser, the persisted marks and the clock, and requires
+/// the document's body and every key record the document carries to carry
+/// exactly that scope. A tier is therefore selected by the caller, never by the
+/// document: a document that names [`IndexScope::Verified`] verifies only when
+/// the caller asks for the verified tier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexScope {
+    /// The official tier, [`OFFICIAL_SCOPE`].
+    Official,
+    /// The verified tier, [`VERIFIED_SCOPE`].
+    Verified,
+}
+
+impl IndexScope {
+    /// The scope string a body or a key record carries for this tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => OFFICIAL_SCOPE,
+            Self::Verified => VERIFIED_SCOPE,
+        }
+    }
+
+    /// Parses a scope name; `None` for every name that is not a tier.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        if text == OFFICIAL_SCOPE {
+            Some(Self::Official)
+        } else if text == VERIFIED_SCOPE {
+            Some(Self::Verified)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for IndexScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Namespace every authorized package id lives in.
 pub const OFFICIAL_NAMESPACE: &str = "pohunek.";
@@ -202,7 +267,8 @@ pub struct IndexBody {
     /// A version in [`SUPPORTED_INDEX_SCHEMA_VERSIONS`], equal to the
     /// envelope's.
     pub schema_version: u64,
-    /// Must equal [`OFFICIAL_SCOPE`].
+    /// Tier of the document: [`OFFICIAL_SCOPE`] or [`VERIFIED_SCOPE`], and it
+    /// must equal the scope the caller verifies for.
     pub scope: String,
     /// Unix seconds of signing; the anti-rollback counter.
     pub sequence: u64,
@@ -220,7 +286,9 @@ pub struct IndexKeyRecord {
     pub key_id: KeyId,
     /// 64 lowercase hex characters of the raw Ed25519 public key.
     pub public_key: String,
-    /// Must equal [`OFFICIAL_SCOPE`].
+    /// Tier of the key: [`OFFICIAL_SCOPE`] or [`VERIFIED_SCOPE`], and it must
+    /// equal the scope the caller verifies for. The endorsement signature
+    /// covers it, so a record can never be relabelled to the other tier.
     pub scope: String,
     /// First Unix second the key may sign.
     pub not_before: u64,
@@ -337,7 +405,7 @@ pub enum IndexEntryRejection {
 }
 
 /// Why an index document was rejected. Carries no document content.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum IndexError {
     /// The document is larger than [`MAX_INDEX_BYTES`].
     #[error("plugin index is too large")]
@@ -397,9 +465,16 @@ pub enum IndexError {
     /// [`MAX_INDEX_KEY_WINDOW_SECONDS`].
     #[error("key validity window is too long")]
     KeyWindowTooLong,
-    /// A key record or the index body has a scope other than `official`.
-    #[error("scope is not official")]
-    ScopeMismatch,
+    /// A key record or the index body carries a scope other than the one the
+    /// caller verifies for.
+    #[error("scope `{found}` is not the expected index scope `{expected}`")]
+    ScopeMismatch {
+        /// Scope the caller requires, [`IndexScope::Official`] for the install
+        /// path of this build.
+        expected: IndexScope,
+        /// Scope the document or the key record carries, as written.
+        found: String,
+    },
     /// A key record is endorsed by a key other than the endorser root.
     #[error("key record endorser is not the designated root")]
     UnknownEndorser,
@@ -646,11 +721,15 @@ struct TrustedIndexKey {
     not_after: u64,
 }
 
-/// Verifies `bytes` as a signed plugin index.
+/// Verifies `bytes` as a signed plugin index of the tier `expected_scope`.
 ///
 /// `endorser` is the one root allowed to endorse index keys and sign the
-/// revocation list. `base_revoked` holds key ids revoked outside the index
-/// (the anchor's list and the catalog state); `state` holds the persisted
+/// revocation list. `expected_scope` is the tier the caller is verifying for:
+/// the body and every key record of the document must carry it, which is what
+/// keeps a verified key from signing an official document and an official key
+/// from satisfying a verified one. The install path of this build names
+/// [`IndexScope::Official`]. `base_revoked` holds key ids revoked outside the
+/// index (the anchor's list and the catalog state); `state` holds the persisted
 /// marks and the key ids earlier indexes revoked. `now` is Unix seconds. An
 /// equal sequence is accepted so an installed index can be re-verified.
 ///
@@ -660,6 +739,7 @@ struct TrustedIndexKey {
 pub fn verify_index(
     bytes: &[u8],
     endorser: &RootKey,
+    expected_scope: IndexScope,
     base_revoked: &BTreeSet<KeyId>,
     state: &IndexVerifierState,
     now: u64,
@@ -698,7 +778,7 @@ pub fn verify_index(
         return Err(IndexError::SignerRevoked);
     }
 
-    let trusted = build_key_set(&envelope.key_records, endorser)?;
+    let trusted = build_key_set(&envelope.key_records, endorser, expected_scope)?;
     let signer = verify_signatures(
         &envelope.signatures,
         &trusted,
@@ -708,7 +788,7 @@ pub fn verify_index(
     )?;
 
     let body = &envelope.index;
-    check_body(body, state, now)?;
+    check_body(body, expected_scope, state, now)?;
     check_entries(body.schema_version, &body.entries)?;
 
     let revoked_key_ids = envelope
@@ -750,10 +830,16 @@ fn verify_revocations(
 fn build_key_set(
     records: &[IndexKeyRecord],
     endorser: &RootKey,
+    expected_scope: IndexScope,
 ) -> Result<BTreeMap<KeyId, TrustedIndexKey>, IndexError> {
     let mut keys: BTreeMap<KeyId, TrustedIndexKey> = BTreeMap::new();
     for record in records {
-        let key = check_key_record(record, endorser, keys.contains_key(&record.key_id))?;
+        let key = check_key_record(
+            record,
+            endorser,
+            expected_scope,
+            keys.contains_key(&record.key_id),
+        )?;
         keys.insert(
             record.key_id.clone(),
             TrustedIndexKey {
@@ -768,10 +854,13 @@ fn build_key_set(
 
 /// The rules one key record must satisfy under `endorser`, in verification
 /// order. `duplicate` says an earlier record of the same document already has
-/// this key id.
+/// this key id. `expected_scope` is the tier the caller verifies for: a record
+/// of the other tier is refused here, which is the check that keeps a verified
+/// key out of an official document and an official key out of a verified one.
 fn check_key_record(
     record: &IndexKeyRecord,
     endorser: &RootKey,
+    expected_scope: IndexScope,
     duplicate: bool,
 ) -> Result<VerifyingKey, IndexError> {
     let public = decode_hex::<PUBLIC_KEY_BYTES>(&record.public_key)
@@ -793,8 +882,11 @@ fn check_key_record(
     if record.not_after - record.not_before > MAX_INDEX_KEY_WINDOW_SECONDS {
         return Err(IndexError::KeyWindowTooLong);
     }
-    if record.scope != OFFICIAL_SCOPE {
-        return Err(IndexError::ScopeMismatch);
+    if record.scope != expected_scope.as_str() {
+        return Err(IndexError::ScopeMismatch {
+            expected: expected_scope,
+            found: record.scope.clone(),
+        });
     }
     if &record.endorsed_by != endorser.id() {
         return Err(IndexError::UnknownEndorser);
@@ -809,8 +901,9 @@ fn check_key_record(
     Ok(key)
 }
 
-/// Parses `bytes` as one index key record and verifies it under `endorser`
-/// with the rules [`verify_index`] applies to each record of a document.
+/// Parses `bytes` as one index key record of the tier `expected_scope` and
+/// verifies it under `endorser` with the rules [`verify_index`] applies to each
+/// record of a document.
 ///
 /// The endorser's own validity window and the revocation lists are not
 /// consulted: this checks the record alone.
@@ -821,6 +914,7 @@ fn check_key_record(
 pub fn verify_key_record_document(
     bytes: &[u8],
     endorser: &RootKey,
+    expected_scope: IndexScope,
 ) -> Result<IndexKeyRecord, IndexError> {
     if bytes.len() > MAX_INDEX_BYTES {
         return Err(IndexError::TooLarge);
@@ -828,7 +922,7 @@ pub fn verify_key_record_document(
     let value = parse_strict(bytes)?;
     let record: IndexKeyRecord =
         serde_json::from_value(value).map_err(|_cause| IndexError::Schema)?;
-    check_key_record(&record, endorser, false)?;
+    check_key_record(&record, endorser, expected_scope, false)?;
     Ok(record)
 }
 
@@ -891,12 +985,17 @@ pub fn index_document_signing_message(bytes: &[u8]) -> Result<Vec<u8>, IndexErro
 /// Checks `body` as [`verify_index`] does after the signatures: scope,
 /// freshness against `now` (sequence at most a day ahead, lifetime within
 /// bounds, not expired) and entry structure. No persisted mark is consulted.
+/// `expected_scope` is the tier the caller verifies for.
 ///
 /// # Errors
 ///
 /// Returns the first violated rule as an [`IndexError`].
-pub fn check_index_body(body: &IndexBody, now: u64) -> Result<(), IndexError> {
-    check_body(body, &IndexVerifierState::default(), now)?;
+pub fn check_index_body(
+    body: &IndexBody,
+    expected_scope: IndexScope,
+    now: u64,
+) -> Result<(), IndexError> {
+    check_body(body, expected_scope, &IndexVerifierState::default(), now)?;
     check_entries(body.schema_version, &body.entries)
 }
 
@@ -955,9 +1054,17 @@ fn verify_one(
         .map_err(|_cause| IndexError::BadSignature)
 }
 
-fn check_body(body: &IndexBody, state: &IndexVerifierState, now: u64) -> Result<(), IndexError> {
-    if body.scope != OFFICIAL_SCOPE {
-        return Err(IndexError::ScopeMismatch);
+fn check_body(
+    body: &IndexBody,
+    expected_scope: IndexScope,
+    state: &IndexVerifierState,
+    now: u64,
+) -> Result<(), IndexError> {
+    if body.scope != expected_scope.as_str() {
+        return Err(IndexError::ScopeMismatch {
+            expected: expected_scope,
+            found: body.scope.clone(),
+        });
     }
     if let Some(high_water) = state.index_high_water {
         if body.sequence < high_water {

@@ -1,0 +1,23 @@
+## Unreleased (2026-12-07, the verified plugin index tier, #2468)
+
+- The plugin index has two tiers, `official` and `verified` (`IndexScope`,
+  `OFFICIAL_SCOPE`, `VERIFIED_SCOPE` in `crates/package/src/plugin_index.rs`).
+  `verify_index`, `verify_key_record_document` and `check_index_body` take the
+  tier they expect as an explicit input instead of hard-coding `official`, and
+  require the body's `scope` (`check_body`) and every key record's `scope`
+  (`check_key_record`) to carry it. A verified key therefore cannot sign an
+  official document and an official key cannot satisfy a verified one, and both
+  scope fields sit inside the signature that covers them, so neither can be
+  relabelled. The official documents, the stored `official-v1.json` /
+  `official-v2.json` copies, the anchor and the channel stay byte-identical;
+  the install path names `IndexScope::Official` and still refuses everything it
+  refused before.
+- `cargo xtask index endorse --scope` accepts `official` and `verified` and
+  refuses any other name with the name it was given; `index build`,
+  `index attach` and `index verify` take a `--scope` that defaults to
+  `official`, and `index build` refuses a `--key-record` of the other tier.
+  This is what lets `pohunekd/pohunek-plugin-index` create and sign
+  `keys/verified.record.json`, `verified-index-v1.json` and
+  `verified-index-v2.json` in the `index-sign-verified` environment. The key
+  ceremony runbook and the plugin index concept and admission guide state the
+  tier model and which check enforces it.

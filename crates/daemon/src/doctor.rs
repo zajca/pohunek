@@ -1288,9 +1288,17 @@ fn plugin_index_check(
             "package_index_state_unreadable: run `pohunek plugin index refresh --repair-state`; fix wrong mode/owner first",
         );
     };
-    // One verification-input source for apply, install and doctor.
+    // One verification-input source for apply, install and doctor. The stored
+    // copy is the official tier document (`official-v1.json`/`official-v2.json`).
     let base = crate::packages::verification_base_revoked(anchor, &catalog_state);
-    let verified = package::verify_index(&stored.bytes, endorser, &base, &index_state, now);
+    let verified = package::verify_index(
+        &stored.bytes,
+        endorser,
+        package::IndexScope::Official,
+        &base,
+        &index_state,
+        now,
+    );
     let verified = match verified {
         Ok(v) => v,
         Err(error) => {

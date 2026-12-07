@@ -34,9 +34,9 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use nix::fcntl::OFlag;
 use package::{
     index_key_record_signing_message, parse_anchor, revocation_signing_message, CatalogSignature,
-    IndexChannel, IndexKeyRecord, KeyId, RevocationBody, SignedRevocations, INDEX_SCHEMA_VERSION,
-    MAX_ANCHOR_BYTES, MAX_INDEX_KEY_WINDOW_SECONDS, MAX_INDEX_LIFETIME_SECONDS, MAX_REVOKED_KEYS,
-    OFFICIAL_SCOPE,
+    IndexChannel, IndexKeyRecord, IndexScope, KeyId, RevocationBody, SignedRevocations,
+    INDEX_SCHEMA_VERSION, MAX_ANCHOR_BYTES, MAX_INDEX_KEY_WINDOW_SECONDS,
+    MAX_INDEX_LIFETIME_SECONDS, MAX_REVOKED_KEYS,
 };
 use zeroize::Zeroizing;
 
@@ -64,6 +64,20 @@ const FIRST_REVOCATION_SEQUENCE: u64 = 1;
 fn parse_key_id(text: &str, what: &str) -> Result<KeyId, XtaskError> {
     KeyId::parse(text)
         .map_err(|_cause| XtaskError::Usage(format!("{what} is not 64 lowercase hex characters")))
+}
+
+/// Parses `--scope`: the tier a key record or an index document belongs to.
+///
+/// An unknown name is refused with the name it gave, so a typo never selects a
+/// tier silently.
+pub(crate) fn parse_scope(text: &str) -> Result<IndexScope, XtaskError> {
+    IndexScope::parse(text).ok_or_else(|| {
+        XtaskError::Usage(format!(
+            "--scope must be `{}` or `{}`, not `{text}`",
+            IndexScope::Official.as_str(),
+            IndexScope::Verified.as_str()
+        ))
+    })
 }
 
 /// Writes `bytes` to the new file `path` with mode 0644, without following a
@@ -171,9 +185,13 @@ fn check_window(not_before: u64, not_after: u64, now: u64) -> Result<(), XtaskEr
     Ok(())
 }
 
-/// Checks `record` with the rules the index verifier applies to a key record
-/// endorsed by `endorser`.
-fn verify_record(record: &IndexKeyRecord, endorser: &VerifyingKey) -> Result<(), XtaskError> {
+/// Checks `record` with the rules the index verifier applies to a key record of
+/// the tier `scope`, endorsed by `endorser`.
+fn verify_record(
+    record: &IndexKeyRecord,
+    endorser: &VerifyingKey,
+    scope: IndexScope,
+) -> Result<(), XtaskError> {
     let refuse = |reason: &str| {
         Err(XtaskError::Usage(format!(
             "the endorsement record is invalid: {reason}"
@@ -198,8 +216,8 @@ fn verify_record(record: &IndexKeyRecord, endorser: &VerifyingKey) -> Result<(),
     if record.not_after - record.not_before > MAX_INDEX_KEY_WINDOW_SECONDS {
         return refuse("the window is longer than 366 days");
     }
-    if record.scope != OFFICIAL_SCOPE {
-        return refuse("the scope is not `official`");
+    if record.scope != scope.as_str() {
+        return refuse(&format!("the scope is `{}`, not `{scope}`", record.scope));
     }
     if record.endorsed_by != KeyId::derive(endorser) {
         return refuse("the endorser id does not match the endorser key");
@@ -230,16 +248,14 @@ fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// Endorses the key in `args.key_file` as an official index key.
+/// Endorses the key in `args.key_file` as an index key of `args.scope`.
 ///
-/// Every refusal and the verification of the signed record happen before the
-/// output file is created.
+/// The record carries the tier `--scope` names, and the record is verified as
+/// that tier before it is written, so a record the daemon would refuse under
+/// the same scope never reaches a file. Every refusal and the verification of
+/// the signed record happen before the output file is created.
 pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskError> {
-    if args.scope != OFFICIAL_SCOPE {
-        return Err(XtaskError::Usage(format!(
-            "--scope must be `{OFFICIAL_SCOPE}`"
-        )));
-    }
+    let scope = parse_scope(&args.scope)?;
     check_window(args.not_before, args.not_after, now)?;
     let endorser = read_signing_key(&args.endorser_key_file)?;
     let index_key = read_signing_key(&args.key_file)?;
@@ -257,7 +273,7 @@ pub(crate) fn endorse(args: &EndorseArgs, now: u64) -> Result<Endorsed, XtaskErr
     };
     let signature = endorser.sign(&index_key_record_signing_message(&record));
     record.signature = hex(&signature.to_bytes());
-    verify_record(&record, &endorser_public)?;
+    verify_record(&record, &endorser_public, scope)?;
 
     write_new_document(&args.output, &document_bytes(&record)?)?;
     Ok(Endorsed {

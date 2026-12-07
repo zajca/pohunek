@@ -376,17 +376,41 @@ one and the reverse. The module is pure: `now`, the persisted marks
 (`IndexVerifierState`) and the revoked key ids are inputs.
 
 **Trust is two levels deep.** The caller passes one `endorser` root. That root
-alone endorses index key records (scope `official`, window at most 366 days)
-and signs the revocation list embedded in every document. An index signature
-counts only when it comes from such a record; a root key, the endorser
-included, is an unknown signer. A record endorsed by another record or by any
-other root, the release CI root included, is `UnknownEndorser`.
+alone endorses index key records (scope `official` or `verified`, window at most
+366 days) and signs the revocation list embedded in every document. An index
+signature counts only when it comes from such a record; a root key, the
+endorser included, is an unknown signer. A record endorsed by another record or
+by any other root, the release CI root included, is `UnknownEndorser`.
+
+**Tiers and the expected scope.** The index has two tiers, `official` and
+`verified` (`IndexScope`, `OFFICIAL_SCOPE` and `VERIFIED_SCOPE` in
+`crates/package/src/plugin_index.rs`). They share the document family, the key
+record type, the signature domains and the revocation list; the tier lives in
+two signed places, the body's `scope` and each key record's `scope`, and the
+verifier takes the tier it requires as an explicit input beside the endorser,
+the marks and the clock. `verify_index` requires the body to carry exactly the
+expected scope (`check_body`) and every key record to carry it (`check_key_record`),
+which is what separates the tiers in both directions: a verified key record
+never satisfies an official document, and an official key record never
+satisfies a verified document. Both scope fields are inside the message their
+signature covers, so a record or a body cannot be relabelled to the other tier
+without breaking that signature. A host reads the official tier only: the
+install path verifies `official-index-v1.json`/`official-index-v2.json` and the
+stored `official-v1.json`/`official-v2.json` copies as `IndexScope::Official`
+(`crates/daemon/src/packages/mod.rs`, `doctor.rs`), so a verified-tier document
+never authorizes a package on a host, whatever it lists. The verified tier
+exists for the index repository's second key hierarchy (`keys/verified.record.json`,
+`verified-index-v1.json`/`verified-index-v2.json`, environment
+`index-sign-verified`); it is created and signed with the same ceremony under
+`--scope verified` (see the [key ceremony runbook](../runbooks/plugin-index-keys.md)).
+Both tiers share the primary endorsing root and the anchor/channel path, whose
+bytes do not change.
 
 **Document.** `{schema_version, index, key_records, signatures, revocations}`,
 every object `deny_unknown_fields`, 1 MiB, parsed with the strict JSON subset
 of the catalog. `index` is `{schema_version, scope, sequence, expires_at,
 entries}`; a schema 1 entry is `{package_id, runtime_id, version, digest, url,
-platforms, core}`. `revocations` is `{revocations: {schema_version, sequence,
+platforms, core}`, and `scope` is the tier `official` or `verified`. `revocations` is `{revocations: {schema_version, sequence,
 revoked_key_ids}, signature}` and is required, so a revocation cannot be
 withheld separately from the index. Signatures cover the domain prefix plus
 the canonical bytes of the member as parsed:
@@ -440,9 +464,10 @@ runtime reference from `official-index-v1.json`, with no fallback: a daemon that
 predates schema 2 cannot read the schema 2 document, so a runtime install keeps
 needing the schema 1 file.
 
-**Residual risk of the shared key scope.** Index key records and documents keep
-the single scope `official`; the separation of the kinds lives in the verifier
-rules above, not in a second key hierarchy. The same index key could already list
+**Residual risk of the single key scope per tier.** One key signs every entry of
+its tier, runtime and context alike; the separation of the kinds lives in the
+verifier rules above, not in a per-kind key hierarchy. The same index key could
+already list
 a runtime package that executes code, so a context entry does not widen what a
 stolen index key can do, but it is a second thing it can do: a stolen key could
 list a malicious `pohunek.context.assistant`, which changes the knowledge an
@@ -454,8 +479,9 @@ entries: a document lives at most 14 days (`LifetimeTooLong`, `Expired`), the
 sequence cannot lead the host clock by more than a day, the endorser root can
 revoke the key at any time, and every install shows the resolved package, version
 and digest before it writes. Per-kind key scopes (a `kinds` allow-list on the key
-record) are the next step if that risk is not acceptable. The verified scope
-itself is deferred to #1619 (see
+record) are the next step if that risk is not acceptable. The tier separation
+itself is enforced, not deferred: a verified key cannot sign an official
+document and the reverse (see "Tiers and the expected scope" above and
 [Admission through the index](../guides/plugin-repositories.md#admission-through-the-index)).
 
 **Freshness.** `sequence` is the Unix second of signing. A sequence below the
@@ -472,7 +498,8 @@ is `SignerRevoked`.
 **Verification order** (first failure wins): size, strict parse, schema
 version, typed decode, limits (256 entries, 4 key records, 4 signatures, 64
 revoked ids); endorser window; revocation signature and sequence; revoked set;
-key records; signatures; body scope, sequence, lifetime, expiry; entry
+key records (each one's body scope against the expected tier); signatures; body
+scope against the expected tier, sequence, lifetime, expiry; entry
 structure (platforms, URL of printable ASCII up to 512 bytes, core string of
 1..=128 bytes that is not parsed, no duplicate `(package_id, version)` or
 digest, one-to-one package and runtime ids). `parse_index_envelope` runs only

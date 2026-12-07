@@ -24,9 +24,9 @@ use package::registry::RegistryError;
 use package::{
     index_key_record_signing_message, index_signing_message, parse_index_channel,
     revocation_signing_message, verify_index, AnchorFile, CatalogSignature, IndexBody,
-    IndexChannel, IndexChannelError, IndexEntry, IndexError, IndexKeyRecord, IndexVerifierState,
-    KeyId, PackageDigest, RevocationBody, RootKey, SignedRevocations, VerifiedIndex,
-    INDEX_SCHEMA_VERSION, MAX_INDEX_CHANNEL_BYTES, MAX_REVOKED_KEYS,
+    IndexChannel, IndexChannelError, IndexEntry, IndexError, IndexKeyRecord, IndexScope,
+    IndexVerifierState, KeyId, PackageDigest, RevocationBody, RootKey, SignedRevocations,
+    VerifiedIndex, INDEX_SCHEMA_VERSION, MAX_INDEX_CHANNEL_BYTES, MAX_REVOKED_KEYS,
 };
 use protocol::{PackageId, PackageVersion, RuntimeId};
 use sha2::{Digest as _, Sha256};
@@ -136,7 +136,14 @@ fn index_bytes(signer: &str, sequence: u64, revocation_sequence: u64, revoked: &
 }
 
 fn verify_with(bytes: &[u8], state: &IndexVerifierState) -> Result<VerifiedIndex, IndexError> {
-    verify_index(bytes, &root("endorser-root"), &BTreeSet::new(), state, NOW)
+    verify_index(
+        bytes,
+        &root("endorser-root"),
+        IndexScope::Official,
+        &BTreeSet::new(),
+        state,
+        NOW,
+    )
 }
 
 /// A verified index signed by K with `sequence` offsets from [`BASE`].

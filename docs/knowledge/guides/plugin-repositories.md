@@ -352,10 +352,15 @@ install by id.
 - The index CI checks that the submitter controls the source repository, the
   archive digest, the release attestation, and runs the kit proof against the
   current core release and the nightly core. A named reviewer approves.
-- An official entry (a `pohunek.*` id) is admitted to the official scope.
-  The index admits only official entries and carries no verified tier: a
-  verified scope is deferred to #1619, so non-`pohunek.*` package ids are not
-  admitted at all (the [trust model](runtime-packages.md#trust-model)).
+- An official entry (a `pohunek.*` id) is admitted to the official scope. The
+  index now has a second, `verified`, key tier (`keys/verified.record.json`,
+  `verified-index-v1.json`/`verified-index-v2.json`, environment
+  `index-sign-verified`), and a key of one tier can never sign the other tier's
+  documents; a host, however, reads the official tier only, so a non-`pohunek.*`
+  package id still installs by nothing but its digest: a verified-tier admission
+  has no consumer in a shipped daemon yet (the [trust
+  model](runtime-packages.md#trust-model), the
+  [key ceremony runbook](../runbooks/plugin-index-keys.md)).
 - A plugin archive is accepted only when both of these hold:
   - `gh attestation verify <archive> --repo <source.repo> --signer-workflow
     zajca/pohunek/.github/workflows/plugin-release.yml --signer-digest <object
@@ -402,13 +407,17 @@ install by id.
 The remaining open items of #2467 are the accepted design, recorded here so
 every checkbox links one doc line:
 
-- Verified scope: only the `official` scope exists (`OFFICIAL_SCOPE`,
-  `crates/package/src/plugin_index.rs:101`); the separation of runtime and
-  context entries lives in the verifier rules, not in a second key
-  hierarchy. A verified scope, where a verified key cannot sign official
-  documents and the reverse, is deferred to #1619 (owner ruling
-  q-8e5ac9ab1a6a). The shared scope keeps one residual risk; per-kind key
-  scopes are the next step if that risk is not acceptable (see the
+- Verified scope: the index has two tiers, `official` and `verified`
+  (`IndexScope`, `OFFICIAL_SCOPE` and `VERIFIED_SCOPE` in
+  `crates/package/src/plugin_index.rs`). `verify_index` takes the tier it
+  expects as an explicit input and requires the body's `scope`
+  (`check_body`) and every key record's `scope` (`check_key_record`) to carry
+  it, so a verified key cannot sign an official document and an official key
+  cannot satisfy a verified one; both fields are inside the signature that
+  covers them, so neither can be relabelled. A host reads the official tier
+  only. The separation of runtime and context entries still lives in the
+  verifier rules, and per-kind key scopes remain the next step if the residual
+  risk is not acceptable (see the
   [plugin index](../concepts/runtime-catalog.md#plugin-index)).
 - Key records are their own type: `IndexKeyRecord` (`plugin_index.rs:210`)
   under its own signature domain `pohunek-plugin-index-key-record-v1`

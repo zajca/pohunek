@@ -1028,6 +1028,7 @@ async fn marks_persisted_before_a_crash_gate_the_retry_and_damaged_state_is_kept
     let verified = package::verify_index(
         &document,
         &keys.root_key(),
+        package::IndexScope::Official,
         &std::collections::BTreeSet::new(),
         &package::IndexVerifierState::default(),
         now(),
