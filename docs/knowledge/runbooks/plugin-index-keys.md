@@ -223,7 +223,7 @@ one.
    ```sh
    umask 077; d=$(mktemp -d /dev/shm/pohunek-index-XXXXXX)
    index=../pohunek-plugin-index
-   ( cd "$index" && git rm keys/official.record.json )
+   ( cd "$index" && rm keys/official.record.json )
    cargo xtask catalog keygen --output "$d/official-index.key"
    cp <offline-medium>/<primary-seed> "$d/primary.key"
    now=$(date -u +%s)
@@ -235,17 +235,19 @@ one.
 
    The deletion is a working-tree change, not a change of its own in the
    repository: step 3 commits the record of `K'` at the path the record of `K`
-   had, so the pull request replaces the record and the path keeps its name. A
-   refused endorsement leaves the record deleted and none in its place;
-   `git -C "$index" checkout -- keys/official.record.json` restores the record
-   of `K` before the retry, so a failed rotation leaves the repository as it
-   was. The one-key-one-tier rule applies to `K'` exactly as in section 1: the
-   command reads the record beside its output,
+   had, so the pull request replaces the record and the path keeps its name. It
+   is a plain `rm`, not `git rm`: `git rm` also removes the `keys/` directory
+   once it is empty, and the endorsement would then fail because the directory
+   it writes into is gone. A refused endorsement leaves the record deleted and
+   none in its place; `git -C "$index" checkout -- keys/official.record.json`
+   restores the record of `K` before the retry, so a failed rotation leaves the
+   repository as it was. The one-key-one-tier rule applies to `K'` exactly as
+   in section 1: the command reads the record beside its output,
    `"$index/keys/verified.record.json"`, and refuses `K'` by name if the
    verified tier already endorses it, so a replacement is always a new key from
    `catalog keygen`, never a key of the other tier and never a copy of the
    leaked one. The verified tier rotates the same way, with
-   `git rm keys/verified.record.json` and `--scope verified` writing
+   `rm keys/verified.record.json` and `--scope verified` writing
    `"$index/keys/verified.record.json"`, which reads
    `"$index/keys/official.record.json"` beside it. Skip section 1's
    `index revoke` and `shred -u`: the primary seed stays staged until step 2
