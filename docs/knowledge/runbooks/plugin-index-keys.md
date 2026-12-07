@@ -190,18 +190,45 @@ tiers' keys, and the tier lives in the documents.
 
 Revoke `K`, introduce its replacement `K'` and swap the secret in one step, so
 there is no window in which the published index is signed by a revoked key.
-Run the commands as in section 1, from the checkout of this repository at the
+Run the commands of section 1, from the checkout of this repository at the
 release tag, with `index=../pohunek-plugin-index` naming the index repository
-checkout:
+checkout. The record of `K'` replaces the record of `K` in place, so the old
+record is deleted first: every output path must not exist yet, and a record of
+a tier is always published under the tier's own name, never under a temporary
+one.
 
-1. Create `K'` and its record as in section 1 (the private `$d`,
-   `catalog keygen`, the staged `$d/primary.key`, then `index endorse` writing
-   `"$index/keys/official.record.json"` with a fresh window). The
-   one-key-one-tier rule applies to `K'` exactly as in section 1: the command
-   reads the record beside its output, `"$index/keys/verified.record.json"`,
-   and refuses `K'` by name if the verified tier already endorses it, so a
-   replacement is always a new key from `catalog keygen`, never a key of the
-   other tier and never a copy of the leaked one. Skip section 1's
+1. Delete the record of `K` from the index repository checkout and create `K'`
+   with its record, the commands of section 1 in the same order, writing the
+   new record to the path the old one had:
+
+   ```sh
+   umask 077; d=$(mktemp -d /dev/shm/pohunek-index-XXXXXX)
+   index=../pohunek-plugin-index
+   ( cd "$index" && git rm keys/official.record.json )
+   cargo xtask catalog keygen --output "$d/official-index.key"
+   cp <offline-medium>/<primary-seed> "$d/primary.key"
+   now=$(date -u +%s)
+   cargo xtask index endorse --endorser-key-file "$d/primary.key" \
+     --key-file "$d/official-index.key" --scope official \
+     --not-before "$now" --not-after $((now + 31536000)) \
+     --output "$index/keys/official.record.json"
+   ```
+
+   The deletion is a working-tree change, not a change of its own in the
+   repository: step 3 commits the record of `K'` at the path the record of `K`
+   had, so the pull request replaces the record and the path keeps its name. A
+   refused endorsement leaves the record deleted and none in its place;
+   `git -C "$index" checkout -- keys/official.record.json` restores the record
+   of `K` before the retry, so a failed rotation leaves the repository as it
+   was. The one-key-one-tier rule applies to `K'` exactly as in section 1: the
+   command reads the record beside its output,
+   `"$index/keys/verified.record.json"`, and refuses `K'` by name if the
+   verified tier already endorses it, so a replacement is always a new key from
+   `catalog keygen`, never a key of the other tier and never a copy of the
+   leaked one. The verified tier rotates the same way, with
+   `git rm keys/verified.record.json` and `--scope verified` writing
+   `"$index/keys/verified.record.json"`, which reads
+   `"$index/keys/official.record.json"` beside it. Skip section 1's
    `index revoke` and `shred -u`: the primary seed stays staged until step 2
    has run.
 2. Write the next revocation list with the primary, keeping every id of the
@@ -215,9 +242,11 @@ checkout:
    shred -u "$d/primary.key"
    ```
 
-3. In one pull request to the index repository, commit the record of `K'`
-   (`keys/official.record.json`) and replace `revocations/revocations.json`
-   with the new list.
+3. In one pull request to the index repository, commit the record of `K'` at
+   `keys/official.record.json`, replacing the record of `K` deleted in step 1,
+   and replace `revocations/revocations.json` with the new list written in
+   step 2. The pull request carries the new record in place of the old one; the
+   path keeps its name, so nothing is renamed.
 4. Replace `INDEX_SIGNING_KEY_OFFICIAL` with the seed of `K'` (section 2) and
    dispatch the sign workflow.
 
