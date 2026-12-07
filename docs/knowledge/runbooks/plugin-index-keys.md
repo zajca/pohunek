@@ -205,27 +205,21 @@ No release of this repository needs a new anchor or channel for the verified
 tier: the anchor and the channel name the primary root, which endorses both
 tiers' keys, and the tier lives in the documents.
 
-### The verified tier
-
-The index repository signs a second tier with its own key and environment:
-`keys/verified.record.json` endorsed by the same primary, the environment
-`index-sign-verified` (branch `main` only, administrator bypass off) and its
-secret `INDEX_SIGNING_KEY_VERIFIED`:
-
-```sh
-gh secret set INDEX_SIGNING_KEY_VERIFIED --env index-sign-verified \
-  --repo pohunekd/pohunek-plugin-index < "$d/verified-index.key"
-shred -u "$d/verified-index.key"; rmdir "$d"
-```
-
-The `sign-verified` job of `sign.yml` is inert by construction and never fails
-a run over a missing half of the setup: it does nothing while
-`keys/verified.record.json` is not admitted or while the environment holds no
-secret, it refuses a seed whose derived public key differs from that record,
-and it signs the two verified documents into the same `index-<sequence>`
-release as the official pair. Until the verified scope lands (#1619), the
-verified tier signs the same `official/` entries as the official tier: it is a
-second signature by a second key, not a second package list.
+This ceremony has not been run: no `keys/verified.record.json` is committed to
+the index repository and `index-sign-verified` holds no
+`INDEX_SIGNING_KEY_VERIFIED`. While either half is missing the verified jobs of
+`sign.yml` are inert, `build-verified` printing `publish=false` and
+`sign-verified` exiting 0 with one notice, so no run fails over the missing
+half. Finishing both halves does not yet make the tier sign: `sign.yml` runs
+`xtask` at its `CORE_TAG`, still `v0.45.0`, and that release's `index build`
+has no `--scope` and refuses a key record whose scope is not `official`
+(`crates/xtask/src/plugin_index.rs:201` at that tag), so `build-verified` would
+fail on `keys/verified.record.json` instead of signing. The tier signs only
+after the index repository bumps `CORE_TAG` past `v0.45.0` to a core release
+that carries the tier-aware `index build`, and passes `--scope verified` to
+that tier's `index build`, `index attach` and `index verify`; on this core all
+three default to `official` and refuse the mismatch
+(`crates/xtask/src/plugin_index/build.rs:223`).
 
 ## 3. Rotate or revoke after a leak or loss
 
