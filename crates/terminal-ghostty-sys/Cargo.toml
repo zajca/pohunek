@@ -21,6 +21,10 @@ fault-injection = []
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# `libghostty` compiles the real seam and `tests/headless.rs`, `fault-injection`
+# the error path those tests drive, so `cargo t -p pohunek-terminal-ghostty-sys`
+# covers them without `--all-features` (it needs `LIBGHOSTTY_VT_DIR` either way).
+pohunek-terminal-ghostty-sys = { path = ".", features = ["libghostty", "fault-injection"] }
 base64 = { workspace = true }
 
 # The workspace lint table, copied here (a crate cannot extend

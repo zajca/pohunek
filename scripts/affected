@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""`scripts/affected` (the local `cargo ta` replacement): the fast tests a change can break, without compiling a classifier.
+
+`cargo xtask affected` owns the reviewed classification, and CI keeps using it
+(`cargo xtask affected ci`). The local loop cannot afford to build it: `xtask`
+links `pohunek-cli`, so `cargo run -p xtask` rebuilt cli, the daemon chain and
+xtask itself whenever the previous build unified their features differently --
+and `cargo t` (the whole workspace) always does.
+
+This script applies the part of that classification that needs no rules table:
+
+* a path inside a workspace member's directory selects that member;
+* a path under `crates/` also selects `xtask`, whose repository ratchet and
+  guard tests scan those sources;
+* a manifest or the lockfile selects every test (the dependency diff decides);
+* a path on the reviewed non-Rust allowlist selects nothing;
+* every other path selects every test, which is `cargo xtask affected`'s
+  unmapped-path fallback.
+
+The reviewed rules also map a few paths *outside* every member directory to
+specific members: the knowledge bundle, the public API reference, the SDK
+fixtures, the CI value checks and the script suite. Those are mirrored in
+[`OUT_OF_PACKAGE_RULES`], and the emulated rules are deliberately coarse.
+
+The selection is closed over the reverse normal and build dependencies plus one
+dev-dependency hop, exactly like `cargo xtask affected`, and runs
+`cargo nextest run --profile fast -p <package>...` so cargo builds only those
+packages' test binaries instead of the whole workspace.
+
+The selection is always a **superset** of `cargo xtask affected`'s: the xtask
+unit test `the_script_selects_a_superset_of_the_reviewed_rules` compares both
+over every tracked path, so a reviewed rule this script does not know fails that
+test rather than silently dropping tests from the loop. `--classify` prints that
+comparison's input.
+
+Usage:
+
+    scripts/affected             # fast tests of the changed packages and their dependents
+    scripts/affected --print     # per-file reasons and the command; runs nothing
+    scripts/affected some_test_name  # everything after the options goes to cargo nextest
+    scripts/affected --base REF --print
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Cargo alias that runs the cost-filtered fast nextest loop; reusing its name
+# keeps the profile and the feature flags identical to `cargo t`.
+FAST_LOOP_ALIAS = "t"
+
+# Revisions tried in order when `--base` is absent, as in `cargo xtask affected`.
+DEFAULT_BASES = ("origin/main", "main")
+
+# Packages whose binaries the fast fixtures spawn from beside the test
+# executable, with the feature the binary needs: `pohunek` (cli), `pohunekd`
+# (daemon), `pohunek-sessiond` (session-worker) and `pohunek-test-reaper`
+# (test-support). `cargo nextest run -p` builds only the selected packages, so a
+# narrowed run places the ones that are not selected first; building them from
+# the same default-feature world as the test build keeps cargo from recompiling
+# them again for the tests.
+SPAWNED_BINARIES = (
+    ("pohunek-cli", "pohunek", ("test-util",)),
+    ("pohunek-daemon", "pohunekd", ("test-util",)),
+    ("pohunek-session-worker", "pohunek-sessiond", ("test-util",)),
+    ("pohunek-test-support", "pohunek-test-reaper", ()),
+)
+
+# Sources whose tests `xtask` reads although no Cargo edge selects it: the
+# repository ratchet and guard tests scan `crates/`, and the SDK timing ratchet
+# scans `sdk/ts`.
+XTASK_SCANNED_DIRS = ("crates",)
+
+# Out-of-package and cross-package paths of `RULES` (in
+# `crates/xtask/src/affected/mod.rs`) that select members although the member's
+# own directory and the reverse dependencies do not. Each entry is
+# `(kind, value, members)`: `dir` covers the directory and everything below it,
+# `file` one path, and `everything` escalates the path to the whole fast suite,
+# which is always a superset of what the reviewed rules select. Escalate rather
+# than narrow when the precision is not worth the maintenance.
+OUT_OF_PACKAGE_RULES = (
+    # The knowledge bundle the assistant and CLI fixtures read at run time.
+    ("dir", "docs/knowledge", ("pohunek-knowledge", "xtask")),
+    # The public API reference whose error codes protocol's task_errors test pins.
+    ("file", "docs/public-api.md", ("pohunek-protocol",)),
+    # SDK fixtures and the timing ratchet that scans the SDK test sources.
+    ("dir", "sdk/ts", ("xtask", "pohunek-client")),
+    # CI values that xtask's affected and release scenarios compare with code.
+    ("file", ".github/workflows/ci.yml", ("xtask",)),
+    ("file", ".github/workflows/release.yml", ("pohunek-cli",)),
+    ("file", ".github/workflows/release-build.yml", ("pohunek-cli",)),
+    ("file", ".github/scripts/ci-retry", ("xtask",)),
+    ("file", ".github/scripts/pinned-cache-offline", ("xtask",)),
+    # The script suite: the release smoke suite the CLI tests run, and the
+    # receipt and provisioning inputs of xtask and session-worker tests.
+    ("dir", "scripts", ("pohunek-cli", "xtask")),
+    ("file", "scripts/gate-receipt", ("pohunek-session-worker",)),
+    # Fixtures another package's tests read although it is not a dependent.
+    ("dir", "crates/daemon/src", ("pohunek-protocol",)),
+    ("dir", "crates/netbird/tests/fixtures", ("pohunek-cli", "pohunek-client")),
+    ("file", "crates/cli/src/hermes_integration/assets/pohunek/_pohunek_reporter.py", ("pohunek-daemon",)),
+    ("file", "crates/xtask/src/affected/mod.rs", ("pohunek-daemon",)),
+    # The official package and compatibility trees: several members, tests of
+    # several members, and no inner loop worth narrowing.
+    ("dir", "packaging", "everything"),
+    ("dir", "runtime-packages", "everything"),
+    ("dir", "compat", "everything"),
+)
+
+# Reviewed non-Rust allowlist, mirrored from `Effect::NoRustTests` in
+# `crates/xtask/src/affected/mod.rs`; a directory entry covers every file below
+# it, and [`OUT_OF_PACKAGE_RULES`] names the exceptions. A path this list does
+# not cover selects every test.
+NO_RUST_TESTS_DIRS = (
+    "changelog.d",
+    "docs",
+    "assets",
+    "sdk/ts",
+    ".github",
+    ".github/scripts",
+    ".claude",
+    ".agents",
+)
+NO_RUST_TESTS_FILES = (
+    "package.json",
+    "bun.lock",
+    ".bun-version",
+    "eslint.config.js",
+    "LICENSE",
+    "bacon.toml",
+)
+# Root-level files by prefix and suffix (`tsconfig*.json`, `README.md`).
+NO_RUST_TESTS_ROOT_PREFIXES = ("tsconfig",)
+NO_RUST_TESTS_ROOT_SUFFIXES = (".md",)
+
+# Git variables that move git to another repository, index or object store;
+# `cargo xtask affected` drops them for the same reason.
+GIT_REDIRECTING_VARS = (
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+)
+
+
+class AffectedError(Exception):
+    """A failure that ends the run with a message and no test run."""
+
+
+def run(command, cwd):
+    """Runs `command` in `cwd` and returns the completed process."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in GIT_REDIRECTING_VARS
+    }
+    return subprocess.run(command, cwd=cwd, env=env, capture_output=True, check=False)
+
+
+def git(*args, cwd=ROOT):
+    """Runs git in `cwd` and returns stdout as bytes."""
+    result = run(["git", *args], cwd)
+    if result.returncode != 0:
+        raise AffectedError(
+            "git {} failed: {}".format(
+                " ".join(args), result.stderr.decode(errors="replace").strip()
+            )
+        )
+    return result.stdout
+
+
+def nul_paths(payload):
+    """Splits NUL-separated git output into strings, dropping empty entries."""
+    return [entry.decode(errors="replace") for entry in payload.split(b"\0") if entry]
+
+
+def below_any(path, prefixes):
+    """Whether `path` is one of `prefixes` or below one of them."""
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+
+def resolve_base(explicit, cwd):
+    """The revision to diff against: `--base`, else `origin/main`, else `main`."""
+    candidates = (explicit,) if explicit else DEFAULT_BASES
+    for candidate in candidates:
+        if run(["git", "rev-parse", "--verify", "--quiet", candidate], cwd).returncode == 0:
+            return candidate
+    raise AffectedError(
+        "cannot resolve the base revision ({}); pass --base REF".format(
+            ", ".join(candidates)
+        )
+    )
+
+
+def changed_files(base, cwd):
+    """Committed, staged, unstaged and untracked paths, as one sorted list."""
+    listings = (
+        nul_paths(git("diff", "--name-only", "--no-renames", "-z", base + "...HEAD", cwd=cwd)),
+        nul_paths(git("diff", "--name-only", "--no-renames", "-z", "HEAD", cwd=cwd)),
+        nul_paths(git("ls-files", "--others", "--exclude-standard", "-z", cwd=cwd)),
+    )
+    return sorted({path for listing in listings for path in listing})
+
+
+def workspace(cwd):
+    """The workspace root and its members from `cargo metadata --no-deps`."""
+    result = run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd)
+    if result.returncode != 0:
+        raise AffectedError(
+            "cargo metadata failed: " + result.stderr.decode(errors="replace").strip()
+        )
+    metadata = json.loads(result.stdout)
+    root = Path(metadata["workspace_root"]).resolve()
+    members = []
+    for package in metadata["packages"]:
+        directory = Path(package["manifest_path"]).resolve().parent.relative_to(root)
+        members.append(
+            {
+                "name": package["name"],
+                "dir": "" if directory.as_posix() == "." else directory.as_posix(),
+                "deps": [
+                    (dependency["name"], dependency.get("kind"))
+                    for dependency in package["dependencies"]
+                ],
+            }
+        )
+    return root, members
+
+
+def member_of(path, members):
+    """The member whose directory holds `path`, the longest prefix winning."""
+    owner = None
+    for member in members:
+        prefix = member["dir"]
+        if prefix and (path == prefix or path.startswith(prefix + "/")):
+            if owner is None or len(prefix) > len(owner["dir"]):
+                owner = member
+    return owner
+
+
+def is_manifest(path):
+    """Whether `path` is a manifest or the lockfile; the dependency diff decides."""
+    return path in ("Cargo.toml", "Cargo.lock") or path.endswith("/Cargo.toml")
+
+
+def no_rust_tests(path):
+    """Whether the reviewed allowlist proves `path` feeds no Rust test."""
+    if below_any(path, NO_RUST_TESTS_DIRS):
+        return True
+    if path in NO_RUST_TESTS_FILES:
+        return True
+    if "/" in path:
+        return False
+    return path.startswith(NO_RUST_TESTS_ROOT_PREFIXES) or path.endswith(
+        NO_RUST_TESTS_ROOT_SUFFIXES
+    )
+
+
+def out_of_package_rule(path):
+    """The members [`OUT_OF_PACKAGE_RULES`] select for `path`, or `None`.
+
+    `True` means the path escalates to every test. Every matching entry
+    contributes, so a specific entry adds to a broader one.
+    """
+    selected = None
+    for kind, value, members in OUT_OF_PACKAGE_RULES:
+        matched = path == value if kind == "file" else below_any(path, (value,))
+        if not matched:
+            continue
+        if members == "everything":
+            return True
+        selected = (selected or set()) | set(members)
+    return selected
+
+
+def classify(changed, members):
+    """The package seeds of `changed`, or `None` for every test.
+
+    The second return value carries one reason per changed path, for `--print`.
+    """
+    seeds = set()
+    reasons = []
+    for path in changed:
+        if is_manifest(path):
+            reasons.append((path, "every test (a manifest or lockfile changed)"))
+            return None, reasons
+        rule = out_of_package_rule(path)
+        if rule is True:
+            reasons.append((path, "every test (a reviewed rule selects every member)"))
+            return None, reasons
+        if rule:
+            seeds.update(rule)
+            reasons.append((path, "reviewed rule"))
+        owner = member_of(path, members)
+        if owner is not None:
+            seeds.add(owner["name"])
+            reasons.append((path, owner["name"]))
+            if below_any(path, XTASK_SCANNED_DIRS) and "xtask" not in seeds:
+                seeds.add("xtask")
+                reasons.append((path, "xtask (its repository ratchet and guard tests scan these sources)"))
+        if owner is not None or rule:
+            continue
+        if no_rust_tests(path):
+            reasons.append((path, "no Rust test"))
+            continue
+        reasons.append((path, "every test (no package holds this path)"))
+        return None, reasons
+    return seeds, reasons
+
+
+def close(seeds, members):
+    """The seeds, their reverse normal/build dependencies, and one dev hop."""
+    names = {member["name"] for member in members}
+    selected = {seed for seed in seeds if seed in names}
+    libraries = set(selected)
+    if not libraries:
+        return selected
+    dependents = {}
+    for member in members:
+        for dependency, kind in member["deps"]:
+            if kind in (None, "build") and dependency in names:
+                dependents.setdefault(dependency, set()).add(member["name"])
+    frontier = sorted(libraries)
+    while frontier:
+        changed = frontier.pop()
+        for dependent in sorted(dependents.get(changed, ())):
+            if dependent not in libraries:
+                libraries.add(dependent)
+                selected.add(dependent)
+                frontier.append(dependent)
+    for member in members:
+        if member["name"] in selected:
+            continue
+        if any(
+            kind == "dev" and dependency in libraries
+            for dependency, kind in member["deps"]
+        ):
+            selected.add(member["name"])
+    return selected
+
+
+def placed_binaries(selected, members):
+    """The `(package, binary, features)` triples a narrowed run must place first."""
+    names = {member["name"] for member in members}
+    return [
+        (package, binary, features)
+        for package, binary, features in SPAWNED_BINARIES
+        if package in names and package not in selected
+    ]
+
+
+def place_binaries(binaries):
+    """Builds the binaries of packages a narrowed run does not build itself."""
+    for package, binary, features in binaries:
+        command = ["cargo", "build", "-p", package, "--bin", binary]
+        if features:
+            command += ["--features", ",".join(features)]
+        if run(command, ROOT).returncode != 0:
+            raise AffectedError("cannot build {binary}: {}".format(" ".join(command)))
+
+
+def nextest_command(packages, extra):
+    """The `cargo nextest` argv for `packages`, or the whole workspace when empty."""
+    command = ["cargo", "nextest", "run", "--profile", "fast"]
+    for name in sorted(packages):
+        command += ["-p", name]
+    return command + list(extra)
+
+
+def classify_mode():
+    """Classifies the paths on stdin as one JSON object; input of the superset test."""
+    _, members = workspace(ROOT)
+    paths = [line.strip() for line in sys.stdin if line.strip()]
+    output = {}
+    for path in paths:
+        seeds, _ = classify([path], members)
+        if seeds is None:
+            output[path] = {"everything": True, "packages": []}
+        else:
+            output[path] = {"everything": False, "packages": sorted(close(seeds, members))}
+    json.dump(output, sys.stdout, indent=0, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="scripts/affected",
+        description="Run the fast tests a change can break.",
+    )
+    parser.add_argument(
+        "--base",
+        help="revision to diff against [default: origin/main, else main]",
+    )
+    parser.add_argument(
+        "--print",
+        dest="print_only",
+        action="store_true",
+        help="print the per-file reasons and the command without running it",
+    )
+    parser.add_argument(
+        "--classify",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    options, extra = parser.parse_known_args(argv)
+    if options.classify:
+        return classify_mode()
+    root, members = workspace(ROOT)
+    base = resolve_base(options.base, root)
+    changed = changed_files(base, root)
+    seeds, reasons = classify(changed, members)
+    # `selected` stays `None` on the every-test path: the whole-workspace run
+    # builds every member's binaries itself, so nothing has to be placed.
+    selected = None
+    if seeds is None:
+        command = nextest_command(set(), extra)
+        summary = "selection: every test"
+    else:
+        selected = close(seeds, members)
+        if selected:
+            command = nextest_command(selected, extra)
+            summary = "selection: " + ", ".join(sorted(selected))
+        else:
+            command = None
+            summary = "selection: no Rust test is affected"
+    report = ["base: {} (merge base)".format(base)]
+    report += ["  {}: {}".format(path, reason) for path, reason in reasons]
+    report.append(summary)
+    if command is not None:
+        report.append("command: " + " ".join(command))
+    if options.print_only:
+        print("\n".join(report))
+        return 0
+    print("\n".join(report), file=sys.stderr)
+    if command is None:
+        return 0
+    if selected:
+        place_binaries(placed_binaries(selected, members))
+    return subprocess.run(command, cwd=root).returncode
+
+
+if __name__ == "__main__":
+    try:
+        status = main(sys.argv[1:])
+    except AffectedError as failure:
+        print("scripts/affected: " + str(failure), file=sys.stderr)
+        status = 2
+    sys.exit(status)

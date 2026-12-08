@@ -243,7 +243,7 @@ this table and prints a note per check):
 | Path | Focused checks | CI-only evidence |
 |------|----------------|------------------|
 | `docs` | `cargo xtask docs check` | — |
-| `rust` | `cargo xtask affected` (`cargo ta`), `cargo t -p <crate>` | — |
+| `rust` | `scripts/affected`, `cargo t -p <crate>` | — |
 | `sdk` | `bun install --frozen-lockfile`, `bun run typecheck`, `bun run lint`, `bun test`, `bun test sdk/ts/scripts` | `SDK workspace (macOS arm64)`, off macOS |
 | `scripts` | `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` (one file: `-p test_<name>.py`); `test_claude_accounts.py` runs the Linux-only shell scenario `scripts/tests/claude-accounts-scenario.sh` against the Claude package's `claude-accounts` and its wrapper | — |
 | `macos-lint` | `scripts/darwin-check` | `platform contracts (arm64)` |
@@ -590,6 +590,8 @@ cargo t                        # all fast tests, no PTY/DB fixtures
 cargo t -p pohunek-daemon       # fast tests in one crate
 cargo ti                       # fast daemon/client/session-worker surface
 cargo tw                       # unfiltered full suite, four test processes
+scripts/affected             # the fast loop for the changed crates and their dependents
+scripts/affected --print     # its per-file reasons and command; runs nothing
 bun test sdk/ts/sdk/test/config.test.ts -t "one case"  # one TypeScript test file, name pattern
 bacon                          # watcher: profile-fast nextest loop (bacon.toml)
 python3 scripts/test-partitions run cli    # exact CI shard (core/daemon/cli/heavy)
@@ -603,6 +605,23 @@ scripts/stress-run --deadline 45m -- cargo nextest run -p pohunek-daemon --stres
 scripts/stress-changed-tests --base origin/main --count 50 --deadline 45m --profile heavy  # stress the tests this diff adds or changes
 scripts/stress-changed-tests --base origin/main --count 50 --deadline 45m --profile heavy --slow-runner  # plus the slower macOS runner: 3 pinned CPUs, every fsync/fdatasync delayed by 8.3 ms (ptrace-sensitive tests from scripts/stress-slow-runner-untraced.json run pinned but untraced, reported as NOT SLOWED <binary_id> <name>)
 ```
+
+The local aliases build no `--all-features`: the loop needs the default
+features plus the ones each crate's own dev-dependency enables (`test-util` of
+the cli, the daemon and the session worker, `protocol` and `agent-skill` of the
+knowledge crate, `libghostty` and `fault-injection` of the ghostty bindings,
+`catalog` of the test support), because a narrowed `-p` run would otherwise be
+green with its feature-gated tests not compiled. The flag added
+`pohunek-protocol/ts`, whose export tests write and reformat the committed
+TypeScript bindings on every run; the bindings belong to `cargo xtask ts
+generate`, and CI keeps building every feature.
+
+On Linux the link needs no repository configuration: rustc's default linker for
+`x86_64-unknown-linux-gnu` is already its bundled `rust-lld`. CI passes
+`-C link-arg=-fuse-ld=mold` in its own `RUSTFLAGS`; linking the same incremental
+CLI test build through mold on a development host measured slower (8.4-9.2 s
+against 7.4-7.9 s), so the local loop leaves the choice to the toolchain and a
+machine without mold needs no change.
 
 ### Heavy runs
 

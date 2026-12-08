@@ -1961,6 +1961,7 @@ dependencies = [
 name = "pohunek-knowledge"
 version = "0.46.0"
 dependencies = [
+ "pohunek-knowledge",
  "pohunek-protocol",
  "pohunek-test-support",
  "serde",
@@ -2186,6 +2187,7 @@ name = "pohunek-terminal-ghostty-sys"
 version = "0.46.0"
 dependencies = [
  "base64 0.22.1",
+ "pohunek-terminal-ghostty-sys",
  "thiserror 2.0.18",
 ]
 
@@ -2197,6 +2199,7 @@ dependencies = [
  "getrandom 0.2.17",
  "pohunek-package",
  "pohunek-platform",
+ "pohunek-test-support",
  "rustix",
  "tempfile",
  "tokio",

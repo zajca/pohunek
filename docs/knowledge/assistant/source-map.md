@@ -167,8 +167,21 @@ Release packaging and contributor verification:
   per-test timeout, JUnit report), and the flaky-test policy
   (`flaky-result = "fail"`; retries on `heavy` only).
 - `.cargo/config.toml` — `cargo t`/`cargo ti` select fast unit and integration
-  tests; `cargo tw` keeps the full suite; `cargo ta` runs `cargo xtask
-  affected`. Fast loops do not replace full gates.
+  tests; `cargo tw` keeps the full suite. Fast loops build no `--all-features`
+  and do not replace full gates; no linker is configured, since the toolchain
+  already links this target with its bundled `rust-lld`.
+- `scripts/affected` — the local loop's classifier (`cargo ta` used to be the
+  `cargo xtask affected` alias, which had to compile xtask, cli and the daemon
+  chain first). It maps a
+  changed path to the member that holds it (and to `xtask`, whose ratchet and
+  guard tests scan `crates/`), escalates a manifest, an unmapped path, and the
+  official package and compatibility trees to every test, selects nothing for
+  the reviewed non-Rust allowlist, lists the out-of-package paths of the
+  reviewed rules that select members, closes the selection over the reverse
+  dependencies plus one dev-dependency hop, and runs `cargo nextest run
+  --profile fast -p <package>...`. It selects a superset of `cargo xtask
+  affected`'s rules and a test in `crates/xtask/src/affected/mod.rs` proves it
+  over every tracked path.
 - `crates/xtask/src/affected/` — `cargo xtask affected`: maps changed,
   staged, unstaged, and untracked files to workspace packages, closes them over
   their reverse dependencies (a dev-dependency for one hop), and runs `cargo t`

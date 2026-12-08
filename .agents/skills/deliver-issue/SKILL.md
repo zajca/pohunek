@@ -229,7 +229,7 @@ followed by the findings. The rules:
      issue's DoD becomes a follow-up issue with the evidence; one inside
      the DoD is fixed here, never deferred.
 5. **Close the round.** Re-run the checks whose inputs the round's fixes
-   changed (`cargo ta --print` names the affected crates; workspace-wide
+   changed (`scripts/affected --print` names the affected crates; workspace-wide
    inputs such as `Cargo.toml`, `Cargo.lock`, `.config/nextest.toml`, or the
    CI workflow mean the full applicable gate set); checks with unchanged
    inputs keep their evidence. Before replacing a head whose PR run is still
