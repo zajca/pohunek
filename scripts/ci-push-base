@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Pick the diff base of a `push` run's paths filter (#2755).
+
+GitHub keeps only the newest pending main run (#1209, `concurrency` in
+`ci.yml`): a merge that arrives while an older push run is still pending
+replaces it, so that older run never executes and its commits are never
+looked at by a run of their own. `dorny/paths-filter` on a push diffs the
+event, `github.event.before..github.event.after`, which holds only the newest
+push's own commits. Merge A that changes crates, replaced by a docs-only merge
+B, therefore filters as docs-only: nothing on `main` runs the job A required
+until the nightly schedule.
+
+This script reads the recent runs of this workflow from the API and returns
+the head of the newest push run that was not replaced (completed, not
+cancelled). That commit is an ancestor of the event's `before`, so diffing
+from it covers everything merged since CI last actually ran. Nothing is
+printed when the event diff is already complete: when the newest completed
+push run's head is the event's `before` (no replacement happened), or when no
+push run has completed yet.
+
+Input: the JSON payload of
+`/repos/{owner}/{repo}/actions/workflows/{workflow}/runs?event=push&branch=main`
+on stdin. Output: the base SHA on stdout, `ALL` when the payload cannot be
+read (the caller must then treat every filter as changed, the safe direction),
+or nothing. Human-readable reasons go to stderr.
+
+Usage:
+    gh api ".../actions/workflows/ci.yml/runs?event=push&branch=main" \\
+        | scripts/ci-push-base --before "$GITHUB_EVENT_BEFORE" --head "$GITHUB_SHA"
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import sys
+
+# Sentinel: the payload could not be read, so no base can be chosen. Running a
+# job that was not required is safe; skipping one that was required is not.
+ALL = "ALL"
+
+
+def warn(message: str) -> None:
+    print(f"ci-push-base: {message}", file=sys.stderr, flush=True)
+
+
+def parse_payload(text: str) -> list[dict]:
+    payload = json.loads(text)
+    runs = payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise ValueError("payload has no workflow_runs list")
+    return [run for run in runs if isinstance(run, dict)]
+
+
+def newest_completed(runs: list[dict], head: str) -> dict | None:
+    """Newest push run that ran to completion and was therefore not replaced."""
+    completed = [
+        run for run in runs
+        if run.get("conclusion") not in (None, "cancelled")
+        and isinstance(run.get("head_sha"), str)
+        and run["head_sha"] != head
+    ]
+    if not completed:
+        return None
+
+    def created(run: dict) -> str:
+        stamp = run.get("created_at")
+        return stamp if isinstance(stamp, str) else ""
+
+    return max(completed, key=created)
+
+
+def choose(text: str, before: str, head: str) -> str:
+    try:
+        runs = parse_payload(text)
+    except (json.JSONDecodeError, ValueError) as error:
+        warn(f"cannot read the run payload ({error}); treating every filter as changed")
+        return ALL
+
+    run = newest_completed(runs, head)
+    if run is None:
+        warn("no completed main push run to base the diff on; the event diff is the only signal")
+        return ""
+
+    base = run["head_sha"]
+    if base == before:
+        # The event diff starts where the last executed run stopped.
+        return ""
+
+    created = run.get("created_at") or "an unknown time"
+    warn(f"the newest completed main push run is {base[:12]} ({created}), "
+         f"not this push's parent {before[:12]}: a pending run was replaced, "
+         f"so the filter diffs from {base[:12]}")
+    return base
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--before", required=True,
+                        help="github.event.before: the branch head before this push")
+    parser.add_argument("--head", required=True,
+                        help="github.sha: the commit this run tests")
+    arguments = parser.parse_args()
+
+    print(choose(sys.stdin.read(), arguments.before, arguments.head))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

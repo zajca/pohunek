@@ -705,6 +705,28 @@ class CiTierWorkflowTests(unittest.TestCase):
         self.assertNotIn(name, config["required_jobs"]["main"])
         self.assertIn(name, config["required_jobs"]["nightly"])
 
+    def test_a_replaced_push_run_widens_the_filter_instead_of_narrowing_it(self):
+        # GitHub keeps only the newest pending main run (#1209), so a push's
+        # own diff can be missing the merge whose run it replaced. The filter
+        # base is therefore the head of the newest completed main push run,
+        # chosen by scripts/ci-push-base, and an unreadable history forces the
+        # powerset instead of skipping it (scripts/tests/test_ci_push_base.py
+        # covers the decision itself).
+        changes = workflow_jobs()["changes"]
+        self.assertIn(
+            "feature_matrix: ${{ steps.push-base.outputs.force == 'true' "
+            "|| steps.filter.outputs.feature_matrix == 'true' }}",
+            changes,
+        )
+        self.assertIn("scripts/ci-push-base", changes)
+        self.assertIn("base: ${{ steps.push-base.outputs.base }}", changes)
+        # The base step runs on a push only, so a pull request, the schedule
+        # and a dispatch keep their own diff.
+        self.assertIn("if: github.event_name == 'push'", changes)
+        # Without a base the filter keeps the event diff, which is what dorny
+        # falls back to for an empty `base` input on a push.
+        self.assertIn("before", changes)
+
     def test_the_release_rehearsal_never_runs_on_a_push(self):
         # #1207, kept by #2755 D3: the main tier never rehearses. The nightly
         # tier (schedule or a `tier=nightly` dispatch) runs it, and a pull

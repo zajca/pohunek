@@ -223,9 +223,14 @@ macOS release daemon build, the `macos-15` package job, Hermes macOS, and SDK
 macOS, alongside the Linux jobs
 selected on main. One heavy non-default job is path-filtered on that push as
 it already is on a pull request (#2755): `cargo-hack (feature powerset)` runs
-only when the dependency graph, the feature set, a crate source or the CI
-workflow changed, so a routine merge waits for the nightly run, which starts
-it unconditionally. The main tier never runs the release rehearsal (#1207): push
+when the dependency graph, the feature set, a crate source or the CI workflow
+changed, so a routine merge waits for the nightly run, which starts it
+unconditionally. Because a merge whose pending run a later push replaced gets
+no run of its own (see below), that paths decision is taken against the head
+of the last completed main push run rather than against the event's own
+parent: `scripts/ci-push-base` names that commit, and a push whose run history
+cannot be read runs the powerset instead of skipping it. The main tier never
+runs the release rehearsal (#1207): push
 to `main` and a `tier=main` dispatch skip it whatever their paths filter
 computed. A new PR push cancels that PR's run in progress. Pushes to `main`
 drain instead (#1209): the running main run always completes, and only the

@@ -1599,7 +1599,7 @@ jobs:
       pull-requests: read
       actions: write
     outputs:
-      feature_matrix: ${{ steps.filter.outputs.feature_matrix }}
+      feature_matrix: ${{ steps.push-base.outputs.force == 'true' || steps.filter.outputs.feature_matrix == 'true' }}
       # A pull request whose every `macos`-matched changed file is under
       # `crates/*/tests/**` of a `macos`-owned crate (what the `macos_tests`
       # companion filter counts) is a tests-only diff and does not select the
@@ -1649,9 +1649,45 @@ jobs:
           # A re-run of this job uploads the same record again.
           overwrite: true
           if-no-files-found: error
+      # A newer push to main replaces a still-pending older run (#1209), so
+      # this push's own diff (`event.before..after`) can be missing the
+      # replaced merge's files: a docs-only merge B that replaced a
+      # crate-changing merge A filters as docs-only and would skip the job A
+      # required (#2755). scripts/ci-push-base names the head of the newest
+      # completed main push run, so the filter diffs everything merged since
+      # CI last ran. A missing API payload yields `force`, and then the
+      # powerset runs instead of being skipped: running a job that was not
+      # required is safe, skipping one that was required is not.
+      - name: Base the paths filter on the last completed main push run
+        id: push-base
+        if: github.event_name == 'push'
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          payload="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=100" 2>/dev/null || true)"
+          base="$(printf '%s' "$payload" | scripts/ci-push-base --before "$BEFORE" --head "$GITHUB_SHA")"
+          if [ "$base" = "ALL" ]; then
+            echo "force=true" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Replaced main run::the push-run history is unreadable, so the paths filter widens to the powerset running (#2755)"
+            exit 0
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if [ -n "$base" ]; then
+            if ! git fetch --no-tags --depth=1 origin "$base"; then
+              echo "force=true" >> "$GITHUB_OUTPUT"
+              echo "::warning title=Replaced main run::cannot fetch $base, so the paths filter widens to the powerset running (#2755)"
+              exit 0
+            fi
+            echo "::notice title=Replaced main run::a pending push run was replaced (#1209), so the paths filter diffs ${base:0:12}..$GITHUB_SHA and nothing merged since CI last ran is lost (#2755)"
+          fi
       - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
         id: filter
         with:
+          base: ${{ steps.push-base.outputs.base }}
           filters: |
             # cargo-hack feature-powerset is expensive (issue #125): run only
             # on schedule or when the dependency graph, feature set, or any
@@ -4899,9 +4935,11 @@ jobs:
       contents: read
     # Expensive (issue #125): run only on schedule, manual dispatch (always a
     # full run), or when the dependency graph / feature set / CI workflow
-    # changes (#2755). A push to main is one of the events the filter decides:
-    # a merge that touches no listed path skips the powerset and waits for the
-    # nightly run, which still runs it unconditionally.
+    # changes (#2755). A push to main is one of the events the filter decides,
+    # and the `changes` job bases that decision on the head of the last
+    # completed main push run, so a merge whose own run was replaced (#1209)
+    # still selects the powerset. A merge that touches no listed path skips it
+    # and waits for the nightly run, which still runs it unconditionally.
     needs: [changes, reuse]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.feature_matrix == 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'feature-matrix') }}
     env:
