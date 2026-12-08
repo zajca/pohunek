@@ -4845,6 +4845,7 @@ jobs:
       # those paths, so a stale lock would stay invisible on main without this
       # check (issue #2764).
       - name: The spike workspace's lock is current
+        timeout-minutes: 10
         run: >-
           cargo metadata --locked --format-version 1
           --manifest-path spikes/libghostty-vt/Cargo.toml > /dev/null
