@@ -586,18 +586,25 @@ def selected_modes(condition: str) -> set[tuple[str, ...]] | None:
 
 
 # The status-check functions that make a job-level `if` run while an ancestor of
-# it was skipped. A job without one inherits the skip of any job it waits for,
-# however far up the chain that job is, and is then skipped without its condition
-# being consulted (workflow syntax, `jobs.<job_id>.needs`).
+# it was skipped, and only unnegated: `always()` and `!cancelled()`. A job without
+# one inherits the skip of any job it waits for, however far up the chain that job
+# is, and is then skipped without its condition being consulted (workflow syntax,
+# `jobs.<job_id>.needs`). `!always()` and `!!cancelled()` are not a rescue, so
+# both alternatives refuse a preceding `!`.
 #
 # `success()` is deliberately absent. It is the default condition of a job, so a
 # job whose `if` is `success() && ...` is evaluated exactly like a job with no
-# `if` at all, and an ancestor's skip makes it false: accepting it here would let
-# the check pass the precise job GitHub still skips. `failure()` is absent from
-# the other side: it is true only when an ancestor failed, never when one was
-# skipped. Only `always()` and `!cancelled()` make a skipped job's consumers run,
-# which is why the workflow's own jobs use exactly those.
-STATUS_FUNCTION = re.compile(r"\balways\(\)|!cancelled\(\)")
+# `if` at all, and an ancestor's skip makes it false.
+STATUS_FUNCTION = re.compile(r"(?<!!)\balways\(\)|(?<!!)!cancelled\(\)")
+# The functions that are false below a skipped ancestor. Presence alone decides
+# nothing: a condition is accepted only when one of the functions above is there
+# AND none of these is, because a single false conjunct falsifies the whole `&&`
+# chain and a job whose `if` carries a status function is evaluated, found false
+# and skipped. `!cancelled() && success() && ...` and
+# `always() && failure() && ...` are therefore rejected. Negated (`!success()`,
+# `!failure()`) they are true when an ancestor was skipped, so they do not
+# defeat the condition.
+FALSE_BELOW_A_SKIP = re.compile(r"(?<!!)(?:success|failure)\(\)")
 # The verdict's mode branching, one `{success: [...], skipped: [...]}` per mode.
 MODE_BRANCH = re.compile(
     r'\{success: \[(?P<success>[^\]]*)\], skipped: \[(?P<skipped>[^\]]*)\]\}'
@@ -635,7 +642,9 @@ def skipped_ancestor_violations(
 
     Read out of the verdict's own mode lists, so a check that runs on a text of
     the caller's choosing (a mutated copy, in the tests) is judged by the same
-    statement the workflow is. Returns `(mode, job, message)` per violation.
+    statement the workflow is. A condition survives only when it holds both a
+    status function that is true below a skip and none of the functions that are
+    false there. Returns `(mode, job, message)` per violation.
     """
     modes = evidence_mode_expectations(evidence_jobs["verdict"])
     needs = {name: needs_of(block) for name, block in evidence_jobs.items()}
@@ -646,17 +655,24 @@ def skipped_ancestor_violations(
             if not inherited:
                 continue
             condition = condition_of(evidence_jobs[name])
-            if STATUS_FUNCTION.search(condition):
+            defeated = FALSE_BELOW_A_SKIP.search(condition)
+            if STATUS_FUNCTION.search(condition) and defeated is None:
                 continue
+            if defeated is None:
+                reason = (
+                    "has no unnegated status function (`always()` or `!cancelled()`), "
+                    "so GitHub skips the job without evaluating it"
+                )
+            else:
+                reason = (
+                    f"is false below a skipped ancestor, because `{defeated.group(0)}` "
+                    "there is false and falsifies the whole condition"
+                )
             violations.append((
                 mode,
                 name,
                 f"{name} must succeed in mode {'-'.join(mode)} but inherits the "
-                f"skip of {sorted(inherited)}; its `if:` has no status function that "
-                f"survives a skipped ancestor (only always() and !cancelled() do: "
-                f"success() is the default condition and failure() is true only "
-                f"after a failure), so GitHub skips it without evaluating it: "
-                f"{condition!r}",
+                f"skip of {sorted(inherited)}; its `if:` {reason}: {condition!r}",
             ))
     return violations
 
@@ -1282,8 +1298,20 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
             ("${{ inputs.mode == 'release' && success() }}", False),
             ("${{ failure() && inputs.mode == 'release' }}", False),
             ("${{ cancelled() && inputs.mode == 'release' }}", False),
+            # A status function present but defeated: the job is evaluated, the
+            # conjunct is false below the skip, and the job is skipped anyway.
+            ("${{ !cancelled() && success() && inputs.mode == 'release' }}", False),
+            ("${{ always() && success() && inputs.mode == 'release' }}", False),
+            ("${{ !cancelled() && failure() && inputs.mode == 'release' }}", False),
+            ("${{ always() && inputs.mode == 'release' && failure() }}", False),
+            # Negated spellings of the accepted functions are not a rescue either.
+            ("${{ !always() && inputs.mode == 'release' }}", False),
+            ("${{ !!cancelled() && inputs.mode == 'release' }}", False),
             ("${{ always() && inputs.mode == 'release' }}", True),
             ("${{ !cancelled() && inputs.mode == 'release' }}", True),
+            # A negation of the false ones is true below a skip, so it does not
+            # defeat an accepted function beside it.
+            ("${{ !cancelled() && !failure() && inputs.mode == 'release' }}", True),
         ):
             with self.subTest(condition=condition):
                 mutated = dict(self.evidence_jobs)
