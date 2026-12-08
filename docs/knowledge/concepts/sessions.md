@@ -1165,8 +1165,8 @@ leaves the record untouched. A stop never accepts unconfirmed cleanup, and
 `session stop` of a `lost`, `reconnecting`, or `incompatible` session is
 refused with `session_runtime_lost`, `session_runtime_reconnecting`, or
 `worker_protocol_incompatible`. Each classification as `conflict`, `lost`,
-`reconnecting`, or `incompatible` logs one WARN, `session runtime is
-{runtime.state}: {reason}`, to `pohunekd.jsonl`.
+`reconnecting`, or `incompatible` logs one WARN, `session runtime is not
+usable`, with the fields `runtime.state` and `reason`, to `pohunekd.jsonl`.
 `incompatible` means the worker is alive but the daemon does not manage it, so
 it leaves the worker running: `worker_protocol_incompatible` when the worker
 has no compatible private protocol version, `worker_marker_legacy` when its

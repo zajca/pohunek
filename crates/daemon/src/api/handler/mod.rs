@@ -677,8 +677,8 @@ async fn handle_negotiated(
 /// process markers, while `daemon_instance_id` names the new process, so
 /// comparing against the answering instance refused every child of every
 /// surviving session (#1618). `is_origin_session` reads the instance the
-/// session records, and keeps refusing a claim that names an instance the
-/// caller's tree never held.
+/// session records and refuses a claim its live evidence contradicts, an
+/// instance the caller's tree never held included.
 async fn attested_spawn_origin(
     request: &Request,
     state: &DaemonState,

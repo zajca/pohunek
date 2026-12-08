@@ -2737,9 +2737,12 @@ that remain are cheap, free-by-default, or inherited:
   the placement mode: `ancestry+cgroup` where each worker runs as a systemd user unit, otherwise `ancestry`.
 
   `session.new` from a `Session(X)` caller records `spawned_by` as X, with the
-  daemon's own id, whatever the request markers say. Markers that name another
-  session or daemon are refused with `session_right_denied`
-  (`reason=origin_mismatch`), and a profile outside the `[rights]
+  daemon's own id, whatever the request markers say. A marker that names
+  another session is refused with `session_right_denied`
+  (`reason=origin_mismatch`), and so is a daemon instance X never held: the
+  daemon half names the instance that started X, which a session that outlived
+  a daemon restart still records, not the instance answering the request. A
+  profile outside the `[rights]
   spawn_profiles` list of X's profile with `spawn_profile_not_allowed` (an
   empty list forbids spawning; an absent key is unrestricted; an unreadable
   profile file forbids spawning). From the owner and the owner's shells the
