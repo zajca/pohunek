@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use pohunek_platform::filesystem::{EntryIdentity, EntryKind, FsError, StageOutcome, TrustedDir};
 use protocol::{ErrorClass, ProtocolError, RuntimeRef, SessionId};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::SessionRegistry;
 use crate::agent::host::RuntimeDefinition;
@@ -371,6 +371,20 @@ fn remove_orphans(root: &Path, known: &HashSet<String>) {
             continue;
         }
         let path = root.join(&name);
+        // Only a directory can be a session's temporary directory. A plain
+        // file or a symlink under the root is left where it is: it is never
+        // followed, and it is not an error worth a line of its own.
+        match root_dir.entry_identity(&name, EntryKind::Directory) {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(_) => {
+                debug!(
+                    path = %path.display(),
+                    "skipped an entry that is not a session temporary directory"
+                );
+                continue;
+            }
+        }
         match remove_entry(&root_dir, &name) {
             Ok(()) => info!(
                 path = %path.display(),

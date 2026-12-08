@@ -27,6 +27,8 @@ mod package;
 mod project;
 mod session;
 #[cfg(test)]
+mod spawn_origin_tests;
+#[cfg(test)]
 mod stale_attention_tests;
 mod subscribe;
 #[cfg(test)]
