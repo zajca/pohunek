@@ -20,6 +20,8 @@ BEFORE = "1" * 40
 HEAD = "2" * 40
 OLDER = "3" * 40
 OLDER_STILL = "4" * 40
+# A later push: its own commit, green, newer and created later than this run.
+NEWER = "5" * 40
 # This run's number; every base must be lower.
 RUN_NUMBER = 1000
 
@@ -86,16 +88,18 @@ class PushBaseTests(unittest.TestCase):
 
     def test_a_re_run_never_bases_on_a_newer_run(self):
         # A re-run keeps its `run_number`, so the runs newer than it are later
-        # pushes; diffing from one of them would compare two-dot backwards.
+        # pushes with their own commits; diffing from one of them would compare
+        # two-dot backwards. The newer run must carry its own head, otherwise
+        # the `head_sha == head` skip hides the `run_number` rule under test.
         base, _ = self.choose(payload(
-            run(HEAD, RUN_NUMBER + 5, created="2026-12-07T12:00:00Z"),
+            run(NEWER, RUN_NUMBER + 5, created="2026-12-07T12:00:00Z"),
             run(OLDER, RUN_NUMBER - 1, created="2026-12-07T09:00:00Z"),
         ), before=BEFORE)
         self.assertEqual(base, OLDER)
 
     def test_a_re_run_with_only_newer_runs_widens_the_filter(self):
         base, stderr = self.choose(payload(
-            run(HEAD, RUN_NUMBER + 5, created="2026-12-07T12:00:00Z"),
+            run(NEWER, RUN_NUMBER + 5, created="2026-12-07T12:00:00Z"),
         ))
         self.assertEqual(base, "ALL")
         self.assertIn("no older green main push run", stderr)
