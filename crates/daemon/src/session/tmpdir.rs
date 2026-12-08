@@ -35,6 +35,9 @@ use super::SessionRegistry;
 use crate::agent::host::RuntimeDefinition;
 use crate::agent::LaunchEnv;
 
+#[cfg(test)]
+mod tmpdir_orphan_tests;
+
 /// Name of the variable that carries the directory to the session.
 pub(super) const TMPDIR: &str = "TMPDIR";
 

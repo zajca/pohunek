@@ -3041,39 +3041,6 @@ async fn startup_keeps_the_tmpdirs_of_sessions_a_rejected_store_line_may_own() {
     assert!(damaged_data.exists());
 }
 
-/// A plain file or a symlink in a session TMPDIR root is not a session
-/// directory: it is left where it is instead of failing a deletion of it.
-#[tokio::test]
-async fn startup_leaves_entries_that_are_not_session_directories() {
-    let root = temp_root();
-    let runtime_root = root.join("runtime/workers");
-    create_private_dir(&root.join("data"));
-    write_private_store(&root.join("data/metadata.jsonl"), "");
-    let tmp_root = root.join("cache/session-tmp");
-    let unowned_data = session_tmpdir_with_data(&tmp_root, "s-gone");
-    let plain = tmp_root.join("notes.txt");
-    std::fs::write(&plain, b"infra left a file here").expect("write a plain file into the root");
-    let link = tmp_root.join("s-link");
-    std::os::unix::fs::symlink(&plain, &link).expect("link a plain file into the root");
-    let config = SessionRegistryConfig {
-        session_tmp_root: Some(tmp_root.clone()),
-        ..registry_config(&root, &runtime_root, DISCOVERY_CONNECT_DEADLINE)
-    };
-
-    Box::pin(SessionRegistry::new(config).reconcile_workers())
-        .await
-        .expect("reconcile a root that holds entries other than session directories");
-    assert!(
-        !unowned_data.exists(),
-        "an unowned session directory is deleted"
-    );
-    assert!(plain.exists(), "a plain file in the root is left alone");
-    assert!(
-        std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
-        "a symlink in the root is neither followed nor deleted"
-    );
-}
-
 /// Daemons with different stores that share a cache directory get separate
 /// TMPDIR roots, and each startup sweep leaves the other's directories in
 /// place.
