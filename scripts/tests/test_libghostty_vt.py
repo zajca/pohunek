@@ -64,7 +64,6 @@ WIRED_LANES = {
     "ci.yml:darwin-check",
     "ci.yml:build-tests",
     "ci.yml:doctests",
-    "ci.yml:file-size",
     "ci.yml:feature-matrix",
     "ci.yml:udeps",
     "gate-tests.yml:tests",

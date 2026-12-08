@@ -554,8 +554,9 @@ def main(now: datetime.datetime | None = None, argv: list[str] | None = None) ->
         return 0
     ordered_run_ids = sorted({run["id"] for run in sources.values()})
     # The primary source run is the one supplying the most reused jobs
-    # (ties: the oldest such run id); the summary names it, and
-    # `test-duplicates` downloads the other source runs' reports too.
+    # (ties: the oldest such run id); the summary names it, and the
+    # duplicate check in the verdict job downloads the other source runs'
+    # reports too.
     source = None
     if sources:
         counts: dict[int, int] = {}

@@ -7,7 +7,8 @@ reused job's reports from the run its own record entry names (never by
 run age), must never touch the jobs the record does not name (this run's
 own reports are downloaded afterwards and win), and must retry a failing
 `gh` a bounded number of times while failing on an exhausted retry. The
-workflow test below pins the order of the `test-duplicates` steps: reused
+workflow test below pins the order of the duplicate-check steps in the
+verdict job: reused
 reports first, then this run's own reports through the pinned
 `actions/download-artifact`.
 """
@@ -155,8 +156,8 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         })
         self.write_fixture({
             "artifacts": {
-                "666": [{"name": "nextest-junit-core", "id": 11}],
-                "777": [{"name": "nextest-junit-core", "id": 12},
+                "666": [{"name": "nextest-junit-fast", "id": 11}],
+                "777": [{"name": "nextest-junit-fast", "id": 12},
                         {"name": "macos-lane-junit", "id": 13}],
             },
             "artifact_zips": {
@@ -169,7 +170,7 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
             "from-666",
-            (self.dest / "nextest-junit-core" / "junit.xml").read_text(),
+            (self.dest / "nextest-junit-fast" / "junit.xml").read_text(),
         )
         self.assertIn(
             "lane-from-777",
@@ -188,7 +189,7 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         })
         self.write_fixture({
             "artifacts": {
-                "666": [{"name": "nextest-junit-core", "id": 11},
+                "666": [{"name": "nextest-junit-fast", "id": 11},
                         {"name": "macos-lane-junit", "id": 12}],
             },
             "artifact_zips": {
@@ -200,7 +201,7 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
             "from-666",
-            (self.dest / "nextest-junit-core" / "junit.xml").read_text(),
+            (self.dest / "nextest-junit-fast" / "junit.xml").read_text(),
         )
         self.assertEqual((own / "junit.xml").read_text(), "own-report")
 
@@ -212,23 +213,23 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         })
         self.write_fixture({
             "fail_listings": {"666": 2},
-            "artifacts": {"666": [{"name": "nextest-junit-core", "id": 11}]},
+            "artifacts": {"666": [{"name": "nextest-junit-fast", "id": 11}]},
             "artifact_zips": {"11": report_zip("from-666")},
         })
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
             "from-666",
-            (self.dest / "nextest-junit-core" / "junit.xml").read_text(),
+            (self.dest / "nextest-junit-fast" / "junit.xml").read_text(),
         )
         calls = json.loads(self.fixture.read_text())["calls"]
         listings = [call for call in calls if "/actions/runs/666/artifacts" in " ".join(call)]
         self.assertEqual(len(listings), 3)
         # An always-failing listing exhausts the bound and fails the step,
-        # so `test-duplicates` never checks a silently partial set.
+        # so the duplicate check never checks a silently partial set.
         self.write_fixture({
             "fail_listings": {"666": 99},
-            "artifacts": {"666": [{"name": "nextest-junit-core", "id": 11}]},
+            "artifacts": {"666": [{"name": "nextest-junit-fast", "id": 11}]},
             "artifact_zips": {"11": report_zip("from-666")},
         })
         result = self.run_script()
@@ -244,7 +245,7 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         })
         self.write_fixture({
             "fail_listings": {"666": 99},
-            "artifacts": {"666": [{"name": "nextest-junit-core", "id": 11}]},
+            "artifacts": {"666": [{"name": "nextest-junit-fast", "id": 11}]},
             "artifact_zips": {"11": report_zip("from-666")},
         })
         result = self.run_script(retry_attempts="2")
@@ -259,7 +260,7 @@ class ReuseJunitDownloadTests(unittest.TestCase):
             "fast-tests": {"run_id": 666, "names": ["tests (core, fast)"]},
         })
         self.write_fixture({
-            "artifacts": {"666": [{"name": "nextest-junit-core", "id": 11}]},
+            "artifacts": {"666": [{"name": "nextest-junit-fast", "id": 11}]},
             "artifact_zips": {"11": report_zip("from-666")},
         })
         for missing in ({"retry_attempts": None}, {"retry_backoff": None}):
@@ -349,7 +350,7 @@ class ReuseJunitWiringTests(unittest.TestCase):
                 )
 
     def test_reused_reports_come_from_the_record_before_the_own_download(self):
-        body = workflow_jobs()["test-duplicates"]
+        body = workflow_jobs()["test-selection-verdict"]
         self.assertIn("needs.reuse.outputs.tree", body)
         self.assertIn("ci-reuse-${{ needs.reuse.outputs.tree }}", body)
         self.assertIn("scripts/ci-reuse-junit", body)

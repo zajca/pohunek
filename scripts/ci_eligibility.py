@@ -19,11 +19,11 @@ import re
 
 
 # Jobs whose build inputs live outside the tree: the advisory database, the
-# selectors, the aggregators, the watchers. They are never reused, so the
+# selectors, the aggregator, the watchers. They are never reused, so the
 # allowlist in `scripts/ci-reuse.json` must never name them.
 NEVER_REUSED = frozenset({
     "audit", "changes", "test-selection", "package-selection",
-    "package-version-bump", "test-selection-verdict", "test-duplicates",
+    "package-version-bump", "test-selection-verdict",
     "reuse",
 })
 

@@ -62,12 +62,17 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI [tier={0}]{
 # `workflow_dispatch` run cancels the run (#1075): the job's
 # `Cancel the run (fail fast)` step uses .github/actions/cancel-run. The
 # cancelling set is the jobs in the `test-selection-verdict` `needs:` list
-# minus the advisory `audit` and the fail-open `test-selection` and `reuse`
-# decisions, plus the two jobs that also carry the step outside the verdict
-# set (`package-version-bump`, `docs`); every other job never cancels, and
-# a called workflow never cancels either: its failure shows as `failure` on
+# minus the advisory `audit`, the fail-open `test-selection` and `reuse`
+# decisions and the tier producers whose JUnit reports the verdict's duplicate
+# check aggregates (`macos-tier`, `hermes-package`, `pi-package`,
+# `codex-package`, `claude-package`; a runtime package failure is not a
+# fail-fast condition), plus the two jobs that also carry the step outside the
+# verdict set (`package-version-bump`, `docs`); every other job never cancels,
+# and a called workflow never cancels either: its failure shows as `failure` on
 # the run page. The step needs `actions: write`, granted per job and never
-# for the workflow. Push runs, scheduled runs, the advisory audit job and a
+# for the workflow (the verdict holds only `actions: read`: it reads other
+# runs' artifacts and never cancels). Push runs, scheduled runs, the advisory
+# audit job and a
 # job that was itself cancelled never trigger it. The failing job and the
 # run end as `cancelled`, so no job shows `failure` on the run page; the
 # `::error` annotation on the failed job's check run (and its job summary)
@@ -114,10 +119,15 @@ env:
   PYTHONSAFEPATH: "1"
   # Test binaries (issue #170): job `build-tests` compiles the workspace test
   # binaries once (`cargo nextest archive --workspace --all-features`) and
-  # uploads the archive. The Rust test jobs (fast shards, heavy parts)
-  # download it and run from it via scripts/test-partitions --archive-file;
-  # the script regressions job runs no Rust test and takes no archive. The
-  # Rust test jobs install only cargo-nextest, no rust-cache (each heavy part
+  # uploads the archive. The Rust test jobs (the fast shards, which run in one
+  # job, and the heavy parts, which run one per job) download it and run from
+  # it via scripts/test-partitions --archive-file; the script regressions job
+  # runs no Rust test and takes no archive. A job downloads the archive and
+  # extracts it once: the fast job runs every selected shard from that one
+  # extraction (#2755), and `scripts/test-partitions` keeps a checkout's
+  # extraction and reuses it through its provenance record, so the check steps
+  # of the heavy job extract once as well. The Rust test jobs install only
+  # cargo-nextest, no rust-cache (each heavy part
   # also needs the fetched crate sources for xtask::dependency_policy). Tests
   # resolve binaries and sources at run time (`CARGO_BIN_EXE_*`,
   # `CARGO_MANIFEST_DIR`, the worker beside the test binaries), so the archive
@@ -996,74 +1006,10 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # The file-size ratchet (issue #2555) compares every crate with the baseline
-  # at the merge base, so a hand-raised entry fails even though the written
-  # baseline allows it. It runs on every event without the test selection: a
-  # narrowed selection could leave out the file that grew, and there is no
-  # reason to skip it. The checkout is not shallow, because the merge base of
-  # a pull request or a push needs the history of both sides.
-  file-size:
-    name: file-size ratchet (merge base)
-    runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-        id: infra-1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
-      - name: Provide libghostty-vt
-        uses: ./.github/actions/libghostty-vt
-        timeout-minutes: 30
-        with:
-          target: x86_64-unknown-linux-gnu
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          # Its own key: this job builds without the mold RUSTFLAGS.
-          shared-key: file-size
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # A pull request compares with its base commit, a push with the commit
-      # it was pushed from, and every other event with the default base (the
-      # branch it forked from). A new ref reports the null id.
-      - name: Check the ratchet against the merge base
-        shell: bash
-        env:
-          RUSTFLAGS: -D warnings
-          EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSHED_FROM: ${{ github.event.before }}
-          NULL_SHA: 0000000000000000000000000000000000000000
-        run: |
-          set -euo pipefail
-          base=()
-          case "$EVENT" in
-            pull_request) base=(--base "$BASE_SHA") ;;
-            push)
-              if [ -n "$PUSHED_FROM" ] && [ "$PUSHED_FROM" != "$NULL_SHA" ]; then
-                base=(--base "$PUSHED_FROM")
-              fi
-              ;;
-          esac
-          cargo xtask file-size "${base[@]}"
-      - name: Cancel the run (fail fast)
-        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-        uses: ./.github/actions/cancel-run
-      - name: Note the infrastructure failure (no cancel)
-        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure')
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
+  # The file-size ratchet (issue #2555) lives in the `docs` job below: it is
+  # the other `cargo xtask` check on a job that is already warmed by the `docs`
+  # compile cache and builds without the mold RUSTFLAGS, so it needs no VM and
+  # no cache key of its own (#2755).
 
   # Lints the macOS-only code on a Linux runner in about two minutes cold
   # (issue #365), so a `cfg(target_os = "macos")` compile or lint error fails a
@@ -1444,19 +1390,26 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
+  # Every selected fast shard runs in this one job (#2755): one checkout, one
+  # toolchain install, one `nextest-archive` download and one extraction
+  # (`scripts/test-partitions` reuses the extraction of a checkout through its
+  # provenance record), so two VMs and two archive downloads per run
+  # disappear. The shards run one after another in `FAST_SHARDS` order and the
+  # step reports every shard that failed at the end, so one broken shard never
+  # hides the result of the others on a push or scheduled run, where nothing
+  # cancels the run.
   fast-tests:
-    name: tests (${{ matrix.shard }}, fast)
+    name: tests (fast)
     needs: [build-tests, test-selection, reuse]
     if: ${{ !cancelled() && needs.build-tests.result == 'success' && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.fast_shards != '[]') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'fast-tests') }}
     runs-on: ubuntu-26.04
     permissions:
       contents: read
       actions: write
-    strategy:
-      fail-fast: false
-      matrix:
-        # The shards a narrowed selection plans; every shard otherwise.
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.fast_shards || '["core", "daemon", "cli"]') }}
+    env:
+      # The shards a narrowed selection plans; every shard otherwise. A JSON
+      # list, read once by the run step.
+      FAST_SHARDS: ${{ (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true') && needs.test-selection.outputs.fast_shards || '["core", "daemon", "cli"]' }}
     defaults:
       run:
         working-directory: relocated
@@ -1510,7 +1463,6 @@ jobs:
 
       # Every workflow installs Rust from rust-toolchain.toml or a dated nightly.
       - name: Check the Rust toolchain pin
-        if: matrix.shard == 'core'
         run: scripts/check-rust-toolchain-pin
 
       # The tests run from a tree holding only the files whose change selects
@@ -1549,10 +1501,9 @@ jobs:
           fi
 
       # No dependency on Clippy, PostgreSQL, PTYs, or the release build.
-      - name: Run fast shard
+      - name: Run the selected fast shards
         shell: bash
         env:
-          SHARD: ${{ matrix.shard }}
           NARROWED: ${{ github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
         run: |
           set -euo pipefail
@@ -1560,19 +1511,57 @@ jobs:
           if [ "$NARROWED" = true ]; then
             selection=(--selection "$RUNNER_TEMP/test-selection/selection.json")
           fi
-          python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" run "$SHARD" "${selection[@]}"
+          # The planned shards, one per line. The job `if:` already refuses a
+          # narrowed run that planned none, and a malformed list fails here.
+          readarray -t shards < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["FAST_SHARDS"])))')
+          if [ "${#shards[@]}" -eq 0 ]; then
+            echo "::error::the test selection planned no fast shard"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/junit"
+          failed=()
+          for shard in "${shards[@]}"; do
+            echo "::group::fast shard $shard"
+            # One shard keeps the reports of the ones before it: copy the
+            # report out before the next run overwrites it.
+            rm -f target/nextest/ci/junit.xml
+            if python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" run "$shard" "${selection[@]}"; then
+              echo "fast shard $shard: passed"
+            else
+              echo "fast shard $shard: failed"
+              failed+=("$shard")
+            fi
+            if [ -f target/nextest/ci/junit.xml ]; then
+              cp target/nextest/ci/junit.xml "$RUNNER_TEMP/junit/$shard.xml"
+            fi
+            echo "::endgroup::"
+          done
+          # Every shard ran, so a failure is reported with the whole picture
+          # instead of stopping at the first one.
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::fast shards failed: ${failed[*]}"
+            exit 1
+          fi
 
       - name: Summarize flaky tests
         if: always()
-        run: python3 scripts/junit-flaky-summary --label "fast ${{ matrix.shard }}" target/nextest/ci/junit.xml
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for report in "$RUNNER_TEMP"/junit/*.xml; do
+            python3 scripts/junit-flaky-summary --label "fast $(basename "$report" .xml)" "$report"
+          done
 
-      - name: Upload shard timing report
+      # One artifact for the job: its reports are per shard, so a per-shard
+      # duplicate stays visible inside one source of the duplicate check.
+      - name: Upload the fast shards' reports
         if: always()
         id: infra-5
         uses: actions/upload-artifact@v4
         with:
-          name: nextest-junit-${{ matrix.shard }}
-          path: relocated/target/nextest/ci/junit.xml
+          name: nextest-junit-fast
+          path: ${{ runner.temp }}/junit/*.xml
           if-no-files-found: warn
       - name: Cancel the run (fail fast)
         if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && steps.infra-4.outcome != 'failure' && steps.infra-5.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
@@ -2637,12 +2626,76 @@ jobs:
   # `changes` docs-only clause only when the selection takes the docs-only
   # path too; `real systemd supervision` shares that clause, so a docs-only
   # skip the selection does not confirm always fails this job.
+  # It is also the run's one aggregator of the per-job JUnit reports: the
+  # same-OS duplicate check (#1226, folded in by #2755) runs here on the runs
+  # that execute the whole tier, so it costs no VM of its own. Its producers
+  # are `needs` below, so the reports of the run are complete when it reads
+  # them.
   test-selection-verdict:
     name: test selection verdict
-    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, file-size, darwin-check, doctests, build-bins, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, hermes-compatibility-macos, reuse]
+    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, reuse]
     if: ${{ always() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
+    # `actions: read` reads other runs' artifacts by run id (the reuse record's
+    # per-job reports); it is not the fail-fast `actions: write` scope.
+    permissions:
+      contents: read
+      actions: read
     steps:
+      # Each test runs at most once per OS in a run (#1226): these steps read
+      # every JUnit report of the run and fail on a test two jobs of the same OS
+      # ran, unless scripts/test-duplicates.json allows it with a reason. They
+      # run in the main and nightly tiers, where every test job runs; a pull
+      # request runs neither the tier's macOS jobs nor the package jobs and
+      # skips them. They run first, so a failing verdict step below never
+      # leaves a duplicate unchecked.
+      # Only this workflow's test jobs: the release rehearsal's reusable
+      # workflow uploads its own JUnit reports, which these steps do not wait
+      # for. On a delta dispatch or a push, the reused jobs ran in their source
+      # runs (possibly more than one, issue #2204), so their JUnit reports
+      # live there. Each reused job's reports come from the run its
+      # `ci-reuse-<tree>` record entry names (per-job `run_id`, never by
+      # run age), downloaded first; then this run's own reports overwrite
+      # them, so each job contributes the report it ran here (a rerun job
+      # uploads to this run, never to the source).
+      - name: Check out the duplicate check
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+          persist-credentials: false
+
+      - name: Download the reuse record
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.reuse.outputs.tree != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-reuse-${{ needs.reuse.outputs.tree }}
+          path: ${{ runner.temp }}/ci-reuse-record
+          merge-multiple: false
+
+      - name: Download the reused jobs' JUnit reports from their record runs
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-reuse-junit \
+            --record "$RUNNER_TEMP/ci-reuse-record/ci-reuse-${{ needs.reuse.outputs.tree }}.json" \
+            --dest "$RUNNER_TEMP/junit"
+
+      - name: Download the run's JUnit reports
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: '{nextest-junit-*,package-junit-*,macos-lane-junit,macos-tier-junit,hermes-macos-junit}'
+          path: ${{ runner.temp }}/junit
+
+      - name: Check for same-OS duplicates
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        run: python3 scripts/test-duplicates "$RUNNER_TEMP/junit"
+
       - name: Fail the verdict when the reuse job failed
         if: ${{ needs.reuse.result == 'failure' }}
         shell: bash
@@ -2665,13 +2718,14 @@ jobs:
         run: |
           echo "::error::gate jobs did not run as the selection requires: $RESULTS"
           exit 1
-      # The ratchet runs on every event and is never a reuse consumer, so a
-      # skip is never expected: a cancelled or failed run leaves it unproven.
+      # The ratchet runs inside the `docs` job on every event and is never a
+      # reuse consumer, so a skip is never expected: a cancelled or failed run
+      # leaves it unproven.
       - name: Fail the file-size ratchet that did not pass
-        if: ${{ needs.file-size.result != 'success' }}
+        if: ${{ needs.docs.result != 'success' }}
         shell: bash
         env:
-          RESULTS: "file-size=${{ needs.file-size.result }}"
+          RESULTS: "docs=${{ needs.docs.result }}"
         run: |
           echo "::error::the file-size ratchet did not pass a run that requires it: $RESULTS"
           exit 1
@@ -4433,72 +4487,6 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Each test runs at most once per OS in a run (#1226): this job reads every
-  # JUnit report of the run and fails on a test two jobs of the same OS ran,
-  # unless scripts/test-duplicates.json allows it with a reason. It runs in the
-  # main and nightly tiers, where every test job runs.
-  test-duplicates:
-    name: test duplicates (same OS)
-    needs:
-      - platform-contracts
-      - macos-tier
-      - fast-tests
-      - integration
-      - hermes-package
-      - pi-package
-      - codex-package
-      - claude-package
-      - hermes-compatibility-macos
-      - reuse
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-    runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
-    permissions:
-      contents: read
-      actions: read
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            scripts
-          persist-credentials: false
-
-      # Only this workflow's test jobs: the release rehearsal's reusable
-      # workflow uploads its own JUnit reports, which this job does not wait for.
-      # On a delta dispatch or a push, the reused jobs ran in their source
-      # runs (possibly more than one, issue #2204), so their JUnit reports
-      # live there. Each reused job's reports come from the run its
-      # `ci-reuse-<tree>` record entry names (per-job `run_id`, never by
-      # run age), downloaded first; then this run's own reports overwrite
-      # them, so each job contributes the report it ran here (a rerun job
-      # uploads to this run, never to the source).
-      - name: Download the reuse record
-        if: ${{ needs.reuse.outputs.tree != '' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ci-reuse-${{ needs.reuse.outputs.tree }}
-          path: ${{ runner.temp }}/ci-reuse-record
-          merge-multiple: false
-
-      - name: Download the reused jobs' JUnit reports from their record runs
-        timeout-minutes: 10
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 scripts/ci-reuse-junit \
-            --record "$RUNNER_TEMP/ci-reuse-record/ci-reuse-${{ needs.reuse.outputs.tree }}.json" \
-            --dest "$RUNNER_TEMP/junit"
-
-      - name: Download the run's JUnit reports
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: '{nextest-junit-*,package-junit-*,macos-lane-junit,macos-tier-junit,hermes-macos-junit}'
-          path: ${{ runner.temp }}/junit
-
-      - name: Check for same-OS duplicates
-        run: python3 scripts/test-duplicates "$RUNNER_TEMP/junit"
-
   # Build the three runnable binaries exactly once. The SDK e2e job reuses
   # this artifact instead of rebuilding Rust (issue #122).
   # Skipped on the docs-only path of a pull request (#1218): a narrowed
@@ -4843,10 +4831,20 @@ jobs:
       - name: Audit dependencies
         run: cargo audit
 
+  # The docs check of the knowledge bundle, plus the file-size ratchet (#2555,
+  # folded in by #2755). Both are `cargo xtask` checks on the same tree, so one
+  # job and one compile cache serve both. The ratchet compares every crate with
+  # the baseline at the merge base, so a hand-raised entry fails even though the
+  # written baseline allows it. It runs on every event without the test
+  # selection: a narrowed selection could leave out the file that grew, and
+  # there is no reason to skip it. The checkout is not shallow, because the
+  # merge base of a pull request or a push needs the history of both sides.
+  # This job is not a reuse consumer: a main push may not reuse a green pull
+  # request's docs check, because the ratchet's baseline is not the tree's but
+  # the base commit's, and the push's base is a different commit.
   docs:
     name: docs check (schema + drift + source-map + runbooks + secrets + release)
-    needs: reuse
-    if: ${{ !cancelled() && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'docs') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     permissions:
       contents: read
@@ -4855,6 +4853,8 @@ jobs:
       - uses: actions/checkout@v4
         id: infra-1
         with:
+          # The file-size ratchet needs the merge base with the event's base.
+          fetch-depth: 0
           persist-credentials: false
 
       # The pinned static library of the host target (cached on a hit; issue
@@ -4891,6 +4891,30 @@ jobs:
         run: cargo xtask docs check
         env:
           RUSTFLAGS: -D warnings
+
+      # A pull request compares with its base commit, a push with the commit
+      # it was pushed from, and every other event with the default base (the
+      # branch it forked from). A new ref reports the null id.
+      - name: Check the ratchet against the merge base
+        shell: bash
+        env:
+          RUSTFLAGS: -D warnings
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSHED_FROM: ${{ github.event.before }}
+          NULL_SHA: 0000000000000000000000000000000000000000
+        run: |
+          set -euo pipefail
+          base=()
+          case "$EVENT" in
+            pull_request) base=(--base "$BASE_SHA") ;;
+            push)
+              if [ -n "$PUSHED_FROM" ] && [ "$PUSHED_FROM" != "$NULL_SHA" ]; then
+                base=(--base "$PUSHED_FROM")
+              fi
+              ;;
+          esac
+          cargo xtask file-size "${base[@]}"
 
       - name: plugin features-check
         timeout-minutes: 10

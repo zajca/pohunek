@@ -649,7 +649,7 @@ else:
         # The macOS lane preempts the Hermes tests unless the Hermes job
         # ran in the source. When the source did not run hermes-compatibility-macos
         # (hermes_macos false on the PR), reusing the lane on the dispatch
-        # would run the Hermes tests in the lane while test-duplicates sees
+        # would run the Hermes tests in the lane while the duplicate check sees
         # both macos-lane-junit and hermes-macos-junit for one test.
         jobs = green_jobs()
         jobs = [entry for entry in jobs if entry["name"] != "pinned Hermes compatibility (macOS arm64, model-free)"]

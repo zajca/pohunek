@@ -2079,27 +2079,41 @@ class SameOsDuplicateTests(unittest.TestCase):
         for name, job in self.jobs.items():
             for artifact in re.findall(r"(?m)^          name: (.*junit.*)$", job):
                 uploads.setdefault(name, []).append(artifact)
-        # The fast-tests matrix names one artifact per shard, the integration
-        # matrix one per heavy part; a full run starts all.
-        shards = json.loads(re.search(r"\|\| '(\[[^']+\])'\)", self.jobs["fast-tests"]).group(1))
+        # The fast job runs the shards its `FAST_SHARDS` env plans.
+        shards = json.loads(
+            re.search(r"\|\| '(\[[^']+\])'", self.jobs["fast-tests"]).group(1))
+        # The fast-tests job names one artifact for its shards and the
+        # integration matrix one per heavy part; a full run starts all.
         part_list = re.search(r"(?m)^        part: \[(.+)\]$", self.jobs["integration"]).group(1)
         parts = [part.strip() for part in part_list.split(",")]
         artifacts = set()
         for names in uploads.values():
             for artifact in names:
-                if "${{ matrix.shard }}" in artifact:
-                    artifacts.update(artifact.replace("${{ matrix.shard }}", shard) for shard in shards)
-                elif "${{ matrix.part }}" in artifact:
+                if "${{ matrix.part }}" in artifact:
                     artifacts.update(artifact.replace("${{ matrix.part }}", part) for part in parts)
                 else:
                     artifacts.add(artifact)
         config = json.loads((ROOT / "scripts" / "test-duplicates.json").read_text())
         self.assertEqual(set(config["artifacts"]), artifacts)
-        check = self.jobs["test-duplicates"]
-        needs = set(re.findall(r"(?m)^      - ([a-z0-9-]+)$", block(check, "needs", indent=4)))
-        # The reuse job is a scheduling dependency, not a JUnit
-        # producer: the check still reads every artifact its jobs upload.
-        self.assertEqual(needs - {"reuse"}, set(uploads))
+        # A source that names a report inside a multi-report artifact (the fast
+        # job uploads one report per shard) is `<artifact>/<report stem>`: the
+        # stem must be a shard the fast job writes, or the allowed entry would
+        # never match the run's report.
+        fast = self.jobs["fast-tests"]
+        self.assertIn('cp target/nextest/ci/junit.xml "$RUNNER_TEMP/junit/$shard.xml"', fast)
+        for entry in config["allowed"]:
+            for source in entry["sources"]:
+                if "/" not in source:
+                    continue
+                artifact, stem = source.split("/", 1)
+                with self.subTest(source=source):
+                    self.assertIn(artifact, config["artifacts"])
+                    self.assertIn(stem, shards)
+        # The duplicate check runs in the verdict job: its needs cover every
+        # producer whose reports it reads.
+        check = self.jobs[TEST_VERDICT]
+        needs = set(job_needs(check))
+        self.assertEqual(set(uploads) - needs, set())
         self.assertIn("reuse", needs, "the duplicate check waits for the reuse decision")
         # The reused download is a script: its per-job table names the
         # JUnit prefixes its record entries may carry. This run's own
@@ -2128,14 +2142,15 @@ class SameOsDuplicateTests(unittest.TestCase):
             with self.subTest(foreign=artifact):
                 self.assertFalse(any(fnmatch.fnmatchcase(artifact, glob) for glob in globs))
         self.assertIn('python3 scripts/test-duplicates "$RUNNER_TEMP/junit"\n', check)
-        condition = job_condition("test-duplicates")
+        # The gate that keeps the duplicate check out of a pull request run.
+        gate = step_condition(job_steps(check)["Check for same-OS duplicates"])
         for event, tier, runs in (
             ("pull_request", "", False), ("push", "", True), ("schedule", "", True),
             ("workflow_dispatch", "main", True), ("workflow_dispatch", "nightly", True),
         ):
             with self.subTest(event=event, tier=tier):
-                self.assertEqual(evaluate_condition(condition, event=event, tier=tier), runs)
-                self.assertFalse(evaluate_condition(condition, event=event, tier=tier, cancelled=True))
+                self.assertEqual(evaluate_condition(gate, event=event, tier=tier), runs)
+                self.assertFalse(evaluate_condition(gate, event=event, tier=tier, cancelled=True))
 
 
 class HermesTestInterpreterActionTests(unittest.TestCase):
@@ -2269,7 +2284,13 @@ class FailFastTests(unittest.TestCase):
     # The RustSec audit is advisory; the verdict runs under `always()`; the
     # fail-open selectors (`test-selection`, `reuse`, `package-selection`)
     # run everything instead of ending the run, so they must not end the run.
-    EXCLUDED = {"audit", "test-selection-verdict", "test-selection", "package-selection", "reuse"}
+    # The tier producers are in the verdict's `needs:` so its duplicate check
+    # reads a complete set of reports, but a runtime package or macOS tier
+    # failure is not a fail-fast condition: they never cancel the run.
+    EXCLUDED = {
+        "audit", "test-selection-verdict", "test-selection", "package-selection", "reuse",
+        "macos-tier", "hermes-package", "pi-package", "codex-package", "claude-package",
+    }
     # The two cancelling jobs outside the verdict set: a deterministic
     # failure of the docs check or the version bump gate decides the pull
     # request, so it ends the run instead of waiting on the verdict.
@@ -2305,7 +2326,12 @@ class FailFastTests(unittest.TestCase):
     def test_every_cancelling_job_ends_with_the_step_the_notice_and_exact_conditions(self):
         jobs = workflow_jobs()
         cancelling = self.cancelling_set()
-        self.assertEqual(len(cancelling - self.OUTSIDE), 17)
+        # The verdict needs minus the excluded advisory, fail-open, aggregate
+        # and tier-producer jobs, plus the two cancelling jobs outside the
+        # verdict set: the docs job is one of those two, so the count of the
+        # jobs inside the verdict set is one lower since the file-size job
+        # folded into it (#2755).
+        self.assertEqual(len(cancelling - self.OUTSIDE), 16)
         self.assertEqual(cancelling - self.OUTSIDE - set(job_needs(jobs["test-selection-verdict"])), set())
         for name in sorted(cancelling):
             with self.subTest(job=name):
@@ -2430,7 +2456,7 @@ class FailFastTests(unittest.TestCase):
         write = {name for name, job in jobs.items() if self.permissions(job).get("actions") == "write"}
         read = {name for name, job in jobs.items() if self.permissions(job).get("actions") == "read"}
         self.assertEqual(write, self.cancelling_set() | {"release-rehearsal"})
-        self.assertEqual(read, {"reuse", "test-duplicates"})
+        self.assertEqual(read, {"reuse", "test-selection-verdict"})
 
     def test_no_caller_watcher_jobs_remain(self):
         jobs = workflow_jobs()
@@ -3930,16 +3956,20 @@ class TestSelectionWiringTests(unittest.TestCase):
                     )
 
     def test_the_fast_shards_are_the_planned_ones_or_every_shard(self):
-        matrix = block(workflow_jobs()["fast-tests"], "matrix", indent=6)
-        expression = re.search(r"(?m)^        shard: \$\{\{ (.+) \}\}$", matrix)
-        self.assertIsNotNone(expression, matrix)
+        # One job runs every selected shard, so the list comes from its
+        # `FAST_SHARDS` job env instead of a matrix.
+        expression = re.search(
+            r"(?m)^      FAST_SHARDS: \$\{\{ (.+) \}\}$", workflow_jobs()["fast-tests"])
+        self.assertIsNotNone(expression, "the job names the shards it runs")
         assert expression is not None
+        self.assertNotIn("matrix:", workflow_jobs()["fast-tests"])
 
         def shards(selection, plan, event="pull_request"):
-            return evaluate_needs_expression(
+            value = evaluate_needs_expression(
                 expression.group(1), event=event,
                 results={TEST_SELECTOR: selection}, outputs={TEST_SELECTOR: plan},
             )
+            return json.loads(value)
 
         self.assertEqual(shards("success", {"fast_shards": '["cli"]', **NARROWED_PLAN}), ["cli"])
         self.assertEqual(shards("success", {"fast_shards": '["core", "daemon"]', **NARROWED_PLAN}),
@@ -4065,7 +4095,8 @@ class TestSelectionWiringTests(unittest.TestCase):
                 self.assertEqual(step_condition(download), NARROWED)
                 self.assertIn("          name: test-selection\n", download)
                 run = names[next(i for i, name in enumerate(names)
-                                 if "--selection" in steps[name] and "run \"$SHARD\"" in steps[name])]
+                                 if "--selection" in steps[name]
+                                 and re.search(r'scripts/test-partitions[^\n]* run "\$', steps[name]))]
                 # The run step passes the selection only when it narrows.
                 self.assertEqual(step_env_expression(steps[run], "NARROWED"), NARROWED)
                 self.assertIn('if [ "$NARROWED" = true ]; then', step_script(steps[run]))
@@ -4134,9 +4165,9 @@ class TestSelectionWiringTests(unittest.TestCase):
 # below keep the allowlist, its consumers, and the skip clauses in lockstep.
 REUSE_JOB = "reuse"
 # Aggregators combine other jobs' results and never run as reused legs: the
-# selection verdict, the duplicates report both runs feed, and every
+# selection verdict (which also runs the same-OS duplicate check), and every
 # fail-fast cancellation.
-REUSE_AGGREGATORS = {"test-selection-verdict", "test-duplicates"}
+REUSE_AGGREGATORS = {"test-selection-verdict"}
 # Consumers that need a reusable job but can never run on a tier=main
 # dispatch: the check runs on pull requests only, the audit on nightly only.
 # Derived from `scripts/ci-reuse.json`, never copied: a new PR-only consumer
@@ -4241,12 +4272,10 @@ class DeltaReuseWiringTests(unittest.TestCase):
                 name = re.search(r"(?m)^    name: (.+)$", jobs[job_id]).group(1)
                 matrix = re.search(r"(?m)^        shard: (.+)$", jobs[job_id])
                 if job_id == "fast-tests":
-                    self.assertIsNotNone(matrix)
-                    self.assertEqual(
-                        entry["names"],
-                        [f"tests ({shard}, fast)"
-                         for shard in partitions_module().FAST_SHARDS],
-                    )
+                    # One job runs every fast shard, so the config names it
+                    # once.
+                    self.assertIsNone(matrix)
+                    self.assertEqual(entry["names"], [name])
                 elif job_id == "integration":
                     part = re.search(r"(?m)^        part: \[(.+)\]$", jobs[job_id])
                     self.assertIsNotNone(part)
@@ -4645,27 +4674,20 @@ class DeltaReuseWiringTests(unittest.TestCase):
         self.assert_no_stale_table_entries(reuse_config(), workflow_jobs())
 
     def test_the_paths_guard_catches_a_line_that_differs_between_paths(self):
-        # A per-leg line of fast-tests, pinned and tabled with truthful
-        # but different values per path, must fail with "differs
-        # between".
+        # A line of fast-tests, pinned and tabled with truthful but
+        # different values per path, must fail with "differs between".
         ci_text = (ROOT / ".github/workflows/ci.yml").read_text()
         config = reuse_config()
-        edited = ci_text.replace(
-            "      - name: Download test archive\n",
-            "      - name: Download test archive\n"
-            "        if: matrix.shard == 'core' && github.event_name != 'pull_request'\n",
-            1,
-        )
+        planted = "      - name: Download test archive\n        if: github.event_name != 'pull_request'\n"
+        edited = ci_text.replace("      - name: Download test archive\n", planted, 1)
         self.assertNotEqual(edited, ci_text)
         edited_body = workflow_jobs(edited)["fast-tests"]
         original_hash = reuse_pins.PINNED_BODY_HASHES.get("fast-tests")
         original_table = list(reuse_pins.EVALUATION_TABLE)
         entry = {
-            "text": "if: matrix.shard == 'core' && github.event_name != 'pull_request'",
+            "text": "if: github.event_name != 'pull_request'",
             "legs": {
-                "core": {"pull_request": "false", "workflow_dispatch": "true", "push": "true"},
-                "daemon": {"pull_request": "false", "workflow_dispatch": "false", "push": "false"},
-                "cli": {"pull_request": "false", "workflow_dispatch": "false", "push": "false"},
+                "": {"pull_request": "false", "workflow_dispatch": "true", "push": "true"},
             },
         }
         try:
@@ -4673,8 +4695,7 @@ class DeltaReuseWiringTests(unittest.TestCase):
             reuse_pins.EVALUATION_TABLE.append(entry)
             with self.assertRaisesRegex(AssertionError, "differs between"):
                 self.check_reused_paths_identical(
-                    config, job_id="fast-tests", body=edited_body,
-                    legs=list(partitions_module().FAST_SHARDS),
+                    config, job_id="fast-tests", body=edited_body, legs=[""],
                 )
         finally:
             if original_hash is None:
@@ -4688,22 +4709,16 @@ class DeltaReuseWiringTests(unittest.TestCase):
         # push must fail too: the push path reads the same pinned body.
         ci_text = (ROOT / ".github/workflows/ci.yml").read_text()
         config = reuse_config()
-        edited = ci_text.replace(
-            "      - name: Download test archive\n",
-            "      - name: Download test archive\n"
-            "        if: matrix.shard == 'core' && github.event_name == 'push'\n",
-            1,
-        )
+        planted = "      - name: Download test archive\n        if: github.event_name == 'push'\n"
+        edited = ci_text.replace("      - name: Download test archive\n", planted, 1)
         self.assertNotEqual(edited, ci_text)
         edited_body = workflow_jobs(edited)["fast-tests"]
         original_hash = reuse_pins.PINNED_BODY_HASHES.get("fast-tests")
         original_table = list(reuse_pins.EVALUATION_TABLE)
         entry = {
-            "text": "if: matrix.shard == 'core' && github.event_name == 'push'",
+            "text": "if: github.event_name == 'push'",
             "legs": {
-                "core": {"pull_request": "false", "workflow_dispatch": "false", "push": "true"},
-                "daemon": {"pull_request": "false", "workflow_dispatch": "false", "push": "false"},
-                "cli": {"pull_request": "false", "workflow_dispatch": "false", "push": "false"},
+                "": {"pull_request": "false", "workflow_dispatch": "false", "push": "true"},
             },
         }
         try:
@@ -4711,8 +4726,7 @@ class DeltaReuseWiringTests(unittest.TestCase):
             reuse_pins.EVALUATION_TABLE.append(entry)
             with self.assertRaisesRegex(AssertionError, "differs between"):
                 self.check_reused_paths_identical(
-                    config, job_id="fast-tests", body=edited_body,
-                    legs=list(partitions_module().FAST_SHARDS),
+                    config, job_id="fast-tests", body=edited_body, legs=[""],
                 )
         finally:
             if original_hash is None:
@@ -4776,9 +4790,14 @@ class DeltaReuseWiringTests(unittest.TestCase):
         names = reuse_config()["jobs"]["fast-tests"]["names"]
         self.assertEqual(
             names,
-            [f"tests ({shard}, fast)" for shard in partitions_module().FAST_SHARDS],
-            "the config lists every full fast leg the workflow plans",
+            ["tests (fast)"],
+            "the config names the one job that runs every fast shard",
         )
+        shards = re.search(r"(?m)^      FAST_SHARDS: \$\{\{ (.+) \}\}$", workflow_jobs()["fast-tests"])
+        self.assertIsNotNone(shards, "the job names the shards it runs")
+        assert shards is not None
+        for shard in partitions_module().FAST_SHARDS:
+            self.assertIn(f'"{shard}"', shards.group(1), "the fallback runs every fast shard")
 
     def test_the_pairs_are_the_lane_and_its_hermes_owner(self):
         # The lane's SKIP_OWNED_BY must repeat the Hermes job's condition
@@ -4870,7 +4889,7 @@ class DeltaReuseWiringTests(unittest.TestCase):
         # Reused reports come from the record's per-job runs first, then
         # this run's own reports overwrite them through the pinned
         # download action. The reused download must precede the own one.
-        body = workflow_jobs()["test-duplicates"]
+        body = workflow_jobs()[TEST_VERDICT]
         self.assertIn("needs.reuse.outputs.tree", body)
         self.assertIn('python3 scripts/test-duplicates "$RUNNER_TEMP/junit"', body)
         self.assertIn("scripts/ci-reuse-junit", body)
@@ -4990,7 +5009,7 @@ class DeltaReuseWiringTests(unittest.TestCase):
         self.assertEqual(
             set(expressions), {"skip", "source_run", "source_runs", "tree"}
         )
-        steps = job_steps(workflow_jobs()["test-duplicates"])
+        steps = job_steps(workflow_jobs()[TEST_VERDICT])
         download = self.gate_of(steps["Download the reuse record"], "record download")
         paths = (
             ("push, switch off", "push", "", "false", False),
@@ -5914,7 +5933,7 @@ class SelectionAuditTests(unittest.TestCase):
         # Its reports are audit evidence, not a second owner of those tests.
         job = workflow_jobs()[AUDIT_JOB]
         self.assertIn("          name: test-selection-audit\n", job)
-        check = workflow_jobs()["test-duplicates"]
+        check = workflow_jobs()[TEST_VERDICT]
         self.assertNotIn(AUDIT_JOB, job_needs(check))
         pattern = re.search(r"(?m)^          pattern: '([^']+)'$", check)
         self.assertIsNotNone(pattern, "the own download names its pattern")
@@ -6006,9 +6025,10 @@ def run_steps(job: str) -> dict[str, str]:
 def runs_the_cli_shard(job: str) -> bool:
     """Whether a job body runs the archived `cli` shard, or every shard.
 
-    The shard is named in three shapes: the audit's `audit-sparse` (every
-    shard), a `for shard in ... cli ...` loop, and a shard matrix whose legs
-    include `cli`, which the job runs through `run "$SHARD"`.
+    The shard is named in four shapes: the audit's `audit-sparse` (every
+    shard), a `for shard in ... cli ...` loop, a shard matrix whose legs
+    include `cli`, which the job runs through `run "$SHARD"`, and the
+    `FAST_SHARDS` job env of the one fast job, whose loop runs `run "$shard"`.
     """
     if "audit-sparse" in job:
         return True
@@ -6017,6 +6037,10 @@ def runs_the_cli_shard(job: str) -> bool:
             return True
         if re.search(r'(?m)^.*run "\$\{?SHARD\}?"', script) and re.search(
             r"""(?m)^[ \t]*shard: [^\n]*["',\[]cli\b""", job
+        ):
+            return True
+        if re.search(r'(?m)^.*run "\$\{?shard\}?"', script) and re.search(
+            r"(?m)^      FAST_SHARDS: [^\n]*\bcli\b", job
         ):
             return True
     return False

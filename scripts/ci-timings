@@ -593,18 +593,28 @@ def render_compare_markdown(baseline, current, rows):
     return "\n".join(lines)
 
 
-def junit_step_seconds(document,
-                       step_patterns=("Run fast shard",
-                                      "bounded nextest concurrency",
-                                      "Documentation tests")):
+# The test-execution steps of `.github/workflows/ci.yml`, matched by exact
+# substring: `junit --run` reads a job's test share from the step's own
+# timestamps, because nextest's own test times are parallel and do not add up
+# to wall clock. `scripts/tests/test_ci_timings.py` reads these back from the
+# workflow, so a renamed step fails a test instead of quietening the
+# measurement (the `tests (fast)` merge in #2755 did exactly that).
+FAST_STEP_PATTERN = "Run the selected fast shards"
+HEAVY_STEP_PATTERN = "bounded nextest concurrency"
+DOCTESTS_STEP_PATTERN = "Documentation tests"
+JUNIT_STEP_PATTERNS = (FAST_STEP_PATTERN, HEAVY_STEP_PATTERN, DOCTESTS_STEP_PATTERN)
+
+
+def junit_step_seconds(document, step_patterns=JUNIT_STEP_PATTERNS):
     """Map job name to the elapsed seconds of its test-execution step.
 
     nextest runs tests in parallel, so the *sum* of JUnit testcase times is
     not wall-clock time; only the CI step's own start/end timestamps give a
     comparable test share. Patterns match the workflow's test steps by exact
-    substring ("Run fast shard", the bounded-concurrency heavy
-    step, "Documentation tests"); install steps that merely mention nextest
-    never match. Jobs without a matching step map to None.
+    substring (`JUNIT_STEP_PATTERNS`: the one fast-shard loop, the
+    bounded-concurrency heavy step, the doctests step); install steps that
+    merely mention nextest never match. Jobs without a matching step map to
+    None.
     """
     durations = {}
     for job in document.get("jobs") or []:
@@ -1248,8 +1258,13 @@ Reproducing the numbers in docs/design/test-performance-report.md:
   scripts/ci-timings compare \\
       --baseline 2026-09-14..2026-09-16 --current 2026-09-20..2026-09-21 \\
       --event pull_request --conclusion success --runs
-  scripts/ci-timings junit --label "tests (core, fast)" --run RUN_ID \
-      junit-core.xml
+  scripts/ci-timings junit --label "tests (fast)" --run RUN_ID \
+      core.xml daemon.xml cli.xml
+                                  # the merged fast job runs every shard in
+                                  # one step, so pass the artifact's report
+                                  # per shard; --job-seconds N supplies the
+                                  # job wall by hand; --job NAME picks the
+                                  # paired CI job
   scripts/ci-timings cache --run 35564038269
   scripts/ci-timings tiers --window 2026-09-20..2026-09-21
 

@@ -14,7 +14,7 @@ run's own reports (downloaded afterwards by the pinned
 variables `CI_RETRY_ATTEMPTS` (at least 1) and `CI_RETRY_BACKOFF_SECONDS`
 (pause in seconds); the script exits 1 when either is missing or malformed.
 An exhausted retry
-fails the step, so `test-duplicates` never checks a silently partial set.
+fails the step, so the duplicate check never checks a silently partial set.
 A missing record (reuse skipped or the kill switch off), a record without
 jobs, and a missing or expired artifact are not errors: the job simply has
 no reused report to contribute.
@@ -41,11 +41,7 @@ JOB_JUNIT: dict[str, tuple[str, ...]] = {
     "platform-contracts": ("macos-lane-junit",),
     "macos-tier": ("macos-tier-junit",),
     "hermes-compatibility-macos": ("hermes-macos-junit",),
-    "fast-tests": (
-        "nextest-junit-core",
-        "nextest-junit-daemon",
-        "nextest-junit-cli",
-    ),
+    "fast-tests": ("nextest-junit-fast",),
     "integration": ("nextest-junit-heavy-1", "nextest-junit-heavy-2", "nextest-junit-heavy-3"),
 }
 

@@ -716,10 +716,10 @@ class Archive:
     def record_extraction(self):
         """Record the archive this checkout's extraction came from.
 
-        Called after a list that may have extracted succeeded; does nothing
-        while a record exists, which is the case for a reused extraction. An
-        extraction whose files cannot all be read gets no record, so the next
-        invocation extracts again.
+        Called after a `list` or a completed `run` that may have extracted
+        succeeded; does nothing while a record exists, which is the case for a
+        reused extraction. An extraction whose files cannot all be read gets no
+        record, so the next invocation extracts again.
         """
         path = ROOT / PROVENANCE_FILE
         if path.exists():
@@ -1429,7 +1429,14 @@ def run_nextest(profile, expression, archive, no_tests_pass=False, partition=Non
     if partition is not None:
         command.extend(["--partition", partition])
     command.extend(["-E", expression])
-    sys.exit(run_checked(command))
+    status = run_checked(command)
+    if status == 0 and archive is not None:
+        # A completed run proves the extraction is complete and untouched, so
+        # the next invocation in this checkout (the next shard of the one fast
+        # job, or a later step) reuses it instead of extracting the archive
+        # again (#2755).
+        archive.record_extraction()
+    sys.exit(status)
 
 
 def remove_tree(path):
