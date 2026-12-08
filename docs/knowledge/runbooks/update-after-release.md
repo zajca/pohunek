@@ -181,7 +181,11 @@ Codex runtimes with the release's managed hooks. It starts a stopped and a live
 Claude session, then runs `pohunek service check` and one
 `pohunek service upgrade` of the new build without `--accept-runtime-loss`. The
 step installs the release's official packages, pins every host profile to them,
-and reinstalls the hooks. The test asserts that the live session is adopted by
+and reinstalls the hooks of every config home that holds them: a release that
+writes the Claude hook scripts into the config home leaves that home in the
+plan, while a release that injects them per launch writes none, so its home is
+not reinstalled and every launch keeps delivering the hooks. The test asserts
+that the live session is adopted by
 the same worker and keeps `screen`, `input`, hook reports and notifications
 working, that the stopped session resumes with a plain `resume`, which must
 succeed, onto the package digest its profile names, that `stop` and a plain
