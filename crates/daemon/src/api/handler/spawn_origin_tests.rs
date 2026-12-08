@@ -25,7 +25,7 @@ use protocol::{
 use serde_json::{json, Value};
 
 use super::{handle_request, DaemonState, HealthInfo};
-use crate::procwatch::HostInspector;
+use crate::procwatch::{HostInspector, ProcessInspector};
 use crate::runtime::{EnvironmentSource, SubprocessWorkerEnvironment, SubprocessWorkerLauncher};
 use crate::session::rights::CallerClass;
 use crate::session::{ControlPeer, SessionRegistry, SessionRegistryConfig, ShellCommand};
@@ -126,17 +126,22 @@ async fn spawn(
     handle_request(&request, state).await
 }
 
-/// State over `sessions` whose caller is the test process classified into
-/// `session`.
+/// State over `sessions` whose caller is classified into `session`.
 ///
 /// The classification is the one a control connection from that session's
 /// tree gets; the scenario is the origin comparison, not the placement, which
-/// `session_tree` tests drive with a parked worker of its own.
+/// `session_tree` tests drive with a parked worker of its own. The peer
+/// carries this process's identity and is not re-read against the live
+/// process: a freshly captured peer is, and a lane whose kernel does not
+/// answer that read would report the caller as unattested instead of reaching
+/// the origin check this scenario is about.
 fn state_for(sessions: SessionRegistry, session: &SessionId) -> DaemonState {
     let mut state = super::tests::daemon_state(HealthInfo::new("test"), sessions);
-    let (accepted, _client) = std::os::unix::net::UnixStream::pair().expect("test socket pair");
-    let peer = ControlPeer::capture(&accepted).expect("attested test peer");
-    state.control_peer = Some(Arc::new(peer));
+    let identity = HostInspector::new()
+        .identity(std::process::id())
+        .expect("read this process's identity")
+        .expect("this process is live");
+    state.control_peer = Some(Arc::new(ControlPeer::for_test(identity)));
     state
         .rights_class
         .set(CallerClass::Session(session.clone()))
@@ -175,6 +180,16 @@ async fn a_session_that_survived_a_daemon_restart_spawns_a_child() {
     assert_ne!(
         launch_instance, restarted_instance,
         "the restarted daemon is another process instance"
+    );
+
+    // Production records the profile rights a session holds when it starts,
+    // and the spawn reads that snapshot to decide which profiles it may
+    // launch. The scenario seeds it the same way before the request, so a
+    // caller whose rights were never registered is a failure here and not a
+    // refusal the assertions would read as the guard working.
+    assert!(
+        second.session_profile_rights(&survivor).await.is_some(),
+        "the surviving session holds the profile rights its launch recorded"
     );
 
     let state = state_for(second.clone(), &survivor);
