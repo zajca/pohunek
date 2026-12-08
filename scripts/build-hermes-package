@@ -6,9 +6,17 @@
 # The package is the official package directory runtime-packages/hermes: the
 # descriptor, the detection manifest, the closed operator sidecar operator.toml
 # and its payload in operator/. This script builds that directory with
-# `cargo xtask package build`, so the compatibility gate and the release plugin
-# smoke install the same bytes the release catalog ships. Run from the
-# repository root.
+# `cargo run -p xtask --no-default-features -- package build`, so the
+# compatibility gate and the release plugin smoke install the same bytes the
+# release catalog ships. Run from the repository root.
+#
+# The `--no-default-features` is not redundant: it keeps the host tool free of
+# xtask's `libghostty` default feature, which would link the C library named by
+# LIBGHOSTTY_VT_DIR. On a cross release leg that variable names the matrix
+# target (musl) while this cargo builds for the host, and the build script of
+# pohunek-terminal-ghostty-sys refuses the mismatch, which failed the v0.46.0
+# release (issue #2765). Do not replace this with the `cargo xtask` alias: it
+# is `run -p xtask --`, so it enables the default features again.
 
 set -eu
 
@@ -24,5 +32,5 @@ for path in runtime.toml detect.toml operator.toml operator; do
     [ -e "$package_dir/$path" ] || fail "missing $package_dir/$path (run from the repository root)"
 done
 
-cargo xtask package build "$package_dir" --output "$output" >&2
+cargo run -p xtask --no-default-features -- package build "$package_dir" --output "$output" >&2
 printf '%s\n' "$output"

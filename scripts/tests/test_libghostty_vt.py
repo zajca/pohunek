@@ -308,6 +308,69 @@ class LaneGuardTests(unittest.TestCase):
                     self.assertRegex(block, rf"(?m)^    needs: \[[^\]]*\b{producer}\b")
 
 
+class ReleaseHostToolTests(unittest.TestCase):
+    """A release leg's host tools never link the matrix target's library.
+
+    On a cross leg LIBGHOSTTY_VT_DIR names the matrix target (musl) while a host
+    tool builds for the host, and the build script of
+    pohunek-terminal-ghostty-sys refuses that mismatch. v0.46.0 failed exactly
+    there: the `xtask` alias is `run -p xtask --`, so `cargo xtask package build`
+    inside `scripts/build-hermes-package` enabled the product's default
+    `libghostty` feature (issue #2765). The Hermes verification itself stays on
+    every leg; only the host tool drops the feature.
+    """
+
+    # The release workflows whose legs run these scripts, as host tools.
+    RELEASE_WORKFLOWS = {"release-build.yml", "release.yml"}
+    SCRIPT_REFERENCE = re.compile(r"scripts/([A-Za-z0-9._-]+)")
+    XTASK_BUILD = re.compile(r"\bcargo\s+(?:xtask|run\s+-p\s+xtask)\b[^\n]*")
+
+    def scripts_run_by_a_release_workflow(self):
+        """{path: name} for the `scripts/<name>` a release step runs.
+
+        Comment lines are dropped, so a workflow prose mention of a script (for
+        example `scripts/release` in the header) does not pull it in.
+        """
+        found = {}
+        for job, steps in workflow_jobs().items():
+            if job.split(":")[0] not in self.RELEASE_WORKFLOWS:
+                continue
+            for step in steps:
+                body = "\n".join(
+                    line
+                    for line in str(step.get("run", "")).splitlines()
+                    if not line.lstrip().startswith("#")
+                )
+                for name in self.SCRIPT_REFERENCE.findall(body):
+                    path = SCRIPTS / name
+                    if path.is_file():
+                        found[path] = name
+        return found
+
+    def test_a_release_script_builds_its_host_xtask_without_the_library(self):
+        scripts = self.scripts_run_by_a_release_workflow()
+        self.assertIn(
+            "build-hermes-package",
+            scripts.values(),
+            "the Hermes package builder is not among the scanned scripts: the guard would be vacuous",
+        )
+        invocations = 0
+        for path, name in sorted(scripts.items()):
+            for number, line in enumerate(path.read_text().splitlines(), start=1):
+                if line.lstrip().startswith("#"):
+                    continue
+                for match in self.XTASK_BUILD.finditer(line):
+                    invocations += 1
+                    with self.subTest(script=name, line=number):
+                        self.assertIn(
+                            "--no-default-features",
+                            match.group(0),
+                            f"{name}:{number} builds xtask with the product's libghostty feature, "
+                            "which fails on a cross release leg where LIBGHOSTTY_VT_DIR names the matrix target",
+                        )
+        self.assertGreater(invocations, 0, "no xtask invocation in the scripts a release workflow runs")
+
+
 class WorkflowWiringTests(unittest.TestCase):
     def test_the_spike_builds_through_the_shared_action_only(self):
         text = (WORKFLOWS / "libghostty-spike.yml").read_text()
