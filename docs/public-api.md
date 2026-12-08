@@ -318,8 +318,11 @@ ends in `reason=not_descendant`, `parent_blocked`, `owner_only`, `origin_mismatc
 another user, or one the kernel no longer attests) or `unattributed_caller` (no
 session root attributes the peer while a live session has no verified root). `session.new` from inside a
 session records that session as `spawned_by` whatever markers it sends; markers
-naming another session are `origin_mismatch`, and a profile outside the
-caller profile's `[rights] spawn_profiles` is `spawn_profile_not_allowed`.
+naming another session are `origin_mismatch`, and so is a daemon instance the
+caller's tree never held (a marker names the instance that started the caller,
+so a session that outlived a daemon restart keeps spawning), and a profile
+outside the caller profile's `[rights] spawn_profiles` is
+`spawn_profile_not_allowed`.
 `session.adopt`, `package.create_profile`, `package.create_preset`,
 `package.remove_profile`, `package.bind_profile` and `package.setup_resolve` are owner only
 (`owner_only`); `session.resume` of a descendant needs a profile its caller's

@@ -2729,7 +2729,7 @@ pub(super) fn warn_unavailable(
         runtime.state = %super::runtime_state_label(state),
         reason = %reason,
         detail = (!detail.is_empty()).then_some(detail),
-        "session runtime is {{runtime.state}}: {{reason}}"
+        "session runtime is not usable"
     );
 }
 

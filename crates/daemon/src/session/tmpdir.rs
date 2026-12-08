@@ -29,11 +29,14 @@ use std::path::{Path, PathBuf};
 use pohunek_platform::filesystem::{EntryIdentity, EntryKind, FsError, StageOutcome, TrustedDir};
 use protocol::{ErrorClass, ProtocolError, RuntimeRef, SessionId};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::SessionRegistry;
 use crate::agent::host::RuntimeDefinition;
 use crate::agent::LaunchEnv;
+
+#[cfg(test)]
+mod tmpdir_orphan_tests;
 
 /// Name of the variable that carries the directory to the session.
 pub(super) const TMPDIR: &str = "TMPDIR";
@@ -347,8 +350,8 @@ fn try_remove(root: &Path, id: &SessionId) -> Result<(), String> {
 /// the directories of sessions whose record is gone and the quarantined
 /// leftovers of an interrupted deletion.
 ///
-/// An entry that is not a directory, such as a symlink, is never followed;
-/// it fails the deletion and stays.
+/// An entry that is not a directory, such as a symlink, is never followed and
+/// never deleted: it is skipped at debug level and stays where it is.
 fn remove_orphans(root: &Path, known: &HashSet<String>) {
     let listed = open_root(root).and_then(|root_dir| match root_dir {
         Some(root_dir) => root_dir.entry_names().map(|names| Some((root_dir, names))),
@@ -371,6 +374,20 @@ fn remove_orphans(root: &Path, known: &HashSet<String>) {
             continue;
         }
         let path = root.join(&name);
+        // Only a directory can be a session's temporary directory. A plain
+        // file or a symlink under the root is left where it is: it is never
+        // followed, and it is not an error worth a line of its own.
+        match root_dir.entry_identity(&name, EntryKind::Directory) {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(_) => {
+                debug!(
+                    path = %path.display(),
+                    "skipped an entry that is not a session temporary directory"
+                );
+                continue;
+            }
+        }
         match remove_entry(&root_dir, &name) {
             Ok(()) => info!(
                 path = %path.display(),

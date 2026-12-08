@@ -195,8 +195,8 @@ turns a committed stop into `lost`. `session stop` of
 a `lost`, `reconnecting`, or `incompatible` session is refused with
 `session_runtime_lost`, `session_runtime_reconnecting`, or
 `worker_protocol_incompatible`. Each classification as `conflict`, `lost`,
-`reconnecting`, or `incompatible` logs one WARN, `session runtime is {runtime.state}:
-{reason}`, to `pohunekd.jsonl`.
+`reconnecting`, or `incompatible` logs one WARN, `session runtime is not usable`,
+with the fields `runtime.state` and `reason`, to `pohunekd.jsonl`.
 
 Do not restart a worker job, and do not start one by hand. The old worker's
 exit destroys its PTY, while a new process would be a different runtime

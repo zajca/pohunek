@@ -59,9 +59,8 @@ these codes instead of a runtime state:
 
 Every time the daemon classifies a session runtime `conflict`, `lost`,
 `reconnecting`, or `incompatible`, at startup or while it runs, `pohunekd`
-logs exactly one WARN with the message template `session runtime is
-{runtime.state}: {reason}` (the braces name the fields that carry the values)
-and the fields `session_id`, `worker_id` (`none` when the record names no
+logs exactly one WARN with the message `session runtime is not usable` and
+the fields `session_id`, `worker_id` (`none` when the record names no
 worker), `runtime.state`, `reason`, and `detail` when there is evidence text,
 for example the control-connection error behind `worker_connection_lost`.
 Search `~/.local/state/pohunek/logs/pohunekd.jsonl` for `session runtime is`
