@@ -730,7 +730,10 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # The macOS test archive restores the `macos-dev` bucket that
-          # `platform-contracts` saves, which contains these units too (#2774).
+          # `platform-contracts` writes, the only writer of that key (#2774).
+          # It is not a superset of this archive: one of this lane's 320
+          # third-party units is in no saver command (the "Known gaps" list in
+          # .agents/instructions/verification.md).
           shared-key: macos-dev
           save-if: false
 
@@ -1084,9 +1087,10 @@ jobs:
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
   # The file-size ratchet (issue #2555) lives in the `docs` job below: it is
-  # the other `cargo xtask` check on a job that is already warmed by the `docs`
-  # compile cache and builds without the mold RUSTFLAGS, so it needs no VM and
-  # no cache key of its own (#2755).
+  # the other `cargo xtask` check, and that job restores the `linux-bins`
+  # bucket that `build-bins` writes - the same image, the same hashed mold
+  # RUSTFLAGS, and `build-bins` builds the `xtask` closure for its Hermes
+  # catalog - so the ratchet needs no VM and no cache key of its own (#2755).
 
   # Lints the macOS-only code on a Linux runner in about two minutes cold
   # (issue #365), so a `cfg(target_os = "macos")` compile or lint error fails a
@@ -2879,8 +2883,11 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
 
-      # Doctests link the debug library builds that the `test-debug` saver
-      # (`build-tests`) persists; this job only restores them.
+      # Doctests link the debug library builds that the `linux-tests` saver
+      # (`build-tests`) writes; this job only restores them. The doctest
+      # command still leaves about 40 of its 460 third-party units in no saver
+      # command (the "Known gaps" list in
+      # .agents/instructions/verification.md).
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
