@@ -41,7 +41,7 @@ PINNED_BODY_HASHES = {
   "macos-package": "7d01a0e342759c78878ed662a83e7dcf088c6ba5c928031593cb920df14aa526",
   "macos-release-build": "40a70f538d8e47445e17ea34953780d835471b1804abe97f759050cde78728d8",
   "macos-tier": "494b5c990228b3d2e5712d8ca082e3e8770e7826da49d86f0c01eb433206e771",
-  "platform-contracts": "7accf02174a298f242304a35c96da49dafa79ee1070918a81985c26564bd7617",
+  "platform-contracts": "4ad6e54b527d7dbf5e540af0b3d81ad030da8bb70ec84844e76aa84f345909e7",
   "release-build": "4fe465208ab675d51b5fd506f1fe4f945cfcb27210e6e0e6d1493352dd77f3d1",
   "script-tests": "bc3133fb57737612bb959a951d7e8fb11c10d928cb50458c023abc7f19d5f1bd",
   "sdk-macos": "03582d97c1b3eb0c41a226ba5be9e4f1b99ca6605ef4e1d28913e75d85388829",
@@ -58,7 +58,7 @@ PINNED_CALLEE = {".github/workflows/upgrade.yml": "dbbaf2dedcc972d3483fc83d4b074
 # sha256 of the workflow text before `jobs:` (the header comment, `on:`,
 # `run-name`, `concurrency`, `permissions`, the workflow `env:`), taken from
 # ci.yml at pin time.
-PINNED_PREAMBLE = "689a41ebb58b16edcd735b5beb699f97602fda5ca3dc4a0275c6f0510ecfe3a3"
+PINNED_PREAMBLE = "36bc3d0ff0e55b1554860c5d0ef268ee0fbbea89c81f88bf1e9bd523a8b9c1b9"
 
 
 def pinned_preamble():

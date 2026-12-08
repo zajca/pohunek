@@ -184,15 +184,15 @@ env:
   # appends the runner OS and architecture to the key, so the arm64 lane cannot
   # read the x86_64 tree. The full key also hashes the toolchain and the Cargo
   # manifests. rust-cache saves only on a key miss and the first finisher wins,
-  # so each bucket has one designated saver per runner OS and architecture, the
-  # job that builds the widest tree of that identity; every other job in the
-  # bucket sets `save-if: false`, because a second writer would overwrite the
-  # entry with a narrower tree. No saver is a strict superset of its members:
-  # cargo unifies dependency features per invocation, so a member that runs a
-  # narrower `-p` selection compiles third-party units no saver command builds.
-  # That gap is measured, accepted and listed under "Known gaps" in
-  # .agents/instructions/verification.md. The saver saves only for
-  # refs/heads/main (push, schedule, and dispatch on main): PR runs restore
+  # so each bucket has one designated saver per runner OS and architecture: the
+  # only job that writes that key, while every other job in the bucket sets
+  # `save-if: false`, so two jobs never race on one entry. Which job saves is a
+  # choice of one writer, not a claim that it builds what its members build: no
+  # saver is a superset of its members, because cargo unifies dependency
+  # features per invocation, and `macos-package` even builds a debug closure its
+  # release saver never holds. The gaps are measured, accepted and listed under
+  # "Known gaps" in .agents/instructions/verification.md. The saver saves only
+  # for refs/heads/main (push, schedule, and dispatch on main): PR runs restore
   # main's entries and never evict them.
   # The mold -C link-arg=-fuse-ld=mold RUSTFLAGS live in each Rust job's
   # `env`, not here. .github/actions/setup-mold puts mold on PATH without
@@ -516,13 +516,13 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Designated `macos-dev` saver: this lane runs the lint, the nextest
-          # archive and the doctests of the macOS test build, and the wider dev
-          # build below, so it is the widest builder of the bucket (#2774). It is
-          # not a superset of `macos-tier`, `hermes-compatibility-macos` and
-          # `sdk-macos`: cargo unifies dependency features per invocation, so
-          # each of them compiles third-party units no saver command builds (see
-          # the next build step and "Known gaps" in
+          # Designated `macos-dev` saver: the only job that writes this key
+          # (#2774). It runs the lint, the nextest archive, the doctests and the
+          # wider dev build below, so its members restore one tree. That tree is
+          # not a superset of theirs: cargo unifies dependency features per
+          # invocation, so `macos-tier`, `hermes-compatibility-macos` and
+          # `sdk-macos` each compile third-party units no saver command builds
+          # (see the next build step and "Known gaps" in
           # .agents/instructions/verification.md). The lane runs on main, nightly
           # and the labelled pull requests, so `save-if` still gates the write.
           shared-key: macos-dev
@@ -559,7 +559,8 @@ jobs:
         run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
 
       # Designated `macos-dev` saver (#2774): the members of that bucket archive
-      # and run a wider package set, so this step builds their units here.
+      # and run a wider package set, so this step widens the dev tree they
+      # restore.
       # `cargo test --no-run` and `cargo nextest archive` produce the same build
       # units in the same cargo profile (`macos` is a nextest profile of
       # .config/nextest.toml, not a cargo one, and the archive builds in cargo's
@@ -1384,8 +1385,10 @@ jobs:
           if-no-files-found: error
 
   # Compiles every workspace test binary exactly once for the fast shards
-  # and the heavy parts (issue #170). Designated `test-debug`
-  # saver; the same `--workspace --all-features` build also warms doctests.
+  # and the heavy parts (issue #170). Designated `linux-tests` saver; the same
+  # `--workspace --all-features` archive warms most of `doctests`, whose own
+  # command still leaves about 40 of its 460 third-party units unsaved (the
+  # "Known gaps" list in .agents/instructions/verification.md).
   build-tests:
     name: build tests (nextest archive)
     # A pull request whose every change is on the docs-only path skips the

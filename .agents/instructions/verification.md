@@ -488,9 +488,11 @@ A bucket never mixes a debug lane with a release lane, a stable lane with the
 nightly toolchain, or two architectures or target triples: the oldest writer
 wins, and rust-cache appends the runner OS and architecture to the key, so an
 arm64 job cannot read an x86_64 tree. Each bucket has exactly one designated
-saver per runner OS and architecture, the job that builds the widest tree, and
-every other member sets `save-if: false`, so two jobs never race on one key. A
-new job joins an existing bucket instead:
+saver per runner OS and architecture, the only job that writes the key, and
+every other member sets `save-if: false`, so two jobs never race on one key.
+Which job saves is a choice of one writer, not a claim that it builds its
+members' units; the gaps are under "Known gaps" above. A new job joins an
+existing bucket instead:
 `test_the_ci_compile_cache_stays_within_its
 _eight_buckets` fails on a ninth key, a renamed bucket, a second saver of one
 identity or a bucket whose membership changed,
