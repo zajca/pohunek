@@ -347,8 +347,8 @@ fn try_remove(root: &Path, id: &SessionId) -> Result<(), String> {
 /// the directories of sessions whose record is gone and the quarantined
 /// leftovers of an interrupted deletion.
 ///
-/// An entry that is not a directory, such as a symlink, is never followed;
-/// it fails the deletion and stays.
+/// An entry that is not a directory, such as a symlink, is never followed and
+/// never deleted: it is skipped at debug level and stays where it is.
 fn remove_orphans(root: &Path, known: &HashSet<String>) {
     let listed = open_root(root).and_then(|root_dir| match root_dir {
         Some(root_dir) => root_dir.entry_names().map(|names| Some((root_dir, names))),
