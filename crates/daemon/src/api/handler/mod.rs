@@ -676,7 +676,7 @@ async fn handle_negotiated(
 /// daemon restart keeps the launch id in its environment and in its root
 /// process markers, while `daemon_instance_id` names the new process, so
 /// comparing against the answering instance refused every child of every
-/// surviving session (#1618). `is_origin_session` reads the instance the
+/// surviving session. `is_origin_session` reads the instance the
 /// session records and refuses a claim its live evidence contradicts, an
 /// instance the caller's tree never held included.
 async fn attested_spawn_origin(
@@ -1032,7 +1032,7 @@ mod tests {
     // a shorter grace reaches the forced-stop path on a loaded host, and no test
     // here is about the grace.
 
-    fn daemon_state(health: HealthInfo, sessions: SessionRegistry) -> DaemonState {
+    pub(super) fn daemon_state(health: HealthInfo, sessions: SessionRegistry) -> DaemonState {
         DaemonState::new(
             health,
             sessions,

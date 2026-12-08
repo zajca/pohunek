@@ -1,4 +1,4 @@
-//! A session that survived a daemon restart can still spawn a child (#1618).
+//! A session that survived a daemon restart can still spawn a child.
 //!
 //! The daemon half of a spawn's origin markers names the instance that
 //! started the caller, and a session outlives that instance: the worker keeps
@@ -133,13 +133,7 @@ async fn spawn(
 /// tree gets; the scenario is the origin comparison, not the placement, which
 /// `session_tree` tests drive with a parked worker of its own.
 fn state_for(sessions: SessionRegistry, session: &SessionId) -> DaemonState {
-    let mut state = DaemonState::new(
-        HealthInfo::new("test"),
-        sessions,
-        Arc::new(crate::governance::HostGovernanceService::open_test()),
-        crate::test_support::overlay_registry(),
-        crate::api::OverlaySource::Default,
-    );
+    let mut state = super::tests::daemon_state(HealthInfo::new("test"), sessions);
     let (accepted, _client) = std::os::unix::net::UnixStream::pair().expect("test socket pair");
     let peer = ControlPeer::capture(&accepted).expect("attested test peer");
     state.control_peer = Some(Arc::new(peer));
