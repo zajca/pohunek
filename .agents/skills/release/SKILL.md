@@ -25,6 +25,15 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
   the tag, so a red commit publishes nothing — run the `gates` skill before
   tagging to fail fast locally.
 - The target tag does not already exist.
+- `LIBGHOSTTY_VT_DIR` names a **prebuilt libghostty-vt for the host target** when
+  the local crate build would otherwise compile it (`x86_64-unknown-linux-gnu` in
+  practice). The release scripts build the CLI and the daemon on the host before
+  tagging, so an unset or wrong directory fails the release long before the tag.
+  A directory whose `BUILD_INFO` names another target is the trap: the failure
+  reads `... was built for target Some("x86_64-unknown-linux-musl") but cargo
+  builds for x86_64-unknown-linux-gnu`, and the musl directory is the wrong one to
+  point at while building for the host. Check it with
+  `grep rust_target "$LIBGHOSTTY_VT_DIR/BUILD_INFO"` before starting.
 
 ## Steps
 
@@ -529,6 +538,42 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    board artifact of the X.com thread draft (not posted), the
    plugin-assistant release and its digest, and the state of each downstream
    consumer of step 10.
+
+## Release-only gates
+
+Part of the release path cannot be exercised before the tag exists: any step whose
+condition is `mode == 'release'` (the Arm64 Hermes steps, the plugin-index proof,
+the `publish` job itself) never runs in a rehearsal, a PR or a `main` push, so the
+tag's run is its first run. Two consequences:
+
+- **A change to a release-only step cannot be validated by a green PR.** Only the
+tag's run proves it. When such a step has to change, add a static check under
+`scripts/tests/` that asserts the workflow file's shape, run it in CI, and treat
+the tag run as the proof. Never merge a release-only fix on the strength of a
+rehearsal that skipped it.
+- **A skip propagates down the whole `needs` chain**, and a job whose `if:` has no
+status function is skipped *without its condition being consulted*. A guard under
+`scripts/tests/` must therefore test the *effect* of a status function
+(`!cancelled() && ...` plus the `needs.X.result == 'success'` conjunct), not its
+presence: `success()` is a job's default condition and does not defeat an
+inherited skip.
+
+## A run that fails before publish
+
+The release is not published until the `publish` job succeeds, so a failure before
+it leaves a tag with no release. Recover by re-cutting, never by hand:
+
+1. Delete the tag **locally and on the remote**:
+   `git tag -d vX.Y.Z` then `git push origin :refs/tags/vX.Y.Z`.
+2. Fix the cause on the release branch as its own commit, so the release commit
+   still holds only the version bump and the log fold.
+3. Rerun `scripts/release X.Y.Z` on that branch. The workspace is already bumped,
+   so the script takes the `version_already_bumped` path: it verifies the evidence
+   for the new head and creates the tag again.
+
+Never move a published tag, and never push a tag by hand to skip the evidence
+check. If the `publish` job itself failed after uploading assets, say so and ask
+before touching the release object.
 
 ## Constraints
 
