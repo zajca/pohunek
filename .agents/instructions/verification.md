@@ -418,7 +418,7 @@ because the target triple is not part of the key), `macos-dev`
 `macos-release` (the signed macOS release build and its packaging) and
 `nightly-udeps` (the nightly `cargo-udeps` build).
 
-Two properties decide membership (#2774), and a guard test pins each:
+Three properties decide membership (#2774), and a guard test pins each:
 
 - **The hashed environment.** `rust-cache` hashes every environment variable
   whose name starts with `CARGO`, `CC`, `CFLAGS`, `CXX`, `CMAKE` or `RUST` into
@@ -434,13 +434,55 @@ Two properties decide membership (#2774), and a guard test pins each:
   `cargo clippy --workspace --all-targets --all-features` produce, because cargo
   unifies dependency features differently in the two, and the `fmt + clippy`
   lane restores the second. The binaries saver builds the `--features ts` test
-  units that `ts-drift` compiles.
+  units that `ts-drift` compiles. The guard behind this property is two regexes
+  over the job text - a member that runs `cargo clippy` needs a saver that runs
+  `cargo clippy`, a member that builds `--features ts` needs a saver that builds
+  those units - so it checks the compile mode and the `ts` feature, never the
+  unit set. No saver is therefore a superset of its members; the measured gaps
+  are below.
 - **The profile argument names a profile of its tool.** `cargo nextest` reads
   `.config/nextest.toml`; every other cargo command reads the `[profile.*]`
   tables of `Cargo.toml`. `--profile macos` on a `cargo test` fails the step on
   every run, and since rust-cache saves in `post-if: success()`, the bucket that
   step was meant to write stays empty. `CommandProfileTests` in
   `scripts/tests/test_ci_tiers.py` pins it.
+
+**Known gaps (#2774).** Cargo unifies dependency features per invocation, so a
+member whose command selects a narrower `-p` set than its saver's commands
+compiles third-party units that no saver builds. One `--unit-graph` model of
+cargo's unit identity (clippy as `check`, nextest as `test --no-run`, `cargo
+xtask` as `build -p xtask`) counts them per restore-only member:
+
+| bucket | member | third-party units in no saver command |
+|---|---|---|
+| `linux-tests` | `systemd-supervision` | ~120 of 385 |
+| `linux-tests` | `doctests` | ~40 of 460 |
+| `linux-tests` | `test-selection-audit` | ~40 of 300 |
+| `linux-bins` | `hermes-package` | ~60 of 375 |
+| `linux-bins` | `pi-package`, `codex-package`, `claude-package` | ~50 of 375 each |
+| `linux-bins` | `upgrade` (`upgrade.yml`) | ~10 of 320 |
+| `macos-dev` | `hermes-compatibility-macos` | ~85 of 380 |
+| `macos-dev` | `sdk-macos` | ~15 of 285 |
+| `macos-dev` | `macos-tier` | 1 of 320 |
+| `macos-release` | `macos-package` | ~300 of 585 |
+
+The figures are magnitudes from one unit-graph model of this head, not exact
+counts: an independent count of the worst case's debug `xtask` closure on the
+same lock gives 284 third-party units with `--target aarch64-apple-darwin` and
+300 for the host target, and the macOS rows are modelled from a Linux host. The
+worst case is nevertheless structural rather than a modelling artefact:
+`macos-package` runs `cargo xtask docs site`, a debug build of the whole `xtask`
+closure, and the saver of its bucket is a release build.
+
+These gaps are an accepted trade-off, not coverage. Closing them would make each
+saver replay its members' `-p` selections, and for `macos-package` it would put a
+debug closure into the release bucket, which the profile rule below forbids. The
+bucket count stays eight either way, so the price would be main-only compile
+time that no guard can hold. A miss costs compile time, never a wrong artifact.
+Every one of these lanes except `doctests` and `upgrade` saves its own tree on
+`main` today, so the gaps are what this change trades for the smaller bucket
+count. The follow-up is named `bucket-members-feature-unification` and is not
+filed here.
 
 A bucket never mixes a debug lane with a release lane, a stable lane with the
 nightly toolchain, or two architectures or target triples: the oldest writer
@@ -454,7 +496,8 @@ _eight_buckets` fails on a ninth key, a renamed bucket, a second saver of one
 identity or a bucket whose membership changed,
 `test_every_member_of_a_bucket_hashes_the_same_environment` fails when a member
 computes a different key, `test_every_bucket_saver_builds_the_mode_and_features
-_of_its_members` fails when a saver does not build what a member compiles, and
+_of_its_members` fails when a member lints and its saver does not, or a member
+builds `--features ts` and its saver does not, and
 `test_a_cache_is_never_restored_on_an_older_image_than_the_one_that_saved_it`
 holds the image ordering. All four live in `scripts/tests/test_ci_tiers.py`.
 

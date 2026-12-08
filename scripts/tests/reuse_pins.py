@@ -30,7 +30,7 @@ def pinned_callee():
 
 # Populated by the pin-update procedure; see docs/development.md (Delta dispatch).
 PINNED_BODY_HASHES = {
-  "build-bins": "af8d956e296f5e3392cc264b343ecaca6c2e6d5fe6b8b7a47ff1aabee24d0979",
+  "build-bins": "bec054098cbfb9032dba41419e259a6557d392bf9c88432b9f9a1ca43e430062",
   "build-tests": "307b4a7850bee315f222249efc91193d34eb125b1409bc3e320437e08801d984",
   "darwin-check": "75779b86268fc3424b10d56a187c9b2ae1bba777e2cb83627253a7bd617c8576",
   "doctests": "1069409ef496e56ca9e8cfb4a50080cc8bbf9cc2729a9366c0a91f975bc1e222",
@@ -38,10 +38,10 @@ PINNED_BODY_HASHES = {
   "feature-matrix": "c682ed1bbf180e4f1ac093155d2692abd5282633a67d820bb0a7ffdfa5d6f9dd",
   "hermes-compatibility-macos": "cd08cfb3d2d7ae45ef3ac91c2890ec4da2bf040e5989ca128a9d0af132fcedde",
   "integration": "c4d3737431dccb7c2cbc49542a0a044438c96681fb03f152c452352f636d6c32",
-  "macos-package": "93435e63877a6f80fe3813ce86b86d3f68723eadcc52cb34ae334f3a0bd278a2",
+  "macos-package": "7d01a0e342759c78878ed662a83e7dcf088c6ba5c928031593cb920df14aa526",
   "macos-release-build": "40a70f538d8e47445e17ea34953780d835471b1804abe97f759050cde78728d8",
   "macos-tier": "494b5c990228b3d2e5712d8ca082e3e8770e7826da49d86f0c01eb433206e771",
-  "platform-contracts": "8593ad978cd9272ad875be1886ec4c8f26ce7506e34417f9bcc50be36a14622e",
+  "platform-contracts": "7accf02174a298f242304a35c96da49dafa79ee1070918a81985c26564bd7617",
   "release-build": "4fe465208ab675d51b5fd506f1fe4f945cfcb27210e6e0e6d1493352dd77f3d1",
   "script-tests": "bc3133fb57737612bb959a951d7e8fb11c10d928cb50458c023abc7f19d5f1bd",
   "sdk-macos": "03582d97c1b3eb0c41a226ba5be9e4f1b99ca6605ef4e1d28913e75d85388829",
@@ -58,7 +58,7 @@ PINNED_CALLEE = {".github/workflows/upgrade.yml": "dbbaf2dedcc972d3483fc83d4b074
 # sha256 of the workflow text before `jobs:` (the header comment, `on:`,
 # `run-name`, `concurrency`, `permissions`, the workflow `env:`), taken from
 # ci.yml at pin time.
-PINNED_PREAMBLE = "535eb0cce08e644bb338d62a8d60ac78f8955da51d1ef31b331f8f6f83642d3a"
+PINNED_PREAMBLE = "689a41ebb58b16edcd735b5beb699f97602fda5ca3dc4a0275c6f0510ecfe3a3"
 
 
 def pinned_preamble():

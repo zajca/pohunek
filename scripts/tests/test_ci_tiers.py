@@ -6074,7 +6074,14 @@ class RunnerImageTests(unittest.TestCase):
     def test_every_bucket_saver_builds_the_mode_and_features_of_its_members(self):
         """Issue #2774: cargo hashes the compile mode and the feature set into
         every unit, so a build-mode saver never warms a lint lane and a saver
-        without `--features ts` never warms `ts-drift`."""
+        without `--features ts` never warms `ts-drift`.
+
+        The check is two regexes over the job text: a member that runs `cargo
+        clippy` needs a saver that runs `cargo clippy`, and a member that builds
+        `--features ts` needs a saver that builds those units. It cannot model
+        cargo's per-invocation feature unification, so it does not make a saver
+        a superset of its members; the measured gaps are listed under "Known
+        gaps" in .agents/instructions/verification.md."""
         jobs = {name: self.without_comments(job)
                 for name, job in workflow_jobs().items()}
         for bucket, (savers, _size) in self.CACHE_BUCKETS.items():

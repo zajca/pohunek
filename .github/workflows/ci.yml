@@ -172,10 +172,12 @@ env:
   #     the mold `-C link-arg=-fuse-ld=mold` in RUSTFLAGS splits a key by
   #     itself, so the lint bucket runs without it (check mode links nothing)
   #     and `docs` installs mold to match the binaries bucket;
-  #   * the saver builds the same compile mode and feature set as its members:
-  #     `feature-matrix` runs the powerset of `cargo clippy`, the macOS lane
-  #     runs the lint as well as the archive, and the binaries saver builds the
-  #     `ts`-feature test units that `ts-drift` compiles.
+  #   * the saver runs the compile mode of its members: `feature-matrix` runs
+  #     the powerset of `cargo clippy`, the macOS lane runs the lint as well as
+  #     the archive, and the binaries saver builds the `ts`-feature test units
+  #     that `ts-drift` compiles. The guard behind this is two regexes over the
+  #     job text, so it checks the mode and the `ts` feature, never the unit
+  #     set: a saver is not implied to hold every unit a member compiles.
   # The key names neither the image nor the architecture: a cache is never
   # restored on an older image than the one that saved it (a bucket saved on
   # ubuntu-24.04 may feed ubuntu-26.04, never the reverse), and rust-cache
@@ -183,11 +185,15 @@ env:
   # read the x86_64 tree. The full key also hashes the toolchain and the Cargo
   # manifests. rust-cache saves only on a key miss and the first finisher wins,
   # so each bucket has one designated saver per runner OS and architecture, the
-  # job that builds the superset of that identity's artifacts; every other job
-  # in the bucket sets `save-if: false`, because a second writer would overwrite
-  # the entry with a narrower tree. The saver saves only for refs/heads/main
-  # (push, schedule, and dispatch on main): PR runs restore main's entries and
-  # never evict them.
+  # job that builds the widest tree of that identity; every other job in the
+  # bucket sets `save-if: false`, because a second writer would overwrite the
+  # entry with a narrower tree. No saver is a strict superset of its members:
+  # cargo unifies dependency features per invocation, so a member that runs a
+  # narrower `-p` selection compiles third-party units no saver command builds.
+  # That gap is measured, accepted and listed under "Known gaps" in
+  # .agents/instructions/verification.md. The saver saves only for
+  # refs/heads/main (push, schedule, and dispatch on main): PR runs restore
+  # main's entries and never evict them.
   # The mold -C link-arg=-fuse-ld=mold RUSTFLAGS live in each Rust job's
   # `env`, not here. .github/actions/setup-mold puts mold on PATH without
   # touching /usr/bin/ld: only those RUSTFLAGS select mold.
@@ -511,10 +517,14 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # Designated `macos-dev` saver: this lane runs the lint, the nextest
-          # archive and the doctests of the macOS test build, a superset of the
-          # `macos-tier` archive, the `hermes-compatibility-macos` builds and the
-          # `sdk-macos` dev binaries (#2774). The lane runs on main, nightly and
-          # the labelled pull requests, so `save-if` still gates the write.
+          # archive and the doctests of the macOS test build, and the wider dev
+          # build below, so it is the widest builder of the bucket (#2774). It is
+          # not a superset of `macos-tier`, `hermes-compatibility-macos` and
+          # `sdk-macos`: cargo unifies dependency features per invocation, so
+          # each of them compiles third-party units no saver command builds (see
+          # the next build step and "Known gaps" in
+          # .agents/instructions/verification.md). The lane runs on main, nightly
+          # and the labelled pull requests, so `save-if` still gates the write.
           shared-key: macos-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -553,9 +563,12 @@ jobs:
       # `cargo test --no-run` and `cargo nextest archive` produce the same build
       # units in the same cargo profile (`macos` is a nextest profile of
       # .config/nextest.toml, not a cargo one, and the archive builds in cargo's
-      # default test profile), so the cache written by this job holds the
-      # `macos-tier` archive, the `hermes-compatibility-macos` builds and the
-      # `sdk-macos` dev binaries, and none of them recompiles them.
+      # default test profile). The tree this job writes accordingly holds the
+      # archive and this build, but not what a member compiles under its own
+      # `-p` selection: cargo unifies dependency features per invocation, so
+      # `macos-tier`, `sdk-macos` and `hermes-compatibility-macos` each compile
+      # some third-party units no saver builds. Measured and accepted, see
+      # "Known gaps" in .agents/instructions/verification.md.
       - name: Build the macOS dev units of the wider bucket
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-run -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask
@@ -889,9 +902,17 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          # Restore only: the saver `macos-release-build` builds the release
+          # daemon, and that is the tree this lane reads for its packaging
+          # steps.
           shared-key: macos-release
           save-if: false
 
+      # The debug build of the whole `xtask` closure below is in no bucket: the
+      # saver of this bucket is a release build, and covering a debug closure
+      # would put two profiles in one tree. `macos-package` is therefore the
+      # widest gap of the scheme, and it is cold on every run; measured and
+      # accepted, see "Known gaps" in .agents/instructions/verification.md.
       - name: Build offline documentation
         run: cargo xtask docs site
 
@@ -4600,8 +4621,8 @@ jobs:
 
       # `ts-drift` runs `cargo xtask ts check`, whose export step is `cargo test
       # -p pohunek-protocol --features ts`: test-mode units with the `ts`
-      # feature. Building them here makes this saver a superset of that member
-      # instead of leaving it cold on every run (#2774).
+      # feature. Building them here puts that member's units in the tree instead
+      # of leaving it cold on every run (#2774).
       - name: Build the TypeScript binding export test
         run: cargo test --locked -p pohunek-protocol --features ts --no-run
 
