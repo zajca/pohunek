@@ -331,6 +331,31 @@ labels those PRs with `macos-gate` before the first push, so pull-request CI
 runs the macOS lanes on them; a macOS-only defect in an unlabelled PR
 surfaces on `main` after merge instead.
 
+The `release` mode of `release-evidence.yml` is an execution path no pull
+request reaches: `ci.yml` calls that workflow in `rehearsal` mode only, so
+`attest`, `assemble`, `attest-bundle` and `smoke-scenarios` are skipped by their
+mode condition on every pull request, `main` push and nightly run, and the
+release dependency chain is never walked. That is where v0.46.0 lost its
+release: `attest-kit` is always skipped in a release, GitHub applies a skipped
+job to every job in the dependency chain from it onwards (workflow syntax,
+`jobs.<job_id>.needs`), and `attest-bundle`'s plain `if:` was therefore never
+evaluated, so `publish` never ran. A `mode: release` dispatch on a scratch ref
+cannot close that gap: `assemble` holds the `release` environment (deployment
+policy: tags `v*`) and reads the signing seed, so only a `v*` tag reaches it.
+The cheap path is the graph itself: `scripts/tests/test_release_workflow.py`
+reads the verdict's three mode lists, holds them to the job set of the
+workflow, and fails a job that must succeed while it inherits a skipped
+ancestor (`test_a_job_that_must_run_never_inherits_a_skipped_ancestor`). It runs
+in `script-tests` on every pull request. When you edit a job-level `if:` of a
+release workflow, copy the guarded shape — `!cancelled()`, the mode test, and an
+explicit `needs.<job>.result == 'success'` — instead of a plain condition. Only
+`!cancelled()` and `always()` survive a skipped ancestor, and only unnegated;
+`success()` is the default condition of a job, so `if: success() && …` is skipped
+exactly like a job with no `if:`, and conjoining `success()` or `failure()` with
+an accepted function leaves the whole condition false below the skip, so the
+check rejects that too
+(`test_the_default_condition_does_not_rescue_a_skipped_ancestor`).
+
 **Fail fast.** When a cancelling-set job of a pull request run or a
 `workflow_dispatch` run of `ci.yml` fails for a deterministic cause, its
 `Cancel the run (fail fast)` step (the composite `.github/actions/cancel-run`)

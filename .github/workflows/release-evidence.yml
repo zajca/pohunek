@@ -777,9 +777,24 @@ jobs:
   # Build provenance for every file of the final bundle (the rebuilt daemon
   # archives, the signed catalog and the inventory included), so that every
   # published asset has provenance. Like `attest`, it runs no code.
+  #
+  # `!cancelled()` and the explicit result check are load-bearing, not
+  # decoration: a skipped job is not a private fact of that job. GitHub applies
+  # it to every job in the dependency chain from the skipped job onwards
+  # ("If a job fails or is skipped, all jobs that need it are skipped unless the
+  # jobs use a conditional expression that causes the job to continue ... a
+  # failure or skip applies to all jobs in the dependency chain from the point
+  # of failure or skip onwards", workflow syntax, `jobs.<job_id>.needs`).
+  # `attest-kit` is always skipped in a release, so the chain
+  # `attest-kit` -> `prove` -> `assemble` -> here carries a skip even though
+  # `prove` and `assemble` ran. Those two survive it because their `if` carries
+  # a status function; a plain `if` is not evaluated in that situation and the
+  # job is silently skipped. That is what failed v0.46.0: the job was skipped
+  # and the verdict refused to publish. scripts/tests/test_release_workflow.py
+  # refuses a job that must run while it inherits a skipped ancestor.
   attest-bundle:
     name: Attest the release bundle
-    if: ${{ inputs.mode == 'release' }}
+    if: ${{ !cancelled() && inputs.mode == 'release' && needs.assemble.result == 'success' }}
     needs: [assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -954,6 +969,11 @@ jobs:
   # The caller proceeds on this workflow's result. A job skipped by an `if`
   # counts as success to the caller, so this job requires exactly the jobs of
   # the chosen mode to have succeeded and the other mode's jobs to be skipped.
+  # The three lists below are the workflow's own statement of which jobs run in
+  # which mode; scripts/tests/test_release_workflow.py holds them to the job
+  # set of this file, to the mode each job's `if` selects, and to the rule that a
+  # job which must run never inherits a skipped ancestor (the v0.46.0
+  # `attest-bundle` failure).
   # It also names every planned row that did not pass, from the results the
   # row jobs upload; a planned row without a result (its job failed before
   # run-rows, timed out or lost its runner) is named as such.

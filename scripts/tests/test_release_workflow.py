@@ -194,6 +194,10 @@ OIDC_LINES = [
         rf"    (name|runs-on|timeout-minutes): {_SCALAR}",
         r"    if: \$\{\{ inputs\.mode == 'release' \}\}",
         r"    if: \$\{\{ inputs\.mode == 'rehearsal' && inputs\.nightly == 'true' \}\}",
+        # `attest-bundle` waits for the assembly, which waits for the always
+        # release-skipped `attest-kit`: GitHub propagates that skip down the
+        # whole chain, so its `if` must carry a status function (v0.46.0).
+        r"    if: \$\{\{ !cancelled\(\) && inputs\.mode == 'release' && needs\.assemble\.result == 'success' \}\}",
         r"    needs: \[[a-z0-9, -]+\]",
         r"    (permissions|steps):",
         r"      contents: read",
@@ -542,6 +546,137 @@ def all_uses(text: str) -> list[str]:
     return USES.findall(text)
 
 
+def condition_of(block: str) -> str:
+    """The job-level `if:` expression, or the empty string when it has none."""
+    match = re.search(r"(?m)^    if: (.*)$", block)
+    return match.group(1) if match else ""
+
+
+def transitive_needs(name: str, needs: dict[str, list[str]]) -> set[str]:
+    """Every job `name` waits for, directly or through another job."""
+    seen: set[str] = set()
+    pending = list(needs.get(name, []))
+    while pending:
+        current = pending.pop()
+        if current in seen or current not in needs:
+            continue
+        seen.add(current)
+        pending.extend(needs[current])
+    return seen
+
+
+def selected_modes(condition: str) -> set[tuple[str, ...]] | None:
+    """The modes an exclusive mode predicate selects, or None when it is not one.
+
+    Only two spellings are exclusive on their own: the release only gate, and
+    the nightly tier of a rehearsal. `inputs.nightly != 'true'` is not: in
+    `assemble-rehearsal` it is OR'ed with a needs check, so that job runs on both
+    rehearsal tiers, which is why the `inputs.mode == 'rehearsal'` gate alone is
+    not exclusive either.
+    """
+    release = "inputs.mode == 'release'" in condition
+    rehearsal = "inputs.mode == 'rehearsal'" in condition
+    nightly = "inputs.nightly == 'true'" in condition
+    main = "inputs.nightly != 'true'" in condition
+    if release and not (rehearsal or nightly or main):
+        return {("release",)}
+    if rehearsal and not release and nightly and not main:
+        return {("rehearsal", "nightly")}
+    return None
+
+
+# The status-check functions that make a job-level `if` run while an ancestor of
+# it was skipped, and only unnegated: `always()` and `!cancelled()`. A job without
+# one inherits the skip of any job it waits for, however far up the chain that job
+# is, and is then skipped without its condition being consulted (workflow syntax,
+# `jobs.<job_id>.needs`). `!always()` and `!!cancelled()` are not a rescue, so
+# both alternatives refuse a preceding `!`.
+#
+# `success()` is deliberately absent. It is the default condition of a job, so a
+# job whose `if` is `success() && ...` is evaluated exactly like a job with no
+# `if` at all, and an ancestor's skip makes it false.
+STATUS_FUNCTION = re.compile(r"(?<!!)\balways\(\)|(?<!!)!cancelled\(\)")
+# The functions that are false below a skipped ancestor. Presence alone decides
+# nothing: a condition is accepted only when one of the functions above is there
+# AND none of these is, because a single false conjunct falsifies the whole `&&`
+# chain and a job whose `if` carries a status function is evaluated, found false
+# and skipped. `!cancelled() && success() && ...` and
+# `always() && failure() && ...` are therefore rejected. Negated (`!success()`,
+# `!failure()`) they are true when an ancestor was skipped, so they do not
+# defeat the condition.
+FALSE_BELOW_A_SKIP = re.compile(r"(?<!!)(?:success|failure)\(\)")
+# The verdict's mode branching, one `{success: [...], skipped: [...]}` per mode.
+MODE_BRANCH = re.compile(
+    r'\{success: \[(?P<success>[^\]]*)\], skipped: \[(?P<skipped>[^\]]*)\]\}'
+)
+
+
+def evidence_mode_expectations(verdict_block: str) -> dict[tuple[str, ...], dict[str, set[str]]]:
+    """The evidence workflow's own statement of which job runs in which mode.
+
+    Read from the `Require the jobs of the mode` jq program: a mode key is the
+    `$mode`/`$nightly` pair its branch selects, and the two lists are the jobs
+    that branch requires to be `success` and `skipped`.
+    """
+    modes: dict[tuple[str, ...], dict[str, set[str]]] = {}
+    for match in MODE_BRANCH.finditer(verdict_block):
+        head = verdict_block[: match.start()]
+        branch = head.rsplit("if $mode ==", 1)[-1].split("then", 1)[0]
+        mode = re.search(r'"([a-z]+)"', branch)
+        if mode is None:
+            continue
+        key = (mode.group(1),)
+        if 'and $nightly == "true"' in branch:
+            key = (mode.group(1), "nightly")
+        modes[key] = {
+            "success": {item for item in match.group("success").replace('"', "").split(",") if item},
+            "skipped": {item for item in match.group("skipped").replace('"', "").split(",") if item},
+        }
+    return modes
+
+
+def skipped_ancestor_violations(
+    evidence_jobs: dict[str, str],
+) -> list[tuple[tuple[str, ...], str, str]]:
+    """The jobs a mode requires to succeed while an ancestor's skip removes them.
+
+    Read out of the verdict's own mode lists, so a check that runs on a text of
+    the caller's choosing (a mutated copy, in the tests) is judged by the same
+    statement the workflow is. A condition survives only when it holds both a
+    status function that is true below a skip and none of the functions that are
+    false there. Returns `(mode, job, message)` per violation.
+    """
+    modes = evidence_mode_expectations(evidence_jobs["verdict"])
+    needs = {name: needs_of(block) for name, block in evidence_jobs.items()}
+    violations: list[tuple[tuple[str, ...], str, str]] = []
+    for mode, want in modes.items():
+        for name in sorted(want["success"]):
+            inherited = transitive_needs(name, needs) & want["skipped"]
+            if not inherited:
+                continue
+            condition = condition_of(evidence_jobs[name])
+            defeated = FALSE_BELOW_A_SKIP.search(condition)
+            if STATUS_FUNCTION.search(condition) and defeated is None:
+                continue
+            if defeated is None:
+                reason = (
+                    "has no unnegated status function (`always()` or `!cancelled()`), "
+                    "so GitHub skips the job without evaluating it"
+                )
+            else:
+                reason = (
+                    f"is false below a skipped ancestor, because `{defeated.group(0)}` "
+                    "there is false and falsifies the whole condition"
+                )
+            violations.append((
+                mode,
+                name,
+                f"{name} must succeed in mode {'-'.join(mode)} but inherits the "
+                f"skip of {sorted(inherited)}; its `if:` {reason}: {condition!r}",
+            ))
+    return violations
+
+
 def canonical_action(use: str) -> str:
     """Strip the comment and collapse an `actions/cache` subpath.
 
@@ -702,11 +837,23 @@ class OidcTests(ReleaseWorkflowFiles):
     def test_the_attest_jobs_run_in_release_mode_only_and_check_out_nothing(self):
         for name in RELEASE_ATTEST_JOBS:
             block = self.evidence_jobs[name]
+            condition = condition_of(block)
             with self.subTest(job=name):
-                self.assertIn("    if: ${{ inputs.mode == 'release' }}\n", block)
+                self.assertIn("inputs.mode == 'release'", condition)
+                self.assertNotIn("inputs.mode == 'rehearsal'", condition)
                 self.assertNotIn("checkout", block)
                 self.assertNotRegex(block, r"uses: \./")
                 self.assertEqual(set(USES.findall(block)) - OIDC_ACTIONS, set())
+        # `attest` waits only for jobs no mode skips, so a plain mode test is
+        # enough for it. `attest-bundle` waits for `assemble`, which waits for
+        # the always release-skipped `attest-kit`: without a status function its
+        # `if` is not evaluated and the job is skipped in the very mode that
+        # must run it (v0.46.0 could not publish because of exactly that).
+        self.assertEqual(condition_of(self.evidence_jobs["attest"]), "${{ inputs.mode == 'release' }}")
+        bundle_condition = condition_of(self.evidence_jobs["attest-bundle"])
+        self.assertIn("!cancelled()", bundle_condition)
+        self.assertIn("inputs.mode == 'release'", bundle_condition)
+        self.assertIn("needs.assemble.result == 'success'", bundle_condition)
         # The kit bundles ship from the nightly tier, which runs in
         # rehearsal mode: the kit attest job runs only there (issue #1613).
         attest_kit = self.evidence_jobs["attest-kit"]
@@ -1106,6 +1253,103 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         for name in ("plan", "libghostty-cross", "rows", "attest", "attest-kit", "plugin-lock", "prove", "assemble", "assemble-rehearsal", "attest-bundle", "smoke", "smoke-scenarios"):
             self.assertIn(f'"{name}"', verdict)
         self.assertIn('"skipped"', verdict)
+
+    def test_the_verdict_lists_every_job_of_the_workflow_exactly_once_per_mode(self):
+        # The verdict is the only thing that stands between a silently skipped
+        # job and a published release, so its lists must name every job of the
+        # workflow and no job twice: a job added to this file without a line in
+        # all three branches would otherwise be ungoverned.
+        modes = evidence_mode_expectations(self.evidence_jobs["verdict"])
+        self.assertEqual(sorted(modes), [("rehearsal",), ("rehearsal", "nightly"), ("release",)])
+        jobs_except_verdict = set(self.evidence_jobs) - {"verdict"}
+        for mode, want in modes.items():
+            with self.subTest(mode="-".join(mode)):
+                self.assertEqual(want["success"] & want["skipped"], set())
+                self.assertEqual(
+                    want["success"] | want["skipped"],
+                    jobs_except_verdict,
+                    f"mode {'-'.join(mode)} does not name exactly the jobs of this workflow",
+                )
+
+    def test_a_job_that_must_run_never_inherits_a_skipped_ancestor(self):
+        # GitHub does not confine a skip to the job that has it: it applies to
+        # every job in the dependency chain from that job onwards, and a job
+        # whose `if` carries no status function is then skipped without its
+        # condition being consulted (workflow syntax, `jobs.<job_id>.needs`).
+        # `attest-kit` is always skipped in a release and `attest`,
+        # `assemble`, `attest-bundle` and `smoke-scenarios` are always skipped in
+        # a rehearsal, so every job that waits for one of them needs a status
+        # function. This is the check that fails for the `attest-bundle` of
+        # v0.46.0, where the job was skipped and no release could publish.
+        for mode, name, message in skipped_ancestor_violations(self.evidence_jobs):
+            with self.subTest(mode="-".join(mode), job=name):
+                self.fail(message)
+
+    def test_the_default_condition_does_not_rescue_a_skipped_ancestor(self):
+        # Pinned against the check accepting `success()`: that is the condition a
+        # job is evaluated under when it has no `if` at all, so
+        # `if: success() && ...` below a skipped job is skipped like the job with
+        # no `if`, and a guard that accepted it would pass exactly the shape it
+        # exists to reject. `failure()` is true only when an ancestor failed, so
+        # it does not rescue a skip either. `always()` and `!cancelled()` do, and
+        # must stay accepted, or the check would reject the workflow it guards.
+        for condition, rescued in (
+            ("${{ success() && inputs.mode == 'release' }}", False),
+            ("${{ inputs.mode == 'release' && success() }}", False),
+            ("${{ failure() && inputs.mode == 'release' }}", False),
+            ("${{ cancelled() && inputs.mode == 'release' }}", False),
+            # A status function present but defeated: the job is evaluated, the
+            # conjunct is false below the skip, and the job is skipped anyway.
+            ("${{ !cancelled() && success() && inputs.mode == 'release' }}", False),
+            ("${{ always() && success() && inputs.mode == 'release' }}", False),
+            ("${{ !cancelled() && failure() && inputs.mode == 'release' }}", False),
+            ("${{ always() && inputs.mode == 'release' && failure() }}", False),
+            # Negated spellings of the accepted functions are not a rescue either.
+            ("${{ !always() && inputs.mode == 'release' }}", False),
+            ("${{ !!cancelled() && inputs.mode == 'release' }}", False),
+            ("${{ always() && inputs.mode == 'release' }}", True),
+            ("${{ !cancelled() && inputs.mode == 'release' }}", True),
+            # A negation of the false ones is true below a skip, so it does not
+            # defeat an accepted function beside it.
+            ("${{ !cancelled() && !failure() && inputs.mode == 'release' }}", True),
+        ):
+            with self.subTest(condition=condition):
+                mutated = dict(self.evidence_jobs)
+                block = mutated["attest-bundle"]
+                rewritten = re.sub(r"(?m)^    if: .*$", f"    if: {condition}", block, count=1)
+                self.assertNotEqual(rewritten, block, "the scenario rewrites the job's if:")
+                mutated["attest-bundle"] = rewritten
+                flagged = {name for _, name, _ in skipped_ancestor_violations(mutated)}
+                self.assertEqual(
+                    flagged,
+                    set() if rescued else {"attest-bundle"},
+                    f"`if: {condition}` downstream of a skipped ancestor is "
+                    f"{'accepted' if rescued else 'rejected'} by the check",
+                )
+
+    def test_the_verdict_mode_lists_agree_with_the_conditions_that_select_them(self):
+        # The lists and the `if:` lines are two statements of the same fact: a
+        # job the verdict requires to succeed must be the job that mode runs.
+        # Only an exclusive mode predicate is asserted here, because only that
+        # is derivable from the text alone: `plugin-lock` (`release || nightly`)
+        # and the jobs gated by their needs (`prove`, `assemble`, `smoke`,
+        # `attest-bundle`) are covered by the two tests above and by
+        # `test_the_verdict_fails_a_*`.
+        modes = evidence_mode_expectations(self.evidence_jobs["verdict"])
+        derived = 0
+        for name, block in self.evidence_jobs.items():
+            selection = selected_modes(condition_of(block))
+            if name == "verdict" or selection is None:
+                continue
+            derived += 1
+            for mode, want in modes.items():
+                with self.subTest(job=name, mode="-".join(mode)):
+                    if mode in selection:
+                        self.assertIn(name, want["success"], f"{name} runs in mode {'-'.join(mode)}")
+                    else:
+                        self.assertIn(name, want["skipped"], f"{name} cannot run in mode {'-'.join(mode)}")
+        # A predicate this test stops recognizing must not silently shrink it.
+        self.assertEqual(derived, 5)
 
     def test_the_verdict_names_every_planned_row_that_did_not_pass(self):
         verdict = self.evidence_jobs["verdict"]
