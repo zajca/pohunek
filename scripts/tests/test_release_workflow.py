@@ -585,10 +585,19 @@ def selected_modes(condition: str) -> set[tuple[str, ...]] | None:
     return None
 
 
-# The status-check functions a job-level `if` can use to make GitHub evaluate it
-# and run it anyway. A job without one inherits a skip of any job it waits for,
-# however far up the chain that job is.
-STATUS_FUNCTION = re.compile(r"\b(?:always|success|failure|cancelled)\(\)")
+# The status-check functions that make a job-level `if` run while an ancestor of
+# it was skipped. A job without one inherits the skip of any job it waits for,
+# however far up the chain that job is, and is then skipped without its condition
+# being consulted (workflow syntax, `jobs.<job_id>.needs`).
+#
+# `success()` is deliberately absent. It is the default condition of a job, so a
+# job whose `if` is `success() && ...` is evaluated exactly like a job with no
+# `if` at all, and an ancestor's skip makes it false: accepting it here would let
+# the check pass the precise job GitHub still skips. `failure()` is absent from
+# the other side: it is true only when an ancestor failed, never when one was
+# skipped. Only `always()` and `!cancelled()` make a skipped job's consumers run,
+# which is why the workflow's own jobs use exactly those.
+STATUS_FUNCTION = re.compile(r"\balways\(\)|!cancelled\(\)")
 # The verdict's mode branching, one `{success: [...], skipped: [...]}` per mode.
 MODE_BRANCH = re.compile(
     r'\{success: \[(?P<success>[^\]]*)\], skipped: \[(?P<skipped>[^\]]*)\]\}'
@@ -617,6 +626,39 @@ def evidence_mode_expectations(verdict_block: str) -> dict[tuple[str, ...], dict
             "skipped": {item for item in match.group("skipped").replace('"', "").split(",") if item},
         }
     return modes
+
+
+def skipped_ancestor_violations(
+    evidence_jobs: dict[str, str],
+) -> list[tuple[tuple[str, ...], str, str]]:
+    """The jobs a mode requires to succeed while an ancestor's skip removes them.
+
+    Read out of the verdict's own mode lists, so a check that runs on a text of
+    the caller's choosing (a mutated copy, in the tests) is judged by the same
+    statement the workflow is. Returns `(mode, job, message)` per violation.
+    """
+    modes = evidence_mode_expectations(evidence_jobs["verdict"])
+    needs = {name: needs_of(block) for name, block in evidence_jobs.items()}
+    violations: list[tuple[tuple[str, ...], str, str]] = []
+    for mode, want in modes.items():
+        for name in sorted(want["success"]):
+            inherited = transitive_needs(name, needs) & want["skipped"]
+            if not inherited:
+                continue
+            condition = condition_of(evidence_jobs[name])
+            if STATUS_FUNCTION.search(condition):
+                continue
+            violations.append((
+                mode,
+                name,
+                f"{name} must succeed in mode {'-'.join(mode)} but inherits the "
+                f"skip of {sorted(inherited)}; its `if:` has no status function that "
+                f"survives a skipped ancestor (only always() and !cancelled() do: "
+                f"success() is the default condition and failure() is true only "
+                f"after a failure), so GitHub skips it without evaluating it: "
+                f"{condition!r}",
+            ))
+    return violations
 
 
 def canonical_action(use: str) -> str:
@@ -1223,21 +1265,39 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         # a rehearsal, so every job that waits for one of them needs a status
         # function. This is the check that fails for the `attest-bundle` of
         # v0.46.0, where the job was skipped and no release could publish.
-        modes = evidence_mode_expectations(self.evidence_jobs["verdict"])
-        needs = {name: needs_of(block) for name, block in self.evidence_jobs.items()}
-        for mode, want in modes.items():
-            for name in sorted(want["success"]):
-                inherited = transitive_needs(name, needs) & want["skipped"]
-                if not inherited:
-                    continue
-                condition = condition_of(self.evidence_jobs[name])
-                with self.subTest(mode="-".join(mode), job=name):
-                    self.assertTrue(
-                        STATUS_FUNCTION.search(condition),
-                        f"{name} must succeed in mode {'-'.join(mode)} but inherits the "
-                        f"skip of {sorted(inherited)}; its `if:` has no status function "
-                        f"({condition!r}), so GitHub skips it without evaluating it",
-                    )
+        for mode, name, message in skipped_ancestor_violations(self.evidence_jobs):
+            with self.subTest(mode="-".join(mode), job=name):
+                self.fail(message)
+
+    def test_the_default_condition_does_not_rescue_a_skipped_ancestor(self):
+        # Pinned against the check accepting `success()`: that is the condition a
+        # job is evaluated under when it has no `if` at all, so
+        # `if: success() && ...` below a skipped job is skipped like the job with
+        # no `if`, and a guard that accepted it would pass exactly the shape it
+        # exists to reject. `failure()` is true only when an ancestor failed, so
+        # it does not rescue a skip either. `always()` and `!cancelled()` do, and
+        # must stay accepted, or the check would reject the workflow it guards.
+        for condition, rescued in (
+            ("${{ success() && inputs.mode == 'release' }}", False),
+            ("${{ inputs.mode == 'release' && success() }}", False),
+            ("${{ failure() && inputs.mode == 'release' }}", False),
+            ("${{ cancelled() && inputs.mode == 'release' }}", False),
+            ("${{ always() && inputs.mode == 'release' }}", True),
+            ("${{ !cancelled() && inputs.mode == 'release' }}", True),
+        ):
+            with self.subTest(condition=condition):
+                mutated = dict(self.evidence_jobs)
+                block = mutated["attest-bundle"]
+                rewritten = re.sub(r"(?m)^    if: .*$", f"    if: {condition}", block, count=1)
+                self.assertNotEqual(rewritten, block, "the scenario rewrites the job's if:")
+                mutated["attest-bundle"] = rewritten
+                flagged = {name for _, name, _ in skipped_ancestor_violations(mutated)}
+                self.assertEqual(
+                    flagged,
+                    set() if rescued else {"attest-bundle"},
+                    f"`if: {condition}` downstream of a skipped ancestor is "
+                    f"{'accepted' if rescued else 'rejected'} by the check",
+                )
 
     def test_the_verdict_mode_lists_agree_with_the_conditions_that_select_them(self):
         # The lists and the `if:` lines are two statements of the same fact: a

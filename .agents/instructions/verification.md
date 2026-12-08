@@ -348,7 +348,11 @@ workflow, and fails a job that must succeed while it inherits a skipped
 ancestor (`test_a_job_that_must_run_never_inherits_a_skipped_ancestor`). It runs
 in `script-tests` on every pull request. When you edit a job-level `if:` of a
 release workflow, copy the guarded shape — `!cancelled()`, the mode test, and an
-explicit `needs.<job>.result == 'success'` — instead of a plain condition.
+explicit `needs.<job>.result == 'success'` — instead of a plain condition. Only
+`!cancelled()` and `always()` survive a skipped ancestor; `success()` is the
+default condition of a job, so `if: success() && …` is skipped exactly like a
+job with no `if:`, and the check rejects it
+(`test_the_default_condition_does_not_rescue_a_skipped_ancestor`).
 
 **Fail fast.** When a cancelling-set job of a pull request run or a
 `workflow_dispatch` run of `ci.yml` fails for a deterministic cause, its
