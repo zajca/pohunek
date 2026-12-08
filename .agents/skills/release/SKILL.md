@@ -25,15 +25,17 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
   the tag, so a red commit publishes nothing — run the `gates` skill before
   tagging to fail fast locally.
 - The target tag does not already exist.
-- `LIBGHOSTTY_VT_DIR` names a **prebuilt libghostty-vt for the host target** when
-  the local crate build would otherwise compile it (`x86_64-unknown-linux-gnu` in
-  practice). The release scripts build the CLI and the daemon on the host before
-  tagging, so an unset or wrong directory fails the release long before the tag.
-  A directory whose `BUILD_INFO` names another target is the trap: the failure
-  reads `... was built for target Some("x86_64-unknown-linux-musl") but cargo
-  builds for x86_64-unknown-linux-gnu`, and the musl directory is the wrong one to
-  point at while building for the host. Check it with
-  `grep rust_target "$LIBGHOSTTY_VT_DIR/BUILD_INFO"` before starting.
+- `LIBGHOSTTY_VT_DIR` names a **prebuilt libghostty-vt for the host target**.
+  `scripts/release` calls `cargo xtask` (`:338`, `:386`, `:395`, `:412`), and `xtask`
+  carries `default = ["libghostty"]` and reaches `pohunek-terminal-ghostty-sys`
+  through `pohunek-terminal` and `pohunek-cli`, so the host build compiles it. An
+  unset variable fails with ``the `libghostty` feature needs LIBGHOSTTY_VT_DIR``
+  (`crates/terminal-ghostty-sys/build.rs:59-63`); a directory built for another
+  target fails with `... was built for target Some("x86_64-unknown-linux-musl")
+  but cargo builds for x86_64-unknown-linux-gnu` (`:79`). The musl directory is the
+  wrong one to point at while building for the host. Check it with
+  `grep rust_target "$LIBGHOSTTY_VT_DIR/BUILD_INFO"` (the key
+  `scripts/build-libghostty-vt:328` writes) before starting.
 
 ## Steps
 
@@ -541,39 +543,74 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
 
 ## Release-only gates
 
-Part of the release path cannot be exercised before the tag exists: any step whose
-condition is `mode == 'release'` (the Arm64 Hermes steps, the plugin-index proof,
-the `publish` job itself) never runs in a rehearsal, a PR or a `main` push, so the
-tag's run is its first run. Two consequences:
+Part of the release path is reached by no PR, no `main` push and no rehearsal, so the
+tag's run is its first run. The category is **jobs a tag run reaches and nothing else
+reaches**, which is narrower than "`mode == 'release'`" and has two shapes:
 
-- **A change to a release-only step cannot be validated by a green PR.** Only the
-tag's run proves it. When such a step has to change, add a static check under
-`scripts/tests/` that asserts the workflow file's shape, run it in CI, and treat
-the tag run as the proof. Never merge a release-only fix on the strength of a
-rehearsal that skipped it.
-- **A skip propagates down the whole `needs` chain**, and a job whose `if:` has no
-status function is skipped *without its condition being consulted*. A guard under
-`scripts/tests/` must therefore test the *effect* of a status function
-(`!cancelled() && ...` plus the `needs.X.result == 'success'` conjunct), not its
-presence: `success()` is a job's default condition and does not defeat an
-inherited skip.
+- **Release-only by condition:** `attest` (`release-evidence.yml:377`), `assemble`
+  (`:583`), `attest-bundle` (`:797`), and the Hermes steps of **both** binaries jobs,
+  x86_64 (`release-build.yml:221-227`, `:356-372`) and Arm64 (`:470-476`, `:589-605`).
+- **Release-only by trigger:** `publish`, `tier-evidence`, `stage-macos`, `package-macos`
+  and `verify-macos` carry no `mode` condition at all - `release.yml` triggers on a tag
+  push only (`:37-40`), so a tag is the only way in.
+
+**Not in the category: the plugin-index proof.** `plugin-lock` runs on
+`inputs.mode == 'release' || inputs.nightly == 'true'` (`release-evidence.yml:500`), and
+`prove` accepts `attest-kit`, which is `mode == 'rehearsal' && nightly == 'true'`
+(`:459`, `:531`); `kit-linux` and `kit-macos` use the same `release || nightly` condition
+(`release-build.yml:682`, `:764`). A `tier=nightly` dispatch exercises it on the exact
+candidate - `scripts/release` requires that nightly-tier evidence before it tags - so use
+that dispatch, not a tag, to prove a change there.
+
+Two consequences for the steps that really are release-only:
+
+- **A change to such a step cannot be validated by a green PR.** Add a static check under
+  `scripts/tests/` that asserts the workflow file's shape, run it in CI, and treat the tag
+  run as the proof. Never merge a release-only fix on the strength of a rehearsal that
+  skipped it.
+- **A skip propagates down the whole `needs` chain**, and a job whose `if:` has no status
+  function is skipped *without its condition being consulted*. A guard under
+  `scripts/tests/` must therefore test the *effect* of a status function
+  (`!cancelled() && ...` plus the `needs.X.result == 'success'` conjunct), not its
+  presence: `success()` is a job's default condition and does not defeat an inherited skip.
 
 ## A run that fails before publish
 
-The release is not published until the `publish` job succeeds, so a failure before
-it leaves a tag with no release. Recover by re-cutting, never by hand:
+The release is not published until the `publish` job succeeds - it is the only job with
+`contents: write`, and on failure it deletes its own draft - so a failure before it leaves
+a tag with no release. Recover by re-cutting, never by hand:
 
 1. Delete the tag **locally and on the remote**:
-   `git tag -d vX.Y.Z` then `git push origin :refs/tags/vX.Y.Z`.
-2. Fix the cause on the release branch as its own commit, so the release commit
-   still holds only the version bump and the log fold.
-3. Rerun `scripts/release X.Y.Z` on that branch. The workspace is already bumped,
-   so the script takes the `version_already_bumped` path: it verifies the evidence
-   for the new head and creates the tag again.
+   `git tag -d vX.Y.Z` then `git push origin :refs/tags/vX.Y.Z`. This deletion is the one
+   allowed exception to the constraint below, which otherwise forbids pushing a tag outside
+   `scripts/release`; nothing waits on the failed run (`notify-tap` and
+   `plugin-kit-publish` both require a `success` conclusion), and the repository permits it
+   (no ruleset, no protected `main`, immutable releases off).
+2. **Check the candidate still has no pending fragments:**
+   `git diff --name-only <release-commit>..HEAD -- docs/knowledge/log.d changelog.d` must be
+   empty. The `version_already_bumped` path runs `pohunek_require_folded_candidate`
+   (`scripts/release:488-492`, `:404-405`), which fails on a non-empty `log.d` and on
+   `scripts/changelog notes` (`scripts/changelog:356-359`), and the remedies those errors
+   suggest both refuse because the section already exists (`scripts/changelog:317-318`,
+   `crates/knowledge/src/log.rs:371-384`). The fix commit itself adds a fragment whenever it
+   touches product code, and so does every unrelated PR merged in the window, so this
+   condition is the one that actually bites.
+3. **If a fragment did land, fold it by hand into the existing section.** Copy the
+   fragment's body into `## X.Y.Z` as a `### <label>` entry
+   (`crates/knowledge/src/log.rs:93-95`: `### ` + the fragment's label, a blank line, the
+   body), then `git rm` the fragment. This is the one place a hand-edit of the log is
+   correct: with the entry text present `fold` returns the log unchanged
+   (`log.rs:371-380`), so removing the fragment completes the fold instead of filing it
+   twice, and the candidate passes. Do not delete a fragment whose entry is not in the
+   section - that loses the entry.
+4. Fix the cause on the release branch as its own commit, so the release commit still holds
+   only the version bump and the log fold.
+5. Rerun `scripts/release X.Y.Z` on that branch. The workspace is already bumped, so the
+   script takes the `version_already_bumped` path: it verifies the evidence for the new head
+   and creates the tag again.
 
-Never move a published tag, and never push a tag by hand to skip the evidence
-check. If the `publish` job itself failed after uploading assets, say so and ask
-before touching the release object.
+Never move a published tag. If the `publish` job itself failed after uploading assets, say
+so and ask before touching the release object.
 
 ## Constraints
 
@@ -593,6 +630,13 @@ before touching the release object.
   own pull requests and releases.
 - Never publish a release post that still holds `TODO(release-post)` or that
   the coordinator or owner has not approved.
+- **`gh release edit --notes-file` replaces the whole body.** The body is the
+  generated post from `scripts/changelog notes X.Y.Z --post`; a notes file that
+  holds only the compatibility constants destroys it, and the
+  `pohunek-changelog:start`/`end` markers with it. Regenerate the post, edit that
+  one file, pass that one file, and confirm afterwards with
+  `gh release view "vX.Y.Z" --json body` that the body is the post and holds
+  exactly one of each marker.
 - Never post to X.com and never ask for X credentials: step 8 only drafts the
   thread for the owner.
 - Verify the release actually published; never report "released" from the tag
