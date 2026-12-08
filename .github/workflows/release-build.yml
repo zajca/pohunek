@@ -387,8 +387,10 @@ jobs:
           test -x "$packaged_smoke"
           package_dir="$extract_dir/hermes-package"
           mkdir "$package_dir"
+          # Host tools, built without the library (see "Build docs artifacts");
+          # the package build inside the script passes the same flag, because on
+          # the musl leg LIBGHOSTTY_VT_DIR names the matrix target, not the host.
           scripts/build-hermes-package "$package_dir/hermes.tar.zst"
-          # Host tools, built without the library (see "Build docs artifacts").
           cargo run -p xtask --no-default-features -- hermes throwaway-catalog \
             --package "$package_dir/hermes.tar.zst" \
             --output-dir "$package_dir/trust"
@@ -618,8 +620,10 @@ jobs:
           test -x "$packaged_smoke"
           package_dir="$extract_dir/hermes-package"
           mkdir "$package_dir"
+          # Host tools, built without the library (see "Build docs artifacts");
+          # the package build inside the script passes the same flag, because on
+          # the musl leg LIBGHOSTTY_VT_DIR names the matrix target, not the host.
           scripts/build-hermes-package "$package_dir/hermes.tar.zst"
-          # Host tools, built without the library (see "Build docs artifacts").
           cargo run -p xtask --no-default-features -- hermes throwaway-catalog \
             --package "$package_dir/hermes.tar.zst" \
             --output-dir "$package_dir/trust"
