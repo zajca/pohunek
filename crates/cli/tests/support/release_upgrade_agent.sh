@@ -12,11 +12,18 @@
 # environment, a throwaway HOME and no profile variables.
 #
 # Otherwise it is the PTY child of the session and runs the managed hook
-# scripts the installed release wrote, as its direct children, so each hook
-# reports the PID of this process as the agent. Configuration comes from the
-# host profile environment:
+# scripts the previous release delivered, as its direct children, so each hook
+# reports the PID of this process as the agent. Which delivery it reads depends
+# on the release that launched it:
+#   - a release that injects the hooks per launch passes `--settings` with the
+#     private `launch-input.claude-hooks.json` of the session, and the scripts
+#     sit beside it as `launch-input.claude-state.sh` and
+#     `launch-input.claude-notify.sh`;
+#   - a release before that one installs the scripts into the Claude config
+#     home instead, named by FAKE_AGENT_HOOKS.
+# Configuration comes from the host profile environment:
 #   FAKE_AGENT_LOG        file receiving one line per launch
-#   FAKE_AGENT_HOOKS      directory holding the installed hook scripts
+#   FAKE_AGENT_HOOKS      directory holding an installed release's hook scripts
 #   FAKE_AGENT_NATIVE_ID  native id reported by a fresh launch
 # A launch with `--resume <id>` reports that id again, as a resumed claude does.
 #
@@ -40,6 +47,11 @@ umask 077
 hook_input=$(mktemp) || exit 1
 trap 'rm -f "$hook_input"' EXIT HUP INT TERM
 
+# The hooks to run, resolved from the launch below. The installed layout is the
+# default, so a launch that carries no hook document keeps the older behaviour.
+state_hook="$FAKE_AGENT_HOOKS/pohunek-agent-state.sh"
+notify_hook="$FAKE_AGENT_HOOKS/pohunek-agent-notify.sh"
+
 # Hooks read their JSON payload from a file, not a pipe, so that no extra
 # process sits between this shell and the hook script.
 # Each reported id names a regular transcript in the fixture's Claude store.
@@ -51,16 +63,16 @@ report_native() {
     mkdir -p "$transcript_dir" || exit 1
     printf '{}\n' >"$transcript_dir/$1.jsonl" || exit 1
     printf '{"session_id":"%s"}\n' "$1" >"$hook_input"
-    "$FAKE_AGENT_HOOKS/pohunek-agent-state.sh" session <"$hook_input"
+    "$state_hook" session <"$hook_input"
 }
 
 # Usage: notify <action> <matcher-or-empty> <hook event id>
 notify() {
     printf '{"hook_event_id":"%s"}\n' "$3" >"$hook_input"
     if [ -n "$2" ]; then
-        "$FAKE_AGENT_HOOKS/pohunek-agent-notify.sh" "$1" "$2" <"$hook_input"
+        "$notify_hook" "$1" "$2" <"$hook_input"
     else
-        "$FAKE_AGENT_HOOKS/pohunek-agent-notify.sh" "$1" <"$hook_input"
+        "$notify_hook" "$1" <"$hook_input"
     fi
 }
 
@@ -72,8 +84,23 @@ while [ "$#" -gt 0 ]; do
             resume_ref="${2:-}"
             shift
             ;;
+        --settings)
+            # The document is passed as its own argument, not as
+            # `--settings=<path>`, which is how the launch hook writes it.
+            settings_document="${2:-}"
+            launch_dir="${settings_document%/*}"
+            state_hook="$launch_dir/launch-input.claude-state.sh"
+            notify_hook="$launch_dir/launch-input.claude-notify.sh"
+            shift
+            ;;
     esac
     shift
+done
+for hook in "$state_hook" "$notify_hook"; do
+    if [ ! -x "$hook" ]; then
+        printf 'fake-agent: launch delivered no hook at %s\n' "$hook" >>"$FAKE_AGENT_LOG"
+        exit 1
+    fi
 done
 
 if [ -n "$resume_ref" ]; then
@@ -85,7 +112,7 @@ else
     launch_event="evt-before-upgrade"
 fi
 
-printf 'launch args=[%s] native=%s\n' "$launch_args" "$native_id" >>"$FAKE_AGENT_LOG"
+printf 'launch args=[%s] hooks=[%s] native=%s\n' "$launch_args" "$state_hook" "$native_id" >>"$FAKE_AGENT_LOG"
 printf 'fake-agent started args=[%s]\n' "$launch_args"
 report_native "$native_id"
 # The launch report is an error report, which the daemon surfaces as a

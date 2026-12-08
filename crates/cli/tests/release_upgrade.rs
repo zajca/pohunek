@@ -19,10 +19,13 @@
 //! the previous range's `below` bound. A head that ships the previous release's
 //! own digest must keep the pins and adopt nothing onto a newer package.
 //!
-//! Either way the test installs managed Claude hooks, starts a stopped and a
-//! live session of the Claude profiles, each launched by a fake `claude` that
-//! runs the hook scripts the release wrote, and runs one `pohunek service
-//! upgrade` of this build without `--accept-runtime-loss`. Before the upgrade,
+//! Either way the previous release delivers its managed Claude hooks: a release
+//! before `LAUNCH_HOOKS_RELEASE` writes them into the Claude config home, and
+//! from that release on every launch carries its own private copies. The test
+//! starts a stopped and a live session of the Claude profiles, each launched by
+//! a fake `claude` that runs the hook scripts that release delivered, and runs
+//! one `pohunek service upgrade` of this build without
+//! `--accept-runtime-loss`. Before the upgrade,
 //! a package start rewrites the fake `claude` to answer the previous package's
 //! exclusive `below` bound when the head's package accepts it. The previous
 //! package then refuses the agent the stopped session would resume with, so
@@ -143,6 +146,19 @@ const RUNTIME_RANGE_RELEASE: &str = "0.35.2";
 /// session hooks of protocol 4. A previous release below it is refused by this
 /// build; from it on the previous release's clients and hooks are admitted.
 const PROTOCOL_5_RELEASE: &str = "0.41.0";
+
+/// The first release that injects the Claude hooks per launch instead of
+/// writing them into the Claude config home. A previous release below it leaves
+/// `pohunek-agent-state.sh` and `pohunek-agent-notify.sh` under `~/.claude/hooks`
+/// and reports them as a config home that holds hooks, so the upgrade reinstalls
+/// them. From it on the daemon registers nothing in that home, every launch
+/// carries its own private hook scripts, and a home without leftovers is outside
+/// the upgrade plan altogether.
+const LAUNCH_HOOKS_RELEASE: &str = "0.46.0";
+
+/// The hook scripts a static install of a release before [`LAUNCH_HOOKS_RELEASE`]
+/// writes into the Claude config home.
+const INSTALLED_CLAUDE_HOOKS: [&str; 2] = ["pohunek-agent-state.sh", "pohunek-agent-notify.sh"];
 
 /// Version the head's xtask gives the downgrade package it writes for the
 /// downgrade guard (`DOWNGRADE_VERSION` in `crates/xtask/src/test_runtime.rs`).
@@ -1145,8 +1161,8 @@ fn write_agent_scripts(run: &Run, claude_line: &str, codex_line: &str) {
 }
 
 /// Writes the fake agents, their host profiles, and the Claude config directory
-/// the managed hooks are installed into. The profiles name the built-in runtimes
-/// as their base and carry no package pin.
+/// a release's static install writes its hooks into. The profiles name the
+/// built-in runtimes as their base and carry no package pin.
 fn prepare_agent(run: &Run, claude_line: &str, codex_line: &str) {
     let private = |path: &Path| {
         fs::DirBuilder::new()
@@ -1658,6 +1674,67 @@ struct Upgrade {
     start: Start,
 }
 
+/// Checks that the previous release delivered its Claude hooks the way its
+/// release does, after its `integration install`.
+///
+/// A release before [`LAUNCH_HOOKS_RELEASE`] writes the two scripts into the
+/// Claude config home, so the upgrade finds a home that holds hooks and
+/// reinstalls them. From that release on the daemon injects the scripts into
+/// every launch instead: the install reports no hook path, writes no config
+/// file, and leaves nothing in the home for the upgrade to reinstall. That
+/// release's sessions are what prove the injection works, because
+/// [`start_sessions`] waits for the native ids their hooks report.
+fn assert_previous_claude_hooks(run: &Run, report: &Value, static_install: bool) {
+    if static_install {
+        for hook in INSTALLED_CLAUDE_HOOKS {
+            let installed = run.claude_hooks().join(hook);
+            assert!(
+                installed.is_file(),
+                "{} was not installed",
+                installed.display()
+            );
+        }
+        return;
+    }
+    let installed = report["installed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the install reported no `installed` list: {report}"));
+    assert_eq!(installed.len(), 1, "one home was installed: {report}");
+    assert_eq!(installed[0]["agent"], CLAUDE_RUNTIME_ID, "{report}");
+    assert_eq!(
+        installed[0]["hook_path"], "",
+        "an install that injects the hooks per launch writes none: {report}"
+    );
+    assert!(
+        installed[0]["config_paths"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "an install that injects the hooks per launch writes no config file: {report}"
+    );
+    let leftovers = hooks_dir_entries(run);
+    assert!(
+        leftovers.is_empty(),
+        "an install that injects the hooks per launch wrote {leftovers:?} into {}",
+        run.claude_hooks().display()
+    );
+}
+
+/// The entry names under the Claude hooks directory, empty when the directory
+/// was never created.
+fn hooks_dir_entries(run: &Run) -> Vec<String> {
+    let entries = match fs::read_dir(run.claude_hooks()) {
+        Ok(entries) => entries,
+        // An install that injects its hooks per launch does not create the
+        // directory at all.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read {}: {error}", run.claude_hooks().display()),
+    };
+    entries
+        .map(|entry| entry.expect("read a hooks directory entry"))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 /// The runtime identities and the daemon the previous release leaves behind.
 struct Before {
     /// The live session's identity before the upgrade.
@@ -1668,7 +1745,7 @@ struct Before {
     daemon: u64,
 }
 
-/// The previous release installs its managed Claude hooks, starts a stopped and
+/// The previous release delivers its managed Claude hooks, starts a stopped and
 /// a live session of the Claude profiles, and leaves them there. Its profiles
 /// are pinned when its own install pinned them, and built-in otherwise.
 fn start_on_previous(run: Run, previous: Cli, head: Cli) -> (Upgrade, Before) {
@@ -1685,10 +1762,14 @@ fn start_on_previous(run: Run, previous: Cli, head: Cli) -> (Upgrade, Before) {
     let previous_predates_protocol_5 =
         release_order(core_version(&previous_version), PROTOCOL_5_RELEASE)
             == std::cmp::Ordering::Less;
+    let previous_predates_launch_hooks =
+        release_order(core_version(&previous_version), LAUNCH_HOOKS_RELEASE)
+            == std::cmp::Ordering::Less;
     eprintln!(
         "upgrade {previous_version} -> {head_version} (runtime range release: {head_is_release}, \
          previous predates it: {previous_predates_ranges}, previous predates protocol 5: \
-         {previous_predates_protocol_5})"
+         {previous_predates_protocol_5}, previous predates launch hooks: \
+         {previous_predates_launch_hooks})"
     );
     let release = run.head_dir.join(RELEASE_RUNTIME_DIR);
     assert!(
@@ -1715,15 +1796,8 @@ fn start_on_previous(run: Run, previous: Cli, head: Cli) -> (Upgrade, Before) {
     );
     let from = run.previous_dir.display().to_string();
     previous.json(&["service", "install", "--from", &from, "--json"]);
-    previous.json(&["integration", "install", "--agent", "claude", "--json"]);
-    for hook in ["pohunek-agent-state.sh", "pohunek-agent-notify.sh"] {
-        let installed = run.claude_hooks().join(hook);
-        assert!(
-            installed.is_file(),
-            "{} was not installed",
-            installed.display()
-        );
-    }
+    let installed = previous.json(&["integration", "install", "--agent", "claude", "--json"]);
+    assert_previous_claude_hooks(&run, &installed, previous_predates_launch_hooks);
     let start = read_start(&run, &previous);
     if let Start::Package { claude, codex } = &start {
         // The previous release's probe answers the version line of the package
@@ -1858,6 +1932,14 @@ impl Upgrade {
                 codex
             }),
         }
+    }
+
+    /// Whether the previous release predates [`LAUNCH_HOOKS_RELEASE`], so its
+    /// Claude install writes the hook scripts into the config home instead of
+    /// delivering them per launch.
+    fn previous_predates_launch_hooks(&self) -> bool {
+        release_order(core_version(&self.previous_version), LAUNCH_HOOKS_RELEASE)
+            == std::cmp::Ordering::Less
     }
 
     /// Whether the head's package of `package_id` must replace the one the
@@ -2334,7 +2416,11 @@ impl Upgrade {
         );
         self.assert_repins_named(&report["runtimes"], "service upgrade");
         self.assert_strict_repins("service upgrade");
-        assert_claude_hooks_reinstalled(&report);
+        // A previous release that predates the per-launch delivery writes the
+        // hook scripts into the config home, so the upgrade has a home that
+        // holds hooks to reinstall. From `LAUNCH_HOOKS_RELEASE` on it leaves
+        // none, and such a home stays out of the plan.
+        assert_upgrade_integrations(&report, self.previous_predates_launch_hooks());
         self.assert_profile_files_pinned();
         // The upgrade does not relaunch a session, so the stopped session keeps
         // its pin until its resume.
@@ -2524,9 +2610,9 @@ impl Upgrade {
     }
 
     /// Checks a relaunch of session `id` after `launched` launches and the turn
-    /// `cursor`: a new generation of this build's worker, launched with
-    /// `--name=<name> --resume <native>`, whose hooks deliver a new turn error
-    /// and whose store pin is the package its profile names.
+    /// `cursor`: a new generation of this build's worker, launched with the
+    /// session's `--name=<name>` and `--resume <native>`, whose hooks deliver a
+    /// new turn error and whose store pin is the package its profile names.
     fn assert_relaunched(
         &self,
         id: &str,
@@ -2543,12 +2629,19 @@ impl Upgrade {
                 && resumed.worker_instance_id != stopped.worker_instance_id,
             "resume must start a new runtime generation: {stopped:?} -> {resumed:?}"
         );
-        wait_screen(head, id, &format!("args=[--name={name} --resume {native}]"));
+        // The launch log is the exact argv record of each generation. A launch
+        // whose hooks are injected carries `--settings <document>` ahead of
+        // them, which wraps the rendered screen line, so the name and the
+        // native reference are read here instead of from the screen.
         let logged = self.run.wait_launches(launched + 1);
         assert_eq!(
             logged.len(),
             launched + 1,
             "one launch per runtime: {logged:?}"
+        );
+        assert!(
+            logged[launched].contains(&format!("--name={name}")),
+            "resume launched without the session's name: {logged:?}"
         );
         assert!(
             logged[launched].contains(&format!("--resume {native}")),
@@ -2649,20 +2742,32 @@ impl Upgrade {
     }
 }
 
-/// Checks the hooks the upgrade reinstalled: the Claude integration is listed
-/// and every integration is installed, except a Hermes home without the
+/// Checks the integrations `service upgrade` planned. A config home that holds
+/// hooks is listed for reinstall, and a home of a release that injects the
+/// hooks per launch holds none unless an earlier install left scripts behind,
+/// so it stays out of the plan (`integration_homes_of` keeps such a home out).
+///
+/// Every listed integration is installed, except a Hermes home without the
 /// pohunek marker, which is a `gap` because that integration is installed only
 /// by hand, and a host without a Hermes home, which is skipped.
-fn assert_claude_hooks_reinstalled(report: &Value) {
+fn assert_upgrade_integrations(report: &Value, previous_holds_hooks: bool) {
     let integrations = report["integrations"]
         .as_array()
         .unwrap_or_else(|| panic!("the upgrade carries no integrations: {report}"));
-    assert!(
-        integrations
-            .iter()
-            .any(|item| item["integration"] == "claude"),
-        "the upgrade did not reinstall the Claude hooks: {report}"
-    );
+    let claude = integrations
+        .iter()
+        .find(|item| item["integration"] == "claude");
+    if previous_holds_hooks {
+        assert!(
+            claude.is_some(),
+            "the upgrade did not reinstall the Claude hooks: {report}"
+        );
+    } else {
+        assert!(
+            claude.is_none(),
+            "the upgrade planned a reinstall for a home that holds no hooks: {report}"
+        );
+    }
     for item in integrations {
         let hermes_gap = item["integration"] == "hermes"
             && item["status"] == "gap"

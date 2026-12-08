@@ -1,0 +1,4 @@
+---
+kind: changed
+---
+The release-upgrade end-to-end test reads the Claude hook delivery the previous release actually uses instead of assuming the static one: a release before `0.46.0` writes `pohunek-agent-state.sh` and `pohunek-agent-notify.sh` into the Claude config home, while from `0.46.0` on (`claude-launch-hook-v1`, [#2553](https://github.com/zajca/pohunek/issues/2553)) the daemon delivers the hooks per launch and `pohunek integration install --agent claude` reports no hook path, so a home with no leftovers stays out of the upgrade plan. The scenario's fake `claude` now runs the hooks the launch delivers and fails when a launch delivers none. This is what the first `main` run after `0.46.0` became the previous release caught (`release_upgrade.rs`, `pohunek-agent-state.sh was not installed`). ([#2776](https://github.com/zajca/pohunek/issues/2776))
