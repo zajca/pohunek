@@ -228,8 +228,10 @@ changed, so a routine merge waits for the nightly run, which starts it
 unconditionally. Because a merge whose pending run a later push replaced gets
 no run of its own (see below), that paths decision is taken against the head
 of the last completed main push run rather than against the event's own
-parent: `scripts/ci-push-base` names that commit, and a push whose run history
-cannot be read runs the powerset instead of skipping it. The main tier never
+parent: `scripts/ci-push-base` names that commit, taking only an older green
+run as the base (a failed run never reached the job, and a re-run never diffs
+from a newer commit), and a push with no such run or an unreadable history
+runs the powerset instead of skipping it. The main tier never
 runs the release rehearsal (#1207): push
 to `main` and a `tier=main` dispatch skip it whatever their paths filter
 computed. A new PR push cancels that PR's run in progress. Pushes to `main`

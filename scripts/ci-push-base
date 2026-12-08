@@ -11,22 +11,24 @@ B, therefore filters as docs-only: nothing on `main` runs the job A required
 until the nightly schedule.
 
 This script reads the recent runs of this workflow from the API and returns
-the head of the newest push run that was not replaced (completed, not
-cancelled). That commit is an ancestor of the event's `before`, so diffing
-from it covers everything merged since CI last actually ran. Nothing is
-printed when the event diff is already complete: when the newest completed
-push run's head is the event's `before` (no replacement happened), or when no
-push run has completed yet.
+the head of the newest push run that was not replaced and that actually
+evaluated the job: it must be green (`conclusion == "success"`, because a run
+whose `changes` job failed never ran the job this filter selects), and it must
+be older than this run (`run_number` lower, so re-running an older run never
+diffs backwards from a newer commit). That commit is an ancestor of the
+event's `before`, so diffing from it covers everything merged since CI last
+actually ran.
 
-Input: the JSON payload of
-`/repos/{owner}/{repo}/actions/workflows/{workflow}/runs?event=push&branch=main`
-on stdin. Output: the base SHA on stdout, `ALL` when the payload cannot be
-read (the caller must then treat every filter as changed, the safe direction),
-or nothing. Human-readable reasons go to stderr.
+Output: nothing when the event diff is already complete (the chosen run's head
+is the event's `before`), otherwise the base SHA, or `ALL` when no such run
+exists or the payload cannot be read — the caller must then treat every filter
+as changed, because running a job that was not required is safe and skipping
+one that was required is not. Human-readable reasons go to stderr.
 
 Usage:
     gh api ".../actions/workflows/ci.yml/runs?event=push&branch=main" \\
-        | scripts/ci-push-base --before "$GITHUB_EVENT_BEFORE" --head "$GITHUB_SHA"
+        | scripts/ci-push-base --before "$GITHUB_EVENT_BEFORE" --head "$GITHUB_SHA" \\
+            --run-number "$GITHUB_RUN_NUMBER"
 """
 
 from __future__ import annotations
@@ -53,35 +55,43 @@ def parse_payload(text: str) -> list[dict]:
     return [run for run in runs if isinstance(run, dict)]
 
 
-def newest_completed(runs: list[dict], head: str) -> dict | None:
-    """Newest push run that ran to completion and was therefore not replaced."""
-    completed = [
-        run for run in runs
-        if run.get("conclusion") not in (None, "cancelled")
-        and isinstance(run.get("head_sha"), str)
-        and run["head_sha"] != head
-    ]
-    if not completed:
+def newest_usable(runs: list[dict], head: str, run_number: int) -> dict | None:
+    """Newest push run that evaluated the job and is older than this run."""
+    usable = []
+    for run in runs:
+        # A run that failed, was cancelled or is still in progress never
+        # reached the job: its head proves nothing about the filters.
+        if run.get("conclusion") != "success":
+            continue
+        if not isinstance(run.get("head_sha"), str) or run["head_sha"] == head:
+            continue
+        # A re-run of an older run must not diff from a newer commit.
+        number = run.get("run_number")
+        if not isinstance(number, int) or number >= run_number:
+            continue
+        usable.append(run)
+    if not usable:
         return None
 
     def created(run: dict) -> str:
         stamp = run.get("created_at")
         return stamp if isinstance(stamp, str) else ""
 
-    return max(completed, key=created)
+    return max(usable, key=created)
 
 
-def choose(text: str, before: str, head: str) -> str:
+def choose(text: str, before: str, head: str, run_number: int) -> str:
     try:
         runs = parse_payload(text)
     except (json.JSONDecodeError, ValueError) as error:
         warn(f"cannot read the run payload ({error}); treating every filter as changed")
         return ALL
 
-    run = newest_completed(runs, head)
+    run = newest_usable(runs, head, run_number)
     if run is None:
-        warn("no completed main push run to base the diff on; the event diff is the only signal")
-        return ""
+        warn("no older green main push run to base the diff on; "
+             "treating every filter as changed")
+        return ALL
 
     base = run["head_sha"]
     if base == before:
@@ -89,9 +99,9 @@ def choose(text: str, before: str, head: str) -> str:
         return ""
 
     created = run.get("created_at") or "an unknown time"
-    warn(f"the newest completed main push run is {base[:12]} ({created}), "
-         f"not this push's parent {before[:12]}: a pending run was replaced, "
-         f"so the filter diffs from {base[:12]}")
+    warn(f"the newest usable main push run is {base[:12]} ({created}, "
+         f"run {run.get('run_number')}), not this push's parent {before[:12]}: "
+         f"a pending run was replaced, so the filter diffs from {base[:12]}")
     return base
 
 
@@ -101,9 +111,12 @@ def main() -> int:
                         help="github.event.before: the branch head before this push")
     parser.add_argument("--head", required=True,
                         help="github.sha: the commit this run tests")
+    parser.add_argument("--run-number", required=True, type=int,
+                        help="github.run_number: this run's number, so only older runs are bases")
     arguments = parser.parse_args()
 
-    print(choose(sys.stdin.read(), arguments.before, arguments.head))
+    print(choose(sys.stdin.read(), arguments.before, arguments.head,
+                 arguments.run_number))
     return 0
 
 

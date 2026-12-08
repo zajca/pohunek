@@ -720,6 +720,10 @@ class CiTierWorkflowTests(unittest.TestCase):
         )
         self.assertIn("scripts/ci-push-base", changes)
         self.assertIn("base: ${{ steps.push-base.outputs.base }}", changes)
+        # Only an older green run is a base: a failed run never evaluated the
+        # job, and a re-run must not diff from a newer commit.
+        self.assertIn('--run-number "$RUN_NUMBER"', changes)
+        self.assertIn("RUN_NUMBER: ${{ github.run_number }}", changes)
         # The base step runs on a push only, so a pull request, the schedule
         # and a dispatch keep their own diff.
         self.assertIn("if: github.event_name == 'push'", changes)

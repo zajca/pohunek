@@ -3,8 +3,9 @@
 A push run's own diff is `github.event.before..after`, and a newer push to
 `main` replaces a still-pending older run (#1209). These scenarios cover the
 base the script returns for a replaced push, an ordinary push, a run that
-never completed, and a payload it cannot read; the last one must widen the
-filter (`ALL`), never narrow it.
+failed (its `changes` job never evaluated the job), a cancelled or in-flight
+run, a re-run that must not diff backwards, and a payload it cannot read: the
+last three must widen the filter (`ALL`), never narrow it.
 """
 
 import json
@@ -19,13 +20,16 @@ BEFORE = "1" * 40
 HEAD = "2" * 40
 OLDER = "3" * 40
 OLDER_STILL = "4" * 40
+# This run's number; every base must be lower.
+RUN_NUMBER = 1000
 
 
-def run(before, head):
+def run(head, number, conclusion="success", created="2026-12-07T10:00:00Z"):
     return {
         "head_sha": head,
-        "conclusion": "success",
-        "created_at": "2026-12-07T10:00:00Z",
+        "run_number": number,
+        "conclusion": conclusion,
+        "created_at": created,
     }
 
 
@@ -34,17 +38,18 @@ def payload(*runs):
 
 
 class PushBaseTests(unittest.TestCase):
-    def choose(self, text, before=BEFORE, head=HEAD):
+    def choose(self, text, before=BEFORE, head=HEAD, run_number=RUN_NUMBER):
         result = subprocess.run(
-            [str(SCRIPT), "--before", before, "--head", head],
+            [str(SCRIPT), "--before", before, "--head", head,
+             "--run-number", str(run_number)],
             input=text, capture_output=True, text=True, check=True)
         return result.stdout.strip(), result.stderr
 
     def test_an_ordinary_push_keeps_the_event_diff(self):
-        # The newest completed run is exactly this push's parent.
+        # The newest usable run is exactly this push's parent.
         base, stderr = self.choose(payload(
-            {"head_sha": HEAD, "conclusion": None, "created_at": "2026-12-07T11:00:00Z"},
-            run(BEFORE, BEFORE),
+            run(HEAD, RUN_NUMBER, conclusion=None),
+            run(BEFORE, RUN_NUMBER - 1),
         ))
         self.assertEqual(base, "")
         self.assertEqual(stderr, "")
@@ -54,38 +59,71 @@ class PushBaseTests(unittest.TestCase):
         # only) replaced it: B's event diff never mentions A, so the base has
         # to be A's parent, not B's parent.
         base, stderr = self.choose(payload(
-            {"head_sha": HEAD, "conclusion": None, "created_at": "2026-12-07T11:00:00Z"},
-            run(BEFORE, BEFORE),
+            run(HEAD, RUN_NUMBER, conclusion=None),
+            run(BEFORE, RUN_NUMBER - 1),
         ), before=OLDER)
         self.assertEqual(base, str(BEFORE))
         self.assertIn("a pending run was replaced", stderr)
 
     def test_a_cancelled_run_is_not_a_base(self):
         # The replaced run shows up as cancelled; the base is the newest run
-        # that actually completed, so nothing merged in between is lost.
+        # that actually evaluated the job, so nothing merged in between is lost.
         base, _ = self.choose(payload(
-            {"head_sha": HEAD, "conclusion": "cancelled", "created_at": "2026-12-07T11:00:00Z"},
-            run(OLDER, OLDER),
+            run(HEAD, RUN_NUMBER, conclusion="cancelled"),
+            run(OLDER, RUN_NUMBER - 1),
         ), before=OLDER_STILL)
         self.assertEqual(base, OLDER)
 
-    def test_the_newest_completed_run_wins_regardless_of_the_payload_order(self):
+    def test_a_failed_run_is_not_a_base(self):
+        # feature-matrix needs `needs.changes.result == 'success'`, and a run
+        # whose `changes` job failed never evaluated it: diffing from that head
+        # would skip the very job the failed merge needed.
         base, _ = self.choose(payload(
-            dict(run(OLDER_STILL, OLDER_STILL), created_at="2026-12-07T08:00:00Z"),
-            dict(run(OLDER, OLDER), created_at="2026-12-07T09:00:00Z"),
+            run(BEFORE, RUN_NUMBER - 1, conclusion="failure"),
+            run(OLDER, RUN_NUMBER - 2, created="2026-12-07T09:00:00Z"),
         ), before=BEFORE)
         self.assertEqual(base, OLDER)
 
-    def test_this_runs_own_in_progress_entry_is_ignored(self):
+    def test_a_re_run_never_bases_on_a_newer_run(self):
+        # A re-run keeps its `run_number`, so the runs newer than it are later
+        # pushes; diffing from one of them would compare two-dot backwards.
         base, _ = self.choose(payload(
-            {"head_sha": HEAD, "conclusion": None, "created_at": "2026-12-07T11:00:00Z"},
-        ))
-        self.assertEqual(base, "")
+            run(HEAD, RUN_NUMBER + 5, created="2026-12-07T12:00:00Z"),
+            run(OLDER, RUN_NUMBER - 1, created="2026-12-07T09:00:00Z"),
+        ), before=BEFORE)
+        self.assertEqual(base, OLDER)
 
-    def test_no_completed_run_falls_back_to_the_event_diff(self):
-        base, stderr = self.choose(payload())
-        self.assertEqual(base, "")
-        self.assertIn("no completed main push run", stderr)
+    def test_a_re_run_with_only_newer_runs_widens_the_filter(self):
+        base, stderr = self.choose(payload(
+            run(HEAD, RUN_NUMBER + 5, created="2026-12-07T12:00:00Z"),
+        ))
+        self.assertEqual(base, "ALL")
+        self.assertIn("no older green main push run", stderr)
+
+    def test_the_newest_usable_run_wins_regardless_of_the_payload_order(self):
+        base, _ = self.choose(payload(
+            run(OLDER_STILL, RUN_NUMBER - 2, created="2026-12-07T08:00:00Z"),
+            run(OLDER, RUN_NUMBER - 1, created="2026-12-07T09:00:00Z"),
+        ), before=BEFORE)
+        self.assertEqual(base, OLDER)
+
+    def test_this_runs_own_entry_is_ignored(self):
+        base, _ = self.choose(payload(run(HEAD, RUN_NUMBER, conclusion=None)))
+        self.assertEqual(base, "ALL")
+
+    def test_no_usable_run_widens_the_filter(self):
+        # A readable payload with nothing usable must not fall back to the
+        # event diff: that is exactly the replaced-push skip (#2755).
+        for name, text in (
+            ("empty", payload()),
+            ("all pending", payload(run(HEAD, RUN_NUMBER, conclusion=None))),
+            ("all cancelled", payload(run(BEFORE, RUN_NUMBER - 1, conclusion="cancelled"))),
+            ("all failed", payload(run(BEFORE, RUN_NUMBER - 1, conclusion="failure"))),
+        ):
+            with self.subTest(name=name):
+                base, stderr = self.choose(text)
+                self.assertEqual(base, "ALL")
+                self.assertIn("no older green main push run", stderr)
 
     def test_an_unreadable_payload_widens_the_filter(self):
         # Running a job that was not required is safe; skipping one that was
@@ -102,6 +140,15 @@ class PushBaseTests(unittest.TestCase):
         result = subprocess.run([str(SCRIPT), "--help"], capture_output=True, text=True, check=True)
         self.assertIn("--before", result.stdout)
         self.assertIn("--head", result.stdout)
+        self.assertIn("--run-number", result.stdout)
+
+    def test_the_run_number_is_required(self):
+        result = subprocess.run(
+            [str(SCRIPT), "--before", BEFORE, "--head", HEAD],
+            input=payload(run(BEFORE, RUN_NUMBER - 1)),
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--run-number", result.stderr)
 
 
 if __name__ == "__main__":

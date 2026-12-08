@@ -1666,10 +1666,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           payload="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=100" 2>/dev/null || true)"
-          base="$(printf '%s' "$payload" | scripts/ci-push-base --before "$BEFORE" --head "$GITHUB_SHA")"
+          base="$(printf '%s' "$payload" | scripts/ci-push-base --before "$BEFORE" --head "$GITHUB_SHA" --run-number "$RUN_NUMBER")"
           if [ "$base" = "ALL" ]; then
             echo "force=true" >> "$GITHUB_OUTPUT"
             echo "::warning title=Replaced main run::the push-run history is unreadable, so the paths filter widens to the powerset running (#2755)"
