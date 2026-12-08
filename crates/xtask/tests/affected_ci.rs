@@ -175,6 +175,16 @@ impl Repo {
         std::fs::write(path, content).expect("write file");
     }
 
+    /// Writes `tests/<file>.rs` of `package` as a module of the package's one
+    /// `all` test target, the layout every crate of the workspace uses.
+    fn test_module(&self, package: &str, file: &str, content: &str) {
+        self.write(&format!("{package}/tests/{file}.rs"), content);
+        let target = format!("{package}/tests/all.rs");
+        let mut text = std::fs::read_to_string(self.dir().join(&target)).unwrap_or_default();
+        let _ = write!(text, "#[path = \"{file}.rs\"]\nmod {file};\n");
+        self.write(&target, &text);
+    }
+
     fn read(&self, path: &str) -> String {
         std::fs::read_to_string(self.dir().join(path)).expect("read file")
     }
@@ -325,7 +335,7 @@ fn manifest(name: &str, deps: &[&str], dev: &[&str]) -> String {
 }
 
 /// Tests of xtask that scan every crate, which any change below `crates/` selects.
-const XTASK_SCANNERS: &str = "binary(=hermetic_scan)";
+const XTASK_SCANNERS: &str = "test(/^hermetic_scan::/)";
 
 /// The selected packages of `selection` as `(name, tests)`, sorted, without
 /// the xtask scanners that every crate change selects.
@@ -437,7 +447,7 @@ fn a_library_change_selects_its_reverse_dependencies_transitively() {
     ]);
     // Rebuilding `pohunek` also selects the kit test that runs the CLI
     // binary (the BINARY_USES edge).
-    expected.push(("pohunek-plugin-kit".to_owned(), "binary(=kit)".to_owned()));
+    expected.push(("pohunek-plugin-kit".to_owned(), "test(/^kit::/)".to_owned()));
     expected.sort();
     assert_eq!(packages(&selection), expected);
     assert_eq!(
@@ -470,10 +480,13 @@ fn a_dependency_only_lockfile_change_selects_the_members_resolving_the_crate() {
     let selection = repo.select();
     assert_eq!(selection["mode"], "packages", "{selection:#}");
     let mut expected = whole(&["pohunek-client", "pohunek-daemon", "pohunek-cli"]);
-    expected.push(("xtask".to_owned(), "binary(=dependency_policy)".to_owned()));
+    expected.push((
+        "xtask".to_owned(),
+        "test(/^dependency_policy::/)".to_owned(),
+    ));
     // Rebuilding `pohunek` also selects the kit test that runs the CLI
     // binary (the BINARY_USES edge).
-    expected.push(("pohunek-plugin-kit".to_owned(), "binary(=kit)".to_owned()));
+    expected.push(("pohunek-plugin-kit".to_owned(), "test(/^kit::/)".to_owned()));
     expected.sort();
     assert_eq!(packages(&selection), expected);
     let client = reasons(&selection, "pohunek-client").join("; ");
@@ -489,12 +502,15 @@ fn a_lockfile_change_rebuilding_the_cli_selects_the_daemon_test_that_runs_it() {
     let mut expected = whole(&["pohunek-cli"]);
     expected.push((
         "pohunek-daemon".to_owned(),
-        "binary(=supervised_lifecycle)".to_owned(),
+        "test(/^supervised_lifecycle::/)".to_owned(),
     ));
     // Rebuilding `pohunek` also selects the kit test that runs the CLI
     // binary (the BINARY_USES edge).
-    expected.push(("pohunek-plugin-kit".to_owned(), "binary(=kit)".to_owned()));
-    expected.push(("xtask".to_owned(), "binary(=dependency_policy)".to_owned()));
+    expected.push(("pohunek-plugin-kit".to_owned(), "test(/^kit::/)".to_owned()));
+    expected.push((
+        "xtask".to_owned(),
+        "test(/^dependency_policy::/)".to_owned(),
+    ));
     expected.sort();
     assert_eq!(packages(&selection), expected);
     assert!(
@@ -605,7 +621,10 @@ fn a_feature_change_of_one_build_hidden_by_the_merged_resolve_selects_its_consum
     let selection = repo.select();
     assert_eq!(selection["mode"], "packages", "{selection:#}");
     let mut expected = whole(&["pohunek-netbird", "pohunek-relay", "pohunek-relay-client"]);
-    expected.push(("xtask".to_owned(), "binary(=dependency_policy)".to_owned()));
+    expected.push((
+        "xtask".to_owned(),
+        "test(/^dependency_policy::/)".to_owned(),
+    ));
     expected.sort();
     assert_eq!(packages(&selection), expected, "{selection:#}");
     let netbird = reasons(&selection, "pohunek-netbird").join("; ");
@@ -643,12 +662,12 @@ fn a_mapped_runtime_edge_selects_only_the_tests_it_names() {
         packages(&selection),
         [(
             "pohunek-protocol".to_owned(),
-            "binary(=task_errors)".to_owned()
+            "test(/^task_errors::/)".to_owned()
         )]
     );
     assert_eq!(
         selection["filterset"],
-        "(package(=pohunek-protocol) and ((binary(=task_errors))))"
+        "(package(=pohunek-protocol) and ((test(/^task_errors::/))))"
     );
     assert!(!scans_crates(&selection), "{selection:#}");
 
@@ -657,7 +676,7 @@ fn a_mapped_runtime_edge_selects_only_the_tests_it_names() {
     let mut expected = whole(&["pohunek-daemon", "pohunek-cli", "xtask"]);
     // Rebuilding `pohunek` also selects the kit test that runs the CLI
     // binary (the BINARY_USES edge).
-    expected.push(("pohunek-plugin-kit".to_owned(), "binary(=kit)".to_owned()));
+    expected.push(("pohunek-plugin-kit".to_owned(), "test(/^kit::/)".to_owned()));
     expected.sort();
     assert_eq!(packages(&repo.select()), expected);
 }
@@ -1056,9 +1075,9 @@ fn a_gate_receipt_change_selects_the_receipt_guard_the_cli_package_and_the_scrip
     // against the full package selection.
     expected.push((
         "pohunek-daemon".to_owned(),
-        "binary(=supervised_lifecycle)".to_owned(),
+        "test(/^supervised_lifecycle::/)".to_owned(),
     ));
-    expected.push(("pohunek-plugin-kit".to_owned(), "binary(=kit)".to_owned()));
+    expected.push(("pohunek-plugin-kit".to_owned(), "test(/^kit::/)".to_owned()));
     expected.push((
         "pohunek-session-worker".to_owned(),
         "test(=server::receipt_guard_tests::receipt_class_one_matches_the_injected_session_environment)"
@@ -1095,13 +1114,13 @@ fn a_narrowed_rule_covers_only_the_test_sources_it_names() {
                 pohunek_test_support::workspace_root().join(\"docs/public-api.md\"),\n    ));\n}\n";
     // The rule for docs/public-api.md selects pohunek-protocol's task_errors
     // binary, so a read there is covered.
-    repo.write("crates/protocol/tests/task_errors.rs", read);
+    repo.test_module("crates/protocol", "task_errors", read);
     repo.commit("named reader");
     let (success, stderr) = guard(&repo);
     assert!(success, "{stderr}");
 
-    // Another test binary of the same package is not selected by that rule.
-    repo.write("crates/protocol/tests/other.rs", read);
+    // Another test file of the same package is not selected by that rule.
+    repo.test_module("crates/protocol", "other", read);
     repo.commit("unnamed reader");
     let (success, stderr) = guard(&repo);
     assert!(!success, "{stderr}");
@@ -1128,7 +1147,7 @@ fn a_cli_change_selects_the_daemon_test_that_runs_the_cli_binary() {
     assert!(
         packages(&selection).contains(&(
             "pohunek-daemon".to_owned(),
-            "binary(=supervised_lifecycle)".to_owned()
+            "test(/^supervised_lifecycle::/)".to_owned()
         )),
         "{selection}"
     );
@@ -1148,7 +1167,7 @@ fn a_cli_change_selects_the_kit_test_that_runs_the_cli_binary() {
     assert_eq!(selection["mode"], "packages");
     assert!(
         packages(&selection)
-            .contains(&("pohunek-plugin-kit".to_owned(), "binary(=kit)".to_owned())),
+            .contains(&("pohunek-plugin-kit".to_owned(), "test(/^kit::/)".to_owned())),
         "{selection}"
     );
     assert!(
@@ -1164,12 +1183,12 @@ fn the_guard_requires_a_binary_use_for_a_binary_run_outside_cargo_edges() {
     let repo = Repo::new();
     let spawn = "#[test]\nfn spawns() {\n    let cli = pohunek_test_support::bin_exe(\"pohunekd\")\n        \
                  .with_file_name(\"pohunek\");\n    drop(cli);\n}\n";
-    repo.write("crates/daemon/tests/supervised_lifecycle.rs", spawn);
+    repo.test_module("crates/daemon", "supervised_lifecycle", spawn);
     repo.commit("declared binary run");
     let (success, stderr) = guard(&repo);
     assert!(success, "{stderr}");
 
-    repo.write("crates/daemon/tests/spawns.rs", spawn);
+    repo.test_module("crates/daemon", "spawns", spawn);
     repo.commit("undeclared binary run");
     let (success, stderr) = guard(&repo);
     assert!(!success, "{stderr}");
@@ -1232,11 +1251,12 @@ fn git_reader(name: &str) -> String {
 const GIT_TEST: &str = "the_allow_list_contains_no_variable_xtask_treats_as_redirecting";
 
 #[test]
-fn a_helper_read_is_covered_only_by_a_filter_that_selects_its_whole_crate() {
+fn a_helper_read_is_not_covered_by_a_filter_that_names_another_module() {
     let repo = Repo::new();
     // The rule for runtime-packages selects xtask tests by name prefix
-    // (`release_tests::` among them), which says nothing about who calls a
-    // helper.
+    // (`release_tests::` among them). A helper in `release_tests::tests` is
+    // covered only by a filter naming exactly that module, so the ancestor
+    // prefix says nothing about it.
     repo.write(
         "crates/xtask/src/lib.rs",
         "pub fn f() {}\nmod release_tests;\n",

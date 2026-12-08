@@ -10,8 +10,8 @@
 //! ignored test and commit it alongside the change:
 //!
 //! ```text
-//! cargo nextest run -p pohunek-daemon --test health_socket --run-ignored only \
-//!     -E 'test(=profile_labels::regenerate_profile_revision_base_fixture)'
+//! cargo nextest run -p pohunek-daemon --test all --run-ignored only \
+//!     -E 'test(=health_socket::profile_labels::regenerate_profile_revision_base_fixture)'
 //! ```
 
 // Rust guideline compliant 2026-11-13

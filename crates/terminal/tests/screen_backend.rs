@@ -713,7 +713,7 @@ fn osc_metadata_and_probes_are_delivered_on_the_default_model() {
 // for the repaint bytes, where `<N>` is `CURRENT_FORMAT_VERSION`. A scenario
 // mismatch fails with the bump instruction below; the ignored
 // `regenerate_golden_*` tests rewrite the files (run them with
-// `cargo test --test screen_backend -- --ignored regenerate_golden`, review
+// `cargo test --test all screen_backend:: -- --ignored regenerate_golden`, review
 // the diff, commit).
 
 /// The screen state a golden file pins, serialized as JSON.
@@ -837,7 +837,7 @@ fn golden_state_and_repaint_match_on_the_libghostty_model() {
 }
 
 /// Regenerates every vt100 golden file. Run with
-/// `cargo test --test screen_backend -- --ignored regenerate_golden`, then
+/// `cargo test --test all screen_backend:: -- --ignored regenerate_golden`, then
 /// review the diff and commit it.
 #[test]
 #[ignore = "regenerates the committed golden files; review the diff before committing"]
@@ -848,7 +848,7 @@ fn regenerate_golden_vt100() {
 }
 
 /// Regenerates every libghostty golden file. Run with
-/// `cargo test --test screen_backend --features libghostty -- --ignored regenerate_golden`,
+/// `cargo test --test all --features libghostty screen_backend:: -- --ignored regenerate_golden`,
 /// then review the diff and commit it.
 #[test]
 #[cfg(feature = "libghostty")]

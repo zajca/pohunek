@@ -195,13 +195,13 @@ pub(crate) struct BinaryUse {
 pub(crate) const BINARY_USES: &[BinaryUse] = &[
     BinaryUse {
         binary: "pohunek",
-        readers: readers("pohunek-daemon", "binary(=supervised_lifecycle)"),
+        readers: readers("pohunek-daemon", "test(/^supervised_lifecycle::/)"),
         sources: &["crates/daemon/tests/supervised_lifecycle.rs"],
         why: "the managed-CLI scenario runs the `pohunek` binary beside `pohunekd`",
     },
     BinaryUse {
         binary: "pohunek",
-        readers: readers("pohunek-plugin-kit", "binary(=kit)"),
+        readers: readers("pohunek-plugin-kit", "test(/^kit::/)"),
         sources: &["crates/plugin-kit/tests/kit.rs"],
         why: "the kit smoke and prove scenarios drive the `pohunek` CLI on an isolated daemon",
     },
@@ -290,7 +290,7 @@ const RULES: &[Rule] = &[
         Effect::Tests(&[
             readers(
                 "xtask",
-                "binary(=dependency_policy)"
+                "test(/^dependency_policy::/)"
             ),
             readers(
                 "xtask",
@@ -307,7 +307,7 @@ const RULES: &[Rule] = &[
         Pattern::File("Cargo.lock"),
         Effect::Tests(&[readers(
             "xtask",
-            "binary(=dependency_policy)"
+            "test(/^dependency_policy::/)"
         )]),
         "lockfile read by xtask's dependency_policy test",
     ),
@@ -410,15 +410,15 @@ const RULES: &[Rule] = &[
         Pattern::Dir("crates"),
         Effect::AlsoTests(&[readers(
             "xtask",
-            "binary(=hermetic_scan) | binary(=no_special_dispatch) | \
-             binary(=test_artifact_lookup_guard) | binary(=timing_ratchet) | \
-             binary(=timing_deadline_ratchet) | \
-             binary(=production_deadline_ratchet) | \
-             binary(=lifecycle_result_ratchet) | binary(=detached_spawn_ratchet) | \
-             binary(=file_size_ratchet) | binary(=host_lock_guard) | \
-             binary(=exact_filter_guard) | binary(=dependency_policy) | \
-             binary(=claude_canary_capture) | \
-             (binary(=affected_ci) and test(=every_repository_read_of_the_test_code_selects_its_reader)) | \
+            "test(/^hermetic_scan::/) | test(/^no_special_dispatch::/) | \
+             test(/^test_artifact_lookup_guard::/) | test(/^timing_ratchet::/) | \
+             test(/^timing_deadline_ratchet::/) | \
+             test(/^production_deadline_ratchet::/) | \
+             test(/^lifecycle_result_ratchet::/) | test(/^detached_spawn_ratchet::/) | \
+             test(/^file_size_ratchet::/) | test(/^host_lock_guard::/) | \
+             test(/^exact_filter_guard::/) | test(/^dependency_policy::/) | \
+             test(/^claude_canary_capture::/) | \
+             (test(/^affected_ci::/) and test(=affected_ci::every_repository_read_of_the_test_code_selects_its_reader)) | \
              (kind(lib) and test(/^affected::tests::/))",
         )]),
         "every crate's sources and manifests, scanned by xtask's repository guards (hermetic_scan, no_special_dispatch, test_artifact_lookup_guard, timing_ratchet, timing_deadline_ratchet, production_deadline_ratchet, lifecycle_result_ratchet, detached_spawn_ratchet, file_size_ratchet, host_lock_guard, exact_filter_guard, the affected guard and include scan), resolved by its dependency_policy test, and built into the head binaries its claude_canary_capture test drives",
@@ -427,19 +427,19 @@ const RULES: &[Rule] = &[
         Pattern::Dir("runtime-packages"),
         Effect::Tests(&[readers(
             "xtask",
-            "binary(=claude_canary_capture) | \
+            "test(/^claude_canary_capture::/) | \
              kind(lib) and test(/^(attestation|release_tests|test_runtime|upstream_stage_tests)::/)"
         )]),
         "official package sources listed by xtask's matrix check and upstream staging scenarios and built by its release and test-runtime scenarios, including the Claude package the claude_canary_capture test builds its capture tree from",
     ),
     rule(
         Pattern::File("packaging/official-plugins.lock.json"),
-        Effect::Tests(&[readers("xtask", "binary(=plugin_lock)")]),
+        Effect::Tests(&[readers("xtask", "test(/^plugin_lock::/)")]),
         "the committed official plugin snapshot, whose shape the plugin_lock test checks and whose rewrite runs its sync-lock scenarios",
     ),
     rule(
         Pattern::Dir("crates/daemon/src/agent/host/fixtures"),
-        Effect::Tests(&[readers("xtask", "binary(=plugin_features_check)")]),
+        Effect::Tests(&[readers("xtask", "test(/^plugin_features_check::/)")]),
         "registry snapshots the feature-removal check reads as its registry",
     ),
     rule(
@@ -454,7 +454,7 @@ const RULES: &[Rule] = &[
         Pattern::File(".github/workflows/ci.yml"),
         Effect::Tests(&[readers(
             "xtask",
-            "binary(=affected_ci)"
+            "test(/^affected_ci::/)"
         )]),
         "CI workflow whose test-job scripts the affected scenarios require to select every test",
     ),
@@ -470,7 +470,7 @@ const RULES: &[Rule] = &[
         Pattern::File("docs/public-api.md"),
         Effect::Tests(&[readers(
             "pohunek-protocol",
-            "binary(=task_errors)"
+            "test(/^task_errors::/)"
         )]),
         "public API reference whose shared error codes pohunek-protocol's task_errors test checks",
     ),
@@ -478,7 +478,7 @@ const RULES: &[Rule] = &[
         Pattern::Dir("crates/daemon/src"),
         Effect::Tests(&[readers(
             "pohunek-protocol",
-            "binary(=task_errors)"
+            "test(/^task_errors::/)"
         )]),
         "daemon sources whose raised task error codes pohunek-protocol's task_errors test reads",
     ),
@@ -545,12 +545,12 @@ const RULES: &[Rule] = &[
     // files; a change to either must also run the kit suite.
     rule(
         Pattern::File("packaging/runtime-catalog-anchor.json"),
-        Effect::AlsoTests(&[readers("pohunek-plugin-kit", "binary(=kit)")]),
+        Effect::AlsoTests(&[readers("pohunek-plugin-kit", "test(/^kit::/)")]),
         "release anchor read by the kit refusal scenario",
     ),
     rule(
         Pattern::File("packaging/plugin-index-channel.json"),
-        Effect::AlsoTests(&[readers("pohunek-plugin-kit", "binary(=kit)")]),
+        Effect::AlsoTests(&[readers("pohunek-plugin-kit", "test(/^kit::/)")]),
         "release channel read by the kit refusal scenario",
     ),
     rule(
@@ -577,7 +577,7 @@ const RULES: &[Rule] = &[
     ),
     rule(
         Pattern::Dir("sdk/ts"),
-        Effect::AlsoTests(&[readers("xtask", "binary(=sdk_timing_ratchet)")]),
+        Effect::AlsoTests(&[readers("xtask", "test(/^sdk_timing_ratchet::/)")]),
         "SDK test sources scanned by xtask's sdk_timing_ratchet against the SDK timing baseline",
     ),
     reminding(
@@ -626,7 +626,7 @@ const RULES: &[Rule] = &[
         Pattern::Dir(".github/scripts"),
         Effect::Tests(&[readers(
             "xtask",
-            "binary(=affected_ci) and test(=every_script_the_ci_test_jobs_run_selects_everything)"
+            "test(/^affected_ci::/) and test(=affected_ci::every_script_the_ci_test_jobs_run_selects_everything)"
         )]),
         "CI helper scripts the test jobs run, which xtask's affected scenario requires to exist",
     ),
@@ -1934,7 +1934,7 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            "sdk/ts/x.ts -> xtask [binary(=sdk_timing_ratchet)] (SDK test sources scanned by \
+            "sdk/ts/x.ts -> xtask [test(/^sdk_timing_ratchet::/)] (SDK test sources scanned by \
              xtask's sdk_timing_ratchet against the SDK timing baseline)"
         );
         assert_eq!(
@@ -1955,8 +1955,8 @@ mod tests {
         assert!(
             lines[6].starts_with(
                 "cargo t -E 'package(=pohunek-cli) | (package(=pohunek-daemon) and \
-                 ((binary(=supervised_lifecycle)))) | (package(=pohunek-plugin-kit) and \
-                 ((binary(=kit)))) | (package(=xtask) and ((binary(=hermetic_scan)"
+                 ((test(/^supervised_lifecycle::/)))) | (package(=pohunek-plugin-kit) and \
+                 ((test(/^kit::/)))) | (package(=xtask) and ((test(/^hermetic_scan::/)"
             ),
             "{report}"
         );

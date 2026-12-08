@@ -21,8 +21,6 @@
 
 // Rust guideline compliant 2026-10-12
 
-pohunek_test_support::hold_image!();
-
 mod supervised;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -301,18 +301,14 @@ SYSTEMD_SUITE_FILES = (
     ("pohunek-cli", "crates/cli/tests/service_upgrade.rs"),
 )
 SYSTEMD_SUITES = word_list(file for _, file in SYSTEMD_SUITE_FILES)
-# Packages whose integration test files are modules of one `all` test binary.
-ONE_TEST_BINARY_PACKAGES = ("pohunek-cli",)
 
 
 def suite_selector(package, file):
     """The `<suite>` of `cargo test` that selects the tests of one test file, up
-    to and including the `--` before libtest's arguments: the file's own test
-    binary, or the `all` binary filtered to the file's module."""
+    to and including the `--` before libtest's arguments: the package's one `all`
+    test binary, filtered to the file's module."""
     stem = Path(file).stem
-    if package in ONE_TEST_BINARY_PACKAGES:
-        return f"-p {package} --test all -- {stem}::"
-    return f"-p {package} --test {stem} --"
+    return f"-p {package} --test all -- {stem}::"
 
 
 # The `<suite>` of each real-systemd suite, as the CI job selects it.

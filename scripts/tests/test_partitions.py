@@ -1499,6 +1499,28 @@ def fixture_test(binaries, binary, name):
     return entry["tests"][name]
 
 
+def module_prefixed_groups(expression):
+    """Each `(test(/^module::/) and ...)` group of an expression, with its module.
+
+    The scan counts parentheses, which is exact for the bucket expressions: no
+    regex in them holds an escaped parenthesis, and a regex group is balanced.
+    """
+    groups = []
+    for match in re.finditer(r"test\(/\^([A-Za-z0-9_]+)::/\)", expression):
+        opening = expression.rfind("(", 0, match.start())
+        depth = 0
+        for index in range(opening, len(expression)):
+            character = expression[index]
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+                if depth == 0:
+                    groups.append((match.group(1), expression[opening:index + 1]))
+                    break
+    return groups
+
+
 class MacosLaneTests(ScriptScenario):
     """`check-macos` proves the lane partition; `run-macos` runs it from the archive."""
 
@@ -1511,6 +1533,39 @@ class MacosLaneTests(ScriptScenario):
 
     def check(self, *extra):
         return self.run_script("check-macos", "--archive-file", str(self.archive), *extra)
+
+    def test_a_bucket_expression_is_balanced(self):
+        """A bucket expression that does not parse fails the heavy shard's check.
+
+        The expression is split across string literals, so a missing parenthesis
+        is a real risk: nextest then refuses the whole listing with
+        `expected close parenthesis`. The unit tests use a fake lister, so the
+        balance is checked here.
+        """
+        for bucket_name, bucket in partitions.MACOS_BUCKETS.items():
+            self.assertEqual(
+                bucket.expression.count("("), bucket.expression.count(")"),
+                f"bucket {bucket_name!r} has unbalanced parentheses: {bucket.expression}",
+            )
+
+    def test_an_equality_atom_a_module_prefix_excludes_is_refused(self):
+        """`test(=name)` is a whole-name equality, so a bare name never matches.
+
+        A module prefix and an equality in one group (`test(/^file::/) and
+        test(=name)`) can only match when the name carries that prefix. The
+        root bucket named its three trust tests bare beside the
+        `test(/^executable_trust_root::/)` conjunct, so the conjunction was
+        empty and the macOS lane reported the three as unbucketed; only a
+        macOS-built archive shows that, so the invariant is checked here.
+        """
+        for bucket_name, bucket in partitions.MACOS_BUCKETS.items():
+            for module, group in module_prefixed_groups(bucket.expression):
+                for atom in re.findall(r"test\(=([^)\s]+)\)", group):
+                    self.assertTrue(
+                        atom.startswith(module + "::"),
+                        f"bucket {bucket_name!r} conjoins test(/^{module}::/) with "
+                        f"test(={atom}), which no test can satisfy",
+                    )
 
     def test_a_covering_macos_partition_is_reported_bucket_by_bucket(self):
         result = self.check()
@@ -2021,6 +2076,7 @@ class LinuxOnlySelectorTests(unittest.TestCase):
     """
 
     TESTS = REPO_ROOT / "crates" / "cli" / "tests"
+    CRATES = REPO_ROOT / "crates"
 
     def whole_module_selectors(self):
         """Every module a `test(/^<module>::/)` selector of the guard names whole."""
@@ -2031,9 +2087,17 @@ class LinuxOnlySelectorTests(unittest.TestCase):
             for module in alternatives.split("|")
         }
 
+    def module_file(self, module):
+        """The test file of `module`, wherever the package that owns it lives."""
+        for package in sorted(self.CRATES.iterdir()):
+            candidate = package / "tests" / f"{module}.rs"
+            if candidate.is_file():
+                return candidate
+        self.fail(f"no test file declares module {module}")
+
     def file_cfg(self, module):
         """The file-level `#![cfg(...)]` of `module`, or None without one."""
-        for line in (self.TESTS / f"{module}.rs").read_text(encoding="utf-8").splitlines():
+        for line in self.module_file(module).read_text(encoding="utf-8").splitlines():
             if line.startswith("#![cfg("):
                 return line.strip()
         return None

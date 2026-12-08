@@ -91,13 +91,17 @@ Bucket = collections.namedtuple("Bucket", "packages expression")
 MACOS_BUCKETS = {
     # Run as root in the sudo step of the lane (APFS foreign-owner refusal and
     # the root-owned admin-group lookup directory refusal and the catalog
-    # anchor directory refusal under root).
+    # anchor directory refusal under root). Each name is the whole test name,
+    # module prefix included: `test(=..)` is an equality, so a bare name would
+    # be excluded by the `test(/^executable_trust_root::/)` conjunct.
     "root": Bucket(
         ("pohunek-platform",),
         "package(=pohunek-platform) and "
         "(test(=filesystem::tests::apfs_foreign_owned_private_directory_is_rejected) or "
-        "(binary(=executable_trust_root) and "
-        "(test(=root_never_trusts_an_admin_group_writable_directory) or test(=root_never_reads_the_anchor_through_an_admin_group_writable_directory) or test(=root_built_fixtures_are_judged_by_an_unprivileged_process))))",
+        "(test(/^executable_trust_root::/) and "
+        "(test(=executable_trust_root::root_never_trusts_an_admin_group_writable_directory) or "
+        "test(=executable_trust_root::root_never_reads_the_anchor_through_an_admin_group_writable_directory) or "
+        "test(=executable_trust_root::root_built_fixtures_are_judged_by_an_unprivileged_process))))",
     ),
     # Child images that only a parent test starts with `--ignored --exact`.
     "fixture": Bucket(
@@ -105,16 +109,16 @@ MACOS_BUCKETS = {
          "pohunek-session-worker", "pohunek-cli", "xtask"),
         " or ".join((
             "(binary_id(=pohunek-platform) and test(/(^|::)hold$/))",
-            "(binary(=executable_trust_root) and test(=an_unprivileged_process_applies_the_admin_group_rule_to_the_fixtures))",
+            "(package(=pohunek-platform) and test(=executable_trust_root::an_unprivileged_process_applies_the_admin_group_rule_to_the_fixtures))",
             "(package(=pohunek-daemon) and test(/(^|::)(hold|unreadable_holder)$/))",
             "(binary_id(=pohunek-cli) and test(/(^|::)hold$/))",
-            "(binary(=launchd) and test(/(^|::)fixture_entry$/))",
-            "(binary(=process_lineage) and test(/(^|::)(hold|orphan)$/))",
-            "(binary(=process_placement) and test(=image))",
+            "(package(=pohunek-platform) and test(/^launchd::/) and test(/(^|::)fixture_entry$/))",
+            "(package(=pohunek-platform) and test(/^process_lineage::/) and test(/(^|::)(hold|orphan)$/))",
+            "(package(=pohunek-platform) and test(=process_placement::image))",
             "(package(=pohunek-test-support) and test(/(^|::)(umask_probe_test_env|umask_probe_tempdir|hold|write_probe|arm_home_scenario|park_failure_probe|owner_child_scenario)$/))",
             "(package(=pohunek-session-worker) and test(/(^|::)(environment_listing_child|hold)$/))",
             "(package(=pohunek-cli) and binary(=session_owner_death) and test(=scenario_child_serving_workers))",
-            "(package(=pohunek-daemon) and binary(=session_owner_death) and test(=scenario_child_serving_daemon))",
+            "(package(=pohunek-daemon) and test(=session_owner_death::scenario_child_serving_daemon))",
             "(binary_id(=pohunek-daemon) and test(/(^|::)daemon_(git_under_|git_subprocesses_under_|fetch_under_)/))",
             "(package(=xtask) and test(/(^|::)changed_files_scenario_under_ambient_git_variables$/))",
         )),
@@ -131,8 +135,8 @@ MACOS_BUCKETS = {
             "(package(=xtask) and test(/(^|::)(survey|regenerate)_[a-z0-9_]+$/))",
             "(package(=pohunek-daemon) and test(/(^|::)regenerate_[a-z0-9_]+$/))",
             "(package(=pohunek-cli) and binary(=all) and test(/^claude_package::capture_the_real_claude_/))",
-            "(package(=pohunek-session-worker) and binary(=output_path_cost))",
-            "(package(=pohunek-daemon) and binary(=remote_echo_latency))",
+            "(package(=pohunek-session-worker) and test(/^output_path_cost::/))",
+            "(package(=pohunek-daemon) and test(/^remote_echo_latency::/))",
         )),
     ),
     # Real-upstream tests of the runtime packages and of the Codex subagent
@@ -256,11 +260,11 @@ CLI_ALL_LINUX_IGNORED = (
     "setup_host_native::an_installed_assistant_package_with_no_selection_is_held",
 )
 LINUX_ONLY_IGNORED = " or ".join((
-    "binary_id(=pohunek-platform::systemd)",
-    f"(binary_id(=pohunek-daemon::supervised_lifecycle) and test(/^({'|'.join(SUPERVISED_LIFECYCLE_LINUX_IGNORED)})$/))",
-    "binary_id(=pohunek-daemon::systemd_durable_worker)",
-    "binary_id(=pohunek-daemon::forced_close_stop)",
-    "(binary_id(=pohunek-daemon::package_methods) and test(=placement_listener_image))",
+    "(package(=pohunek-platform) and test(/^systemd::/))",
+    f"(package(=pohunek-daemon) and test(/^supervised_lifecycle::({'|'.join(SUPERVISED_LIFECYCLE_LINUX_IGNORED)})$/))",
+    "(package(=pohunek-daemon) and test(/^systemd_durable_worker::/))",
+    "(package(=pohunek-daemon) and test(/^forced_close_stop::/))",
+    "(package(=pohunek-daemon) and test(=package_methods::placement_listener_image))",
     "binary_id(=pohunek-cli::release_upgrade)",
     "(binary_id(=pohunek-cli::all) and test(/^service_systemd::/))",
     f"(binary_id(=pohunek-cli::all) and test(/^({'|'.join(CLI_ALL_LINUX_IGNORED)})$/))",
