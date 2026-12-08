@@ -4838,6 +4838,18 @@ jobs:
           shared-key: docs
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # The spike is a standalone workspace outside the root one, so a version or
+      # dependency bump of the root never reaches its lock: that lock pins the
+      # path crates by version, and `--locked` then refuses every spike command
+      # before compiling. The spike lane only starts on pull requests that touch
+      # those paths, so a stale lock would stay invisible on main without this
+      # check (issue #2764).
+      - name: The spike workspace's lock is current
+        timeout-minutes: 10
+        run: >-
+          cargo metadata --locked --format-version 1
+          --manifest-path spikes/libghostty-vt/Cargo.toml > /dev/null
+
       - name: docs check
         run: cargo xtask docs check
         env:

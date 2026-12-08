@@ -2,8 +2,9 @@
 
 # Cut a new release: bump the workspace version, refresh the lockfile, file the
 # knowledge-log fragments under the release heading, fold the changelog
-# fragments into CHANGELOG.md, run `cargo xtask docs check` on that folded
-# tree, commit, push the candidate to main, require CI evidence for that commit
+# fragments into CHANGELOG.md, run `cargo xtask docs check` and the stale-lock
+# check of the spike workspace on that folded tree, commit, push the candidate
+# to main, require CI evidence for that commit
 # (a run on it, or a dispatch run of the same tree; see scripts/ci-evidence),
 # then tag it.
 # Pushing the tag triggers .github/workflows/release.yml,
@@ -56,6 +57,11 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 manifest="$repo_root/Cargo.toml"
+# The measurement spike is a standalone workspace with its own lock, so the
+# root lock refresh never reaches it; the release refreshes the two path crates
+# it pins (issue #2764).
+spike_manifest="spikes/libghostty-vt/Cargo.toml"
+spike_lock_packages="-p pohunek-terminal -p pohunek-terminal-ghostty-sys"
 release_branch="${POHUNEK_RELEASE_BRANCH:-main}"
 
 dry_run=false
@@ -355,6 +361,16 @@ pohunek_apply_release_edits() {
 
   # Refresh Cargo.lock so the workspace members record the new version.
   ( cd "$1" && cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null )
+
+  # The spike is a standalone workspace with a lock of its own, so the update
+  # above never reaches it: it pins the two path crates by version, and the
+  # stale-lock check of the `docs` job (issue #2764) would fail the candidate on
+  # main after the push. Refresh only those crates, offline first like the root
+  # lock, so the candidate carries a spike lock of its own version.
+  if [ -f "$1/$spike_manifest" ]; then
+    ( cd "$1" && cargo update --manifest-path "$spike_manifest" $spike_lock_packages --offline >/dev/null 2>&1 \
+        || cargo update --manifest-path "$spike_manifest" $spike_lock_packages >/dev/null )
+  fi
 }
 
 # Rewrites the official plugin snapshot from the published signed index, so the
@@ -394,6 +410,15 @@ pohunek_require_folded_candidate() {
 
 pohunek_check_release_docs() {
   ( cd "$1" && cargo xtask docs check ) || pohunek_fail "cargo xtask docs check failed on the release tree ($2); nothing was committed or pushed"
+  # The `docs` job of ci.yml also resolves the spike's standalone lock with
+  # `--locked` (issue #2764). A candidate whose lock is one version behind fails
+  # that job on main, which refuses its main-tier evidence after the push; the
+  # same command here stops the release before it commits.
+  if [ -f "$1/$spike_manifest" ]; then
+    ( cd "$1" && cargo metadata --locked --format-version 1 --manifest-path "$spike_manifest" --offline >/dev/null 2>&1 \
+        || cargo metadata --locked --format-version 1 --manifest-path "$spike_manifest" >/dev/null ) \
+      || pohunek_fail "the spike workspace's lock is stale in $2; refresh it with 'cargo update --manifest-path $spike_manifest $spike_lock_packages'";
+  fi
 }
 
 # A dry run checks a temporary export of HEAD, so the working tree stays
@@ -414,18 +439,18 @@ pohunek_dry_run_check() {
 }
 
 # Between the fold and the release commit the script edits tracked files of a
-# tree it verified clean: the version in Cargo.toml and Cargo.lock, the
-# knowledge log and its fragments, the changelog and its fragments, and the
-# official plugin snapshot. A failing step restores exactly those paths
-# and removes the bump's temporary file, so the release can be repeated from
-# the same commit; a path that cannot be restored is named.
+# tree it verified clean: the version in Cargo.toml and Cargo.lock, the spike
+# workspace's lock, the knowledge log and its fragments, the changelog and its
+# fragments, and the official plugin snapshot. A failing step restores exactly
+# those paths and removes the bump's temporary file, so the release can be
+# repeated from the same commit; a path that cannot be restored is named.
 release_edits_pending=false
 pohunek_restore_release_edits() {
   [ -z "$dry_tree" ] || rm -rf "$dry_tree"
   [ "$release_edits_pending" = true ] || return 0
   unrestored=""
   rm -f "$manifest.tmp" || unrestored=" Cargo.toml.tmp"
-  for path in Cargo.toml Cargo.lock docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
+  for path in Cargo.toml Cargo.lock spikes/libghostty-vt/Cargo.lock docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
     git -C "$repo_root" cat-file -e "HEAD:$path" 2>/dev/null || continue
     git -C "$repo_root" restore --source=HEAD --staged --worktree -- "$path" || unrestored="$unrestored $path"
   done
@@ -441,7 +466,7 @@ if [ "$dry_run" = true ]; then
   pohunek_fold_knowledge_log --dry-run
   pohunek_dry_run_check
   pohunek_info "dry run: the folded and bumped tree passes cargo xtask docs check"
-  pohunek_info "dry run: would bump $manifest to $next, refresh Cargo.lock, fold the knowledge-log and changelog fragments, commit, push the candidate, verify main and nightly CI evidence for the candidate (by commit or by tree), then tag $tag$( [ "$push" = true ] && printf ' and push the tag' )"
+  pohunek_info "dry run: would bump $manifest to $next, refresh Cargo.lock and the spike workspace's lock, fold the knowledge-log and changelog fragments, commit, push the candidate, verify main and nightly CI evidence for the candidate (by commit or by tree), then tag $tag$( [ "$push" = true ] && printf ' and push the tag' )"
   if [ "$plugin_lock" = true ]; then
     pohunek_info "dry run: would run cargo xtask plugin sync-lock and commit the rewritten packaging/official-plugins.lock.json with the release"
   fi
@@ -475,6 +500,9 @@ else
   pohunek_require_folded_candidate "$repo_root"
 
   git -C "$repo_root" add Cargo.toml Cargo.lock
+  if git -C "$repo_root" cat-file -e "HEAD:spikes/libghostty-vt/Cargo.lock" 2>/dev/null; then
+    git -C "$repo_root" add -- spikes/libghostty-vt/Cargo.lock
+  fi
   for path in docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
     if git -C "$repo_root" cat-file -e "HEAD:$path" 2>/dev/null; then
       git -C "$repo_root" add -A -- "$path"

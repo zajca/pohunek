@@ -75,6 +75,12 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    A plugin that cannot pass the release proof is not deleted by a flag here:
    the index revokes or re-admits it, and a core pull request updates the lock
    (see [Release snapshot](../../docs/knowledge/guides/plugin-repositories.md#release-snapshot)).
+   The script also refreshes the lock of the standalone measurement spike
+   (`spikes/libghostty-vt/Cargo.lock`) with a targeted `cargo update` of its two
+   path crates and runs `cargo metadata --locked` on it, because the `docs` job
+   of `ci.yml` fails a candidate whose spike lock is one version behind
+   (#2764). Nothing to do by hand, but if that check refuses the tree, run the
+   refresh it prints and commit the result before releasing.
    A hotfix that must leave a plugin out, or hold it at one version, edits the
    reviewed `packaging/official-plugins.exclusions.json` instead of the lock:
    `sync-lock` applies it, records the applied exceptions in the lock, and

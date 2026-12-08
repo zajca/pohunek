@@ -4,6 +4,12 @@
 # workflow is not referenced by ci.yml, its required-jobs aggregation,
 # scripts/ci-reuse or scripts/ci-budgets.json.
 #
+# Its lock is a separate lock, so the root bump never reaches it: when a release
+# or a dependency bump changes the path crates' versions, refresh it with
+# `cargo update --manifest-path spikes/libghostty-vt/Cargo.toml -p pohunek-terminal
+# -p pohunek-terminal-ghostty-sys`. The docs job of ci.yml fails when it is
+# stale, because no push to main runs this workflow (issue #2764).
+#
 # Run it with `gh workflow run libghostty-spike.yml`.
 name: libghostty-vt spike
 
