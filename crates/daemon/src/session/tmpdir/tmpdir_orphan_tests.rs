@@ -7,7 +7,6 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::session::{SessionRegistry, SessionRegistryConfig};
 
@@ -44,7 +43,6 @@ async fn startup_leaves_entries_that_are_not_session_directories() {
         store_path: Some(root.as_path().join("data/metadata.jsonl")),
         worker_runtime_root: Some(root.as_path().join("runtime/workers")),
         worker_state_root: Some(root.as_path().join("state/workers")),
-        worker_connect_deadline: Duration::from_millis(300),
         ..SessionRegistryConfig::default()
     };
     Box::pin(SessionRegistry::new(config).reconcile_workers())
