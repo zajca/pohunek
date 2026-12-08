@@ -2416,7 +2416,11 @@ impl Upgrade {
         );
         self.assert_repins_named(&report["runtimes"], "service upgrade");
         self.assert_strict_repins("service upgrade");
-        assert_upgrade_integrations(&report, !self.previous_predates_launch_hooks());
+        // A previous release that predates the per-launch delivery writes the
+        // hook scripts into the config home, so the upgrade has a home that
+        // holds hooks to reinstall. From `LAUNCH_HOOKS_RELEASE` on it leaves
+        // none, and such a home stays out of the plan.
+        assert_upgrade_integrations(&report, self.previous_predates_launch_hooks());
         self.assert_profile_files_pinned();
         // The upgrade does not relaunch a session, so the stopped session keeps
         // its pin until its resume.
