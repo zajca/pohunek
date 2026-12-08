@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Pick the diff base of a `push` run's paths filter (#2755).
+
+GitHub keeps only the newest pending main run (#1209, `concurrency` in
+`ci.yml`): a merge that arrives while an older push run is still pending
+replaces it, so that older run never executes and its commits are never
+looked at by a run of their own. `dorny/paths-filter` on a push diffs the
+event, `github.event.before..github.event.after`, which holds only the newest
+push's own commits. Merge A that changes crates, replaced by a docs-only merge
+B, therefore filters as docs-only: nothing on `main` runs the job A required
+until the nightly schedule.
+
+This script reads the recent runs of this workflow from the API and returns
+the head of the newest push run that was not replaced and that actually
+evaluated the job: it must be green (`conclusion == "success"`, because a run
+whose `changes` job failed never ran the job this filter selects), and it must
+be older than this run (`run_number` lower, so re-running an older run never
+diffs backwards from a newer commit). That commit is an ancestor of the
+event's `before`, so diffing from it covers everything merged since CI last
+actually ran.
+
+Output: nothing when the event diff is already complete (the chosen run's head
+is the event's `before`), otherwise the base SHA, or `ALL` when no such run
+exists or the payload cannot be read — the caller must then treat every filter
+as changed, because running a job that was not required is safe and skipping
+one that was required is not. Human-readable reasons go to stderr.
+
+Usage:
+    gh api ".../actions/workflows/ci.yml/runs?event=push&branch=main" \\
+        | scripts/ci-push-base --before "$GITHUB_EVENT_BEFORE" --head "$GITHUB_SHA" \\
+            --run-number "$GITHUB_RUN_NUMBER"
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import sys
+
+# Sentinel: the payload could not be read, so no base can be chosen. Running a
+# job that was not required is safe; skipping one that was required is not.
+ALL = "ALL"
+
+
+def warn(message: str) -> None:
+    print(f"ci-push-base: {message}", file=sys.stderr, flush=True)
+
+
+def parse_payload(text: str) -> list[dict]:
+    payload = json.loads(text)
+    runs = payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise ValueError("payload has no workflow_runs list")
+    return [run for run in runs if isinstance(run, dict)]
+
+
+def newest_usable(runs: list[dict], head: str, run_number: int) -> dict | None:
+    """Newest push run that evaluated the job and is older than this run."""
+    usable = []
+    for run in runs:
+        # A run that failed, was cancelled or is still in progress never
+        # reached the job: its head proves nothing about the filters.
+        if run.get("conclusion") != "success":
+            continue
+        if not isinstance(run.get("head_sha"), str) or run["head_sha"] == head:
+            continue
+        # A re-run of an older run must not diff from a newer commit.
+        number = run.get("run_number")
+        if not isinstance(number, int) or number >= run_number:
+            continue
+        usable.append(run)
+    if not usable:
+        return None
+
+    def created(run: dict) -> str:
+        stamp = run.get("created_at")
+        return stamp if isinstance(stamp, str) else ""
+
+    return max(usable, key=created)
+
+
+def choose(text: str, before: str, head: str, run_number: int) -> str:
+    try:
+        runs = parse_payload(text)
+    except (json.JSONDecodeError, ValueError) as error:
+        warn(f"cannot read the run payload ({error}); treating every filter as changed")
+        return ALL
+
+    run = newest_usable(runs, head, run_number)
+    if run is None:
+        warn("no older green main push run to base the diff on; "
+             "treating every filter as changed")
+        return ALL
+
+    base = run["head_sha"]
+    if base == before:
+        # The event diff starts where the last executed run stopped.
+        return ""
+
+    created = run.get("created_at") or "an unknown time"
+    warn(f"the newest usable main push run is {base[:12]} ({created}, "
+         f"run {run.get('run_number')}), not this push's parent {before[:12]}: "
+         f"a pending run was replaced, so the filter diffs from {base[:12]}")
+    return base
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--before", required=True,
+                        help="github.event.before: the branch head before this push")
+    parser.add_argument("--head", required=True,
+                        help="github.sha: the commit this run tests")
+    parser.add_argument("--run-number", required=True, type=int,
+                        help="github.run_number: this run's number, so only older runs are bases")
+    arguments = parser.parse_args()
+
+    print(choose(sys.stdin.read(), arguments.before, arguments.head,
+                 arguments.run_number))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

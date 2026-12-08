@@ -675,10 +675,15 @@ class CiEvidenceCliTests(unittest.TestCase):
             [],
         )
         # Apart from the rehearsal, the nightly tier differs from main only by
-        # the G3 test selection audit and the release gate's test steps.
+        # the G3 test selection audit, the release gate's test steps, and the
+        # feature powerset: a push to main skips the powerset when its diff
+        # touches no feature-matrix input (#2755), and the nightly run is
+        # unconditional, so the nightly tier is where a release takes that
+        # proof from.
         nightly_only = {
             "test selection audit (G3)",
             "release gate (full test set) / fmt + clippy + test",
+            "cargo-hack (feature powerset)",
         }
         self.assertEqual(
             set(config["required_jobs"]["main"]),

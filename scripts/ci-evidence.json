@@ -39,7 +39,6 @@
       "SDK workspace (macOS arm64)",
       "cargo-audit (RustSec advisories)",
       "docs check (schema + drift + source-map + runbooks + secrets + release)",
-      "cargo-hack (feature powerset)",
       "cargo-udeps (unused dependencies)",
       "cargo-shear (unused dependencies)"
     ],

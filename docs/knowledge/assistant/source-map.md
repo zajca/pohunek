@@ -468,6 +468,11 @@ Release packaging and contributor verification:
 - `scripts/ci-evidence` — verifies successful Actions jobs and steps for an
   exact commit, with optional dispatch; accepts the evidence run's union
   with every recorded source run.
+- `scripts/ci-push-base` — picks the diff base of a `push` run's paths
+  filter: the head of the newest older green `main` push run (a failed run
+  never evaluated the job, a re-run never diffs from a newer commit), so a
+  merge whose pending run a later push replaced (#1209) is still covered;
+  widens (never narrows) when no such run exists or the history is unreadable.
 - `scripts/ci-reuse` — decides which jobs a `tier=main` delta dispatch or a
   `main` push reuses from the newest green legs of same-tree runs of this
   repo (PR, push, tier=main dispatch, within 24h, fork never, recorded

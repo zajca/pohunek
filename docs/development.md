@@ -470,6 +470,25 @@ every full-selection leg (`tests (core|daemon|cli, fast)`, the `FAST_SHARDS`
 the workflow plans); such a job is `selection_dependent`, so a narrowed
 source never reuses any of them.
 
+**The push paths filter.** `dorny/paths-filter` on a `push` diffs the event,
+`github.event.before..after`, which holds only that push's own commits. GitHub
+keeps only the newest pending `main` run (#1209), so a merge whose run a later
+push replaced never has a run of its own, and the surviving push's diff can be
+missing its files — a docs-only merge replacing a crate-changing one would
+filter as docs-only and skip the job the replaced merge required. The `changes`
+job therefore bases the filter on the head of the newest usable `main` push
+run, chosen by `scripts/ci-push-base` from the run history; that commit is an
+ancestor of the event's parent, so the diff covers everything merged since CI
+last ran. A run is usable only when it is green (`conclusion: success` — a run
+whose `changes` job failed never evaluated the job the filter selects) and
+older than the run asking (`run_number` lower, so re-running an older run never
+diffs backwards from a newer commit). When the chosen run is this push's own
+parent the event diff is already complete and nothing changes. With no usable
+run, or an unreadable run history, the filter widens and the powerset is forced
+on rather than skipped: running a job that was not required is safe, skipping
+one that was required is not. A pull request, the schedule and a dispatch never
+take this path.
+
 If an allowlisted job body, the called `upgrade.yml` or the workflow text
 before `jobs:` changes, the reuse guard fails (`job <id> changed: re-check
 its reuse eligibility, then update its pin`, or `workflow preamble ...
