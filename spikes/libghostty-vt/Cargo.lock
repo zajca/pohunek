@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "pohunek-terminal"
-version = "0.46.0"
+version = "0.46.1"
 dependencies = [
  "base64",
  "pohunek-terminal-ghostty-sys",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "pohunek-terminal-ghostty-sys"
-version = "0.46.0"
+version = "0.46.1"
 dependencies = [
  "thiserror 2.0.18",
 ]
