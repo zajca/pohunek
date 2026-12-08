@@ -30,35 +30,35 @@ def pinned_callee():
 
 # Populated by the pin-update procedure; see docs/development.md (Delta dispatch).
 PINNED_BODY_HASHES = {
-  "build-bins": "29c8fb9fcce22ee02e151f7cf6c3995d8605be40975af45ec11e7346bf27cf4a",
-  "build-tests": "41422636b7ba1408084c7109db9076d1fa99599ff991f10cb70fb3b27537c7eb",
-  "darwin-check": "9d57e45236707f62a3a961302343b80a05bbc111eb3b8b9dcbc0c70fb665b496",
-  "doctests": "d1ae3f494b743d380b638141be939d3a42c597f7928c4fe915670efbb05be943",
+  "build-bins": "2e6c4939eeb851c38df6175fea9f59c443307259c270279a7d3a9320ee07c451",
+  "build-tests": "307b4a7850bee315f222249efc91193d34eb125b1409bc3e320437e08801d984",
+  "darwin-check": "c8546832d96cc831eac3c235ce71937ddce95871b29d37037896a7e36be619ab",
+  "doctests": "1069409ef496e56ca9e8cfb4a50080cc8bbf9cc2729a9366c0a91f975bc1e222",
   "fast-tests": "5853e210f98a0714566ab91b9f1e10645a2c6ec3557fcb788a1ad250bb6672f0",
-  "feature-matrix": "56604954710c20579d2986679035ce756869db788b6e36833f695e6955fe83c9",
-  "hermes-compatibility-macos": "4cad645f2c612e3ee6bddb20015573caad61213fdc6c95ac274727dd381090ba",
+  "feature-matrix": "f89606364fc46dd12c2f6111b12f5c7367f2873dfb81bebe4918fb07db694969",
+  "hermes-compatibility-macos": "cd08cfb3d2d7ae45ef3ac91c2890ec4da2bf040e5989ca128a9d0af132fcedde",
   "integration": "c4d3737431dccb7c2cbc49542a0a044438c96681fb03f152c452352f636d6c32",
-  "macos-package": "695749ad8aa0a68ca4e45b56371312ac6e5bb47be5979bfcb79ad8d9e246ed37",
-  "macos-release-build": "c31c520474e9da5f9a637eac189beaaeee09ad81c43133b2c41a76d54aa1f3b0",
-  "macos-tier": "12bd7a778ae1083f059b357f4387aabc5da933d7d12050ab03316d4ec17a1e96",
-  "platform-contracts": "0225a57ffcab421d67feaafa957ec68fa0fad0f2ae837c36fa3ba750f324b37f",
-  "release-build": "42af2fa1d3e30e9ec7aba7bd11762167c5d7dcf5dd933d8f386559834a831518",
+  "macos-package": "93435e63877a6f80fe3813ce86b86d3f68723eadcc52cb34ae334f3a0bd278a2",
+  "macos-release-build": "40a70f538d8e47445e17ea34953780d835471b1804abe97f759050cde78728d8",
+  "macos-tier": "e8947f9ef5d008fcfae6f8ab5ca2c2ff619369eec594ef6e665522d1e8b888f0",
+  "platform-contracts": "34871454b9769f8d013e23e8b663f694696352a9b6edba589323d3a065cdda88",
+  "release-build": "4fe465208ab675d51b5fd506f1fe4f945cfcb27210e6e0e6d1493352dd77f3d1",
   "script-tests": "bc3133fb57737612bb959a951d7e8fb11c10d928cb50458c023abc7f19d5f1bd",
-  "sdk-macos": "81ad20f2f81b188749b686b4a1738b58ca925568d246bf3647458dc5e96a8d76",
+  "sdk-macos": "03582d97c1b3eb0c41a226ba5be9e4f1b99ca6605ef4e1d28913e75d85388829",
   "shear": "f9d426d5fb1894787095f0a30863dc5d07efa3cb0616536985585c81abe3c289",
-  "systemd-supervision": "50755503f68f536301e3f500d49eb4b0f8509105f57665837bca20626f957579",
-  "test": "1917810e0cc8c594817d30a65c3005b1699897225901a539aad7d467e825c410",
-  "ts-drift": "6fc715f6b14333912f2fdf71dc4f854fd5250b30b6f8b6497cd775aa6430af0c",
+  "systemd-supervision": "3d515f0fe503394a5742762b814cb282b5a126de9c7a43afb71d47e842c44a47",
+  "test": "c9174ec46a2a5bc340d15a0d249b3501cb6fda6a856a6d0b457d227f3593c1dd",
+  "ts-drift": "857b8177c06bf6269ceb1a95c2c167491c15e3c8128010aa9d3f4d063e5f6020",
   "udeps": "016994212a2c3306cb518b5a4f155de98fe0b7c58ef5c2f806eee674faffebdd",
   "upgrade-test": "5085c4d9086eb08446a2834e80a94fb0538d52e03fab110d3206f9ff17145053",
 }
 
-PINNED_CALLEE = {".github/workflows/upgrade.yml": "6c37d571a3fab093e32962c56dc4c570fefb0a7a11530972902248b3483662fe"}
+PINNED_CALLEE = {".github/workflows/upgrade.yml": "dbbaf2dedcc972d3483fc83d4b07489f4e3cd53175f12d6dcf656845d04ad853"}
 
 # sha256 of the workflow text before `jobs:` (the header comment, `on:`,
 # `run-name`, `concurrency`, `permissions`, the workflow `env:`), taken from
 # ci.yml at pin time.
-PINNED_PREAMBLE = "e4798aa725c5f4efd9aa442f72d51049622b3b7f6c35fb894b294d8053ecd089"
+PINNED_PREAMBLE = "159e0b475c968a6bb2189c55d72a6f0c78980a3e3cb700ab8da07310bfd3c350"
 
 
 def pinned_preamble():

@@ -402,6 +402,28 @@ annotation but does not set the marker, because the provisioner runs with
 GITHUB_ENV cleared. An exhausted helper retry marks the job with
 `CI_INFRA_FAILURE`.
 
+**Compile cache.** `Swatinem/rust-cache` is the only compile-cache layer, and
+its `shared-key` buckets are capped at eight by the reviewed scheme in
+`ci.yml` (#2756): `linux-tests` (debug test builds on ubuntu-26.04:
+nextest archive, doctests, clippy, the systemd acceptance tests, the selection
+audit), `linux-bins` (debug default-feature binaries, xtask and the runtime
+packages on the ubuntu-24.04 glibc floor), `linux-release` (the workspace
+release build), `linux-darwin` (the `aarch64-apple-darwin` clippy cross-build),
+`linux-arm64` (the aarch64-linux contract tests), `macos-dev` (the macOS test
+archive, dev binaries and the SDK e2e), `macos-release` (the signed macOS
+release build and its packaging) and `nightly-udeps` (the nightly
+`cargo-udeps` build). A bucket never mixes a debug lane with a release lane, a
+stable lane with the nightly toolchain, or two architectures or target
+triples: the oldest writer wins, and rust-cache appends the runner OS and architecture to
+the key, so an arm64 job cannot read an x86_64 tree. Each bucket has exactly
+one designated saver, the job that builds the widest tree, and every other
+member sets `save-if: false`, so two jobs never race on one key. A new job
+joins an existing bucket instead: `test_the_ci_compile_cache_stays_within_its
+eight_buckets` in `scripts/tests/test_ci_tiers.py` fails on a ninth key, a
+renamed bucket or a second saver, and
+`test_a_cache_is_never_restored_on_an_older_image_than_the_one_that_saved_it`
+holds the image ordering.
+
 **Pinned download cache.** Pinned third-party bytes come from
 `.github/actions/pinned-cache` (#2202) first, with the network as the
 retried fallback: mold, zig and uv through their setup actions, nextest and

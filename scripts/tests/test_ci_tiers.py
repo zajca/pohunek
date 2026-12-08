@@ -5873,8 +5873,40 @@ class RunnerImageTests(unittest.TestCase):
         entries += [("ubuntu-24.04", (workflows / name).read_text())
                     for name in self.FLOOR_WORKFLOWS]
         uses = self.cache_uses(entries)
-        self.assertTrue({"bins", "systemd", "test-debug"} <= {key for key, _, _ in uses}, uses)
+        self.assertTrue({"linux-bins", "linux-tests"} <= {key for key, _, _ in uses}, uses)
         self.assertEqual(self.cache_direction_violations(entries), [])
+
+    # The eight buckets of issue #2756, the one job that saves each, and how
+    # many jobs restore it.
+    CACHE_BUCKETS = {
+        "linux-tests": ("build-tests", 5),
+        "linux-bins": ("build-bins", 11),
+        "linux-release": ("release-build", 1),
+        "linux-darwin": ("darwin-check", 1),
+        "linux-arm64": ("worker-contracts-arm", 1),
+        "macos-dev": ("macos-tier", 4),
+        "macos-release": ("macos-release-build", 2),
+        "nightly-udeps": ("udeps", 1),
+    }
+
+    def test_the_ci_compile_cache_stays_within_its_eight_buckets(self):
+        """Issue #2756: one bucket per lane family, at most eight in total, and
+        exactly one saver in each so no two jobs race on the same key."""
+        buckets = collections.defaultdict(list)
+        for name, job in workflow_jobs().items():
+            runner = re.search(r"(?m)^    runs-on: (\S+)", job)
+            if runner is None or "Swatinem/rust-cache" not in job:
+                continue
+            for key, _image, saves in self.cache_uses([(runner.group(1), job)]):
+                buckets[key].append((name, saves))
+        self.assertEqual(sorted(buckets), sorted(self.CACHE_BUCKETS))
+        self.assertLessEqual(len(buckets), 8, sorted(buckets))
+        for key, members in buckets.items():
+            saver, size = self.CACHE_BUCKETS[key]
+            savers = sorted(name for name, saves in members if saves)
+            with self.subTest(bucket=key):
+                self.assertEqual(savers, [saver], members)
+                self.assertEqual(len(members), size, members)
 
     def test_the_cache_direction_check_sees_a_saver_without_save_if(self):
         def step(key, save_if=""):
