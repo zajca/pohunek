@@ -1201,9 +1201,11 @@ scripts/ci-timings compare --baseline 2026-09-14..2026-09-16 \
 scripts/ci-timings compare --input target/ci-timings/ci-runs.json \
     --baseline 2026-09-14..2026-09-16 --current 2026-09-20..2026-09-21 \
     --event pull_request --conclusion success      # same tables, no network
-scripts/ci-timings junit --label "tests (core, fast)" --run RUN_ID junit-core.xml
-                                  # or: --job-seconds N to supply the job wall
-                                  # by hand; --job NAME picks the paired CI job
+scripts/ci-timings junit --label "tests (fast)" --run RUN_ID core.xml daemon.xml cli.xml
+                                  # the merged fast job runs every shard in one
+                                  # step: pass the artifact's report per shard
+                                  # (or: --job-seconds N to supply the job wall
+                                  # by hand; --job NAME picks the paired CI job)
 scripts/ci-timings cache --run RUN_ID             # rust-cache restores per job, plus sccache
                                   # JSON where a job runs sccache (release.yml)
 scripts/ci-timings tiers --window 2026-10-15T06:39Z..2026-10-16T13:42Z \

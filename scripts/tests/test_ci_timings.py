@@ -12,7 +12,13 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci-timings"
-ROOT = Path(__file__).resolve().parents[2]  # TODO: unused, consider removing
+ROOT = Path(__file__).resolve().parents[2]
+# The script itself, imported for the constants under test (stdlib only, and
+# nothing runs at import time).
+TIMINGS_LOADER = importlib.machinery.SourceFileLoader("ci_timings", str(SCRIPT))
+TIMINGS_SPEC = importlib.util.spec_from_loader(TIMINGS_LOADER.name, TIMINGS_LOADER)
+ci_timings = importlib.util.module_from_spec(TIMINGS_SPEC)
+TIMINGS_LOADER.exec_module(ci_timings)
 
 # The run-row fixture of the release workflow script scenarios, loaded by path
 # so the module also imports when run as `scripts.tests.test_ci_timings`.
@@ -983,7 +989,7 @@ class JunitCommandTests(unittest.TestCase):
         self.assertEqual((summary["p50"], summary["p95"]), (6.0, 11.0))
 
     def test_markdown_separates_test_step_from_compile_time(self):
-        jobs = [self.job("tests (unit, fast)", "Run fast shard", "10:04:18", "10:05:00")]
+        jobs = [self.job("tests (unit, fast)", ci_timings.FAST_STEP_PATTERN, "10:04:18", "10:05:00")]
         result = self.run_command("--run", "7", "--label", "tests (unit, fast)", jobs=jobs)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("tests (unit, fast): 3 test(s)", result.stdout)
@@ -1016,7 +1022,7 @@ class JunitCommandTests(unittest.TestCase):
     def test_job_selection_prefers_label_and_allows_explicit_override(self):
         jobs = [
             self.job("doctests + release build", "Documentation tests", "10:02:00"),
-            self.job("tests (unit, fast)", "Run fast shard", "10:04:18"),
+            self.job("tests (unit, fast)", ci_timings.FAST_STEP_PATTERN, "10:04:18"),
         ]
         matched = self.run_command("--run", "7", "--label", "tests (unit, fast)", "--json", jobs=jobs)
         self.assertEqual(matched.returncode, 0, matched.stderr)
@@ -1037,7 +1043,7 @@ class JunitCommandTests(unittest.TestCase):
     def test_ambiguous_job_selection_requires_an_explicit_job(self):
         jobs = [
             self.job("doctests + release build", "Documentation tests", "10:02:00"),
-            self.job("tests (unit, fast)", "Run fast shard", "10:04:18"),
+            self.job("tests (unit, fast)", ci_timings.FAST_STEP_PATTERN, "10:04:18"),
         ]
         result = self.run_command("--run", "7", jobs=jobs)
         self.assertNotEqual(result.returncode, 0)
@@ -1045,7 +1051,7 @@ class JunitCommandTests(unittest.TestCase):
 
     def test_single_test_job_is_selected_without_a_matching_label(self):
         jobs = [
-            self.job("tests (unit, fast)", "Run fast shard", "10:04:18"),
+            self.job("tests (unit, fast)", ci_timings.FAST_STEP_PATTERN, "10:04:18"),
             self.job("fmt + clippy", "Clippy", "10:03:00"),
         ]
         result = self.run_command("--run", "7", "--json", jobs=jobs)
@@ -1064,7 +1070,7 @@ class JunitCommandTests(unittest.TestCase):
                     "completedAt": "2026-09-20T10:00:10Z",
                 },
                 {
-                    "name": "Run fast shard",
+                    "name": ci_timings.FAST_STEP_PATTERN,
                     "startedAt": "2026-09-20T10:01:00Z",
                     "completedAt": "2026-09-20T10:05:18Z",
                 },
@@ -1828,6 +1834,36 @@ class LogCacheCommandTests(unittest.TestCase):
             ["run", "view", "55", "--json", "attempt,conclusion"],
         ])
         self.assertFalse((self.root / "target/ci-timings").exists())
+
+
+class PinnedStepPatternTests(unittest.TestCase):
+    """`junit --run` finds a job's test step by a pinned substring."""
+
+    def test_every_pinned_pattern_names_exactly_one_real_ci_step(self):
+        # A rename in ci.yml must fail here instead of quietly making the
+        # measurement report "no test step": merging the fast shards into
+        # `Run the selected fast shards` (#2755) did exactly that, and
+        # `junit --run` then found no step for `tests (fast)`.
+        workflow = ROOT.joinpath(".github", "workflows", "ci.yml").read_text()
+        names = [
+            line.split("name: ", 1)[1]
+            for line in workflow.splitlines()
+            if line.lstrip().startswith("- name: ")
+        ]
+        for pattern in ci_timings.JUNIT_STEP_PATTERNS:
+            with self.subTest(pattern=pattern):
+                matched = [name for name in names if pattern in name]
+                self.assertEqual(
+                    len(matched), 1,
+                    f"{pattern!r} matches {matched} in .github/workflows/ci.yml; "
+                    "the junit measurement pins that step name",
+                )
+
+    def test_the_fast_pattern_matches_the_merged_fast_job_step(self):
+        workflow = ROOT.joinpath(".github", "workflows", "ci.yml").read_text()
+        fast = re.search(r"(?ms)^  fast-tests:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n)", workflow)
+        self.assertIsNotNone(fast, "no fast-tests job in ci.yml")
+        self.assertIn(f"      - name: {ci_timings.FAST_STEP_PATTERN}\n", fast.group(1))
 
 
 class RunnerMinuteTests(CliHarness):
