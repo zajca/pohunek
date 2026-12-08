@@ -1,4 +1,10 @@
-"""Every flaky network install goes through .github/scripts/ci-retry (#2201). Stdlib only."""
+"""Every flaky network install goes through .github/scripts/ci-retry (#2201).
+
+The download actions retry their own curl transfers; their schedule has to
+outlast a short outage of the release CDN and still fail within minutes, which
+the backoff test below computes from the retry count the action declares.
+Stdlib only.
+"""
 
 import re
 import unittest
@@ -21,6 +27,18 @@ CALL_PATTERNS = (
 )
 RETRY = "ci-retry"
 HELPER = ".github/scripts/ci-retry"
+
+# The actions that download a pinned tool themselves, and the total backoff
+# their retries must span: long enough for a short outage of the release CDN,
+# short enough that a dead download fails within minutes.
+DOWNLOAD_ACTIONS = ("setup-mold", "setup-sccache", "setup-zig")
+BACKOFF_RANGE_SECONDS = (60, 180)
+
+
+def env_value(action: str, name: str) -> str | None:
+    """The quoted env default `name` of an action.yml, or None when unset."""
+    match = re.search(rf'^ {{8}}{re.escape(name)}: "([^"]*)"$', action, re.M)
+    return None if match is None else match.group(1)
 
 # Directories the runners check out into instead of the workspace root.
 RELOCATED_MARKERS = ("relocated/",)
@@ -363,6 +381,26 @@ class NetworkRetryTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 self.assertIn(flag, mold)
                 self.assertIn(flag, zig)
+
+    def test_every_download_backs_off_over_one_to_three_minutes(self):
+        # Without `--retry-delay` curl waits 1 s before the first retry and
+        # doubles the wait for each next one, so the retry count sets how long
+        # a server outage the download outlasts.
+        for name in DOWNLOAD_ACTIONS:
+            with self.subTest(action=name):
+                action = (ROOT / ".github" / "actions" / name / "action.yml").read_text()
+                # A fixed delay turns curl's exponential backoff off.
+                self.assertNotIn("--retry-delay", action.replace("Without --retry-delay", ""))
+                self.assertIn('--retry "$DOWNLOAD_RETRIES" --retry-all-errors', action)
+                retries = int(env_value(action, "DOWNLOAD_RETRIES"))
+                backoff = sum(2**attempt for attempt in range(retries))
+                self.assertGreaterEqual(backoff, BACKOFF_RANGE_SECONDS[0])
+                self.assertLessEqual(backoff, BACKOFF_RANGE_SECONDS[1])
+                # The overall retry budget, where one is set, leaves room for
+                # the whole backoff.
+                budget = env_value(action, "DOWNLOAD_RETRY_MAX_TIME_SECONDS")
+                if budget is not None:
+                    self.assertGreater(int(budget), backoff)
 
 
 if __name__ == "__main__":
