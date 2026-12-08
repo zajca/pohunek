@@ -1309,7 +1309,19 @@ Every asset (Linux, macOS, SDK, package archives, the signed catalog, the
 attestation documents, the rebuilt daemon archives, and the `.sha256` files)
 has a build-provenance attestation from `release-evidence.yml`; the two jobs
 that hold `id-token: write` and `attestations: write` (`attest`,
-`attest-bundle`) download and attest only. Only the signing step of `assemble`
+`attest-bundle`) download and attest only. A job-level `if:` in that workflow is
+not a local decision, so it is not written as one: GitHub applies a skipped job
+to every job in the dependency chain from it onwards ("a failure or skip applies
+to all jobs in the dependency chain from the point of failure or skip onwards",
+workflow syntax, `jobs.<job_id>.needs`), and a job whose `if:` carries no status
+function is then skipped without its condition being consulted. `attest-kit` is
+always skipped in a release, so every job that waits for it — `prove`,
+`assemble`, `attest-bundle` — carries `!cancelled()` and an explicit
+`needs.<job>.result == 'success'`. v0.46.0 could not publish because
+`attest-bundle` did not (its `if:` was the plain mode test), and
+`scripts/tests/test_release_workflow.py` now holds the verdict's three mode
+lists to the job graph and refuses a job that must succeed while it inherits a
+skipped ancestor. Only the signing step of `assemble`
 reads the secret `CATALOG_SIGNING_KEY_CI` of the environment `release`
 (deployment policy: tags `v*`), passed by name from the caller to the reusable
 workflow; it writes the seed to a 0700 tmpfs directory
