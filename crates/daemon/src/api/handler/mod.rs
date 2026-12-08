@@ -668,6 +668,15 @@ async fn handle_negotiated(
 /// as the parent whatever it sends: markers naming another session are
 /// refused with `origin_mismatch`, and the profile the new session runs must
 /// be one the caller's profile lists in `spawn_profiles`.
+///
+/// The daemon half of those markers names the instance that *started* the
+/// caller, not the instance answering the request: a session that survives a
+/// daemon restart keeps the launch id in its environment and in its root
+/// process markers, while `daemon_instance_id` names the new process, so
+/// comparing against the answering instance refused every child of every
+/// surviving session (#1618). `is_origin_session` reads the instance the
+/// session records, and keeps refusing a claim that names an instance the
+/// caller's tree never held.
 async fn attested_spawn_origin(
     request: &Request,
     state: &DaemonState,
@@ -703,13 +712,21 @@ async fn attested_spawn_origin(
         CallerClass::Session(caller) => caller,
     };
     let daemon_id = state.sessions.daemon_instance_id();
-    let names_other = request
+    let names_other_session = request
         .origin_session_id()
-        .is_some_and(|claimed| claimed != caller)
-        || request
-            .origin_daemon_id()
-            .is_some_and(|claimed| claimed != daemon_id);
-    if names_other {
+        .is_some_and(|claimed| claimed != caller);
+    // A claim names a daemon instance only if it names the one that started
+    // this session; the answering instance is not the reference (see above).
+    let names_other_daemon = match request.origin_daemon_id() {
+        Some(claimed) => {
+            !state
+                .sessions
+                .is_origin_session(Some(caller), Some(claimed), &caller.0)
+                .await
+        }
+        None => false,
+    };
+    if names_other_session || names_other_daemon {
         return Err(refuse_spawn(request, state, &class, "origin_mismatch"));
     }
     let Some(rights) = state.sessions.session_profile_rights(caller).await else {
