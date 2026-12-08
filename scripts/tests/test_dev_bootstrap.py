@@ -1446,10 +1446,10 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
             )
             # The note names each suite the way `real systemd supervision`
             # selects it.
-            for suite in ("-p pohunek-platform --test systemd --",
-                          "-p pohunek-daemon --test systemd_durable_worker --",
+            for suite in ("-p pohunek-platform --test all -- systemd::",
+                          "-p pohunek-daemon --test all -- systemd_durable_worker::",
                           "-p pohunek-cli --test all -- service_systemd::",
-                          "-p pohunek-daemon --test supervised_lifecycle --",
+                          "-p pohunek-daemon --test all -- supervised_lifecycle::",
                           "-p pohunek-cli --test all -- service_upgrade::"):
                 self.assertIn(f"`{suite}`", focused[1]["note"])
             # The other OS's suites are reported once, as the ci-only row.

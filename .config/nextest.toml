@@ -36,9 +36,9 @@ hermes-pty = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = '''
-(package(=pohunek-daemon) and binary(=forced_close_stop))
-or (package(=pohunek-daemon) and binary(=spawned_daemon_isolation))
-or (package(=pohunek-daemon) and binary(=host_lock_readiness))
+(package(=pohunek-daemon) and test(/^forced_close_stop::/))
+or (package(=pohunek-daemon) and test(/^spawned_daemon_isolation::/))
+or (package(=pohunek-daemon) and test(/^host_lock_readiness::/))
 or (package(=pohunek-daemon) and test(/^procwatch::lock_gated_host::tests::/))
 or (package(=pohunek-platform) and test(/^process::sweep::tests::host::a_sweep_waits_for_the_holders_/))
 or (package(=pohunek-session-worker) and test(=server::tests::escaped_pty_holder_ends_with_the_exit_and_the_exact_final_output_offset))
@@ -95,7 +95,7 @@ not (
   or (package(=pohunek-session-worker) and (kind(test) or test(/^(pty|server)::/)))
   or (package(=pohunek-cli) and
     (test(/^hermes_integration::/) or (binary(=all) and test(/^hermes_/)) or (binary(=all) and test(/^session_process_api::/)) or (binary(=all) and test(/^plugin_catalog_install::/)) or (binary(=all) and test(/^doctor_worker_compat::/)) or (binary(=all) and test(/^session_background::/)) or (binary(=all) and test(/^session_background_work::/)) or (binary(=all) and test(/^overlay_tailscale_daemon::/))))
-  or (package(=pohunek-client) and binary(=netbird_cancellation))
+  or (package(=pohunek-client) and test(/^netbird_cancellation::/))
   or (package(=pohunek-platform) and
     test(/^(shell_env::test_support::tests::|filesystem::tests::a_dropped_lock_is_free_while_|test_spawn::)/))
   or (package(=pohunek-test-support) and
@@ -178,14 +178,14 @@ retries = { backoff = "fixed", count = 2, delay = "1s" }
 # 6 s, stale-job initialize 3 s) expect the host to answer within their
 # bound, so no other test may share the CPU while one runs.
 [[profile.macos.overrides]]
-filter = 'package(=pohunek-daemon) and binary(=supervised_lifecycle)'
+filter = 'package(=pohunek-daemon) and test(/^supervised_lifecycle::/)'
 threads-required = "num-test-threads"
 
 # The session worker's resource test prints its measurements on success.
 # They are shown in the log without --nocapture and kept in the JUnit report,
 # which stores no success output unless asked to.
 [[profile.macos.overrides]]
-filter = 'package(=pohunek-session-worker) and binary(=resources)'
+filter = 'package(=pohunek-session-worker) and test(/^resources::/)'
 success-output = "immediate"
 junit.store-success-output = true
 
@@ -200,8 +200,8 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 # domain.
 [[profile.macos.overrides]]
 filter = '''
-(package(=pohunek-platform) and binary(=launchd))
-or (package(=pohunek-daemon) and binary(=supervised_lifecycle))
+(package(=pohunek-platform) and test(/^launchd::/))
+or (package(=pohunek-daemon) and test(/^supervised_lifecycle::/))
 or (package(=pohunek-cli) and (
   (binary(=all) and test(/^service_launchd::/)) or (binary(=all) and test(/^service_upgrade::/)) or (binary(=all) and test(/^setup_host_native::/))))
 '''

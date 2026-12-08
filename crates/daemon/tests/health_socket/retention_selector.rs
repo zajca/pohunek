@@ -7,8 +7,8 @@
 
 // Rust guideline compliant 2026-11-13
 
+use super::session_tree::{create_tree, tree_cwd, TREE_IDLE_SHELL};
 use super::*;
-use crate::session_tree::{create_tree, tree_cwd, TREE_IDLE_SHELL};
 
 fn selector_sweep(
     spawned_by: Option<SessionId>,

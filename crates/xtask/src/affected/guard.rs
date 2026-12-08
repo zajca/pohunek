@@ -27,8 +27,10 @@
 //! selects the test that makes the read: the guard places each source file
 //! in the module trees of the package's targets (`#[path]` included, see
 //! [`crate::test_code`]) and locates each read in its crate, module and test
-//! function. A read in a helper outside a test function is covered only by a
-//! filter that selects its whole crate or binary. A use that resolves to the repository root itself (a whole-repository
+//! function. A read in a helper outside a test function is covered by a filter
+//! that selects its whole crate or binary, or by one whose name prefix is
+//! exactly the module that declares the helper (that filter runs every test of
+//! that module); a helper another module reaches is a known gap. A use that resolves to the repository root itself (a whole-repository
 //! scan, or the root passed on) is not a path the guard can judge: the test
 //! that makes it must be listed in [`TEST_SCANS`], or its file in [`SCANS`],
 //! whose declared scopes are checked in its place.
@@ -192,13 +194,13 @@ pub(crate) const BINARY_VARIABLES: [(&str, &str); 3] = [
 pub(crate) const TEST_SCANS: &[(&str, &str, &[&str], &str)] = &[
     (
         "crates/xtask/tests/affected_ci.rs",
-        "every_repository_read_of_the_test_code_selects_its_reader",
+        "affected_ci::every_repository_read_of_the_test_code_selects_its_reader",
         &["crates", "rust-toolchain.toml"],
         "the whole-repository guard run, which scans every crate's sources and manifests under the pinned toolchain",
     ),
     (
         "crates/xtask/tests/affected_ci.rs",
-        "every_script_the_ci_test_jobs_run_selects_everything",
+        "affected_ci::every_script_the_ci_test_jobs_run_selects_everything",
         &["scripts", ".github/scripts", ".github/workflows/ci.yml"],
         "the scripts the CI test jobs run, named by the workflow and checked to exist",
     ),
@@ -1874,11 +1876,13 @@ fn locate(file: &SourceFile, offset: usize) -> Location {
 ///
 /// The conjuncts understood are `binary(=name)`, `kind(lib|bin|test)`,
 /// `test(=name)` and `test(/^prefix/)` with an optional `(a|b)` group in the
-/// prefix. A test-name conjunct holds only for a use inside a test function;
-/// a use in a helper is selected only by an alternative that selects its
-/// whole crate or binary, since the guard does not know the helper's callers.
-/// Any other form proves nothing, and a file no target root reaches is never
-/// covered.
+/// prefix. `test(=name)` holds only for a use inside a test function. A use in
+/// a helper outside a test function is covered by an alternative that selects
+/// its whole crate or binary, or by a `test(/^prefix/)` alternative whose
+/// prefix is exactly the helper's own module, because that filter runs every
+/// test of the module that declares the helper. A helper another module
+/// reaches is a known gap, as before. Any other form proves nothing, and a file
+/// no target root reaches is never covered.
 fn filter_covers(filter: &str, location: &Location) -> bool {
     !location.sites.is_empty()
         && location.sites.iter().all(|site| {
@@ -1905,23 +1909,36 @@ fn atom_covers(atom: &str, site: &Site) -> bool {
     {
         return matches!(&site.root, CrateRoot::Test(binary) | CrateRoot::Bin(binary) if binary == name);
     }
-    let Some(test) = site.test.as_deref() else {
-        return false;
-    };
     if let Some(name) = atom
         .strip_prefix("test(=")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        return test == name;
+        return site.test.as_deref() == Some(name);
     }
-    atom.strip_prefix("test(/^")
+    let Some(prefixes) = atom
+        .strip_prefix("test(/^")
         .and_then(|rest| rest.strip_suffix("/)"))
         .and_then(regex_prefixes)
-        .is_some_and(|prefixes| {
-            prefixes
-                .iter()
-                .any(|prefix| test.starts_with(prefix.as_str()))
-        })
+    else {
+        return false;
+    };
+    // A test is named by its module path plus the function, so any prefix of
+    // that name covers it. A helper outside a test function is named by its
+    // module alone and only the prefix that names that module exactly covers
+    // it: an ancestor or sibling prefix would select tests that do not reach
+    // the helper.
+    let helper = site.test.is_none();
+    let name = site
+        .test
+        .clone()
+        .unwrap_or_else(|| format!("{}::", site.scope));
+    prefixes.iter().any(|prefix| {
+        if helper {
+            name == *prefix
+        } else {
+            name.starts_with(prefix.as_str())
+        }
+    })
 }
 
 /// The literal prefixes a `^`-anchored regex body stands for: plain text with

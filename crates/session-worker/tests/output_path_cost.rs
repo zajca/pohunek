@@ -1,8 +1,9 @@
 //! Measures allocator calls and time of the worker output frame path per read.
 //!
 //! The counting global allocator counts every thread of the process, so this
-//! binary holds exactly one test. Run it with:
-//! `cargo nextest run --release -p pohunek-session-worker --test output_path_cost --run-ignored only --no-capture`
+//! module holds exactly one test. Run it with:
+//! `cargo nextest run --release -p pohunek-session-worker --test all -E
+//! 'test(/^output_path_cost::/)' --run-ignored only --no-capture`
 
 // Rust guideline compliant 2026-11-13
 

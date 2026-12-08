@@ -801,17 +801,27 @@ carries `// lifecycle-result-allowed: #<issue> <reason>` on or directly above it
 line; new background work of the registry goes through its tracker
 (`spawn_background`, `spawn_cooperative` or `spawn_transaction`).
 
-Test binary layout: the integration tests of `pohunek-cli` are modules of one
-test binary, `all` (`crates/cli/tests/all.rs`, `autotests = false`), so the
-dependency graph links once for the crate (#1228). A new test file there gets a
-`#[path] mod` line in `all.rs`; its tests are named `<file>::<test>` and a run
-selects them with `--test all -E 'test(/^<file>::/)'` (nextest) or `--test all
--- <file>::` (cargo test). `release_consumer.rs` and `release_upgrade.rs` stay
-test targets of their own, because other workflows build and run those binaries
-directly. A test that re-runs its own binary builds the libtest filter with
+Test binary layout: the integration tests of every crate are modules of one
+test binary, `all` (`crates/<crate>/tests/all.rs`, with `autotests = false` and
+one `[[test]]` block), so the dependency graph links once for the crate
+(#1228, #2757). A new test file gets a `#[path] mod` line in `all.rs`; its
+tests are named `<file>::<test>` and a run selects them with `--test all -E
+'test(/^<file>::/)'` (nextest) or `--test all -- <file>::` (cargo test). A
+file included with `#[path = "<file>.rs"]` keeps its own directory for `mod`
+lookups, so a plain `mod support;` in it still finds `tests/support/mod.rs`. A fixture that re-runs the test binary for its
+holding image declares `pohunek_test_support::hold_image!()` once, at the
+aggregator's crate root, because `hold::ARGUMENTS` selects the crate-root name
+`hold_image::hold`. `crates/cli/tests/release_consumer.rs`,
+`release_upgrade.rs` and `session_owner_death.rs` stay test targets of their
+own, because other workflows build and run those binaries directly and the
+owner-death child must stay small. A test that re-runs its own binary builds
+the libtest filter with
 `pohunek_test_support::exact_test_filter(module_path!(), "<test>")`, which is
-right in both layouts; `crates/xtask/tests/exact_filter_guard.rs` refuses a
-literal `--exact` in integration test code.
+right in both layouts, and a fixture image that recognises itself in its own
+argv compares against that same helper's name, never the bare leaf (the
+consolidated layout passes `<file>::<test>`).
+`crates/xtask/tests/exact_filter_guard.rs` refuses a literal `--exact` in
+integration test code.
 
 Flaky tests: `.config/nextest.toml` sets `flaky-result = "fail"` in
 `profile.default`, so every profile inherits it. Only `heavy`

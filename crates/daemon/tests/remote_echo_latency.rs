@@ -19,7 +19,8 @@
 //!
 //! ```text
 //! cargo build -p pohunek-session-worker --bin pohunek-sessiond
-//! cargo nextest run --release -p pohunek-daemon --test remote_echo_latency --run-ignored only --no-capture
+//! cargo nextest run --release -p pohunek-daemon --test all -E \
+//!     'test(/^remote_echo_latency::/)' --run-ignored only --no-capture
 //! ```
 //!
 //! Each timed keystroke is a per-sample marker token (see [`token`]): `Q<run

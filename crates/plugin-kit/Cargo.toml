@@ -1,5 +1,9 @@
 [package]
 name = "pohunek-plugin-kit"
+# The integration tests are modules of one target, `tests/all.rs`, so the crate
+# links its dependency graph once instead of once per file and no file under
+# tests/ becomes a test binary of its own by accident.
+autotests = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -56,3 +60,7 @@ sha2 = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

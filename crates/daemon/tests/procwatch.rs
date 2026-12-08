@@ -2,8 +2,6 @@
 
 #![cfg(target_os = "linux")]
 
-pohunek_test_support::hold_image!();
-
 #[path = "support/official_runtimes.rs"]
 mod official_runtimes;
 

@@ -955,6 +955,13 @@ fn module_tree<'a>(
         }
     }
     for list in placements.values_mut() {
+        // A file under `tests/` that another test root includes as a module is a
+        // module of that root, not a test target of its own: a crate whose
+        // tests are modules of one `all` target declares `autotests = false`
+        // and exactly that target, so Cargo builds no binary from the file.
+        if list.iter().any(|placement| !placement.module.is_empty()) {
+            list.retain(|placement| !placement.module.is_empty());
+        }
         list.sort();
     }
     placements

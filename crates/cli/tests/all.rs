@@ -2,7 +2,9 @@
 //! file. One binary links the dependency graph once instead of once per file.
 //! `release_consumer.rs` and `release_upgrade.rs` stay test targets of their
 //! own: the release evidence workflow and `scripts/upgrade-test` build and run
-//! those binaries on their own.
+//! those binaries on their own. `session_owner_death.rs` stays one too: its
+//! scenarios re-run this binary as a child that is killed, so that child must
+//! stay small.
 
 #![expect(
     clippy::duplicate_mod,
@@ -32,6 +34,8 @@ mod attach_program_status;
 mod attach_program_status_fixture;
 #[path = "attach_reconnect_loop.rs"]
 mod attach_reconnect_loop;
+#[path = "attach_resume_report.rs"]
+mod attach_resume_report;
 #[path = "attach_stream_input.rs"]
 mod attach_stream_input;
 #[path = "attach_synchronized_repaint.rs"]

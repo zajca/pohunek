@@ -12,8 +12,6 @@
 
 mod support;
 
-pohunek_test_support::hold_image!();
-
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -4316,8 +4314,8 @@ async fn keep_local_args_follow_each_launch_and_are_not_frozen() {
 const LISTENER_IMAGE: &str = "placement_listener_image";
 
 /// The daemon-shaped fixture image: listens on a unix socket and lives while
-/// its barrier directory exists. Started with the socket path and the barrier
-/// path as its last two arguments, only by the escape scenario.
+/// its barrier directory exists. Started by the escape scenario, whose libtest
+/// filter ends with this test's name, with the socket and barrier paths last.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "fixture process image of the placement escape scenario"]
@@ -4326,7 +4324,7 @@ fn placement_listener_image() {
     let [.., socket, barrier] = args.as_slice() else {
         return;
     };
-    if !args.iter().any(|argument| argument == LISTENER_IMAGE) {
+    if !args.iter().any(|a| a.ends_with(LISTENER_IMAGE)) {
         return;
     }
     let _listener =

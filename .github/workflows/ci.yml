@@ -594,9 +594,9 @@ jobs:
               || { echo "the root test $test_name did not run exactly once" >&2; exit 1; }
           }
           run_as_root pohunek-platform filesystem::tests::apfs_foreign_owned_private_directory_is_rejected
-          run_as_root pohunek-platform::executable_trust_root root_never_trusts_an_admin_group_writable_directory
-          run_as_root pohunek-platform::executable_trust_root root_never_reads_the_anchor_through_an_admin_group_writable_directory
-          run_as_root pohunek-platform::executable_trust_root root_built_fixtures_are_judged_by_an_unprivileged_process
+          run_as_root pohunek-platform::all executable_trust_root::root_never_trusts_an_admin_group_writable_directory
+          run_as_root pohunek-platform::all executable_trust_root::root_never_reads_the_anchor_through_an_admin_group_writable_directory
+          run_as_root pohunek-platform::all executable_trust_root::root_built_fixtures_are_judged_by_an_unprivileged_process
 
       - name: Summarize flaky tests
         if: always()
@@ -2364,7 +2364,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Platform systemd backend
-        run: cargo test --locked -p pohunek-platform --test systemd -- --ignored --test-threads 1
+        run: 'cargo test --locked -p pohunek-platform --test all systemd:: -- --ignored --test-threads 1'
 
       - name: systemd-oomd journal on failure
         if: failure()
@@ -2374,7 +2374,7 @@ jobs:
 
       - name: Daemon durability on transient units
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p pohunek-daemon --test systemd_durable_worker -- --ignored --test-threads 1 --skip privileged_
+        run: 'cargo test --locked -p pohunek-daemon --test all systemd_durable_worker:: -- --ignored --test-threads 1 --skip privileged_'
 
       - name: pohunek service transactions
         if: ${{ !cancelled() }}
@@ -2407,7 +2407,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           POHUNEK_PRIVILEGED_E2E: "1"
-        run: cargo test --locked -p pohunek-daemon --test supervised_lifecycle -- --ignored --test-threads 1
+        run: 'cargo test --locked -p pohunek-daemon --test all supervised_lifecycle:: -- --ignored --test-threads 1'
 
       - name: pohunek service upgrade with live workers
         if: ${{ !cancelled() }}
@@ -2420,7 +2420,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           POHUNEK_PRIVILEGED_E2E: "1"
-        run: cargo test --locked -p pohunek-daemon --test systemd_durable_worker -- --ignored --test-threads 1 privileged_ --nocapture
+        run: 'cargo test --locked -p pohunek-daemon --test all systemd_durable_worker::privileged_ -- --ignored --test-threads 1 --nocapture'
 
   # Issue #525: a session started on the previous release survives
   # `pohunek service upgrade` to this build. The job is the reusable
@@ -5178,8 +5178,8 @@ jobs:
           done
           cargo build -p pohunek-test-support --bin pohunek-test-reaper
           cargo build -p pohunek-session-worker --no-default-features --bin pohunek-sessiond
-          cargo test -p pohunek-session-worker --no-default-features --test output_snapshot
-          cargo test -p pohunek-daemon --no-default-features --test session_screen_links
+          cargo test -p pohunek-session-worker --no-default-features --test all output_snapshot::
+          cargo test -p pohunek-daemon --no-default-features --test all session_screen_links::
 
       - name: Assert no product package has a ghostty crate in its tree
         run: |
