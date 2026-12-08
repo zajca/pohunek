@@ -548,11 +548,15 @@ tag's run is its first run. The category is **jobs a tag run reaches and nothing
 reaches**, which is narrower than "`mode == 'release'`" and has two shapes:
 
 - **Release-only by condition:** `attest` (`release-evidence.yml:377`), `assemble`
-  (`:583`), `attest-bundle` (`:797`), and the Hermes steps of **both** binaries jobs,
-  x86_64 (`release-build.yml:221-227`, `:356-372`) and Arm64 (`:470-476`, `:589-605`).
-- **Release-only by trigger:** `publish`, `tier-evidence`, `stage-macos`, `package-macos`
-  and `verify-macos` carry no `mode` condition at all - `release.yml` triggers on a tag
-  push only (`:37-40`), so a tag is the only way in.
+  (`:583`), `attest-bundle` (`:797`), `smoke-scenarios` (`:833`), and the Hermes steps of
+  **both** binaries jobs, x86_64 (`release-build.yml:221-227`, `:356-372`) and Arm64
+  (`:470-476`, `:589-605`). `smoke-scenarios`' scenarios are rehearsed through `ci.yml:2907`,
+  but that job's wiring is not.
+- **Release-only by trigger:** the inline jobs of `release.yml`, whose only trigger is the tag
+  push (`:37-40`) - `publish`, `tier-evidence`, `stage-macos`, `package-macos`,
+  `verify-macos`, `docs-gate` (`:114`), `sdk-gate` (`:162`) and `libghostty-darwin` (`:303`).
+  `gate`, `upgrade-test`, `build` and `evidence` are callers of reusable workflows that other
+  events also run, so they are not in the category.
 
 **Not in the category: the plugin-index proof.** `plugin-lock` runs on
 `inputs.mode == 'release' || inputs.nightly == 'true'` (`release-evidence.yml:500`), and
@@ -586,25 +590,37 @@ a tag with no release. Recover by re-cutting, never by hand:
    `scripts/release`; nothing waits on the failed run (`notify-tap` and
    `plugin-kit-publish` both require a `success` conclusion), and the repository permits it
    (no ruleset, no protected `main`, immutable releases off).
-2. **Check the candidate still has no pending fragments:**
+2. Fix the cause on the release branch as its own commit, so the release commit still holds
+   only the version bump and the log fold.
+3. **Check the candidate for pending fragments, after that fix commit:**
    `git diff --name-only <release-commit>..HEAD -- docs/knowledge/log.d changelog.d` must be
    empty. The `version_already_bumped` path runs `pohunek_require_folded_candidate`
-   (`scripts/release:488-492`, `:404-405`), which fails on a non-empty `log.d` and on
-   `scripts/changelog notes` (`scripts/changelog:356-359`), and the remedies those errors
-   suggest both refuse because the section already exists (`scripts/changelog:317-318`,
-   `crates/knowledge/src/log.rs:371-384`). The fix commit itself adds a fragment whenever it
-   touches product code, and so does every unrelated PR merged in the window, so this
-   condition is the one that actually bites.
-3. **If a fragment did land, fold it by hand into the existing section.** Copy the
-   fragment's body into `## X.Y.Z` as a `### <label>` entry
-   (`crates/knowledge/src/log.rs:93-95`: `### ` + the fragment's label, a blank line, the
-   body), then `git rm` the fragment. This is the one place a hand-edit of the log is
-   correct: with the entry text present `fold` returns the log unchanged
-   (`log.rs:371-380`), so removing the fragment completes the fold instead of filing it
-   twice, and the candidate passes. Do not delete a fragment whose entry is not in the
-   section - that loses the entry.
-4. Fix the cause on the release branch as its own commit, so the release commit still holds
-   only the version bump and the log fold.
+   (`scripts/release:488-492`, `:403-409`), which fails on a non-empty `log.d` **and** on
+   `scripts/changelog notes`, which refuses while any `changelog.d` fragment remains
+   (`scripts/changelog:356-359`). The fix commit itself adds a fragment whenever it touches
+   product code, and so does every unrelated PR merged in the window, so this is the state
+   that actually bites - and the two fragments arrive together, because a `log.d` fragment
+   triggers the changelog guard (`.github/changelog.json`).
+4. **If fragments did land, fold both by hand, then `git rm` them.** The tool's own errors
+   suggest remedies that refuse once the section exists (`scripts/changelog:317-318`,
+   `crates/knowledge/src/log.rs:371-384`), so this is the one place a hand-edit is correct:
+   - **Knowledge log:** copy the fragment's body into `## X.Y.Z` as a `### <label>` entry
+     (`crates/knowledge/src/log.rs:93-95`: `### ` plus the fragment's label, a blank line,
+     the body; the label is the text inside `## Unreleased (...)` of the fragment,
+     `log.rs:149`). With every fragment's entry present `fold` returns the log unchanged
+     (`log.rs:371-377`), so removing the fragment completes the fold instead of filing it
+     twice.
+   - **Changelog:** add a `- <text> ([#N](...))` bullet under the fragment's kind heading
+     inside `## X.Y.Z - <date>` of `CHANGELOG.md`, where the heading is
+     `added`, `changed`, `deprecated`, `removed`, `fixed` or `security` rendered as
+     `### Added` and so on, and the bullet carries the fragment's text plus its issue link
+     (`scripts/changelog:289-306`, heading at `:362`). The log's entry shape cannot be
+     carried over: the two files have different sections and different entry shapes.
+
+   **Do not delete a fragment whose entry you have not written** - in either file. The
+   knowledge-log fold refuses an absent entry, but `scripts/changelog notes` only checks
+   that no fragment remains, so a deleted `changelog.d` fragment whose bullet was never
+   added is lost silently and nothing catches it.
 5. Rerun `scripts/release X.Y.Z` on that branch. The workspace is already bumped, so the
    script takes the `version_already_bumped` path: it verifies the evidence for the new head
    and creates the tag again.
