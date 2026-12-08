@@ -430,9 +430,17 @@ Two properties decide membership (#2774), and a guard test pins each:
   `HACK_VERSION` and `UDEPS_VERSION`.
 - **The compile mode and feature set.** Cargo hashes both into every unit, so a
   build-mode saver never warms a lint lane: `feature-matrix` saves the check
-  units its own powerset and the `fmt + clippy` and darwin lint lanes restore,
-  and the binaries saver builds the `--features ts` test units that `ts-drift`
-  compiles.
+  units its `cargo hack --feature-powerset` runs *and* one
+  `cargo clippy --workspace --all-targets --all-features` produce, because cargo
+  unifies dependency features differently in the two, and the `fmt + clippy`
+  lane restores the second. The binaries saver builds the `--features ts` test
+  units that `ts-drift` compiles.
+- **The profile argument names a profile of its tool.** `cargo nextest` reads
+  `.config/nextest.toml`; every other cargo command reads the `[profile.*]`
+  tables of `Cargo.toml`. `--profile macos` on a `cargo test` fails the step on
+  every run, and since rust-cache saves in `post-if: success()`, the bucket that
+  step was meant to write stays empty. `CommandProfileTests` in
+  `scripts/tests/test_ci_tiers.py` pins it.
 
 A bucket never mixes a debug lane with a release lane, a stable lane with the
 nightly toolchain, or two architectures or target triples: the oldest writer

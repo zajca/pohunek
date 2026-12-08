@@ -549,14 +549,16 @@ jobs:
         run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
 
       # Designated `macos-dev` saver (#2774): the members of that bucket archive
-      # and run a wider package set under the same profile, so this step builds
-      # their units here. `cargo test --no-run` and `cargo nextest archive`
-      # produce the same build units, so the cache written by this job holds the
+      # and run a wider package set, so this step builds their units here.
+      # `cargo test --no-run` and `cargo nextest archive` produce the same build
+      # units in the same cargo profile (`macos` is a nextest profile of
+      # .config/nextest.toml, not a cargo one, and the archive builds in cargo's
+      # default test profile), so the cache written by this job holds the
       # `macos-tier` archive, the `hermes-compatibility-macos` builds and the
       # `sdk-macos` dev binaries, and none of them recompiles them.
       - name: Build the macOS dev units of the wider bucket
         if: ${{ !cancelled() }}
-        run: cargo test --locked --profile macos --no-run -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask
+        run: cargo test --locked --no-run -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask
 
       # Fails when a lane test is absent from the archive or selected twice.
       - name: Check macOS lane partition
@@ -5064,10 +5066,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Designated `linux-clippy` saver: the powerset covers the
-          # `--all-features --all-targets` lint of `fmt + clippy` and the
-          # cross-target lint of the darwin job, and this is the oldest image of
-          # the bucket, so the ubuntu-26.04 member may restore it (#2774).
+          # Designated `linux-clippy` saver: the powerset and the
+          # `--all-features` lint below cover the `--all-features --all-targets`
+          # lint of `fmt + clippy`, and this is the oldest image of the bucket,
+          # so the ubuntu-26.04 member may restore it (#2774).
           shared-key: linux-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -5081,6 +5083,14 @@ jobs:
       # exercises the everything-on case.
       - name: Check feature powerset
         run: cargo hack --feature-powerset --workspace clippy --all-targets
+
+      # The other member of the bucket lints every crate at once with every
+      # feature enabled, and cargo unifies dependency features differently than
+      # the per-package powerset runs above (serde with `alloc` and `rc`, nix,
+      # num-traits, either), so the powerset alone leaves units of that command
+      # out of the tree (#2774).
+      - name: Lint the workspace with every feature
+        run: cargo clippy --workspace --all-targets --all-features
 
   # Pull requests get the stable source-level `shear` job below. cargo-udeps
   # needs the nightly toolchain and a full workspace build, so it runs only on

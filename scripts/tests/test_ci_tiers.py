@@ -1890,7 +1890,7 @@ class MacosLanePackageSetTests(unittest.TestCase):
         # One more build step warms the `macos-dev` bucket (#2774): it must cover
         # the packages the wider `macos-tier` archive builds and no others.
         warming = [line for line in lane.splitlines()
-                   if "cargo test --locked --profile macos --no-run -p" in line]
+                   if "cargo test --locked --no-run -p" in line]
         self.assertEqual(len(warming), 1, "one step warms the wider bucket")
         self.assertEqual(sorted(self.packages(warming[0])),
                          sorted(set(self.partitions.MACOS_PACKAGES)
@@ -2007,6 +2007,48 @@ MACOS_RUN_SELECTIONS = [
     ("success", {"narrowed": "false"}),
     ("failure", {}),
 ]
+
+
+def defined_profiles(path, sections):
+    """The names of `[<section>.<name>]` tables in a TOML file."""
+    text = Path(path).read_text()
+    return set(re.findall(r"(?m)^\[%s\.([a-z0-9-]+)\]$" % sections, text))
+
+
+class CommandProfileTests(unittest.TestCase):
+    """A `--profile` argument must name a profile of the tool that reads it.
+
+    `cargo nextest` reads the profiles of `.config/nextest.toml`; every other
+    cargo command reads the cargo profiles of `Cargo.toml`. A nextest profile
+    passed to `cargo test` fails the step on macOS on every run, and because
+    rust-cache saves under `post-if: success()`, the bucket that job was meant
+    to write stays empty forever (#2774).
+    """
+
+    def commands(self):
+        """Every `run:` line of the workflows, without comments."""
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            for number, line in enumerate(workflow.read_text().splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#") or "--profile" not in stripped:
+                    continue
+                yield "%s:%d" % (workflow.name, number), stripped
+
+    def test_every_profile_argument_names_a_profile_of_its_tool(self):
+        nextest = defined_profiles(ROOT / ".config" / "nextest.toml", "profile")
+        cargo = defined_profiles(ROOT / "Cargo.toml", "profile")
+        self.assertIn("macos", nextest)
+        self.assertNotIn("macos", cargo)
+        for where, line in self.commands():
+            if "cargo nextest" in line:
+                known = nextest
+            elif re.search(r"\bcargo\b", line):
+                known = cargo
+            else:
+                continue
+            for name in re.findall(r"--profile\s+([A-Za-z0-9_-]+)", line):
+                with self.subTest(where=where):
+                    self.assertIn(name, known, line)
 
 
 class SameOsDuplicateTests(unittest.TestCase):
