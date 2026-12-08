@@ -30,26 +30,26 @@ def pinned_callee():
 
 # Populated by the pin-update procedure; see docs/development.md (Delta dispatch).
 PINNED_BODY_HASHES = {
-  "build-bins": "2e6c4939eeb851c38df6175fea9f59c443307259c270279a7d3a9320ee07c451",
+  "build-bins": "af8d956e296f5e3392cc264b343ecaca6c2e6d5fe6b8b7a47ff1aabee24d0979",
   "build-tests": "307b4a7850bee315f222249efc91193d34eb125b1409bc3e320437e08801d984",
-  "darwin-check": "c8546832d96cc831eac3c235ce71937ddce95871b29d37037896a7e36be619ab",
+  "darwin-check": "75779b86268fc3424b10d56a187c9b2ae1bba777e2cb83627253a7bd617c8576",
   "doctests": "1069409ef496e56ca9e8cfb4a50080cc8bbf9cc2729a9366c0a91f975bc1e222",
   "fast-tests": "5853e210f98a0714566ab91b9f1e10645a2c6ec3557fcb788a1ad250bb6672f0",
-  "feature-matrix": "f89606364fc46dd12c2f6111b12f5c7367f2873dfb81bebe4918fb07db694969",
+  "feature-matrix": "bfa22e22c65c46cd27dd5537c40fd98c94ca63a6895d150aa435f1a547928dd9",
   "hermes-compatibility-macos": "cd08cfb3d2d7ae45ef3ac91c2890ec4da2bf040e5989ca128a9d0af132fcedde",
   "integration": "c4d3737431dccb7c2cbc49542a0a044438c96681fb03f152c452352f636d6c32",
   "macos-package": "93435e63877a6f80fe3813ce86b86d3f68723eadcc52cb34ae334f3a0bd278a2",
   "macos-release-build": "40a70f538d8e47445e17ea34953780d835471b1804abe97f759050cde78728d8",
-  "macos-tier": "e8947f9ef5d008fcfae6f8ab5ca2c2ff619369eec594ef6e665522d1e8b888f0",
-  "platform-contracts": "34871454b9769f8d013e23e8b663f694696352a9b6edba589323d3a065cdda88",
+  "macos-tier": "494b5c990228b3d2e5712d8ca082e3e8770e7826da49d86f0c01eb433206e771",
+  "platform-contracts": "7d1e863b8d89b248285e9fd922786f3242548d1e7be10402bc3c438d7608dc99",
   "release-build": "4fe465208ab675d51b5fd506f1fe4f945cfcb27210e6e0e6d1493352dd77f3d1",
   "script-tests": "bc3133fb57737612bb959a951d7e8fb11c10d928cb50458c023abc7f19d5f1bd",
   "sdk-macos": "03582d97c1b3eb0c41a226ba5be9e4f1b99ca6605ef4e1d28913e75d85388829",
   "shear": "f9d426d5fb1894787095f0a30863dc5d07efa3cb0616536985585c81abe3c289",
   "systemd-supervision": "3d515f0fe503394a5742762b814cb282b5a126de9c7a43afb71d47e842c44a47",
-  "test": "c9174ec46a2a5bc340d15a0d249b3501cb6fda6a856a6d0b457d227f3593c1dd",
+  "test": "f0b408032c1013cb5f83b405900e389d1ad575e73e45bad2331f4edaded16eab",
   "ts-drift": "857b8177c06bf6269ceb1a95c2c167491c15e3c8128010aa9d3f4d063e5f6020",
-  "udeps": "016994212a2c3306cb518b5a4f155de98fe0b7c58ef5c2f806eee674faffebdd",
+  "udeps": "26695af943007931eb663068011ab2ec2bb8e48caee69cf14cd98f52b27683a8",
   "upgrade-test": "5085c4d9086eb08446a2834e80a94fb0538d52e03fab110d3206f9ff17145053",
 }
 
@@ -58,7 +58,7 @@ PINNED_CALLEE = {".github/workflows/upgrade.yml": "dbbaf2dedcc972d3483fc83d4b074
 # sha256 of the workflow text before `jobs:` (the header comment, `on:`,
 # `run-name`, `concurrency`, `permissions`, the workflow `env:`), taken from
 # ci.yml at pin time.
-PINNED_PREAMBLE = "159e0b475c968a6bb2189c55d72a6f0c78980a3e3cb700ab8da07310bfd3c350"
+PINNED_PREAMBLE = "535eb0cce08e644bb338d62a8d60ac78f8955da51d1ef31b331f8f6f83642d3a"
 
 
 def pinned_preamble():

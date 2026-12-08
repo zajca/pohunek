@@ -404,25 +404,51 @@ GITHUB_ENV cleared. An exhausted helper retry marks the job with
 
 **Compile cache.** `Swatinem/rust-cache` is the only compile-cache layer, and
 its `shared-key` buckets are capped at eight by the reviewed scheme in
-`ci.yml` (#2756): `linux-tests` (debug test builds on ubuntu-26.04:
-nextest archive, doctests, clippy, the systemd acceptance tests, the selection
-audit), `linux-bins` (debug default-feature binaries, xtask and the runtime
-packages on the ubuntu-24.04 glibc floor), `linux-release` (the workspace
-release build), `linux-darwin` (the `aarch64-apple-darwin` clippy cross-build),
-`linux-arm64` (the aarch64-linux contract tests), `macos-dev` (the macOS test
-archive, dev binaries and the SDK e2e), `macos-release` (the signed macOS
-release build and its packaging) and `nightly-udeps` (the nightly
-`cargo-udeps` build). A bucket never mixes a debug lane with a release lane, a
-stable lane with the nightly toolchain, or two architectures or target
-triples: the oldest writer wins, and rust-cache appends the runner OS and architecture to
-the key, so an arm64 job cannot read an x86_64 tree. Each bucket has exactly
-one designated saver, the job that builds the widest tree, and every other
-member sets `save-if: false`, so two jobs never race on one key. A new job
-joins an existing bucket instead: `test_the_ci_compile_cache_stays_within_its
-eight_buckets` in `scripts/tests/test_ci_tiers.py` fails on a ninth key, a
-renamed bucket or a second saver, and
+`ci.yml` (#2756): `linux-tests` (debug test builds on ubuntu-26.04: nextest
+archive, doctests, the systemd acceptance tests, the selection audit, plus the
+aarch64-linux contract tests, which save under the same name on
+ubuntu-24.04-arm where the appended architecture keeps their entry apart),
+`linux-clippy` (check-mode units only: `cargo clippy` and the `cargo hack`
+powerset clippy), `linux-bins` (debug
+default-feature binaries, xtask, the runtime packages and the `ts`-feature
+binding test, on the ubuntu-24.04 glibc floor), `linux-release` (the workspace
+release build), `linux-darwin` (the `aarch64-apple-darwin` cross-lint, alone
+because the target triple is not part of the key), `macos-dev`
+(the macOS lint, test archive and doctests, the dev binaries and the SDK e2e),
+`macos-release` (the signed macOS release build and its packaging) and
+`nightly-udeps` (the nightly `cargo-udeps` build).
+
+Two properties decide membership (#2774), and a guard test pins each:
+
+- **The hashed environment.** `rust-cache` hashes every environment variable
+  whose name starts with `CARGO`, `CC`, `CFLAGS`, `CXX`, `CMAKE` or `RUST` into
+  its key, so every member of a bucket must set the same values. The mold
+  `-C link-arg=-fuse-ld=mold` therefore splits a key by itself: the lint bucket
+  runs without it (check mode links nothing) and the `docs` job installs mold to
+  match the binaries bucket. A pin named with a `CARGO_` prefix leaks into every
+  key of the workflow, which is why the cargo-hack and cargo-udeps pins are
+  `HACK_VERSION` and `UDEPS_VERSION`.
+- **The compile mode and feature set.** Cargo hashes both into every unit, so a
+  build-mode saver never warms a lint lane: `feature-matrix` saves the check
+  units its own powerset and the `fmt + clippy` and darwin lint lanes restore,
+  and the binaries saver builds the `--features ts` test units that `ts-drift`
+  compiles.
+
+A bucket never mixes a debug lane with a release lane, a stable lane with the
+nightly toolchain, or two architectures or target triples: the oldest writer
+wins, and rust-cache appends the runner OS and architecture to the key, so an
+arm64 job cannot read an x86_64 tree. Each bucket has exactly one designated
+saver per runner OS and architecture, the job that builds the widest tree, and
+every other member sets `save-if: false`, so two jobs never race on one key. A
+new job joins an existing bucket instead:
+`test_the_ci_compile_cache_stays_within_its
+_eight_buckets` fails on a ninth key, a renamed bucket, a second saver of one
+identity or a bucket whose membership changed,
+`test_every_member_of_a_bucket_hashes_the_same_environment` fails when a member
+computes a different key, `test_every_bucket_saver_builds_the_mode_and_features
+_of_its_members` fails when a saver does not build what a member compiles, and
 `test_a_cache_is_never_restored_on_an_older_image_than_the_one_that_saved_it`
-holds the image ordering.
+holds the image ordering. All four live in `scripts/tests/test_ci_tiers.py`.
 
 **Pinned download cache.** Pinned third-party bytes come from
 `.github/actions/pinned-cache` (#2202) first, with the network as the
@@ -434,7 +460,7 @@ sha256; the runner image for `systemd-oomd`; the lock hash, Node major and
 scripts mode of an npm tree). The save runs only on a miss and only after the
 verified install; the mold, zig and uv entries hold the release archive
 alone, and its sha256 is checked on a hit too. To bump a pin, change its
-`env` value (`NEXTEST_VERSION`, `CARGO_HACK_VERSION`, `CARGO_UDEPS_VERSION`,
+`env` value (`NEXTEST_VERSION`, `HACK_VERSION`, `UDEPS_VERSION`,
 `MOLD_*`, `ZIG_*`) or the action's pin; the next run misses and saves the new
 entry. Keep the total of the `pinned-*` entries under 1 GB: the repository
 cache quota is shared with rust-cache. `scripts/tests/test_pinned_cache.py`

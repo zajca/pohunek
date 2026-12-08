@@ -298,7 +298,7 @@ cargo +nightly-YYYY-MM-DD udeps --workspace --all-targets --all-features  # opti
 The udeps date is the pinned nightly: the `toolchain: nightly-YYYY-MM-DD`
 input of the `cargo-udeps` job in `.github/workflows/ci.yml`.
 
-Install the versions CI pins (`CARGO_HACK_VERSION` and `CARGO_UDEPS_VERSION`
+Install the versions CI pins (`HACK_VERSION` and `UDEPS_VERSION`
 in the `.github/workflows/ci.yml` env; a bump changes both places, and
 `PinnedInstallToolTests` compares them): `cargo install --locked
 cargo-hack@0.6.46` and `cargo install --locked cargo-udeps@0.1.61`.
