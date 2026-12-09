@@ -1,0 +1,13 @@
+{
+  "rows": 24,
+  "cols": 80,
+  "cursor_row": 23,
+  "cursor_col": 0,
+  "cursor_visible": true,
+  "alternate_screen": false,
+  "model": "libghostty",
+  "format_version": 1,
+  "title": "codex",
+  "progress": null,
+  "visible_text": "  directory: ~/project\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n› fix the failing test\n• Working (3s • esc to interrupt)\n• Done. Tests pass."
+}

@@ -163,6 +163,8 @@ mod store_unknown_warning_kind;
 mod supervised_lifecycle;
 #[path = "systemd_durable_worker.rs"]
 mod systemd_durable_worker;
+#[path = "trace_replay.rs"]
+mod trace_replay;
 #[path = "upgrade_preflight.rs"]
 mod upgrade_preflight;
 #[path = "version.rs"]

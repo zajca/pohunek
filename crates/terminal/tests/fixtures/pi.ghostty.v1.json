@@ -1,0 +1,13 @@
+{
+  "rows": 24,
+  "cols": 80,
+  "cursor_row": 10,
+  "cursor_col": 0,
+  "cursor_visible": true,
+  "alternate_screen": false,
+  "model": "libghostty",
+  "format_version": 1,
+  "title": "pi - idle",
+  "progress": null,
+  "visible_text": "pi (synthetic)\n\n────────────────────────────────────────\n> hello\n────────────────────────────────────────\n\n\n\n\nDone: hello from pi"
+}
