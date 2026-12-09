@@ -19,9 +19,9 @@ use pohunek_platform::filesystem::{
     AdvisoryLock, EntryIdentity, EntryKind, FsError, MoveOutcome, StageOutcome, TrustedDir,
 };
 use pohunek_platform::process::{
-    survey_runtime, sweep_runtime, ControlGroupPath, Error as PlatformProcessError, HostInspector,
-    ProcessCoalitions, ProcessIdentity as OsProcessIdentity, ProcessInspector, SkipReason, Skipped,
-    SpawnId, StartIdentity, SweepReport, SweepRequest, MAX_SWEEP_GRACE,
+    survey_runtime_shared, sweep_runtime_shared, ControlGroupPath, Error as PlatformProcessError,
+    HostInspector, ProcessCoalitions, ProcessIdentity as OsProcessIdentity, ProcessInspector,
+    SkipReason, Skipped, SpawnId, StartIdentity, SweepReport, SweepRequest, MAX_SWEEP_GRACE,
 };
 use pohunek_terminal::strip_probe_replies;
 use pohunek_worker_protocol as protocol;
@@ -55,6 +55,11 @@ use tokio_util::task::TaskTracker;
 use tracing::{event, Level};
 
 mod forwarded_identity;
+mod launch_claim;
+
+use launch_claim::verify_launch_claim;
+#[cfg(test)]
+use launch_claim::verify_launch_claim_with;
 
 use crate::background::{self, Candidate, Dropped};
 use crate::identity::{PeerContext, RejectReason};
@@ -64,7 +69,7 @@ use crate::journal::{
     RuntimePhase as JournalPhase, SubagentPhase as JournalSubagentPhase, SubagentRecord,
     WorkerManager, WorkerOrigin,
 };
-use crate::launch::{self, LaunchClaimStatus};
+use crate::launch::{self, LaunchClaimStatus, Verification};
 use crate::notification;
 use crate::output::{OutputCompletion, RingSearch};
 use crate::query::AttachStreamGuard;
@@ -532,7 +537,7 @@ impl Server {
                 () = self.shared.shutdown.cancelled() => return Ok(()),
                 _ = launch_retry.tick() => {
                     if let Err(error) = retry_launch_claims(&self.shared, |claim| {
-                        verify_launch_claim(&self.shared, claim)
+                        verify_launch_claim(Arc::clone(&self.shared), claim.clone())
                     }).await {
                         event!(name: "worker.launch_identity.retry.failed", Level::ERROR,
                             error.type = "journal", error.message = %error,
@@ -2877,7 +2882,7 @@ async fn confirm_forced_close_cleanup(
         worker_control_group: worker_control_group
             .and_then(|value| value.parse::<ControlGroupPath>().ok()),
     };
-    confirm_runtime_cleanup(&HostInspector::new(), &scope, grace).await
+    confirm_runtime_cleanup(Arc::new(HostInspector::new()), &scope, grace).await
 }
 
 /// The runtime a forced-close cleanup sweeps, and the worker that owned it.
@@ -2901,8 +2906,8 @@ struct CleanupScope<'a> {
 
 /// Sweeps every process marked with the runtime and confirms none is left.
 ///
-/// Runs [`sweep_runtime`] until a pass attributes no process to the runtime,
-/// at most [`MAX_RUNTIME_SWEEP_PASSES`] times. `grace` bounds each wait
+/// Runs [`sweep_runtime_shared`] until a pass attributes no process to the
+/// runtime, at most [`MAX_RUNTIME_SWEEP_PASSES`] times. `grace` bounds each wait
 /// between `SIGTERM` and `SIGKILL` and is capped at [`MAX_SWEEP_GRACE`]. When
 /// a pass leaves only processes whose markers cannot be read, the sweep
 /// re-reads the process table for up to that same grace (see
@@ -2923,7 +2928,7 @@ struct CleanupScope<'a> {
 /// leaves a signalled process running, skips the worker itself, or still
 /// attributes processes to the runtime after the last pass.
 async fn confirm_runtime_cleanup(
-    inspector: &dyn ProcessInspector,
+    inspector: Arc<dyn ProcessInspector>,
     scope: &CleanupScope<'_>,
     grace: Duration,
 ) -> Result<(), WorkerError> {
@@ -2950,7 +2955,9 @@ async fn confirm_runtime_cleanup(
     let mut settle_until: Option<tokio::time::Instant> = None;
     loop {
         let pass = passes + 1;
-        let report = sweep_runtime(inspector, &request)
+        // The process-table scan runs on the blocking pool: on the worker's
+        // only runtime thread it would stall every other request.
+        let report = sweep_runtime_shared(Arc::clone(&inspector), request.clone())
             .await
             .map_err(|error| unconfirmed(format!("sweep pass {pass} aborted: {error}")))?;
         let only_unreadable = leaves_only_unreadable(&report);
@@ -2986,7 +2993,7 @@ async fn confirm_runtime_cleanup(
         passes += 1;
         if only_unreadable {
             let blockers = cleanup_blockers(&[], &report.skipped);
-            log_cleanup_blockers(inspector, scope, &blockers);
+            log_cleanup_blockers(inspector.as_ref(), scope, &blockers);
             return Err(unconfirmed(format!(
                 "processes of the runtime remained after {passes} sweep pass(es): {}",
                 describe_blockers(&blockers)
@@ -3013,7 +3020,7 @@ async fn confirm_runtime_cleanup(
 /// Returns [`WorkerError::RuntimeCleanup`] when the survey cannot run or a
 /// process of the runtime, or one that could belong to it, is left.
 async fn verify_runtime_cleanup(
-    inspector: &dyn ProcessInspector,
+    inspector: Arc<dyn ProcessInspector>,
     request: &SweepRequest,
     scope: &CleanupScope<'_>,
     grace: Duration,
@@ -3024,7 +3031,8 @@ async fn verify_runtime_cleanup(
         detail,
     };
     loop {
-        let survey = survey_runtime(inspector, request)
+        let survey = survey_runtime_shared(Arc::clone(&inspector), request.clone())
+            .await
             .map_err(|error| unconfirmed(format!("cleanup verification aborted: {error}")))?;
         let only_unreadable = survey.attributed.is_empty()
             && !survey.skipped.is_empty()
@@ -3049,7 +3057,7 @@ async fn verify_runtime_cleanup(
             continue;
         }
         let blockers = cleanup_blockers(&survey.attributed, &survey.skipped);
-        log_cleanup_blockers(inspector, scope, &blockers);
+        log_cleanup_blockers(inspector.as_ref(), scope, &blockers);
         return Err(unconfirmed(format!(
             "processes of the runtime remained after the last sweep pass: {}",
             describe_blockers(&blockers)
@@ -4810,7 +4818,7 @@ where
     W: AsyncWrite + Unpin + Send,
 {
     serve_identity_hook_with_probe(Arc::clone(&shared), writer, value, peer, |claim| {
-        verify_launch_claim(&shared, claim)
+        verify_launch_claim(Arc::clone(&shared), claim.clone())
     })
     .await
 }
@@ -4824,7 +4832,7 @@ async fn serve_identity_hook_with_probe<W>(
     writer: &mut ControlWriter<W>,
     value: serde_json::Value,
     peer: &PeerContext,
-    mut verify: impl FnMut(&PendingLaunchClaim) -> Result<bool, WorkerError> + Send,
+    mut verify: impl FnMut(&PendingLaunchClaim) -> Verification + Send,
 ) -> Result<(), WorkerError>
 where
     W: AsyncWrite + Unpin + Send,
@@ -5041,7 +5049,8 @@ where
                                 claim,
                                 reported,
                                 &mut verify,
-                            )?;
+                            )
+                            .await?;
                         }
                     }
                     if beyond_bound && launch_identity_status != LaunchClaimStatus::Accepted {
@@ -6170,12 +6179,12 @@ fn reject_launch(shared: &Shared, rule: Option<&LaunchRule>, reason: LaunchRefus
 /// # Errors
 ///
 /// Returns an error when the bounded pending-claim capacity is exhausted.
-fn apply_launch_report(
+async fn apply_launch_report(
     shared: &Shared,
     journal: &mut JournalRecord,
     claim: PendingLaunchClaim,
     reported: NativeReferenceClaim,
-    verify: &mut impl FnMut(&PendingLaunchClaim) -> Result<bool, WorkerError>,
+    verify: &mut (impl FnMut(&PendingLaunchClaim) -> Verification + Send),
 ) -> Result<LaunchClaimStatus, WorkerError> {
     let rule = shared.launch_rule.get();
     let pid = claim.identity.process.pid;
@@ -6195,15 +6204,19 @@ fn apply_launch_report(
         claim,
         shared.config.pending_launch_claims,
         |claim| {
-            let result = verify(claim);
-            if let Err(error) = &result {
-                event!(name: "worker.launch_identity.inspect.deferred", Level::WARN,
-                    process.pid = pid, error.type = "process_observation", error.message = %error,
-                    "launch identity verification deferred: {{error.message}}");
-            }
-            result
+            let verified = verify(claim);
+            Box::pin(async move {
+                let result = verified.await;
+                if let Err(error) = &result {
+                    event!(name: "worker.launch_identity.inspect.deferred", Level::WARN,
+                        process.pid = pid, error.type = "process_observation", error.message = %error,
+                        "launch identity verification deferred: {{error.message}}");
+                }
+                result
+            })
         },
-    )?;
+    )
+    .await?;
     if let Some(reason) = standing {
         reject_launch(shared, rule, reason, pid);
     }
@@ -6218,7 +6231,11 @@ fn apply_launch_report(
             .as_ref()
             .is_some_and(|launch| launch.process == reported.process)
     {
-        let verdict = if root_only { verify(&update) } else { Ok(true) };
+        let verdict = if root_only {
+            verify(&update).await
+        } else {
+            Ok(true)
+        };
         match verdict {
             Ok(true) => journal.native_reference_claim = Some(reported),
             Ok(false) => status = LaunchClaimStatus::Rejected,
@@ -6603,200 +6620,9 @@ fn launch_rule(
     }
 }
 
-/// Verifies `claim` against the session's frozen launch rule and logs a
-/// refusal.
-///
-/// A worker that froze no rule refuses every claim rather than fall back to a
-/// looser rule.
-fn verify_launch_claim(shared: &Shared, claim: &PendingLaunchClaim) -> Result<bool, WorkerError> {
-    let pid = claim.identity.process.pid;
-    let Some(rule) = shared.launch_rule.get() else {
-        reject_launch(shared, None, LaunchRefusal::NoRuleFrozen, pid);
-        return Ok(false);
-    };
-    let verdict = verify_launch_claim_with_rule(&HostInspector::new(), claim, rule)?;
-    if let Err(reason) = verdict {
-        reject_launch(shared, Some(rule), reason, pid);
-    }
-    Ok(verdict.is_ok())
-}
-
-#[cfg(test)]
-fn verify_launch_claim_with(
-    inspector: &dyn ProcessInspector,
-    claim: &PendingLaunchClaim,
-) -> Result<bool, WorkerError> {
-    verify_launch_claim_with_rule(inspector, claim, &LaunchRule::NamedForProvider)
-        .map(|verdict| verdict.is_ok())
-}
-
-fn verify_launch_claim_with_rule(
-    inspector: &dyn ProcessInspector,
-    claim: &PendingLaunchClaim,
-    rule: &LaunchRule,
-) -> Result<LaunchVerdict, WorkerError> {
-    match rule {
-        LaunchRule::NamedForProvider => verify_named_launch_claim(inspector, claim),
-        LaunchRule::FrozenRoot(entrypoint) => {
-            verify_frozen_root_claim(inspector, claim, entrypoint.as_deref())
-        }
-        LaunchRule::RootInProcess => verify_root_in_process_claim(inspector, claim),
-    }
-}
-
-/// The claim's root and reporting process, when both still have the exact
-/// generation the claim recorded.
-fn live_claim_processes(
-    inspector: &dyn ProcessInspector,
-    claim: &PendingLaunchClaim,
-) -> Result<Result<(OsProcessIdentity, OsProcessIdentity), LaunchRefusal>, WorkerError> {
-    let exact_identity = |process: &ChildIdentity| -> Result<OsProcessIdentity, WorkerError> {
-        Ok(OsProcessIdentity {
-            pid: process.pid,
-            start_identity: process
-                .start_identity
-                .parse::<StartIdentity>()
-                .map_err(|error| WorkerError::Protocol(error.to_string()))?,
-        })
-    };
-    let root = exact_identity(&claim.root)?;
-    let candidate = exact_identity(&claim.identity.process)?;
-    for expected in [root, candidate] {
-        match inspector.identity(expected.pid) {
-            Ok(Some(current)) if current == expected => {}
-            Ok(None) => return Ok(Err(LaunchRefusal::ProcessGone)),
-            Ok(Some(_)) | Err(pohunek_platform::process::Error::Race { .. }) => {
-                return Ok(Err(LaunchRefusal::GenerationChanged));
-            }
-            Err(error) => return Err(WorkerError::Protocol(error.to_string())),
-        }
-    }
-    Ok(Ok((root, candidate)))
-}
-
-/// Verifies a claim under [`LaunchProcess::NamedForProvider`].
-fn verify_named_launch_claim(
-    inspector: &dyn ProcessInspector,
-    claim: &PendingLaunchClaim,
-) -> Result<LaunchVerdict, WorkerError> {
-    let (root, candidate) = match live_claim_processes(inspector, claim)? {
-        Ok(processes) => processes,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    // This probe also rechecks root/candidate generations after executable and
-    // ancestry inspection. The stored PID alone never authorizes a retry.
-    let provider = &claim.identity.provider;
-    let Some(designated) = designated_launch_process_with(inspector, root, provider)? else {
-        return Ok(Err(LaunchRefusal::NoLaunchProcess));
-    };
-    if designated.pid == candidate.pid
-        && designated.start_identity.to_string() == candidate.start_identity.to_string()
-    {
-        return Ok(Ok(()));
-    }
-    Ok(
-        if is_provider_child_of_launch(inspector, candidate, &designated, provider)? {
-            Ok(())
-        } else {
-            Err(LaunchRefusal::NotLaunchProcess)
-        },
-    )
-}
-
-/// Verifies a claim under [`LaunchProcess::FrozenRootEntrypoint`].
-///
-/// Only the PTY root qualifies, and only while its command line is the frozen
-/// argv, its executable is the frozen image, and the frozen files are
-/// unchanged. Without a frozen entrypoint no claim qualifies. That the kernel
-/// peer filing the report is the root itself is checked when the report is
-/// received, by [`root_report_from_root`].
-fn verify_frozen_root_claim(
-    inspector: &dyn ProcessInspector,
-    claim: &PendingLaunchClaim,
-    entrypoint: Option<&FrozenEntrypoint>,
-) -> Result<LaunchVerdict, WorkerError> {
-    let inspection =
-        |error: pohunek_platform::process::Error| WorkerError::Protocol(error.to_string());
-    // A non-root claim is refused before any process or file inspection.
-    if claim.identity.process.pid != claim.root.pid {
-        return Ok(Err(LaunchRefusal::NotRootProcess));
-    }
-    let Some(entrypoint) = entrypoint else {
-        return Ok(Err(LaunchRefusal::NoFrozenEntrypoint));
-    };
-    let (root, candidate) = match live_claim_processes(inspector, claim)? {
-        Ok(processes) => processes,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    if candidate != root {
-        return Ok(Err(LaunchRefusal::NotRootProcess));
-    }
-    let Some(fact) = inspector.process(root.pid).map_err(inspection)? else {
-        return Ok(Err(LaunchRefusal::ProcessGone));
-    };
-    if fact.identity() != root {
-        return Ok(Err(LaunchRefusal::GenerationChanged));
-    }
-    if fact.cmdline != entrypoint.argv {
-        return Ok(Err(LaunchRefusal::CmdlineMismatch));
-    }
-    let executable = inspector.executable(root.pid).map_err(inspection)?;
-    if executable.as_deref() != Some(entrypoint.image().canonical_path.as_path()) {
-        return Ok(Err(LaunchRefusal::ImageMismatch));
-    }
-    if !entrypoint.unchanged() {
-        return Ok(Err(LaunchRefusal::EntrypointChanged));
-    }
-    // The generation is rechecked last, so a root that exited and whose PID
-    // was reused during inspection fails closed.
-    Ok(match inspector.identity(root.pid).map_err(inspection)? {
-        Some(current) if current == root => Ok(()),
-        Some(_) => Err(LaunchRefusal::GenerationChanged),
-        None => Err(LaunchRefusal::ProcessGone),
-    })
-}
-
-/// Verifies a claim under [`LaunchProcess::RootInProcess`].
-///
-/// Only the PTY root qualifies, and only while it still has the generation the
-/// worker started: the pid and kernel start identity of the journaled child.
-/// The rule pins no image or command line, because the runtime it serves
-/// cannot be recognized by either; that the kernel peer filing the report is
-/// the root itself is checked when the report is received, by
-/// [`root_report_from_root`].
-fn verify_root_in_process_claim(
-    inspector: &dyn ProcessInspector,
-    claim: &PendingLaunchClaim,
-) -> Result<LaunchVerdict, WorkerError> {
-    // A non-root claim is refused before any process inspection.
-    if claim.identity.process.pid != claim.root.pid {
-        return Ok(Err(LaunchRefusal::NotRootProcess));
-    }
-    let (root, candidate) = match live_claim_processes(inspector, claim)? {
-        Ok(processes) => processes,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    if candidate != root {
-        return Ok(Err(LaunchRefusal::NotRootProcess));
-    }
-    // The generation is rechecked last, so a root that exited and whose PID
-    // was reused during inspection fails closed. A probe the kernel cannot
-    // answer is the same generation change `live_claim_processes` reports, so
-    // both halves of the rule give one reason.
-    let verdict = match inspector.identity(root.pid) {
-        Ok(Some(current)) if current == root => Ok(()),
-        Ok(Some(_)) | Err(pohunek_platform::process::Error::Race { .. }) => {
-            Err(LaunchRefusal::GenerationChanged)
-        }
-        Ok(None) => Err(LaunchRefusal::ProcessGone),
-        Err(error) => return Err(WorkerError::Protocol(error.to_string())),
-    };
-    Ok(verdict)
-}
-
 async fn retry_launch_claims(
     shared: &Shared,
-    mut verify: impl FnMut(&PendingLaunchClaim) -> Result<bool, WorkerError>,
+    mut verify: impl FnMut(&PendingLaunchClaim) -> Verification,
 ) -> Result<(), WorkerError> {
     let mut state = shared.state.lock().await;
     if !state
@@ -6814,9 +6640,10 @@ async fn retry_launch_claims(
         if running {
             verify(claim)
         } else {
-            Ok(false)
+            Box::pin(std::future::ready(Ok(false)))
         }
-    });
+    })
+    .await;
     if changed {
         let launch_became_accepted = !launch_was_accepted && journal.launch_identity.is_some();
         journal.updated_at = timestamp();
@@ -9130,6 +8957,11 @@ mod receipt_guard_tests;
 
 #[cfg(test)]
 mod tests {
+    /// A launch verification whose verdict the scenario decides up front.
+    fn decided(result: Result<bool, crate::WorkerError>) -> crate::launch::Verification {
+        Box::pin(std::future::ready(result))
+    }
+
     mod controller_cleanup;
     mod forwarded_identity;
     #[cfg(target_os = "linux")]
@@ -9461,7 +9293,7 @@ mod tests {
             &mut writer,
             launch_report(&pty, 1, "ref-late-reply"),
             &peer,
-            |_| Ok(true),
+            |_| decided(Ok(true)),
         ));
         tokio::select! {
             biased;
@@ -9604,9 +9436,9 @@ mod tests {
             launch_report(&pty, 1, "original"),
             &subject_peer(&pty),
             |_| {
-                Err(crate::WorkerError::Protocol(
+                decided(Err(crate::WorkerError::Protocol(
                     "transient observation error".into(),
-                ))
+                )))
             },
         )
         .await
@@ -9638,7 +9470,7 @@ mod tests {
         let mut events = server.shared.events.subscribe();
         super::retry_launch_claims(&server.shared, |claim| {
             assert_eq!(claim.identity.native_reference, "original");
-            Ok(true)
+            decided(Ok(true))
         })
         .await
         .unwrap();
@@ -9690,7 +9522,7 @@ mod tests {
             &mut super::ControlWriter::new(&mut bytes),
             claim,
             &subject_peer(pty),
-            |_| Ok(true),
+            |_| decided(Ok(true)),
         )
         .await
         .expect("hook answers");
@@ -10184,7 +10016,7 @@ mod tests {
             &mut super::ControlWriter::new(&mut bytes),
             launch_report(&pty, 1, "original"),
             &subject_peer(&pty),
-            |_| Ok(false),
+            |_| decided(Ok(false)),
         )
         .await
         .unwrap();
@@ -10247,9 +10079,9 @@ mod tests {
             launch_report(&pty, 1, "original"),
             &subject_peer(&pty),
             |_| {
-                Err(crate::WorkerError::Protocol(
+                decided(Err(crate::WorkerError::Protocol(
                     "transient observation error".into(),
-                ))
+                )))
             },
         )
         .await

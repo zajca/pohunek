@@ -2,11 +2,19 @@
 
 // Rust guideline compliant 2026-09-19
 
+use std::future::Future;
+use std::pin::Pin;
+
 use serde::Serialize;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::journal::{JournalRecord, PendingLaunchClaim, RuntimePhase};
 use crate::WorkerError;
+
+/// Verification of one launch claim: `Ok(true)` accepts it, `Ok(false)`
+/// refuses it, and an error defers it to a retry. It may inspect processes off
+/// the runtime thread before it resolves.
+pub(crate) type Verification = Pin<Box<dyn Future<Output = Result<bool, WorkerError>> + Send>>;
 
 /// Launch-specific disposition, separate from acceptance of active identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -19,11 +27,11 @@ pub(crate) enum LaunchClaimStatus {
 }
 
 /// Records ownership before the caller durably commits and acknowledges it.
-pub(crate) fn submit(
+pub(crate) async fn submit(
     journal: &mut JournalRecord,
     claim: PendingLaunchClaim,
     capacity: usize,
-    mut verify: impl FnMut(&PendingLaunchClaim) -> Result<bool, WorkerError>,
+    mut verify: impl FnMut(&PendingLaunchClaim) -> Verification,
 ) -> Result<LaunchClaimStatus, WorkerError> {
     if let Some(existing) = journal.launch_identity.as_ref() {
         return Ok(if existing == &claim.identity {
@@ -47,7 +55,7 @@ pub(crate) fn submit(
             },
         );
     }
-    match verify(&claim) {
+    match verify(&claim).await {
         Ok(true) => {
             journal.native_reference_claim = Some(claim.promoted_reference());
             journal.launch_identity = Some(claim.identity);
@@ -74,10 +82,10 @@ pub(crate) fn submit(
 
 /// Retries only original, unexpired claims against their complete generations.
 /// Returns whether durable state changed; observation errors retain ownership.
-pub(crate) fn retry(
+pub(crate) async fn retry(
     journal: &mut JournalRecord,
     now: OffsetDateTime,
-    mut verify: impl FnMut(&PendingLaunchClaim) -> Result<bool, WorkerError>,
+    mut verify: impl FnMut(&PendingLaunchClaim) -> Verification,
 ) -> bool {
     let mut changed = false;
     let mut retained = Vec::with_capacity(journal.pending_launch_claims.len());
@@ -96,7 +104,7 @@ pub(crate) fn retry(
             changed = true;
             continue;
         }
-        match verify(&claim) {
+        match verify(&claim).await {
             Ok(true) => {
                 // The verified claim promotes the latest reference its process
                 // reported while verification was pending.
@@ -121,12 +129,44 @@ pub(crate) fn retry(
 
 #[cfg(test)]
 mod tests {
-    use super::{retry, submit, LaunchClaimStatus};
+    use super::{LaunchClaimStatus, Verification};
     use crate::journal::{
         ChildIdentity, JournalRecord, LaunchIdentity, PendingLaunchClaim, RuntimePhase,
     };
     use crate::WorkerError;
     use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+    /// Runs `future` to completion; every verification here is already decided.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+
+    /// A verification whose verdict `verify` decides when it is asked.
+    fn decided(result: Result<bool, WorkerError>) -> Verification {
+        Box::pin(std::future::ready(result))
+    }
+
+    fn submit(
+        journal: &mut JournalRecord,
+        claim: PendingLaunchClaim,
+        capacity: usize,
+        mut verify: impl FnMut(&PendingLaunchClaim) -> Result<bool, WorkerError>,
+    ) -> Result<LaunchClaimStatus, WorkerError> {
+        block_on(super::submit(journal, claim, capacity, |claim| {
+            decided(verify(claim))
+        }))
+    }
+
+    fn retry(
+        journal: &mut JournalRecord,
+        now: OffsetDateTime,
+        mut verify: impl FnMut(&PendingLaunchClaim) -> Result<bool, WorkerError>,
+    ) -> bool {
+        block_on(super::retry(journal, now, |claim| decided(verify(claim))))
+    }
 
     fn fixture() -> (JournalRecord, PendingLaunchClaim, OffsetDateTime) {
         let now = OffsetDateTime::UNIX_EPOCH;
