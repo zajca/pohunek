@@ -2384,7 +2384,7 @@ class FailFastTests(unittest.TestCase):
         # verdict set: the docs job is one of those, so the count of the
         # jobs inside the verdict set is one lower since the file-size job
         # folded into it (#2755).
-        self.assertEqual(len(cancelling - self.OUTSIDE), 16)
+        self.assertEqual(len(cancelling - self.OUTSIDE), 17)
         self.assertEqual(cancelling - self.OUTSIDE - set(job_needs(jobs["test-selection-verdict"])), set())
         for name in sorted(cancelling):
             with self.subTest(job=name):
@@ -3561,7 +3561,9 @@ NARROWED = (
 NARROWED_PLAN = {"narrowed": "true", "mode": "packages"}
 # The jobs the docs-only path of a pull request skips, and the outputs of a
 # selection that takes it.
-DOCS_ONLY_JOBS = ("test", "darwin-check", "doctests", "build-bins", "sdk", "audit", "shear")
+DOCS_ONLY_JOBS = (
+    "test", "darwin-check", "doctests", "build-bins", "sdk-fast", "sdk", "audit", "shear",
+)
 DOCS_ONLY_PLAN = {"narrowed": "true", "mode": "none", "docs_only": "true"}
 
 
@@ -5323,7 +5325,7 @@ class DeltaReuseWiringTests(unittest.TestCase):
         base.update({
             "test-selection": "success", "test-selection-check": "success",
             "audit": "success", "changes": "success", "sdk": "success",
-            "macos-release-build": "success",
+            "sdk-fast": "success", "macos-release-build": "success",
         })
         for step, names in gates.items():
             condition = step_condition(job_steps(job)[step])
@@ -5503,6 +5505,31 @@ class DocsOnlyPathTests(unittest.TestCase):
             with self.subTest(bins=bins):
                 self.assertFalse(self.runs("sdk", plan={}, bins=bins))
         self.assertTrue(self.runs("sdk", plan={}))
+
+    def test_the_rust_independent_sdk_checks_do_not_wait_for_the_binaries(self):
+        # D3 of #2756: typecheck, lint, unit tests and the pack contracts
+        # start beside `build bins`; only the e2e suites need its artifact.
+        jobs = workflow_jobs()
+        self.assertEqual(job_needs(jobs["sdk-fast"]), [TEST_SELECTOR])
+        for bins in ("success", "failure", "cancelled", "skipped"):
+            with self.subTest(bins=bins):
+                self.assertTrue(self.runs("sdk-fast", plan={}, bins=bins))
+        fast = [step for step in job_steps(jobs["sdk-fast"])]
+        e2e = [step for step in job_steps(jobs["sdk"])]
+        checks = (
+            "Typecheck workspace", "Lint workspace", "Test workspace",
+            "SDK pack contract under Node 20", "SDK pack contract under Node 22",
+        )
+        suites = ("SDK e2e against real daemon", "Hermes plugin e2e against real daemon")
+        for name in checks:
+            with self.subTest(step=name):
+                self.assertIn(name, fast)
+                self.assertNotIn(name, e2e)
+        for name in suites:
+            with self.subTest(step=name):
+                self.assertIn(name, e2e)
+                self.assertNotIn(name, fast)
+        self.assertNotIn("pohunek-bins", jobs["sdk-fast"])
 
     def test_the_build_of_the_tests_and_systemd_do_not_wait_for_the_selection(self):
         # Q5 of #1218: wall clock on Rust pull requests beats runner time on

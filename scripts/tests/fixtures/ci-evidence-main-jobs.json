@@ -151,6 +151,11 @@
       "conclusion": "success"
     },
     {
+      "name": "SDK workspace checks (typecheck, lint, unit tests, pack contract)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
       "name": "SDK workspace",
       "status": "completed",
       "conclusion": "success"

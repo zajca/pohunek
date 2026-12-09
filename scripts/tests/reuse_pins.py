@@ -30,7 +30,7 @@ def pinned_callee():
 
 # Populated by the pin-update procedure; see docs/development.md (Delta dispatch).
 PINNED_BODY_HASHES = {
-  "build-bins": "d0de69a55916ea7ed021c25f8a6997925753bd9d8fe2cf25f35a8400c72e5f06",
+  "build-bins": "626c46603d60b99a93f7569a119f281e5af948f5c8cdc7b310655e36bedf1d1d",
   "build-tests": "307b4a7850bee315f222249efc91193d34eb125b1409bc3e320437e08801d984",
   "darwin-check": "75779b86268fc3424b10d56a187c9b2ae1bba777e2cb83627253a7bd617c8576",
   "doctests": "c5a7d747f6cf534253eeeb58dc75d7ed00ae57ccca95d08e177d2b6d2110a1be",

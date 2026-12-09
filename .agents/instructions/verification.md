@@ -283,8 +283,8 @@ but `docs check` (`docs_only`, mode `none`; for example `docs/` outside the
 mapped `docs/knowledge/` and `docs/public-api.md`, `changelog.d/` fragments validated
 by the changelog guard's `scripts/changelog check`, root `*.md`, `.agents/`,
 `.claude/` or `assets/`) takes the docs-only path. It skips `fmt + clippy`,
-`darwin-check`, `doctests`, `build bins`, `SDK workspace`, `cargo-audit` and
-`cargo-shear`; push, schedule and dispatch runs still run them. No such file
+`darwin-check`, `doctests`, `build bins`, `SDK workspace checks`,
+`SDK workspace`, `cargo-audit` and `cargo-shear`; push, schedule and dispatch runs still run them. No such file
 reaches a build: the `every_escaping_include_is_covered` test of `xtask`
 requires every `include_str!` or `include_bytes!` path outside its package
 to select that package. `build tests` and `real systemd supervision` do not
@@ -439,7 +439,11 @@ binaries for its integration tests with that invocation's features (the
 `POHUNEK_*_BIN` paths name that build; the second stamps the head version
 (`X+upgrade.<commit>`) when it equals the previous release, so the shipped build
 cannot pass its version check. Every consumer runs under `!cancelled()`, so a
-failed producer fails its download instead of skipping the consumer.
+failed producer fails its download instead of skipping the consumer. The SDK
+workspace is two jobs: `sdk-fast` (`SDK workspace checks`: typecheck, lint,
+`bun test` and the Node 20/22 pack contracts) needs only `test-selection` and
+starts beside `build bins`; `sdk` (`SDK workspace`) runs the SDK and Hermes
+plugin e2e suites on the `pohunek-bins` artifact. The verdict gates both.
 `SharedBuildArtifactTests` in `scripts/tests/test_ci_tiers.py` pins this.
 
 Three properties decide membership (#2774), and a guard test pins each:
