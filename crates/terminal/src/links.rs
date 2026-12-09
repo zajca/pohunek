@@ -219,7 +219,7 @@ impl AnchorScreen for vt100::Screen {
     type Error = Infallible;
 
     fn size(&self) -> Result<(u16, u16), Infallible> {
-        Ok(vt100::Screen::size(self))
+        Ok(crate::vt100_size::screen_size(self))
     }
 
     fn cursor_position(&self) -> Result<(u16, u16), Infallible> {
@@ -373,7 +373,7 @@ pub(crate) fn screen_links(
     anchors: &AnchorLog,
     max_url_bytes: usize,
 ) -> Vec<ScreenLink> {
-    let (rows, cols) = vt100::Screen::size(screen);
+    let (rows, cols) = crate::vt100_size::screen_size(screen);
     let wrapped: Vec<bool> = (0..rows).map(|row| screen.row_wrapped(row)).collect();
     let text = text_links(
         rows,

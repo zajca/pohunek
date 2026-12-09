@@ -8,6 +8,8 @@
 //! only ever receives agent bytes supplies the agent-authored screen the
 //! physical terminal must match once the modal is gone.
 
+use std::num::NonZeroU16;
+
 use pohunek_terminal::{Compositor, OverlayFrame, OverlayLine, MIN_ROWS};
 
 /// The physical terminal keeps no scrollback, matching the compositor grid.
@@ -18,6 +20,22 @@ const TERMINAL_SCROLLBACK_LINES: usize = 0;
 const COMPOSITOR_PRIVATE_MODES: [&str; 3] = ["?6l", "?25l", "?25h"];
 const OVERLAY_BORDER: &str = "|";
 const RED: vt100::Color = vt100::Color::Idx(1);
+
+/// A `vt100` dimension; the scenarios only use non-zero geometry.
+fn dim(value: u16) -> NonZeroU16 {
+    NonZeroU16::new(value).expect("scenario geometry is non-zero")
+}
+
+/// A parser with the physical-terminal scrollback and plain `u16` geometry.
+fn terminal_parser(rows: u16, cols: u16) -> vt100::Parser {
+    vt100::Parser::new(dim(rows), dim(cols), TERMINAL_SCROLLBACK_LINES)
+}
+
+/// `(rows, cols)` of `screen` as plain integers.
+fn screen_size(screen: &vt100::Screen) -> (u16, u16) {
+    let (rows, cols) = screen.size();
+    (rows.get(), cols.get())
+}
 
 /// The standard overlay in a 20x8 terminal. "Esc closes" (10 cells) is the
 /// widest text, so the box is 10 + 2 padding + 2 border = 14 columns, centered
@@ -57,8 +75,8 @@ impl AttachedTerminal {
     fn new(cols: u16, rows: u16) -> Self {
         Self {
             compositor: Compositor::new(cols, rows),
-            physical: vt100::Parser::new(rows, cols, TERMINAL_SCROLLBACK_LINES),
-            agent: vt100::Parser::new(rows, cols, TERMINAL_SCROLLBACK_LINES),
+            physical: terminal_parser(rows, cols),
+            agent: terminal_parser(rows, cols),
             pending: Vec::new(),
             modal: false,
         }
@@ -101,8 +119,8 @@ impl AttachedTerminal {
     /// Resizes the physical window outside a modal, as `SIGWINCH` does.
     fn resize(&mut self, cols: u16, rows: u16) {
         self.compositor.resize(cols, rows);
-        self.physical.screen_mut().set_size(rows, cols);
-        self.agent.screen_mut().set_size(rows, cols);
+        self.physical.screen_mut().set_size(dim(rows), dim(cols));
+        self.agent.screen_mut().set_size(dim(rows), dim(cols));
     }
 
     fn screen(&self) -> &vt100::Screen {
@@ -137,7 +155,7 @@ fn menu_with_header(header: &[&str]) -> OverlayFrame {
 
 /// A terminal that receives nothing but `frame`: what the frame paints alone.
 fn painted_alone(frame: &[u8], cols: u16, rows: u16) -> vt100::Parser {
-    let mut parser = vt100::Parser::new(rows, cols, TERMINAL_SCROLLBACK_LINES);
+    let mut parser = terminal_parser(rows, cols);
     parser.process(frame);
     parser
 }
@@ -151,7 +169,7 @@ fn cell(screen: &vt100::Screen, row: u16, col: u16) -> &vt100::Cell {
 /// Text of `row`, one char per cell, so string offsets equal columns for
 /// narrow text.
 fn row_text(screen: &vt100::Screen, row: u16) -> String {
-    let (_, cols) = screen.size();
+    let (_, cols) = screen_size(screen);
     (0..cols)
         .map(|col| {
             let contents = cell(screen, row, col).contents();
@@ -170,7 +188,7 @@ fn rows_text(screen: &vt100::Screen, rows: std::ops::Range<u16>) -> Vec<String> 
 
 /// Row and first column of the single on-screen occurrence of `text`.
 fn locate(screen: &vt100::Screen, text: &str) -> (u16, u16) {
-    let (rows, _) = screen.size();
+    let (rows, _) = screen_size(screen);
     let found: Vec<(u16, u16)> = (0..rows)
         .filter_map(|row| {
             let col = row_text(screen, row).find(text)?;
@@ -183,7 +201,7 @@ fn locate(screen: &vt100::Screen, text: &str) -> (u16, u16) {
 
 /// Row and column of the overlay's top-left corner: the first `+` on screen.
 fn box_corner(screen: &vt100::Screen) -> (u16, u16) {
-    let (rows, _) = screen.size();
+    let (rows, _) = screen_size(screen);
     (0..rows)
         .find_map(|row| {
             let col = row_text(screen, row).find('+')?;
@@ -194,7 +212,7 @@ fn box_corner(screen: &vt100::Screen) -> (u16, u16) {
 
 /// Columns of `row` drawn in reverse video.
 fn inverse_cols(screen: &vt100::Screen, row: u16) -> Vec<u16> {
-    let (_, cols) = screen.size();
+    let (_, cols) = screen_size(screen);
     (0..cols)
         .filter(|col| cell(screen, row, *col).inverse())
         .collect()
@@ -269,7 +287,7 @@ fn assert_moves_within(bytes: &[u8], cols: u16, rows: u16) {
 fn assert_matches_agent(terminal: &AttachedTerminal) {
     let physical = terminal.physical.screen();
     let agent = terminal.agent.screen();
-    let (rows, cols) = agent.size();
+    let (rows, cols) = screen_size(agent);
     for row in 0..rows {
         for col in 0..cols {
             let (seen, expected) = (cell(physical, row, col), cell(agent, row, col));

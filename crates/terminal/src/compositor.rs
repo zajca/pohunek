@@ -146,7 +146,11 @@ impl Compositor {
     pub fn new(cols: u16, rows: u16) -> Self {
         let rows = rows.max(MIN_ROWS);
         Self {
-            parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            parser: vt100::Parser::new(
+                crate::vt100_size::dimension(rows),
+                crate::vt100_size::dimension(cols),
+                SCROLLBACK_LINES,
+            ),
             background: None,
             overlay: None,
             cols,
@@ -184,7 +188,10 @@ impl Compositor {
         let rows = rows.max(MIN_ROWS);
         self.cols = cols;
         self.rows = rows;
-        self.parser.screen_mut().set_size(rows, cols);
+        self.parser.screen_mut().set_size(
+            crate::vt100_size::dimension(rows),
+            crate::vt100_size::dimension(cols),
+        );
     }
 
     /// The agent grid size `(rows, cols)` the daemon PTY should be sized to.
@@ -348,7 +355,7 @@ fn write_full_grid(out: &mut Vec<u8>, screen: &vt100::Screen, cols: u16) {
         push_move(out, grid_row_number(index), FIRST_PHYSICAL_COL);
         out.extend_from_slice(RESET_ATTRS);
         out.extend_from_slice(CLEAR_LINE);
-        out.extend_from_slice(&row);
+        out.extend_from_slice(row.as_bytes());
     }
 }
 

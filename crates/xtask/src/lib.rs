@@ -39,6 +39,7 @@ mod ts;
 mod upstream_stage;
 #[cfg(test)]
 mod upstream_stage_tests;
+mod vt100_parser;
 
 use std::error::Error;
 use std::ffi::OsString;

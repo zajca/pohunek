@@ -203,7 +203,10 @@ impl ScreenBackend {
 
     fn resize(&mut self, rows: u16, cols: u16) {
         match self {
-            Self::Vt100(parser) => parser.screen_mut().set_size(rows, cols),
+            Self::Vt100(parser) => parser.screen_mut().set_size(
+                crate::vt100_size::dimension(rows),
+                crate::vt100_size::dimension(cols),
+            ),
             #[cfg(feature = "libghostty")]
             Self::Ghostty(screen) => screen.resize(rows, cols),
         }
@@ -216,7 +219,7 @@ impl ScreenBackend {
     )]
     fn size(&self) -> Result<(u16, u16), SnapshotError> {
         match self {
-            Self::Vt100(parser) => Ok(parser.screen().size()),
+            Self::Vt100(parser) => Ok(crate::vt100_size::screen_size(parser.screen())),
             #[cfg(feature = "libghostty")]
             Self::Ghostty(screen) => screen.size().map_err(SnapshotError::libghostty),
         }
@@ -259,7 +262,7 @@ impl ScreenBackend {
         match self {
             Self::Vt100(parser) => {
                 let screen = parser.screen();
-                let (_, cols) = screen.size();
+                let (_, cols) = crate::vt100_size::screen_size(screen);
                 let (row, col) = screen.cursor_position();
                 // A pending wrap reports col == cols; libghostty and a real
                 // terminal answer the last column there, so a CPR never
@@ -280,7 +283,7 @@ impl ScreenBackend {
         match self {
             Self::Vt100(parser) => {
                 let screen = parser.screen();
-                let (rows, cols) = screen.size();
+                let (rows, cols) = crate::vt100_size::screen_size(screen);
                 let (cursor_row, cursor_col) = screen.cursor_position();
                 let alternate_screen = screen.alternate_screen();
                 let mut repaint = Vec::new();
@@ -288,9 +291,9 @@ impl ScreenBackend {
                     repaint.extend_from_slice(b"\x1b[?1049h");
                 }
                 repaint.extend_from_slice(REPAINT_CLEAR);
-                repaint.extend_from_slice(&screen.input_mode_formatted());
-                repaint.extend_from_slice(&screen.contents_formatted());
-                repaint.extend_from_slice(&screen.cursor_state_formatted());
+                repaint.extend_from_slice(screen.input_mode_formatted().as_bytes());
+                repaint.extend_from_slice(screen.contents_formatted().as_bytes());
+                repaint.extend_from_slice(screen.cursor_state_formatted().as_bytes());
                 Ok(ScreenState {
                     rows,
                     cols,
@@ -357,7 +360,11 @@ impl TerminalTracker {
     #[must_use]
     pub fn with_model(model: ModelKind, rows: u16, cols: u16) -> Self {
         let backend = match model {
-            ModelKind::Vt100 => ScreenBackend::Vt100(Box::new(vt100::Parser::new(rows, cols, 0))),
+            ModelKind::Vt100 => ScreenBackend::Vt100(Box::new(vt100::Parser::new(
+                crate::vt100_size::dimension(rows),
+                crate::vt100_size::dimension(cols),
+                0,
+            ))),
             #[cfg(feature = "libghostty")]
             ModelKind::Libghostty => ScreenBackend::Ghostty(GhosttyScreen::new(rows, cols)),
         };
