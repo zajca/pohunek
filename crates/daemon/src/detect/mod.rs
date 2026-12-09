@@ -814,6 +814,11 @@ impl Detector {
         // usage-limit sighting is read only from a chunk that changed it.
         self.observe_usage_limit_screen(now, screen_changed.then_some(recent_after.as_str()));
 
+        // Byte-driven state changes leave the context as it was, but the next
+        // tick must still reconfirm the unchanged screen against them.
+        if has_process_activity || !transitions.is_empty() {
+            self.context_dirty = true;
+        }
         transitions
     }
 

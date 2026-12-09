@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use protocol::{AgentActivity, StateSource};
+
 use super::screen_context::{EVALUATIONS, SCRAPES};
 use super::{DetectionConfig, Detector, DetectorConfig, Manifest};
 use crate::agent::host::InputReadiness;
@@ -87,11 +89,16 @@ fn a_chunk_that_restates_the_context_keeps_the_cached_answers() {
     assert!(!detector.input_ready());
     detector.tick(now);
 
-    assert!(detector.feed(now, RESTATING_CHUNK).is_empty());
+    // The chunk is process activity, so the next tick still reconfirms the
+    // state machine once; the readiness answer is untouched.
+    detector.feed(now, RESTATING_CHUNK);
     let evaluated = evaluations();
     assert!(!detector.input_ready());
-    assert!(detector.tick(now).is_empty());
+    assert_eq!(evaluations(), evaluated);
 
+    detector.tick(now);
+    let evaluated = evaluations();
+    assert!(detector.tick(now).is_empty());
     assert_eq!(evaluations(), evaluated);
 }
 
@@ -146,6 +153,36 @@ fn a_resize_invalidates_the_cached_scrape_and_readiness() {
     detector.resize(5, 40);
     assert!(detector.input_ready());
     assert!(scrapes() > scraped, "the resized grid is scraped again");
+}
+
+#[test]
+fn a_tick_reconfirms_the_unchanged_screen_after_a_byte_driven_working_state() {
+    let (mut detector, now) = detector(InputReadiness::ScreenIdle);
+    detector.finish_initial_input();
+    let idle = detector.feed(now, READY_SCREEN);
+    assert_eq!(
+        idle.iter().map(|t| t.activity).collect::<Vec<_>>(),
+        [AgentActivity::Idle]
+    );
+    detector.tick(now);
+
+    // Control-only output restates the screen but marks the process busy.
+    let busy = detector.feed(now, RESTATING_CHUNK);
+    assert_eq!(
+        busy.iter()
+            .map(|t| (t.activity, t.source))
+            .collect::<Vec<_>>(),
+        [(AgentActivity::Working, StateSource::Process)]
+    );
+
+    let reconfirmed = detector.tick(now);
+    assert_eq!(
+        reconfirmed
+            .iter()
+            .map(|t| (t.activity, t.source))
+            .collect::<Vec<_>>(),
+        [(AgentActivity::Idle, StateSource::Screen)]
+    );
 }
 
 #[test]
