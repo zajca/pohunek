@@ -19,10 +19,9 @@ Contribution paths (`--path NAME`, repeatable; `rust` when none is given):
   `cargo t` aliases and the test gates run through it), `python3`
   (`scripts/test-partitions`, `scripts/affected` and this script import
   `tomllib`) and the Hermes test interpreter (below) are required;
-  `bacon` (the watcher over `bacon.toml`), `hyperfine` (an optional
-  measurement tool) and, on Linux only, `mold` (the CI linker, set
-  through CI `RUSTFLAGS` only; `.cargo/config.toml` configures no linker) are
-  optional.
+  `bacon` (the watcher over `bacon.toml`) and, on Linux only, `mold` (the CI
+  linker, set through CI `RUSTFLAGS` only; `.cargo/config.toml` configures no
+  linker) are optional.
 * sdk -- the TypeScript SDK workspace: `bun` at or above the pin in
   `.bun-version` (required), which must agree with `packageManager` in the
   root `package.json`, and a `bun-pin` row for the exact pin CI installs.
@@ -215,9 +214,6 @@ PYTHON_MIN_VERSION = (3, 11, 0)
 # bacon 3.13.0 parses the nextest >= 0.9.95 output format; older releases
 # mis-read the `nextest-fast` and `affected` jobs under the required nextest.
 BACON_MIN_VERSION = (3, 13, 0)
-# hyperfine is an optional measurement tool; 1.9.0 is the release the
-# documented measurement procedure used.
-HYPERFINE_MIN_VERSION = (1, 9, 0)
 # mold 2.30 (the Ubuntu 24.04 package) is the oldest release this workspace
 # has been linked with in CI; CI itself pins a newer release (`MOLD_VERSION`
 # in .github/workflows/ci.yml). A local mold is optional and only links.
@@ -745,13 +741,6 @@ def rust_tools(root, system):
             min_version=BACON_MIN_VERSION,
             required=False,
             install=("cargo", "install", "--locked", "bacon"),
-        ),
-        Tool(
-            name="hyperfine",
-            version_args=("--version",),
-            min_version=HYPERFINE_MIN_VERSION,
-            required=False,
-            install=("cargo", "install", "--locked", "hyperfine"),
         ),
         Tool(
             name="mold",

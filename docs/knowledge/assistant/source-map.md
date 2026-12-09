@@ -249,8 +249,8 @@ Release packaging and contributor verification:
   interpreter (`POHUNEK_PYTHON_BIN` or the `test_python.rs` candidates: Python
   >= 3.10 with `yaml` passing the runtime file policy; the printed uv fix
   mirrors the `hermes-test-python` composite action and reads its pins, and
-  unreadable pins fail only that row with `config-error`), optional `bacon`,
-  `hyperfine`, and on Linux `mold` (fail only with `--strict`); a `rustc-pin`
+  unreadable pins fail only that row with `config-error`), optional `bacon`
+  and on Linux `mold` (fail only with `--strict`); a `rustc-pin`
   row warns when the active `rustc` differs from `rust-toolchain.toml` (fails
   only with `--strict`); a rustup proxy whose pinned toolchain is not
   installed is reported as `toolchain-not-installed` on the `rustc` and

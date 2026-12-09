@@ -1237,8 +1237,8 @@ missing or too-old one. `rustc` (the workspace `rust-version`), `cargo-nextest` 
 file policy; the `pohunek-cli` Hermes tests fail without it, and the printed
 fix mirrors the uv step of the `hermes-test-python` composite action CI calls,
 whose pins it reads; unreadable pins fail that row with `config-error` and
-nothing else) are required; `bacon`, `hyperfine`, and `mold` (CI linker only; checked on Linux only) fail only with
-`--strict`. The `rustc-pin` row compares the active `rustc` (first on PATH)
+nothing else) are required; `bacon` and `mold` (CI linker only; checked on
+Linux only) fail only with `--strict`. The `rustc-pin` row compares the active `rustc` (first on PATH)
 with the `rust-toolchain.toml` pin and prints the PATH and `rustup toolchain
 install` fix on a mismatch. A mismatch fails only with `--strict`: the
 workspace builds and tests on any `rustc` at or above the MSRV, a mismatch
@@ -1346,7 +1346,8 @@ example `valgrind --tool=callgrind` on its test binary) puts most of the time in
 that dependency's own functions. Generic code is instantiated in the calling
 crate and keeps that crate's opt-level, so the override does not reach it. Each
 entry costs one optimized compile of the crate per cold build. Measure the fast
-loop before and after the addition.
+loop before and after the addition and keep both numbers in the pull request
+that adds the entry.
 
 Reproduce CI timing evidence from `gh` run data. Every fetch accumulates into
 the snapshot `target/ci-timings/ci-runs.json`; passing that file as `--input`
@@ -1376,9 +1377,11 @@ scripts/ci-timings tiers --window 2026-10-15T06:39Z..2026-10-16T13:42Z \
                                   # jobs and macOS jobs per run, job queue
 ```
 
-The `ci-timings` measurements are not part of any test or gate; run them
-deliberately and keep the emitted evidence with the dev-workflow performance
-issue ([#163](https://github.com/zajca/pohunek/issues/163)).
+The local dev-loop baseline is retired without a replacement; time the fast
+loop by hand when a change needs it. `ci-timings` remains the CI-side evidence
+tool. Neither is part of any test or gate: run them deliberately and keep the
+emitted evidence with the pull request or issue that makes the change, never
+with a closed tracking issue.
 
 Hermes M3 supports the local interactive Hermes Agent runtime in the range its
 package declares (`[0.20.0, 1.0.0)`), verified on the pinned `0.20.0`, and its
