@@ -21,6 +21,8 @@ mod attach_query_guard;
 mod branch_source;
 #[path = "health_socket/connection_shutdown.rs"]
 mod connection_shutdown;
+#[path = "health_socket/control_lines.rs"]
+mod control_lines;
 #[path = "health_socket/native_attestation.rs"]
 mod native_attestation;
 #[path = "health_socket/native_recovery.rs"]
@@ -11131,6 +11133,19 @@ async fn session_wait_hangup_releases_the_waiter_slot_before_its_deadline() {
 #[tokio::test]
 async fn session_wait_turn_hangup_releases_the_turn_waiter_slot_before_its_deadline() {
     assert_hangup_frees_waiter_slot("turn-hangup", turn_wait_line).await;
+}
+
+/// A [`stop_wait_line`] led by a form feed: `str::trim` strips it, JSON does
+/// not count it as whitespace.
+fn form_feed_stop_wait_line(id: &str, session_id: &SessionId, timeout_ms: u32) -> String {
+    format!("\u{c}{}", stop_wait_line(id, session_id, timeout_ms))
+}
+
+/// A `session.wait` line led by a form feed is served like the same line
+/// without it, so a hangup during it frees its waiter slot before the deadline.
+#[tokio::test]
+async fn a_session_wait_led_by_a_form_feed_releases_the_waiter_slot_on_hangup() {
+    assert_hangup_frees_waiter_slot("ff-wait-hangup", form_feed_stop_wait_line).await;
 }
 
 /// A request line pipelined behind an in-flight `session.wait` is answered

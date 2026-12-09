@@ -68,6 +68,7 @@ use crate::error::DaemonError;
 use crate::governance::HostGovernanceService;
 use crate::session::{ControlPeer, RedeemedAttach, RedeemedRuntime, SessionRegistry};
 
+use handler::ControlLine;
 #[cfg(not(test))]
 use handler::Dispatch;
 #[cfg(test)]
@@ -642,10 +643,11 @@ where
             }
         };
 
+        let control_line = ControlLine::parse(&line);
         let mut watched_request = None;
-        if let Ok(request) = serde_json::from_str::<Request>(&line) {
+        if let ControlLine::Request(request) = &control_line {
             if let Some(rejection) = enforce_connection_version(
-                &request,
+                request,
                 &mut negotiated_version,
                 SUPPORTED_PROTOCOL_VERSIONS,
             ) {
@@ -656,7 +658,7 @@ where
             }
             if let (true, Some(version)) = (connection.token().is_cancelled(), negotiated_version) {
                 framed
-                    .send(shutting_down_reply(&request, version))
+                    .send(shutting_down_reply(request, version))
                     .await
                     .map_err(codec_to_io)?;
                 continue;
@@ -667,8 +669,8 @@ where
             }
         }
 
-        let dispatch = handler::dispatch_line(&line, &state, negotiated_version);
-        let dispatch = match &watched_request {
+        let dispatch = handler::dispatch_control_line(&control_line, &state, negotiated_version);
+        let dispatch = match watched_request {
             Some(request) => {
                 // Boxed: the future holds the whole request dispatch.
                 match Box::pin(dispatch_until_hangup(
@@ -788,7 +790,7 @@ where
         lines.push(line);
     }
     for line in lines {
-        let Ok(request) = serde_json::from_str::<Request>(&line) else {
+        let ControlLine::Request(request) = ControlLine::parse(&line) else {
             continue;
         };
         let version = version

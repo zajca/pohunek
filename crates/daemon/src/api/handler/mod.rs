@@ -4,8 +4,9 @@
 //! negotiates the protocol version, dispatches to the method handler, and
 //! serializes a [`protocol::Response`] back to a single line.
 //!
-//! This module is the router and transport glue: [`dispatch_line`] frames one
-//! request, [`handle_request`] fans the parsed request to the per-domain handler
+//! This module is the router and transport glue: [`ControlLine`] classifies one
+//! line with a single parse, [`dispatch_control_line`] frames the reply,
+//! [`handle_request`] fans the parsed request to the per-domain handler
 //! modules ([`session`], [`project`], [`worktree`], [`host`], [`daemon`],
 //! [`notification`], [`assistant`], [`integration`]), and the [`util`] module
 //! holds the shared parse/serialize/blocking helpers those handlers reuse. A
@@ -276,7 +277,56 @@ pub(crate) enum Dispatch {
     Attach(String),
 }
 
-/// Parse one request line and decide how the connection should proceed.
+/// One control line, classified by its single parse.
+///
+/// Classification works on the line with [`str::trim`] applied, so every
+/// caller that classifies a line ignores the same edge characters.
+#[derive(Debug)]
+pub(crate) enum ControlLine {
+    /// A blank keep-alive line.
+    Empty,
+    /// A request envelope that passed [`Request`] validation.
+    Request(Request),
+    /// An attach prelude naming the stream to redeem.
+    Attach(String),
+    /// Neither a request nor an attach prelude; the reply quotes the error of
+    /// the request parse.
+    Malformed(serde_json::Error),
+}
+
+impl ControlLine {
+    /// Classifies `line`; a request line costs exactly one JSON parse.
+    ///
+    /// The attach prelude is tried only after the request parse fails. The two
+    /// shapes are disjoint: a prelude is an object whose single key is
+    /// `attach`, and the request envelope denies unknown fields and requires
+    /// `v`, `id` and `method`.
+    pub(crate) fn parse(line: &str) -> Self {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Self::Empty;
+        }
+        match serde_json::from_str::<Request>(trimmed) {
+            Ok(request) => Self::Request(request),
+            Err(err) => match util::parse_attach_prelude(trimmed) {
+                Some(stream_id) => Self::Attach(stream_id),
+                None => Self::Malformed(err),
+            },
+        }
+    }
+}
+
+/// Classifies one request line and dispatches it with [`dispatch_control_line`].
+#[cfg(test)]
+pub(crate) async fn dispatch_line(
+    line: &str,
+    state: &DaemonState,
+    connection_version: Option<ProtocolVersion>,
+) -> Dispatch {
+    dispatch_control_line(&ControlLine::parse(line), state, connection_version).await
+}
+
+/// Decide how the connection proceeds with one classified line.
 ///
 /// Never panics and never returns an error: malformed input and version
 /// mismatches are turned into typed error responses (`Reply`) so the connection
@@ -287,32 +337,27 @@ pub(crate) enum Dispatch {
 /// line that cannot be parsed has no range of its own, so its error is stamped
 /// with that version; before the first successful request nothing is negotiated
 /// yet and the daemon's current version is the only honest stamp.
-pub(crate) async fn dispatch_line(
-    line: &str,
+pub(crate) async fn dispatch_control_line(
+    line: &ControlLine,
     state: &DaemonState,
     connection_version: Option<ProtocolVersion>,
 ) -> Dispatch {
     let error_version = connection_version.unwrap_or(PROTOCOL_VERSION);
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        // Tolerate blank keep-alive lines; reply with a framing error tied to a
-        // synthetic id so the client still gets a parseable line.
-        let resp = Response::err(
-            error_version,
-            "invalid-request",
-            ProtocolError::bad_request("empty request line"),
-        )
-        .expect("synthetic response id is valid");
-        return Dispatch::Reply(serialize_response(&resp));
-    }
-
-    if let Some(stream_id) = util::parse_attach_prelude(trimmed) {
-        return Dispatch::Attach(stream_id);
-    }
-
-    let request: Request = match serde_json::from_str(trimmed) {
-        Ok(req) => req,
-        Err(err) => {
+    let request = match line {
+        ControlLine::Request(request) => request,
+        ControlLine::Attach(stream_id) => return Dispatch::Attach(stream_id.clone()),
+        ControlLine::Empty => {
+            // Tolerate blank keep-alive lines; reply with a framing error tied
+            // to a synthetic id so the client still gets a parseable line.
+            let resp = Response::err(
+                error_version,
+                "invalid-request",
+                ProtocolError::bad_request("empty request line"),
+            )
+            .expect("synthetic response id is valid");
+            return Dispatch::Reply(serialize_response(&resp));
+        }
+        ControlLine::Malformed(err) => {
             warn!(error = %err, "failed to parse control request");
             // We cannot recover the request id from unparseable JSON; use empty.
             let resp = Response::err(
@@ -335,16 +380,16 @@ pub(crate) async fn dispatch_line(
     } else {
         None
     };
-    let resp = handle_request(&request, state).await;
+    let resp = handle_request(request, state).await;
     audit::record_request(
-        &request,
+        request,
         &resp,
         state,
         detached_session.as_ref().map(|id| id.0.as_str()),
     );
     if request.method() == method::SUBSCRIBE && resp.is_ok() {
         let version = resp.version();
-        let heartbeat = subscribe::requested_heartbeat(&request);
+        let heartbeat = subscribe::requested_heartbeat(request);
         return Dispatch::Subscribe(serialize_response(&resp), version, heartbeat);
     }
     Dispatch::Reply(serialize_response(&resp))
