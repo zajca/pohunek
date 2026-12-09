@@ -15,7 +15,7 @@
   `libghostty` feature by default since that release, the feature links the
   prebuilt library named by `LIBGHOSTTY_VT_DIR`, and a fresh core checkout has
   none, so the plain build fails. That is what the index repository's daily
-  `reprove` run failed on from `v0.46.0` until the flag landed, and what would
+  `reprove` run failed on from `v0.46.0` on, and what would
   have stopped `sign`, `admission` and step 5 of `scripts/admit` on any 0.46
   `CORE_TAG`. All ten build sites carry the flag (`sign.yml`, `admission.yml`,
   `reprove.yml`, `scripts/sign-build`, `scripts/admit`); at `v0.45.0` it

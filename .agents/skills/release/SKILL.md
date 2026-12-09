@@ -445,10 +445,9 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)):
 
     1. A pull request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index`
-       to `vX.Y.Z`, the released core tag (never a tag behind it: the file
-       sat at `v0.45.0` through 0.46.0 and the daily `reprove` run was red
-       the whole time). Owner GO to merge; the merge publishes, because the
-       sign job signs on merge. Before asking for the GO:
+       to `vX.Y.Z`, the released core tag, never a tag behind it. Owner GO to
+       merge; the merge publishes, because the sign job signs on merge.
+       Before asking for the GO:
 
        - The index builds the core's `xtask` with
          `cargo build --locked -p xtask --no-default-features` (the default
@@ -464,7 +463,14 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
        - Show that the official documents do not change: run
          `scripts/sign-build official official <work> <sequence>` on `main`
          and on the branch with the same sequence and `cmp` the two
-         `unsigned-v*.json` and `message-v*.bin` pairs.
+         `unsigned-v*.json` and `message-v*.bin` pairs under
+         `<work>/sign-input/`. The script needs `INDEX_PUBLISH_ENABLED=true`,
+         `GITHUB_REPOSITORY=pohunekd/pohunek-plugin-index` and a `GH_TOKEN`
+         in its environment, an empty `<work>` per run, and a `<sequence>`
+         above the latest `index-N` release; without the variable it prints
+         `publish=false` and builds nothing. Set locally, the variable only
+         opens the script's own gate: the script reads GitHub and writes
+         `<work>`, it signs and publishes nothing.
     2. After it merges, a pull request adding
        `official/pohunek.context.assistant/X.Y.Z.toml` with
        `kind = "context"`, the release URL, the `SHA256SUMS` digest, both
@@ -490,7 +496,7 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     | `pohunekd/pohunek-companion-android` | The pin (`pohunek_protocol_tag` in `app/src/main/res/values/config.xml`, `POHUNEK_VERSION` and the sha256 args in `container/Containerfile`, the tag in `docs/architecture.md`) moves when the release changes `PROTOCOL_VERSION` or `MIN_PROTOCOL_VERSION`, or when the app needs a feature of it; then an app release. | The app release names core vX.Y.Z, or the coordinator records why the pin stays. |
     | `pohunekd/omarchy` | No pin: `tools/verified-download.bash` installs the newest core release. Check that what the widget reads (`pohunek session list --json`) stays compatible; change and release only when it does not. | The check result is recorded; a needed change is released. |
     | `pohunekd/plugin-assistant` | Step 9. | Its release vX.Y.Z is published and the digest is in the core notes. |
-    | `pohunekd/pohunek-plugin-index` | Step 9b: the `CORE_TAG` PR, then the `pohunek.context.assistant/X.Y.Z` entry PR. | The signed `official-index-v2.json` lists the assistant entry. |
+    | `pohunekd/pohunek-plugin-index` | Step 9b: the PR moving `CORE_TAG` to `vX.Y.Z`, then the `pohunek.context.assistant/X.Y.Z` entry PR. | `CORE_TAG` names `vX.Y.Z` and the signed `official-index-v2.json` lists the assistant entry. |
     | `zajca/homebrew-pohunek` | Nothing to change: the published tag dispatches `bump.yml`, which rewrites the formula and pushes `main`. | Step 7's tap check passed for this release's bump. |
     | Hosts that run pohunek for other services (the `pohunekd/autoreview` review hosts) | Their operator gets the version and whether the protocol window requires an upgrade; upgrade on their schedule. | The operator acknowledged. |
     | pohunek.dev | `follow-release` moves the `pohunek` pin in `releases.config.json` and records the post (step 8); a manual run is `gh workflow run follow-release.yml --repo pohunekd/pohunek.dev -f product=pohunek`. The roadmap is hand-written and is reconciled in step 10b. | The site shows vX.Y.Z with the post, the roadmap names vX.Y.Z as released (step 10b), and each downstream release above once it is out. |
