@@ -100,11 +100,22 @@ fn is_word(text: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
 }
 
-/// Reads and validates the policy file at `path`.
-pub(crate) fn load_policy(path: &Path) -> Result<Policy, XtaskError> {
+/// Reads and validates the policy file at `path`, keeping only the archives of
+/// `targets`. An empty `targets` keeps the full policy; a filter that leaves no
+/// daemon archive is refused by the same validation as a malformed policy.
+pub(crate) fn load_policy_for_targets(
+    path: &Path,
+    targets: &[String],
+) -> Result<Policy, XtaskError> {
     let bytes = read_input(path, MAX_POLICY_BYTES)?;
-    let policy: Policy = serde_json::from_slice(&bytes)
+    let mut policy: Policy = serde_json::from_slice(&bytes)
         .map_err(|_cause| refuse(InputClass::Policy, Fault::Malformed, "policy"))?;
+    if !targets.is_empty() {
+        let wanted: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+        policy
+            .archives
+            .retain(|slot| wanted.contains(slot.target.as_str()));
+    }
     let malformed = |what: &str| refuse(InputClass::Policy, Fault::Malformed, what);
     if policy.schema != POLICY_SCHEMA {
         return Err(malformed("schema"));
@@ -272,5 +283,66 @@ impl Expected {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release::ReleaseError;
+
+    fn policy_path() -> std::path::PathBuf {
+        pohunek_test_support::workspace_root().join("packaging/release-policy.json")
+    }
+
+    #[test]
+    fn an_empty_filter_keeps_every_archive() {
+        let path = policy_path();
+        let full = load_policy_for_targets(&path, &[]).expect("full policy");
+        let all_targets = [
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-musl".to_owned(),
+            "aarch64-unknown-linux-gnu".to_owned(),
+            "aarch64-unknown-linux-musl".to_owned(),
+            "aarch64-apple-darwin".to_owned(),
+        ];
+        let selected = load_policy_for_targets(&path, &all_targets).expect("all targets");
+        assert_eq!(selected.archives, full.archives);
+        assert_eq!(selected.catalog_validity_days, full.catalog_validity_days);
+        assert_eq!(selected.sdk_packages, full.sdk_packages);
+    }
+
+    #[test]
+    fn targets_keep_only_their_archives_and_every_other_field() {
+        let path = policy_path();
+        let full = load_policy_for_targets(&path, &[]).expect("full policy");
+        let targets = [
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-musl".to_owned(),
+        ];
+        let filtered = load_policy_for_targets(&path, &targets).expect("filtered policy");
+        let expected: Vec<ArchiveSlot> = full
+            .archives
+            .iter()
+            .filter(|slot| targets.contains(&slot.target))
+            .cloned()
+            .collect();
+        assert_eq!(filtered.archives, expected);
+        assert_eq!(filtered.catalog_validity_days, full.catalog_validity_days);
+        assert_eq!(filtered.sdk_packages, full.sdk_packages);
+    }
+
+    #[test]
+    fn a_target_filter_that_keeps_no_daemon_archive_is_refused() {
+        let result =
+            load_policy_for_targets(&policy_path(), &["riscv64gc-unknown-linux-gnu".to_owned()]);
+        match result {
+            Err(XtaskError::Release(ReleaseError {
+                class: InputClass::Policy,
+                fault: Fault::Missing,
+                name,
+            })) => assert_eq!(name, "daemon archives"),
+            other => panic!("expected a missing daemon archive refusal, got {other:?}"),
+        }
     }
 }

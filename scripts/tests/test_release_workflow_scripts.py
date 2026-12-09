@@ -1088,35 +1088,6 @@ class NodeVersionTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (0, "22.19.0\n"))
 
 
-class PreparePolicyTests(unittest.TestCase):
-    def setUp(self):
-        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.policy = str(ROOT / "packaging" / "release-policy.json")
-
-    def test_without_targets_the_policy_is_copied_unchanged(self):
-        output = self.directory / "policy.json"
-        self.assertEqual(run("prepare-policy", self.policy, str(output)).returncode, 0)
-        self.assertEqual(output.read_bytes(), Path(self.policy).read_bytes())
-
-    def test_targets_keep_only_their_archives_and_every_other_field(self):
-        output = self.directory / "policy.json"
-        result = run("prepare-policy", self.policy, str(output), "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        original = json.loads(Path(self.policy).read_text())
-        reduced = json.loads(output.read_text())
-        self.assertEqual(
-            reduced["archives"],
-            [slot for slot in original["archives"] if slot["target"] in ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl")],
-        )
-        self.assertEqual({k: v for k, v in reduced.items() if k != "archives"}, {k: v for k, v in original.items() if k != "archives"})
-
-    def test_an_existing_output_is_refused(self):
-        output = self.directory / "policy.json"
-        output.write_text("x")
-        self.assertNotEqual(run("prepare-policy", self.policy, str(output)).returncode, 0)
-        self.assertEqual(output.read_text(), "x")
-
-
 class BuildPackagesFixture:
     """A checkout with two package directories and a stand-in xtask.
 
@@ -1384,6 +1355,58 @@ class AssembleRefusalTests(unittest.TestCase):
         self.assertFalse((self.directory / "trust").exists())
 
 
+
+class AssembleTargetsTests(unittest.TestCase):
+    """The rehearsal forwards its target filter to the assembler."""
+
+    def test_a_rehearsal_passes_the_target_filter_to_the_assembler(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        inputs = directory / "inputs"
+        inputs.mkdir()
+        calls = directory / "calls"
+        xtask = directory / "xtask"
+        xtask.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'printf \'%s\\n\' "$*" >> "$CALLS"\n'
+            'case "$1 $2" in\n'
+            '    "catalog public-key")\n'
+            "        printf 'key_id: %064d\\npublic_key: %064d\\n' 1 2 ;;\n"
+            '    "catalog anchor")\n'
+            '        prev=\n'
+            '        for arg in "$@"; do\n'
+            '            [ "$prev" = --output ] && printf \'{}\\n\' > "$arg"\n'
+            '            prev=$arg\n'
+            "        done ;;\n"
+            '    "release assemble" | "release verify-inventory") ;;\n'
+            '    *) echo "unexpected xtask call: $*" >&2; exit 2 ;;\n'
+            "esac\n"
+        )
+        xtask.chmod(0o755)
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        targets = "x86_64-unknown-linux-gnu aarch64-apple-darwin"
+        result = run(
+            "assemble",
+            "rehearsal",
+            str(inputs),
+            str(directory / "bundle"),
+            env={
+                "VERSION": "1.0.0",
+                "COMMIT": commit,
+                "XTASK": str(xtask),
+                "RUNNER_TEMP": str(directory),
+                "RUN_ID": "42",
+                "TARGETS": targets,
+                "CALLS": str(calls),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        recorded = calls.read_text().splitlines()
+        assemble = next(line for line in recorded if line.startswith("release assemble"))
+        self.assertIn(f"--targets {targets}", assemble)
+        self.assertTrue(any(line.startswith("release verify-inventory") for line in recorded))
 
 
 if __name__ == "__main__":

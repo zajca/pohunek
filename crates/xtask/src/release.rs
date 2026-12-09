@@ -41,8 +41,8 @@ use crate::attestation::{
 use crate::catalog::{build_to, io_error, read_input, sign_to, verify, write_output};
 use crate::release_inventory::{verify_bundle, write_inventory};
 use crate::release_policy::{
-    attestation_name, bundled_attestation_name, bundled_package_name, checksum_name, load_policy,
-    package_name, sdk_name, ArchiveSlot, Component, Expected, Policy,
+    attestation_name, bundled_attestation_name, bundled_package_name, checksum_name,
+    load_policy_for_targets, package_name, sdk_name, ArchiveSlot, Component, Expected, Policy,
 };
 use crate::release_tree::{
     extract_archive, read_manifest, sha256_bytes, sha256_file, verify_tree, Manifest, MANIFEST_FILE,
@@ -325,6 +325,10 @@ pub(crate) struct AssembleArgs {
     /// The checked-in `packaging/release-policy.json`.
     #[arg(long, value_name = "FILE")]
     policy: PathBuf,
+    /// Keep only the policy archives of these targets; empty keeps the full
+    /// policy. A rehearsal uses this to assemble the targets it built.
+    #[arg(long, value_name = "TARGET", value_delimiter = ' ')]
+    targets: Vec<String>,
     /// The checked-in `compat/matrix.json`.
     #[arg(long, value_name = "FILE")]
     matrix: PathBuf,
@@ -464,7 +468,7 @@ fn assemble(args: &AssembleArgs, root: &Path) -> Result<AssembleSummary, XtaskEr
     if !is_commit(&args.commit) {
         return Err(refuse(InputClass::Commit, Fault::Malformed, "commit"));
     }
-    let policy = load_policy(&args.policy)?;
+    let policy = load_policy_for_targets(&args.policy, &args.targets)?;
     let expires_at = policy
         .catalog_validity_days
         .checked_mul(SECONDS_PER_DAY)

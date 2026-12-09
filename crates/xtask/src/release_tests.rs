@@ -1209,8 +1209,11 @@ fn a_symlinked_input_is_refused_before_it_is_read() {
 
 #[test]
 fn the_checked_in_policy_lists_every_archive_the_release_workflow_builds() {
-    let policy = crate::release_policy::load_policy(&root().join("packaging/release-policy.json"))
-        .expect("policy");
+    let policy = crate::release_policy::load_policy_for_targets(
+        &root().join("packaging/release-policy.json"),
+        &[],
+    )
+    .expect("policy");
     let mut slots: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for slot in &policy.archives {
         slots

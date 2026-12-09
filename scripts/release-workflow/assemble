@@ -77,7 +77,6 @@ case $mode in
         ci_public_key=$(tr -d '\n' < packaging/catalog-trust/ci.pub)
         key_id=$(jq -r --arg key "$ci_public_key" \
             '[.roots[] | select(.public_key == $key) | .key_id] | if length == 1 then .[0] else empty end' "$anchor")
-        policy=packaging/release-policy.json
         ;;
     rehearsal)
         [ -n "${RUN_ID:-}" ] || fail "RUN_ID is required"
@@ -86,9 +85,6 @@ case $mode in
         key_file=$work/trust/seed
         anchor=$work/trust/anchor.json
         key_id=$(cat "$work/trust/key-id")
-        # shellcheck disable=SC2086
-        "$here/prepare-policy" packaging/release-policy.json "$work/policy.json" ${TARGETS:-}
-        policy=$work/policy.json
         ;;
     *) fail "mode must be release or rehearsal" ;;
 esac
@@ -96,15 +92,19 @@ case $key_id in
     '' | *[!0-9a-f]*) fail "cannot derive the signing key id" ;;
 esac
 
-"$XTASK" release assemble \
+set -- \
     --version "$VERSION" \
     --commit "$COMMIT" \
     --commit-time "$commit_time" \
-    --policy "$policy" \
+    --policy packaging/release-policy.json \
     --matrix compat/matrix.json \
     --inputs "$inputs" \
     --anchor "$anchor" \
     --key-file "$key_file" \
     --key-id "$key_id" \
     --output "$output"
+if [ -n "${TARGETS:-}" ]; then
+    set -- "$@" --targets "$TARGETS"
+fi
+"$XTASK" release assemble "$@"
 "$XTASK" release verify-inventory --dir "$output" --anchor "$anchor"
