@@ -983,14 +983,14 @@ struct TerminalCapture {
 impl TerminalCapture {
     fn new() -> Self {
         Self {
-            parser: vt100::Parser::new(PTY_ROWS, PTY_COLS, PTY_SCROLLBACK_ROWS),
+            parser: crate::vt100_parser::new(PTY_ROWS, PTY_COLS, PTY_SCROLLBACK_ROWS),
             observed_bytes: 0,
         }
     }
 
     fn feed_snapshot(&mut self, bytes: &[u8]) -> bool {
         if bytes.len() < self.observed_bytes {
-            self.parser = vt100::Parser::new(PTY_ROWS, PTY_COLS, PTY_SCROLLBACK_ROWS);
+            self.parser = crate::vt100_parser::new(PTY_ROWS, PTY_COLS, PTY_SCROLLBACK_ROWS);
             self.observed_bytes = 0;
         }
         if bytes.len() == self.observed_bytes {
@@ -1039,7 +1039,7 @@ enum PanelRenderEvent {
 impl AssistantPanelObserver {
     fn new(expected: &'static str) -> Self {
         Self {
-            parser: vt100::Parser::new(PTY_ROWS, PTY_COLS, PTY_SCROLLBACK_ROWS),
+            parser: crate::vt100_parser::new(PTY_ROWS, PTY_COLS, PTY_SCROLLBACK_ROWS),
             expected,
             observed_bytes: 0,
             visible_events: [0; 3],

@@ -817,6 +817,58 @@ fn check_golden(name: &str, model: ModelKind, trace: &Trace) {
     );
 }
 
+/// IL and DL with the cursor outside the scroll region are no-ops on the
+/// vt100 model, so rows below the region stay put.
+#[test]
+fn insert_and_delete_line_outside_the_scroll_region_leave_the_screen_unchanged() {
+    let mut tracker = TerminalTracker::with_model(ModelKind::Vt100, 5, 10);
+    tracker.feed(b"a\r\nb\r\nc\r\nd\r\ne");
+    // Region rows 2-4 (DECSTBM homes the cursor), then park below it.
+    tracker.feed(b"\x1b[2;4r\x1b[5;1H");
+    let before = tracker.snapshot(0).visible_text;
+
+    tracker.feed(b"\x1b[2L");
+    assert_eq!(
+        tracker.snapshot(0).visible_text,
+        before,
+        "IL outside region"
+    );
+    tracker.feed(b"\x1b[2M");
+    assert_eq!(
+        tracker.snapshot(0).visible_text,
+        before,
+        "DL outside region"
+    );
+}
+
+/// Shrinking the screen keeps the cursor row and the rows above it, pushing
+/// the excess top rows into scrollback instead of dropping the bottom rows.
+#[test]
+fn shrinking_the_screen_keeps_the_rows_next_to_the_cursor() {
+    let mut tracker = TerminalTracker::with_model(ModelKind::Vt100, 4, 10);
+    tracker.feed(b"1\r\n2\r\n3\r\n4");
+    tracker.resize(2, 10);
+
+    let snapshot = tracker.snapshot(0);
+    assert_eq!((snapshot.rows, snapshot.cursor_row), (2, 1));
+    assert_eq!(
+        snapshot.visible_text.lines().collect::<Vec<_>>(),
+        ["3", "4"]
+    );
+
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(4).expect("non-zero"),
+        std::num::NonZeroU16::new(10).expect("non-zero"),
+        16,
+    );
+    parser.process(b"1\r\n2\r\n3\r\n4");
+    parser.screen_mut().set_size(
+        std::num::NonZeroU16::new(2).expect("non-zero"),
+        std::num::NonZeroU16::new(10).expect("non-zero"),
+    );
+    assert_eq!(parser.screen().scrollback_len(), 2);
+}
+
 /// Golden row: every trace's state and repaint bytes match the committed
 /// `*.vt100.v<N>.*` goldens on the vt100 model.
 #[test]

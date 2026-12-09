@@ -36,7 +36,11 @@ impl ScreenTracker {
     #[must_use]
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            parser: vt100::Parser::new(
+                crate::vt100_size::dimension(rows),
+                crate::vt100_size::dimension(cols),
+                SCROLLBACK_LINES,
+            ),
             draw_parser: Some(vte::Parser::new()),
         }
     }
@@ -75,7 +79,7 @@ impl ScreenTracker {
         let mut applied = 0;
         let mut printed = false;
         let mut dirty = false;
-        let columns = usize::from(self.parser.screen().size().1);
+        let columns = usize::from(crate::vt100_size::screen_size(self.parser.screen()).1);
         let mut column = usize::from(self.parser.screen().cursor_position().1);
         for index in 0..bytes.len() {
             let mut event = ObservedFeed::default();
@@ -137,7 +141,10 @@ impl ScreenTracker {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.parser.screen_mut().set_size(rows, cols);
+        self.parser.screen_mut().set_size(
+            crate::vt100_size::dimension(rows),
+            crate::vt100_size::dimension(cols),
+        );
     }
 
     /// Discards the current grid by recreating the parser at the current size.
@@ -159,7 +166,7 @@ impl ScreenTracker {
     /// scrapes once and passes these rows to every [`crate::lines`] extractor.
     #[must_use]
     pub fn visible_lines(&self) -> Vec<String> {
-        let (rows, cols) = self.parser.screen().size();
+        let (rows, cols) = crate::vt100_size::screen_size(self.parser.screen());
 
         (0..rows)
             .map(|row| {
@@ -217,7 +224,7 @@ impl ScreenTracker {
     /// represented with spaces so region geometry remains stable.
     fn push_columns(&self, text: &mut String, row: u16, start_col: u16, width: u16) {
         let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
+        let (rows, cols) = crate::vt100_size::screen_size(screen);
         if row >= rows || start_col >= cols || width == 0 {
             return;
         }

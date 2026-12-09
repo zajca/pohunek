@@ -151,6 +151,10 @@ tarball or runs a compiler:
   `daemon` feature alone is the vt100 kit), so locally
   `LIBGHOSTTY_VT_DIR=<out-dir> cargo build` (build the pinned library into
   `<out-dir>` first, as above) links it, and CI provides it through the action.
+  The vt100 fallback runs `vt100` 0.18.1: a resize that shrinks the screen
+  keeps the cursor row and moves excess top rows into scrollback, `IL`/`DL`
+  with the cursor outside the scroll region are no-ops, and dimensions are
+  non-zero (`crates/terminal/src/vt100_size.rs` clamps a zero request to one).
   The vt100 product builds with **no Zig and no C library**: `--no-default-features`
   on the whole workspace is the library-free compile, and the shipped fallback
   binaries keep everything that is not the screen model — the

@@ -5,6 +5,8 @@
 //! standing in for the physical terminal, and assertions read that parser's
 //! cells, attributes, and cursor.
 
+use std::num::NonZeroU16;
+
 use pohunek_terminal::{step, Compositor, MenuEffect, MenuEvent, MenuKey, MenuOutcome, MenuState};
 
 const TERMINAL_COLS: u16 = 120;
@@ -45,8 +47,11 @@ impl AttachedTerminal {
     /// compositor's shadow grid and the physical terminal.
     fn new() -> Self {
         let mut compositor = Compositor::new(TERMINAL_COLS, TERMINAL_ROWS);
-        let mut physical =
-            vt100::Parser::new(TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SCROLLBACK_LINES);
+        let mut physical = vt100::Parser::new(
+            NonZeroU16::new(TERMINAL_ROWS).expect("terminal rows are non-zero"),
+            NonZeroU16::new(TERMINAL_COLS).expect("terminal cols are non-zero"),
+            TERMINAL_SCROLLBACK_LINES,
+        );
         compositor.feed(AGENT_PROMPT.as_bytes());
         physical.process(AGENT_PROMPT.as_bytes());
         Self {

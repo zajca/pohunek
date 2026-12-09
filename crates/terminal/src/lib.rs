@@ -27,6 +27,7 @@ mod program_status;
 mod query;
 mod screen;
 mod snapshot;
+mod vt100_size;
 
 #[doc(inline)]
 pub use compositor::{Compositor, OverlayFrame, OverlayLine, MIN_ROWS};
