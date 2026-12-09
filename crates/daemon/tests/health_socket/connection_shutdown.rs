@@ -211,6 +211,77 @@ async fn a_request_pipelined_behind_a_wait_is_refused_when_the_daemon_stops() {
     let _ = stopping.server.await;
 }
 
+/// A request line led by a form feed (stripped by `str::trim`, not JSON
+/// whitespace) pipelined behind a `session.wait` is refused with
+/// `daemon_shutting_down` at the signal like any other held request, and is
+/// never dispatched.
+#[tokio::test]
+async fn a_pipelined_request_led_by_a_form_feed_is_refused_when_the_daemon_stops() {
+    let captured = Captured::default();
+    let _logs = capture_logs(&captured);
+    let socket = temp_socket("conn-ff-pipelined");
+    let stopping = Stopping::start(&socket, ShutdownPlan::default()).await;
+    let mut control = connect(&socket).await;
+    let session = create_session(&mut control, &socket).await;
+    send(
+        &mut control,
+        &Request::make(
+            "wait",
+            method::SESSION_WAIT,
+            serde_json::json!({
+                "session_id": session.id,
+                "states": ["failed"],
+                "timeout_ms": 8_000,
+            }),
+        ),
+    )
+    .await;
+    let pipelined = Request::make(
+        "metadata-ff",
+        method::SESSION_SET_METADATA,
+        serde_json::json!({
+            "session_id": session.id,
+            "metadata": { PIPELINED_KEY: "metadata-ff" },
+        }),
+    );
+    control
+        .send(format!(
+            "\u{c}{}",
+            serde_json::to_string(&pipelined).expect("serialize request")
+        ))
+        .await
+        .expect("send the form-feed request");
+    wait_until("the wait to park in the daemon", || async {
+        captured.text().contains(WAIT_PARKED).then_some(())
+    })
+    .await;
+
+    stopping.raise_signal();
+
+    assert_shutting_down(next_reply(&mut control).await, "the wait");
+    assert_shutting_down(
+        next_reply(&mut control).await,
+        "the pipelined form-feed request",
+    );
+    assert!(
+        next_reply(&mut control).await.is_none(),
+        "the connection ends after the replies"
+    );
+    let listed = stopping.registry.list().await;
+    let metadata = &listed
+        .iter()
+        .find(|info| info.id == session.id)
+        .expect("the session is listed")
+        .metadata;
+    assert!(
+        !metadata.contains_key(PIPELINED_KEY),
+        "the pipelined request was dispatched: {metadata:?}"
+    );
+    let report = stopping.tasks.run(&stopping.registry).await;
+    assert!(report.is_quiescent(), "{report:?}");
+    let _ = stopping.server.await;
+}
+
 /// An idle connection and an event subscription are at EOF at the signal, and
 /// the daemon's shutdown then finds no connection running.
 #[tokio::test]
