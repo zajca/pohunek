@@ -777,14 +777,14 @@ impl Expected {
     }
 
     /// Whether `path` is the job's executable, or that file in the version
-    /// directory a repair moved aside ([`pohunek_paths::is_set_aside_copy`]).
+    /// directory a repair moved aside ([`crate::paths::is_set_aside_copy`]).
     fn matches_executable(&self, path: &Path) -> bool {
         path == self.executable
             || self.canonical.as_deref() == Some(path)
             || self
                 .canonical
                 .as_deref()
-                .is_some_and(|canonical| pohunek_paths::is_set_aside_copy(canonical, path))
+                .is_some_and(|canonical| crate::paths::is_set_aside_copy(canonical, path))
     }
 }
 

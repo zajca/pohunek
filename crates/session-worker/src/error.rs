@@ -15,7 +15,7 @@ pub enum WorkerError {
     Config(#[from] ConfigError),
     /// XDG path resolution failed.
     #[error("failed to resolve worker paths: {0}")]
-    Paths(#[from] pohunek_paths::PathError),
+    Paths(#[from] pohunek_platform::paths::PathError),
     /// A trusted descriptor-relative filesystem operation failed.
     #[error("trusted filesystem operation failed: {0}")]
     TrustedFilesystem(#[from] pohunek_platform::filesystem::FsError),
@@ -47,7 +47,7 @@ pub enum WorkerError {
     },
     /// Bounded structured logging could not be initialized.
     #[error("failed to initialize bounded worker logging: {0}")]
-    Logging(#[from] pohunek_logging::Error),
+    Logging(#[from] pohunek_platform::logging::Error),
     /// The private Unix endpoint failed.
     #[error("worker socket operation failed for {}: {source}", path.display())]
     Socket {

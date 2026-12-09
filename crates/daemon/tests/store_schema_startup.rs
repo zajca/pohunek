@@ -194,8 +194,8 @@ async fn a_pending_legacy_manifest_and_record_less_bindings_are_left_untouched()
         .store
         .parent()
         .expect("data dir")
-        .join(pohunek_paths::MIGRATIONS_SUBDIR)
-        .join(pohunek_paths::LEGACY_MANIFEST_NAME);
+        .join(pohunek_platform::paths::MIGRATIONS_SUBDIR)
+        .join(pohunek_platform::paths::LEGACY_MANIFEST_NAME);
     fs::create_dir_all(manifest.parent().expect("migrations dir")).expect("create migrations dir");
     fs::write(&manifest, b"{\"schema_version\":1}\n").expect("write manifest");
 

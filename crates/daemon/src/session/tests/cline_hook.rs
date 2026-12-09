@@ -276,7 +276,7 @@ impl Rig {
         let trace = self
             .state_root
             .join(&self.session.id.0)
-            .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME);
+            .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME);
         fs::read_to_string(trace).unwrap_or_default()
     }
 

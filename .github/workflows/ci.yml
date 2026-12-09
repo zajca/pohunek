@@ -427,10 +427,10 @@ jobs:
       # Linux clippy on the arm64 host lints the lane packages natively,
       # where their aarch64 code paths compile.
       - name: Lint the Arm64 lane packages
-        run: cargo clippy --locked -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker --all-targets -- -D warnings
+        run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker --all-targets -- -D warnings
 
       - name: Run the worker and platform contract tests
-        run: cargo nextest run --locked --profile ci -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker
+        run: cargo nextest run --locked --profile ci -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker
 
       # The installer acceptance of issue #2557: the daemon packaging suite
       # stages a synthetic archive and runs `packaging/install-daemon.sh`
@@ -550,7 +550,7 @@ jobs:
       # lint is not replaced by scripts/darwin-check, which runs --all-features.
       # pohunek-worker-protocol must stay free of platform code (issue #98).
       - name: Lint macOS lane packages
-        run: cargo clippy --locked -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --all-targets -- -D warnings
+        run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --all-targets -- -D warnings
 
       # One archive holds the test binaries of the nine lane packages, and the
       # binaries the tests spawn by path. The macos profile in
@@ -558,7 +558,7 @@ jobs:
       # test group for the run below.
       - name: Build macOS lane archive
         if: ${{ !cancelled() }}
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
+        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
 
       # Designated `macos-dev` saver (#2774): the members of that bucket archive
       # and run a wider package set, so this step widens the dev tree they
@@ -618,7 +618,7 @@ jobs:
       # natively, where their Darwin code paths are compiled.
       - name: Run macOS lane doctests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --doc -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck
+        run: cargo test --locked --doc -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck
 
       - name: Test the root-only trust rejections
         if: ${{ !cancelled() }}
@@ -764,7 +764,7 @@ jobs:
         run: /bin/launchctl print "gui/$(id -u)" >/dev/null
 
       - name: Build macOS tier archive
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
+        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
 
       # Covers all 14 macOS packages: the lane's nine and the tier's five.
       - name: Check macOS partition
@@ -1796,11 +1796,9 @@ jobs:
             macos:
               - 'Cargo.toml'
               - 'crates/platform/**'
-              - 'crates/paths/**'
               - 'crates/worker-protocol/**'
               - 'crates/session-worker/**'
               - 'crates/terminal/**'
-              - 'crates/logging/**'
               - 'crates/service-config/**'
               - 'crates/test-support/**'
               - 'crates/shape-guard/**'
@@ -1813,7 +1811,6 @@ jobs:
               - 'crates/netbird/**'
               - 'crates/overlay/**'
               - 'crates/overlay-tailscale/**'
-              - 'crates/prompt/**'
               - 'crates/assistant/**'
               - 'crates/package/**'
               - 'scripts/acceptance/**'
@@ -1841,11 +1838,9 @@ jobs:
             # so a toolchain-only diff still keeps the lane.
             macos_tests:
               - 'crates/platform/tests/**'
-              - 'crates/paths/tests/**'
               - 'crates/worker-protocol/tests/**'
               - 'crates/session-worker/tests/**'
               - 'crates/terminal/tests/**'
-              - 'crates/logging/tests/**'
               - 'crates/service-config/tests/**'
               - 'crates/test-support/tests/**'
               - 'crates/shape-guard/tests/**'
@@ -1858,7 +1853,6 @@ jobs:
               - 'crates/netbird/tests/**'
               - 'crates/overlay/tests/**'
               - 'crates/overlay-tailscale/tests/**'
-              - 'crates/prompt/tests/**'
               - 'crates/assistant/tests/**'
               - 'crates/package/tests/**'
             # Native macOS release packaging (issue #104): PRs gate the archive
@@ -2078,7 +2072,6 @@ jobs:
               - 'crates/cli/**'
               - 'crates/client/**'
               - 'crates/platform/**'
-              - 'crates/paths/**'
               - 'crates/service-config/**'
               - 'crates/terminal/**'
               - 'scripts/upgrade-test'

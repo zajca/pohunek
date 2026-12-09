@@ -17,7 +17,7 @@ const STAGING_NAME_ATTEMPTS: usize = 16;
 /// Random bytes encoded in internal staging names.
 const STAGING_RANDOM_BYTES: usize = 8;
 // Socket path validation measures staged binds by this suffix length.
-const _: () = assert!(STAGING_RANDOM_BYTES * 2 == pohunek_paths::STAGED_SOCKET_SUFFIX_CHARS);
+const _: () = assert!(STAGING_RANDOM_BYTES * 2 == crate::paths::STAGED_SOCKET_SUFFIX_CHARS);
 /// Link counts a validated regular file may have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Links {
@@ -2322,13 +2322,13 @@ const ENDPOINT_GROUP_OTHER_ACCESS_MASK: u32 = 0o077;
 ///
 /// # Errors
 ///
-/// Returns [`pohunek_paths::PathError::UnsafeSocketEndpoint`] for the first
+/// Returns [`crate::paths::PathError::UnsafeSocketEndpoint`] for the first
 /// entry or ancestor that fails.
 pub fn verify_private_socket_endpoint(
     runtime_dir: &Path,
     socket: &Path,
     effective_uid: u32,
-) -> Result<(), pohunek_paths::PathError> {
+) -> Result<(), crate::paths::PathError> {
     validate_private_endpoint_entry(runtime_dir, EntryKind::Directory, effective_uid)
         .map_err(|error| endpoint_path_error(runtime_dir, &error))?;
     validate_private_endpoint_entry(socket, EntryKind::Socket, effective_uid)
@@ -2486,9 +2486,9 @@ fn fs_error_path(error: &FsError) -> Option<&Path> {
 /// Maps an [`FsError`] of the endpoint walk to the endpoint's typed path error.
 ///
 /// A failure naming a path other than the endpoint entry itself is an ancestor
-/// failure and reports [`pohunek_paths::UnsafeEndpointReason::UnsafeAncestor`].
-fn endpoint_path_error(path: &Path, error: &FsError) -> pohunek_paths::PathError {
-    use pohunek_paths::UnsafeEndpointReason;
+/// failure and reports [`crate::paths::UnsafeEndpointReason::UnsafeAncestor`].
+fn endpoint_path_error(path: &Path, error: &FsError) -> crate::paths::PathError {
+    use crate::paths::UnsafeEndpointReason;
     let is_ancestor = fs_error_path(error).is_some_and(|named| named != path);
     let reason = if is_ancestor {
         UnsafeEndpointReason::UnsafeAncestor
@@ -2523,7 +2523,7 @@ fn endpoint_path_error(path: &Path, error: &FsError) -> pohunek_paths::PathError
             _ => UnsafeEndpointReason::Unreadable(io::ErrorKind::Other),
         }
     };
-    pohunek_paths::PathError::UnsafeSocketEndpoint {
+    crate::paths::PathError::UnsafeSocketEndpoint {
         path: path.to_path_buf(),
         reason,
     }

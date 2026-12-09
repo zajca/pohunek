@@ -244,9 +244,10 @@ fn bootstrap_records_are_owner_private_and_restart_stable() {
     let reference = first.approval_key_reference().clone();
     drop(first);
 
-    let host = temp.path().join(pohunek_paths::HOST_STATE_SUBDIR);
+    let host = temp.path().join(pohunek_platform::paths::HOST_STATE_SUBDIR);
     let identity: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(host.join(pohunek_paths::HOST_IDENTITY_NAME)).expect("read identity record"),
+        &std::fs::read(host.join(pohunek_platform::paths::HOST_IDENTITY_NAME))
+            .expect("read identity record"),
     )
     .expect("decode identity record");
     assert_eq!(identity["format_version"], 2);
@@ -256,10 +257,10 @@ fn bootstrap_records_are_owner_private_and_restart_stable() {
         PRIVATE_DIRECTORY_MODE
     );
     for name in [
-        pohunek_paths::HOST_IDENTITY_NAME,
-        pohunek_paths::HOST_APPROVAL_KEY_NAME,
-        pohunek_paths::HOST_GOVERNANCE_NAME,
-        pohunek_paths::HOST_STATE_LOCK_NAME,
+        pohunek_platform::paths::HOST_IDENTITY_NAME,
+        pohunek_platform::paths::HOST_APPROVAL_KEY_NAME,
+        pohunek_platform::paths::HOST_GOVERNANCE_NAME,
+        pohunek_platform::paths::HOST_STATE_LOCK_NAME,
     ] {
         assert_eq!(
             std::fs::metadata(host.join(name))
@@ -307,8 +308,8 @@ fn concurrent_first_start_waits_for_the_locked_bootstrap_then_converges() {
     let identity: serde_json::Value = serde_json::from_slice(
         &std::fs::read(
             temp.path()
-                .join(pohunek_paths::HOST_STATE_SUBDIR)
-                .join(pohunek_paths::HOST_IDENTITY_NAME),
+                .join(pohunek_platform::paths::HOST_STATE_SUBDIR)
+                .join(pohunek_platform::paths::HOST_IDENTITY_NAME),
         )
         .expect("read finalized identity"),
     )

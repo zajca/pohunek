@@ -185,7 +185,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pohunek_paths::InstallLayout;
+use pohunek_platform::paths::{self, InstallLayout};
 use pohunek_platform::process::{HostInspector, Pid, ProcessIdentity, ProcessInspector};
 use pohunek_platform::supervisor::{
     self, JobDefinition, Namespace, ServiceObservation, ServiceState, WorkerKey,
@@ -231,20 +231,17 @@ pub(crate) mod refresh_path;
 /// Names match the daemon's store (`metadata.jsonl`) and event log
 /// directory (`events`). Worktrees, notifications, and configuration are
 /// never purged: they may hold the owner's work. The store's pre-migration
-/// backups (`pohunek_paths::is_schema_backup_artifact`) are full copies of it
+/// backups (`paths::is_schema_backup_artifact`) are full copies of it
 /// and are purged with it, alongside crashed store-write copies and imported
 /// legacy-manifest archives. Unrecognized data entries are retained and reported.
-const PURGED_DATA_FILES: [&str; 1] = [pohunek_paths::METADATA_STORE_NAME];
+const PURGED_DATA_FILES: [&str; 1] = [paths::METADATA_STORE_NAME];
 
 /// Durable metadata directories `--purge` removes from the data directory.
 const PURGED_DATA_DIRS: [&str; 1] = ["events"];
 
 /// Durable metadata directories `--purge` removes from the state directory:
 /// worker journals and the host identity.
-const PURGED_STATE_DIRS: [&str; 2] = [
-    pohunek_paths::WORKERS_SUBDIR,
-    pohunek_paths::HOST_STATE_SUBDIR,
-];
+const PURGED_STATE_DIRS: [&str; 2] = [paths::WORKERS_SUBDIR, paths::HOST_STATE_SUBDIR];
 
 /// Options of `pohunek service uninstall`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4712,20 +4709,19 @@ fn purge_store_artifacts(
     purge_recognized_entries(
         data,
         report,
-        |name| pohunek_paths::is_metadata_store_temp(pohunek_paths::METADATA_STORE_NAME, name),
+        |name| paths::is_metadata_store_temp(paths::METADATA_STORE_NAME, name),
         false,
     )?;
-    let migrations = match data
-        .open_child_owner_safe(pohunek_paths::MIGRATIONS_SUBDIR, layout::FORBIDDEN_BITS)
-    {
-        Ok(directory) => directory,
-        Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(()),
-        Err(source) => return Err(super::error::fs_error("open migrations for purge", source)),
-    };
+    let migrations =
+        match data.open_child_owner_safe(paths::MIGRATIONS_SUBDIR, layout::FORBIDDEN_BITS) {
+            Ok(directory) => directory,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(()),
+            Err(source) => return Err(super::error::fs_error("open migrations for purge", source)),
+        };
     purge_recognized_entries(
         &migrations,
         report,
-        pohunek_paths::is_imported_manifest_archive,
+        paths::is_imported_manifest_archive,
         true,
     )
 }
@@ -4765,7 +4761,7 @@ fn schema_backups(
     let mut backups: Vec<String> = names
         .iter()
         .filter_map(|name| name.to_str())
-        .filter(|name| pohunek_paths::is_schema_backup_artifact(store, name))
+        .filter(|name| paths::is_schema_backup_artifact(store, name))
         .map(str::to_owned)
         .collect();
     backups.sort();

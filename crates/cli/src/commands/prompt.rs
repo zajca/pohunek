@@ -8,8 +8,8 @@ use std::fs;
 use std::io::{self, Read as _};
 use std::path::Path;
 
-use pohunek_prompt::link::{SessionLinkKind, SessionLinkMetadata, SessionLinkProvider};
-use pohunek_prompt::Provider;
+use crate::prompt::link::{SessionLinkKind, SessionLinkMetadata, SessionLinkProvider};
+use crate::prompt::Provider;
 
 use crate::error::CliError;
 
@@ -29,7 +29,7 @@ pub(crate) fn render_prompt(
     let template = fs::read_to_string(template_file)?;
     let mut context_json = String::new();
     io::stdin().read_to_string(&mut context_json)?;
-    Ok(pohunek_prompt::render(
+    Ok(crate::prompt::render(
         template,
         provider,
         item_id,
@@ -52,7 +52,7 @@ pub(crate) fn link_metadata(
 ) -> Result<String, CliError> {
     let mut context_json = String::new();
     io::stdin().read_to_string(&mut context_json)?;
-    let branch = pohunek_prompt::link::branch_from_provider_json(provider, &context_json)?;
+    let branch = crate::prompt::link::branch_from_provider_json(provider, &context_json)?;
     let (link_provider, link_kind) = match provider {
         Provider::LinearIssue => (SessionLinkProvider::Linear, SessionLinkKind::Issue),
         Provider::GitHubPr => (SessionLinkProvider::GitHub, SessionLinkKind::PullRequest),

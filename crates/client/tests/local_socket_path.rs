@@ -20,7 +20,7 @@ use pohunek_client::{
 use serde::Deserialize;
 use tokio::net::UnixListener;
 
-const CONTRACT: &str = include_str!("../../paths/fixtures/runtime-paths.json");
+const CONTRACT: &str = include_str!("../../platform/fixtures/runtime-paths.json");
 
 /// Directory the daemon creates below `XDG_RUNTIME_DIR`.
 const APP_DIR: &str = "pohunek";

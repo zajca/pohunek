@@ -130,7 +130,7 @@ impl Host {
         public_dir(&version);
         let recorder = format!("#!/bin/sh\necho \"$@\" > '{}'\n", self.marker().display());
         for binary in BINARIES {
-            let body = if binary == pohunek_paths::DAEMON_EXECUTABLE_NAME {
+            let body = if binary == pohunek_platform::paths::DAEMON_EXECUTABLE_NAME {
                 recorder.as_str()
             } else {
                 "#!/bin/sh\nexit 0\n"

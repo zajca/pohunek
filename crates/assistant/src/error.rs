@@ -17,7 +17,9 @@ pub enum AssistantError {
     MissingEnv { var: String },
     /// The application path configuration is invalid.
     #[error("invalid application path configuration: {source}")]
-    Paths { source: pohunek_paths::PathError },
+    Paths {
+        source: pohunek_platform::paths::PathError,
+    },
     /// A remote launch needs a project or repo target.
     #[error("remote assistant launch on `{host}` requires a project or repo target")]
     RemoteAssistantTargetRequired { host: String },

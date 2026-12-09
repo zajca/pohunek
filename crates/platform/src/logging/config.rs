@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-10-12
 
-use crate::{Error, Files, Legacy, Policy};
+use super::{Error, Files, Legacy, Policy};
 
 /// Maximum bytes in one daemon log file.
 ///

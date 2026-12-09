@@ -67,14 +67,14 @@ pub(super) enum Deletion {
 /// Whether `name` is a worker journal file.
 fn is_journal_file(name: &str) -> bool {
     name.strip_suffix(".json")
-        .is_some_and(|stem| pohunek_paths::valid_worker_id(stem).is_some())
+        .is_some_and(|stem| pohunek_platform::paths::valid_worker_id(stem).is_some())
 }
 
 /// Whether `name` is a file a journal directory may hold.
 fn is_journal_directory_name(name: &str) -> bool {
     is_journal_file(name)
-        || pohunek_paths::parse_journal_temp_name(name).is_some()
-        || pohunek_paths::is_launch_input_entry(name)
+        || pohunek_platform::paths::parse_journal_temp_name(name).is_some()
+        || pohunek_platform::paths::is_launch_input_entry(name)
 }
 
 /// Deletes the journal directory of `session_id` below `state_root`.
@@ -91,7 +91,7 @@ pub(super) fn remove_session_journals(
     let Some(root) = open_journal_root(state_root)? else {
         return Ok(Deletion::Missing);
     };
-    if pohunek_paths::valid_worker_session_id(session_id).is_none() {
+    if pohunek_platform::paths::valid_worker_session_id(session_id).is_none() {
         return Ok(Deletion::Missing);
     }
     delete_session_directory(&root, state_root, session_id).map_err(std::io::Error::other)
@@ -104,7 +104,8 @@ fn delete_session_directory(
     session_id: &str,
 ) -> FsResult<Deletion> {
     let sequence = TOMBSTONE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let tombstone = pohunek_paths::worker_tombstone_name(session_id, std::process::id(), sequence);
+    let tombstone =
+        pohunek_platform::paths::worker_tombstone_name(session_id, std::process::id(), sequence);
     match root.move_no_replace_unsynced(session_id, root, &tombstone) {
         Ok(MoveOutcome::Moved) => {}
         Ok(MoveOutcome::DestinationExists | _) => return Ok(Deletion::Missing),
@@ -216,7 +217,7 @@ impl Collection<'_> {
             let Some(text) = name.to_str() else {
                 continue;
             };
-            if pohunek_paths::parse_worker_tombstone(text).is_some() {
+            if pohunek_platform::paths::parse_worker_tombstone(text).is_some() {
                 match finish_tombstone(&root, self.state_root, text) {
                     Ok(Deletion::Deleted(reclaimed)) => {
                         summary.tombstones += 1;
@@ -231,7 +232,7 @@ impl Collection<'_> {
                 }
                 continue;
             }
-            if pohunek_paths::valid_worker_session_id(text).is_none() {
+            if pohunek_platform::paths::valid_worker_session_id(text).is_none() {
                 continue;
             }
             self.visit_directory(&root, text, &pids, &mut summary);
@@ -264,7 +265,7 @@ impl Collection<'_> {
                 remaining.push(entry);
                 continue;
             };
-            let Some((_, pid)) = pohunek_paths::parse_journal_temp_name(name) else {
+            let Some((_, pid)) = pohunek_platform::paths::parse_journal_temp_name(name) else {
                 remaining.push(entry);
                 continue;
             };
@@ -345,7 +346,7 @@ impl Collection<'_> {
         for entry in remaining {
             match entry.to_str() {
                 Some(name) if is_journal_file(name) => journal_files += 1,
-                Some(name) if pohunek_paths::is_launch_input_entry(name) => {}
+                Some(name) if pohunek_platform::paths::is_launch_input_entry(name) => {}
                 _ => return Err(Kept::Unreadable),
             }
         }

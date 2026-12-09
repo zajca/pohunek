@@ -74,7 +74,7 @@ impl HermesHost {
         private_directory(&hermes_home);
         let state_dir = root.join("state").join("pohunek");
         private_directory(&state_dir);
-        let plugins = state_dir.join(pohunek_paths::PLUGINS_SUBDIR);
+        let plugins = state_dir.join(pohunek_platform::paths::PLUGINS_SUBDIR);
 
         install_official_hermes(&plugins);
 

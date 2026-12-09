@@ -22,9 +22,9 @@ use super::{
     HostStateDir, HostStateError, HostStateLock,
 };
 
-const IDENTITY_RECORD: &str = pohunek_paths::HOST_IDENTITY_NAME;
-const APPROVAL_KEY_RECORD: &str = pohunek_paths::HOST_APPROVAL_KEY_NAME;
-const GOVERNANCE_RECORD: &str = pohunek_paths::HOST_GOVERNANCE_NAME;
+const IDENTITY_RECORD: &str = pohunek_platform::paths::HOST_IDENTITY_NAME;
+const APPROVAL_KEY_RECORD: &str = pohunek_platform::paths::HOST_APPROVAL_KEY_NAME;
+const GOVERNANCE_RECORD: &str = pohunek_platform::paths::HOST_GOVERNANCE_NAME;
 /// Domain-separated local proof used only to verify the retained signer path.
 ///
 /// This fixed public payload can never be interpreted as a governance command
@@ -378,7 +378,7 @@ fn acquire_lock(directory: &HostStateDir) -> Result<HostStateLock, HostStateRepo
             }
             Err(source) => {
                 return Err(HostStateRepositoryError::Persistence {
-                    record: pohunek_paths::HOST_STATE_LOCK_NAME,
+                    record: pohunek_platform::paths::HOST_STATE_LOCK_NAME,
                     source,
                 });
             }

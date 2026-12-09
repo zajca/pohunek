@@ -21,7 +21,7 @@ import {
 } from "./mock-daemon";
 
 /**
- * The SDK runtime-path resolver against the shared Rust `pohunek-paths` fixture
+ * The SDK runtime-path resolver against the shared Rust `pohunek_platform::paths` fixture
  * and a real daemon: an isolated child process starts with a fixture case's
  * environment, resolves the daemon socket through the public SDK surface and
  * connects a real client to it. Resolution agreement with the paths crate and
@@ -43,7 +43,7 @@ const SDK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CHILD_TIMEOUT_MS = 3_000;
 const FIXTURE_PATH = resolve(
   dirname(fileURLToPath(import.meta.url)),
-  "../../../../crates/paths/fixtures/runtime-paths.json",
+  "../../../../crates/platform/fixtures/runtime-paths.json",
 );
 
 const CHILD_SCRIPT = `

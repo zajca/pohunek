@@ -796,9 +796,9 @@ async fn stale_refused_socket_without_job_recovers_but_silent_job_stays_conflict
     let lost_socket = fixture
         .paths
         .runtime_dir
-        .join(pohunek_paths::WORKERS_SUBDIR)
+        .join(pohunek_platform::paths::WORKERS_SUBDIR)
         .join(&lost)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     assert!(
         std::fs::symlink_metadata(&lost_socket)
             .expect("dead worker left its socket")
@@ -837,12 +837,12 @@ async fn stale_refused_socket_without_job_recovers_but_silent_job_stays_conflict
     let silent_dir = fixture
         .paths
         .runtime_dir
-        .join(pohunek_paths::WORKERS_SUBDIR)
+        .join(pohunek_platform::paths::WORKERS_SUBDIR)
         .join(silent);
     std::fs::create_dir_all(&silent_dir).expect("silent worker directory");
     std::fs::set_permissions(&silent_dir, std::fs::Permissions::from_mode(0o700))
         .expect("private silent worker directory");
-    let silent_socket = silent_dir.join(pohunek_paths::WORKER_SOCKET_NAME);
+    let silent_socket = silent_dir.join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     drop(UnixListener::bind(&silent_socket).expect("bind a stale silent socket"));
     let logs = backend::worker_logs(&fixture.paths, &fixture.namespace(), &key);
     let silent_process = start_running(&fixture, &*fixture.workers, logs, &key).await;
@@ -1839,14 +1839,14 @@ impl IncompatiblePeer {
         let workers = fixture
             .paths
             .runtime_dir
-            .join(pohunek_paths::WORKERS_SUBDIR);
+            .join(pohunek_platform::paths::WORKERS_SUBDIR);
         let directory = workers.join(session_id);
         std::fs::create_dir_all(&directory).expect("create the worker directory");
         for path in [&workers, &directory] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
                 .expect("private worker directory");
         }
-        let socket = directory.join(pohunek_paths::WORKER_SOCKET_NAME);
+        let socket = directory.join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind the peer");
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .expect("private peer socket");

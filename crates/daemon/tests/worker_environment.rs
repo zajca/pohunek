@@ -159,7 +159,7 @@ impl Fixture {
             .root
             .join("runtime/pohunek/workers")
             .join(&self.session_id)
-            .join(pohunek_paths::WORKER_SOCKET_NAME);
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         let child = std::cell::RefCell::new(&mut self.worker);
         let session_id = &self.session_id;
         wait_until("the worker to accept a controller", || async {
@@ -249,7 +249,7 @@ impl Fixture {
         self.root
             .join("runtime/pohunek/workers")
             .join(&self.session_id)
-            .join(pohunek_paths::WORKER_SOCKET_NAME)
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME)
             .to_str()
             .expect("UTF-8 fixture path")
             .to_owned()
@@ -303,7 +303,7 @@ async fn current_worker_child_gets_only_base_term_profile_and_identity() {
     let worker = fixture.connect(CURRENT_VERSION).await;
     assert_eq!(worker.selected_version().await, CURRENT_VERSION);
     let worker_id = worker.worker_id().await;
-    assert!(pohunek_paths::valid_worker_id(worker_id.as_str()).is_some());
+    assert!(pohunek_platform::paths::valid_worker_id(worker_id.as_str()).is_some());
     let initialize = fixture.initialize(worker_id.clone());
 
     let environment = child_environment(&worker, initialize).await;
@@ -318,7 +318,8 @@ async fn current_worker_child_gets_only_base_term_profile_and_identity() {
     // The shared hook failure trace lives in the pohunek log directory,
     // `$XDG_STATE_HOME/pohunek/logs`.
     let hook_trace = fixture.root.join("state/pohunek/logs/pohunek-hooks.jsonl");
-    let hook_trace_max_bytes = pohunek_logging::config::HOOK_TRACE_MAX_FILE_BYTES.to_string();
+    let hook_trace_max_bytes =
+        pohunek_platform::logging::config::HOOK_TRACE_MAX_FILE_BYTES.to_string();
     let background_label_max_bytes =
         pohunek_worker_protocol::BACKGROUND_LABEL_MAX_BYTES.to_string();
     let background_program_max_bytes =

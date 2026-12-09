@@ -1129,7 +1129,7 @@ impl ReleasedWorker {
             .as_ref()
             .expect("the fixture's worker runtime root")
             .join(&id.0)
-            .join(pohunek_paths::WORKER_SOCKET_NAME);
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         Self {
             restarted,
             id,
@@ -6195,8 +6195,8 @@ async fn startup_collects_orphaned_journals_and_keeps_the_rest() {
     // unfinished write) beside the journals.
     let changed = std::time::SystemTime::now() - aged;
     for name in [
-        pohunek_paths::launch_input_file_name("overlay.json"),
-        pohunek_paths::launch_input_temp_name("overlay.json"),
+        pohunek_platform::paths::launch_input_file_name("overlay.json"),
+        pohunek_platform::paths::launch_input_temp_name("overlay.json"),
     ] {
         let path = orphan.join(name);
         fs::write(&path, b"{}").expect("write a launch-input file");

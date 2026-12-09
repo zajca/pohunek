@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pohunek_paths::{BasePaths, PathEnv, HOME, XDG_RUNTIME_DIR};
 use pohunek_platform::filesystem::TrustedDir;
+use pohunek_platform::paths::{BasePaths, PathEnv, HOME, XDG_RUNTIME_DIR};
 use pohunek_platform::shell_env::{
     login_environment, login_environment_with, resolve_search_path, LoginEnvironment,
     LoginEnvironmentError, LoginShellSpec, PathPolicy, SearchPath, DARWIN_FALLBACK_DIRECTORIES,
@@ -476,11 +476,20 @@ impl Context {
     pub fn bootstrap_environment(&self) -> Result<BTreeMap<String, String>, Error> {
         let roots: [(&'static str, Option<&Path>); 6] = [
             (XDG_RUNTIME_DIR, self.runtime_base.as_deref()),
-            (pohunek_paths::XDG_STATE_HOME, self.paths.state_dir.parent()),
-            (pohunek_paths::XDG_DATA_HOME, self.paths.data_dir.parent()),
-            (pohunek_paths::XDG_CACHE_HOME, self.paths.cache_dir.parent()),
             (
-                pohunek_paths::XDG_CONFIG_HOME,
+                pohunek_platform::paths::XDG_STATE_HOME,
+                self.paths.state_dir.parent(),
+            ),
+            (
+                pohunek_platform::paths::XDG_DATA_HOME,
+                self.paths.data_dir.parent(),
+            ),
+            (
+                pohunek_platform::paths::XDG_CACHE_HOME,
+                self.paths.cache_dir.parent(),
+            ),
+            (
+                pohunek_platform::paths::XDG_CONFIG_HOME,
                 Some(self.paths.config_home.as_path()),
             ),
             (HOME, self.home.as_deref()),
@@ -673,9 +682,9 @@ fn unusable(var: &str, path: &Path, detail: String) -> Error {
     }
 }
 
-fn path_error(error: pohunek_paths::PathError) -> Error {
+fn path_error(error: pohunek_platform::paths::PathError) -> Error {
     match error {
-        pohunek_paths::PathError::MissingEnv { var } => Error::MissingEnv { var },
+        pohunek_platform::paths::PathError::MissingEnv { var } => Error::MissingEnv { var },
         other => Error::Paths(other),
     }
 }
@@ -684,7 +693,7 @@ fn path_error(error: pohunek_paths::PathError) -> Error {
 pub(crate) mod tests {
     use std::ffi::OsString;
 
-    use pohunek_paths::Platform;
+    use pohunek_platform::paths::Platform;
 
     use super::*;
 

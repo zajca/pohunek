@@ -32,7 +32,7 @@ pub(crate) enum CliError {
 
     /// A configured application path violates the shared platform contract.
     #[error("invalid application path configuration: {0}")]
-    Paths(#[source] pohunek_paths::PathError),
+    Paths(#[source] pohunek_platform::paths::PathError),
 
     /// The daemon socket could not be reached (likely not running).
     ///
@@ -78,7 +78,7 @@ pub(crate) enum CliError {
 
     /// Prompt rendering failed before any daemon request was made.
     #[error(transparent)]
-    Prompt(#[from] pohunek_prompt::Error),
+    Prompt(#[from] crate::prompt::Error),
 
     /// A local Hermes operator-plugin action failed without exposing local paths
     /// or controlled subprocess output.

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use pohunek_paths::{
+use pohunek_platform::paths::{
     longest_staged_socket_path, validate_socket_path, validate_staged_socket_path,
     worker_socket_path, BasePaths, InvalidPathReason, PathEnv, PathError, Platform, SocketKind,
     STAGED_SOCKET_PREFIX, STAGED_SOCKET_SUFFIX_CHARS, WORKERS_SUBDIR, WORKER_SOCKET_NAME,

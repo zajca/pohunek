@@ -36,13 +36,11 @@ pohunek-hostcheck = { workspace = true }
 pohunek-knowledge = { workspace = true }
 pohunek-protocol = { workspace = true }
 pohunek-package = { workspace = true }
-pohunek-paths = { workspace = true }
 pohunek-platform = { workspace = true }
 pohunek-service-config = { workspace = true }
 pohunek-session-worker = { workspace = true }
 pohunek-worker-protocol = { workspace = true }
 pohunek-client = { workspace = true }
-pohunek-prompt = { workspace = true }
 pohunek-terminal = { workspace = true, default-features = false }
 pohunek-assistant = { workspace = true }
 serde = { workspace = true }
@@ -103,5 +101,3 @@ ed25519-dalek = { workspace = true }
 # `release_upgrade.rs` reads the previous release's archive, whose frame the
 # current encoder does not reproduce, without the strict canonical reader.
 ruzstd = { workspace = true }
-# `session_process_api.rs` writes daemon log files with the real writer.
-pohunek-logging = { workspace = true }

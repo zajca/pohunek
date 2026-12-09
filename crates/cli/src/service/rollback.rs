@@ -13,8 +13,8 @@
 
 // Rust guideline compliant 2026-10-09
 
-use pohunek_paths::{InstallLayout, METADATA_STORE_NAME};
 use pohunek_platform::filesystem::{EntryKind, TrustedDir};
+use pohunek_platform::paths::{InstallLayout, METADATA_STORE_NAME};
 use pohunek_platform::process::ProcessInspector;
 use pohunek_platform::supervisor::WorkerKey;
 use pohunek_service_config::preflight::{

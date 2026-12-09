@@ -82,8 +82,8 @@ Assistant launch and prompt rendering:
 - `crates/assistant/tests/materialize_newer_daemon.rs`
 - `crates/assistant/tests/prompt_contract.rs` — the launched prompt carries every
   safety rule and navigation step of `system.md`.
-- `crates/prompt/src/lib.rs`
-- `crates/prompt/src/link.rs`
+- `crates/cli/src/prompt/mod.rs`
+- `crates/cli/src/prompt/link.rs`
 
 Knowledge bundle validation, indexing, and launch ids (the bundle itself ships in the
 assistant context package):
@@ -507,7 +507,7 @@ Daemon, sessions, integrations, and project state:
   allowlist, and the service-manager denylist.
 - `crates/worker-protocol/src/hook_schema.rs` — the closed registry of hook
   schemas that worker and daemon validation read.
-- `crates/paths/fixtures/runtime-paths.json`
+- `crates/platform/fixtures/runtime-paths.json`
 - `crates/daemon/src/host_state/`
 - `crates/daemon/src/store/mod.rs`
 - `crates/daemon/src/store/schema.rs` — `STORE_SCHEMA_VERSION`, the `MIGRATIONS`
@@ -627,8 +627,8 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/notifications/projector.rs`
 - `crates/daemon/src/paths.rs`
 - `crates/daemon/src/logging.rs`
-- `crates/logging/src/config.rs`
-- `crates/logging/src/lib.rs`
+- `crates/platform/src/logging/config.rs`
+- `crates/platform/src/logging/mod.rs`
 
 Agent runtime and profile resolution:
 
@@ -845,7 +845,7 @@ Protocol contracts and transport:
 - `crates/client/src/lib.rs`
 - `crates/client/src/local_socket.rs` — `local_socket_path()` and its typed
   `LocalSocketUnresolvable`, `LocalSocketPathInvalid` and `LocalSocketUnsafe`
-  errors, resolved and verified through `crates/paths/src/lib.rs`.
+  errors, resolved and verified through `crates/platform/src/paths/mod.rs`.
 - `crates/protocol/src/subscription.rs` — `SubscribeParams`, the
   `subscription_lagged` and `heartbeat` event payloads and the
   `subscribe_heartbeat` capability.
@@ -865,7 +865,7 @@ Protocol contracts and transport:
 - `crates/client/src/transport.rs`
 - `crates/client/src/error.rs`
 - `sdk/ts/sdk/src/compat.ts`
-- `crates/paths/src/lib.rs`
+- `crates/platform/src/paths/mod.rs`
 - `crates/protocol/src/assistant.rs`
 - `crates/protocol/src/compat/mod.rs`
 - `crates/protocol/src/envelope.rs`

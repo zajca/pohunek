@@ -67,14 +67,14 @@ const MACOS_SHORT_TEMP_PARENT: &str = "/private/tmp";
 const WORKER_SOCKET_TAIL_BYTES: usize = 1
     + RUNTIME_DIRECTORY.len()
     + 1
-    + pohunek_paths::APP_DIR.len()
+    + pohunek_platform::paths::APP_DIR.len()
     + 1
-    + pohunek_paths::WORKERS_SUBDIR.len()
+    + pohunek_platform::paths::WORKERS_SUBDIR.len()
     + 1
-    + pohunek_paths::MAX_WORKER_SESSION_ID_BYTES
+    + pohunek_platform::paths::MAX_WORKER_SESSION_ID_BYTES
     + 1
-    + pohunek_paths::STAGED_SOCKET_PREFIX.len()
-    + pohunek_paths::STAGED_SOCKET_SUFFIX_CHARS;
+    + pohunek_platform::paths::STAGED_SOCKET_PREFIX.len()
+    + pohunek_platform::paths::STAGED_SOCKET_SUFFIX_CHARS;
 
 /// Every fallback root must leave room for the longest socket on macOS:
 /// the check runs on every platform at compile time, so a longer prefix
@@ -85,7 +85,7 @@ const _: () = assert!(
         + ROOT_PREFIX.len()
         + ROOT_RANDOM_BYTES
         + WORKER_SOCKET_TAIL_BYTES
-        <= pohunek_paths::DARWIN_SOCKET_PATH_MAX_BYTES
+        <= pohunek_platform::paths::DARWIN_SOCKET_PATH_MAX_BYTES
 );
 
 /// Socket path below the root: `XDG_RUNTIME_DIR` plus the application
@@ -302,7 +302,8 @@ impl Root {
     /// platform limit, with the daemon's own path resolution and the longest
     /// worker session ID.
     fn check_root_sockets(root: &Path) -> Result<(), String> {
-        let platform = pohunek_paths::Platform::current().map_err(|error| error.to_string())?;
+        let platform =
+            pohunek_platform::paths::Platform::current().map_err(|error| error.to_string())?;
         let display = root.display().to_string();
         let environment = root_environment(root);
         let variable = |name: &str| {
@@ -311,7 +312,7 @@ impl Root {
                 .find(|(key, _value)| key == name)
                 .map(|(_key, value)| value.clone())
         };
-        let path_env = pohunek_paths::PathEnv {
+        let path_env = pohunek_platform::paths::PathEnv {
             xdg_runtime_dir: variable("XDG_RUNTIME_DIR"),
             xdg_data_home: variable("XDG_DATA_HOME"),
             xdg_state_home: variable("XDG_STATE_HOME"),
@@ -324,7 +325,7 @@ impl Root {
                 "`{display}` is too long for the session sockets below it ({error}); choose a shorter directory"
             )
         };
-        let paths = pohunek_paths::BasePaths::resolve_for(
+        let paths = pohunek_platform::paths::BasePaths::resolve_for(
             platform,
             rustix::process::geteuid().as_raw(),
             &path_env,
@@ -332,14 +333,17 @@ impl Root {
         .map_err(|error| too_long(&error))?;
         let session_id = format!(
             "{}{}",
-            pohunek_paths::WORKER_SESSION_ID_PREFIX,
+            pohunek_platform::paths::WORKER_SESSION_ID_PREFIX,
             "0".repeat(
-                pohunek_paths::MAX_WORKER_SESSION_ID_BYTES
-                    - pohunek_paths::WORKER_SESSION_ID_PREFIX.len()
+                pohunek_platform::paths::MAX_WORKER_SESSION_ID_BYTES
+                    - pohunek_platform::paths::WORKER_SESSION_ID_PREFIX.len()
             )
         );
-        match pohunek_paths::worker_socket_path(&paths.worker_runtime_root(), &session_id, platform)
-        {
+        match pohunek_platform::paths::worker_socket_path(
+            &paths.worker_runtime_root(),
+            &session_id,
+            platform,
+        ) {
             Ok(Some(_socket)) => Ok(()),
             Ok(None) => Err(format!(
                 "`{session_id}` is not a worker session ID; the socket check cannot run"

@@ -110,7 +110,7 @@ impl Served {
             socket_path: socket.clone(),
             journal_path: root.join("journal/worker.json"),
             daemon_socket_path: root.join("daemon.sock"),
-            hook_trace_path: root.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+            hook_trace_path: root.join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
             config: WorkerConfig::new(),
         })
         .await

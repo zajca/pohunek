@@ -197,7 +197,9 @@ fn replacing_a_held_lock_marker_cannot_create_a_second_process_writer() {
     let root = temp_root("cross-process-replaced-lock-marker");
     let state = state_dir(&root);
     let holder = spawn_lock_holder(&root, &state);
-    let marker = state.join("host").join(pohunek_paths::HOST_STATE_LOCK_NAME);
+    let marker = state
+        .join("host")
+        .join(pohunek_platform::paths::HOST_STATE_LOCK_NAME);
     fs::remove_file(&marker).expect("unlink held lock marker");
     fs::write(&marker, b"replacement").expect("recreate lock marker");
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))

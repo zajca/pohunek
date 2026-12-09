@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pohunek_paths::BasePaths;
+use pohunek_platform::paths::BasePaths;
 use pohunek_service_config::{ConfigError, ServiceConfig};
 use tracing::{event, Level};
 
@@ -137,7 +137,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    use pohunek_paths::{PathEnv, Platform};
+    use pohunek_platform::paths::{PathEnv, Platform};
     use pohunek_service_config::{ConfigSpec, Deadlines};
     use pohunek_test_support::env::TestEnv;
 

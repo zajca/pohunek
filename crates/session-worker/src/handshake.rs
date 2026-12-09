@@ -90,12 +90,13 @@ impl<'a> Handshake<'a> {
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
             .ok_or_else(refused)?;
-        let is_final_name = pohunek_paths::is_launch_input_entry(name) && !name.starts_with('.');
+        let is_final_name =
+            pohunek_platform::paths::is_launch_input_entry(name) && !name.starts_with('.');
         if !is_final_name || journal_path.parent() != Some(parent) {
             return Err(refused());
         }
         let stem = name
-            .strip_prefix(pohunek_paths::LAUNCH_INPUT_PREFIX)
+            .strip_prefix(pohunek_platform::paths::LAUNCH_INPUT_PREFIX)
             .ok_or_else(refused)?;
         let bytes = serde_json::to_vec(self)?;
         let directory = TrustedDir::open_absolute(parent, DIRECTORY_MODE)
@@ -103,7 +104,7 @@ impl<'a> Handshake<'a> {
         directory
             .replace_file(
                 name,
-                pohunek_paths::launch_input_temp_name(stem),
+                pohunek_platform::paths::launch_input_temp_name(stem),
                 &bytes,
                 FILE_MODE,
             )

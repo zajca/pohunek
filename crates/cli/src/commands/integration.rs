@@ -987,7 +987,7 @@ fn reinstall_hermes_homes(env: &IntegrationEnv, search_path: &OsStr) -> Vec<Inte
     let Some(home) = found.home else {
         return found.failures;
     };
-    let plugins = env.state_dir.join(pohunek_paths::PLUGINS_SUBDIR);
+    let plugins = env.state_dir.join(pohunek_platform::paths::PLUGINS_SUBDIR);
     let mut results = found.failures;
     results.extend(found.skipped);
     results.extend(
@@ -1026,7 +1026,7 @@ pub(crate) fn reinstall_previewed_hermes_homes(
     let Some(home) = found.home else {
         return found.failures;
     };
-    let plugins = env.state_dir.join(pohunek_paths::PLUGINS_SUBDIR);
+    let plugins = env.state_dir.join(pohunek_platform::paths::PLUGINS_SUBDIR);
     let mut results = found.failures;
     let mut selections = found.selections;
     for shown in previewed {
@@ -1117,7 +1117,7 @@ pub(crate) fn hermes_home_plan(
     let Some(home) = found.home else {
         return found.failures;
     };
-    let plugins = env.state_dir.join(pohunek_paths::PLUGINS_SUBDIR);
+    let plugins = env.state_dir.join(pohunek_platform::paths::PLUGINS_SUBDIR);
     let mut results = found.failures;
     results.extend(found.skipped);
     results.extend(
@@ -1325,11 +1325,12 @@ fn nearest_git_workspace() -> Option<PathBuf> {
 fn policy_path(
     target: &crate::hermes_integration::target::ResolvedTarget,
 ) -> Result<PathBuf, CliError> {
-    let state_home = pohunek_paths::state_home().map_err(|error| match error {
-        pohunek_paths::PathError::MissingEnv { var } => CliError::MissingEnv { var },
+    let state_home = pohunek_platform::paths::state_home().map_err(|error| match error {
+        pohunek_platform::paths::PathError::MissingEnv { var } => CliError::MissingEnv { var },
         other => CliError::Paths(other),
     })?;
-    policy::policy_path(&state_home.join(pohunek_paths::APP_DIR), target).map_err(hermes_error)
+    policy::policy_path(&state_home.join(pohunek_platform::paths::APP_DIR), target)
+        .map_err(hermes_error)
 }
 
 fn resolve_hermes_executable(explicit: Option<&Path>) -> Result<PathBuf, CliError> {

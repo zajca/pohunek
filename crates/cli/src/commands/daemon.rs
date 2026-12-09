@@ -83,7 +83,7 @@ pub(crate) fn start(detach: bool, mode: Mode) -> Result<(), CliError> {
 fn daemon_command(mode: Mode) -> Result<Command, CliError> {
     match mode {
         Mode::Service => {
-            let paths = pohunek_paths::BasePaths::resolve().map_err(CliError::Paths)?;
+            let paths = pohunek_platform::paths::BasePaths::resolve().map_err(CliError::Paths)?;
             let config_path = pohunek_service_config::file_path(&paths);
             if !config_path.exists() {
                 return Err(CliError::ServiceNotInstalled { path: config_path });

@@ -1,18 +1,18 @@
 //! Verified resolution of the local daemon socket endpoint.
 //!
-//! The resolver is the shared path contract of `pohunek-paths`
-//! ([`pohunek_paths::resolve_runtime_dir`], [`pohunek_paths::validate_socket_path`])
+//! The resolver is the shared path contract of [`crate::paths`]
+//! ([`crate::paths::resolve_runtime_dir`], [`crate::paths::validate_socket_path`])
 //! plus the private-endpoint check of [`crate::filesystem::verify_private_socket_endpoint`],
 //! which runs on the `TrustedDir` validation of [`crate::filesystem`] — one
 //! implementation, including the ACL and ancestor checks (#2563). The error
-//! contract stays in `pohunek-paths` ([`pohunek_paths::PathError`]), so callers
+//! contract stays in [`crate::paths`] ([`crate::paths::PathError`]), so callers
 //! map one typed error regardless of where the check runs.
 
 // Rust guideline compliant 2026-11-28
 
 use std::path::PathBuf;
 
-use pohunek_paths::{PathEnv, PathError, Platform, SocketKind, SOCKET_NAME};
+use crate::paths::{self, PathEnv, PathError, Platform, SocketKind, SOCKET_NAME};
 
 /// Resolves the local control socket path and verifies that an existing
 /// runtime directory and socket are private to the caller.
@@ -40,9 +40,9 @@ pub fn verified_socket_path_for(
     effective_uid: u32,
     env: &PathEnv,
 ) -> Result<PathBuf, PathError> {
-    let runtime_dir = pohunek_paths::resolve_runtime_dir(platform, effective_uid, env)?;
+    let runtime_dir = paths::resolve_runtime_dir(platform, effective_uid, env)?;
     let socket = runtime_dir.join(SOCKET_NAME);
-    pohunek_paths::validate_socket_path(&socket, platform, SocketKind::Daemon)?;
+    paths::validate_socket_path(&socket, platform, SocketKind::Daemon)?;
     crate::filesystem::verify_private_socket_endpoint(&runtime_dir, &socket, effective_uid)?;
     Ok(socket)
 }

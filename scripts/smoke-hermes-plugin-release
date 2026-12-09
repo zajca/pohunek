@@ -134,7 +134,7 @@ sha256_line() {
 }
 
 # Longest Unix socket path in bytes, terminator included (`DARWIN_` and
-# `LINUX_SOCKET_PATH_MAX_BYTES` in crates/paths/src/lib.rs). The daemon binds
+# `LINUX_SOCKET_PATH_MAX_BYTES` in crates/platform/src/paths/mod.rs). The daemon binds
 # its socket at $XDG_RUNTIME_DIR/pohunek/daemon.sock, and this script sets
 # XDG_RUNTIME_DIR to `xdg-runtime` below the smoke root.
 readonly DARWIN_SOCKET_PATH_MAX_BYTES=103

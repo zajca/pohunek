@@ -33,7 +33,7 @@ fn trace_files_under(dir: &Path, found: &mut Vec<PathBuf>) {
         if path.is_dir() {
             trace_files_under(&path, found);
         } else if path.file_name().is_some_and(|name| {
-            name == std::ffi::OsStr::new(pohunek_logging::config::HOOK_TRACE_FILE_NAME)
+            name == std::ffi::OsStr::new(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME)
         }) {
             found.push(path);
         }

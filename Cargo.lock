@@ -1806,7 +1806,7 @@ dependencies = [
  "getrandom 0.2.17",
  "pohunek-client",
  "pohunek-knowledge",
- "pohunek-paths",
+ "pohunek-platform",
  "pohunek-protocol",
  "pohunek-test-support",
  "serde",
@@ -1833,12 +1833,9 @@ dependencies = [
  "pohunek-daemon",
  "pohunek-hostcheck",
  "pohunek-knowledge",
- "pohunek-logging",
  "pohunek-overlay",
  "pohunek-package",
- "pohunek-paths",
  "pohunek-platform",
- "pohunek-prompt",
  "pohunek-protocol",
  "pohunek-service-config",
  "pohunek-session-worker",
@@ -1875,7 +1872,6 @@ dependencies = [
  "pohunek-netbird",
  "pohunek-overlay",
  "pohunek-overlay-tailscale",
- "pohunek-paths",
  "pohunek-platform",
  "pohunek-protocol",
  "pohunek-test-support",
@@ -1905,11 +1901,9 @@ dependencies = [
  "pohunek-daemon",
  "pohunek-hostcheck",
  "pohunek-knowledge",
- "pohunek-logging",
  "pohunek-netbird",
  "pohunek-overlay",
  "pohunek-package",
- "pohunek-paths",
  "pohunek-platform",
  "pohunek-protocol",
  "pohunek-service-config",
@@ -1946,7 +1940,6 @@ name = "pohunek-hostcheck"
 version = "0.46.1"
 dependencies = [
  "pohunek-overlay",
- "pohunek-paths",
  "pohunek-platform",
  "pohunek-protocol",
  "pohunek-test-support",
@@ -1968,13 +1961,6 @@ dependencies = [
  "serde-saphyr",
  "sha2 0.10.9",
  "thiserror 2.0.18",
-]
-
-[[package]]
-name = "pohunek-logging"
-version = "0.46.1"
-dependencies = [
- "pohunek-test-support",
 ]
 
 [[package]]
@@ -2035,16 +2021,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pohunek-paths"
-version = "0.46.1"
-dependencies = [
- "nix 0.29.0",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "pohunek-platform"
 version = "0.46.1"
 dependencies = [
@@ -2054,11 +2030,12 @@ dependencies = [
  "libc",
  "nix 0.29.0",
  "plist",
- "pohunek-paths",
  "pohunek-test-support",
  "portable-pty",
  "regex",
  "rustix",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
@@ -2078,7 +2055,7 @@ dependencies = [
  "nix 0.29.0",
  "pohunek-daemon",
  "pohunek-package",
- "pohunek-paths",
+ "pohunek-platform",
  "pohunek-protocol",
  "pohunek-test-support",
  "rustix",
@@ -2089,14 +2066,6 @@ dependencies = [
  "thiserror 2.0.18",
  "toml",
  "zeroize",
-]
-
-[[package]]
-name = "pohunek-prompt"
-version = "0.46.1"
-dependencies = [
- "serde_json",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2118,7 +2087,6 @@ dependencies = [
 name = "pohunek-service-config"
 version = "0.46.1"
 dependencies = [
- "pohunek-paths",
  "pohunek-platform",
  "pohunek-test-support",
  "serde",
@@ -2135,8 +2103,6 @@ dependencies = [
  "criterion",
  "libc",
  "nix 0.29.0",
- "pohunek-logging",
- "pohunek-paths",
  "pohunek-platform",
  "pohunek-service-config",
  "pohunek-session-worker",

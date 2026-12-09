@@ -1585,7 +1585,9 @@ impl SessionRegistry {
                         .store_path
                         .as_deref()
                         .and_then(std::path::Path::parent)
-                        .map(|data_dir| data_dir.join(pohunek_paths::ASSISTANT_WORKDIR_SUBDIR))
+                        .map(|data_dir| {
+                            data_dir.join(pohunek_platform::paths::ASSISTANT_WORKDIR_SUBDIR)
+                        })
                         .as_deref(),
                 ),
                 other => super::worker_error_to_protocol(other),

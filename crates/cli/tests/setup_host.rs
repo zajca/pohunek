@@ -168,7 +168,7 @@ fn release_with_fixture(env: &TestEnv, report: &str) -> PathBuf {
     // `read` in the fixture drops a final line without its newline.
     fs::write(release.join(FIXTURE_REPORT_FILE), format!("{report}\n"))
         .expect("write fixture report");
-    let daemon = release.join(pohunek_paths::DAEMON_EXECUTABLE_NAME);
+    let daemon = release.join(pohunek_platform::paths::DAEMON_EXECUTABLE_NAME);
     let script = format!(
         "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"${{0%/*}}/{FIXTURE_REPORT_FILE}\"\n"
     );
@@ -458,7 +458,7 @@ fn seal_release(release: &Path) {
 /// Changes the sealed fixture daemon after sealing, so that it leaves
 /// [`RAN_MARKER`] beside itself if it ever runs.
 fn tamper_with_daemon(release: &Path) {
-    let daemon = release.join(pohunek_paths::DAEMON_EXECUTABLE_NAME);
+    let daemon = release.join(pohunek_platform::paths::DAEMON_EXECUTABLE_NAME);
     let mut script = fs::read_to_string(&daemon).expect("read the fixture daemon");
     script.insert_str(
         script.find('\n').expect("a shebang line") + 1,

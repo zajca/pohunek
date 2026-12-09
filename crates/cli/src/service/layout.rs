@@ -41,10 +41,10 @@ use package::{
     parse_anchor, parse_index_channel, ANCHOR_FILE_NAME, INDEX_CHANNEL_FILE_NAME, MAX_ANCHOR_BYTES,
     MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, MAX_COMPRESSED_BYTES, MAX_INDEX_CHANNEL_BYTES,
 };
-use pohunek_paths::{
+use pohunek_platform::filesystem::{EntryKind, FsError, MoveOutcome, StageOutcome, TrustedDir};
+use pohunek_platform::paths::{
     valid_install_version, InstallLayout, DAEMON_EXECUTABLE_NAME, WORKER_EXECUTABLE_NAME,
 };
-use pohunek_platform::filesystem::{EntryKind, FsError, MoveOutcome, StageOutcome, TrustedDir};
 use pohunek_platform::supervisor::Namespace;
 use pohunek_service_config::runtimes::RELEASE_RUNTIME_DIR as RUNTIME_DIR;
 use tokio::io::AsyncReadExt as _;
@@ -115,7 +115,7 @@ const REMOVAL_PREFIX: &str = ".pohunek-removed-";
 /// release lists, collects and refuses it as a non-version, and neither
 /// [`sweep`] nor [`is_scratch`] matches it. The entry is the only evidence of
 /// what ran from the refused directory, so only the operator deletes it.
-pub const REFUSED_PREFIX: &str = pohunek_paths::SET_ASIDE_VERSION_PREFIX;
+pub const REFUSED_PREFIX: &str = pohunek_platform::paths::SET_ASIDE_VERSION_PREFIX;
 
 /// How many random names [`set_aside_refused`] draws before it gives up.
 ///
@@ -124,7 +124,7 @@ pub const REFUSED_PREFIX: &str = pohunek_paths::SET_ASIDE_VERSION_PREFIX;
 const ASIDE_ATTEMPTS: usize = 4;
 
 /// Random bytes in the name of a set-aside entry.
-const ASIDE_RANDOM_BYTES: usize = pohunek_paths::SET_ASIDE_SUFFIX_CHARS / 2;
+const ASIDE_RANDOM_BYTES: usize = pohunek_platform::paths::SET_ASIDE_SUFFIX_CHARS / 2;
 
 /// Name of the prefix ownership record inside the versions directory.
 ///

@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pohunek_paths::{validate_socket_path, Platform, SocketKind};
 use pohunek_platform::filesystem::{
     AdvisoryLock, EntryIdentity, EntryKind, FsError, MoveOutcome, StageOutcome, TrustedDir,
 };
+use pohunek_platform::logging::config;
+use pohunek_platform::paths::{self, validate_socket_path, Platform, SocketKind};
 use pohunek_platform::process::{
     survey_runtime_shared, sweep_runtime_shared, ControlGroupPath, Error as PlatformProcessError,
     HostInspector, ProcessCoalitions, ProcessIdentity as OsProcessIdentity, ProcessInspector,
@@ -343,13 +344,13 @@ impl Server {
         args.config.validate()?;
         let platform = Platform::current()?;
         validate_socket_path(&args.daemon_socket_path, platform, SocketKind::Daemon)?;
-        if pohunek_paths::valid_worker_session_id(&args.session_id).is_none() {
+        if paths::valid_worker_session_id(&args.session_id).is_none() {
             return Err(WorkerError::InvalidSessionId(args.session_id));
         }
-        if pohunek_paths::valid_worker_id(&args.worker_id).is_none() {
+        if paths::valid_worker_id(&args.worker_id).is_none() {
             return Err(WorkerError::InvalidWorkerId(args.worker_id));
         }
-        if pohunek_paths::valid_worker_generation(&args.generation).is_none() {
+        if paths::valid_worker_generation(&args.generation).is_none() {
             return Err(WorkerError::InvalidGeneration(args.generation));
         }
         let origin = worker_origin(args.generation)?;
@@ -358,12 +359,11 @@ impl Server {
         let worker_id = WorkerId::new(&args.worker_id)
             .map_err(|error| WorkerError::Protocol(error.to_string()))?;
         let prepared_socket = prepare_socket(&args.socket_path, platform).await?;
-        let longest_bind_path =
-            pohunek_paths::longest_staged_socket_path(prepared_socket.directory.path());
+        let longest_bind_path = paths::longest_staged_socket_path(prepared_socket.directory.path());
         validate_socket_path(&longest_bind_path, platform, SocketKind::Worker)?;
         let (bind_name, std_listener, socket_identity) = prepared_socket
             .directory
-            .bind_unix_listener_staged(pohunek_paths::STAGED_SOCKET_PREFIX, SOCKET_MODE)?;
+            .bind_unix_listener_staged(paths::STAGED_SOCKET_PREFIX, SOCKET_MODE)?;
         let mut pending = PendingSocket::new(
             &prepared_socket.directory,
             bind_name.clone(),
@@ -7877,7 +7877,7 @@ async fn write_handshake_file(
             &instance_id,
             &socket_path,
             &trace_path,
-            pohunek_logging::config::HOOK_TRACE_MAX_FILE_BYTES,
+            config::HOOK_TRACE_MAX_FILE_BYTES,
             reference_kind.as_deref(),
         )
         .write(&target, &journal_path)
@@ -7954,9 +7954,7 @@ fn unconditional_session_value(
         // agents.
         "POHUNEK_PROTOCOL_VERSION" => Some(initialize.public_protocol_version.to_string()),
         "POHUNEK_HOOK_TRACE_PATH" => Some(shared.hook_trace_path.to_string_lossy().into_owned()),
-        "POHUNEK_HOOK_TRACE_MAX_BYTES" => {
-            Some(pohunek_logging::config::HOOK_TRACE_MAX_FILE_BYTES.to_string())
-        }
+        "POHUNEK_HOOK_TRACE_MAX_BYTES" => Some(config::HOOK_TRACE_MAX_FILE_BYTES.to_string()),
         "POHUNEK_BACKGROUND_LABEL_MAX_BYTES" => {
             Some(protocol::BACKGROUND_LABEL_MAX_BYTES.to_string())
         }
@@ -8982,6 +8980,7 @@ mod tests {
         ControlInputId, DataGrant, IdentityMarks, ObservationGrant, ObservationWaitOutcome,
         PrefixStream, Reporter, TokenState, WireTerminalSnapshot, ATTACH_INPUT_PREFIX,
     };
+    use pohunek_platform::logging::config;
     use pohunek_worker_protocol::{
         self as protocol, AttachStart, Capability, ControlCode, ControlError, ControlMessage,
         ControlResponse, Cursor, DataToken, Dimensions, EventKind, ExitStatus, FrameHeader,
@@ -9040,9 +9039,7 @@ mod tests {
             socket_path: directory.path().join("worker.sock"),
             journal_path: directory.path().join("journal.json"),
             daemon_socket_path: directory.path().join("daemon.sock"),
-            hook_trace_path: directory
-                .path()
-                .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+            hook_trace_path: directory.path().join(config::HOOK_TRACE_FILE_NAME),
             config: crate::WorkerConfig::new(),
         };
         let first = super::Server::bind(args.clone())
@@ -9073,9 +9070,7 @@ mod tests {
                 socket_path: worker_socket.clone(),
                 journal_path: journal.clone(),
                 daemon_socket_path: overlong,
-                hook_trace_path: directory
-                    .path()
-                    .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+                hook_trace_path: directory.path().join(config::HOOK_TRACE_FILE_NAME),
                 config: crate::WorkerConfig::new(),
             })
             .await,
@@ -9120,7 +9115,7 @@ mod tests {
             socket_path: root.join("worker.sock"),
             journal_path: root.join("journal.json"),
             daemon_socket_path: root.join("daemon.sock"),
-            hook_trace_path: root.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+            hook_trace_path: root.join(config::HOOK_TRACE_FILE_NAME),
             config: config.clone(),
         })
         .await
@@ -10354,9 +10349,7 @@ mod tests {
             socket_path: directory.path().join("worker.sock"),
             journal_path: directory.path().join("journal.json"),
             daemon_socket_path: directory.path().join("daemon.sock"),
-            hook_trace_path: directory
-                .path()
-                .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+            hook_trace_path: directory.path().join(config::HOOK_TRACE_FILE_NAME),
             config: config.clone(),
         })
         .await
@@ -10440,9 +10433,7 @@ mod tests {
             socket_path: directory.path().join("worker.sock"),
             journal_path: directory.path().join("journal.json"),
             daemon_socket_path: directory.path().join("daemon.sock"),
-            hook_trace_path: directory
-                .path()
-                .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+            hook_trace_path: directory.path().join(config::HOOK_TRACE_FILE_NAME),
             config: config.clone(),
         })
         .await
@@ -10524,9 +10515,7 @@ mod tests {
             socket_path: directory.path().join("worker.sock"),
             journal_path: directory.path().join("journal.json"),
             daemon_socket_path: directory.path().join("daemon.sock"),
-            hook_trace_path: directory
-                .path()
-                .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+            hook_trace_path: directory.path().join(config::HOOK_TRACE_FILE_NAME),
             config: config.clone(),
         })
         .await
@@ -12280,7 +12269,7 @@ mod tests {
             socket_path: directory.join("worker.sock"),
             journal_path: directory.join("journal.json"),
             daemon_socket_path: directory.join("daemon.sock"),
-            hook_trace_path: directory.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+            hook_trace_path: directory.join(config::HOOK_TRACE_FILE_NAME),
             config: crate::WorkerConfig::new(),
         })
         .await

@@ -36,7 +36,7 @@
 //! features over the packages selected for a build, and the pinned Cargo 1.99.0
 //! ignores `resolver.feature-unification` without `-Zfeature-unification`. On
 //! 2026-10-16 `cargo tree --all-features` resolved 23 dependency units for
-//! `pohunek-daemon`, `pohunek-cli`, `pohunek-session-worker`, `pohunek-paths`
+//! `pohunek-daemon`, `pohunek-cli`, `pohunek-session-worker`, `pohunek-platform`
 //! and `xtask` (digest, ed25519, hyper-util, ...) with other feature sets than
 //! for `--workspace`. Such a build would test binaries that neither the full run
 //! nor the release build produces, and it would miss the compile cache of the
@@ -361,7 +361,7 @@ const RULES: &[Rule] = &[
         "lifecycle response budgets that pohunek-client's lifecycle_budgets test compares with its own and the SDK's lifecycle-budgets test compares with its constants",
     ),
     rule(
-        Pattern::File("crates/paths/fixtures/runtime-paths.json"),
+        Pattern::File("crates/platform/fixtures/runtime-paths.json"),
         Effect::Packages(&["pohunek-client"]),
         "runtime path contract that pohunek-client's local_socket_path test embeds",
     ),

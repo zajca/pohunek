@@ -17,7 +17,6 @@ path = "src/lib.rs"
 [dependencies]
 pohunek-protocol = { workspace = true }
 overlay = { workspace = true }
-pohunek-paths = { workspace = true }
 pohunek-platform = { workspace = true }
 pohunek-worker-protocol = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process"] }

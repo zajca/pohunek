@@ -1217,12 +1217,12 @@ mod tests {
     fn private_process_env(env: &pohunek_test_support::env::TestEnv) -> ProcessEnv {
         let mut process = ProcessEnv::lock();
         process
-            .set(pohunek_paths::HOME, env.home())
-            .set(pohunek_paths::XDG_CONFIG_HOME, env.config_home())
-            .set(pohunek_paths::XDG_DATA_HOME, env.data_home())
-            .set(pohunek_paths::XDG_STATE_HOME, env.state_home())
-            .set(pohunek_paths::XDG_CACHE_HOME, env.cache_home())
-            .set(pohunek_paths::XDG_RUNTIME_DIR, env.runtime_dir())
+            .set(pohunek_platform::paths::HOME, env.home())
+            .set(pohunek_platform::paths::XDG_CONFIG_HOME, env.config_home())
+            .set(pohunek_platform::paths::XDG_DATA_HOME, env.data_home())
+            .set(pohunek_platform::paths::XDG_STATE_HOME, env.state_home())
+            .set(pohunek_platform::paths::XDG_CACHE_HOME, env.cache_home())
+            .set(pohunek_platform::paths::XDG_RUNTIME_DIR, env.runtime_dir())
             .remove(protocol::ENV_SESSION_ID)
             .remove(protocol::ENV_DAEMON_ID);
         process
@@ -1386,7 +1386,7 @@ mod tests {
     /// that tried to autostart the daemon would find one to start and would
     /// then wait for its socket.
     fn install_service(env: &pohunek_test_support::env::TestEnv) {
-        let base = pohunek_paths::BasePaths::resolve()
+        let base = pohunek_platform::paths::BasePaths::resolve()
             .expect("base paths resolve in the private environment");
         let context = crate::service::Context::new(
             base.clone(),

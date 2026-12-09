@@ -74,7 +74,6 @@ use crate::XtaskError;
 /// list against `scripts/test-partitions`, which owns the lane partition.
 pub(crate) const LANE_PACKAGES: &[&str] = &[
     "pohunek-platform",
-    "pohunek-paths",
     "pohunek-worker-protocol",
     "pohunek-session-worker",
     "pohunek-service-config",

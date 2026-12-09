@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use pohunek_logging::{Files, Legacy, Policy, Writer};
+use pohunek_platform::logging::{Files, Legacy, Policy, Writer};
 use pohunek_service_config::EventRetention;
 use protocol::Event;
 use serde_json::{json, Value};

@@ -1516,7 +1516,7 @@ pub(crate) fn staged_dir(context: &Context, from: Option<PathBuf>) -> Result<Pat
 /// `service.toml` rejects any other spelling of the prefix, so the flag is
 /// refused here rather than silently normalized.
 fn absolute(flag: &'static str, path: PathBuf) -> Result<PathBuf, Error> {
-    if pohunek_paths::is_normalized_absolute(&path) {
+    if pohunek_platform::paths::is_normalized_absolute(&path) {
         Ok(path)
     } else {
         Err(Error::InvalidPath { flag, path })
@@ -1610,7 +1610,7 @@ fn exists(path: &Path) -> Result<bool, Error> {
 
 #[cfg(test)]
 mod tests {
-    use pohunek_paths::{BasePaths, PathEnv, Platform};
+    use pohunek_platform::paths::{BasePaths, PathEnv, Platform};
     use pohunek_service_config::ConfigError;
 
     use super::*;

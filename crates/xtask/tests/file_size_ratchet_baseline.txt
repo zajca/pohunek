@@ -4,13 +4,12 @@
 # A file that cannot be split declares its raise instead:
 # `# raised: <workspace-relative path> <count> #<issue> <reason>`.
 # Regenerate with the ignored `regenerate_file_size_baseline` test.
-# raised: crates/cli/src/lib.rs 3377 #2554 the SSH host transport adds the `bridge` subcommand and its dispatch arm; the split of the CLI tree into command modules is planned in the pull request of #2554, because this delivery may not open a new split issue
 # raised: crates/client/src/transport.rs 4395 #2554 the SSH host transport adds the third client, subscription, endpoint and raw-stream variant with its connect helpers; the split by route (local/overlay/ssh) is planned in the pull request of #2554, because this delivery may not open a new split issue
 crates/cli/src/commands/attach.rs 4196
 crates/cli/src/commands/session.rs 5261
-crates/cli/src/lib.rs 3377
-crates/cli/src/service/engine.rs 4803
-crates/cli/src/service/engine_tests.rs 13445
+crates/cli/src/lib.rs 3372
+crates/cli/src/service/engine.rs 4799
+crates/cli/src/service/engine_tests.rs 13441
 crates/cli/tests/claude_package.rs 6302
 crates/cli/tests/codex_package.rs 5528
 crates/cli/tests/hermes_package.rs 3958
@@ -20,7 +19,7 @@ crates/client/src/transport.rs 4395
 crates/daemon/src/detect/mod.rs 4059
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
-crates/daemon/src/integration/worker_hook_tests.rs 8610
+crates/daemon/src/integration/worker_hook_tests.rs 8607
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
 crates/daemon/src/session/mod.rs 11712
@@ -42,5 +41,5 @@ crates/protocol/tests/roundtrip.rs 7039
 crates/service-config/src/lib.rs 4159
 crates/service-config/tests/service_config.rs 3634
 crates/session-worker/src/pty.rs 5341
-crates/session-worker/src/server.rs 12546
+crates/session-worker/src/server.rs 12535
 crates/xtask/src/hermes.rs 7476

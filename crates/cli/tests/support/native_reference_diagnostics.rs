@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use pohunek_logging::config::WORKER_MAX_FILES;
+use pohunek_platform::logging::config::WORKER_MAX_FILES;
 use serde_json::Value;
 
 /// Keep enough worker history to identify the admission boundary without

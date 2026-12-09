@@ -6,7 +6,7 @@
 
 // Rust guideline compliant 2026-07-19
 
-pub mod link;
+pub(crate) mod link;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -56,7 +56,7 @@ const URL_FIELD: Field = Field {
 };
 /// Provider context supported by the shared prompt renderer.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum Provider {
+pub(crate) enum Provider {
     /// A Linear issue JSON object.
     LinearIssue,
     /// A GitHub pull request JSON object.
@@ -66,7 +66,7 @@ pub enum Provider {
 impl Provider {
     /// Returns the stable provider label.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::LinearIssue => "linear_issue",
             Self::GitHubPr => "github_pr",
@@ -94,7 +94,7 @@ impl FromStr for Provider {
 
 /// Prompt rendering error.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub(crate) enum Error {
     /// Provider JSON was not valid JSON.
     #[error("provider returned invalid JSON: {0}")]
     InvalidJson(serde_json::Error),
@@ -125,7 +125,7 @@ pub enum Error {
 ///
 /// Returns an error when the provider JSON is invalid, the provider-specific
 /// required fields are missing, or the template references unknown variables.
-pub fn render(
+pub(crate) fn render(
     template: impl AsRef<str>,
     provider: Provider,
     item_id: impl AsRef<str>,
@@ -134,20 +134,6 @@ pub fn render(
     let data: serde_json::Value =
         serde_json::from_str(raw_json.as_ref()).map_err(Error::InvalidJson)?;
     let context = build_context(provider, item_id.as_ref(), &data)?;
-    validate_variables(template.as_ref(), &context)?;
-    Ok(substitute(template.as_ref(), &context))
-}
-
-/// Renders a static prompt template.
-///
-/// Static templates have no provider context. Any `${var}` reference is rejected
-/// so callers do not accidentally launch a partially-rendered prompt.
-///
-/// # Errors
-///
-/// Returns an error when the template references any variable.
-pub fn render_static(template: impl AsRef<str>) -> Result<String, Error> {
-    let context = BTreeMap::new();
     validate_variables(template.as_ref(), &context)?;
     Ok(substitute(template.as_ref(), &context))
 }

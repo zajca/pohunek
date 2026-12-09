@@ -22,7 +22,7 @@ use official_runtimes::OfficialCatalog;
 use package::PackageDigest;
 use package::ANCHOR_FILE_NAME;
 use pohunek_daemon::lock::InstanceLock;
-use pohunek_paths::{METADATA_STORE_NAME as STORE_NAME, PLUGINS_SUBDIR};
+use pohunek_platform::paths::{METADATA_STORE_NAME as STORE_NAME, PLUGINS_SUBDIR};
 use pohunek_service_config::runtimes::{
     CatalogStatus, EnsureReport, PackageStatus, ProfileAction, ProfileStatus, SelectedPackage,
     UseReason, ACCEPT_GAP_FLAG, CODE_DAEMON_RUNNING, CODE_GAP_AGENT_NOT_ON_PATH,

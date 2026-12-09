@@ -52,7 +52,7 @@ use pohunek_daemon::governance::HostGovernanceService;
 use pohunek_daemon::procwatch::{HostInspector, ProcessInspector};
 use pohunek_daemon::runtime::{SubprocessWorkerEnvironment, SubprocessWorkerLauncher};
 use pohunek_daemon::session::{SessionRegistry, SessionRegistryConfig};
-use pohunek_paths::WORKER_SOCKET_NAME;
+use pohunek_platform::paths::WORKER_SOCKET_NAME;
 use pohunek_test_support::worker_binary;
 
 // Sessions use the production stop grace, `SessionRegistryConfig::default()`:

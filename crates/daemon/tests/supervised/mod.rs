@@ -41,7 +41,7 @@ use pohunek_daemon::agent::{InputRules, NativeSessionLaunch, SessionRefKind};
 use pohunek_daemon::store::{
     DesiredState, ResumeBinding, RuntimeRecord, SessionRecord, Store, StoredInputRules,
 };
-use pohunek_paths::{BasePaths, InstallLayout, PathEnv, Platform};
+use pohunek_platform::paths::{BasePaths, InstallLayout, PathEnv, Platform};
 use pohunek_platform::process::{HostInspector, ProcessIdentity, ProcessInspector as _};
 use pohunek_platform::supervisor::{
     DaemonSupervisor, Error as SupervisorError, JobDefinition, JobSpec, Namespace, RestartPolicy,
@@ -790,7 +790,10 @@ impl Installation {
         private_dir(&scratch);
         official_runtimes::OfficialCatalog::new()
             .preinstall(
-                &self.paths.state_dir.join(pohunek_paths::PLUGINS_SUBDIR),
+                &self
+                    .paths
+                    .state_dir
+                    .join(pohunek_platform::paths::PLUGINS_SUBDIR),
                 &scratch,
             )
             .await;

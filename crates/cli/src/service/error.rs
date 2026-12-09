@@ -70,7 +70,7 @@ pub enum Error {
 
     /// The shared path contract rejected the environment.
     #[error("invalid application path configuration: {0}")]
-    Paths(#[source] pohunek_paths::PathError),
+    Paths(#[source] pohunek_platform::paths::PathError),
 
     /// A bootstrap environment root is not UTF-8.
     ///
@@ -1280,7 +1280,7 @@ impl Error {
             Self::NonUtf8Env { .. } => {
                 Some("point the named variable at a UTF-8 path, then retry")
             }
-            Self::MissingEnv { var } if var == pohunek_paths::HOME => Some(
+            Self::MissingEnv { var } if var == pohunek_platform::paths::HOME => Some(
                 "set HOME to your existing home directory, the session workers' working directory, then retry",
             ),
             Self::SearchPath(_) => Some(

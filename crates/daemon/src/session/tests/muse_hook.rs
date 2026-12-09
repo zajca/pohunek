@@ -304,15 +304,15 @@ impl Rig {
     }
 
     fn overlay_path(&self) -> PathBuf {
-        self.state_root
-            .join(&self.session.id.0)
-            .join(pohunek_paths::launch_input_file_name("muse-hooks.json"))
+        self.state_root.join(&self.session.id.0).join(
+            pohunek_platform::paths::launch_input_file_name("muse-hooks.json"),
+        )
     }
 
     fn handshake_path(&self) -> PathBuf {
-        self.state_root
-            .join(&self.session.id.0)
-            .join(pohunek_paths::launch_input_file_name("muse-handshake.json"))
+        self.state_root.join(&self.session.id.0).join(
+            pohunek_platform::paths::launch_input_file_name("muse-handshake.json"),
+        )
     }
 
     /// The trace the reporter writes to when it has no handshake: the one the
@@ -320,7 +320,7 @@ impl Rig {
     fn daemon_trace(&self) -> String {
         fs::read_to_string(
             self.log_dir
-                .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+                .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
         )
         .unwrap_or_default()
     }
@@ -329,7 +329,7 @@ impl Rig {
         let trace = self
             .state_root
             .join(&self.session.id.0)
-            .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME);
+            .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME);
         fs::read_to_string(trace).unwrap_or_default()
     }
 
@@ -838,8 +838,9 @@ async fn the_overlay_and_reporter_live_in_the_state_directory_with_private_modes
         .await
         .expect("create the Muse session");
     let overlay = rig.overlay_path();
-    let reporter =
-        overlay.with_file_name(pohunek_paths::launch_input_file_name("muse-reporter.sh"));
+    let reporter = overlay.with_file_name(pohunek_platform::paths::launch_input_file_name(
+        "muse-reporter.sh",
+    ));
 
     assert_eq!(
         fs::metadata(&overlay)
@@ -871,9 +872,9 @@ async fn the_overlay_and_reporter_live_in_the_state_directory_with_private_modes
             rig.session.id.0,
             handshake.display(),
             rig.log_dir
-                .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME)
+                .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME)
                 .display(),
-            pohunek_logging::config::HOOK_TRACE_MAX_FILE_BYTES,
+            pohunek_platform::logging::config::HOOK_TRACE_MAX_FILE_BYTES,
         )
     );
     assert_eq!(

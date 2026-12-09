@@ -110,7 +110,7 @@ impl LaunchContributor for MuseHook {
             session_id: &ctx.session_id.0,
             handshake: &handshake,
             trace: ctx.hook_trace_path,
-            trace_max_bytes: pohunek_logging::config::HOOK_TRACE_MAX_FILE_BYTES,
+            trace_max_bytes: pohunek_platform::logging::config::HOOK_TRACE_MAX_FILE_BYTES,
         };
         let hooks =
             overlay::build(&inputs, &session).map_err(|problem| overlay_unavailable(&problem))?;

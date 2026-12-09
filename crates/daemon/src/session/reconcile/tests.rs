@@ -2067,7 +2067,7 @@ async fn replacement_registry_preserves_native_recovery_binding() {
     let worker_id = "worker-restart-test";
     let socket = runtime_root
         .join(session_id)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let journal = root.join("state/workers/s-91/worker-restart-test.json");
     let mut worker_config = WorkerConfig::new();
     worker_config.initialize_deadline = Duration::from_secs(5);
@@ -2079,7 +2079,7 @@ async fn replacement_registry_preserves_native_recovery_binding() {
         socket_path: socket.clone(),
         journal_path: journal,
         daemon_socket_path: root.join("runtime/daemon.sock"),
-        hook_trace_path: root.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+        hook_trace_path: root.join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
         config: worker_config,
     })
     .await
@@ -2515,7 +2515,7 @@ async fn replacement_registry_adopts_same_live_hermes_worker() {
     let worker_id = "worker-hermes-restart";
     let socket = runtime_root
         .join(session_id)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let journal = root.join("state/workers/s-92/worker-hermes-restart.json");
     let mut worker_config = WorkerConfig::new();
     worker_config.initialize_deadline = Duration::from_secs(5);
@@ -2527,7 +2527,7 @@ async fn replacement_registry_adopts_same_live_hermes_worker() {
         socket_path: socket.clone(),
         journal_path: journal,
         daemon_socket_path: root.join("runtime/daemon.sock"),
-        hook_trace_path: root.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+        hook_trace_path: root.join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
         config: worker_config,
     })
     .await
@@ -3341,7 +3341,7 @@ fn discovery_scan_rejects_symlink_non_socket_and_unsafe_permissions() {
     std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o755))
         .expect("unsafe mode");
     std::fs::write(
-        unsafe_dir.join(pohunek_paths::WORKER_SOCKET_NAME),
+        unsafe_dir.join(pohunek_platform::paths::WORKER_SOCKET_NAME),
         b"not a socket",
     )
     .expect("plain file");
@@ -3438,7 +3438,7 @@ async fn spawn_uninitialized_worker(
 ) -> (PathBuf, WorkerTask) {
     let socket = runtime_root
         .join(slot)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let server = Server::bind(ServerArgs {
         session_id: claimed_session.to_owned(),
         worker_id: worker_id.to_owned(),
@@ -3449,7 +3449,7 @@ async fn spawn_uninitialized_worker(
             .join(claimed_session)
             .join(format!("{worker_id}.json")),
         daemon_socket_path: root.join("runtime/daemon.sock"),
-        hook_trace_path: root.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+        hook_trace_path: root.join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
         config: WorkerConfig::new(),
     })
     .await
@@ -3639,7 +3639,7 @@ fn spawn_incompatible_worker(
         .expect("private runtime root");
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
         .expect("private runtime directory");
-    let socket = directory.join(pohunek_paths::WORKER_SOCKET_NAME);
+    let socket = directory.join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let listener = UnixListener::bind(&socket).expect("bind incompatible endpoint");
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .expect("private incompatible socket");
@@ -8663,7 +8663,7 @@ generation "$1"
         crate::runtime::Worker::connect(
             &runtime_root
                 .join("s-305")
-                .join(pohunek_paths::WORKER_SOCKET_NAME),
+                .join(pohunek_platform::paths::WORKER_SOCKET_NAME),
             "s-305",
             "mismatch-probe",
         )
@@ -8794,7 +8794,7 @@ generation "$1"
         crate::runtime::Worker::connect(
             &runtime_root
                 .join("s-320")
-                .join(pohunek_paths::WORKER_SOCKET_NAME),
+                .join(pohunek_platform::paths::WORKER_SOCKET_NAME),
             "s-320",
             "legacy-probe",
         )
@@ -9916,7 +9916,7 @@ generation "$1"
         drop(controller);
         let socket = runtime_root
             .join("s-319")
-            .join(pohunek_paths::WORKER_SOCKET_NAME);
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         let hidden = socket.with_extension("hidden");
         std::fs::rename(&socket, &hidden).expect("hide the worker socket");
         fixture.supervisor.script_job(
@@ -10346,12 +10346,12 @@ generation "$1"
     /// Leaves a worker log family and a resume binding of `record`, the
     /// state a finished removal must delete.
     fn seed_removal_leftovers(root: &Path, record: &SessionRecord) {
-        let files = pohunek_logging::config::worker_files(&record.session_id)
+        let files = pohunek_platform::logging::config::worker_files(&record.session_id)
             .expect("safe managed session id");
-        let mut writer = pohunek_logging::Writer::open(
+        let mut writer = pohunek_platform::logging::Writer::open(
             &root.join("logs"),
             files,
-            pohunek_logging::config::worker_policy().expect("valid worker log policy"),
+            pohunek_platform::logging::config::worker_policy().expect("valid worker log policy"),
         )
         .expect("open worker log family");
         std::io::Write::write_all(&mut writer, b"{\"worker\":\"running\"}\n")
@@ -10717,7 +10717,7 @@ generation "$1"
         drop(controller);
         let socket = runtime_root
             .join("s-9103")
-            .join(pohunek_paths::WORKER_SOCKET_NAME);
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         let hidden = socket.with_extension("hidden");
         std::fs::rename(&socket, &hidden).expect("hide the worker socket");
         fixture.supervisor.script_job(
@@ -10802,7 +10802,7 @@ generation "$1"
         drop(controller);
         let socket = runtime_root
             .join("s-9105")
-            .join(pohunek_paths::WORKER_SOCKET_NAME);
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         std::fs::rename(&socket, socket.with_extension("hidden")).expect("hide the socket");
         fixture.supervisor.script_job(
             service_id("s-9105", TEST_GENERATION),
@@ -12193,7 +12193,7 @@ generation "$1"
         std::fs::create_dir_all(&directory).expect("create silent runtime directory");
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
             .expect("private runtime directory");
-        let socket = directory.join(pohunek_paths::WORKER_SOCKET_NAME);
+        let socket = directory.join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind silent endpoint");
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .expect("private silent socket");
@@ -18880,7 +18880,7 @@ async fn the_upgrade_preflight_is_never_more_optimistic_than_reconciliation() {
                 &journal_path,
                 &runtime_root
                     .join(session_id)
-                    .join(pohunek_paths::WORKER_SOCKET_NAME),
+                    .join(pohunek_platform::paths::WORKER_SOCKET_NAME),
                 session_id,
             )
             .await;
@@ -19076,7 +19076,7 @@ async fn ending_the_worker_runtime_waits_for_the_worker_not_the_journal() {
         spawn_initialized_worker(&root, &runtime_root, session_id, "worker-1670").await;
     let socket = runtime_root
         .join(session_id)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let journal_path = root
         .join("state/workers")
         .join(session_id)

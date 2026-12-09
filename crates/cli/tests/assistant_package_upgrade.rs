@@ -22,7 +22,7 @@ use package::{build_archive, read_archive, ArchiveEntry, IndexChannel, Limits, P
 use pohunek_cli::service::report::{AcceptanceGroups, AssistantPackageStatus, UpgradeReport};
 use pohunek_cli::service::VERSION;
 use pohunek_cli::upgrade_assistant::{self, Options};
-use pohunek_paths::{BasePaths, PathEnv, Platform};
+use pohunek_platform::paths::{BasePaths, PathEnv, Platform};
 use pohunek_test_support::catalog::{
     anchor_for, catalog_of, host_platform, key_id, signed, test_key, ANY_CORE, WINDOW_END,
 };

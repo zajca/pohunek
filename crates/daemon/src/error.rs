@@ -23,7 +23,7 @@ pub enum DaemonError {
 
     /// A configured application path violates the shared platform contract.
     #[error("invalid application path configuration: {0}")]
-    Paths(#[source] pohunek_paths::PathError),
+    Paths(#[source] pohunek_platform::paths::PathError),
 
     /// A trusted descriptor-relative filesystem operation failed.
     #[error("trusted filesystem operation failed: {0}")]
@@ -74,7 +74,7 @@ pub enum DaemonError {
 
     /// Bounded structured logging could not be initialized.
     #[error("failed to initialize bounded structured logging: {0}")]
-    Logging(#[from] pohunek_logging::Error),
+    Logging(#[from] pohunek_platform::logging::Error),
 
     /// The global tracing subscriber was already initialized.
     #[error("failed to install structured logging subscriber: {0}")]
