@@ -264,6 +264,7 @@ LINUX_ONLY_IGNORED = " or ".join((
     f"(package(=pohunek-daemon) and test(/^supervised_lifecycle::({'|'.join(SUPERVISED_LIFECYCLE_LINUX_IGNORED)})$/))",
     "(package(=pohunek-daemon) and test(/^systemd_durable_worker::/))",
     "(package(=pohunek-daemon) and test(/^forced_close_stop::/))",
+    "(package(=pohunek-daemon) and test(/^worker_single_thread::measure_/))",
     "(package(=pohunek-daemon) and test(=package_methods::placement_listener_image))",
     "binary_id(=pohunek-cli::release_upgrade)",
     "(binary_id(=pohunek-cli::all) and test(/^service_systemd::/))",

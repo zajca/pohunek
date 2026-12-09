@@ -171,3 +171,5 @@ mod version;
 mod waits_at_shutdown;
 #[path = "worker_environment.rs"]
 mod worker_environment;
+#[path = "worker_single_thread.rs"]
+mod worker_single_thread;

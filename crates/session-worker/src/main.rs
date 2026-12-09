@@ -24,6 +24,10 @@ const WORKER_ID_RANDOM_BYTES: usize = 16;
 /// referencing it, so it must work without any environment or paths.
 const VERSION_FLAG: &str = "--version";
 
+/// Name of the runtime's blocking-pool threads; within the 15 bytes Linux
+/// keeps of a thread name, so `/proc/<pid>/task/*/comm` shows it whole.
+const BLOCKING_THREAD_NAME: &str = "sessiond-block";
+
 fn main() -> ExitCode {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if arguments.len() == 1 && arguments[0] == VERSION_FLAG {
@@ -32,8 +36,13 @@ fn main() -> ExitCode {
     if arguments.len() == 1 && arguments[0] == "--protocol-info" {
         return print_protocol_info();
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+    // One worker serves one session, so its async work runs on this thread
+    // alone. Every wait that can block (PTY reads, child waits, journal and
+    // PTY writes, process-table scans) runs on a dedicated thread or the
+    // blocking pool, never on the runtime thread.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .thread_name(BLOCKING_THREAD_NAME)
         .build()
     {
         Ok(runtime) => runtime,
