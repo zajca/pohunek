@@ -5,6 +5,7 @@
 //! machine. Session code can own a detector without coupling the pipeline to
 //! async runtime concerns.
 
+use std::cell::OnceCell;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -38,7 +39,7 @@ pub use usage_limit::{MarkerClass, MAX_GENERIC_LIMIT_SIGHTINGS, MAX_SPECIFIC_LIM
 // one implementation instead of drifting copies.
 use package::version_probe::ProbeVersion;
 use pohunek_terminal::{
-    BlockedKind as RecordKind, ProgramState, ProgramStatusRecord, ProgramStatusReport,
+    lines, BlockedKind as RecordKind, ProgramState, ProgramStatusRecord, ProgramStatusReport,
 };
 pub use pohunek_terminal::{ScreenObservation, ScreenRegion, ScreenTracker};
 
@@ -718,16 +719,18 @@ impl Detector {
         let sighted_working = latch.sighted;
 
         // Overall screen change keeps the debounced classification's
-        // value-changed freshness semantics, unchanged for activity.
-        let recent_after = self.screen.recent_text();
+        // value-changed freshness semantics, unchanged for activity. The grid
+        // is final from here on, so one scrape serves every evaluation below.
+        let visible = VisibleLines::default();
+        let recent_after = lines::recent_text(visible.get(&self.screen));
         let screen_changed = recent_after != recent_before;
         let freshness = ContextFreshness {
             screen: screen_changed,
             osc_title: osc_changes.title,
             osc_progress: osc_changes.progress,
         };
-        self.update_staleness(now);
-        let hit = self.activity_evidence(freshness);
+        self.update_staleness(now, &visible);
+        let hit = self.activity_evidence(&visible, freshness);
         // Output that changes no screen text restates the visible screen: a
         // dialog that still wins it is no process evidence. Weak blockers and a
         // title blocker alone stay with the byte fallback, because loose text
@@ -740,7 +743,7 @@ impl Detector {
                 return None;
             }
             let winner = self
-                .activity_evidence(ContextFreshness::all())
+                .activity_evidence(&visible, ContextFreshness::all())
                 .filter(|hit| {
                     hit.evidence.activity == AgentActivity::Blocked && hit.visible_blocker
                 })?;
@@ -751,11 +754,14 @@ impl Detector {
             };
             let screen_names_dialog = screen_dialog(&winner)
                 || self
-                    .activity_evidence(ContextFreshness {
-                        screen: true,
-                        osc_title: false,
-                        osc_progress: false,
-                    })
+                    .activity_evidence(
+                        &visible,
+                        ContextFreshness {
+                            screen: true,
+                            osc_title: false,
+                            osc_progress: false,
+                        },
+                    )
                     .is_some_and(|hit| screen_dialog(&hit));
             screen_names_dialog.then_some(winner)
         });
@@ -898,7 +904,7 @@ impl Detector {
         if let Some(manifest) = self.manifest.as_deref() {
             latch.evaluate(
                 manifest,
-                &self.screen,
+                VisibleLines::default().of(&self.screen),
                 evaluated_title(self.latest_title.as_deref(), self.launch_name.as_deref()),
                 self.latest_progress.as_deref(),
                 false,
@@ -927,7 +933,7 @@ impl Detector {
             drew |= observed.drew_chars;
             latch.evaluate(
                 manifest,
-                screen,
+                VisibleLines::default().of(screen),
                 latest_title,
                 latest_progress.as_deref(),
                 observed.drew_chars,
@@ -1005,11 +1011,13 @@ impl Detector {
             baseline: screen.recent_text(),
         };
         screen.feed_observed(bytes, &mut |screen: &ScreenTracker, observed| {
-            observer.observe(screen, observed);
+            // The observer and the latch read one scrape of this point's grid.
+            let visible = VisibleLines::default();
+            observer.observe(visible.of(screen), observed);
             if let Some(manifest) = manifest.as_deref() {
                 latch.evaluate(
                     manifest,
-                    screen,
+                    visible.of(screen),
                     latest_title,
                     latest_progress.as_deref(),
                     observed.drew_chars,
@@ -1150,15 +1158,16 @@ impl Detector {
 
     /// Advances the staleness clock over the screen evidence without the
     /// held record, starting or ending the fallback. Returns whether the
-    /// fallback state changed.
-    fn update_staleness(&mut self, now: Instant) -> bool {
+    /// fallback state changed. `visible` is the caller's scrape of the
+    /// current grid.
+    fn update_staleness(&mut self, now: Instant, visible: &VisibleLines) -> bool {
         let Some(window) = self.stale_window() else {
             return false;
         };
         let Some(held) = self.program_status.as_ref() else {
             return false;
         };
-        let screen_hit = self.manifest_evidence(ContextFreshness::all(), false, false);
+        let screen_hit = self.manifest_evidence(visible, ContextFreshness::all(), false, false);
         let disagrees = disagrees_with_record(held, screen_hit.as_ref());
         if disagrees {
             let since = *self.disagreement_since.get_or_insert(now);
@@ -1172,7 +1181,7 @@ impl Detector {
                 let context = self.manifest.as_ref().map(|manifest| {
                     match_context_for(
                         manifest,
-                        &self.screen,
+                        visible.of(&self.screen),
                         evaluated_title(self.latest_title.as_deref(), self.launch_name.as_deref()),
                         self.latest_progress.as_deref(),
                         ContextFreshness::all(),
@@ -1238,9 +1247,11 @@ impl Detector {
             || self.state.has_pending()
             || staleness_due
         {
-            let stale_changed = self.update_staleness(now);
+            let visible = VisibleLines::default();
+            let stale_changed = self.update_staleness(now, &visible);
             let held = self.effective_record().is_some();
             let screen_hit = self.manifest_evidence(
+                &visible,
                 ContextFreshness::all(),
                 held,
                 self.authority_gate().open && held,
@@ -1297,8 +1308,9 @@ impl Detector {
         // newer than the most recent visible-blocker sighting, so a screen
         // clear alone, or the idle title cached from before the blocker, can
         // never release the latched prompt.
+        let visible = VisibleLines::default();
         let idle_hit = || {
-            self.manifest_evidence(ContextFreshness::all(), false, false)
+            self.manifest_evidence(&visible, ContextFreshness::all(), false, false)
                 .filter(|hit| hit.evidence.activity == AgentActivity::Idle)
         };
         let screen_idle =
@@ -1450,7 +1462,8 @@ impl Detector {
         if !self.initial_input_pending || self.input_readiness != InputReadiness::ManifestIdle {
             return;
         }
-        if let Some(hit) = self.manifest_evidence(ContextFreshness::all(), false, false) {
+        let visible = VisibleLines::default();
+        if let Some(hit) = self.manifest_evidence(&visible, ContextFreshness::all(), false, false) {
             self.sight_visible_blocker(&hit);
         }
     }
@@ -1479,7 +1492,7 @@ impl Detector {
         // Previews show the title as the agent set it, evaluated or not.
         let context = match_context_for(
             manifest,
-            &self.screen,
+            VisibleLines::default().of(&self.screen),
             self.latest_title.as_deref(),
             self.latest_progress.as_deref(),
             ContextFreshness::all(),
@@ -1511,7 +1524,11 @@ impl Detector {
     /// The activity evidence: the screen winner, arbitrated with the held
     /// program-status record. Readiness reads [`Self::manifest_evidence`]
     /// instead, so a record never releases or holds a prompt.
-    fn activity_evidence(&self, freshness: ContextFreshness) -> Option<ManifestEvidenceHit> {
+    fn activity_evidence(
+        &self,
+        visible: &VisibleLines,
+        freshness: ContextFreshness,
+    ) -> Option<ManifestEvidenceHit> {
         // A held record is arbitrated against the whole screen: a dialog that
         // stays visible while the chunk changes nothing on screen must still win.
         let held = self.effective_record().is_some();
@@ -1523,7 +1540,7 @@ impl Detector {
         let mut hit = overlay_program_status(
             self.effective_record(),
             self.program_status_at_ms,
-            self.manifest_evidence(freshness, held, self.authority_gate().open && held),
+            self.manifest_evidence(visible, freshness, held, self.authority_gate().open && held),
         );
         // A stale record arbitrates as absent, so a screen hit computed while
         // the fallback lasts carries it.
@@ -1537,6 +1554,7 @@ impl Detector {
 
     fn manifest_evidence(
         &self,
+        visible: &VisibleLines,
         freshness: ContextFreshness,
         program_status_held: bool,
         authority_open: bool,
@@ -1544,7 +1562,7 @@ impl Detector {
         self.manifest.as_ref().and_then(|manifest| {
             manifest_hit(
                 manifest,
-                &self.screen,
+                visible.of(&self.screen),
                 evaluated_title(self.latest_title.as_deref(), self.launch_name.as_deref()),
                 self.latest_progress.as_deref(),
                 Arrivals {
@@ -1614,7 +1632,7 @@ impl ChunkLatch {
     fn evaluate(
         &mut self,
         manifest: &Manifest,
-        screen: &ScreenTracker,
+        rows: ScreenRows<'_>,
         latest_title: Option<&str>,
         latest_progress: Option<&str>,
         drew_chars: bool,
@@ -1628,7 +1646,7 @@ impl ChunkLatch {
             ContextFreshness::all()
         } else {
             ContextFreshness {
-                screen: self.drew || screen.recent_text() != self.recent_before,
+                screen: self.drew || lines::recent_text(rows.get()) != self.recent_before,
                 osc_title: self.osc_changes.title,
                 osc_progress: self.osc_changes.progress,
             }
@@ -1638,7 +1656,7 @@ impl ChunkLatch {
             None,
             manifest_hit(
                 manifest,
-                screen,
+                rows,
                 latest_title,
                 latest_progress,
                 Arrivals::default(),
@@ -1676,22 +1694,61 @@ fn evaluated_title<'a>(title: Option<&'a str>, launch_name: Option<&str>) -> Opt
     title.filter(|title| launch_name.is_none_or(|name| !launch_name_echo(title, name)))
 }
 
+/// The visible grid of one detection evaluation, scraped on first use.
+///
+/// Every region read of the evaluation shares the one scrape, and an
+/// evaluation that reads no screen region never scrapes. The holder does not
+/// borrow the screen, so it can live across a `&mut` detector call between
+/// reads; it must not live across a change to the grid.
+#[derive(Default)]
+struct VisibleLines(OnceCell<Vec<String>>);
+
+impl VisibleLines {
+    /// The trimmed visible rows of `screen`, scraped on the first call.
+    fn get(&self, screen: &ScreenTracker) -> &[String] {
+        self.0.get_or_init(|| screen.visible_lines())
+    }
+
+    /// Pairs the holder with the grid it scrapes.
+    fn of<'a>(&'a self, screen: &'a ScreenTracker) -> ScreenRows<'a> {
+        ScreenRows {
+            screen,
+            visible: self,
+        }
+    }
+}
+
+/// A grid and the holder of its one scrape, passed together to the pure
+/// evaluation functions.
+#[derive(Clone, Copy)]
+struct ScreenRows<'a> {
+    screen: &'a ScreenTracker,
+    visible: &'a VisibleLines,
+}
+
+impl<'a> ScreenRows<'a> {
+    /// The trimmed visible rows, scraped on the first call.
+    fn get(self) -> &'a [String] {
+        self.visible.get(self.screen)
+    }
+}
+
 /// Builds the manifest match context over explicit context pieces.
 ///
 /// A pure function over explicit pieces: the observed feed's observer borrows
 /// the detector field by field (the screen is being fed through the same
 /// borrow set), so the whole-detector path and the observer build one context
-/// the same way.
+/// the same way. Every screen region reads the one scrape of `rows`.
 fn match_context_for(
     manifest: &Manifest,
-    screen: &ScreenTracker,
+    rows: ScreenRows<'_>,
     latest_title: Option<&str>,
     latest_progress: Option<&str>,
     freshness: ContextFreshness,
 ) -> MatchContext {
     let mut context = MatchContext::default();
     if freshness.screen && manifest.uses_composer_fact() {
-        context = context.with_prompt_box(screen.has_prompt_box());
+        context = context.with_prompt_box(lines::has_prompt_box(rows.get()));
     }
 
     for region in manifest.required_regions() {
@@ -1714,35 +1771,35 @@ fn match_context_for(
                     context
                 }
             }
-            ManifestRegion::WholeRecent => {
-                context.with_region_text(ManifestRegion::WholeRecent, screen.recent_text())
-            }
+            ManifestRegion::WholeRecent => context
+                .with_region_text(ManifestRegion::WholeRecent, lines::recent_text(rows.get())),
             ManifestRegion::BottomLines(count) => context.with_region_text(
                 ManifestRegion::BottomLines(count),
-                region_text(&screen.bottom_lines(count)),
+                lines::bottom_lines(rows.get(), count).join("\n"),
             ),
             ManifestRegion::BottomNonEmptyLines(count) => context.with_region_text(
                 ManifestRegion::BottomNonEmptyLines(count),
-                region_text(&screen.bottom_non_empty_lines(count)),
+                lines::bottom_non_empty_lines(rows.get(), count).join("\n"),
             ),
             ManifestRegion::TopNonEmptyLines(count) => context.with_region_text(
                 ManifestRegion::TopNonEmptyLines(count),
-                region_text(&screen.top_non_empty_lines(count)),
+                lines::top_non_empty_lines(rows.get(), count).join("\n"),
             ),
             ManifestRegion::LastNonEmptyAbovePromptBox => context.with_region_text(
                 ManifestRegion::LastNonEmptyAbovePromptBox,
-                screen.last_non_empty_above_prompt_box(),
+                lines::last_non_empty_above_prompt_box(rows.get()),
             ),
             ManifestRegion::AfterLastPromptMarker => context.with_region_text(
                 ManifestRegion::AfterLastPromptMarker,
-                screen.after_last_prompt_marker(),
+                lines::after_last_prompt_marker(rows.get()),
             ),
-            ManifestRegion::PromptBoxBody => {
-                context.with_region_text(ManifestRegion::PromptBoxBody, screen.prompt_box_body())
-            }
+            ManifestRegion::PromptBoxBody => context.with_region_text(
+                ManifestRegion::PromptBoxBody,
+                lines::prompt_box_body(rows.get()),
+            ),
             ManifestRegion::AfterLastHorizontalRule => context.with_region_text(
                 ManifestRegion::AfterLastHorizontalRule,
-                screen.after_last_horizontal_rule(),
+                lines::after_last_horizontal_rule(rows.get()),
             ),
         };
     }
@@ -1787,14 +1844,14 @@ struct RecordGate {
 /// rules; readiness passes `false`, so those rules still release a prompt.
 fn manifest_hit(
     manifest: &Manifest,
-    screen: &ScreenTracker,
+    rows: ScreenRows<'_>,
     latest_title: Option<&str>,
     latest_progress: Option<&str>,
     arrivals: Arrivals,
     freshness: ContextFreshness,
     gate: RecordGate,
 ) -> Option<ManifestEvidenceHit> {
-    let context = match_context_for(manifest, screen, latest_title, latest_progress, freshness)
+    let context = match_context_for(manifest, rows, latest_title, latest_progress, freshness)
         .with_program_status_held(gate.held)
         .with_authority_open(gate.authority_open);
     let matched = manifest.match_context(&context)?;
@@ -1854,8 +1911,8 @@ impl ReadinessObserver<'_> {
     /// tail): freshness comes from the text the boundary sees or a redraw
     /// since the previous observation, and the barrier re-arms on a visible
     /// blocker.
-    fn observe(&mut self, screen: &ScreenTracker, observed: ScreenObservation) {
-        let text = screen.recent_text();
+    fn observe(&mut self, rows: ScreenRows<'_>, observed: ScreenObservation) {
+        let text = lines::recent_text(rows.get());
         let changed = text != self.baseline || observed.drew_chars;
         self.baseline = text;
         // OSC changes are sighted by the outer pipeline. An unchanged grid
@@ -1869,7 +1926,7 @@ impl ReadinessObserver<'_> {
         let hit = self.manifest.and_then(|manifest| {
             manifest_hit(
                 manifest,
-                screen,
+                rows,
                 self.latest_title,
                 self.latest_progress,
                 Arrivals {
@@ -2153,10 +2210,6 @@ fn is_visible_manifest_source(source: StateSource) -> bool {
         source,
         StateSource::OscTitle | StateSource::OscProgress | StateSource::Screen
     )
-}
-
-fn region_text(region: &ScreenRegion) -> String {
-    region.lines.join("\n")
 }
 
 fn push_transition(
