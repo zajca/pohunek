@@ -500,7 +500,7 @@ pub struct SessionNewParams {
     /// Git repository to bind a dedicated worktree for. When set together with
     /// `branch`, the daemon creates/binds one worktree per
     /// `(session, repository, branch)` and launches the agent inside it instead
-    /// of in `cwd` (see `docs/plan-phase-1.md` "Worktree-per-Session"). `repo`
+    /// of in `cwd` (see `docs/architecture.md` "Projects and Worktree Isolation"). `repo`
     /// and `branch` must be supplied together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -3050,7 +3050,7 @@ pub struct SessionWaitResult {
 /// Parameters for `session.report_native_id`.
 ///
 /// Fire-and-forget capture sent by an agent's `SessionStart` hook (see
-/// `docs/plan-phase-1.md` "Hook Integration"). The hook learns the pohunek
+/// `docs/architecture.md` "PTY/TUI Agent Runtime"). The hook learns the pohunek
 /// `session_id` and `agent` from the launch-time handshake env and reads the
 /// agent's own `native_session_id` (and optional `transcript_path`) from its
 /// stdin JSON. The daemon records it as the session's resume binding.
@@ -3712,7 +3712,7 @@ impl SessionState {
 /// The kind of a non-fatal session warning.
 ///
 /// The worktree variants mirror a Kandev worktree warning field (see
-/// `docs/plan-phase-1.md` "Worktree-per-Session"): none of them aborts session
+/// `docs/architecture.md` "Projects and Worktree Isolation"): none of them aborts session
 /// creation — the worktree is kept, the warning is surfaced, and the user
 /// decides whether to intervene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

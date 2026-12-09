@@ -4,8 +4,8 @@
  * The signal source for a published agent state.
  *
  * Carried by state events so consumers can judge signal strength (see
- * `docs/plan-phase-1.md` "State Engine" and `docs/architecture.md`
- * "Agent state detection"). Defined here in milestone 1 because it is part of
+ * `docs/architecture.md` "Agent state detection"). Defined here in milestone 1
+ * because it is part of
  * the wire contract; the detection engine that produces it lands in a later
  * milestone.
  */

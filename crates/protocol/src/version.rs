@@ -3,8 +3,7 @@
 //! On connect, client and daemon exchange inclusive supported-version ranges
 //! and select their highest common version. A genuinely incompatible pair fails with a typed
 //! `daemon/version_mismatch` error rather than undefined behavior (see
-//! `docs/plan-phase-1.md` "Control Protocol" and `docs/architecture.md`
-//! "Protocol versioning").
+//! `docs/architecture.md` "Protocol versioning").
 
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;

@@ -9,8 +9,7 @@ and Claude Code run as PTY/TUI agents, with state detected from the terminal
 stream and resume backed by native agent session IDs.
 
 > Agent-integration details below are validated against the source of `herdr`
-> (Rust + portable-pty + Tokio — the same stack) and `Kandev`. See
-> [`plan-phase-1.md`](../plan-phase-1.md) for the concrete implementation plan.
+> (Rust + portable-pty + Tokio — the same stack) and `Kandev`.
 
 ## User Value
 
@@ -42,8 +41,7 @@ usable for daily agent work before any remote capability exists.
 - Native agent session ID captured via a `SessionStart` hook for resume.
 - Worktree-per-session isolation with ownership checks.
 - File-based metadata stores (resume + worktree bindings) behind one consistent
-  write-path; durable across restart. (An embedded SQLite `state.db` is deferred —
-  see `plan-phase-1.md` "Deferred: SQLite Schema".)
+  write-path; durable across restart. (An embedded SQLite `state.db` is deferred.)
 - Structured logs and a local append-only event log for session lifecycle.
 - Owner-private socket (`0700` dir, `0600` socket).
 

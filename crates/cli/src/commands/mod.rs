@@ -2,7 +2,7 @@
 //!
 //! Milestone 2 commands: `doctor`, `daemon start`, and `health`/`status`. Each
 //! command supports `--json` where the plan calls for machine-readable output
-//! (see `docs/plan-phase-1.md` "CLI Grammar").
+//! (see `docs/cli.md`).
 
 use protocol::{ProtocolError, Request, CLIENT_PROTOCOL_VERSIONS};
 use serde::Serialize;

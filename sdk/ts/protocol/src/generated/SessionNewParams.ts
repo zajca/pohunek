@@ -57,7 +57,7 @@ export type SessionNewParams = {
    * Git repository to bind a dedicated worktree for. When set together with
    * `branch`, the daemon creates/binds one worktree per
    * `(session, repository, branch)` and launches the agent inside it instead
-   * of in `cwd` (see `docs/plan-phase-1.md` "Worktree-per-Session"). `repo`
+   * of in `cwd` (see `docs/architecture.md` "Projects and Worktree Isolation"). `repo`
    * and `branch` must be supplied together.
    */
   repo?: string;

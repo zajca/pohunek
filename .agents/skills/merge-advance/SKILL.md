@@ -32,7 +32,7 @@ green (see the `milestone` and `milestone-review` skills).
    message describing the milestone. Commits are NEVER signed: do not add a
    `Co-Authored-By` trailer or any "generated with" footer. Commit in logical
    chunks if the change is large. Exclude transient files the user does not
-   want committed (e.g. `idea.md`, harness run state) when they say so.
+   want committed (for example harness run state) when they say so.
 2. **Merge into `main`, one slice at a time, bottom-up.** For each slice:
 
    ```bash

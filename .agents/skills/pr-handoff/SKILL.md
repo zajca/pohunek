@@ -96,8 +96,8 @@ repeat step 6 after each publication to record its PR link and the remaining
 unpublished slices as pending.
 
 1. **Stage explicitly.** Add files by path — never `git add -A`. Exclude
-   transient files the user does not want committed (historically `idea.md`,
-   harness run state).
+   transient files the user does not want committed (for example harness run
+   state).
 2. **Commit — unsigned.** Use `git commit --no-gpg-sign`; commits in this
    repo are NEVER signed, and `--no-gpg-sign` keeps that true even on
    machines whose global git config forces a signer. Message: concise,

@@ -8,7 +8,7 @@ import type { SessionId } from "./SessionId";
  * Parameters for `session.report_native_id`.
  *
  * Fire-and-forget capture sent by an agent's `SessionStart` hook (see
- * `docs/plan-phase-1.md` "Hook Integration"). The hook learns the pohunek
+ * `docs/architecture.md` "PTY/TUI Agent Runtime"). The hook learns the pohunek
  * `session_id` and `agent` from the launch-time handshake env and reads the
  * agent's own `native_session_id` (and optional `transcript_path`) from its
  * stdin JSON. The daemon records it as the session's resume binding.

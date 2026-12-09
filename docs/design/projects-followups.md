@@ -1,7 +1,7 @@
 # Projects — open follow-ups
 
 Tracking list of open items from implementing the Projects feature
-([`projects.md`](projects.md) / [`projects-plan.md`](projects-plan.md)). None
+([`projects.md`](projects.md)). None
 block the milestones; each is a decision or a deferred refinement to resolve
 later. Recorded so they are not lost. Severity is the impact if left as-is.
 

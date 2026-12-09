@@ -60,19 +60,10 @@ const COMMAND_SOURCES: [&str; 4] = ["README.md", "AGENTS.md", "docs", ".agents"]
 /// tree: the knowledge log and its unreleased fragments.
 const HISTORY_PAGES: [&str; 2] = ["docs/knowledge/log.md", "docs/knowledge/log.d"];
 
-/// Design, phase, plan and review pages that carry no `Status:` header yet and
-/// describe commands that are proposed or gone. #1291 gives each a status and
-/// replaces this list with the header.
-const UNMARKED_PAGES: [&str; 8] = [
-    "docs/design",
-    "docs/phases",
-    "docs/superpowers",
-    "docs/architecture-review-2026-07-04.md",
-    "docs/architecture-review-2026-07-04-remaining.md",
-    "docs/architecture-review-2026-07-04-codex-prompt.md",
-    "docs/refactor-ms-rust-guidelines-audit.md",
-    "docs/plan-phase-1.md",
-];
+/// Design and phase pages that carry no `Status:` header yet and describe
+/// commands that are proposed or gone. #1291 gives each a status and replaces
+/// this list with the header.
+const UNMARKED_PAGES: [&str; 2] = ["docs/design", "docs/phases"];
 
 /// The crate table of the development guide.
 const CRATE_TABLE_PAGE: &str = "docs/development.md";

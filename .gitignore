@@ -8,6 +8,16 @@
 # Local runtime/state produced by the daemon during manual testing.
 /logs
 
+# Stray root artifacts from ad-hoc tooling and legacy experiments; none of these
+# is part of the build.
+/'${natives_directory}'/
+/${natives_directory}/
+/config/sodium-mixins.properties
+/NEXT.md
+/.aws/
+/.codex/
+/web/
+
 # Local tool/runtime caches (per-machine; not shared)
 /.cache
 __pycache__/

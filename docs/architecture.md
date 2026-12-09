@@ -8,9 +8,9 @@ identity and governance foundation the relay builds on.
 
 ## Status and Scope of This Revision
 
-`idea.md` captures the original, broad product brainstorm. This document is the
-**authoritative current direction**. Where this document and `idea.md` disagree,
-this document wins. Detailed relay decisions are authoritative in the
+This document is the **authoritative current direction** for the product and the
+host-side contract; it supersedes the earlier design and implementation plans.
+Detailed relay decisions are authoritative in the
 [accepted team-relay RFC](https://github.com/pohunekd/pohunek-relay/blob/main/docs/design/team-relay-control-plane-rfc.md)
 of the relay repository, tracked there by its issue 1 (formerly
 [#56](https://github.com/zajca/pohunek/issues/56)).
@@ -2586,8 +2586,8 @@ planned relay may persist a reconstructible, explicitly stale session-catalog
 projection in PostgreSQL, but never terminal bytes or authoritative host state.
 An embedded host-local SQLite `state.db`
 (schema-versioned, with forward migrations) is a **deferred** option, to be
-adopted only if scale or query needs justify it; the schema is sketched in
-`docs/plan-phase-1.md` ("Deferred: SQLite Schema").
+adopted only if scale or query needs justify it; the schema stays unspecified
+until adoption.
 
 The notification store is a separate owner-private append-only JSONL action
 log of attention records (format 3, no policy document). A daemon-owned sweep
@@ -3094,7 +3094,7 @@ Integration and E2E obligations:
 - **Agent CLIs change under us.** Mitigation: keep the agent boundary thin; rely
   on documented modes (hooks, native resume) and pin behavior with fixtures.
 
-## What Changed vs. the Original Plan (`idea.md`)
+## What Changed vs. the Original Plan
 
 | Area | Original plan | This revision |
 |------|---------------|---------------|

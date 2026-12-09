@@ -24,9 +24,8 @@ owner dropped these promises on 2026-10-26 (issue #1296). A later issue may
 propose a live snapshot with evidence of need. Likewise the `since`,
 `changed_in` and `deprecated` frontmatter is not used by the shipped navigation
 (no page sets `changed_in` or `deprecated`, and the table of contents prints
-none of them). `docs/knowledge/assistant/system.md`
-and the status table of the [implementation plan](universal-assistant-plan.md)
-hold what is implemented.
+none of them). `docs/knowledge/assistant/system.md` and the Implementation
+Status section of this document hold what is implemented.
 
 The goal remains a full assistant experience from the first shipped version of
 this feature.
