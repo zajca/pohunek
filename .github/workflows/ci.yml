@@ -66,8 +66,8 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI [tier={0}]{
 # decisions and the tier producers whose JUnit reports the verdict's duplicate
 # check aggregates (`macos-tier`, `hermes-package`, `pi-package`,
 # `codex-package`, `claude-package`; a runtime package failure is not a
-# fail-fast condition), plus the two jobs that also carry the step outside the
-# verdict set (`package-version-bump`, `docs`); every other job never cancels,
+# fail-fast condition), plus the jobs that also carry the step outside the
+# verdict set (`package-version-bump`, `docs`, `build-xtask`); every other job never cancels,
 # and a called workflow never cancels either: its failure shows as `failure` on
 # the run page. The step needs `actions: write`, granted per job and never
 # for the workflow (the verdict holds only `actions: read`: it reads other
@@ -4606,12 +4606,16 @@ jobs:
   build-xtask:
     name: build xtask
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
+    # `actions: write` for the fail-fast step: an xtask that does not build
+    # fails the pull request, and its consumers only see a missing artifact.
     permissions:
       contents: read
+      actions: write
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
+        id: infra-1
         with:
           persist-credentials: false
 
@@ -4646,15 +4650,25 @@ jobs:
         run: cargo build --locked -p xtask --bin xtask
 
       # A consumer restores the executable bit after the download (the
-      # artifact does not keep file modes). One day, like the other binary
-      # artifacts of this run: the consumers run in the same run.
+      # artifact does not keep file modes). One day, like the nextest
+      # archive: the consumers run in the same run.
       - name: Upload xtask
+        id: infra-2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: xtask-bin
           path: target/debug/xtask
           retention-days: 1
           if-no-files-found: error
+      - name: Cancel the run (fail fast)
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/cancel-run
+      - name: Note the infrastructure failure (no cancel)
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
   # Build the three runnable binaries exactly once. The SDK e2e job and
   # `hermes-package` reuse this artifact instead of rebuilding them (issues

@@ -362,7 +362,8 @@ check rejects that too
 cancels the run, so the jobs that are still running free their runners for
 other work. The cancelling set is the jobs in the `test-selection-verdict`
 `needs:` list minus the advisory `cargo-audit` and the fail-open
-`test-selection` and `reuse` decisions, plus `package-version-bump` and `docs`;
+`test-selection` and `reuse` decisions, plus `package-version-bump`, `docs` and
+`build-xtask` (whose consumers would only see a missing artifact);
 every other job never cancels, and a called workflow never cancels either:
 its failure shows as `failure` on the run page. Push runs (`main` drains),
 scheduled runs, the advisory `cargo-audit` job and a job that was itself

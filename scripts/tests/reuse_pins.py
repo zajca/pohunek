@@ -58,7 +58,7 @@ PINNED_CALLEE = {".github/workflows/upgrade.yml": "dbbaf2dedcc972d3483fc83d4b074
 # sha256 of the workflow text before `jobs:` (the header comment, `on:`,
 # `run-name`, `concurrency`, `permissions`, the workflow `env:`), taken from
 # ci.yml at pin time.
-PINNED_PREAMBLE = "6b68f5518cbdbc136c6dc1972b01844257e4be94e28f6f42b175435a6b6eafcb"
+PINNED_PREAMBLE = "458c1e21eb8bfc9b63ab29acad011df5ae9b68898edb5333492c197257a31d23"
 
 
 def pinned_preamble():

@@ -2326,8 +2326,8 @@ class FailFastTests(unittest.TestCase):
 
     The cancelling set is the jobs in `test-selection-verdict`'s `needs:` list
     minus the advisory `audit` and the fail-open `test-selection` and `reuse`
-    decisions, plus the two jobs that also carry the step outside the verdict
-    set (`package-version-bump`, `docs`). Every other job never cancels, and
+    decisions, plus the jobs that also carry the step outside the verdict
+    set (`package-version-bump`, `docs`, `build-xtask`). Every other job never cancels, and
     a called workflow never cancels either. The infrastructure marking is the
     `env.CI_INFRA_FAILURE` marker (set by `.github/scripts/ci-retry` when its
     retries are exhausted) plus an `infra-` `id:` on every network step of
@@ -2343,10 +2343,11 @@ class FailFastTests(unittest.TestCase):
         "audit", "test-selection-verdict", "test-selection", "package-selection", "reuse",
         "macos-tier", "hermes-package", "pi-package", "codex-package", "claude-package",
     }
-    # The two cancelling jobs outside the verdict set: a deterministic
-    # failure of the docs check or the version bump gate decides the pull
-    # request, so it ends the run instead of waiting on the verdict.
-    OUTSIDE = {"package-version-bump", "docs"}
+    # The cancelling jobs outside the verdict set: a deterministic failure of
+    # the docs check, the version bump gate or the shared xtask build (whose
+    # consumers only see a missing artifact, #2756) decides the pull request,
+    # so it ends the run instead of waiting on the verdict.
+    OUTSIDE = {"package-version-bump", "docs", "build-xtask"}
     # Called workflows of ci.yml (checked against the workflow, not copied).
     CALLED = {
         "upgrade-test",
@@ -2365,7 +2366,7 @@ class FailFastTests(unittest.TestCase):
 
     def cancelling_set(self) -> set[str]:
         # The jobs that carry the cancel step: exactly the verdict set minus
-        # the excluded advisory, fail-open and aggregate jobs, plus the two
+        # the excluded advisory, fail-open and aggregate jobs, plus the
         # cancelling jobs outside the verdict set.
         jobs = workflow_jobs()
         verdict = set(job_needs(jobs["test-selection-verdict"]))
@@ -2379,8 +2380,8 @@ class FailFastTests(unittest.TestCase):
         jobs = workflow_jobs()
         cancelling = self.cancelling_set()
         # The verdict needs minus the excluded advisory, fail-open, aggregate
-        # and tier-producer jobs, plus the two cancelling jobs outside the
-        # verdict set: the docs job is one of those two, so the count of the
+        # and tier-producer jobs, plus the cancelling jobs outside the
+        # verdict set: the docs job is one of those, so the count of the
         # jobs inside the verdict set is one lower since the file-size job
         # folded into it (#2755).
         self.assertEqual(len(cancelling - self.OUTSIDE), 16)
