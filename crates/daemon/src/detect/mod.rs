@@ -1,6 +1,6 @@
 //! Synchronous activity detector pipeline.
 //!
-//! Per `docs/plan-phase-1.md` "State Engine": this module coordinates OSC
+//! Per `docs/architecture.md` "Agent state detection": this module coordinates OSC
 //! parsing, VT screen extraction, manifest matching, and a debounced state
 //! machine. Session code can own a detector without coupling the pipeline to
 //! async runtime concerns.

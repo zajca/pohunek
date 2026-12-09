@@ -122,7 +122,6 @@ TypeScript SDK and test relay (the web control center is an external client in
   per-package `test/tsconfig.json` projects; tests stay out of the composite
   graph because their sibling-package imports resolve to `.ts` sources.
 - `docs/knowledge/guides/ts-sdk.md`
-- `docs/design/track-b-web-control-center-plan-2026-07-22.md`
 - `docs/phases/04-browser-control-center.md`
 
 Team relay status. The relay lives in its own repository,
@@ -863,7 +862,6 @@ Hermes operator plugin and managed lifecycle:
 - `crates/cli/src/hermes_integration/assets/tests/test_plugin_runtime.py`
 - `docs/knowledge/guides/hermes-operator.md`
 - `docs/design/hermes-agent-integration.md`
-- `docs/design/hermes-agent-integration-plan.md`
 - `docs/public-api.md`
 
 Protocol contracts and transport:
@@ -953,7 +951,6 @@ Design inputs:
 - `docs/design/delegated-task-runs-rfc.md`
 - `docs/design/ask-channel-rfc.md`
 - `docs/design/universal-assistant.md`
-- `docs/design/universal-assistant-plan.md`
 - `docs/design/durable-session-workers-rfc.md`
 - `docs/runbooks/durable-session-workers.md`
 - `docs/public-api.md`

@@ -4,7 +4,7 @@
  * The kind of a non-fatal session warning.
  *
  * The worktree variants mirror a Kandev worktree warning field (see
- * `docs/plan-phase-1.md` "Worktree-per-Session"): none of them aborts session
+ * `docs/architecture.md` "Projects and Worktree Isolation"): none of them aborts session
  * creation — the worktree is kept, the warning is surfaced, and the user
  * decides whether to intervene.
  */

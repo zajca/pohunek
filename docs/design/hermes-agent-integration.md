@@ -9,9 +9,6 @@ supersedes this document's built-in runtime delivery.
 
 Research baseline: 2026-07-27
 
-Companion implementation plan:
-[`hermes-agent-integration-plan.md`](hermes-agent-integration-plan.md).
-
 ## 1. Executive decision
 
 Pohunek will integrate Hermes in two complementary roles:

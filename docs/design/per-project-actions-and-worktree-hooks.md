@@ -1,9 +1,8 @@
 # Design: Per-Project Actions/Prompts, Per-Host Agent Profiles & Worktree Hooks
 
 Status: **accepted and implemented** (verified on 2026-06-26). The full feature —
-all three parts below — is implemented and merged into `main`; see the companion
-[`*-plan.md`](per-project-actions-and-worktree-hooks-plan.md) for the
-slice-by-slice landing record.
+all three parts below — is implemented and merged into `main`; the
+slice-by-slice landing record is in the git history.
 
 Current runtime delivery: only `shell` is built in; Hermes, Codex and Claude Code
 ship only as official runtime packages (see
@@ -1108,7 +1107,7 @@ then three parallel tracks that don't share files: A1 → A2 → A3 (Part A) ∥
 
 ## No backward compatibility (experimental project)
 
-Same stance as the Projects work ([`projects-plan.md`](projects-plan.md)) and
+Same stance as the Projects work ([`projects.md`](projects.md)) and
 the current roadmap ([`ROADMAP.md`](../ROADMAP.md)): **backward compatibility is
 an explicit non-goal.** This
 RFC contains genuinely breaking changes; none of them carry a compat shim.

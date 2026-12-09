@@ -217,7 +217,7 @@ no snapshot guard:
 `notifications.jsonl`, `policy.json` and any document not named here are not
 covered by these guards.
 
-Authoritative design lives in `docs/architecture.md` (it wins over `idea.md`).
+Authoritative design lives in `docs/architecture.md`.
 Hard constraints, decided on purpose — respect them in every change:
 
 - **Direct owner operation stays first-class.** Standalone and direct-overlay

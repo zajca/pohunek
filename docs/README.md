@@ -21,9 +21,8 @@ This directory turns the product idea into implementation-oriented planning.
 
 ## Source of Truth
 
-- [Project idea](../idea.md) — the original, broad brainstorm (kept for context).
 - [Application architecture](architecture.md) — the **authoritative current
-  direction**. Where it disagrees with `idea.md`, it wins.
+  direction** for the product and the host-side contract.
 
 ## Committed Direction (summary)
 
@@ -70,18 +69,12 @@ multi-team control plane without replacing either owner path.
 - [Phase 5: rofi / sway Launcher](phases/05-rofi-sway-launcher.md)
   — historical; the launcher now lives in `zajca/pohunek-work`.
 
-## Detailed Plans
+## API Reference
 
-- [Phase 1 implementation plan](plan-phase-1.md)
 - [Public API](public-api.md) — versioned control protocol, envelopes, methods,
   errors, events, attach stream, and Rust SDK surface.
 
 ## Design Notes (proposals, pre-phase)
-
-- [Track B web control center plan](design/track-b-web-control-center-plan-2026-07-22.md)
-  — milestone split and reconciled decisions for the browser control center
-  (thin owner gateway + browser-side aggregation in the client-core package,
-  now in `zajca/pohunek-work`).
 
 - [Delegated task runs RFC](design/delegated-task-runs-rfc.md) — accepted:
   task and turn records over ordinary sessions, causal turn settlement, blocking
@@ -118,9 +111,6 @@ multi-team control plane without replacing either owner path.
 - [First-class Hermes agent integration](design/hermes-agent-integration.md) —
   managed Hermes runtime plus a profile-scoped Hermes plugin with typed Pohunek
   tools, lifecycle hooks, and a generated skill.
-  - [Implementation plan](design/hermes-agent-integration-plan.md) — complete
-    protocol, worker, daemon, CLI, plugin, client, security, testing, and release
-    workstreams.
 - [Hermes operator guide](knowledge/guides/hermes-operator.md) — explicit
   profile/home selection, install/status/doctor/update/uninstall, access modes,
   safe tool loop, and recovery.
@@ -133,16 +123,3 @@ multi-team control plane without replacing either owner path.
 - [Projects: automatic git-repo awareness](design/projects.md) — detect the repo
   / worktree a session runs in and record lightweight projects; auto on session
   start or manual via CLI, no filesystem scan.
-  - [Implementation plan](design/projects-plan.md) — milestones M1–M5, code
-    touch-points, protocol compatibility.
-
-## Dated Reviews and Audits (records, not current direction)
-
-- [Architecture review 2026-07-04](architecture-review-2026-07-04.md) — the
-  full-codebase review of v0.15.1.
-  - [Remaining work](architecture-review-2026-07-04-remaining.md) — the items
-    that stayed open after its fixup branch.
-  - [Follow-up prompt](architecture-review-2026-07-04-codex-prompt.md) — the
-    session prompt for that remaining work.
-- [Rust guidelines audit 2026-06-26](refactor-ms-rust-guidelines-audit.md) —
-  the audit and refactoring plan of the Rust guidelines pass.

@@ -3,8 +3,7 @@
 //! This crate defines the typed control envelopes exchanged between the CLI and
 //! the daemon over the local Unix socket (and, in Phase 2, over `NetBird` TCP).
 //! The wire format is newline-delimited JSON: exactly one JSON value per line
-//! (see `docs/plan-phase-1.md` "Control Protocol" and `docs/architecture.md`
-//! "Transport and Control Protocol").
+//! (see `docs/architecture.md` "Transport and Control Protocol").
 //!
 //! It is deliberately shared so the CLI and daemon cannot drift, and so Phase 2's
 //! `NetBird` transport reuses it unchanged.

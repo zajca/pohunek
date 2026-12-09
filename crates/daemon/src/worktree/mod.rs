@@ -2,7 +2,7 @@
 //!
 //! Binds **one git worktree per `(session_id, repository, branch)`** so two
 //! concurrent sessions on the same repository never share a working tree (see
-//! `docs/plan-phase-1.md` "Worktree-per-Session"). Given a repo + branch +
+//! `docs/architecture.md` "Projects and Worktree Isolation"). Given a repo + branch +
 //! optional base-branch, [`WorktreeManager::bind`] either reuses a worktree the
 //! daemon already owns or creates a new one under the data dir at
 //! `worktrees/<session>-<repo>-<branch-slug>/`, running `git worktree add`.

@@ -2,7 +2,7 @@
 //!
 //! The `integration.install` control method asks the daemon to install the
 //! per-agent `SessionStart` hook that captures each agent's native session id
-//! for resume (see `docs/plan-phase-1.md` "Hook Integration"). The daemon owns
+//! for resume (see `docs/architecture.md` "PTY/TUI Agent Runtime"). The daemon owns
 //! the install because it runs as the same user and writes into the agent's
 //! config dir (`~/.claude`, `~/.codex`).
 

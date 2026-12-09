@@ -1,7 +1,7 @@
 //! Wire envelopes: request, response (ok/err), and event.
 //!
-//! One JSON value per line. Shapes follow `docs/plan-phase-1.md`
-//! "Control Protocol":
+//! One JSON value per line. Shapes follow `docs/architecture.md`
+//! "Transport and Control Protocol":
 //!
 //! ```jsonc
 //! // request
@@ -467,8 +467,8 @@ impl<'de> Deserialize<'de> for Response {
 /// The signal source for a published agent state.
 ///
 /// Carried by state events so consumers can judge signal strength (see
-/// `docs/plan-phase-1.md` "State Engine" and `docs/architecture.md`
-/// "Agent state detection"). Defined here in milestone 1 because it is part of
+/// `docs/architecture.md` "Agent state detection"). Defined here in milestone 1
+/// because it is part of
 /// the wire contract; the detection engine that produces it lands in a later
 /// milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

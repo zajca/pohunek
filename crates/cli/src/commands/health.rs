@@ -3,7 +3,7 @@
 //! Connects to the daemon for the effective host (local Unix socket or a remote
 //! `NetBird` TCP connection), issues `daemon.health`, and prints the daemon and
 //! protocol versions as a table or, with `--json`, the raw payload (see
-//! `docs/plan-phase-1.md` "CLI Grammar": `--json` on `status`).
+//! `docs/cli.md`: `--json` on `status`).
 
 use protocol::method;
 
