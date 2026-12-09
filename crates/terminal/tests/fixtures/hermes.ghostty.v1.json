@@ -1,0 +1,13 @@
+{
+  "rows": 24,
+  "cols": 80,
+  "cursor_row": 3,
+  "cursor_col": 0,
+  "cursor_visible": true,
+  "alternate_screen": true,
+  "model": "libghostty",
+  "format_version": 1,
+  "title": "Hermes",
+  "progress": null,
+  "visible_text": "Hermes Agent (synthetic)\n------------------------\nFiles: a.txt b.txt\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n❯ list files"
+}
