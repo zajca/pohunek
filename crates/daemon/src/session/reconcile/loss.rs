@@ -32,7 +32,7 @@ impl SessionRegistry {
     ) -> LossClassification {
         let _guard = self.lock_lifecycle(id).await;
         let job = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return LossClassification::Settled;
             };
@@ -308,7 +308,7 @@ impl SessionRegistry {
         let listed = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .is_some_and(|entry| {

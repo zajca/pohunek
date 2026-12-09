@@ -272,7 +272,7 @@ async fn terminal_race_acknowledges_once() {
 async fn failed_stop_sends_no_acknowledgement() {
     let rig = Rig::sleeping("ack-failed-stop").await;
     let worker = {
-        let sessions = rig.registry.inner.sessions.lock().await;
+        let sessions = rig.registry.inner.sessions.write().await;
         let RuntimeHandle::Worker(worker) = &sessions[&rig.created.id].runtime else {
             panic!("live worker runtime");
         };
@@ -317,7 +317,7 @@ async fn failed_acknowledgement_falls_back_to_retention() {
     // The controller lease is gone before the acknowledgement reaches the
     // worker.
     let worker = {
-        let sessions = rig.registry.inner.sessions.lock().await;
+        let sessions = rig.registry.inner.sessions.write().await;
         let RuntimeHandle::Worker(worker) = &sessions[&rig.created.id].runtime else {
             panic!("terminal entry keeps its worker handle");
         };
@@ -562,7 +562,7 @@ async fn lost_acknowledgement_reply_still_retires_the_job() {
     rig.registry.stop(&rig.created.id).await.expect("stop");
     held.entered.notified().await;
     let worker = {
-        let sessions = rig.registry.inner.sessions.lock().await;
+        let sessions = rig.registry.inner.sessions.write().await;
         let RuntimeHandle::Worker(worker) = &sessions[&rig.created.id].runtime else {
             panic!("terminal entry keeps its worker handle");
         };
@@ -607,7 +607,7 @@ async fn a_worker_without_the_stream_drain_is_not_acknowledged() {
     })
     .await;
     let worker = {
-        let sessions = rig.registry.inner.sessions.lock().await;
+        let sessions = rig.registry.inner.sessions.write().await;
         let RuntimeHandle::Worker(worker) = &sessions[&rig.created.id].runtime else {
             panic!("terminal entry keeps its worker handle");
         };
@@ -685,7 +685,7 @@ async fn a_replaced_job_is_not_retired_by_the_retry_after_a_lost_answer() {
     rig.registry.stop(&rig.created.id).await.expect("stop");
     held.entered.notified().await;
     let worker = {
-        let sessions = rig.registry.inner.sessions.lock().await;
+        let sessions = rig.registry.inner.sessions.write().await;
         let RuntimeHandle::Worker(worker) = &sessions[&rig.created.id].runtime else {
             panic!("terminal entry keeps its worker handle");
         };

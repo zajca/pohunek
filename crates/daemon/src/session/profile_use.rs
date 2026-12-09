@@ -23,7 +23,7 @@ impl SessionRegistry {
     pub(crate) async fn live_agents(&self) -> BTreeSet<String> {
         self.inner
             .sessions
-            .lock()
+            .write()
             .await
             .values()
             .filter(|entry| !entry.info.state.is_terminal())

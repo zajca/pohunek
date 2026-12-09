@@ -394,7 +394,7 @@ impl SessionRegistry {
         id: &SessionId,
     ) -> Result<protocol::SessionDetectionResult, protocol::ProtocolError> {
         let managed = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions.get(id).map(|entry| {
                 (
                     entry.detector_preview.clone(),
@@ -421,7 +421,7 @@ impl SessionRegistry {
             .await
             .map_err(|_receive_error| protocol::ProtocolError::session_terminal_unavailable())??;
         let state_source = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions
                 .get(id)
                 .and_then(|entry| entry.info.activity.map(|_| entry.info.state_source))
@@ -463,7 +463,7 @@ impl SessionRegistry {
     /// Notes that a provider hook spoke for `id` in the runtime generation it
     /// runs now.
     pub(crate) async fn note_hook_spoke(&self, id: &SessionId) {
-        if let Some(entry) = self.inner.sessions.lock().await.get_mut(id) {
+        if let Some(entry) = self.inner.sessions.write().await.get_mut(id) {
             entry.hook_spoke = Some(super::HookSpoke {
                 generation: entry
                     .info
@@ -489,7 +489,7 @@ impl SessionRegistry {
         let Some(sink) = self.inner.approval_notice_sink.get() else {
             return;
         };
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get(id) else {
             return;
         };
@@ -538,7 +538,7 @@ impl SessionRegistry {
     ) {
         let activity_epoch = self.daemon_instance_id().to_owned();
         let updated = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 debug!(session_id = %id.0, "detector activity arrived for unknown session");
                 return;
@@ -869,7 +869,7 @@ mod tests {
                 .expect("create shell session");
             // The session's own detector would add process-sourced events of
             // its own; the detector under test is the only one.
-            registry.inner.sessions.lock().await[&session.id]
+            registry.inner.sessions.write().await[&session.id]
                 .detector_cancel
                 .cancel();
             let events = registry.subscribe();
@@ -928,7 +928,7 @@ mod tests {
         }
 
         async fn revision(&self) -> u64 {
-            self.registry.inner.sessions.lock().await[&self.session.id].activity_revision
+            self.registry.inner.sessions.write().await[&self.session.id].activity_revision
         }
 
         async fn finish(self) {

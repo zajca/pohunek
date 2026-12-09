@@ -1523,11 +1523,11 @@ impl SessionRegistry {
         let current_generation = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .and_then(|entry| entry.job.as_ref().map(|job| job.generation().to_owned()));
-        let waiting = self.inner.sessions.lock().await.get(id).and_then(|entry| {
+        let waiting = self.inner.sessions.write().await.get(id).and_then(|entry| {
             let runtime = entry.info.runtime.as_ref()?;
             // A terminal entry may still hold the worker handle of the
             // runtime that ended.

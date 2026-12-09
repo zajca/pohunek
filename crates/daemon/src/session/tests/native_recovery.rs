@@ -312,7 +312,7 @@ impl Rig {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .remove(&self.session.id)
             .expect("live session");
@@ -354,7 +354,7 @@ impl Rig {
     /// then the only reader of the switching evidence.
     async fn stop_metadata_watcher(&self) {
         let watcher = {
-            let sessions = self.registry.inner.sessions.lock().await;
+            let sessions = self.registry.inner.sessions.write().await;
             sessions
                 .get(&self.session.id)
                 .expect("live session")

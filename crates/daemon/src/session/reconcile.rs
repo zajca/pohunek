@@ -666,7 +666,7 @@ impl SessionRegistry {
         snapshot: &InspectSnapshot,
     ) -> WorkerMetadataApplyOutcome {
         let commit = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return WorkerMetadataApplyOutcome::Discarded;
             };
@@ -702,7 +702,7 @@ impl SessionRegistry {
             .as_ref()
             .map(ToString::to_string);
         let (mut memory_base, import_pin, fence, claim_reported_activity) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return WorkerMetadataApplyOutcome::Discarded;
             };
@@ -883,7 +883,7 @@ impl SessionRegistry {
         self.hold_first_store_write().await;
 
         let (current_after_store, pinned) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return WorkerMetadataApplyOutcome::Discarded;
             };
@@ -926,7 +926,7 @@ impl SessionRegistry {
             let reported_detector_config = projection.active.as_ref().and_then(|active| {
                 self.active_agent_detector_config(&candidate.info, pinned.as_ref(), Some(active))
             });
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return WorkerMetadataApplyOutcome::Discarded;
             };
@@ -1472,7 +1472,7 @@ impl SessionRegistry {
     async fn controlled_worker_sockets(&self) -> Vec<(PathBuf, String)> {
         self.inner
             .sessions
-            .lock()
+            .write()
             .await
             .iter()
             .filter_map(|(id, entry)| match &entry.runtime {
@@ -2156,7 +2156,7 @@ impl SessionRegistry {
             && self
                 .inner
                 .sessions
-                .lock()
+                .write()
                 .await
                 .get(&id)
                 .is_some_and(|entry| {
@@ -2212,7 +2212,7 @@ impl SessionRegistry {
             let unchanged = self
                 .inner
                 .sessions
-                .lock()
+                .write()
                 .await
                 .get(&id)
                 .is_some_and(|entry| {
@@ -3440,7 +3440,7 @@ pub(crate) mod worker_import_probe {
             .await
             .expect("create the session the import targets");
         let own = {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let entry = sessions.get(&created.id).expect("live entry");
             let RuntimeHandle::Worker(worker) = &entry.runtime else {
                 panic!("worker runtime");

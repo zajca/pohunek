@@ -255,7 +255,7 @@ impl SessionRegistry {
     }
 
     async fn agent_state_hook_snapshot(&self, id: &SessionId) -> Option<AgentStateHookSnapshot> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let entry = sessions.get(id)?;
         if entry.stopping || is_terminal(entry.info.state) {
             return None;
@@ -271,7 +271,7 @@ impl SessionRegistry {
     }
 
     async fn agent_state_hook_snapshots(&self) -> Vec<AgentStateHookSnapshot> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions
             .values()
             .filter(|entry| !entry.stopping && !is_terminal(entry.info.state))

@@ -941,7 +941,7 @@ impl SessionRegistry {
         let had_background = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&id)
             .is_some_and(|current| current.info.background.is_some());
@@ -995,7 +995,7 @@ impl SessionRegistry {
     /// leaves it absent from the registry and the re-check finds it.
     pub(super) async fn list_pending(&self, record: &SessionRecord) {
         let id = SessionId(record.session_id.clone());
-        if self.inner.sessions.lock().await.contains_key(&id) {
+        if self.inner.sessions.write().await.contains_key(&id) {
             return;
         }
         let (_, placeholder) = self.unavailable_entry(

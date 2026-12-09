@@ -1746,7 +1746,7 @@ async fn startup_retries_transient_identity_validation_after_adopting_worker() {
     replacement
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(&SessionId(session_id.to_owned()))
         .expect("adopted session entry")
@@ -2661,7 +2661,7 @@ async fn replacement_registry_adopts_same_live_hermes_worker() {
     let fence = replacement
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(&SessionId(session_id.to_owned()))
         .and_then(|entry| entry.identity_fence.clone());
@@ -8327,7 +8327,7 @@ generation "$1"
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get_mut(&id)
             .expect("the refused removal keeps the session listed")
@@ -9957,7 +9957,7 @@ generation "$1"
         [tokio_util::sync::CancellationToken; 3],
         crate::session::RuntimeWatchIdentity,
     ) {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions
             .get(&SessionId(session_id.to_owned()))
             .expect("session entry");
@@ -10275,7 +10275,7 @@ generation "$1"
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&SessionId("s-359".to_owned()))
             .and_then(|entry| match &entry.runtime {
@@ -12865,7 +12865,7 @@ generation "$1"
             },
         );
         // The restart starts from an empty registry.
-        fixture.registry.inner.sessions.lock().await.clear();
+        fixture.registry.inner.sessions.write().await.clear();
 
         Box::pin(fixture.registry.reconcile_workers())
             .await
@@ -12979,7 +12979,7 @@ generation "$1"
             },
         );
         // The restart starts from an empty registry.
-        fixture.registry.inner.sessions.lock().await.clear();
+        fixture.registry.inner.sessions.write().await.clear();
 
         Box::pin(fixture.registry.reconcile_workers())
             .await
@@ -13047,7 +13047,7 @@ generation "$1"
         let fixture = fixture(Arc::new(RetryInspector::default()));
         let conflicted = interrupted_stop(&fixture, "s-5235").await;
         // The restart starts from an empty registry.
-        fixture.registry.inner.sessions.lock().await.clear();
+        fixture.registry.inner.sessions.write().await.clear();
         fixture
             .registry
             .inner
@@ -13237,7 +13237,7 @@ generation "$1"
         let fixture = fixture(Arc::new(RetryInspector::default()));
         let _conflicted = interrupted_stop(&fixture, "s-5263").await;
         quarantine_over_resume_binding(&fixture, "s-5263").await;
-        fixture.registry.inner.sessions.lock().await.clear();
+        fixture.registry.inner.sessions.write().await.clear();
 
         Box::pin(fixture.registry.reconcile_workers())
             .await
@@ -13561,7 +13561,7 @@ generation "$1"
     /// a failed startup write.
     async fn placeholder_listed_session(fixture: &Fixture, session: &str) -> SessionId {
         let conflicted = interrupted_stop(fixture, session).await;
-        fixture.registry.inner.sessions.lock().await.clear();
+        fixture.registry.inner.sessions.write().await.clear();
         fixture
             .registry
             .inner
@@ -13892,7 +13892,7 @@ generation "$1"
                 .registry
                 .inner
                 .sessions
-                .lock()
+                .write()
                 .await
                 .get(&SessionId(session.to_owned()))
                 .map(|entry| (entry.stopping, entry.desired_state));
@@ -14249,7 +14249,7 @@ mod running_loss {
     async fn a_proven_loss_presents_a_failed_session_that_still_reports_the_lost_runtime() {
         let fixture = fixture(LONG_CONNECT);
         let (created, _job, descendant) = fixture.create().await;
-        let mut sessions = fixture.registry.inner.sessions.lock().await;
+        let mut sessions = fixture.registry.inner.sessions.write().await;
         sessions
             .get_mut(&created.id)
             .expect("session entry")
@@ -14544,7 +14544,7 @@ mod running_loss {
             .supervisor
             .script_exit_evidence(job, failed("oom-kill", None));
         // A stop that gave up waiting leaves its intent behind.
-        let mut sessions = fixture.registry.inner.sessions.lock().await;
+        let mut sessions = fixture.registry.inner.sessions.write().await;
         sessions
             .get_mut(&created.id)
             .expect("session entry")
@@ -15203,7 +15203,7 @@ mod running_loss {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .and_then(|entry| entry.active_agent.as_ref())
@@ -15416,7 +15416,7 @@ mod running_loss {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&created.id)
             .expect("the session")
@@ -15455,7 +15455,7 @@ mod running_loss {
         fixture: &Fixture,
         id: &SessionId,
     ) -> (bool, Option<protocol::AgentActivity>) {
-        let sessions = fixture.registry.inner.sessions.lock().await;
+        let sessions = fixture.registry.inner.sessions.write().await;
         let entry = sessions.get(id).expect("the session");
         (
             entry.active_agent.as_ref().is_some_and(|active| {
@@ -15493,7 +15493,7 @@ mod running_loss {
     }
 
     async fn pending_state_of(fixture: &Fixture, id: &SessionId) -> (Option<bool>, Option<bool>) {
-        let sessions = fixture.registry.inner.sessions.lock().await;
+        let sessions = fixture.registry.inner.sessions.write().await;
         let entry = sessions.get(id).expect("the session");
         (
             entry
@@ -15510,7 +15510,7 @@ mod running_loss {
     /// The unacknowledged and accepted operations the session tracks,
     /// including the ones that lost their slot.
     async fn tracked_operations(fixture: &Fixture, id: &SessionId) -> usize {
-        let sessions = fixture.registry.inner.sessions.lock().await;
+        let sessions = fixture.registry.inner.sessions.write().await;
         let entry = sessions.get(id).expect("the session");
         usize::from(entry.pending_activity.is_some())
             + usize::from(entry.pending_release.is_some())
@@ -16438,7 +16438,7 @@ mod running_loss {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&created.id)
             .and_then(|entry| entry.pinned.clone())
@@ -16456,7 +16456,7 @@ mod running_loss {
                         .registry
                         .inner
                         .sessions
-                        .lock()
+                        .write()
                         .await
                         .get_mut(&created.id)
                         .expect("the session")
@@ -16470,7 +16470,7 @@ mod running_loss {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get_mut(&created.id)
             .expect("the session")
@@ -16584,7 +16584,7 @@ mod running_loss {
     }
 
     async fn journaled_claim_sequence(fixture: &Fixture, id: &SessionId) -> Option<u64> {
-        let sessions = fixture.registry.inner.sessions.lock().await;
+        let sessions = fixture.registry.inner.sessions.write().await;
         match &sessions.get(id)?.active_agent.as_ref()?.origin {
             crate::session::claim::ClaimOrigin::Journaled { key, .. } => Some(key.sequence),
             crate::session::claim::ClaimOrigin::Memory { .. } => None,
@@ -16605,7 +16605,7 @@ mod running_loss {
         fixture: &Fixture,
         id: &SessionId,
     ) -> Option<crate::runtime::ExchangeOrder> {
-        let sessions = fixture.registry.inner.sessions.lock().await;
+        let sessions = fixture.registry.inner.sessions.write().await;
         sessions
             .get(id)?
             .identity_observed
@@ -16834,7 +16834,7 @@ mod running_loss {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&created.id)
             .expect("the session")
@@ -16918,7 +16918,7 @@ mod running_loss {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&created.id)
             .expect("the session")
@@ -16948,7 +16948,7 @@ mod running_loss {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&created.id)
             .expect("the session")
@@ -17223,7 +17223,7 @@ mod running_loss {
                 .registry
                 .inner
                 .sessions
-                .lock()
+                .write()
                 .await
                 .get(&created.id)
                 .is_some_and(|entry| entry.pending_activity.is_some()),
@@ -18868,7 +18868,7 @@ async fn the_upgrade_preflight_is_never_more_optimistic_than_reconciliation() {
         if let Some(entry) = registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&SessionId(session_id.to_owned()))
         {

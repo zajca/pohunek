@@ -149,7 +149,7 @@ impl SessionRegistry {
         &self,
         digests: &[PackageDigest],
     ) -> Vec<(PackageDigest, SessionId)> {
-        let entries = self.inner.sessions.lock().await;
+        let entries = self.inner.sessions.write().await;
         entries
             .iter()
             .filter(|(_, entry)| entry.info.may_own_runtime())
@@ -177,7 +177,7 @@ impl SessionRegistry {
             return;
         };
         let pinned: Vec<(SessionId, protocol::PackageIdentity, PackageDigest)> = {
-            let entries = self.inner.sessions.lock().await;
+            let entries = self.inner.sessions.write().await;
             sessions
                 .iter()
                 .filter_map(|info| {
@@ -292,7 +292,7 @@ impl SessionRegistry {
 
     /// The adopted sessions to refresh, optionally only those `only` names.
     async fn collect_adopted(&self, only: Option<&[SessionId]>) -> Vec<AdoptedCandidate> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions
             .iter()
             .filter(|(id, _)| only.is_none_or(|ids| ids.contains(id)))
@@ -327,7 +327,7 @@ impl SessionRegistry {
         &self,
         resolved: Vec<(AdoptedCandidate, AdoptedResolution)>,
     ) -> Vec<SessionId> {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let mut stale = Vec::new();
         for (candidate, resolution) in resolved {
             let Some(entry) = sessions.get_mut(&candidate.id) else {
@@ -423,7 +423,7 @@ impl SessionRegistry {
             unreadable_lines = pinned.unreadable_lines;
             retained.extend(pinned.digests);
         }
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         for entry in sessions.values() {
             retained.extend(pinned_digest(&entry.snapshot.launch_binding));
             retained.extend(entry.snapshot.context_pin.clone());

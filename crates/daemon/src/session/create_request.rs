@@ -216,7 +216,7 @@ impl SessionRegistry {
         let Some((key, fingerprint)) = key.zip(fingerprint) else {
             return Ok(KeyedCreate::Unkeyed);
         };
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let decision = self.decide_create_request(&sessions, key, fingerprint, id)?;
         drop(sessions);
         let session = match decision {

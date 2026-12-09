@@ -232,7 +232,7 @@ impl SessionRegistry {
         let agent = self.session_agent(id).await?;
         let live = self.profile_rights(&agent).await;
         let (rights, first_use) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions.get_mut(id)?;
             let first_use = entry.launch_rights.is_none();
             let held = entry
@@ -274,7 +274,7 @@ impl SessionRegistry {
         let Some(rights) = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .and_then(|entry| entry.launch_rights.as_deref().map(ProfileRights::to_record))
@@ -307,7 +307,7 @@ impl SessionRegistry {
     pub(crate) async fn session_agent(&self, id: &SessionId) -> Option<String> {
         self.inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .map(|entry| entry.info.agent.clone())
@@ -337,7 +337,7 @@ impl SessionRegistry {
 
     async fn live_roots(&self) -> Roots {
         let by_group = self.places_by_control_group();
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let mut roots = Roots {
             by_pid: HashMap::new(),
             live: HashSet::new(),
@@ -453,7 +453,7 @@ impl SessionRegistry {
                 Err(Denial::SelfTarget)
             };
         }
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let Some(target_entry) = sessions.get(&target) else {
             return Ok(());
         };

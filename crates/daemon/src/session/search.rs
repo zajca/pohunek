@@ -139,7 +139,7 @@ impl SessionRegistry {
         params: &SessionSearchParams,
     ) -> Result<Vec<SearchTarget>, ProtocolError> {
         if params.session_ids().is_empty() {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let mut targets = Vec::new();
             for (id, entry) in sessions.iter() {
                 let RuntimeHandle::Worker(worker) = &entry.runtime else {

@@ -786,7 +786,7 @@ async fn a_restart_with_a_live_old_version_worker_keeps_the_newer_incompatible_v
     assert_held_back(&v.fixture, &new, &v.old).await;
 
     let (old_worker, expected) = {
-        let sessions = v.fixture.registry.inner.sessions.lock().await;
+        let sessions = v.fixture.registry.inner.sessions.write().await;
         let entry = sessions
             .get(&created.id)
             .expect("session entry before restart");

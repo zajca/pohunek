@@ -63,7 +63,7 @@ impl HeldCommit {
 
     /// The live worker client of the session.
     async fn worker(&self) -> crate::runtime::Worker {
-        let sessions = self.registry.inner.sessions.lock().await;
+        let sessions = self.registry.inner.sessions.write().await;
         let RuntimeHandle::Worker(worker) = &sessions[&self.created.id].runtime else {
             panic!("live worker runtime");
         };
