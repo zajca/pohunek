@@ -3,7 +3,9 @@
 //! Every scenario drives a real `ControlServer` over its Unix socket with raw
 //! lines and pins the whole reply line and whether the connection stays open:
 //! a valid request, a line that is not a request envelope, an envelope that
-//! fails validation, and a line longer than `MAX_CONTROL_LINE_BYTES`.
+//! fails validation, and a line longer than `MAX_CONTROL_LINE_BYTES`. A
+//! request led by Unicode whitespace that JSON rejects gets the same
+//! connection handling as the request without it.
 
 // Rust guideline compliant 2026-12-09
 
@@ -189,4 +191,74 @@ async fn an_over_size_line_closes_the_connection_without_a_reply() {
 
     let _ = shutdown.send(());
     let _ = handle.await;
+}
+
+/// An envelope whose origin markers fail validation is answered with
+/// `bad_request` that does not echo the marker values, and the connection
+/// stays usable.
+#[tokio::test]
+async fn public_socket_rejects_invalid_origin_envelopes_without_leaking_values() {
+    let socket = temp_socket("invalid-origin-envelope");
+    let (shutdown, handle) = spawn_server(&socket, "test").await;
+    let mut client = connect(&socket).await;
+    let base = serde_json::to_value(Request::make(
+        "origin-envelope",
+        method::DAEMON_HEALTH,
+        Value::Null,
+    ))
+    .expect("serialize base request");
+
+    for (field, value) in [
+        ("origin_session_id", "s-origin"),
+        ("origin_daemon_id", "d-origin"),
+    ] {
+        let mut invalid = base.clone();
+        invalid[field] = Value::from(value);
+        let response = exchange_line(
+            &mut client,
+            serde_json::to_string(&invalid).expect("serialize invalid origin request"),
+        )
+        .await;
+        assert_eq!(response.id(), "invalid-request");
+        let error = err_payload(response);
+        assert_eq!(error.code, "bad_request");
+        assert!(error.msg.contains("origin markers must be absent together"));
+        assert!(!error.msg.contains(value));
+    }
+
+    let secret = "origin-secret/value";
+    let mut unsafe_origin = base;
+    unsafe_origin["origin_session_id"] = Value::from("s-origin");
+    unsafe_origin["origin_daemon_id"] = Value::from(secret);
+    let response = exchange_line(
+        &mut client,
+        serde_json::to_string(&unsafe_origin).expect("serialize unsafe origin request"),
+    )
+    .await;
+    assert_eq!(response.id(), "invalid-request");
+    let error = err_payload(response);
+    assert_eq!(error.code, "bad_request");
+    assert!(!error.msg.contains(secret));
+
+    let healthy = Request::make("after-invalid-origin", method::DAEMON_HEALTH, Value::Null);
+    assert_eq!(
+        ok_payload(exchange(&mut client, &healthy).await)["status"],
+        "ok"
+    );
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// A [`stop_wait_line`] led by a form feed: `str::trim` strips it, JSON does
+/// not count it as whitespace.
+fn form_feed_stop_wait_line(id: &str, session_id: &SessionId, timeout_ms: u32) -> String {
+    format!("\u{c}{}", stop_wait_line(id, session_id, timeout_ms))
+}
+
+/// A `session.wait` line led by a form feed is served like the same line
+/// without it, so a hangup during it frees its waiter slot before the deadline.
+#[tokio::test]
+async fn a_session_wait_led_by_a_form_feed_releases_the_waiter_slot_on_hangup() {
+    assert_hangup_frees_waiter_slot("ff-wait-hangup", form_feed_stop_wait_line).await;
 }
