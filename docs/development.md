@@ -304,6 +304,7 @@ that path too.
   release)` (which also runs the file-size ratchet),
   `macOS lint from Linux (aarch64-apple-darwin clippy)`,
   `doctests`, `build bins (pohunekd + pohunek-sessiond + pohunek)`,
+  `SDK workspace checks (typecheck, lint, unit tests, pack contract)`,
   `SDK workspace`, `cargo-audit (RustSec advisories)`,
   `cargo-shear (unused dependencies)`, `platform contracts (arm64)`,
   `worker + platform contracts (aarch64-linux)`, `macOS tier packages (arm64)`,

@@ -2719,7 +2719,7 @@ jobs:
   # them.
   test-selection-verdict:
     name: test selection verdict
-    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, reuse]
+    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk-fast, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, reuse]
     if: ${{ always() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     # `actions: read` reads other runs' artifacts by run id (the reuse record's
@@ -2797,10 +2797,10 @@ jobs:
           echo "::error::test jobs did not run as the selection requires: $RESULTS"
           exit 1
       - name: Fail a gate job that failed or was skipped without the docs-only path
-        if: ${{ (needs.test.result != 'success' && !(needs.test.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'test') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.darwin-check.result != 'success' && !(needs.darwin-check.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'darwin-check') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.doctests.result != 'success' && !(needs.doctests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'doctests') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.build-bins.result != 'success' && !(needs.build-bins.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-bins') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.sdk.result != 'success' && !(needs.sdk.result == 'skipped' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) || (needs.audit.result != 'success' && !(needs.audit.result == 'skipped' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) || (needs.shear.result != 'success' && !(needs.shear.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'shear') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) }}
+        if: ${{ (needs.test.result != 'success' && !(needs.test.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'test') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.darwin-check.result != 'success' && !(needs.darwin-check.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'darwin-check') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.doctests.result != 'success' && !(needs.doctests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'doctests') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.build-bins.result != 'success' && !(needs.build-bins.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-bins') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.sdk-fast.result != 'success' && !(needs.sdk-fast.result == 'skipped' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) || (needs.sdk.result != 'success' && !(needs.sdk.result == 'skipped' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) || (needs.audit.result != 'success' && !(needs.audit.result == 'skipped' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) || (needs.shear.result != 'success' && !(needs.shear.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'shear') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) }}
         shell: bash
         env:
-          RESULTS: "selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }} test=${{ needs.test.result }} darwin-check=${{ needs.darwin-check.result }} doctests=${{ needs.doctests.result }} build-bins=${{ needs.build-bins.result }} sdk=${{ needs.sdk.result }} audit=${{ needs.audit.result }} shear=${{ needs.shear.result }}"
+          RESULTS: "selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }} test=${{ needs.test.result }} darwin-check=${{ needs.darwin-check.result }} doctests=${{ needs.doctests.result }} build-bins=${{ needs.build-bins.result }} sdk-fast=${{ needs.sdk-fast.result }} sdk=${{ needs.sdk.result }} audit=${{ needs.audit.result }} shear=${{ needs.shear.result }}"
         run: |
           echo "::error::gate jobs did not run as the selection requires: $RESULTS"
           exit 1
@@ -4780,14 +4780,18 @@ jobs:
   # Skipped on the docs-only path of a pull request (#1218): a narrowed
   # selection whose every changed file has no Rust tests and no gate but
   # `docs check`. Any other outcome of the selection runs it.
-  sdk:
-    name: SDK workspace
-    runs-on: ubuntu-24.04 # glibc floor of the shipped binaries (#1731)
+  # The Rust-independent SDK checks (#2756): typecheck, lint, unit tests and
+  # the Node pack contracts read only the TypeScript workspace, so they start
+  # beside `build bins` instead of after it. `SDK workspace` runs the e2e
+  # suites that need the built binaries.
+  sdk-fast:
+    name: SDK workspace checks (typecheck, lint, unit tests, pack contract)
+    runs-on: ubuntu-24.04 # same image as the e2e half, the glibc floor (#1731)
     permissions:
       contents: read
       actions: write
-    needs: [build-bins, test-selection]
-    if: ${{ !cancelled() && needs.build-bins.result == 'success' && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') }}
+    needs: [test-selection]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') }}
     steps:
       - uses: actions/checkout@v4
         id: infra-1
@@ -4859,13 +4863,67 @@ jobs:
 
       - name: SDK pack contract under Node 22
         run: POHUNEK_TEST_NODE_BIN="$(command -v node)" bun test sdk/ts/scripts
+      - name: Cancel the run (fail fast)
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && steps.infra-4.outcome != 'failure' && steps.infra-5.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/cancel-run
+      - name: Note the infrastructure failure (no cancel)
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure' || steps.infra-3.outcome == 'failure' || steps.infra-4.outcome == 'failure' || steps.infra-5.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
+
+  sdk:
+    name: SDK workspace
+    runs-on: ubuntu-24.04 # glibc floor of the shipped binaries (#1731)
+    permissions:
+      contents: read
+      actions: write
+    needs: [build-bins, test-selection]
+    if: ${{ !cancelled() && needs.build-bins.result == 'success' && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') }}
+    steps:
+      - uses: actions/checkout@v4
+        id: infra-1
+        with:
+          persist-credentials: false
+
+      - name: Install Bun
+        id: infra-2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.11
+
+      # `bun install` re-downloads every registry tarball without a cache.
+      # Reuse Bun's global package cache, keyed by bun.lock and the
+      # setup-bun bun-version pin above, so repeat runs install from disk
+      # instead of the network.
+      - name: Cache Bun packages
+        id: infra-3
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-1.3.11-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-1.3.11-
+
+      - name: Install workspace dependencies
+        run: |
+          # Bun retries a failed request (tool default
+          # BUN_CONFIG_HTTP_RETRY_COUNT=5, https://bun.sh/docs/installation#configuring-bun;
+          # bun has no timeout knob) but gives up after one timeout: the
+          # helper retries the whole install instead.
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label bun-install-sdk \
+            --attempts "$CI_RETRY_ATTEMPTS" \
+            --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_BUN_SECONDS" \
+            --backoff "$CI_RETRY_BACKOFF_SECONDS" -- \
+            bun install --frozen-lockfile
 
       # The real daemon spawns `pohunek-sessiond` by path, and the Hermes plugin
       # e2e drives the real `pohunek` CLI, so all three binaries must be present.
       # They come from the build-bins artifact (issue #122): no Rust toolchain
       # or cargo cache is needed in this job.
       - name: Download built binaries
-        id: infra-6
+        id: infra-4
         uses: actions/download-artifact@v4
         with:
           name: pohunek-bins
@@ -4875,7 +4933,7 @@ jobs:
         run: chmod +x target/debug/pohunekd target/debug/pohunek-sessiond target/debug/pohunek
 
       - name: Download the Hermes package and its throwaway catalog
-        id: infra-7
+        id: infra-5
         uses: actions/download-artifact@v4
         with:
           name: hermes-e2e-package
@@ -4897,10 +4955,10 @@ jobs:
           POHUNEK_HERMES_PACKAGE: ${{ github.workspace }}/target/hermes-e2e/hermes.tar.zst
           POHUNEK_HERMES_CATALOG_DIR: ${{ github.workspace }}/target/hermes-e2e/catalog
       - name: Cancel the run (fail fast)
-        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && steps.infra-4.outcome != 'failure' && steps.infra-5.outcome != 'failure' && steps.infra-6.outcome != 'failure' && steps.infra-7.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && steps.infra-4.outcome != 'failure' && steps.infra-5.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         uses: ./.github/actions/cancel-run
       - name: Note the infrastructure failure (no cancel)
-        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure' || steps.infra-3.outcome == 'failure' || steps.infra-4.outcome == 'failure' || steps.infra-5.outcome == 'failure' || steps.infra-6.outcome == 'failure' || steps.infra-7.outcome == 'failure')
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure' || steps.infra-3.outcome == 'failure' || steps.infra-4.outcome == 'failure' || steps.infra-5.outcome == 'failure')
         shell: bash
         run: |
           set -euo pipefail
