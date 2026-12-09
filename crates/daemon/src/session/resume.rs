@@ -367,7 +367,7 @@ impl SessionRegistry {
     /// never set. Nothing is persisted.
     pub(crate) async fn enrich_native_activity(&self, sessions: &mut [SessionInfo]) {
         let candidates = {
-            let entries = self.inner.sessions.lock().await;
+            let entries = self.inner.sessions.write().await;
             sessions
                 .iter()
                 .map(|info| {
@@ -457,7 +457,7 @@ impl SessionRegistry {
             return;
         }
         let desired = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions.get(id).and_then(|entry| {
                 if is_terminal(entry.info.state) {
                     return None;
@@ -549,7 +549,7 @@ impl SessionRegistry {
         let package_authority = self.inner.packages.hold_launch().await;
         let guard = self.lock_lifecycle(id).await;
         let (binding, definition, registration, record) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             let binding = Self::resume_binding_from_entry(id, entry);
             // The runtime is resolved before the capability gate: a session whose

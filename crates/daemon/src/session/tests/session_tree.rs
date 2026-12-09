@@ -695,7 +695,7 @@ async fn corrupt_spawned_by_cycle(
     first: &SessionId,
     second: &SessionId,
 ) {
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let first_entry = sessions.get_mut(first).expect("first entry");
     first_entry.info.spawned_by = Some(SpawnedBy {
         session_id: second.clone(),
@@ -1487,7 +1487,7 @@ async fn remove_tree_reports_a_refused_root_after_removing_its_children() {
     // gone. The failure mode does not matter, only that the failed root is
     // a reported row instead of a raised error.
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&root.id).expect("root entry");
         entry.info.runtime = Some(protocol::SessionRuntime {
             state: protocol::RuntimeState::Incompatible,
@@ -1582,7 +1582,7 @@ async fn remove_tree_keeps_a_child_resumed_during_the_hold_inspection() {
         .await
         .expect("the cascade reaches the child removal");
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&child.id).expect("child entry");
         entry.info.state = protocol::SessionState::Running;
         entry.info.runtime = None;

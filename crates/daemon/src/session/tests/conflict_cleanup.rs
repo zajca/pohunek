@@ -1271,7 +1271,7 @@ async fn a_stop_racing_a_reconnected_worker_returns_busy_and_clears_the_intent()
         "the busy stop rolls the durable intent back"
     );
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = &sessions[&id];
     assert!(!entry.stopping, "the busy stop clears the stopping flag");
     assert_eq!(
@@ -1375,7 +1375,7 @@ impl Escalation {
 
         let transaction_id = "stop-1".to_owned();
         let (worker, expected, previous_desired_state, intent) = {
-            let mut sessions = registry.inner.sessions.lock().await;
+            let mut sessions = registry.inner.sessions.write().await;
             let entry = sessions.get_mut(&id).expect("session entry");
             let crate::session::RuntimeHandle::Worker(worker) = &entry.runtime else {
                 panic!("live worker runtime");
@@ -1460,7 +1460,7 @@ impl Escalation {
     }
 
     async fn assert_stop_cleared(&self) {
-        let sessions = self.registry.inner.sessions.lock().await;
+        let sessions = self.registry.inner.sessions.write().await;
         let entry = &sessions[&self.id];
         assert!(!entry.stopping, "the failed escalation clears the stop");
         assert_eq!(entry.stop_transaction_id, None);
@@ -1542,7 +1542,7 @@ async fn an_escalation_of_a_removal_that_retired_nothing_rolls_the_removal_inten
         "the untouched retirement rolls the durable removal intent back"
     );
     escalation.assert_stop_cleared().await;
-    let sessions = escalation.registry.inner.sessions.lock().await;
+    let sessions = escalation.registry.inner.sessions.write().await;
     assert_eq!(
         sessions[&escalation.id].desired_state,
         DesiredState::Running

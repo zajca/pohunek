@@ -267,7 +267,7 @@ impl Rig {
     /// Waits until the daemon imported `count` acceptances for the session.
     async fn wait_imported(&self, count: usize) {
         wait_until("the daemon to import the acceptance", || async {
-            let sessions = self.registry.inner.sessions.lock().await;
+            let sessions = self.registry.inner.sessions.write().await;
             (sessions.get(self.id())?.prompt_acceptances.len() >= count).then_some(())
         })
         .await;
@@ -319,14 +319,14 @@ impl Rig {
 
     /// Makes the session read as `working` at the next input boundary.
     async fn mark_working(&self) {
-        let mut sessions = self.registry.inner.sessions.lock().await;
+        let mut sessions = self.registry.inner.sessions.write().await;
         let entry = sessions.get_mut(self.id()).expect("live session");
         entry.info.activity = Some(AgentActivity::Working);
     }
 
     /// Makes the session read as `idle` at the next input boundary.
     async fn mark_idle(&self) {
-        let mut sessions = self.registry.inner.sessions.lock().await;
+        let mut sessions = self.registry.inner.sessions.write().await;
         let entry = sessions.get_mut(self.id()).expect("live session");
         entry.info.activity = Some(AgentActivity::Idle);
     }
@@ -334,7 +334,7 @@ impl Rig {
     /// Waits until the session holds `working` activity evidence.
     async fn wait_working_evidence(&self) {
         wait_until("working evidence", || async {
-            let sessions = self.registry.inner.sessions.lock().await;
+            let sessions = self.registry.inner.sessions.write().await;
             sessions
                 .get(self.id())?
                 .activity_evidence

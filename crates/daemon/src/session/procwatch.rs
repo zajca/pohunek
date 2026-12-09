@@ -466,7 +466,7 @@ impl SessionRegistry {
     ) -> bool {
         self.inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .is_some_and(|entry| {
@@ -499,7 +499,7 @@ impl SessionRegistry {
         now: Instant,
     ) {
         let updated = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return;
             };
@@ -625,7 +625,7 @@ impl SessionRegistry {
         let scan_gate = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .map(|entry| Arc::clone(&entry.procwatch_scan));
@@ -644,7 +644,7 @@ impl SessionRegistry {
         let (claim_before_scan, claimed_reporter, unwatched_reporter) = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .map(|entry| {
@@ -661,7 +661,13 @@ impl SessionRegistry {
                 )
             })
             .unwrap_or_default();
-        let own = self.inner.sessions.lock().await.get(id).map(OwnRuntime::of);
+        let own = self
+            .inner
+            .sessions
+            .write()
+            .await
+            .get(id)
+            .map(OwnRuntime::of);
         // Procfs inspection is synchronous and walks the whole process tree.
         // It runs on a blocking thread, outside the global session mutex, so a
         // slow or permission-gated probe stalls neither the executor nor
@@ -734,7 +740,7 @@ impl SessionRegistry {
         }
 
         let (to_spawn, updated, focus, foreground_group, foreground_changed, quiet) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 debug!(session_id = %id.0, "procwatch rescan for unknown session");
                 return ScanOutcome::stopped();
@@ -903,7 +909,7 @@ impl SessionRegistry {
     #[cfg(test)]
     pub(super) async fn rescan_procwatch_at(&self, id: &SessionId, root_pid: Pid, now: Instant) {
         let expected = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions
                 .get(id)
                 .and_then(|entry| RuntimeWatchIdentity::from_info(&entry.info))
@@ -922,7 +928,7 @@ impl SessionRegistry {
 
     pub(super) async fn on_observed_agent_exit(&self, id: &SessionId, identity: ObservedIdentity) {
         let updated = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 debug!(session_id = %id.0, pid = identity.0, "procwatch exit for unknown session");
                 return;
@@ -969,7 +975,7 @@ impl SessionRegistry {
     /// other generation leaves the claim alone.
     pub(super) async fn on_bound_reporter_exit(&self, id: &SessionId, identity: ProcessIdentity) {
         let updated = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return;
             };
@@ -1011,7 +1017,7 @@ impl SessionRegistry {
 
     /// A failed exit watch leaves the generation's liveness to the scans.
     async fn on_bound_reporter_watch_failed(&self, id: &SessionId, identity: ProcessIdentity) {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         if let Some(bound) = sessions
             .get_mut(id)
             .and_then(|entry| entry.bound_reporter.as_mut())
@@ -1167,7 +1173,7 @@ impl SessionRegistry {
     }
 
     async fn existing_observed_identities(&self, id: &SessionId) -> HashSet<ObservedIdentity> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions
             .get(id)
             .map(|entry| {

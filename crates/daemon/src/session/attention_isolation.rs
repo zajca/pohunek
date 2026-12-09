@@ -74,7 +74,7 @@ pub(crate) async fn attention_isolated_by(
     registry: &SessionRegistry,
     id: &SessionId,
 ) -> Option<SessionId> {
-    let entries = registry.inner.sessions.lock().await;
+    let entries = registry.inner.sessions.write().await;
     let session = entries.get(id).map(|entry| &entry.info)?;
     isolating_ancestor(session, |ancestor| {
         entries.get(ancestor).map(|entry| &entry.info)

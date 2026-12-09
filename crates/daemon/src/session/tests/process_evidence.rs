@@ -46,7 +46,7 @@ async fn create_session(registry: &SessionRegistry) -> SessionId {
         .expect("create the Claude profile session")
         .id;
     let declares_status = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let update = sessions[&id].detector_config.borrow().clone();
         crate::session::program_status_app(&update.config).is_some()
     };

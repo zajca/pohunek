@@ -93,7 +93,7 @@ async fn roots_of(
     fixture: &Fixture,
     id: &SessionId,
 ) -> (Option<ProcessIdentity>, Option<ProcessIdentity>) {
-    let sessions = fixture.registry.inner.sessions.lock().await;
+    let sessions = fixture.registry.inner.sessions.write().await;
     let entry = sessions.get(id).expect("the session is held");
     (entry.root_process, entry.worker_root)
 }

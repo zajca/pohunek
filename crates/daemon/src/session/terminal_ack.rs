@@ -66,7 +66,7 @@ impl SessionRegistry {
         generation: Option<Generation>,
     ) {
         let expected = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions.get(id).and_then(|entry| {
                 (super::is_terminal(entry.info.state)
                     && entry.desired_state != DesiredState::Removed)
@@ -93,7 +93,7 @@ impl SessionRegistry {
         id: &SessionId,
         expected: &RuntimeWatchIdentity,
     ) -> bool {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions.get(id).is_some_and(|entry| {
             super::is_terminal(entry.info.state)
                 && entry.desired_state != DesiredState::Removed
@@ -240,7 +240,7 @@ impl SessionRegistry {
         let removed = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .is_none_or(|entry| entry.desired_state == DesiredState::Removed);

@@ -77,7 +77,7 @@ impl SessionRegistry {
         // interleaves and a cascade registered afterwards sees the new link.
         let persist = self.inner.persist_lock.lock().await;
         let (info, has_native) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             if !sessions.contains_key(parent) {
                 return Err(session_not_found(&parent.0));
             }

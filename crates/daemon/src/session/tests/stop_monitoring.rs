@@ -60,7 +60,7 @@ impl FailingStop {
             -> JoinHandle<Result<protocol::SessionStopResult, protocol::ProtocolError>>,
     ) -> Self {
         let worker = {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let RuntimeHandle::Worker(worker) = &sessions[id].runtime else {
                 panic!("live worker runtime");
             };
@@ -101,7 +101,7 @@ impl FailingStop {
             .expect("the stop ends")
             .expect("the stop task joins");
         let error = result.expect_err("the worker refuses the stop");
-        let sessions = self.registry.inner.sessions.lock().await;
+        let sessions = self.registry.inner.sessions.write().await;
         let entry = &sessions[&self.id];
         assert!(!entry.stopping, "a failed stop clears the stopping flag");
         assert_eq!(entry.info.state, SessionState::Running);
@@ -110,7 +110,7 @@ impl FailingStop {
 }
 
 async fn tokens_live(registry: &SessionRegistry, id: &SessionId) -> (bool, bool) {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = &sessions[id];
     (
         !entry.detector_cancel.is_cancelled(),
@@ -119,7 +119,7 @@ async fn tokens_live(registry: &SessionRegistry, id: &SessionId) -> (bool, bool)
 }
 
 async fn reporter_watched(registry: &SessionRegistry, id: &SessionId) -> bool {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     sessions[id]
         .bound_reporter
         .as_ref()
@@ -127,7 +127,7 @@ async fn reporter_watched(registry: &SessionRegistry, id: &SessionId) -> bool {
 }
 
 async fn observed_pids(registry: &SessionRegistry, id: &SessionId) -> Vec<u32> {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     sessions[id]
         .observed_agents
         .iter()
@@ -215,7 +215,7 @@ async fn failed_stop_keeps_procwatch_and_detector() {
     let mut events = registry.subscribe();
     let stop = FailingStop::begin(&registry, &created.id).await;
     let (started_during_stop, _, _) = inspector.descendant_scans();
-    registry.inner.sessions.lock().await[&created.id]
+    registry.inner.sessions.write().await[&created.id]
         .procwatch_rescan
         .request();
     guard(
@@ -232,7 +232,7 @@ async fn failed_stop_keeps_procwatch_and_detector() {
 
     stop.fail().await;
     assert_eq!(tokens_live(&registry, &created.id).await, (true, true));
-    let desired_state = registry.inner.sessions.lock().await[&created.id].desired_state;
+    let desired_state = registry.inner.sessions.write().await[&created.id].desired_state;
     assert_eq!(
         desired_state,
         DesiredState::Stopped,
@@ -368,7 +368,7 @@ async fn reused_pid_during_failed_stop_is_a_new_agent() {
 
     stop.fail().await;
     wait_until("the scan observed the replacement agent", || async {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions[&created.id]
             .observed_agents
             .iter()
@@ -405,7 +405,7 @@ async fn failed_remove_stop_keeps_monitoring() {
 
     stop.fail().await;
     assert_eq!(tokens_live(&registry, &created.id).await, (true, true));
-    let desired_state = registry.inner.sessions.lock().await[&created.id].desired_state;
+    let desired_state = registry.inner.sessions.write().await[&created.id].desired_state;
     assert_eq!(desired_state, DesiredState::Removed);
     inspector.set_descendants(created.pid, Vec::new());
     inspector.fire_exit(AGENT_PID);
@@ -437,7 +437,7 @@ async fn stored_registry(tag: &str) -> (SessionRegistry, Arc<MockInspector>, Ses
 /// Asserts that a stop or removal of `id` that failed after the worker ended
 /// the session left it running, monitored, and with `intent` pending.
 async fn assert_stop_released(registry: &SessionRegistry, id: &SessionId, intent: DesiredState) {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = &sessions[id];
     assert!(
         !entry.stopping,

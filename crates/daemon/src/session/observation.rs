@@ -356,7 +356,7 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
     ) -> Result<ManagedSession, ProtocolError> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
         if entry.info.external == Some(true) {
             return Err(ProtocolError::session_has_no_managed_terminal());
@@ -392,7 +392,7 @@ impl SessionRegistry {
         id: &SessionId,
         observed: &ManagedSession,
     ) -> Result<(), ProtocolError> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get(id) else {
             return Err(ProtocolError::session_runtime_changed());
         };

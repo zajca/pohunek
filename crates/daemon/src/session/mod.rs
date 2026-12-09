@@ -22,11 +22,11 @@
 //!    resume-binding writes. A writer holds it across the blocking store
 //!    I/O and re-reads the session under `sessions` instead of holding
 //!    `sessions` across the write.
-//! 5. `sessions` maps session ids to entries and is the lock every
-//!    read-mutate-commit of in-memory state takes. `set_metadata` holds it
-//!    across the blocking metadata store write, with `persist_lock` around
-//!    it, so a record writer cannot replace the merged metadata with an
-//!    older snapshot.
+//! 5. `sessions`, a tokio `RwLock`, maps session ids to entries. A lookup that
+//!    only copies out of entries reads it; every read-mutate-commit of
+//!    in-memory state writes it. `set_metadata` holds the write guard across
+//!    the blocking metadata store write, inside `persist_lock`, so a record
+//!    writer cannot replace the merged metadata with an older snapshot.
 //!
 //! The `std::sync` locks are never held across `.await` (clippy-enforced);
 //! tokio locks may be.
@@ -93,7 +93,7 @@ use protocol::{
 use serde_json::Value;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -920,7 +920,7 @@ pub struct SessionRegistry {
 
 #[derive(Debug)]
 struct SessionRegistryInner {
-    sessions: Mutex<HashMap<SessionId, SessionEntry>>,
+    sessions: RwLock<HashMap<SessionId, SessionEntry>>,
     runtime_inventory: Mutex<Vec<RuntimeInventoryEntry>>,
     /// Idempotency keys whose `session.new` is running.
     create_claims: create_request::CreateClaims,
@@ -2477,7 +2477,7 @@ impl SessionRegistry {
         }
 
         let (pid, worker_instance_id) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(&SessionId(target.to_owned())) else {
                 return false;
             };
@@ -2499,7 +2499,7 @@ impl SessionRegistry {
         if !matching_runtime {
             return true;
         }
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let same_runtime = sessions
             .get(&SessionId(target.to_owned()))
             .is_some_and(|entry| {
@@ -2623,7 +2623,7 @@ impl SessionRegistry {
         record: &mut SessionRecord,
         entry: Option<&mut SessionEntry>,
     ) {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let Some(registered) = sessions.get(&SessionId(record.session_id.clone())) else {
             return;
         };
@@ -2656,7 +2656,7 @@ impl SessionRegistry {
     ) -> Result<(), ProtocolError> {
         let _persist = self.inner.persist_lock.lock().await;
         let record = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
                 .ok_or_else(|| session_not_found(&id.0))?;
@@ -3177,7 +3177,7 @@ impl SessionRegistry {
         ));
         let registry = Self {
             inner: Arc::new(SessionRegistryInner {
-                sessions: Mutex::new(HashMap::new()),
+                sessions: RwLock::new(HashMap::new()),
                 runtime_inventory: Mutex::new(Vec::new()),
                 create_claims: std::sync::Mutex::new(HashMap::new()),
                 unpersisted_classifications: std::sync::Mutex::new(HashMap::new()),
@@ -3669,9 +3669,8 @@ impl SessionRegistry {
     /// task that needs the table waits.
     #[cfg(test)]
     pub(crate) async fn hold_sessions_for_test(&self) -> impl Drop + '_ {
-        self.inner.sessions.lock().await
+        self.inner.sessions.write().await
     }
-
     /// The registry's external session store and observer tasks.
     #[cfg(test)]
     pub(crate) fn external_for_test(&self) -> &ExternalSessions {
@@ -4328,7 +4327,7 @@ impl SessionRegistry {
             return Err(error);
         }
         {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(&id) else {
                 self.rollback_failed_initial_input(&id).await;
                 return Err(runtime_error(
@@ -4439,7 +4438,7 @@ impl SessionRegistry {
             return;
         }
         let (initial_input_done, ack_timeout_ms, text) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return;
             };
@@ -4482,7 +4481,7 @@ impl SessionRegistry {
     async fn await_deferred_readiness(&self, id: &SessionId) -> bool {
         let shutdown = self.inner.daemon_shutdown.clone();
         let (mut input_ready, observation) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return false;
             };
@@ -4492,7 +4491,7 @@ impl SessionRegistry {
             // A missing entry is gone for good: the watcher that still
             // waits would otherwise wake every poll until shutdown.
             let entry_outcome = {
-                self.inner.sessions.lock().await.get(id).and_then(|entry| {
+                self.inner.sessions.write().await.get(id).and_then(|entry| {
                     entry
                         .deferred_initial_input
                         .as_ref()
@@ -4575,7 +4574,7 @@ impl SessionRegistry {
     /// claim while it ran takes precedence. The claim is released and the
     /// text cleared, so the prompt never stays `pending`.
     async fn resolve_claimed_delivery(&self, id: &SessionId, written: DeferredInitialInputOutcome) {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         if let Some(entry) = sessions.get_mut(id) {
             if let Some(deferred) = entry.deferred_initial_input.as_mut() {
                 if deferred.outcome.is_none() && deferred.delivering {
@@ -4623,7 +4622,7 @@ impl SessionRegistry {
         let has_pending_deferred = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .is_some_and(|entry| {
@@ -4637,14 +4636,14 @@ impl SessionRegistry {
         if !has_pending_deferred {
             return;
         }
-        if let Some(entry) = self.inner.sessions.lock().await.get(id) {
+        if let Some(entry) = self.inner.sessions.write().await.get(id) {
             entry.initial_input_done.cancel();
         }
         warn!(session_id = %id.0, reason, "discarding a deferred initial prompt");
         if let Err(error) = self.clear_deferred_initial_input_marker(id).await {
             warn!(session_id = %id.0, error = %error, "failed to clear the deferred prompt marker");
         }
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         if let Some(entry) = sessions.get_mut(id) {
             if let Some(deferred) = entry.deferred_initial_input.as_mut() {
                 if deferred.outcome.is_none() {
@@ -4691,7 +4690,7 @@ impl SessionRegistry {
                     )
                 })?;
         }
-        if let Some(entry) = self.inner.sessions.lock().await.get_mut(id) {
+        if let Some(entry) = self.inner.sessions.write().await.get_mut(id) {
             entry.initial_input_owner = None;
         }
         Ok(())
@@ -4701,7 +4700,7 @@ impl SessionRegistry {
     async fn inspect_state(&self, id: &SessionId) -> Option<SessionState> {
         self.inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .map(|entry| entry.info.state)
@@ -4739,7 +4738,7 @@ impl SessionRegistry {
                     )
                 })?;
         }
-        if let Some(entry) = self.inner.sessions.lock().await.get_mut(id) {
+        if let Some(entry) = self.inner.sessions.write().await.get_mut(id) {
             entry.initial_input_owner = None;
             // A delivered deferred prompt keeps its entry: the deferred
             // watcher records the `delivered` outcome right after this
@@ -5743,7 +5742,7 @@ impl SessionRegistry {
         extended_input_ready_wait: bool,
     ) -> InitialInputReadiness {
         let (input_ready, readiness, runtime_grace, initial_input_done) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(session_id) else {
                 return InitialInputReadiness::Ready;
             };
@@ -5926,7 +5925,7 @@ impl SessionRegistry {
             return not_recorded;
         }
         let (expected_agent, expected_base, ref_kind) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(&session_id) else {
                 debug!(session_id = %session_id.0, "native-id report for an unknown session; ignoring");
                 return not_recorded;
@@ -5976,7 +5975,7 @@ impl SessionRegistry {
         // Read after the admission, which may have waited for the worker to
         // reconnect and so replace the session's worker handle.
         let worker = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             match sessions.get(&session_id).map(|entry| &entry.runtime) {
                 Some(RuntimeHandle::Worker(worker)) => worker.clone(),
                 Some(RuntimeHandle::Unavailable(_)) => {
@@ -6052,7 +6051,7 @@ impl SessionRegistry {
             // was validated refuses it, and one that commits later starts
             // from the updated entry. An update whose write fails is undone
             // before the lock is released, so it is never observed.
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             // The caller is attested again under the lock, right before the
             // entry changes, so a socket handed over since the first check is refused.
             if let Err(refusal) = attest_report_caller(peer, &params) {
@@ -6146,7 +6145,7 @@ impl SessionRegistry {
         self.persist_resume_binding(&session_id).await;
         // Announced under the sessions lock, so the update never follows the
         // event of a transition that ended the session after this commit.
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         if let Some(entry) = sessions
             .get(&session_id)
             .filter(|entry| !is_terminal(entry.info.state))
@@ -6241,7 +6240,7 @@ impl SessionRegistry {
     ) -> Result<SessionAgentResolution, CallbackRefusal> {
         let registry = self.inner.profiles.runtimes().registry();
         let (pinned, agent_base) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return self
                     .inner
@@ -6360,7 +6359,7 @@ impl SessionRegistry {
     ) {
         let activity_epoch = self.daemon_instance_id().to_owned();
         let evidence = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return;
             };
@@ -6409,7 +6408,7 @@ impl SessionRegistry {
             .attempt_report_agent(params, &mut unacknowledged, &mut commit_guard)
             .await;
         if let Some(operation) = unacknowledged.take() {
-            if let Some(entry) = self.inner.sessions.lock().await.get_mut(&session_id) {
+            if let Some(entry) = self.inner.sessions.write().await.get_mut(&session_id) {
                 claim::attach_unacknowledged(entry, operation);
             }
         }
@@ -6498,7 +6497,7 @@ impl SessionRegistry {
                 let superseded = self
                     .inner
                     .sessions
-                    .lock()
+                    .write()
                     .await
                     .get(&params.session_id)
                     .is_some_and(|entry| {
@@ -6552,7 +6551,7 @@ impl SessionRegistry {
             }
             let active_detector_config = detector_config_for_resolved_agent(resolved);
 
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(&params.session_id) else {
                 debug!(
                     session_id = %params.session_id.0,
@@ -6774,7 +6773,7 @@ impl SessionRegistry {
         let superseded = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&params.session_id)
             .and_then(|entry| entry.active_agent.as_ref())
@@ -6847,7 +6846,7 @@ impl SessionRegistry {
         unacknowledged: Option<claim::Unacknowledged>,
         forward_failure_logged: bool,
     ) -> Option<SessionInfo> {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(&params.session_id) else {
             debug!(
                 session_id = %params.session_id.0,
@@ -6959,7 +6958,7 @@ impl SessionRegistry {
         let mut sessions = self
             .inner
             .sessions
-            .lock()
+            .read()
             .await
             .values()
             .map(|entry| entry.listed_info(&activity_epoch))
@@ -6997,7 +6996,7 @@ impl SessionRegistry {
     /// Inspect a session by id.
     pub async fn inspect(&self, id: &SessionId) -> Result<SessionInfo, ProtocolError> {
         let activity_epoch = self.daemon_instance_id().to_owned();
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.read().await;
         if let Some(entry) = sessions.get(id) {
             let mut info = entry.listed_info(&activity_epoch);
             info.attach_ownership = self.attach_ownership_view(id);
@@ -7017,7 +7016,7 @@ impl SessionRegistry {
         match self
             .inner
             .sessions
-            .lock()
+            .read()
             .await
             .get(id)
             .map(|e| e.runtime.clone())
@@ -7033,7 +7032,7 @@ impl SessionRegistry {
         match self
             .inner
             .sessions
-            .lock()
+            .read()
             .await
             .get(id)
             .map(|e| e.runtime.clone())
@@ -7045,7 +7044,7 @@ impl SessionRegistry {
 
     /// Whether the registry holds a managed session `id`.
     pub(crate) async fn holds(&self, id: &SessionId) -> bool {
-        self.inner.sessions.lock().await.contains_key(id)
+        self.inner.sessions.read().await.contains_key(id)
     }
 
     /// Records that input reached the runtime of session `id`.
@@ -7057,7 +7056,7 @@ impl SessionRegistry {
     pub(crate) async fn turn_owner(&self, id: &SessionId) -> Option<TurnOwner> {
         self.inner
             .sessions
-            .lock()
+            .read()
             .await
             .get(id)
             .map(SessionEntry::turn_owner)
@@ -7066,7 +7065,7 @@ impl SessionRegistry {
     /// The turn a provider report with no identity belongs to, when the
     /// session runs one.
     pub(crate) async fn attach_turn_report(&self, id: &SessionId) -> Option<TurnId> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let owner = sessions.get(id)?.turn_owner();
         self.inner.turns.attach_report(id, owner)
     }
@@ -7075,7 +7074,7 @@ impl SessionRegistry {
     pub(crate) async fn current_activity(&self, id: &SessionId) -> Option<AgentActivity> {
         self.inner
             .sessions
-            .lock()
+            .read()
             .await
             .get(id)
             .and_then(|entry| entry.info.activity)
@@ -7085,7 +7084,7 @@ impl SessionRegistry {
     async fn pinned_definition(&self, id: &SessionId) -> Option<Arc<RuntimeDefinition>> {
         self.inner
             .sessions
-            .lock()
+            .read()
             .await
             .get(id)
             .and_then(|entry| entry.pinned.clone())
@@ -7101,7 +7100,7 @@ impl SessionRegistry {
         let pin = self
             .inner
             .sessions
-            .lock()
+            .read()
             .await
             .get(&info.id)
             .map(|entry| entry.snapshot.launch_binding.clone())
@@ -7113,7 +7112,7 @@ impl SessionRegistry {
     /// session's runtime unresolvable.
     #[cfg(test)]
     pub(crate) async fn set_agent_base_for_test(&self, id: &SessionId, agent_base: RuntimeRef) {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         sessions
             .get_mut(id)
             .expect("the session is registered")
@@ -7184,7 +7183,7 @@ impl SessionRegistry {
 
         let association = self.resolve_cwd_association(id, cwd.clone()).await;
         let updated = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 debug!(session_id = %id.0, "cwd update arrived for unknown session");
                 return;
@@ -7215,7 +7214,7 @@ impl SessionRegistry {
     }
 
     async fn cwd_update_needed(&self, id: &SessionId, cwd: &Path, observed_at: Instant) -> bool {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions
             .get(id)
             .is_some_and(|entry| cwd_evidence_moves(entry, cwd, observed_at))
@@ -7237,7 +7236,7 @@ impl SessionRegistry {
         let marked = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .is_some_and(|entry| entry.reference_launch.is_some());
@@ -7323,7 +7322,7 @@ impl SessionRegistry {
         // metadata over the edit.
         let persist = self.inner.persist_lock.lock().await;
         let (info, has_native) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
                 .ok_or_else(|| session_not_found(&id.0))?;
@@ -7377,7 +7376,7 @@ impl SessionRegistry {
         self.ensure_not_external(id).await?;
         let normalized = validate_session_name(name.as_deref())?;
         let (info, has_native) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
                 .ok_or_else(|| session_not_found(&id.0))?;
@@ -7451,7 +7450,7 @@ impl SessionRegistry {
         }
 
         let (runtime, loss_reason) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             if entry.info.state != SessionState::Running {
                 return Err(not_running_refusal(id, entry));
@@ -7504,7 +7503,7 @@ impl SessionRegistry {
         let cols = dimensions.columns();
         let rows = dimensions.rows();
         let (info, detector_resize, has_native) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
                 .ok_or_else(|| session_not_found(&id.0))?;
@@ -7585,7 +7584,7 @@ impl SessionRegistry {
         };
         let transaction_id = format!("{operation}-{sequence}");
         let (runtime, runtime_watch_cancel, previous_desired_state, stop_runtime, durable_intent) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
                 .ok_or_else(|| session_not_found(&id.0))?;
@@ -7777,7 +7776,7 @@ impl SessionRegistry {
     ) -> Result<IntentCommit, ProtocolError> {
         for _ in 0..MAX_RUNTIME_TRANSITION_COMMIT_ATTEMPTS {
             let durable_base = self.load_durable_session_record(id).await?;
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             if is_terminal(entry.info.state) {
                 return Ok(IntentCommit::Ended(entry.info.state));
@@ -7991,7 +7990,7 @@ impl SessionRegistry {
         self.ensure_not_external_session(id).await?;
         let _guard = self.lock_lifecycle(id).await;
         let prove_and_remove_conflict = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             !is_terminal(entry.info.state)
                 && matches!(
@@ -8063,7 +8062,7 @@ impl SessionRegistry {
         };
 
         let (job, worker_instance_id) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             (
                 entry.job.clone(),
@@ -8113,7 +8112,7 @@ impl SessionRegistry {
         cleanup: UnconfirmedCleanup,
     ) -> Result<(bool, bool), ProtocolError> {
         let (should_stop, identity_proof_skipped) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             let mut skipped = false;
             if let Some(state) = unreachable_live_state(entry) {
@@ -8181,7 +8180,7 @@ impl SessionRegistry {
         }
         let (cleanup_warnings, worktrees) = self.cleanup_owned_worktrees_for_removal(id).await?;
         if !cleanup_warnings.is_empty() {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             if let Some(entry) = sessions.get_mut(id) {
                 entry.info.warnings.extend(cleanup_warnings.iter().cloned());
             }
@@ -8223,7 +8222,7 @@ impl SessionRegistry {
                 if let Some(entry) = evicted {
                     self.inner
                         .sessions
-                        .lock()
+                        .write()
                         .await
                         .entry(id.clone())
                         .or_insert(entry);
@@ -8276,7 +8275,7 @@ impl SessionRegistry {
     /// gone afterwards; the logical record is kept so removal can be retried.
     async fn retire_unstopped_job(&self, id: &SessionId) -> Result<(), ProtocolError> {
         let target = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions.get(id).and_then(|entry| {
                 let terminal = entry
                     .info
@@ -8590,7 +8589,7 @@ impl SessionRegistry {
         expected: &RuntimeWatchIdentity,
         error: &WorkerError,
     ) -> bool {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(id) else {
             return false;
         };
@@ -8630,7 +8629,7 @@ impl SessionRegistry {
         let state = classification.state();
         let activity_is_lost = classification.proof().is_some();
         let (base, candidate) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return RuntimeTransitionOutcome::IdentityMismatch;
             };
@@ -8726,7 +8725,7 @@ impl SessionRegistry {
             return RuntimeTransitionOutcome::IdentityMismatch;
         }
         let (base, candidate) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 return RuntimeTransitionOutcome::IdentityMismatch;
             };
@@ -8790,7 +8789,7 @@ impl SessionRegistry {
         candidate: &mut SessionEntry,
     ) {
         let worker = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions.get(id).and_then(|entry| match &entry.runtime {
                 RuntimeHandle::Worker(worker) if expected.matches(entry) => Some(worker.clone()),
                 _ => None,
@@ -8868,7 +8867,7 @@ impl SessionRegistry {
         // The memory checks run before the durable write: a refusal after it
         // would leave the store holding a state the registry never shows, and
         // nothing would write over it.
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let Some(current) = sessions.get(id) else {
             return RuntimeTransitionOutcome::IdentityMismatch;
         };
@@ -8930,7 +8929,7 @@ impl SessionRegistry {
     /// reclassifying a runtime never leaves a second watcher set on it.
     async fn install_session_entry(&self, id: &SessionId, mut entry: SessionEntry) {
         let replaced = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             // A rebuilt entry of the same session keeps the launch association
             // the live one held, and a recorded deferred drop: a placeholder
             // that carried `dropped(daemon_restart)` is replaced by the live
@@ -8974,7 +8973,7 @@ impl SessionRegistry {
         placeholder: SessionEntry,
         shown: (RuntimeState, String),
     ) -> bool {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         if sessions.contains_key(id) {
             return false;
         }
@@ -8986,7 +8985,7 @@ impl SessionRegistry {
 
     /// Drops the entry of `id` together with its placeholder flag.
     async fn remove_session_entry(&self, id: &SessionId) -> Option<SessionEntry> {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         self.set_unpersisted(&id.0, None);
         self.inner.turns.forget(id);
         // The ownership map must not grow with removed sessions; attach
@@ -9006,7 +9005,7 @@ impl SessionRegistry {
     ) -> Result<bool, ProtocolError> {
         let exit = exit.into();
         let updated = Box::new({
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get(id) else {
                 debug!(session_id = %id.0, "PTY exit arrived for unknown session");
                 return Ok(true);
@@ -9111,7 +9110,7 @@ impl SessionRegistry {
         transaction_id: &str,
         expected_runtime: Option<&RuntimeWatchIdentity>,
     ) {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         if let Some(entry) = sessions.get_mut(id) {
             let runtime_matches = expected_runtime.map_or_else(
                 || RuntimeWatchIdentity::from_info(&entry.info).is_none(),
@@ -9143,7 +9142,7 @@ impl SessionRegistry {
         previous_desired_state: DesiredState,
         expected_runtime: Option<&RuntimeWatchIdentity>,
     ) {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(id) else {
             return;
         };
@@ -9167,7 +9166,7 @@ impl SessionRegistry {
         attempted_transaction_id: &str,
         expected_runtime: Option<&RuntimeWatchIdentity>,
     ) -> bool {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(id) else {
             return false;
         };
@@ -9195,7 +9194,7 @@ impl SessionRegistry {
 
     async fn ensure_session_running(&self, id: &SessionId) -> Result<(), ProtocolError> {
         self.ensure_not_external(id).await?;
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
         if entry.info.state == SessionState::Running {
             Ok(())
@@ -9222,7 +9221,7 @@ impl SessionRegistry {
 
     async fn ensure_not_external(&self, id: &SessionId) -> Result<(), ProtocolError> {
         self.ensure_not_external_session(id).await?;
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         if let Some(entry) = sessions.get(id) {
             self.ensure_mutable_kinds(&entry.info, &entry.snapshot.launch_binding)?;
         }
@@ -9373,7 +9372,7 @@ impl SessionRegistry {
 
     async fn owned_process_pids(&self, facts: &[ProcessFact]) -> HashSet<Pid> {
         let roots = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions
                 .values()
                 .filter(|entry| !is_terminal(entry.info.state))
@@ -10452,7 +10451,7 @@ impl SessionRegistry {
             );
         }
         let (agent_base, pinned, pin) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id)?;
             (
                 entry.info.agent_base.clone(),
@@ -10537,7 +10536,7 @@ impl SessionRegistry {
         let mut waiting_logged = false;
         loop {
             let runtime = {
-                let sessions = self.inner.sessions.lock().await;
+                let sessions = self.inner.sessions.write().await;
                 sessions.get(id)?.runtime.clone()
             };
             match runtime {

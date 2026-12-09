@@ -124,7 +124,7 @@ impl SessionRegistry {
         id: &SessionId,
     ) -> Result<Option<SessionStopResult>, ProtocolError> {
         let target = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             if is_terminal(entry.info.state) {
                 return Ok(None);
@@ -192,7 +192,7 @@ impl SessionRegistry {
         let sequence = self.inner.next_write_id.fetch_add(1, Ordering::Relaxed);
         let transaction_id = format!("stop-{sequence}");
         let intent = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
                 .ok_or_else(|| session_not_found(&id.0))?;
@@ -359,7 +359,7 @@ impl SessionRegistry {
         unresponsive: &crate::runtime::Worker,
     ) -> Result<(), ReleaseFailure> {
         let target = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get(id)
                 .ok_or_else(|| ReleaseFailure::NotStopped(session_not_found(&id.0)))?;
@@ -393,7 +393,7 @@ impl SessionRegistry {
         {
             // The proof took awaits: a watcher that reconnected the worker or
             // reclassified the runtime meanwhile makes it stale.
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get(id)
                 .ok_or_else(|| ReleaseFailure::NotStopped(session_not_found(&id.0)))?;
@@ -491,7 +491,7 @@ impl SessionRegistry {
         id: &SessionId,
     ) -> Result<bool, ProtocolError> {
         let eligible = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             !is_terminal(entry.info.state)
                 && entry.job.is_some()
@@ -522,7 +522,7 @@ impl SessionRegistry {
         cleanup: UnconfirmedCleanup,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         let target = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             ConflictedRuntime::of(id, entry)?
         };
@@ -556,7 +556,7 @@ impl SessionRegistry {
         cleanup: UnconfirmedCleanup,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         let target = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             ConflictedRuntime::of(id, entry)?
         };
@@ -596,7 +596,7 @@ impl SessionRegistry {
         {
             // The exact state the identity proof judged; a concurrent
             // classification never accepts this retirement.
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             if !target.expected.matches(entry)
                 || !matches!(entry.runtime, RuntimeHandle::Unavailable(_))
@@ -688,7 +688,7 @@ impl SessionRegistry {
 
         let sequence = self.inner.next_write_id.fetch_add(1, Ordering::Relaxed);
         let (intent, previous_desired_state) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
                 .ok_or_else(|| session_not_found(&id.0))?;

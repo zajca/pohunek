@@ -489,7 +489,7 @@ impl Rig {
         let memory = registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(self.id())
             .map(|entry| entry.snapshot.reference_provenance)
@@ -540,7 +540,7 @@ impl Rig {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .remove(self.id())
             .expect("committed session entry");
@@ -832,7 +832,7 @@ async fn a_public_report_replaces_the_assigned_reference_in_sequence_order_and_r
         .registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(rig.id())
         .and_then(|entry| entry.last_native_report.clone())
@@ -1124,7 +1124,7 @@ async fn a_transition_that_captured_the_assigned_entry_keeps_the_reported_proven
     // snapshot reached memory: the entry still says assigned while the
     // durable record already says reported.
     let (_worker, identity) = live_worker_and_identity(&rig.registry, rig.id()).await;
-    let mut sessions = rig.registry.inner.sessions.lock().await;
+    let mut sessions = rig.registry.inner.sessions.write().await;
     let entry = sessions.get_mut(rig.id()).expect("session entry");
     entry.runtime_watch_cancel.cancel();
     entry.snapshot.reference_provenance = NativeReferenceProvenance::Assigned;
@@ -1152,7 +1152,7 @@ async fn a_transition_that_captured_the_assigned_entry_keeps_the_reported_proven
         .registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(rig.id())
         .map(|entry| entry.snapshot.reference_provenance)
@@ -1265,7 +1265,7 @@ async fn worker_and_public_reports_are_ordered_within_their_own_clock() {
         .registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(rig.id())
         .and_then(|entry| entry.last_native_report.clone())
@@ -1397,7 +1397,7 @@ impl Rig {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .drain()
             .map(|(_, entry)| entry)
@@ -1430,7 +1430,7 @@ impl Rig {
             .registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .drain()
             .map(|(_, entry)| entry)
@@ -1465,7 +1465,7 @@ impl Rig {
         self.registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(self.id())
             .and_then(|entry| entry.last_native_report.clone())
@@ -1912,7 +1912,7 @@ async fn an_adopted_worker_whose_launch_process_just_exited_hands_over_its_journ
         .registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .drain()
         .map(|(_, entry)| entry)
@@ -1964,7 +1964,7 @@ async fn a_switch_survives_the_provider_exiting_before_its_wrapper() {
     rig.registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(rig.id())
         .expect("session entry")
@@ -2009,7 +2009,7 @@ async fn an_explicit_stop_keeps_the_conversation_the_worker_accepted_before_it()
     rig.registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(rig.id())
         .expect("session entry")
@@ -2188,7 +2188,7 @@ async fn a_worker_crash_after_a_journaled_switch_keeps_the_switch_when_the_worke
     rig.registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(rig.id())
         .expect("session entry")
@@ -2199,7 +2199,7 @@ async fn a_worker_crash_after_a_journaled_switch_keeps_the_switch_when_the_worke
     rig.registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(rig.id())
         .expect("session entry")
@@ -2245,7 +2245,7 @@ async fn a_worker_crash_after_a_journaled_switch_keeps_the_switch_at_startup() {
         .registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .drain()
         .map(|(_, entry)| entry)

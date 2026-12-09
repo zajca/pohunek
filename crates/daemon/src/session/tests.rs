@@ -73,6 +73,7 @@ mod pending_terminal_commit;
 mod pi_launch_hook;
 mod process_evidence;
 mod prompt_accepted;
+mod session_table;
 mod session_tree;
 mod stale_worker_metadata;
 mod stop_monitoring;
@@ -103,7 +104,7 @@ pub(crate) async fn native_report_params(
     transcript_path: Option<String>,
 ) -> SessionReportNativeIdParams {
     let worker = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions
             .get(&session_id)
             .and_then(|entry| match &entry.runtime {
@@ -799,7 +800,7 @@ impl StallProbe<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(self.id)
             .copied();
-        let sessions_lock_held = self.registry.inner.sessions.try_lock().is_err();
+        let sessions_lock_held = self.registry.inner.sessions.try_write().is_err();
         let persist_lock_held = self.registry.inner.persist_lock.try_lock().is_err();
         let stored = within_real_time(DUMP_PROBE_CEILING, self.registry.inspect(self.id)).await;
         let stored = match stored {
@@ -1161,7 +1162,7 @@ async fn composite_wait_short_circuits_ended_lost_and_disappeared_runtimes() {
         )
         .expect("live runtime identity");
         let (runtime_handle, runtime_info) = {
-            let mut sessions = registry.inner.sessions.lock().await;
+            let mut sessions = registry.inner.sessions.write().await;
             let entry = sessions.get_mut(&created.id).expect("registered session");
             let handle = entry.runtime.clone();
             let info = entry.info.runtime.clone();
@@ -1175,7 +1176,7 @@ async fn composite_wait_short_circuits_ended_lost_and_disappeared_runtimes() {
         };
         assert_runtime_change_precedes_cursor_access(&registry, &created.id, &expected).await;
         let () = {
-            let mut sessions = registry.inner.sessions.lock().await;
+            let mut sessions = registry.inner.sessions.write().await;
             let entry = sessions.get_mut(&created.id).expect("registered session");
             entry.runtime = runtime_handle;
             entry.info.runtime = runtime_info;
@@ -1360,7 +1361,7 @@ async fn worker_identity_changes_project_live_into_the_logical_session() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(&created.id)
         .expect("created session entry")
@@ -1550,7 +1551,7 @@ async fn session_read_identity_guard_rejects_runtime_replacement_race() {
         .expect("managed session");
     let replacement_generation = RuntimeGeneration::new(observed.runtime_generation.get() + 1);
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         sessions
             .get_mut(&created.id)
             .and_then(|entry| entry.info.runtime.as_mut())
@@ -1565,7 +1566,7 @@ async fn session_read_identity_guard_rejects_runtime_replacement_race() {
 
     assert_eq!(error.code, "session_runtime_changed");
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("registered session");
         entry
             .info
@@ -1580,7 +1581,7 @@ async fn session_read_identity_guard_rejects_runtime_replacement_race() {
         .verify_managed_identity(&created.id, &observed)
         .await
         .expect("same in-flight runtime remains valid after terminal transition");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("registered session");
     entry.info.state = SessionState::Running;
     entry.info.runtime.as_mut().expect("live runtime").state = RuntimeState::Live;
@@ -1605,7 +1606,7 @@ async fn mutations_fail_closed_for_a_session_whose_agent_kind_is_not_launchable(
         registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get_mut(&created.id)
             .expect("registered session")
@@ -1634,7 +1635,7 @@ async fn mutations_fail_closed_for_a_session_whose_agent_kind_is_not_launchable(
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("registered session")
@@ -1661,7 +1662,7 @@ async fn a_launched_session_freezes_the_launch_binding_of_its_runtime() {
         .binding()
         .clone();
     let pin = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions.get(&created.id).expect("registered session");
         SessionRegistry::resume_binding_from_entry(&created.id, entry).launch_binding
     };
@@ -1802,7 +1803,7 @@ async fn the_shell_command_text_never_breaks_the_registry_or_the_snapshot_progra
     });
     let created = registry.create(params()).await.expect("create session");
     let (snapshot_program, snapshot_args) = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions.get(&created.id).expect("registered session");
         (entry.snapshot.program.clone(), entry.snapshot.args.clone())
     };
@@ -2886,7 +2887,7 @@ async fn wait_turn_progress_follows_the_last_transition_into_working() {
         .await;
     assert_eq!(started_turns(&mut edges).len(), 1);
     assert_eq!(progress(), Some(20_000));
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     sessions
         .get_mut(&created.id)
         .expect("the session")
@@ -2987,7 +2988,7 @@ async fn a_replaced_agent_restating_working_opens_its_own_turn() {
     registry
         .record_activity(&created.id, transition(AgentActivity::Working))
         .await;
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("the session");
     entry.agent_left(&registry.inner.turns);
     drop(sessions);
@@ -3450,7 +3451,7 @@ async fn a_restated_working_emits_no_agent_state() {
         .await;
     assert_eq!(started_turns(&mut edges).len(), 1);
     agent_states(&mut events);
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     sessions
         .get_mut(&created.id)
         .expect("the session")
@@ -3489,7 +3490,7 @@ async fn reinstall_entry(
     id: &SessionId,
     activity: Option<AgentActivity>,
 ) {
-    let mut rebuilt = registry.inner.sessions.lock().await[id].clone();
+    let mut rebuilt = registry.inner.sessions.write().await[id].clone();
     rebuilt.entry_incarnation = super::next_entry_incarnation();
     rebuilt.agent_incarnation = 0;
     rebuilt.activity_revision = 0;
@@ -3532,7 +3533,7 @@ async fn a_re_adopted_working_session_runs_its_own_unobserved_turn() {
     );
 
     // Installing the same entry again opens nothing: its turn is running.
-    let current = registry.inner.sessions.lock().await[&created.id].clone();
+    let current = registry.inner.sessions.write().await[&created.id].clone();
     registry.install_session_entry(&created.id, current).await;
     assert!(started_turns(&mut edges).is_empty());
 
@@ -3920,7 +3921,7 @@ async fn shell_foreground_preserves_recent_unbound_claim_until_ttl() {
         })
         .await;
     assert!(report.recorded);
-    let reported_at = registry.inner.sessions.lock().await[&created.id]
+    let reported_at = registry.inner.sessions.write().await[&created.id]
         .active_agent
         .as_ref()
         .expect("active report")
@@ -4099,7 +4100,7 @@ async fn foreground_replacement_replaces_hook_identity_and_detector() {
         })
         .await;
     assert!(report.recorded);
-    let initial_detector = registry.inner.sessions.lock().await[&created.id]
+    let initial_detector = registry.inner.sessions.write().await[&created.id]
         .detector_config
         .subscribe();
     assert!(initial_detector.borrow().config.manifest.is_some());
@@ -4108,7 +4109,7 @@ async fn foreground_replacement_replaces_hook_identity_and_detector() {
         .rescan_procwatch_at(&created.id, created.pid, Instant::now())
         .await;
     let replaced = registry.inspect(&created.id).await.expect("inspect");
-    let replacement_detector = registry.inner.sessions.lock().await[&created.id]
+    let replacement_detector = registry.inner.sessions.write().await[&created.id]
         .detector_config
         .subscribe();
 
@@ -4152,7 +4153,7 @@ async fn first_foreground_scan_binds_hook_identity_without_replacing_metadata() 
         .await;
     assert!(report.recorded);
     assert_eq!(
-        registry.inner.sessions.lock().await[&created.id]
+        registry.inner.sessions.write().await[&created.id]
             .active_agent
             .as_ref()
             .and_then(|active| active.start_identity),
@@ -4177,7 +4178,7 @@ async fn first_foreground_scan_binds_hook_identity_without_replacing_metadata() 
     assert_eq!(inspected.activity, Some(AgentActivity::Working));
     assert_eq!(inspected.state_source, StateSource::Report);
     {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = &sessions[&created.id];
         assert_eq!(
             entry
@@ -4228,7 +4229,7 @@ async fn transient_foreground_error_preserves_last_known_claim() {
     assert_eq!(preserved.active_agent.as_deref(), Some("codex"));
     assert_eq!(preserved.active_agent_pid, Some(600));
     assert_eq!(
-        registry.inner.sessions.lock().await[&created.id].foreground_process_group,
+        registry.inner.sessions.write().await[&created.id].foreground_process_group,
         Some(600)
     );
 
@@ -7229,7 +7230,7 @@ async fn stop_marks_running_session_stopped() {
     });
 
     let created = registry.create(params()).await.expect("create session");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("live session");
     entry.runtime_watch_cancel.cancel();
     entry.info.subagents.push(running_subagent("child-stop", 7));
@@ -7304,7 +7305,7 @@ async fn remove_refuses_a_conflicted_runtime_not_proven_to_be_its_own() {
 
     let created = registry.create(params()).await.expect("create session");
     registry.stop(&created.id).await.expect("stop session");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("stopped session");
     entry.info.state = SessionState::Running;
     entry.runtime = super::RuntimeHandle::Unavailable(RuntimeState::Conflict);
@@ -8606,7 +8607,7 @@ async fn a_resume_identity_changed_between_mint_and_redeem_falls_back() {
     });
     let created = registry.create(params()).await.expect("create session");
     let live = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions.get(&created.id).expect("session entry");
         super::live_runtime_identity(entry).expect("live runtime identity")
     };
@@ -8640,7 +8641,7 @@ async fn a_resume_identity_changed_between_mint_and_redeem_falls_back() {
     };
     // The worker life is replaced inside the token TTL window.
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("session entry");
         let runtime = entry.info.runtime.as_mut().expect("runtime record");
         runtime.runtime_generation =
@@ -8680,7 +8681,7 @@ async fn a_framed_token_without_a_live_identity_is_refused() {
     );
     // The runtime identity vanishes before the token is redeemed.
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("session entry");
         entry.info.runtime.as_mut().expect("runtime record").state = RuntimeState::Lost;
     };
@@ -8957,7 +8958,7 @@ async fn a_hook_that_spoke_covers_only_its_own_runtime_generation() {
 
     // A new runtime generation starts without the hook having spoken.
     let replaced = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("session entry");
         let runtime = entry.info.runtime.as_mut().expect("runtime projection");
         runtime.runtime_generation = RuntimeGeneration::new(runtime.runtime_generation.get() + 1);
@@ -8984,7 +8985,7 @@ async fn superseded_detector_output_cannot_stamp_replacement_runtime() {
         .expect("create shell session");
     let expected = RuntimeWatchIdentity::from_info(&created).expect("live detector identity");
     let original_runtime = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("session entry");
         let original = entry.info.runtime.clone();
         let runtime = entry.info.runtime.as_mut().expect("runtime projection");
@@ -9003,7 +9004,7 @@ async fn superseded_detector_output_cannot_stamp_replacement_runtime() {
         )
         .await;
 
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     assert_eq!(entry.info.activity, None);
     assert_eq!(entry.activity_revision, 0);
@@ -9021,7 +9022,7 @@ async fn a_transition_computed_before_the_agent_left_is_dropped() {
         let registry = registry.clone();
         let id = created.id.clone();
         async move {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let generation = sessions
                 .get(&id)
                 .expect("session entry")
@@ -9418,7 +9419,7 @@ async fn rejected_input_is_no_evidence_for_a_turn() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("session entry")
@@ -9760,7 +9761,7 @@ async fn start_deferred_delivery(
 ) -> tokio::task::JoinHandle<()> {
     let (_readiness_tx, readiness_rx) = tokio::sync::watch::channel(true);
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(id).expect("session entry");
         entry.input_ready = readiness_rx;
         entry.deferred_initial_input = Some(DeferredInitialInput {
@@ -9783,7 +9784,7 @@ async fn deferred_entry(registry: &SessionRegistry, id: &SessionId) -> DeferredI
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(id)
         .and_then(|entry| entry.deferred_initial_input.clone())
@@ -10366,7 +10367,7 @@ fn arm_ready_mark_after(registry: &SessionRegistry, agent_state: Option<PathBuf>
                 wait_for_file_contains(&state, "ready").await;
             }
             let (ready_tx, ready_rx) = tokio::sync::watch::channel(true);
-            let mut sessions = registry.inner.sessions.lock().await;
+            let mut sessions = registry.inner.sessions.write().await;
             let entry = sessions.values_mut().next().expect("committed session");
             entry.input_ready = ready_rx;
             entry.default_detector_config.input_readiness =
@@ -10631,7 +10632,7 @@ async fn delayed_wait_input_never_writes_enter_after_the_session_stopped_running
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&id)
         .expect("session entry")
@@ -10652,7 +10653,7 @@ async fn delayed_wait_input_never_writes_enter_after_the_session_stopped_running
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&id)
         .expect("session entry")
@@ -10676,7 +10677,7 @@ async fn delayed_wait_input_holds_the_session_gate_across_body_and_enter() {
     );
     reach_boundary(&delay_boundary).await;
     let input_gate = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         Arc::clone(&sessions.get(&id).expect("session entry").input_gate)
     };
     input_gate
@@ -10740,7 +10741,7 @@ async fn session_input_wait_rejects_blocked_transition_during_gate_for_all_adapt
         create.agent = agent.to_owned();
         let created = registry.create(create).await.expect("create agent session");
         let input_gate = {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             std::sync::Arc::clone(&sessions.get(&created.id).expect("session entry").input_gate)
         };
         let gate_guard = input_gate.lock_owned().await;
@@ -10767,7 +10768,7 @@ async fn session_input_wait_rejects_blocked_transition_during_gate_for_all_adapt
         registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get_mut(&created.id)
             .expect("session entry")
@@ -10807,7 +10808,7 @@ async fn session_input_wait_boundary_excludes_activity_before_worker_write_reser
             .recorded
     );
     let worker = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         match &sessions.get(&created.id).expect("session entry").runtime {
             RuntimeHandle::Worker(worker) => worker.clone(),
             RuntimeHandle::Unavailable(state) => panic!("unexpected runtime state: {state:?}"),
@@ -10906,7 +10907,7 @@ async fn session_input_wait_serializes_activity_snapshot_with_send_start() {
     registry
         .inner
         .sessions
-        .try_lock()
+        .try_write()
         .expect_err("activity boundary must retain the session lock until send starts");
 
     send_boundary.wait().await;
@@ -10946,7 +10947,7 @@ async fn session_input_wait_timeout_while_worker_reserved_never_sends_late_input
         .await
         .expect("create shell session");
     let worker = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         match &sessions.get(&created.id).expect("session entry").runtime {
             RuntimeHandle::Worker(worker) => worker.clone(),
             RuntimeHandle::Unavailable(state) => panic!("unexpected runtime state: {state:?}"),
@@ -11010,7 +11011,7 @@ async fn session_input_wait_shutdown_while_worker_reserved_never_sends_late_inpu
         .await
         .expect("create shell session");
     let worker = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         match &sessions.get(&created.id).expect("session entry").runtime {
             RuntimeHandle::Worker(worker) => worker.clone(),
             RuntimeHandle::Unavailable(state) => panic!("unexpected runtime state: {state:?}"),
@@ -11118,7 +11119,7 @@ async fn session_input_wait_timeout_after_atomic_plan_does_not_stage_body() {
     send_boundary.wait().await;
     // The write holds the session lock until its send starts, so acquiring it
     // means the atomic plan is committed to the worker.
-    drop(registry.inner.sessions.lock().await);
+    drop(registry.inner.sessions.write().await);
 
     tokio::time::advance(PLAN_DEADLINE + TIMER_TICK).await;
     let error = write
@@ -11127,7 +11128,7 @@ async fn session_input_wait_timeout_after_atomic_plan_does_not_stage_body() {
         .expect_err("delayed plan ACK must time out");
     assert_eq!(error.code, "session_input_timeout");
     let gate_held = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let held = sessions[&created.id].input_gate.try_lock().is_err();
         held
     };
@@ -11522,7 +11523,7 @@ async fn daemon_reconnect_scopes_reset_activity_revision_with_new_epoch() {
         .runtime
         .expect("first runtime");
     let second_runtime = {
-        let mut sessions = second.inner.sessions.lock().await;
+        let mut sessions = second.inner.sessions.write().await;
         let entry = sessions
             .get_mut(&second_session.id)
             .expect("second session entry");
@@ -11560,7 +11561,7 @@ async fn daemon_reconnect_scopes_reset_activity_revision_with_new_epoch() {
     );
     assert_ne!(first_event.activity_epoch, second_event.activity_epoch);
 
-    let mut sessions = second.inner.sessions.lock().await;
+    let mut sessions = second.inner.sessions.write().await;
     sessions
         .get_mut(&second_session.id)
         .expect("second session entry")
@@ -11664,7 +11665,7 @@ async fn codex_hook_journal_survives_daemon_reconciliation() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("session entry")
@@ -11812,7 +11813,7 @@ async fn worker_metadata_of_a_superseded_worker_is_dropped_with_a_warning() {
     let (registry, gate) = registry_with_late_subagent("metadata-superseded", "sleep 30");
     let created = registry.create(params()).await.expect("create session");
     let original = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let runtime = sessions
             .get_mut(&created.id)
             .expect("live entry")
@@ -11830,7 +11831,7 @@ async fn worker_metadata_of_a_superseded_worker_is_dropped_with_a_warning() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("live entry")
@@ -11962,7 +11963,7 @@ async fn a_worker_without_a_journaled_schema_is_reprojected_with_the_runtime_sch
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("session entry")
@@ -12006,7 +12007,7 @@ async fn a_worker_connection_lost_during_daemon_shutdown_leaves_the_runtime_live
     tokio::time::sleep(super::WORKER_CONNECT_RETRY * 5).await;
 
     let memory_state = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions.get(&created.id).expect("live session entry");
         entry.info.runtime.as_ref().map(|runtime| runtime.state)
     };
@@ -12320,7 +12321,7 @@ async fn a_worker_report_of_an_observed_agent_makes_it_reported() {
     let (worker, _identity) = live_worker_and_identity(&registry, &created.id).await;
     let mut snapshot = worker.inspect().await.expect("inspect worker");
     let root = snapshot.child_process.expect("worker child");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("live session");
     entry.active_agent = Some(ActiveAgentReport {
         source: "pohunek:procwatch".to_owned(),
@@ -12341,7 +12342,7 @@ async fn a_worker_report_of_an_observed_agent_makes_it_reported() {
         let registry = registry.clone();
         let id = created.id.clone();
         async move {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let entry = sessions.get(&id).expect("live session");
             SessionRegistry::session_record(&id, entry, entry.desired_state, None)
                 .active_agent_origin
@@ -12728,7 +12729,7 @@ async fn worker_metadata_retry_preserves_newer_memory_timestamp() {
     );
 
     let newer_timestamp = "2099-01-01T00:00:00Z";
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     // The session's live procwatch observes the shell's real cwd and would
     // overwrite the injected one. Stopping it and marking the injected cwd as
@@ -13032,7 +13033,7 @@ async fn exit_transition_preserves_subagents_committed_ahead_of_memory() {
         "worker metadata must commit before the simulated race"
     );
 
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     entry.runtime_watch_cancel.cancel();
     entry.info.subagents.clear();
@@ -13164,7 +13165,7 @@ async fn exit_transition_preserves_launch_identity_committed_ahead_of_memory() {
         "launch identity must commit before the simulated race"
     );
 
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     entry.runtime_watch_cancel.cancel();
     entry.info.native_session_id = None;
@@ -13252,7 +13253,7 @@ async fn lost_transition_preserves_worker_metadata_committed_ahead_of_memory() {
         "worker metadata must commit before the simulated projection race"
     );
 
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     entry.runtime_watch_cancel.cancel();
     entry.info.subagents.clear();
@@ -13327,7 +13328,7 @@ async fn failed_stop_intent_persistence_restores_memory_desired_state() {
         .await
         .expect_err("stop intent persistence must fail");
     assert_eq!(error.code, "session_store_failed");
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(&created.id).expect("session entry");
     assert_eq!(entry.desired_state, crate::store::DesiredState::Running);
     assert!(!entry.stopping);
@@ -13359,7 +13360,7 @@ async fn failed_stop_intent_rollback_does_not_overwrite_replacement_runtime() {
     });
     let created = registry.create(params()).await.expect("create session");
     let (_worker, original_runtime) = live_worker_and_identity(&registry, &created.id).await;
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     entry.stopping = true;
     entry.stop_transaction_id = Some("original-stop".to_owned());
@@ -13382,7 +13383,7 @@ async fn failed_stop_intent_rollback_does_not_overwrite_replacement_runtime() {
         )
         .await;
 
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     assert_eq!(entry.desired_state, crate::store::DesiredState::Stopped);
     assert!(entry.stopping);
@@ -13426,7 +13427,7 @@ async fn user_stop_preserves_subagents_committed_ahead_of_memory() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("session entry")
@@ -13694,7 +13695,7 @@ async fn shell_session(registry: &SessionRegistry) -> protocol::SessionInfo {
         .create(params())
         .await
         .expect("create shell session");
-    registry.inner.sessions.lock().await[&created.id]
+    registry.inner.sessions.write().await[&created.id]
         .detector_cancel
         .cancel();
     created
@@ -13947,7 +13948,7 @@ async fn session_input_wait_rejects_replaced_runtime() {
         prompt_opt_in: false,
     };
     let replacement = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("session entry");
         let runtime = entry.info.runtime.as_mut().expect("managed runtime");
         runtime.worker_instance_id = Some("runtime-replacement".to_owned());
@@ -14588,7 +14589,7 @@ async fn report_agent_reconfigures_detector_and_release_restores_default_config(
         .await
         .expect("create shell session");
     let mut detector_config_rx = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions
             .get(&created.id)
             .expect("session entry")
@@ -14663,7 +14664,7 @@ async fn a_repeated_detector_config_does_not_reconfigure_the_detector() {
         .expect("create shell session");
 
     let (before, after) = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions.get(&created.id).expect("session entry");
         let config = entry.detector_config.borrow().config.clone();
         let before = entry.detector_config.borrow().generation;
@@ -14701,7 +14702,7 @@ async fn detection_rpc_returns_a_bounded_typed_error_for_oversized_previews() {
         })
         .collect::<Vec<_>>();
     let (preview_tx, mut preview_rx) = tokio::sync::mpsc::channel(1);
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     sessions
         .get_mut(&created.id)
         .expect("session entry")
@@ -15335,7 +15336,7 @@ async fn stop_procwatch_loop(
         (inspector.foreground_probes() > 0).then_some(())
     })
     .await;
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     sessions[id].procwatch_cancel.cancel();
 }
 
@@ -15403,7 +15404,7 @@ async fn settle_procwatch_scans(registry: &SessionRegistry) {
     let (ids, gates): (Vec<_>, Vec<_>) = registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .iter()
         .map(|(id, entry)| (id.clone(), Arc::clone(&entry.procwatch_scan)))
@@ -15596,7 +15597,7 @@ async fn a_child_of_a_backed_off_session_is_observed_within_the_ceiling() {
         let registry = registry.clone();
         let id = created.id.clone();
         async move {
-            registry.inner.sessions.lock().await[&id]
+            registry.inner.sessions.write().await[&id]
                 .observed_agents
                 .len()
         }
@@ -15643,7 +15644,7 @@ async fn overlapping_scans_of_one_session_arm_one_exit_watch_per_observation() {
         (started >= 1 && started == finished).then_some(())
     })
     .await;
-    registry.inner.sessions.lock().await[&created.id]
+    registry.inner.sessions.write().await[&created.id]
         .procwatch_cancel
         .cancel();
     inspector.set_descendants(
@@ -15669,7 +15670,7 @@ async fn overlapping_scans_of_one_session_arm_one_exit_watch_per_observation() {
     })
     .await
     .expect("the first scan armed its exit watch");
-    let gate = Arc::clone(&registry.inner.sessions.lock().await[&created.id].procwatch_scan);
+    let gate = Arc::clone(&registry.inner.sessions.write().await[&created.id].procwatch_scan);
     assert!(
         gate.try_lock().is_err(),
         "a scan that is arming its watches still owns the session's scan gate"
@@ -15701,7 +15702,7 @@ async fn procwatch_retires_root_authority_before_reused_pid_can_drive_state() {
     inspector.set_cwd(PID_REUSE_AGENT_PID, unrelated_cwd);
 
     let (rescan, cancel) = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live session entry");
         entry.active_agent = Some(ActiveAgentReport {
             source: "test-root-claim".to_owned(),
@@ -15757,7 +15758,7 @@ async fn procwatch_retires_a_zombie_root_with_its_exact_generation() {
         .expect("live root identity");
     let expected = RuntimeWatchIdentity::from_info(&created).expect("runtime identity");
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live session entry");
         entry.active_agent = Some(ActiveAgentReport {
             source: "test-zombie-claim".to_owned(),
@@ -15830,7 +15831,7 @@ async fn procwatch_discards_cwd_when_focus_generation_changes_inside_bracket() {
     inspector.set_descendants(created.pid, vec![agent.clone()]);
     inspector.set_cwd(PID_REUSE_AGENT_PID, temp_dir("focus-bracket-reused"));
     {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live session entry");
         entry.active_agent = Some(ActiveAgentReport {
             source: "test-focus-claim".to_owned(),
@@ -15876,7 +15877,7 @@ async fn stale_procwatch_retirement_cannot_clear_replacement_runtime() {
     let (registry, _inspector, created) = mock_procwatch_registry("stale-retirement").await;
     let expected = RuntimeWatchIdentity::from_info(&created).expect("runtime identity");
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live session entry");
         let runtime = entry.info.runtime.as_mut().expect("runtime info");
         runtime.worker_instance_id = Some("runtime-replacement".to_owned());
@@ -15914,7 +15915,7 @@ async fn stale_procwatch_retirement_cannot_clear_replacement_runtime() {
         Some("runtime-replacement")
     );
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("replacement entry");
         entry.info.runtime = created.runtime.clone();
     };
@@ -16022,7 +16023,7 @@ async fn mock_direct_stored_registry(
 
 /// The detector configuration the session runs now.
 async fn running_detector_config(registry: &SessionRegistry, id: &SessionId) -> DetectorConfig {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let config = sessions
         .get(id)
         .expect("the live session")
@@ -16194,7 +16195,7 @@ async fn admit_descendant_claim_unannounced_at(
     id: &SessionId,
     start_identity: Option<u64>,
 ) {
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(id).expect("live session entry");
     let report = ActiveAgentReport {
         source: CODEX_HOOK_SOURCE.to_owned(),
@@ -16249,7 +16250,7 @@ async fn assert_descendant_claim_kept(registry: &SessionRegistry, id: &SessionId
         StateSource::Report,
         "{context}: the Report origin"
     );
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert_eq!(
         super::active_agent_origin(&sessions[id]),
         Some(crate::store::ActiveAgentOrigin::Reported),
@@ -16271,7 +16272,7 @@ async fn assert_descendant_claim_replaced(
     assert_eq!(replaced.active_agent_base, Some(base), "{context}");
     assert_eq!(replaced.active_agent_session_id, None, "{context}");
     assert_eq!(replaced.active_agent_session_path, None, "{context}");
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert_eq!(
         super::active_agent_origin(&sessions[id]),
         Some(crate::store::ActiveAgentOrigin::Observed),
@@ -16297,7 +16298,7 @@ async fn descendant_reporter_hook_claim_survives_fallback_rescans() {
         .rescan_procwatch_at(&created.id, created.pid, Instant::now())
         .await;
     let () = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let observed = &sessions[&created.id].observed_agents;
         assert_eq!(observed.len(), 1, "only the wrapper is an observed agent");
         assert_eq!(observed[0].pid, DESCENDANT_WRAPPER_PID);
@@ -16420,7 +16421,7 @@ async fn procwatch_unknown_foreground_binds_the_reported_start_identity() {
         .await;
     assert_descendant_claim_kept(&registry, &created.id, "unknown foreground").await;
     let () = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let claim = sessions[&created.id]
             .active_agent
             .as_ref()
@@ -16500,7 +16501,7 @@ async fn procwatch_unknown_foreground_never_binds_an_unverified_reporter() {
     assert_eq!(released.active_agent_pid, None);
     assert_eq!(released.active_agent_session_id, None);
     let () = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = &sessions[&created.id];
         assert_eq!(super::active_agent_origin(entry), None);
         assert_eq!(
@@ -16536,7 +16537,7 @@ async fn foreground_moves_from_observed_child_to_same_runtime_wrapper() {
         .expect("inspect observed child");
     assert_eq!(child.active_agent_pid, Some(DESCENDANT_REPORTER_PID));
     let () = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         assert_eq!(
             super::active_agent_origin(&sessions[&created.id]),
             Some(crate::store::ActiveAgentOrigin::Observed)
@@ -16919,7 +16920,7 @@ async fn bound_reporter_survives_an_unrelated_exit_callback() {
     inspector.set_descendants(created.pid, vec![wrapper, reporter]);
     inspector.fire_exit(DESCENDANT_OTHER_AGENT_PID);
     wait_until("the exit callback removed the exited agent", || async {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         (!sessions[&created.id]
             .observed_agents
             .iter()
@@ -16964,7 +16965,7 @@ fn fixture_reporter_fact() -> ProcessFact {
 
 /// Whether the session's claim is bound to its reporter generation.
 async fn reporter_is_bound(registry: &SessionRegistry, id: &SessionId) -> bool {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     sessions[id].bound_reporter.is_some()
 }
 
@@ -17029,7 +17030,7 @@ async fn bound_reporter_exit_clears_the_claim_after_refreshes_with_zombie_facts(
 
     let start_identity = fixture_reporter_fact().start_identity.get();
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live session entry");
         let claim = entry.active_agent.as_mut().expect("active claim");
         claim.seq = Some(DIRECT_AGENT_REPORT_SEQ + 2);
@@ -17123,7 +17124,7 @@ async fn bound_reporter_survives_the_exit_of_its_anchor() {
     inspector.fire_exit(DESCENDANT_WRAPPER_PID);
 
     wait_until("the exit callback removed the anchor", || async {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions[&created.id]
             .observed_agents
             .is_empty()
@@ -17397,7 +17398,7 @@ async fn bound_reporter_with_a_cancelled_watch_ends_when_a_scan_reads_it_gone() 
     let (registry, inspector, created) =
         descendant_claim_fixture("bound-cancelled-watch", false).await;
     let () = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions[&created.id]
             .bound_reporter
             .as_ref()
@@ -17439,7 +17440,7 @@ async fn bound_observed_reporter_ends_in_either_exit_order() {
         // binds nothing and drops the reporter watch it armed; the explicit
         // scan arms another and binds it.
         let scan_held = registry.hold_next_input(&created.id, "observed_watch_open");
-        registry.inner.sessions.lock().await[&created.id]
+        registry.inner.sessions.write().await[&created.id]
             .procwatch_rescan
             .request();
         guard(
@@ -17541,7 +17542,7 @@ async fn unbound_claim_with_an_inconclusive_probe_stays_until_the_claim_ttl() {
         );
         admit_descendant_claim_unannounced(&registry, &created.id).await;
         let reported_at = {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             sessions[&created.id]
                 .active_agent
                 .as_ref()
@@ -17587,7 +17588,7 @@ async fn unbound_claim_with_a_conclusive_probe_is_replaced_at_once() {
     inspector.set_not_running(fixture_reporter_fact().identity());
     admit_descendant_claim_unannounced(&registry, &created.id).await;
     let reported_at = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions[&created.id]
             .active_agent
             .as_ref()
@@ -17821,7 +17822,7 @@ async fn journal_projected_descendant_claim_survives_a_successful_scan() {
             "the journal-projected reporter survives the scan"
         );
         assert_eq!(scanned.active_agent_base, Some(RuntimeRef::codex()));
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         assert_eq!(
             super::active_agent_origin(&sessions[&created.id]),
             Some(crate::store::ActiveAgentOrigin::Reported)
@@ -17869,7 +17870,7 @@ async fn journal_projected_claim_requests_a_rescan_that_binds_it() {
     // Only the requested rescan may reach the scan: stop the session's own loop
     // and drain what it left pending.
     stop_procwatch_loop(&registry, &inspector, &created.id).await;
-    let rescan = Arc::clone(&registry.inner.sessions.lock().await[&created.id].procwatch_rescan);
+    let rescan = Arc::clone(&registry.inner.sessions.write().await[&created.id].procwatch_rescan);
     let _ = tokio::time::timeout(Duration::ZERO, rescan.requested()).await;
 
     Box::pin(project_journal_descendant_claim(&registry, &created.id)).await;
@@ -17898,7 +17899,7 @@ async fn new_journal_claim_survives_a_failed_collection_until_the_claim_ttl() {
         .await;
     Box::pin(project_journal_descendant_claim(&registry, &created.id)).await;
     let reported_at = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions[&created.id]
             .active_agent
             .as_ref()
@@ -17946,7 +17947,7 @@ async fn adopted_claim_binds_at_the_first_scan() {
         ],
     );
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live session entry");
         let report = ActiveAgentReport {
             source: "persisted".to_owned(),
@@ -17975,46 +17976,6 @@ async fn adopted_claim_binds_at_the_first_scan() {
     registry.stop(&created.id).await.expect("stop the session");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreground_probe_does_not_hold_global_session_lock() {
-    let (registry, inspector, created) = mock_procwatch_registry("foreground-lock").await;
-    inspector.set_descendants(created.pid, Vec::new());
-    inspector.set_foreground_group(created.pid, Some(created.pid));
-    let block = inspector.block_foreground();
-    let _release_guard = ForegroundReleaseGuard(Arc::clone(&block));
-    let scan_registry = registry.clone();
-    let scan_id = created.id.clone();
-    let root_pid = created.pid;
-    let runtime = tokio::runtime::Handle::current();
-    // The probe deliberately blocks synchronously; keep it off Tokio's worker pool.
-    let scan = std::thread::spawn(move || {
-        runtime.block_on(scan_registry.rescan_procwatch_at(&scan_id, root_pid, Instant::now()));
-    });
-
-    let entered = tokio::time::timeout(HANG_GUARD, async {
-        while !block.entered.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-
-    let inspected = if entered.is_ok() {
-        Some(tokio::time::timeout(HANG_GUARD, registry.inspect(&created.id)).await)
-    } else {
-        None
-    };
-
-    block.release();
-    let scan_result = scan.join();
-    entered.expect("foreground probe should start");
-    inspected
-        .expect("inspect was attempted")
-        .expect("inspect must not wait for foreground probe")
-        .expect("inspect session");
-    scan_result.expect("foreground rescan thread");
-    registry.stop(&created.id).await.expect("stop the session");
-}
-
 #[tokio::test]
 async fn procwatch_refreshes_agent_base_when_pid_is_reused() {
     let (registry, inspector, created) = mock_procwatch_registry("pid-reuse-base").await;
@@ -18028,7 +17989,7 @@ async fn procwatch_refreshes_agent_base_when_pid_is_reused() {
         .rescan_procwatch_at(&created.id, created.pid, first_scan)
         .await;
     let first_seen = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let observed = sessions
             .get(&created.id)
             .expect("session entry")
@@ -18056,7 +18017,7 @@ async fn procwatch_refreshes_agent_base_when_pid_is_reused() {
     assert_eq!(inspector.exit_watch_count(PID_REUSE_AGENT_PID), 2);
 
     {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let observed = sessions
             .get(&created.id)
             .expect("session entry")
@@ -18113,7 +18074,7 @@ async fn procwatch_reconciles_unbound_claim_after_descendants_error() {
         .await;
     assert!(report.recorded);
     let reported_at = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions
             .get(&created.id)
             .expect("session entry")
@@ -18207,7 +18168,7 @@ async fn procwatch_skips_agents_owned_by_another_daemon_or_session() {
     assert_eq!(skipped.active_agent, None, "foreign daemon must be skipped");
     assert_eq!(skipped.active_agent_pid, None);
     assert_eq!(skipped.cwd, root_cwd, "cwd focus must stay on the root");
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert!(
         sessions
             .get(&created.id)
@@ -18620,7 +18581,7 @@ async fn procwatch_expires_unbound_hook_claim_after_ttl() {
         .await;
     assert!(report.recorded);
     let reported_at = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         sessions
             .get(&created.id)
             .expect("session entry")
@@ -19183,7 +19144,7 @@ async fn concurrent_equal_generation_commits_publish_only_the_durable_winner() {
     let base = registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .remove(&created.id)
         .expect("remove base registry entry");
@@ -19271,7 +19232,7 @@ async fn stale_runtime_watchers_emit_nothing_during_new_runtime_commit() {
     let base = registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .remove(&created.id)
         .expect("remove base registry entry");
@@ -19298,7 +19259,7 @@ async fn stale_runtime_watchers_emit_nothing_during_new_runtime_commit() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .insert(created.id.clone(), new_runtime);
     let mut events = registry.subscribe();
@@ -19353,7 +19314,7 @@ async fn reconnect_rejects_a_replacement_worker_before_mutating_registry() {
     });
     let created = registry.create(params()).await.expect("create session");
     let (worker, original) = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live entry");
         let RuntimeHandle::Worker(worker) = &entry.runtime else {
             panic!("worker runtime");
@@ -19368,7 +19329,7 @@ async fn reconnect_rejects_a_replacement_worker_before_mutating_registry() {
         (worker.clone(), original)
     };
     let expected = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         super::RuntimeWatchIdentity::from_info(&sessions[&created.id].info)
             .expect("old runtime identity")
     };
@@ -19393,7 +19354,7 @@ async fn reconnect_rejects_a_replacement_worker_before_mutating_registry() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("restore live entry")
@@ -19612,7 +19573,7 @@ async fn lost_transition_retries_precommit_failure_before_single_event() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("session entry")
@@ -19886,7 +19847,7 @@ async fn live_worker_and_identity(
     registry: &SessionRegistry,
     id: &SessionId,
 ) -> (Worker, RuntimeWatchIdentity) {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(id).expect("live entry");
     let RuntimeHandle::Worker(worker) = &entry.runtime else {
         panic!("worker runtime");
@@ -21147,7 +21108,7 @@ async fn explicit_native_recovery_from_lost_preserves_identity_emits_event_and_i
         .worker_instance_id
         .clone()
         .expect("runtime id");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("terminal entry");
     entry.info.runtime = Some(SessionRuntime {
         state: RuntimeState::Lost,
@@ -21210,7 +21171,7 @@ async fn explicit_native_recovery_from_lost_preserves_identity_emits_event_and_i
     );
     inspector.set_listing_fails(false);
 
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     sessions
         .get_mut(&created.id)
         .expect("lost session")
@@ -21234,7 +21195,7 @@ async fn explicit_native_recovery_from_lost_preserves_identity_emits_event_and_i
         launches_before_refusal,
         "no recovered agent was launched"
     );
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     sessions
         .get_mut(&created.id)
         .expect("lost session")
@@ -21841,7 +21802,7 @@ async fn explicit_native_recovery_rejects_nonterminal_runtime_states() {
         RuntimeState::Conflict,
         RuntimeState::Incompatible,
     ] {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("live entry");
         entry.info.runtime = Some(SessionRuntime {
             state,
@@ -23307,7 +23268,7 @@ fn uuid_like() -> String {
 
 /// Backdate a terminal session so the terminal TTL selects it.
 async fn age_terminal(registry: &SessionRegistry, id: &SessionId, age: time::Duration) {
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(id).expect("session entry");
     let stamp = backdated_stamp(age);
     entry.info.ended_at = Some(stamp.clone());
@@ -23318,7 +23279,7 @@ async fn age_terminal(registry: &SessionRegistry, id: &SessionId, age: time::Dur
 /// session is left in when its worker disappears.
 async fn age_lost(registry: &SessionRegistry, id: &SessionId, age: time::Duration) {
     let stamp = backdated_stamp(age);
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(id).expect("session entry");
     entry.info.state = SessionState::Running;
     entry.info.updated_at = stamp.clone();
@@ -23715,7 +23676,7 @@ async fn record_runtime_for_removal(
     assert!(changed, "the target session has a durable record");
     fs::write(&store_path, format!("{}\n", lines.join("\n"))).expect("write damaged store");
 
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     sessions
         .get_mut(id)
         .expect("target session remains listed")
@@ -26037,7 +25998,7 @@ async fn initial_input_observation_ends_at_every_wait_outcome() {
         create_gate.entered.notified().await;
         let (readiness_tx, readiness_rx) = tokio::sync::watch::channel(outcome == "ready");
         let done = {
-            let mut sessions = registry.inner.sessions.lock().await;
+            let mut sessions = registry.inner.sessions.write().await;
             let entry = sessions.values_mut().next().expect("committed session");
             entry.input_ready = readiness_rx;
             entry.default_detector_config.input_readiness =
@@ -26068,7 +26029,7 @@ async fn initial_input_observation_ends_at_every_wait_outcome() {
         .create(daemon.params("feat/no-observation"))
         .await
         .expect("create without input");
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert!(
         sessions
             .get(&created.id)
@@ -26107,7 +26068,7 @@ async fn initial_input_timeout_names_blocked_state_instead_of_the_startup_grace(
         });
         create_gate.entered.notified().await;
         let session_id = {
-            let mut sessions = registry.inner.sessions.lock().await;
+            let mut sessions = registry.inner.sessions.write().await;
             let entry = sessions.values_mut().next().expect("committed session");
             entry.default_detector_config.input_readiness =
                 crate::agent::host::InputReadiness::ManifestIdle;
@@ -26190,7 +26151,7 @@ async fn non_strict_create_blocked_at_the_grace_expiry_still_writes_its_input() 
     // report is the one it sends: none, so the wait times out.
     let (readiness_tx, readiness_rx) = tokio::sync::watch::channel(false);
     let id = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.values_mut().next().expect("committed session");
         entry.input_ready = readiness_rx;
         entry.default_detector_config.input_readiness =
@@ -26204,7 +26165,7 @@ async fn non_strict_create_blocked_at_the_grace_expiry_still_writes_its_input() 
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&id)
         .expect("session entry")
@@ -26218,7 +26179,7 @@ async fn non_strict_create_blocked_at_the_grace_expiry_still_writes_its_input() 
         .expect("the non-strict create writes its input after the grace");
     drop(readiness_tx);
     assert_eq!(created.initial_input, None, "{created:?}");
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(&id).expect("the session is not rolled back");
     assert!(entry.deferred_initial_input.is_none());
     drop(sessions);
@@ -26250,7 +26211,7 @@ async fn strict_refusal_reports_the_activity_the_blocked_decision_read() {
     // The test owns the readiness channel, so the wait times out.
     let (readiness_tx, readiness_rx) = tokio::sync::watch::channel(false);
     let id = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.values_mut().next().expect("committed session");
         entry.input_ready = readiness_rx;
         entry.default_detector_config.input_readiness =
@@ -26265,7 +26226,7 @@ async fn strict_refusal_reports_the_activity_the_blocked_decision_read() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&id)
         .expect("session entry")
@@ -26318,7 +26279,7 @@ async fn screen_idle_create_ended_by_shutdown_stays_refused_after_readiness_arri
     // The test owns the readiness channel of the committed session, so the
     // only readiness it can report is the one it sends.
     let (readiness_tx, readiness_rx) = tokio::sync::watch::channel(false);
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions
         .values_mut()
         .next()
@@ -26346,7 +26307,7 @@ async fn screen_idle_create_ended_by_shutdown_stays_refused_after_readiness_arri
         error.msg
     );
     assert!(
-        registry.inner.sessions.lock().await.is_empty(),
+        registry.inner.sessions.write().await.is_empty(),
         "the refused create is rolled back"
     );
 }
@@ -26429,7 +26390,7 @@ async fn create_cut_off_before_its_initial_input_is_rolled_back_at_restart() {
     let entry = registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .remove(&SessionId(record.session_id.clone()))
         .expect("committed session entry");
@@ -26716,7 +26677,7 @@ async fn a_blocked_sessions_stored_record_has_no_blocked_kind() {
     let daemon = RestartableDaemon::new("blocked-kind-not-stored");
     let (registry, _supervisor) = scripted_registry(daemon.config.clone());
     let created = registry.create(params()).await.expect("create session");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("session entry");
     entry.set_activity(
         AgentActivity::Blocked,
@@ -26729,7 +26690,7 @@ async fn a_blocked_sessions_stored_record_has_no_blocked_kind() {
     assert_eq!(live.blocked_kind, Some(protocol::BlockedKind::Permission));
 
     let persist = registry.inner.persist_lock.lock().await;
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(&created.id).expect("session entry");
     let record = SessionRegistry::session_record(&created.id, entry, entry.desired_state, None);
     drop(sessions);
@@ -27004,7 +26965,7 @@ impl OrphanedInputCreate {
         let entry = registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .remove(&id)
             .expect("committed session entry");
@@ -27064,7 +27025,7 @@ async fn supervision_retry_never_rolls_back_a_live_create_committing_its_input()
     .await;
     // The worker connection is lost while the create commits its delivered
     // input, leaving the session reconnecting for the supervision retry.
-    let mut sessions = race.registry.inner.sessions.lock().await;
+    let mut sessions = race.registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&race.id).expect("session entry");
     entry.cancel_runtime_watchers();
     entry.runtime = RuntimeHandle::Unavailable(RuntimeState::Reconnecting);
@@ -28538,7 +28499,7 @@ async fn a_running_package_session_stays_mutable_when_its_active_agent_is_its_ow
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("session")
@@ -28784,7 +28745,7 @@ async fn a_resumed_package_session_detects_with_its_pinned_manifest_after_disabl
 
     registry.resume(&created.id).await.expect("resume");
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(&created.id).expect("session");
     let actual = format!(
         "{:?}",
@@ -28805,7 +28766,7 @@ async fn a_resumed_package_session_detects_with_its_pinned_manifest_after_disabl
 /// Debug text of the regions a session's current detector manifest reads.
 #[cfg(unix)]
 async fn detector_regions(registry: &SessionRegistry, id: &SessionId) -> String {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(id).expect("session");
     let regions = format!(
         "{:?}",
@@ -29454,7 +29415,7 @@ async fn a_runtime_without_a_hook_schema_rejects_every_adapter_report_on_both_so
         rig.registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&created.id)
             .is_some_and(|entry| entry.last_agent_report.is_none()),
@@ -29579,7 +29540,7 @@ async fn the_public_socket_alone_accepts_adapter_reports_of_a_runtime_with_a_hoo
         rig.registry
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(&created.id)
             .and_then(|entry| entry.last_agent_report.as_ref().map(|r| r.source.clone()))
@@ -30045,7 +30006,7 @@ async fn a_resume_over_outdated_hook_assets_carries_a_hook_warning() {
         .wait_for_exit(&created.id, HANG_GUARD)
         .await
         .expect("session exits");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("terminal entry");
     entry.info.runtime = Some(SessionRuntime {
         state: RuntimeState::Lost,
@@ -30162,7 +30123,7 @@ async fn a_resume_of_a_profile_named_after_its_runtime_checks_the_profile_home()
         .wait_for_exit(&created.id, HANG_GUARD)
         .await
         .expect("session exits");
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("terminal entry");
     entry.info.runtime = Some(SessionRuntime {
         state: RuntimeState::Lost,
@@ -30278,7 +30239,7 @@ async fn a_report_binds_the_start_identity_only_when_the_host_confirms_it() {
             .await
             .recorded
     );
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let active = sessions[&created.id]
         .active_agent
         .as_ref()
@@ -30540,7 +30501,7 @@ async fn an_identity_change_selecting_the_running_config_of_a_named_session_keep
         let registry = registry.clone();
         let id = id.clone();
         async move {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let generation = sessions
                 .get(&id)
                 .expect("the live session")
@@ -30714,7 +30675,7 @@ async fn an_unbound_report_stays_in_memory_and_is_not_sent_to_the_worker() {
         after.active_identity_revision,
         before.active_identity_revision
     );
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = &sessions[&created.id];
     assert!(crate::session::claim::is_memory_report(entry));
     assert!(entry
@@ -30733,7 +30694,7 @@ async fn a_report_whose_forward_cannot_start_is_kept_in_memory() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("entry")
@@ -30746,7 +30707,7 @@ async fn a_report_whose_forward_cannot_start_is_kept_in_memory() {
             .recorded
     );
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert!(sessions[&created.id]
         .not_durable_logged
         .contains(&crate::session::NotDurableCause::ForwardFailed));
@@ -30819,7 +30780,7 @@ async fn a_bound_report_applies_the_activity_it_carries() {
         .expect("inspect session");
     assert_eq!(info.activity, Some(AgentActivity::Blocked));
     assert_eq!(info.state_source, StateSource::Report);
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert!(sessions[&created.id]
         .active_agent
         .as_ref()
@@ -31125,7 +31086,7 @@ async fn claim_origin(
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(id)
         .and_then(|entry| {
@@ -31150,7 +31111,7 @@ async fn without_forward(registry: &SessionRegistry, id: &SessionId) -> Worker {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(id)
         .expect("entry")
@@ -31195,7 +31156,7 @@ async fn a_release_that_cannot_be_forwarded_does_not_end_a_journaled_claim() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .and_then(|entry| entry.active_agent.as_mut())
@@ -31262,7 +31223,7 @@ async fn the_first_sync_after_a_restart_adopts_the_journaled_claim() {
     );
     let worker = session_worker(&registry, &created.id).await;
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("entry");
         let mut persisted = entry.active_agent.clone().expect("active claim");
         persisted.source = "persisted".to_owned();
@@ -31276,7 +31237,7 @@ async fn the_first_sync_after_a_restart_adopts_the_journaled_claim() {
     sync_from(&registry, &created.id, &worker).await;
 
     assert_eq!(journaled_sequence(&registry, &created.id).await, Some(7));
-    assert!(registry.inner.sessions.lock().await[&created.id]
+    assert!(registry.inner.sessions.write().await[&created.id]
         .identity_fence
         .is_some());
     registry.stop(&created.id).await.expect("stop the session");
@@ -31349,7 +31310,7 @@ async fn the_activity_of_a_superseded_claim_is_dropped() {
             .recorded
     );
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("entry");
         let revision = entry.identity_fence.clone().expect("fence");
         entry.pending_activity = Some(Box::new(crate::session::claim::PendingActivity {
@@ -31371,7 +31332,7 @@ async fn the_activity_of_a_superseded_claim_is_dropped() {
         .await
         .expect("inspect session");
     assert_eq!(info.activity, Some(AgentActivity::Blocked));
-    assert!(registry.inner.sessions.lock().await[&created.id]
+    assert!(registry.inner.sessions.write().await[&created.id]
         .pending_activity
         .is_none());
     registry.stop(&created.id).await.expect("stop the session");
@@ -31442,7 +31403,7 @@ async fn an_older_snapshot_keeps_the_activity_waiting_for_a_deferred_commit() {
         .apply_worker_metadata_snapshot(&created.id, &older)
         .await;
     assert!(
-        registry.inner.sessions.lock().await[&created.id]
+        registry.inner.sessions.write().await[&created.id]
             .pending_activity
             .is_some(),
         "the older snapshot does not settle the waiting activity"
@@ -31617,7 +31578,7 @@ async fn a_memory_claim_the_worker_journaled_keeps_its_activity() {
     sync_from(&registry, &created.id, &worker).await;
 
     assert_eq!(journaled_sequence(&registry, &created.id).await, Some(1));
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert!(sessions[&created.id]
         .active_agent
         .as_ref()
@@ -31646,7 +31607,7 @@ async fn activity_waiting_for_a_replaced_worker_instance_is_dropped() {
             .recorded
     );
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("entry");
         let fence = entry.identity_fence.clone().expect("fence");
         entry.pending_activity = Some(Box::new(crate::session::claim::PendingActivity {
@@ -31671,7 +31632,7 @@ async fn activity_waiting_for_a_replaced_worker_instance_is_dropped() {
 
     registry.settle_pending_activity(&created.id).await;
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     assert!(sessions[&created.id].pending_activity.is_none());
     drop(sessions);
     assert_eq!(
@@ -31825,7 +31786,7 @@ async fn journaled_observed_agent(tag: &str) -> (SessionRegistry, Arc<MockInspec
     registry
         .rescan_procwatch_at(&created.id, created.pid, Instant::now())
         .await;
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("the session");
     let observed = entry
         .observed_agents
@@ -31986,7 +31947,7 @@ async fn a_profile_change_updates_the_label_of_an_unchanged_claim() {
             .await,
         WorkerMetadataApplyOutcome::Applied
     );
-    let reported_at = registry.inner.sessions.lock().await[&created.id]
+    let reported_at = registry.inner.sessions.write().await[&created.id]
         .active_agent
         .as_ref()
         .expect("active claim")
@@ -32000,7 +31961,7 @@ async fn a_profile_change_updates_the_label_of_an_unchanged_claim() {
         WorkerMetadataApplyOutcome::Applied
     );
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = &sessions[&created.id];
     let active = entry.active_agent.as_ref().expect("active claim");
     assert_eq!(entry.info.active_agent.as_deref(), Some("codex"));
@@ -32041,7 +32002,7 @@ async fn a_projected_release_of_another_process_leaves_the_held_claim() {
         .apply_worker_metadata_snapshot(&created.id, &snapshot)
         .await;
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = &sessions[&created.id];
     assert_eq!(entry.info.active_agent.as_deref(), Some("codex"));
     assert!(
@@ -32177,7 +32138,7 @@ async fn a_worker_release_of_another_process_leaves_a_memory_claim_and_its_activ
             .await;
 
         let () = {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let entry = &sessions[&created.id];
             assert!(entry.active_agent.is_some(), "{label}: claim kept");
             assert_eq!(entry.info.activity, Some(AgentActivity::Working), "{label}");
@@ -32276,7 +32237,7 @@ async fn an_observed_claim_survives_syncs_under_a_foreign_release_tombstone() {
         registry
             .apply_worker_metadata_snapshot(&created.id, &snapshot)
             .await;
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = &sessions[&created.id];
         assert!(
             entry
@@ -32362,7 +32323,7 @@ async fn a_forwarded_report_leaves_one_origin_on_both_records() {
             .recorded
     );
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = &sessions[&created.id];
     assert_eq!(
         entry.active_agent.as_ref().map(|active| &active.origin),
@@ -32413,7 +32374,7 @@ async fn a_sync_from_a_journal_snapshot_worker_keeps_a_newer_public_report() {
         .await;
 
     let () = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let active = sessions[&created.id]
             .active_agent
             .as_ref()
@@ -32481,7 +32442,7 @@ async fn a_journal_snapshot_of_another_process_generation_replaces_the_memory_re
     if let Some(active) = registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .and_then(|entry| entry.active_agent.as_mut())
@@ -32542,7 +32503,7 @@ async fn a_forwardable_release_is_ordered_against_a_memory_claim_before_it_is_fo
         snapshot.active_identity.is_some(),
         "the release never reached the worker's journal"
     );
-    assert!(registry.inner.sessions.lock().await[&created.id]
+    assert!(registry.inner.sessions.write().await[&created.id]
         .active_agent
         .is_some());
     registry.stop(&created.id).await.expect("stop the session");
@@ -32664,7 +32625,7 @@ where
 /// before it. An operation blocked while it holds the sessions lock is
 /// reported as such instead of waiting for the lock.
 fn forward_state(registry: &SessionRegistry) -> String {
-    let Ok(sessions) = registry.inner.sessions.try_lock() else {
+    let Ok(sessions) = registry.inner.sessions.try_write() else {
         return "the sessions lock is held".to_owned();
     };
     sessions
@@ -33260,7 +33221,7 @@ async fn a_report_of_another_source_than_a_deferred_release_is_ordered_against_t
     let waits = registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(&created.id)
         .is_some_and(|entry| entry.pending_release.is_some());
@@ -33381,7 +33342,7 @@ async fn the_first_sync_after_a_restart_adopts_the_journaled_release() {
     );
     let worker = session_worker(&registry, &created.id).await;
     let () = {
-        let mut sessions = registry.inner.sessions.lock().await;
+        let mut sessions = registry.inner.sessions.write().await;
         let entry = sessions.get_mut(&created.id).expect("entry");
         let mut persisted = ActiveAgentReport::clone(
             entry
@@ -33685,7 +33646,7 @@ async fn a_native_reference_change_adopts_the_newest_claim() {
     registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get_mut(&created.id)
         .expect("entry")
@@ -33818,11 +33779,11 @@ async fn a_fast_turn_nobody_asked_for_edges_activity_but_opens_no_turn() {
         .turn_events()
         .take_edge_receiver()
         .expect("the first taker");
-    let before = registry.inner.sessions.lock().await[&id].activity_revision;
+    let before = registry.inner.sessions.write().await[&id].activity_revision;
 
     gate.write_all(b"go\n").expect("trigger the fast turn");
     wait_until("the latched working edge", || async {
-        (registry.inner.sessions.lock().await[&id].activity_revision > before).then_some(())
+        (registry.inner.sessions.write().await[&id].activity_revision > before).then_some(())
     })
     .await;
     wait_until("the turn's idle edge", || async {

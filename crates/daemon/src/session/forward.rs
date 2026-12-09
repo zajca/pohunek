@@ -437,7 +437,7 @@ impl SessionRegistry {
     /// not in the registry.
     pub(super) async fn lock_identity_commit(&self, id: &SessionId) -> Option<CommitGuard> {
         let commit = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             Arc::clone(&sessions.get(id)?.identity_commit)
         };
         Some(commit.lock_owned().await)
@@ -458,7 +458,7 @@ impl SessionRegistry {
         ) else {
             return false;
         };
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(id) else {
             return false;
         };
@@ -508,7 +508,7 @@ impl SessionRegistry {
     /// instance changed, it is dropped; otherwise it keeps waiting.
     pub(super) async fn settle_pending_activity(&self, id: &SessionId) {
         let (info, evidence) = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return;
             };
@@ -580,7 +580,7 @@ impl SessionRegistry {
         context: ForwardedReportContext,
     ) {
         let instance = Some(context.instance.clone());
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(id) else {
             return;
         };
@@ -645,7 +645,7 @@ impl SessionRegistry {
             return Err(ForwardRefusal::QUIET);
         };
         let worker = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or(ForwardRefusal::QUIET)?;
             if is_terminal(entry.info.state) {
                 return Err(ForwardRefusal::QUIET);
@@ -738,7 +738,7 @@ impl SessionRegistry {
         revision: u64,
         context: ForwardedReleaseContext,
     ) {
-        let mut sessions = self.inner.sessions.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
         if let Some(entry) = sessions.get_mut(id) {
             entry.pending_release = Some(Box::new(PendingRelease {
                 acknowledged: true,
@@ -777,7 +777,7 @@ impl SessionRegistry {
         let revision = self
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .get(id)
             .and_then(|entry| claim::memory_floor(entry).0)
@@ -896,7 +896,7 @@ impl SessionRegistry {
             .as_ref()
             .map(ToString::to_string);
         let already_committed = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             sessions.get(id).is_some_and(|entry| {
                 entry.identity_fence.as_ref().is_some_and(|fence| {
                     Some(fence.worker_instance_id.as_str()) == instance.as_deref()
@@ -923,14 +923,14 @@ impl SessionRegistry {
 
     /// Whether the session's active identity was reported to this daemon only.
     async fn identity_is_memory_only(&self, id: &SessionId) -> bool {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions.get(id).is_some_and(is_memory_report)
     }
 
     /// Logs, once per session and cause, that a report stays memory-only.
     async fn note_not_durable(&self, id: &SessionId, cause: NotDurableCause) {
         let first = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             sessions
                 .get_mut(id)
                 .is_some_and(|entry| entry.not_durable_logged.insert(cause))

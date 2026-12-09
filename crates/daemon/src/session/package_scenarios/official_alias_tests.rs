@@ -905,7 +905,7 @@ async fn launch_built_in_hermes(tag: &str) -> LaunchedHermes {
     let input_rules = previous
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(&created.id)
         .expect("the live session")
@@ -1092,7 +1092,7 @@ impl ReleasedWorker {
     /// reconnected.
     async fn release(restarted: Fixture, id: protocol::SessionId, runtime: &str) -> Self {
         let (worker, expected) = {
-            let sessions = restarted.registry.inner.sessions.lock().await;
+            let sessions = restarted.registry.inner.sessions.write().await;
             let entry = sessions.get(&id).expect("the adopted session");
             assert!(entry.pinned.is_none(), "the built-in pin is not served");
             let crate::session::RuntimeHandle::Worker(worker) = &entry.runtime else {
@@ -1382,7 +1382,7 @@ async fn assert_observed_only_through_the_pin(
     launched_rules: crate::agent::InputRules,
 ) {
     let own = {
-        let sessions = fixture.registry.inner.sessions.lock().await;
+        let sessions = fixture.registry.inner.sessions.write().await;
         let entry = sessions.get(id).expect("the adopted session");
         assert!(
             entry.pinned.is_none(),
@@ -1507,7 +1507,7 @@ async fn an_adopted_built_in_session_stays_unattributed_after_another_package_se
     );
 
     let own = {
-        let sessions = restarted.registry.inner.sessions.lock().await;
+        let sessions = restarted.registry.inner.sessions.write().await;
         OwnRuntime::of(sessions.get(&id).expect("the adopted session"))
     };
     let now = std::time::Instant::now();
@@ -1763,7 +1763,7 @@ async fn a_live_session_keeps_its_own_observation_through_a_later_package_versio
         .registry
         .inner
         .sessions
-        .lock()
+        .write()
         .await
         .get(&created.id)
         .and_then(|entry| entry.pinned.clone())
@@ -1855,7 +1855,7 @@ async fn assert_transition_rules(
     // own version, a child the selected version recognizes gets that
     // version's rules.
     let blocker = |manifest: &str| manifest.contains("official_blocked");
-    let mut sessions = fixture.registry.inner.sessions.lock().await;
+    let mut sessions = fixture.registry.inner.sessions.write().await;
     let entry = sessions.get_mut(id).expect("the live session");
     for (process, expect_selected_rule) in [(own_process, false), (selected_process, true)] {
         let observed = process.values().next().expect("one observed process");
@@ -2480,7 +2480,7 @@ async fn a_live_built_in_claude_session_follows_its_package_detector_through_ins
         let registry = registry.clone();
         let id = created.id.clone();
         async move {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let entry = sessions.get(&id).expect("the live session");
             let config = entry.detector_config.borrow().config.clone();
             detector_debug(&config)
@@ -2629,7 +2629,7 @@ impl StaleAdoptedSession {
     }
 
     async fn running(&self) -> String {
-        let sessions = self.adopted.registry.inner.sessions.lock().await;
+        let sessions = self.adopted.registry.inner.sessions.write().await;
         let entry = sessions.get(&self.id).expect("the live session");
         let config = entry.detector_config.borrow().config.clone();
         detector_debug(&config)
@@ -2907,7 +2907,7 @@ async fn an_agent_report_held_across_a_registry_rebuild_resolves_again_and_commi
         Some(RuntimeId::CLAUDE)
     );
     let profile_config = {
-        let sessions = adopted.registry.inner.sessions.lock().await;
+        let sessions = adopted.registry.inner.sessions.write().await;
         let pinned = sessions
             .get(&id)
             .expect("the live session")
@@ -3089,7 +3089,7 @@ async fn a_nested_agent_report_held_across_an_uninstall_of_its_package_is_never_
 
 /// The generation of the running detector configuration of session `id`.
 async fn detector_generation(registry: &SessionRegistry, id: &protocol::SessionId) -> u64 {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(id).expect("the live session");
     let generation = entry.detector_config.borrow().generation;
     generation
@@ -3192,7 +3192,7 @@ fn tuned_report(id: &protocol::SessionId) -> protocol::SessionReportAgentParams 
 /// The label of the active identity the session's worker has journaled.
 async fn journaled_label(registry: &SessionRegistry, id: &protocol::SessionId) -> Option<String> {
     let worker = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let crate::session::RuntimeHandle::Worker(worker) = &sessions[id].runtime else {
             panic!("the session runs on a worker");
         };
@@ -3245,7 +3245,7 @@ async fn an_own_runtime_report_naming_a_profile_keeps_its_manifest_override_thro
         let registry = registry.clone();
         let id = created.id.clone();
         async move {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let entry = sessions.get(&id).expect("the live session");
             let config = entry.detector_config.borrow().config.clone();
             detector_debug(&config)
@@ -3398,7 +3398,7 @@ async fn a_refresh_that_finds_the_active_agent_ended_sends_the_default_detector(
         let registry = registry.clone();
         let id = created.id.clone();
         async move {
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let entry = sessions.get(&id).expect("the live session");
             let config = entry.detector_config.borrow().config.clone();
             detector_debug(&config)
@@ -3429,7 +3429,7 @@ async fn a_refresh_that_finds_the_active_agent_ended_sends_the_default_detector(
         }
     });
     gate.entered.notified().await;
-    let mut sessions = adopted.registry.inner.sessions.lock().await;
+    let mut sessions = adopted.registry.inner.sessions.write().await;
     let entry = sessions.get_mut(&created.id).expect("the live session");
     entry.active_agent = None;
     entry.info.active_agent = None;
@@ -3460,7 +3460,7 @@ async fn a_refresh_that_finds_the_active_agent_ended_sends_the_default_detector(
 /// Makes the session's active agent the runtime's own process as procwatch
 /// observes it, with the configuration procwatch applies for it.
 async fn observe_own_runtime_process(registry: &SessionRegistry, id: &protocol::SessionId) {
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(id).expect("the live session");
     entry.active_agent = Some(super::super::ActiveAgentReport {
         source: "pohunek:procwatch".to_owned(),
@@ -3546,7 +3546,7 @@ async fn adopt_session_beside_a_profile_named_like_its_runtime(
 /// Writes session `id`'s durable record as the daemon does after a change.
 async fn persist_session(registry: &SessionRegistry, id: &protocol::SessionId) {
     let record = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions.get(id).expect("the live session");
         SessionRegistry::session_record(id, entry, entry.desired_state, None)
     };
@@ -3582,7 +3582,7 @@ async fn install_unselected_next_claude(fixture: &Fixture) {
 
 /// The running detector configuration of session `id`.
 async fn running_detector(registry: &SessionRegistry, id: &protocol::SessionId) -> String {
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions.get(id).expect("the live session");
     let config = entry.detector_config.borrow().config.clone();
     detector_debug(&config)
@@ -3677,7 +3677,7 @@ impl WorkerReportedClaude {
         )
         .await;
         let (override_config, default_config) = {
-            let sessions = adopted.registry.inner.sessions.lock().await;
+            let sessions = adopted.registry.inner.sessions.write().await;
             let entry = sessions.get(&id).expect("the live session");
             let pinned = entry.pinned.clone().expect("the session's pin is served");
             let shadow = adopted
@@ -3813,7 +3813,7 @@ async fn a_worker_report_projected_across_an_uninstall_runs_the_current_pins_det
     })
     .await;
     let expected = {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions.get(&session.id).expect("the live session");
         entry
             .pinned
@@ -3863,7 +3863,7 @@ async fn a_worker_reported_profile_named_like_its_runtime_keeps_its_override_thr
     // Once the claim expired, the worker no longer reports it, and a restart
     // restores the active agent from the session's durable record alone.
     let worker = {
-        let sessions = session.adopted.registry.inner.sessions.lock().await;
+        let sessions = session.adopted.registry.inner.sessions.write().await;
         let entry = sessions.get(&session.id).expect("the live session");
         let crate::session::RuntimeHandle::Worker(worker) = &entry.runtime else {
             panic!("the session runs on a worker");
@@ -3916,7 +3916,7 @@ async fn a_worker_reported_profile_named_like_its_runtime_keeps_its_override_thr
 
 /// Records a nested Codex agent as procwatch observes it in session `id`.
 async fn observe_nested_codex(registry: &SessionRegistry, id: &protocol::SessionId) {
-    let mut sessions = registry.inner.sessions.lock().await;
+    let mut sessions = registry.inner.sessions.write().await;
     let entry = sessions.get_mut(id).expect("the live session");
     entry.active_agent = Some(super::super::ActiveAgentReport {
         source: "pohunek:procwatch".to_owned(),
@@ -4115,7 +4115,7 @@ async fn a_procwatch_observed_own_agent_is_not_shadowed_by_a_profile_named_like_
             .expect("the profile resolves"),
     );
     let running = {
-        let sessions = adopted.registry.inner.sessions.lock().await;
+        let sessions = adopted.registry.inner.sessions.write().await;
         let entry = sessions.get(&created_id).expect("the live session");
         let config = entry.detector_config.borrow().config.clone();
         detector_debug(&config)

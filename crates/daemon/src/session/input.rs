@@ -293,7 +293,7 @@ impl SessionRegistry {
         let input_gate = self.input_gate(session_id).await?;
         let input_guard = input_gate.lock_owned().await;
         let (runtime, rules) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get(session_id)
                 .ok_or_else(|| session_not_found(&session_id.0))?;
@@ -539,7 +539,7 @@ impl SessionRegistry {
             .lock_input_before_deadline(input_gate, deadline)
             .await?;
         let (worker, rules, runtime) = {
-            let sessions = self.inner.sessions.lock().await;
+            let sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get(session_id)
                 .ok_or_else(|| session_not_found(&session_id.0))?;
@@ -786,7 +786,7 @@ impl SessionRegistry {
         session_id: &SessionId,
     ) -> Result<std::sync::Arc<tokio::sync::Mutex<()>>, ProtocolError> {
         self.ensure_not_external(session_id).await?;
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions
             .get(session_id)
             .map(|entry| std::sync::Arc::clone(&entry.input_gate))
@@ -853,7 +853,7 @@ impl SessionRegistry {
         let turns = self.inner.turns.clone();
         let mut write = self.spawn_background("worker_input", async move {
             let _input_guard = input_guard;
-            let sessions = registry.inner.sessions.lock().await;
+            let sessions = registry.inner.sessions.write().await;
             let entry = sessions
                 .get(&session_id)
                 .ok_or_else(|| session_not_found(&session_id.0))?;
@@ -924,7 +924,7 @@ impl SessionRegistry {
         session_id: &SessionId,
         expected_runtime: Option<&SessionRuntimeIdentity>,
     ) -> Result<InputActivitySnapshot, ProtocolError> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let entry = sessions
             .get(session_id)
             .ok_or_else(|| session_not_found(&session_id.0))?;
@@ -1038,7 +1038,7 @@ impl SessionRegistry {
         submission: &InputSubmission,
         event_revision: Option<ActivityRevision>,
     ) -> Result<Option<SessionInputResult>, ProtocolError> {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         let entry = sessions
             .get(session_id)
             .ok_or_else(|| session_not_found(&session_id.0))?;
@@ -1063,7 +1063,7 @@ impl SessionRegistry {
         session_id: &SessionId,
         submission: &InputSubmission,
     ) -> bool {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions.get(session_id).is_some_and(|entry| {
             matching_input_evidence(entry, &[AgentActivity::Working], submission, None).is_some()
                 || (submission.accepts_prompt() && prompt_acceptance_recorded(entry, submission))
@@ -1081,7 +1081,7 @@ impl SessionRegistry {
             return;
         };
         let imported = {
-            let mut sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return;
             };
@@ -1421,7 +1421,7 @@ async fn write_delayed_input(
         .reserve_write(vec![enter_fragment(Duration::ZERO)])
         .await
         .map_err(DelayedInputFailure::Enter)?;
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     // Only a runtime that refuses input while blocked needs the activity to
     // stay fixed until Enter's send starts; any other runtime sends without
     // holding the session registry.
@@ -1468,7 +1468,7 @@ impl SessionRegistry {
     /// lost. A runtime that is reconnecting, conflicting or incompatible may
     /// still have a live process.
     async fn input_runtime_ended(&self, session_id: &SessionId) -> bool {
-        let sessions = self.inner.sessions.lock().await;
+        let sessions = self.inner.sessions.write().await;
         sessions.get(session_id).is_none_or(|entry| {
             entry.info.state != SessionState::Running
                 || entry.info.runtime.as_ref().is_some_and(|runtime| {
@@ -1689,7 +1689,7 @@ async fn run_delayed_submit(
         let _result = body_started_tx.send(());
         reservation
     } else {
-        let sessions = registry.inner.sessions.lock().await;
+        let sessions = registry.inner.sessions.write().await;
         let entry = sessions
             .get(&session_id)
             .ok_or_else(|| session_not_found(&session_id.0))?;
@@ -1731,7 +1731,7 @@ async fn run_delayed_submit(
         }
     };
 
-    let sessions = registry.inner.sessions.lock().await;
+    let sessions = registry.inner.sessions.write().await;
     let entry = sessions
         .get(&session_id)
         .ok_or_else(|| session_not_found(&session_id.0))?;

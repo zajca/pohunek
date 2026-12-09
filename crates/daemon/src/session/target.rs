@@ -808,7 +808,7 @@ impl SessionRegistry {
                 let live = self
                     .inner
                     .sessions
-                    .lock()
+                    .write()
                     .await
                     .get(&id)
                     .map(|entry| entry.create_request.clone());

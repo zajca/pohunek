@@ -406,7 +406,7 @@ impl Fixture {
         let workers: Vec<_> = previous
             .inner
             .sessions
-            .lock()
+            .write()
             .await
             .values()
             .filter_map(|entry| match &entry.runtime {
