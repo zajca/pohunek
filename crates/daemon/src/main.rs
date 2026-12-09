@@ -200,6 +200,12 @@ fn main() -> ExitCode {
     // Declared before the runtime so it drops after it, on a return and while
     // a panic unwinds out of `block_on`: the log writer flushes last.
     let _flush_logs = FlushLogs;
+    // The probe deadline of `upgrade-preflight` counts from here.
+    let entry = std::time::Instant::now();
+    // The one-shot subcommands run before any runtime exists.
+    if let Some(code) = run_subcommand(entry) {
+        return code;
+    }
     // The runtime is built here, not by `#[tokio::main]`, because dropping it
     // waits for blocking threads without a bound; `drop_runtime` bounds it.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -258,18 +264,19 @@ fn log_arena_bound() {
     }
 }
 
-async fn daemon_main() -> ExitCode {
-    // The probe deadline of `upgrade-preflight` counts from here.
-    let entry = std::time::Instant::now();
+/// Answers the one-shot subcommands (`--version`, `upgrade-preflight`,
+/// `ensure-runtimes`) on the calling thread and returns their exit code, or
+/// `None` when the arguments ask for the daemon itself.
+fn run_subcommand(entry: std::time::Instant) -> Option<ExitCode> {
     if std::env::args_os()
         .skip(1)
         .eq([OsString::from(VERSION_FLAG)])
     {
-        return print_version();
+        return Some(print_version());
     }
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if arguments.first().map(OsString::as_os_str) == Some(OsStr::new(UPGRADE_PREFLIGHT_ARG)) {
-        return match parse_upgrade_preflight_arguments(&arguments[1..]) {
+        return Some(match parse_upgrade_preflight_arguments(&arguments[1..]) {
             Ok((release_plan, probe_budget)) => {
                 print_upgrade_preflight(release_plan, probe_budget, entry)
             }
@@ -277,19 +284,19 @@ async fn daemon_main() -> ExitCode {
                 eprintln!("pohunekd: {UPGRADE_PREFLIGHT_ARG}: {error}");
                 ExitCode::FAILURE
             }
-        };
+        });
     }
     if std::env::args_os()
         .skip(1)
         .eq([OsString::from(ENSURE_RUNTIMES_ARG)])
     {
-        return print_ensure_runtimes(false, Vec::new(), Vec::new());
+        return Some(print_ensure_runtimes(false, Vec::new(), Vec::new()));
     }
     if arguments.first() == Some(&OsString::from(ENSURE_RUNTIMES_ARG))
         && (arguments[1..].contains(&OsString::from(ACCEPT_GAP_FLAG))
             || arguments[1..].contains(&OsString::from(RUNTIME_FLAG)))
     {
-        return match parse_ensure_options(&arguments[1..]) {
+        return Some(match parse_ensure_options(&arguments[1..]) {
             Ok((dry_run, accepted, requested)) => {
                 print_ensure_runtimes(dry_run, accepted, requested)
             }
@@ -297,13 +304,13 @@ async fn daemon_main() -> ExitCode {
                 eprintln!("pohunekd: {ENSURE_RUNTIMES_ARG}: {error}");
                 ExitCode::FAILURE
             }
-        };
+        });
     }
     if std::env::args_os().skip(1).eq([
         OsString::from(ENSURE_RUNTIMES_ARG),
         OsString::from(DRY_RUN_FLAG),
     ]) {
-        return print_ensure_runtimes(true, Vec::new(), Vec::new());
+        return Some(print_ensure_runtimes(true, Vec::new(), Vec::new()));
     }
     if std::env::args_os().skip(1).eq([
         OsString::from(ENSURE_RUNTIMES_ARG),
@@ -314,7 +321,7 @@ async fn daemon_main() -> ExitCode {
         OsString::from(DETECT_FLAG),
         OsString::from(DRY_RUN_FLAG),
     ]) {
-        return print_ensure_runtimes_detect();
+        return Some(print_ensure_runtimes_detect());
     }
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if arguments.first() == Some(&OsString::from(ENSURE_RUNTIMES_ARG))
@@ -324,8 +331,12 @@ async fn daemon_main() -> ExitCode {
             "pohunekd: {DETECT_FLAG} needs {DRY_RUN_FLAG} and plans only; setup applies the plan \
              through the running daemon"
         );
-        return ExitCode::FAILURE;
+        return Some(ExitCode::FAILURE);
     }
+    None
+}
+
+async fn daemon_main() -> ExitCode {
     // The startup future is large (reconciliation, listeners, event logs); box
     // it so it lives on the heap instead of inflating the `main` task frame.
     match Box::pin(run()).await {

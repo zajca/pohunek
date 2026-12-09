@@ -15,6 +15,7 @@ pohunek_test_support::hold_image!();
 mod client;
 mod commands;
 mod completion;
+mod entry;
 mod error;
 mod hermes_integration;
 mod hosts;
@@ -114,6 +115,8 @@ use std::process::ExitCode;
 use clap::{Args, Command, CommandFactory, Parser, Subcommand};
 use protocol::{method, Request, SessionReadFormat, SessionReadSource};
 
+pub use crate::entry::run_cli;
+use crate::entry::run_synchronous;
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::{Target, LOCAL_HOST};
@@ -1757,6 +1760,14 @@ impl Commands {
         }
     }
 
+    /// Whether [`run_synchronous`] runs the command without an async runtime.
+    fn is_synchronous(&self) -> bool {
+        matches!(
+            self,
+            Commands::Completions { .. } | Commands::AgentSkill { .. } | Commands::Daemon { .. }
+        )
+    }
+
     fn uses_all_hosts(&self) -> bool {
         match self {
             Commands::Notifications { action } => action.uses_all_hosts(),
@@ -1961,55 +1972,6 @@ impl PromptAction {
     }
 }
 
-pub async fn run_cli() -> ExitCode {
-    completion::complete_env();
-
-    // Parse manually (not `Cli::parse`) so a clap usage error can be rendered as a
-    // structured `--json` document instead of clap's human text + hard process
-    // exit. We keep the raw argv to recover the `--json` intent: parsing fails
-    // before a typed `Cli` exists, so `wants_json` is unavailable on that path.
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let cli = match Cli::try_parse_from(&args) {
-        Ok(cli) => cli,
-        Err(err) => return error::render_clap_error(&err, error::args_request_json(&args)),
-    };
-    if cli.command.uses_all_hosts() && args_request_host(&args) {
-        let err = usage_conflict("--host cannot be used together with --all-hosts");
-        return error::render_clap_error(&err, error::args_request_json(&args));
-    }
-    if let Some(err) = setup_dry_run_usage_error(&cli) {
-        return error::render_clap_error(&err, error::args_request_json(&args));
-    }
-    // Capture whether the active command requested `--json` before `run` consumes
-    // `cli`, so a failure is rendered in the same mode a success would have been.
-    let json = cli.command.wants_json();
-    // Resolved before any host check, so this machine's own overlay name is
-    // `local` everywhere the command looks. Only a single-shot read spends the
-    // read budget here.
-    let name_budget = if cli.command.uses_read_budget() {
-        crate::target::NameCheckBudget::Read
-    } else {
-        crate::target::NameCheckBudget::Default
-    };
-    if let Err(err) =
-        crate::target::prime_local_aliases(command_line_hosts(&cli), name_budget).await
-    {
-        error::render(&err, json);
-        return ExitCode::FAILURE;
-    }
-    if let Some(err) = session_wait_usage_error(&cli) {
-        return error::render_clap_error(&err, error::args_request_json(&args));
-    }
-    // Box the large dispatch future so this entrypoint future stays small.
-    match Box::pin(run(cli)).await {
-        Ok(code) => code,
-        Err(err) => {
-            error::render(&err, json);
-            error::failure_exit_code(&err)
-        }
-    }
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "flat one-arm-per-subcommand dispatch match; splitting would only scatter it"
@@ -2038,17 +2000,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             commands::bridge::run(&paths).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Completions { shell, dynamic } => {
-            completion::run(shell, dynamic)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Commands::AgentSkill { json } => {
-            // Purely local and host-independent: the skill bytes are embedded at
-            // compile time, so the global `--host` flag is deliberately ignored
-            // and nothing is resolved from disk or the network.
-            commands::agent_skill::run(json)?;
-            Ok(ExitCode::SUCCESS)
-        }
+        command @ (Commands::Completions { .. }
+        | Commands::AgentSkill { .. }
+        | Commands::Daemon { .. }) => run_synchronous(&command),
         Commands::Doctor { json } => {
             // Doctor is purely a local environment check; it ignores `--host`.
             let paths = Paths::resolve()?;
@@ -2059,21 +2013,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ExitCode::FAILURE
             })
         }
-        Commands::Daemon { action } => match action {
-            // Starting the daemon is inherently local (this machine's process).
-            DaemonAction::Start {
-                detach,
-                dev_subprocess,
-            } => {
-                let mode = if dev_subprocess {
-                    commands::daemon::Mode::DevSubprocess
-                } else {
-                    commands::daemon::Mode::Service
-                };
-                commands::daemon::start(detach, mode)?;
-                Ok(ExitCode::SUCCESS)
-            }
-        },
         Commands::Service { action } => {
             // Service management is inherently local; `--host` is ignored.
             commands::service::run(action).await

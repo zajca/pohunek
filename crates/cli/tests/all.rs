@@ -208,3 +208,5 @@ mod setup_host_native;
 mod ssh_transport;
 #[path = "standalone_discovery.rs"]
 mod standalone_discovery;
+#[path = "sync_commands_no_runtime.rs"]
+mod sync_commands_no_runtime;
