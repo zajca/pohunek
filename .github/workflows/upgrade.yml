@@ -109,9 +109,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # The same compile cache as the other debug jobs; this job only
+          # The same compile cache as the other debug jobs in `ci.yml`: the
+          # `linux-bins` bucket, saved there by `build-bins`. This job only
           # restores it.
-          shared-key: bins
+          shared-key: linux-bins
           save-if: false
 
       # The previous tag is resolved here, not inside the script, so the

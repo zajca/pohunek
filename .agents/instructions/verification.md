@@ -402,6 +402,107 @@ annotation but does not set the marker, because the provisioner runs with
 GITHUB_ENV cleared. An exhausted helper retry marks the job with
 `CI_INFRA_FAILURE`.
 
+**Compile cache.** `Swatinem/rust-cache` is the only compile-cache layer, and
+its `shared-key` buckets are capped at eight by the reviewed scheme in
+`ci.yml` (#2756): `linux-tests` (debug test builds on ubuntu-26.04: nextest
+archive, doctests, the systemd acceptance tests, the selection audit, plus the
+aarch64-linux contract tests, which save under the same name on
+ubuntu-24.04-arm where the appended architecture keeps their entry apart),
+`linux-clippy` (check-mode units only: `cargo clippy` and the `cargo hack`
+powerset clippy), `linux-bins` (debug
+default-feature binaries, xtask, the runtime packages and the `ts`-feature
+binding test, on the ubuntu-24.04 glibc floor), `linux-release` (the workspace
+release build), `linux-darwin` (the `aarch64-apple-darwin` cross-lint, alone
+because the target triple is not part of the key), `macos-dev`
+(the macOS lint, test archive and doctests, the dev binaries and the SDK e2e),
+`macos-release` (the signed macOS release build and its packaging) and
+`nightly-udeps` (the nightly `cargo-udeps` build).
+
+Three properties decide membership (#2774), and a guard test pins each:
+
+- **The hashed environment.** `rust-cache` hashes every environment variable
+  whose name starts with `CARGO`, `CC`, `CFLAGS`, `CXX`, `CMAKE` or `RUST` into
+  its key, so every member of a bucket must set the same values. The mold
+  `-C link-arg=-fuse-ld=mold` therefore splits a key by itself: the lint bucket
+  runs without it (check mode links nothing) and the `docs` job installs mold to
+  match the binaries bucket. A pin named with a `CARGO_` prefix leaks into every
+  key of the workflow, which is why the cargo-hack and cargo-udeps pins are
+  `HACK_VERSION` and `UDEPS_VERSION`.
+- **The compile mode and feature set.** Cargo hashes both into every unit, so a
+  build-mode saver never warms a lint lane: `feature-matrix` saves the check
+  units its `cargo hack --feature-powerset` runs *and* one
+  `cargo clippy --workspace --all-targets --all-features` produce, because cargo
+  unifies dependency features differently in the two, and the `fmt + clippy`
+  lane restores the second. The binaries saver builds the `--features ts` test
+  units that `ts-drift` compiles. The guard behind this property is two regexes
+  over the job text - a member that runs `cargo clippy` needs a saver that runs
+  `cargo clippy`, a member that builds `--features ts` needs a saver that builds
+  those units - so it checks the compile mode and the `ts` feature, never the
+  unit set. No saver is therefore a superset of its members; the measured gaps
+  are below.
+- **The profile argument names a profile of its tool.** `cargo nextest` reads
+  `.config/nextest.toml`; every other cargo command reads the `[profile.*]`
+  tables of `Cargo.toml`. `--profile macos` on a `cargo test` fails the step on
+  every run, and since rust-cache saves in `post-if: success()`, the bucket that
+  step was meant to write stays empty. `CommandProfileTests` in
+  `scripts/tests/test_ci_tiers.py` pins it.
+
+**Known gaps (#2774).** Cargo unifies dependency features per invocation, so a
+member whose command selects a narrower `-p` set than its saver's commands
+compiles third-party units that no saver builds. One `--unit-graph` model of
+cargo's unit identity (clippy as `check`, nextest as `test --no-run`, `cargo
+xtask` as `build -p xtask`) counts them per restore-only member:
+
+| bucket | member | third-party units in no saver command |
+|---|---|---|
+| `linux-tests` | `systemd-supervision` | ~120 of 385 |
+| `linux-tests` | `doctests` | ~40 of 460 |
+| `linux-tests` | `test-selection-audit` | ~40 of 300 |
+| `linux-bins` | `hermes-package` | ~60 of 375 |
+| `linux-bins` | `pi-package`, `codex-package`, `claude-package` | ~50 of 375 each |
+| `linux-bins` | `upgrade` (`upgrade.yml`) | ~10 of 320 |
+| `macos-dev` | `hermes-compatibility-macos` | ~85 of 380 |
+| `macos-dev` | `sdk-macos` | ~15 of 285 |
+| `macos-dev` | `macos-tier` | 1 of 320 |
+| `macos-release` | `macos-package` | ~300 of 585 |
+
+The figures are magnitudes from one unit-graph model of this head, not exact
+counts: an independent count of the worst case's debug `xtask` closure on the
+same lock gives 284 third-party units with `--target aarch64-apple-darwin` and
+300 for the host target, and the macOS rows are modelled from a Linux host. The
+worst case is nevertheless structural rather than a modelling artefact:
+`macos-package` runs `cargo xtask docs site`, a debug build of the whole `xtask`
+closure, and the saver of its bucket is a release build.
+
+These gaps are an accepted trade-off, not coverage. Closing them would make each
+saver replay its members' `-p` selections, and for `macos-package` it would put a
+debug closure into the release bucket, which the profile rule below forbids. The
+bucket count stays eight either way, so the price would be main-only compile
+time that no guard can hold. A miss costs compile time, never a wrong artifact.
+Every one of these lanes except `doctests` and `upgrade` saves its own tree on
+`main` today, so the gaps are what this change trades for the smaller bucket
+count. The follow-up is named `bucket-members-feature-unification` and is not
+filed here.
+
+A bucket never mixes a debug lane with a release lane, a stable lane with the
+nightly toolchain, or two architectures or target triples: the oldest writer
+wins, and rust-cache appends the runner OS and architecture to the key, so an
+arm64 job cannot read an x86_64 tree. Each bucket has exactly one designated
+saver per runner OS and architecture, the only job that writes the key, and
+every other member sets `save-if: false`, so two jobs never race on one key.
+Which job saves is a choice of one writer, not a claim that it builds its
+members' units; the gaps are under "Known gaps" above. A new job joins an
+existing bucket instead:
+`test_the_ci_compile_cache_stays_within_its
+_eight_buckets` fails on a ninth key, a renamed bucket, a second saver of one
+identity or a bucket whose membership changed,
+`test_every_member_of_a_bucket_hashes_the_same_environment` fails when a member
+computes a different key, `test_every_bucket_saver_builds_the_mode_and_features
+_of_its_members` fails when a member lints and its saver does not, or a member
+builds `--features ts` and its saver does not, and
+`test_a_cache_is_never_restored_on_an_older_image_than_the_one_that_saved_it`
+holds the image ordering. All four live in `scripts/tests/test_ci_tiers.py`.
+
 **Pinned download cache.** Pinned third-party bytes come from
 `.github/actions/pinned-cache` (#2202) first, with the network as the
 retried fallback: mold, zig and uv through their setup actions, nextest and
@@ -412,7 +513,7 @@ sha256; the runner image for `systemd-oomd`; the lock hash, Node major and
 scripts mode of an npm tree). The save runs only on a miss and only after the
 verified install; the mold, zig and uv entries hold the release archive
 alone, and its sha256 is checked on a hit too. To bump a pin, change its
-`env` value (`NEXTEST_VERSION`, `CARGO_HACK_VERSION`, `CARGO_UDEPS_VERSION`,
+`env` value (`NEXTEST_VERSION`, `HACK_VERSION`, `UDEPS_VERSION`,
 `MOLD_*`, `ZIG_*`) or the action's pin; the next run misses and saves the new
 entry. Keep the total of the `pinned-*` entries under 1 GB: the repository
 cache quota is shared with rust-cache. `scripts/tests/test_pinned_cache.py`

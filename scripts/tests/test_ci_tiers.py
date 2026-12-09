@@ -1887,6 +1887,14 @@ class MacosLanePackageSetTests(unittest.TestCase):
         # nextest runs no doctests; the lane runs them natively for the same set.
         doctests = [line for line in lane.splitlines() if "cargo test --locked --doc -p" in line]
         self.assertEqual(len(doctests), 1, "the lane runs its doctests in one step")
+        # One more build step warms the `macos-dev` bucket (#2774): it must cover
+        # the packages the wider `macos-tier` archive builds and no others.
+        warming = [line for line in lane.splitlines()
+                   if "cargo test --locked --no-run -p" in line]
+        self.assertEqual(len(warming), 1, "one step warms the wider bucket")
+        self.assertEqual(sorted(self.packages(warming[0])),
+                         sorted(set(self.partitions.MACOS_PACKAGES)
+                                - set(self.partitions.LANE_PACKAGES)))
         for command in (clippy[0], archive[0], doctests[0]):
             with self.subTest(command=command):
                 packages = self.packages(command)
@@ -1894,8 +1902,10 @@ class MacosLanePackageSetTests(unittest.TestCase):
                 self.assertEqual(len(set(packages)), len(packages))
         self.assertNotIn("cargo check", lane)
         self.assertEqual(
-            [line for line in lane.splitlines() if "cargo test" in line], doctests,
-            "doctests are the only cargo test of the lane",
+            [line for line in RunnerImageTests.without_comments(lane).splitlines()
+             if "cargo test" in line],
+            [warming[0], doctests[0]],
+            "the doctests and the wider-bucket build are the only cargo test steps",
         )
         self.assertIn("check-macos --scope lane", lane)
         self.assertRegex(lane, r"scripts/test-partitions .* run-macos[ \n]")
@@ -1997,6 +2007,48 @@ MACOS_RUN_SELECTIONS = [
     ("success", {"narrowed": "false"}),
     ("failure", {}),
 ]
+
+
+def defined_profiles(path, sections):
+    """The names of `[<section>.<name>]` tables in a TOML file."""
+    text = Path(path).read_text()
+    return set(re.findall(r"(?m)^\[%s\.([a-z0-9-]+)\]$" % sections, text))
+
+
+class CommandProfileTests(unittest.TestCase):
+    """A `--profile` argument must name a profile of the tool that reads it.
+
+    `cargo nextest` reads the profiles of `.config/nextest.toml`; every other
+    cargo command reads the cargo profiles of `Cargo.toml`. A nextest profile
+    passed to `cargo test` fails the step on macOS on every run, and because
+    rust-cache saves under `post-if: success()`, the bucket that job was meant
+    to write stays empty forever (#2774).
+    """
+
+    def commands(self):
+        """Every `run:` line of the workflows, without comments."""
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            for number, line in enumerate(workflow.read_text().splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#") or "--profile" not in stripped:
+                    continue
+                yield "%s:%d" % (workflow.name, number), stripped
+
+    def test_every_profile_argument_names_a_profile_of_its_tool(self):
+        nextest = defined_profiles(ROOT / ".config" / "nextest.toml", "profile")
+        cargo = defined_profiles(ROOT / "Cargo.toml", "profile")
+        self.assertIn("macos", nextest)
+        self.assertNotIn("macos", cargo)
+        for where, line in self.commands():
+            if "cargo nextest" in line:
+                known = nextest
+            elif re.search(r"\bcargo\b", line):
+                known = cargo
+            else:
+                continue
+            for name in re.findall(r"--profile\s+([A-Za-z0-9_-]+)", line):
+                with self.subTest(where=where):
+                    self.assertIn(name, known, line)
 
 
 class SameOsDuplicateTests(unittest.TestCase):
@@ -5798,8 +5850,13 @@ class RunnerImageTests(unittest.TestCase):
 
     @classmethod
     def cache_direction_violations(cls, entries):
-        """Keys saved from two images, and keys restored on an older image than
-        the one that saves them."""
+        """Keys with two savers of one runner identity, and keys restored on an
+        older image than the saver of that identity.
+
+        rust-cache puts the runner OS and CPU into the key, so two savers of one
+        bucket only collide when their identity matches; the image ordering
+        applies inside an identity (#2774).
+        """
         savers = collections.defaultdict(set)
         images = collections.defaultdict(set)
         unresolvable = set()
@@ -5812,10 +5869,18 @@ class RunnerImageTests(unittest.TestCase):
             images[key].add(image)
             if saves:
                 savers[key].add(image)
-        return sorted(unresolvable | {
-            key for key, saving in savers.items()
-            if len(saving) != 1 or min(images[key]) < max(saving)
-        })
+        violations = set(unresolvable)
+        for key, saving in savers.items():
+            identities = [cls.runner_identity(image) for image in saving]
+            if len(identities) != len(set(identities)):
+                violations.add(key)
+            for image in images[key]:
+                identity = cls.runner_identity(image)
+                peers = [saver for saver in saving
+                         if cls.runner_identity(saver) == identity]
+                if peers and image < min(peers):
+                    violations.add(key)
+        return sorted(violations)
 
     @classmethod
     def cached_jobs_on_an_expression_runner(cls, job_texts):
@@ -5873,8 +5938,177 @@ class RunnerImageTests(unittest.TestCase):
         entries += [("ubuntu-24.04", (workflows / name).read_text())
                     for name in self.FLOOR_WORKFLOWS]
         uses = self.cache_uses(entries)
-        self.assertTrue({"bins", "systemd", "test-debug"} <= {key for key, _, _ in uses}, uses)
+        self.assertTrue({"linux-bins", "linux-tests"} <= {key for key, _, _ in uses}, uses)
         self.assertEqual(self.cache_direction_violations(entries), [])
+
+    # The eight buckets of issue #2756: for each, the job that saves it per
+    # runner identity, and how many jobs of this workflow restore it.
+    #
+    # rust-cache composes its key as `v0-rust-<shared-key>-<os>-<arch>-...`, so
+    # two jobs of one bucket on different operating systems or architectures
+    # write different entries and may both save; two jobs of the same identity
+    # would race, which is why an identity maps to one saver (#2774).
+    CACHE_BUCKETS = {
+        "linux-tests": ({("linux", "x64"): "build-tests",
+                         ("linux", "arm64"): "worker-contracts-arm"}, 3),
+        "linux-clippy": ({("linux", "x64"): "feature-matrix"}, 1),
+        "linux-darwin": ({("linux", "x64"): "darwin-check"}, 0),
+        "linux-bins": ({("linux", "x64"): "build-bins"}, 9),
+        "linux-release": ({("linux", "x64"): "release-build"}, 0),
+        "macos-dev": ({("darwin", "arm64"): "platform-contracts"}, 3),
+        "macos-release": ({("darwin", "arm64"): "macos-release-build"}, 1),
+        "nightly-udeps": ({("linux", "x64"): "udeps"}, 0),
+    }
+
+    @classmethod
+    def runner_identity(cls, runs_on):
+        """The part rust-cache puts into the key: the runner OS and CPU."""
+        if runs_on.startswith("macos"):
+            return ("darwin", "arm64")
+        if runs_on.endswith("-arm") or "-arm-" in runs_on:
+            return ("linux", "arm64")
+        return ("linux", "x64")
+
+    def cache_members(self, jobs):
+        """`bucket -> [(job, identity, saves)]` for the cache jobs of a workflow."""
+        members = collections.defaultdict(list)
+        for name, job in jobs.items():
+            if "Swatinem/rust-cache" not in job:
+                continue
+            runner = re.search(r"(?m)^    runs-on: (\S+)", job)
+            if runner is None:
+                continue
+            identity = self.runner_identity(runner.group(1))
+            for key, _image, saves in self.cache_uses([(runner.group(1), job)]):
+                members[key].append((name, identity, saves))
+        return members
+
+    def test_the_ci_compile_cache_stays_within_its_eight_buckets(self):
+        """Issue #2756: at most eight buckets, one saver per runner identity in
+        each, so two jobs on the same OS and CPU never race on one key."""
+        buckets = self.cache_members(workflow_jobs())
+        self.assertEqual(sorted(buckets), sorted(self.CACHE_BUCKETS))
+        self.assertLessEqual(len(buckets), 8, sorted(buckets))
+        for key, members in buckets.items():
+            expected, size = self.CACHE_BUCKETS[key]
+            with self.subTest(bucket=key):
+                savers = {identity: name for name, identity, saves in members if saves}
+                self.assertEqual(savers, expected, members)
+                self.assertEqual(len([m for m in members if not m[2]]), size, members)
+
+    # rust-cache hashes every environment variable whose name starts with one of
+    # these prefixes into the cache key, so two jobs of one bucket that differ in
+    # any of them restore different keys (#2774).
+    HASHED_ENV_PREFIXES = ("CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST")
+
+    @classmethod
+    def hashed_environment(cls, text, job):
+        """The `NAME=value` pairs rust-cache hashes for one job of a workflow.
+
+        rust-cache reads its own step environment, so only the workflow-level
+        `env:` and the job-level `env:` count: a step-level override is set
+        later and never reaches the cache step's key.
+        """
+        workflow = re.search(r"(?ms)^env:\n(.*?)^(?:on|jobs):", text)
+        variables = {}
+        # 2 spaces: workflow `env:`, 6 spaces: the job's `env:` keys. A step's
+        # `env:` keys sit at 10 spaces and do not count.
+        for block, indent in ((workflow.group(1) if workflow else ""), 2), (job, 6):
+            for line in block.splitlines():
+                match = re.match(r"^ {%d}([A-Za-z_][A-Za-z0-9_]*): (.+?)\s*$" % indent, line)
+                if match and match.group(1).startswith(cls.HASHED_ENV_PREFIXES):
+                    variables[match.group(1)] = match.group(2)
+        return tuple(sorted(variables.items()))
+
+    def test_every_member_of_a_bucket_hashes_the_same_environment(self):
+        """Issue #2774: rust-cache hashes CARGO*/RUST* variables into the key, so
+        a member that differs in one of them (the mold RUSTFLAGS, a tool pin)
+        computes a key no saver ever wrote and stays cold on every run."""
+        workflows = ROOT / ".github" / "workflows"
+        # (bucket, identity) -> {job: hashed environment}: only jobs of the same
+        # bucket and the same runner OS and CPU can ever compute the same key.
+        environments = collections.defaultdict(dict)
+        for bucket, members in self.cache_members(workflow_jobs()).items():
+            for name, identity, _saves in members:
+                job = workflow_jobs()[name]
+                environments[(bucket, identity)][name] = (
+                    self.hashed_environment(CI, job))
+        # A called workflow restores a bucket that ci.yml saves, so its job is a
+        # member of that bucket like any ci.yml job: the `upgrade` job of
+        # upgrade.yml shares `linux-bins` with `build-bins` (#2774).
+        for caller in self.FLOOR_WORKFLOWS:
+            text = (workflows / caller).read_text()
+            for name, job in workflow_jobs(text).items():
+                found = re.search(r"shared-key: (\S+)", job)
+                if found is None or "Swatinem/rust-cache" not in job:
+                    continue
+                if found.group(1) not in self.CACHE_BUCKETS:
+                    # A bucket of the release workflows (`ci-`, `release-*`)
+                    # belongs to slice 3 of #2756, which rewrites those jobs.
+                    continue
+                runner = re.search(r"(?m)^    runs-on: (\S+)", job)
+                identity = self.runner_identity(runner.group(1))
+                environments[(found.group(1), identity)]["%s:%s" % (caller, name)] = (
+                    self.hashed_environment(text, job))
+        for key, members in environments.items():
+            with self.subTest(bucket="%s on %s/%s" % (key[0], key[1][0], key[1][1])):
+                self.assertEqual(len(set(members.values())), 1, {
+                    name: dict(value) for name, value in members.items()
+                })
+                self.assertIn(key[0], self.CACHE_BUCKETS, key)
+
+    # The compile mode and the feature flags a job adds to its cargo command.
+    # `cargo xtask ts check` is the member side of the `ts` feature: its export
+    # step runs `cargo test -p pohunek-protocol --features ts`.
+    CHECK_MODE = re.compile(r"cargo (?:hack [^\n]*?)?clippy\b")
+    TS_FEATURE_MEMBER = re.compile(r"--features ts\b|cargo xtask ts\b")
+    TS_FEATURE_SAVER = re.compile(r"--features ts\b")
+
+    @staticmethod
+    def without_comments(text):
+        """A job's lines without comment lines: a comment that names a flag
+        must not satisfy a rule about a command that runs it."""
+        return "\n".join(line for line in text.splitlines()
+                         if not line.strip().startswith("#"))
+
+    def test_every_bucket_saver_builds_the_mode_and_features_of_its_members(self):
+        """Issue #2774: cargo hashes the compile mode and the feature set into
+        every unit, so a build-mode saver never warms a lint lane and a saver
+        without `--features ts` never warms `ts-drift`.
+
+        The check is two regexes over the job text: a member that runs `cargo
+        clippy` needs a saver that runs `cargo clippy`, and a member that builds
+        `--features ts` needs a saver that builds those units. It cannot model
+        cargo's per-invocation feature unification, so it does not make a saver
+        a superset of its members; the measured gaps are listed under "Known
+        gaps" in .agents/instructions/verification.md."""
+        jobs = {name: self.without_comments(job)
+                for name, job in workflow_jobs().items()}
+        for bucket, (savers, _size) in self.CACHE_BUCKETS.items():
+            members = {name: identity for name, identity, _saves in
+                       self.cache_members(workflow_jobs()).get(bucket, [])}
+            saving = {name: identity for name, identity, saves in
+                      self.cache_members(workflow_jobs()).get(bucket, []) if saves}
+            with self.subTest(bucket=bucket):
+                self.assertEqual({name: identity for name, identity in saving.items()},
+                                 {saver: identity for identity, saver in savers.items()})
+                for member, identity in members.items():
+                    if member in saving:
+                        continue
+                    # The saver of the member's own runner identity must build
+                    # what the member compiles: another architecture's entries
+                    # never warm it.
+                    saver = savers[identity]
+                    saver_text = jobs[saver]
+                    if self.CHECK_MODE.search(jobs[member]):
+                        self.assertTrue(
+                            self.CHECK_MODE.search(saver_text),
+                            "%s lints but its saver %s does not" % (member, saver))
+                    if self.TS_FEATURE_MEMBER.search(jobs[member]):
+                        self.assertTrue(
+                            self.TS_FEATURE_SAVER.search(saver_text),
+                            "%s builds --features ts but its saver %s does not"
+                            % (member, saver))
 
     def test_the_cache_direction_check_sees_a_saver_without_save_if(self):
         def step(key, save_if=""):
@@ -6109,7 +6343,7 @@ class PinnedInstallToolTests(unittest.TestCase):
     and the already-pinned cargo-shear stay as they are.
     """
 
-    PINNED_BY_ENV = {"cargo-hack": "CARGO_HACK_VERSION", "cargo-udeps": "CARGO_UDEPS_VERSION"}
+    PINNED_BY_ENV = {"cargo-hack": "HACK_VERSION", "cargo-udeps": "UDEPS_VERSION"}
     WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
     ACTIONS = sorted((ROOT / ".github" / "actions").glob("*/action.yml"))
 

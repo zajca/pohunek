@@ -141,22 +141,62 @@ env:
   # the SDK e2e job must exercise shipped binaries. The Hermes jobs build their
   # binaries with default features in-job for the same reason.
   # Compile cache (issue #164): Swatinem/rust-cache is the only compile-cache
-  # layer. Each Rust job restores the entry of its job type (`shared-key`:
-  # clippy, test-debug, bins, systemd, release, xtask, docs, hack, nightly-udeps,
-  # platform-contracts, darwin-check). The key does not name the runner image, so
-  # a cache is never restored on an older image than the one that saved it: a
-  # cache built on ubuntu-26.04 must not feed an ubuntu-24.04 job. The full key
-  # also hashes the toolchain, the
-  # RUST*/CARGO* environment (RUSTFLAGS included), and the Cargo manifests.
-  # rust-cache saves only on a key miss and the first finisher wins, so each
-  # key has exactly one designated saver, the job that builds the superset
-  # of the key's artifacts; every other job in the group sets `save-if:
-  # false`. The saver saves only for refs/heads/main (push, schedule, and
-  # dispatch on main): PR runs restore main's entries and never evict them.
-  # The mold -C link-arg=-fuse-ld=mold RUSTFLAGS live in each Linux Rust
-  # job's `env`, not here, because the macOS and docs jobs do not install
-  # mold. .github/actions/setup-mold puts mold on PATH without touching
-  # /usr/bin/ld: only those RUSTFLAGS select mold.
+  # layer. Every Rust job restores one of eight buckets (`shared-key`, issue
+  # #2756): linux-tests, linux-clippy, linux-bins, linux-release, linux-darwin,
+  # macos-dev, macos-release, nightly-udeps. A bucket never mixes build
+  # profiles, toolchains or runner images in a way that lets one lane evict or
+  # feed another's artifacts, so a debug test job and a release job never share
+  # a tree:
+  #   linux-tests    debug test builds on ubuntu-26.04: the nextest archive,
+  #                  doctests, the systemd acceptance tests and the selection
+  #                  audit; the aarch64-linux contract tests save under the same
+  #                  name on ubuntu-24.04-arm, where the architecture appended to
+  #                  the key keeps their entry apart
+  #   linux-clippy   check-mode units only (`cargo clippy`, `cargo hack ...
+  #                  clippy`): cargo hashes the compile mode into every unit, so
+  #                  a build-mode saver never warms a lint lane
+  #   linux-bins     debug default-feature binaries, xtask, the runtime
+  #                  packages and the `ts`-feature binding test, on ubuntu-24.04
+  #                  (the glibc floor)
+  #   linux-release  the workspace release build on ubuntu-24.04
+  #   linux-darwin   the aarch64-apple-darwin clippy cross-build on 24.04: its
+  #                  own bucket, because rust-cache hashes the OS and the CPU but
+  #                  not the target triple, so these units would collide with the
+  #                  host ones of linux-clippy
+  #   macos-dev      the macOS test archive, lint and doctests (macos-15)
+  #   macos-release  the signed macOS release build and its packaging
+  #   nightly-udeps  the nightly cargo-udeps build
+  # Two properties decide membership, and a guard test pins both (#2774):
+  #   * every member of a bucket hashes the same RUST*/CARGO* environment at
+  #     its cache step, because rust-cache hashes those variables into the key:
+  #     the mold `-C link-arg=-fuse-ld=mold` in RUSTFLAGS splits a key by
+  #     itself, so the lint bucket runs without it (check mode links nothing)
+  #     and `docs` installs mold to match the binaries bucket;
+  #   * the saver runs the compile mode of its members: `feature-matrix` runs
+  #     the powerset of `cargo clippy`, the macOS lane runs the lint as well as
+  #     the archive, and the binaries saver builds the `ts`-feature test units
+  #     that `ts-drift` compiles. The guard behind this is two regexes over the
+  #     job text, so it checks the mode and the `ts` feature, never the unit
+  #     set: a saver is not implied to hold every unit a member compiles.
+  # The key names neither the image nor the architecture: a cache is never
+  # restored on an older image than the one that saved it (a bucket saved on
+  # ubuntu-24.04 may feed ubuntu-26.04, never the reverse), and rust-cache
+  # appends the runner OS and architecture to the key, so the arm64 lane cannot
+  # read the x86_64 tree. The full key also hashes the toolchain and the Cargo
+  # manifests. rust-cache saves only on a key miss and the first finisher wins,
+  # so each bucket has one designated saver per runner OS and architecture: the
+  # only job that writes that key, while every other job in the bucket sets
+  # `save-if: false`, so two jobs never race on one entry. Which job saves is a
+  # choice of one writer, not a claim that it builds what its members build: no
+  # saver is a superset of its members, because cargo unifies dependency
+  # features per invocation, and `macos-package` even builds a debug closure its
+  # release saver never holds. The gaps are measured, accepted and listed under
+  # "Known gaps" in .agents/instructions/verification.md. The saver saves only
+  # for refs/heads/main (push, schedule, and dispatch on main): PR runs restore
+  # main's entries and never evict them.
+  # The mold -C link-arg=-fuse-ld=mold RUSTFLAGS live in each Rust job's
+  # `env`, not here. .github/actions/setup-mold puts mold on PATH without
+  # touching /usr/bin/ld: only those RUSTFLAGS select mold.
   # Pinned download cache (#2202): `.github/actions/pinned-cache` is the one
   # mechanism that caches pinned third-party bytes, one `actions/cache` entry
   # per item whose key holds the pins that select its bytes. Its restore
@@ -173,10 +213,14 @@ env:
   # crates.io releases on 2026-11-13. NEXTEST_VERSION stays at or above the
   # `nextest-version` minimum in .config/nextest.toml. Bump each version
   # alone; the guard test rejects an unpinned `tool:` under
-  # taiki-e/install-action.
+  # taiki-e/install-action. The names carry no `CARGO_` prefix on purpose:
+  # rust-cache hashes every `CARGO*`/`RUST*` variable into its cache key, so a
+  # pin named `CARGO_HACK_VERSION` would split the key of every job in this
+  # workflow away from a workflow that shares a bucket but does not set it
+  # (#2774).
   NEXTEST_VERSION: "0.9.151"
-  CARGO_HACK_VERSION: "0.6.46"
-  CARGO_UDEPS_VERSION: "0.1.61"
+  HACK_VERSION: "0.6.46"
+  UDEPS_VERSION: "0.1.61"
   # Pinned mold release for .github/actions/setup-mold. MOLD_SHA256 is the
   # sha256 GitHub publishes for the release asset
   # mold-2.42.1-x86_64-linux.tar.gz (`gh api repos/rui314/mold/releases/tags/v2.42.1`,
@@ -362,7 +406,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: worker-contracts-arm
+          shared-key: linux-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Restore the pinned cargo-nextest
@@ -472,7 +516,16 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: platform-contracts
+          # Designated `macos-dev` saver: the only job that writes this key
+          # (#2774). It runs the lint, the nextest archive, the doctests and the
+          # wider dev build below, so its members restore one tree. That tree is
+          # not a superset of theirs: cargo unifies dependency features per
+          # invocation, so `macos-tier`, `hermes-compatibility-macos` and
+          # `sdk-macos` each compile third-party units no saver command builds
+          # (see the next build step and "Known gaps" in
+          # .agents/instructions/verification.md). The lane runs on main, nightly
+          # and the labelled pull requests, so `save-if` still gates the write.
+          shared-key: macos-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Restore the pinned cargo-nextest
@@ -504,6 +557,22 @@ jobs:
       - name: Build macOS lane archive
         if: ${{ !cancelled() }}
         run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-paths -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
+
+      # Designated `macos-dev` saver (#2774): the members of that bucket archive
+      # and run a wider package set, so this step widens the dev tree they
+      # restore.
+      # `cargo test --no-run` and `cargo nextest archive` produce the same build
+      # units in the same cargo profile (`macos` is a nextest profile of
+      # .config/nextest.toml, not a cargo one, and the archive builds in cargo's
+      # default test profile). The tree this job writes accordingly holds the
+      # archive and this build, but not what a member compiles under its own
+      # `-p` selection: cargo unifies dependency features per invocation, so
+      # `macos-tier`, `sdk-macos` and `hermes-compatibility-macos` each compile
+      # some third-party units no saver builds. Measured and accepted, see
+      # "Known gaps" in .agents/instructions/verification.md.
+      - name: Build the macOS dev units of the wider bucket
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-run -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask
 
       # Fails when a lane test is absent from the archive or selected twice.
       - name: Check macOS lane partition
@@ -660,8 +729,13 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: macos-tier
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The macOS test archive restores the `macos-dev` bucket that
+          # `platform-contracts` writes, the only writer of that key (#2774).
+          # It is not a superset of this archive: one of this lane's 320
+          # third-party units is in no saver command (the "Known gaps" list in
+          # .agents/instructions/verification.md).
+          shared-key: macos-dev
+          save-if: false
 
       - name: Restore the pinned cargo-nextest
         uses: ./.github/actions/pinned-cache
@@ -751,7 +825,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: macos-release-build-macos-15
+          shared-key: macos-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # build-release maps the checkout, cargo home and sysroot paths to fixed
@@ -832,9 +906,17 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: macos-package-macos-15
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restore only: the saver `macos-release-build` builds the release
+          # daemon, and that is the tree this lane reads for its packaging
+          # steps.
+          shared-key: macos-release
+          save-if: false
 
+      # The debug build of the whole `xtask` closure below is in no bucket: the
+      # saver of this bucket is a release build, and covering a debug closure
+      # would put two profiles in one tree. `macos-package` is therefore the
+      # widest gap of the scheme, and it is cold on every run; measured and
+      # accepted, see "Known gaps" in .agents/instructions/verification.md.
       - name: Build offline documentation
         run: cargo xtask docs site
 
@@ -949,19 +1031,15 @@ jobs:
       contents: read
       actions: write
     env:
-      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+      # No mold link argument: clippy produces check-mode units and links
+      # nothing, and every member of `linux-clippy` hashes this value into its
+      # cache key, so the bucket runs without mold (#2774).
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
         id: infra-1
         with:
           persist-credentials: false
-
-      - name: Install mold linker
-        uses: ./.github/actions/setup-mold
-        timeout-minutes: 10
-        with:
-          version: ${{ env.MOLD_VERSION }}
-          sha256: ${{ env.MOLD_SHA256 }}
 
       # The pinned static library of the host target (cached on a hit; issue
       # #2538): the `--all-features` clippy below compiles
@@ -981,8 +1059,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: clippy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Check-mode bucket: `cargo clippy` never builds what a build-mode
+          # saver produces, so the lint lanes restore the powerset saver below.
+          shared-key: linux-clippy
+          save-if: false
 
       - name: Restore the pinned cargo-nextest
         id: infra-2
@@ -1007,9 +1087,10 @@ jobs:
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
   # The file-size ratchet (issue #2555) lives in the `docs` job below: it is
-  # the other `cargo xtask` check on a job that is already warmed by the `docs`
-  # compile cache and builds without the mold RUSTFLAGS, so it needs no VM and
-  # no cache key of its own (#2755).
+  # the other `cargo xtask` check, and that job restores the `linux-bins`
+  # bucket that `build-bins` writes - the same image, the same hashed mold
+  # RUSTFLAGS, and `build-bins` builds the `xtask` closure for its Hermes
+  # catalog - so the ratchet needs no VM and no cache key of its own (#2755).
 
   # Lints the macOS-only code on a Linux runner in about two minutes cold
   # (issue #365), so a `cfg(target_os = "macos")` compile or lint error fails a
@@ -1072,7 +1153,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: darwin-check
+          # Its own bucket: rust-cache hashes the OS and the architecture but
+          # not the target triple, so the Apple-target check units would
+          # collide with the host ones of `linux-clippy` (#2774).
+          shared-key: linux-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy for aarch64-apple-darwin
@@ -1138,7 +1222,7 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: xtask
+          shared-key: linux-bins
           save-if: false
 
       # The event and the base commit reach the script only through the
@@ -1305,8 +1389,10 @@ jobs:
           if-no-files-found: error
 
   # Compiles every workspace test binary exactly once for the fast shards
-  # and the heavy parts (issue #170). Designated `test-debug`
-  # saver; the same `--workspace --all-features` build also warms doctests.
+  # and the heavy parts (issue #170). Designated `linux-tests` saver; the same
+  # `--workspace --all-features` archive warms most of `doctests`, whose own
+  # command still leaves about 40 of its 460 third-party units unsaved (the
+  # "Known gaps" list in .agents/instructions/verification.md).
   build-tests:
     name: build tests (nextest archive)
     # A pull request whose every change is on the docs-only path skips the
@@ -1349,7 +1435,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: test-debug
+          shared-key: linux-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Restore the pinned cargo-nextest
@@ -2291,11 +2377,11 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # The key is per runner image: this job runs on ubuntu-26.04, and
-          # the `bins` entry belongs to the ubuntu-24.04 jobs that build the
-          # shipped binaries.
-          shared-key: systemd
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # `linux-tests` is saved by the archive producer on this image; this
+          # job restores it and the ubuntu-24.04 `linux-bins` tree stays out of
+          # an ubuntu-26.04 job's reach.
+          shared-key: linux-tests
+          save-if: false
 
       - name: Require a running systemd user manager
         run: |
@@ -2481,7 +2567,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: xtask
+          shared-key: linux-tests
           save-if: false
 
       - name: Fetch locked dependency sources
@@ -2797,12 +2883,15 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
 
-      # Doctests link the debug library builds that the `test-debug` saver
-      # (`build-tests`) persists; this job only restores them.
+      # Doctests link the debug library builds that the `linux-tests` saver
+      # (`build-tests`) writes; this job only restores them. The doctest
+      # command still leaves about 40 of its 460 third-party units in no saver
+      # command (the "Known gaps" list in
+      # .agents/instructions/verification.md).
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: test-debug
+          shared-key: linux-tests
           save-if: false
 
       # `cargo test --doc` builds no binaries; the `TestEnv` doc example arms
@@ -2859,7 +2948,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: release
+          shared-key: linux-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Release build
@@ -2982,10 +3071,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Designated `xtask` saver: the xtask binary plus the ts-rs export
-          # test builds, a superset of what package-selection restores.
-          shared-key: xtask
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # `linux-bins` restore-only member: the saver (`build-bins`) builds
+          # the workspace binaries and runs xtask, which is what this job needs.
+          shared-key: linux-bins
+          save-if: false
 
       - name: TS binding drift
         run: cargo xtask ts check
@@ -3073,8 +3162,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: hermes-package
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-bins
+          save-if: false
 
       - name: Restore the pinned cargo-nextest
         uses: ./.github/actions/pinned-cache
@@ -3386,7 +3475,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: xtask
+          shared-key: linux-bins
           save-if: false
 
       # The base commit comes through the environment, never interpolated into
@@ -3528,7 +3617,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: xtask
+          shared-key: linux-bins
           save-if: false
 
       # The version script is checkout code, so this step runs without the token.
@@ -3715,8 +3804,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: pi-package
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-bins
+          save-if: false
 
       - name: Restore the pinned cargo-nextest
         uses: ./.github/actions/pinned-cache
@@ -3871,8 +3960,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: codex-package
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-bins
+          save-if: false
 
       - name: Restore the pinned cargo-nextest
         uses: ./.github/actions/pinned-cache
@@ -4041,8 +4130,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: claude-package
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-bins
+          save-if: false
 
       - name: Restore the pinned cargo-nextest
         uses: ./.github/actions/pinned-cache
@@ -4204,8 +4293,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: hermes-macos
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: macos-dev
+          save-if: false
 
       - name: Restore the pinned cargo-nextest
         id: infra-3
@@ -4528,15 +4617,24 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Designated `bins` saver; the upgrade workflow restores it. Both
-          # run on ubuntu-24.04, the glibc floor of the shipped binaries.
-          shared-key: bins
+          # Designated `linux-bins` saver; the upgrade workflow, the runtime
+          # packages, the docs ratchet and `ts-drift` restore it. This job and
+          # the upgrade job run on ubuntu-24.04, the glibc floor of the shipped
+          # binaries, and hash the same RUSTFLAGS (#2774).
+          shared-key: linux-bins
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The real daemon spawns `pohunek-sessiond` by path, and the Hermes plugin
       # e2e drives the real `pohunek` CLI, so all three binaries are needed.
       - name: Build daemon, session worker, and CLI
         run: cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli
+
+      # `ts-drift` runs `cargo xtask ts check`, whose export step is `cargo test
+      # -p pohunek-protocol --features ts`: test-mode units with the `ts`
+      # feature. Building them here puts that member's units in the tree instead
+      # of leaving it cold on every run (#2774).
+      - name: Build the TypeScript binding export test
+        run: cargo test --locked -p pohunek-protocol --features ts --no-run
 
       - name: Upload built binaries
         id: infra-2
@@ -4760,8 +4858,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: sdk-macos
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: macos-dev
+          save-if: false
 
       # The real daemon spawns `pohunek-sessiond` by path from the same
       # directory, and the suites drive the real `pohunek` CLI.
@@ -4849,6 +4947,11 @@ jobs:
     permissions:
       contents: read
       actions: write
+    env:
+      # The mold flags, identical to the `linux-bins` saver: rust-cache hashes
+      # RUSTFLAGS into the key, so a docs job without them computed a key no
+      # saver ever wrote and stayed cold on every run (#2774).
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
         id: infra-1
@@ -4856,6 +4959,13 @@ jobs:
           # The file-size ratchet needs the merge base with the event's base.
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Install mold linker
+        uses: ./.github/actions/setup-mold
+        timeout-minutes: 10
+        with:
+          version: ${{ env.MOLD_VERSION }}
+          sha256: ${{ env.MOLD_SHA256 }}
 
       # The pinned static library of the host target (cached on a hit; issue
       # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
@@ -4870,10 +4980,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Its own key: the docs job builds without the mold RUSTFLAGS, and
-          # RUSTFLAGS is part of the rust-cache key, so it cannot share `xtask`.
-          shared-key: docs
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The `linux-bins` bucket, saved by `build-bins`: same image, same
+          # default features, same hashed RUSTFLAGS (#2774).
+          shared-key: linux-bins
+          save-if: false
 
       # The spike is a standalone workspace outside the root one, so a version or
       # dependency bump of the root never reaches its lock: that lock pins the
@@ -4889,8 +4999,6 @@ jobs:
 
       - name: docs check
         run: cargo xtask docs check
-        env:
-          RUSTFLAGS: -D warnings
 
       # A pull request compares with its base commit, a push with the commit
       # it was pushed from, and every other event with the default base (the
@@ -4898,7 +5006,6 @@ jobs:
       - name: Check the ratchet against the merge base
         shell: bash
         env:
-          RUSTFLAGS: -D warnings
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSHED_FROM: ${{ github.event.before }}
@@ -4919,8 +5026,6 @@ jobs:
       - name: plugin features-check
         timeout-minutes: 10
         run: cargo xtask plugin features-check
-        env:
-          RUSTFLAGS: -D warnings
 
       # The official plugin snapshot of #1618. On the nightly tier only: the
       # check warns when the published index admits a newer plugin than
@@ -4931,8 +5036,6 @@ jobs:
       - name: plugin lock-check (nightly)
         if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'nightly') }}
         timeout-minutes: 10
-        env:
-          RUSTFLAGS: -D warnings
         run: |
           # A lost transfer is retried like every other network step of this
           # workflow; exhausted retries mark the job as an infrastructure
@@ -4968,18 +5071,13 @@ jobs:
     needs: [changes, reuse]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.feature_matrix == 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'feature-matrix') }}
     env:
-      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+      # Check mode only: no mold link argument, which `linux-clippy` hashes into
+      # the key (#2774).
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Install mold linker
-        uses: ./.github/actions/setup-mold
-        timeout-minutes: 10
-        with:
-          version: ${{ env.MOLD_VERSION }}
-          sha256: ${{ env.MOLD_SHA256 }}
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -4999,19 +5097,31 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: hack
+          # Designated `linux-clippy` saver: the powerset and the
+          # `--all-features` lint below cover the `--all-features --all-targets`
+          # lint of `fmt + clippy`, and this is the oldest image of the bucket,
+          # so the ubuntu-26.04 member may restore it (#2774).
+          shared-key: linux-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
         with:
-          tool: cargo-hack@${{ env.CARGO_HACK_VERSION }}
+          tool: cargo-hack@${{ env.HACK_VERSION }}
 
       # Validates every feature combination compiles. knowledge gates its
       # protocol bridge behind the `protocol` feature; --all-features only
       # exercises the everything-on case.
       - name: Check feature powerset
         run: cargo hack --feature-powerset --workspace clippy --all-targets
+
+      # The other member of the bucket lints every crate at once with every
+      # feature enabled, and cargo unifies dependency features differently than
+      # the per-package powerset runs above (serde with `alloc` and `rc`, nix,
+      # num-traits, either), so the powerset alone leaves units of that command
+      # out of the tree (#2774).
+      - name: Lint the workspace with every feature
+        run: cargo clippy --workspace --all-targets --all-features
 
   # Pull requests get the stable source-level `shear` job below. cargo-udeps
   # needs the nightly toolchain and a full workspace build, so it runs only on
@@ -5066,7 +5176,7 @@ jobs:
       - name: Install cargo-udeps
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
         with:
-          tool: cargo-udeps@${{ env.CARGO_UDEPS_VERSION }}
+          tool: cargo-udeps@${{ env.UDEPS_VERSION }}
 
       - name: Check for unused dependencies
         run: cargo udeps --workspace --all-targets --all-features
