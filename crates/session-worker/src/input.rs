@@ -125,6 +125,21 @@ pub trait InputWriter: Send {
     /// progress, and the sink's own error otherwise.
     fn write_within(&mut self, buf: &[u8], stall: Option<Duration>) -> std::io::Result<usize>;
 
+    /// Writes a prefix of `buf` without ever waiting for the sink.
+    ///
+    /// Runs on the async executor, so it must return immediately. A sink that
+    /// cannot promise that keeps the default, which reports
+    /// [`std::io::ErrorKind::WouldBlock`] and sends the caller to
+    /// [`Self::write_within`] on a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::ErrorKind::WouldBlock`] when the sink accepts no byte
+    /// right now, and the sink's own error otherwise.
+    fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+    }
+
     /// Flushes buffered bytes to the sink.
     ///
     /// # Errors
@@ -416,19 +431,27 @@ impl WriteCoordinator {
             if let Some(on_locked) = on_locked.take() {
                 on_locked();
             }
-            let bytes = fragment.bytes.clone();
-            let writer = Arc::clone(&self.writer);
             let is_last = index + 1 == fragments.len();
-            let (accepted, mark, result) = tokio::task::spawn_blocking(move || {
-                let mut writer = lock(&writer);
-                // Read with the writer held so no other writer's bytes land
-                // between the reading and this fragment's write.
-                let mark = is_last.then(crate::background::monotonic_nanos);
-                let (accepted, result) = write_counted(&mut **writer, &bytes, stall);
-                (accepted, mark, result.and_then(|()| writer.flush()))
-            })
-            .await
-            .map_err(|_join_error| InputError::WriterTask)?;
+            let (fast_accepted, fast_mark, fast_result) =
+                self.write_without_waiting(&fragment.bytes, is_last);
+            let (accepted, mark, result) = if let Some(result) = fast_result {
+                (fast_accepted, fast_mark, result)
+            } else {
+                let bytes = fragment.bytes.clone();
+                let writer = Arc::clone(&self.writer);
+                let (accepted, mark, result) = tokio::task::spawn_blocking(move || {
+                    let mut writer = lock(&writer);
+                    // Read with the writer held so no other writer's bytes land
+                    // between the reading and this fragment's write.
+                    let mark = is_last.then(crate::background::monotonic_nanos);
+                    let (accepted, result) =
+                        write_counted(&mut **writer, &bytes[fast_accepted..], stall);
+                    (accepted, mark, result.and_then(|()| writer.flush()))
+                })
+                .await
+                .map_err(|_join_error| InputError::WriterTask)?;
+                (fast_accepted + accepted, mark, result)
+            };
             submit_mark_ns = mark.or(submit_mark_ns);
             written += accepted;
             match result {
@@ -452,6 +475,40 @@ impl WriteCoordinator {
             }
         }
         Ok(WriteReceipt { submit_mark_ns })
+    }
+
+    /// Writes as much of `bytes` as the sink takes without waiting.
+    ///
+    /// The caller holds the execution lock, so no other writer interleaves.
+    /// Returns the accepted count, the submit mark, and the final result when
+    /// the fragment is done. `None` means the sink refused a byte or is busy,
+    /// and the rest belongs on a blocking thread.
+    fn write_without_waiting(
+        &self,
+        bytes: &[u8],
+        is_last: bool,
+    ) -> (usize, Option<u64>, Option<std::io::Result<()>>) {
+        let Ok(mut writer) = self.writer.try_lock() else {
+            return (0, None, None);
+        };
+        // Taken with the writer held, before the first byte lands.
+        let mark = is_last.then(crate::background::monotonic_nanos);
+        let mut accepted = 0;
+        while accepted < bytes.len() {
+            match writer.try_write(&bytes[accepted..]) {
+                Ok(0) => {
+                    let error = std::io::Error::from(std::io::ErrorKind::WriteZero);
+                    return (accepted, mark, Some(Err(error)));
+                }
+                Ok(count) => accepted += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return (accepted, None, None);
+                }
+                Err(error) => return (accepted, mark, Some(Err(error))),
+            }
+        }
+        (accepted, mark, Some(writer.flush()))
     }
 
     fn complete(&self, write_id: &str) {
@@ -899,6 +956,85 @@ mod tests {
                 delay_after: Duration::ZERO,
             }],
         }
+    }
+
+    /// Takes `budget` bytes through the non-waiting path, then refuses it, so
+    /// the rest of a fragment must continue on the blocking path in order.
+    struct Quota {
+        log: Arc<Mutex<Vec<u8>>>,
+        budget: usize,
+        blocking_calls: Arc<Mutex<usize>>,
+    }
+
+    impl InputWriter for Quota {
+        fn write_within(&mut self, buf: &[u8], _stall: Option<Duration>) -> std::io::Result<usize> {
+            *self.blocking_calls.lock().expect("call count") += 1;
+            self.log.lock().expect("write log").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.budget == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            let count = buf.len().min(self.budget);
+            self.budget -= count;
+            self.log
+                .lock()
+                .expect("write log")
+                .extend_from_slice(&buf[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_fast_write_continues_on_the_blocking_path_without_loss() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let blocking_calls = Arc::new(Mutex::new(0));
+        let writer = Quota {
+            log: Arc::clone(&log),
+            budget: 2,
+            blocking_calls: Arc::clone(&blocking_calls),
+        };
+        let coordinator = WriteCoordinator::new(writer, 8, None).expect("coordinator");
+
+        coordinator
+            .execute_stream(vec![InputFragment {
+                bytes: b"abcde".to_vec(),
+                delay_after: Duration::ZERO,
+            }])
+            .await
+            .expect("stream write");
+
+        assert_eq!(*log.lock().expect("write log"), b"abcde".to_vec());
+        assert_eq!(*blocking_calls.lock().expect("call count"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fragment_the_fast_path_takes_whole_never_blocks() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let blocking_calls = Arc::new(Mutex::new(0));
+        let writer = Quota {
+            log: Arc::clone(&log),
+            budget: 16,
+            blocking_calls: Arc::clone(&blocking_calls),
+        };
+        let coordinator = WriteCoordinator::new(writer, 8, None).expect("coordinator");
+
+        coordinator
+            .execute_stream(vec![InputFragment {
+                bytes: b"abcde".to_vec(),
+                delay_after: Duration::ZERO,
+            }])
+            .await
+            .expect("stream write");
+
+        assert_eq!(*log.lock().expect("write log"), b"abcde".to_vec());
+        assert_eq!(*blocking_calls.lock().expect("call count"), 0);
     }
 
     #[tokio::test]
