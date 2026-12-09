@@ -2,9 +2,9 @@ import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { posix } from "node:path";
 
 /**
- * Daemon runtime-path contract shared with the Rust `pohunek-paths` crate.
+ * Daemon runtime-path contract shared with the Rust `pohunek_platform::paths` module.
  *
- * The cases in `crates/paths/fixtures/runtime-paths.json` drive both
+ * The cases in `crates/platform/fixtures/runtime-paths.json` drive both
  * implementations, so a change to either side fails the other's tests.
  */
 

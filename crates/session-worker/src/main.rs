@@ -7,7 +7,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use pohunek_paths::{validate_socket_path, BasePaths, Platform, SocketKind};
+use pohunek_platform::paths::{validate_socket_path, BasePaths, Platform, SocketKind};
 use pohunek_service_config::ServiceConfig;
 use pohunek_session_worker::{
     load_service_config, log_unknown_service_keys, Server, ServerArgs, WorkerConfig, WorkerError,
@@ -158,7 +158,7 @@ async fn run() -> Result<(), WorkerError> {
     }
     let hook_trace_path = paths
         .log_dir
-        .join(pohunek_logging::config::HOOK_TRACE_FILE_NAME);
+        .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME);
 
     let server = Server::bind(ServerArgs {
         session_id: cli.session_id.clone(),
@@ -245,18 +245,18 @@ impl Cli {
         let session_id = session_id.ok_or_else(|| {
             WorkerError::Protocol("required argument --session-id is missing".to_owned())
         })?;
-        if pohunek_paths::valid_worker_session_id(&session_id).is_none() {
+        if pohunek_platform::paths::valid_worker_session_id(&session_id).is_none() {
             return Err(WorkerError::InvalidSessionId(session_id));
         }
         let generation = generation.ok_or_else(|| {
             WorkerError::Protocol("required argument --worker-generation is missing".to_owned())
         })?;
-        if pohunek_paths::valid_worker_generation(&generation).is_none() {
+        if pohunek_platform::paths::valid_worker_generation(&generation).is_none() {
             return Err(WorkerError::InvalidGeneration(generation));
         }
         if worker_id
             .as_deref()
-            .is_some_and(|id| pohunek_paths::valid_worker_id(id).is_none())
+            .is_some_and(|id| pohunek_platform::paths::valid_worker_id(id).is_none())
         {
             return Err(WorkerError::InvalidWorkerId(worker_id.unwrap_or_default()));
         }
@@ -281,10 +281,10 @@ fn init_logging(
     log_dir: &Path,
     session_id: &str,
 ) -> Result<tracing_appender::non_blocking::WorkerGuard, WorkerError> {
-    let writer = pohunek_logging::Writer::open(
+    let writer = pohunek_platform::logging::Writer::open(
         log_dir,
-        pohunek_logging::config::worker_files(session_id)?,
-        pohunek_logging::config::worker_policy()?,
+        pohunek_platform::logging::config::worker_files(session_id)?,
+        pohunek_platform::logging::config::worker_policy()?,
     )?;
     let (writer, guard) = tracing_appender::non_blocking(writer);
     tracing_subscriber::registry()

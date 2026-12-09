@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use pohunek_paths::{BasePaths, PathEnv, PathError, Platform, DARWIN_SOCKET_PATH_MAX_BYTES};
+use pohunek_platform::paths::{
+    BasePaths, PathEnv, PathError, Platform, DARWIN_SOCKET_PATH_MAX_BYTES,
+};
 use protocol::{
     ErrorClass, IntegrationInstallState, IntegrationRecovery, IntegrationStatusParams,
     ProtocolError, RuntimeId, RuntimeRef,

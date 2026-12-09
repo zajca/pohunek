@@ -126,7 +126,9 @@ async fn interrupt_after(harness: &Harness, step: Step) {
 /// A live session the new daemon would not adopt, seeded below `paths`.
 fn seed_at_risk_at(paths: &BasePaths, executable: &Path) {
     seed_live_session_at(paths, executable, SESSION, "w-1");
-    let store = paths.data_dir.join(pohunek_paths::METADATA_STORE_NAME);
+    let store = paths
+        .data_dir
+        .join(pohunek_platform::paths::METADATA_STORE_NAME);
     let body = std::fs::read_to_string(&store).expect("read store");
     let mut line: serde_json::Value = serde_json::from_str(body.trim()).expect("line");
     line.as_object_mut().expect("record").remove("runtime");

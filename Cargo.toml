@@ -13,9 +13,7 @@ members = [
     "crates/package",
     "crates/knowledge",
     "crates/hostcheck",
-    "crates/logging",
     "crates/platform",
-    "crates/paths",
     "crates/service-config",
     "crates/test-support",
     "crates/shape-guard",
@@ -23,7 +21,6 @@ members = [
     "crates/netbird",
     "crates/overlay",
     "crates/overlay-tailscale",
-    "crates/prompt",
     "crates/terminal",
     "crates/terminal-ghostty-sys",
     "crates/worker-protocol",
@@ -57,15 +54,12 @@ pohunek-cli = { path = "crates/cli" }
 pohunek-client = { path = "crates/client" }
 pohunek-hostcheck = { path = "crates/hostcheck" }
 pohunek-knowledge = { path = "crates/knowledge" }
-pohunek-logging = { path = "crates/logging" }
 pohunek-netbird = { path = "crates/netbird" }
 netbird = { package = "pohunek-netbird", path = "crates/netbird" }
 overlay = { package = "pohunek-overlay", path = "crates/overlay" }
 overlay-tailscale = { package = "pohunek-overlay-tailscale", path = "crates/overlay-tailscale" }
 pohunek-platform = { path = "crates/platform" }
 pohunek-package = { path = "crates/package" }
-pohunek-paths = { path = "crates/paths" }
-pohunek-prompt = { path = "crates/prompt" }
 pohunek-service-config = { path = "crates/service-config" }
 pohunek-protocol = { path = "crates/protocol" }
 # `default-features = false` so consumers forward the `libghostty` feature

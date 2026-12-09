@@ -715,7 +715,7 @@ fn minted_generations_are_valid_distinct_and_named_by_the_definition() {
     let first = harness.generation("s-1");
     let second = harness.generation("s-1");
     assert_ne!(first.generation(), second.generation());
-    assert!(pohunek_paths::valid_worker_generation(first.generation()).is_some());
+    assert!(pohunek_platform::paths::valid_worker_generation(first.generation()).is_some());
     assert_eq!(
         first.service_id().as_str(),
         format!("s-1.{}", first.generation())
@@ -1975,7 +1975,7 @@ async fn a_worker_socket_that_cannot_be_bound_is_refused_before_its_job_starts()
     let limit = Platform::current()
         .expect("supported test platform")
         .socket_path_max_bytes();
-    let published_tail = format!("/s-1/{}", pohunek_paths::WORKER_SOCKET_NAME);
+    let published_tail = format!("/s-1/{}", pohunek_platform::paths::WORKER_SOCKET_NAME);
     let base = harness.runtime_root.as_os_str().len();
     // The published socket sits exactly at the limit, so only the longer
     // staged bind path is over it.
@@ -1993,7 +1993,7 @@ async fn a_worker_socket_that_cannot_be_bound_is_refused_before_its_job_starts()
         .await
         .expect_err("the worker could never bind its socket");
 
-    let staged = pohunek_paths::longest_staged_socket_path(&runtime_root.join("s-1"));
+    let staged = pohunek_platform::paths::longest_staged_socket_path(&runtime_root.join("s-1"));
     assert!(
         matches!(
             &failure,
@@ -2083,7 +2083,7 @@ async fn an_end_report_never_cancels_a_connect_the_worker_is_answering() {
         &harness
             .runtime_root
             .join("s-1")
-            .join(pohunek_paths::WORKER_SOCKET_NAME),
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME),
         "s-1",
         "worker-previous",
         Some(gate.clone()),
@@ -2166,7 +2166,7 @@ async fn a_busy_controller_lease_is_retried_until_the_worker_is_adopted() {
         &harness
             .runtime_root
             .join("s-1")
-            .join(pohunek_paths::WORKER_SOCKET_NAME),
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME),
         "s-1",
         "worker-previous",
         None,
@@ -2208,7 +2208,7 @@ async fn a_controller_lease_busy_until_the_deadline_ends_with_the_deadline() {
         &harness
             .runtime_root
             .join("s-1")
-            .join(pohunek_paths::WORKER_SOCKET_NAME),
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME),
         "s-1",
         "worker-previous",
         None,
@@ -2271,7 +2271,7 @@ async fn an_ended_job_stops_the_busy_lease_retries_after_the_first_refusal() {
         &harness
             .runtime_root
             .join("s-1")
-            .join(pohunek_paths::WORKER_SOCKET_NAME),
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME),
         "s-1",
         "worker-previous",
         None,

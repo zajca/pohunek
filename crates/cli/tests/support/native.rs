@@ -30,7 +30,7 @@ use pohunek_cli::service::report::StatusReport;
 use pohunek_cli::service::settings::LAUNCHCTL_COMMAND;
 use pohunek_cli::service::{Backend, Context, Engine, Error, UninstallOptions, VERSION};
 use pohunek_client::{Client, ClientOptions};
-use pohunek_paths::{BasePaths, PathEnv, Platform};
+use pohunek_platform::paths::{BasePaths, PathEnv, Platform};
 use pohunek_platform::supervisor::Namespace;
 use protocol::{method, RuntimeState, SessionId, SessionInfo, SessionNewParams};
 

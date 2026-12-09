@@ -405,7 +405,7 @@ impl SessionRegistry {
             .config
             .log_dir
             .as_ref()
-            .map(|dir| dir.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME));
+            .map(|dir| dir.join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME));
         contributor
             .contribute(&LaunchInputContext {
                 session_id: id,

@@ -106,7 +106,7 @@ fn overlay_path(rig: &Rig) -> PathBuf {
         .clone()
         .expect("worker state root")
         .join(&rig.session.id.0)
-        .join(pohunek_paths::launch_input_file_name(OVERLAY))
+        .join(pohunek_platform::paths::launch_input_file_name(OVERLAY))
 }
 
 /// The lines of the launch log from the first one on, unchanged.
@@ -142,7 +142,7 @@ async fn a_create_launch_gets_the_contributed_env_args_and_private_file() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600, "a data file is owner read/write");
-    let tool = path.with_file_name(pohunek_paths::launch_input_file_name(TOOL));
+    let tool = path.with_file_name(pohunek_platform::paths::launch_input_file_name(TOOL));
     let tool_mode = fs::metadata(&tool)
         .expect("tool metadata")
         .permissions()
@@ -197,7 +197,8 @@ async fn a_resume_applies_the_contribution_once_and_never_persists_it() {
             "once per relaunch: {line}"
         );
     }
-    let tool = overlay_path(&rig).with_file_name(pohunek_paths::launch_input_file_name(TOOL));
+    let tool =
+        overlay_path(&rig).with_file_name(pohunek_platform::paths::launch_input_file_name(TOOL));
     assert_eq!(
         fs::read_to_string(&tool).expect("tool"),
         "#!/bin/sh\n# launch 3\n",
@@ -379,7 +380,7 @@ async fn a_file_no_longer_contributed_is_removed_on_the_next_launch() {
     let fixture = install_fixture();
     let rig = Rig::new("launch-input-stale", true).await;
     let overlay = overlay_path(&rig);
-    let tool = overlay.with_file_name(pohunek_paths::launch_input_file_name(TOOL));
+    let tool = overlay.with_file_name(pohunek_platform::paths::launch_input_file_name(TOOL));
     stop_with_reference(&rig).await;
     assert!(overlay.exists() && tool.exists());
     *fixture.resume_input.lock().expect("input") = Some(input(
@@ -396,7 +397,9 @@ async fn a_file_no_longer_contributed_is_removed_on_the_next_launch() {
         "earlier files are unlinked"
     );
     assert!(overlay
-        .with_file_name(pohunek_paths::launch_input_file_name("other.json"))
+        .with_file_name(pohunek_platform::paths::launch_input_file_name(
+            "other.json"
+        ))
         .exists());
     rig.finish().await;
     rig.remove().await;
@@ -464,7 +467,7 @@ async fn removing_the_session_deletes_its_launch_input_without_a_tombstone() {
             entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with(pohunek_paths::WORKER_TOMBSTONE_PREFIX)
+                .starts_with(pohunek_platform::paths::WORKER_TOMBSTONE_PREFIX)
         });
         (!path.exists() && !tombstone).then_some(())
     })

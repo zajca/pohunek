@@ -104,7 +104,7 @@ impl LaunchInputContext<'_> {
     #[must_use]
     pub fn file_path(&self, name: &str) -> PathBuf {
         self.private_dir
-            .join(pohunek_paths::launch_input_file_name(name))
+            .join(pohunek_platform::paths::launch_input_file_name(name))
     }
 }
 
@@ -121,7 +121,7 @@ pub enum FileKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateFile {
     /// Name below the launch-input prefix; see
-    /// [`pohunek_paths::valid_launch_input_name`].
+    /// [`pohunek_platform::paths::valid_launch_input_name`].
     pub name: String,
     /// File content.
     pub bytes: Vec<u8>,
@@ -201,7 +201,7 @@ fn validate(input: &LaunchInput) -> Result<(), ProtocolError> {
         return Err(invalid(format!("more than {MAX_ARGS} arguments")));
     }
     for (index, file) in input.files.iter().enumerate() {
-        if !pohunek_paths::valid_launch_input_name(&file.name) {
+        if !pohunek_platform::paths::valid_launch_input_name(&file.name) {
             return Err(invalid(format!("file name {:?} is not allowed", file.name)));
         }
         if file.bytes.len() > MAX_FILE_BYTES {
@@ -218,7 +218,7 @@ fn validate(input: &LaunchInput) -> Result<(), ProtocolError> {
         }
     }
     if let Some(name) = &input.worker_file {
-        if !pohunek_paths::valid_launch_input_name(name) {
+        if !pohunek_platform::paths::valid_launch_input_name(name) {
             return Err(invalid(format!("file name {name:?} is not allowed")));
         }
         if input.files.iter().any(|file| &file.name == name) {
@@ -268,7 +268,7 @@ fn resolve_placeholders(
         if !known {
             return Err(invalid(format!("placeholder names unknown file {name:?}")));
         }
-        let path = directory.join(pohunek_paths::launch_input_file_name(name));
+        let path = directory.join(pohunek_platform::paths::launch_input_file_name(name));
         let path = path
             .to_str()
             .ok_or_else(|| invalid("a private file path is not UTF-8"))?;
@@ -292,7 +292,7 @@ fn open_session_directory(
     state_root: &Path,
     session_id: &SessionId,
 ) -> Result<(TrustedDir, PathBuf), ProtocolError> {
-    if pohunek_paths::valid_worker_session_id(&session_id.0).is_none() {
+    if pohunek_platform::paths::valid_worker_session_id(&session_id.0).is_none() {
         return Err(invalid(
             "the session id is not a valid state directory name",
         ));
@@ -340,10 +340,10 @@ pub(crate) fn place(
             FileKind::Data => DATA_MODE,
             FileKind::Executable => EXECUTABLE_MODE,
         };
-        let temporary = pohunek_paths::launch_input_temp_name(&file.name);
+        let temporary = pohunek_platform::paths::launch_input_temp_name(&file.name);
         directory
             .replace_file(
-                pohunek_paths::launch_input_file_name(&file.name),
+                pohunek_platform::paths::launch_input_file_name(&file.name),
                 temporary,
                 &file.bytes,
                 mode,
@@ -353,7 +353,7 @@ pub(crate) fn place(
     let worker_file = input
         .worker_file
         .as_deref()
-        .map(|name| path.join(pohunek_paths::launch_input_file_name(name)));
+        .map(|name| path.join(pohunek_platform::paths::launch_input_file_name(name)));
     Ok(PlacedLaunchInput {
         env,
         root_args,
@@ -370,13 +370,15 @@ pub(crate) fn place(
 fn remove_stale(directory: &TrustedDir, files: &[PrivateFile]) -> Result<(), ProtocolError> {
     let current: Vec<String> = files
         .iter()
-        .map(|file| pohunek_paths::launch_input_file_name(&file.name))
+        .map(|file| pohunek_platform::paths::launch_input_file_name(&file.name))
         .collect();
     for entry in directory.entry_names().map_err(unavailable)? {
         let Some(name) = entry.to_str() else {
             continue;
         };
-        if pohunek_paths::is_launch_input_entry(name) && !current.iter().any(|kept| kept == name) {
+        if pohunek_platform::paths::is_launch_input_entry(name)
+            && !current.iter().any(|kept| kept == name)
+        {
             directory.remove_entry(&entry).map_err(unavailable)?;
         }
     }

@@ -1172,7 +1172,7 @@ impl Fixture {
     /// The directory the service backend writes the daemon definition to,
     /// resolved by the CLI's own rule from this fixture's environment.
     fn supervisor_dir(&self) -> PathBuf {
-        let env = pohunek_paths::PathEnv {
+        let env = pohunek_platform::paths::PathEnv {
             xdg_runtime_dir: Some(self.runtime_root.clone().into()),
             xdg_data_home: None,
             xdg_state_home: Some(self.base().join("state").into()),
@@ -1180,8 +1180,8 @@ impl Fixture {
             xdg_config_home: Some(self.config_home.clone().into()),
             home: Some(self.home.clone().into()),
         };
-        let paths = pohunek_paths::BasePaths::resolve_for(
-            pohunek_paths::Platform::current().expect("supported platform"),
+        let paths = pohunek_platform::paths::BasePaths::resolve_for(
+            pohunek_platform::paths::Platform::current().expect("supported platform"),
             nix::unistd::Uid::effective().as_raw(),
             &env,
         )

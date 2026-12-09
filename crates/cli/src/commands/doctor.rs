@@ -80,7 +80,7 @@ pub(crate) async fn run(paths: &Paths, json: bool) -> Result<bool, CliError> {
 ///
 /// Only returns an error if paths cannot be resolved at all, as [`run`] does.
 pub(crate) async fn diagnose(paths: &Paths) -> Result<Report, CliError> {
-    let home_dir = std::env::var_os(pohunek_paths::HOME).map(PathBuf::from);
+    let home_dir = std::env::var_os(pohunek_platform::paths::HOME).map(PathBuf::from);
     let worker = worker_candidate(&paths.config_dir);
     let supervision = supervision_mode(&paths.config_dir);
     let working_dir = std::env::current_dir();

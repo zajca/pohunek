@@ -62,7 +62,7 @@ SHARDS = ("core", "daemon", "cli", "heavy")
 # runs `run-macos-tier`. One archive builds all of them, so a package missing
 # from the archive is a coverage failure.
 LANE_PACKAGES = (
-    "pohunek-platform", "pohunek-paths", "pohunek-worker-protocol",
+    "pohunek-platform", "pohunek-worker-protocol",
     "pohunek-session-worker", "pohunek-service-config", "pohunek-test-support",
     "pohunek-daemon", "pohunek-cli", "pohunek-hostcheck",
 )
@@ -999,7 +999,7 @@ def main():
     parser.add_argument("shard", nargs="?", choices=SHARDS)
     parser.add_argument(
         "--scope", choices=tuple(MACOS_SCOPES),
-        help="check-macos only: `all` (default) checks the 14-package set, `lane` the PR lane's 9 packages",
+        help="check-macos only: `all` (default) checks the 13-package set, `lane` the PR lane's 8 packages",
     )
     parser.add_argument(
         "--archive-file", type=Path,

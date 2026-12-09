@@ -150,7 +150,7 @@ impl HostStateDir {
         let state = TrustedDir::open_or_create_absolute(state_dir, DIRECTORY_MODE)
             .map_err(platform_error)?;
         let host = state
-            .open_or_create_child(pohunek_paths::HOST_STATE_SUBDIR, DIRECTORY_MODE)
+            .open_or_create_child(pohunek_platform::paths::HOST_STATE_SUBDIR, DIRECTORY_MODE)
             .map_err(platform_error)?;
         Self::from_trusted(state_dir, host)
     }
@@ -165,7 +165,7 @@ impl HostStateDir {
     pub fn open_existing(state_dir: &Path) -> Result<Self, HostStateError> {
         let state = TrustedDir::open_absolute(state_dir, DIRECTORY_MODE).map_err(platform_error)?;
         let host = state
-            .open_child(pohunek_paths::HOST_STATE_SUBDIR, DIRECTORY_MODE)
+            .open_child(pohunek_platform::paths::HOST_STATE_SUBDIR, DIRECTORY_MODE)
             .map_err(platform_error)?;
         Self::from_trusted(state_dir, host)
     }
@@ -174,7 +174,7 @@ impl HostStateDir {
         let state_path = state_dir.to_path_buf();
         Ok(Self {
             state_path: state_path.clone(),
-            path: state_path.join(pohunek_paths::HOST_STATE_SUBDIR),
+            path: state_path.join(pohunek_platform::paths::HOST_STATE_SUBDIR),
             dir: host.try_clone_descriptor().map_err(platform_error)?,
             trusted: host,
             #[cfg(test)]
@@ -202,7 +202,7 @@ impl HostStateDir {
         let state =
             TrustedDir::open_absolute(&self.state_path, DIRECTORY_MODE).map_err(platform_error)?;
         let host = state
-            .open_child(pohunek_paths::HOST_STATE_SUBDIR, DIRECTORY_MODE)
+            .open_child(pohunek_platform::paths::HOST_STATE_SUBDIR, DIRECTORY_MODE)
             .map_err(platform_error)?
             .try_clone_descriptor()
             .map_err(platform_error)?;
@@ -415,7 +415,7 @@ impl HostStateDir {
     ///
     /// Returns [`HostStateError::LockContended`] while another holder is alive.
     pub fn acquire_lock(&self) -> Result<HostStateLock, HostStateError> {
-        let name = pohunek_paths::HOST_STATE_LOCK_NAME;
+        let name = pohunek_platform::paths::HOST_STATE_LOCK_NAME;
         let path = self.record_path(name);
         let directory = self.open_lock_directory()?;
         match directory.try_lock() {
@@ -588,7 +588,7 @@ fn validate_lock_marker_binding(
     validate_private_file(marker, path)?;
     let fd = fs::openat(
         directory,
-        pohunek_paths::HOST_STATE_LOCK_NAME,
+        pohunek_platform::paths::HOST_STATE_LOCK_NAME,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     )
@@ -662,7 +662,7 @@ fn effective_uid() -> u32 {
 fn validate_data_record_name(name: &str) -> Result<(), HostStateError> {
     let mut components = Path::new(name).components();
     if matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none() {
-        if name == pohunek_paths::HOST_STATE_LOCK_NAME {
+        if name == pohunek_platform::paths::HOST_STATE_LOCK_NAME {
             Err(HostStateError::ReservedRecordName)
         } else {
             Ok(())
@@ -1143,11 +1143,11 @@ mod tests {
         let lock = host.acquire_lock().expect("hold state lock");
 
         assert!(matches!(
-            host.read_record(pohunek_paths::HOST_STATE_LOCK_NAME),
+            host.read_record(pohunek_platform::paths::HOST_STATE_LOCK_NAME),
             Err(HostStateError::ReservedRecordName)
         ));
         assert!(matches!(
-            host.replace_record(pohunek_paths::HOST_STATE_LOCK_NAME, b"forbidden"),
+            host.replace_record(pohunek_platform::paths::HOST_STATE_LOCK_NAME, b"forbidden"),
             Err(HostStateError::ReservedRecordName)
         ));
         assert!(matches!(
@@ -1163,7 +1163,9 @@ mod tests {
         let state = state_dir(&root);
         let holder = HostStateDir::open_or_create(&state).expect("open lock holder directory");
         let first = holder.acquire_lock().expect("acquire first lock");
-        let marker = holder.path().join(pohunek_paths::HOST_STATE_LOCK_NAME);
+        let marker = holder
+            .path()
+            .join(pohunek_platform::paths::HOST_STATE_LOCK_NAME);
         std::fs::remove_file(&marker).expect("unlink held lock marker");
         std::fs::write(&marker, b"replacement").expect("recreate lock marker");
         std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(FILE_MODE))

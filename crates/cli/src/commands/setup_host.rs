@@ -38,7 +38,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
 
-use pohunek_paths::InstallLayout;
+use pohunek_platform::paths::InstallLayout;
 use pohunek_service_config::runtimes::AcceptedGap;
 use pohunek_service_config::runtimes::{
     CatalogStatus, EnsureReport, Gap, IntegrationAction, PackageAction, PackageStatus,

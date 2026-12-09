@@ -740,7 +740,7 @@ fn ensure_assistant_workdir(data_dir: &Path) -> Result<PathBuf, CliError> {
     // Claude Code persists folder trust per directory but never for `$HOME`, so
     // the assistant runs in its own directory and the owner's answer persists
     // per host instead of re-asking on every launch.
-    let workdir = data_dir.join(pohunek_paths::ASSISTANT_WORKDIR_SUBDIR);
+    let workdir = data_dir.join(pohunek_platform::paths::ASSISTANT_WORKDIR_SUBDIR);
     match std::fs::DirBuilder::new()
         .mode(ASSISTANT_WORKDIR_MODE)
         .create(&workdir)

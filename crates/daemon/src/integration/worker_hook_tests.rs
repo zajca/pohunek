@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use pohunek_platform::logging::config;
 use pohunek_session_worker::{Server, ServerArgs, WorkerConfig};
 use pohunek_worker_protocol::{
     Dimensions, Initialize, InitializeLimits, InputPolicy, LaunchIdentity, SecretEnv, SessionId,
@@ -331,7 +332,7 @@ async fn start_worker_with_schema(
 /// It sits directly in the scenario's directory: the hooks create the file,
 /// never its directory.
 fn hook_trace_path(root: &Path) -> PathBuf {
-    root.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME)
+    root.join(config::HOOK_TRACE_FILE_NAME)
 }
 
 /// Starts a real worker and initializes its runtime with `initialize`.
@@ -944,6 +945,7 @@ mod subagent_sequences {
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use pohunek_platform::logging::config;
     use pohunek_test_support::wait::wait_until;
     use pohunek_worker_protocol::{
         BackgroundItem, BackgroundKind, BackgroundSnapshot, BackgroundStatus, InspectSnapshot,
@@ -2511,7 +2513,7 @@ mod subagent_sequences {
 
     /// The start markers the `SessionStart` hook left beside the trace under `root`.
     fn start_markers(root: &Path) -> Vec<PathBuf> {
-        let prefix = format!("{}.start.", pohunek_logging::config::HOOK_TRACE_FILE_NAME);
+        let prefix = format!("{}.start.", config::HOOK_TRACE_FILE_NAME);
         let mut markers: Vec<PathBuf> = std::fs::read_dir(root)
             .expect("read the trace directory")
             .map(|entry| entry.expect("a directory entry").path())
@@ -2614,10 +2616,7 @@ mod subagent_sequences {
 
         // A run whose interpreter runs removes its own marker and an hour-old
         // one, and keeps a recent one.
-        let stale = root.join(format!(
-            "{}.start.stale",
-            pohunek_logging::config::HOOK_TRACE_FILE_NAME
-        ));
+        let stale = root.join(format!("{}.start.stale", config::HOOK_TRACE_FILE_NAME));
         std::fs::write(&stale, "s-old\n").expect("write the stale marker");
         std::fs::File::options()
             .write(true)
@@ -2644,10 +2643,7 @@ mod subagent_sequences {
         let root = crate::test_support::scoped_dir("ph-hook-marker-cap-");
         for index in 0..16 {
             std::fs::write(
-                root.join(format!(
-                    "{}.start.{index}",
-                    pohunek_logging::config::HOOK_TRACE_FILE_NAME
-                )),
+                root.join(format!("{}.start.{index}", config::HOOK_TRACE_FILE_NAME)),
                 "s-1\n",
             )
             .expect("write a marker");
@@ -6264,6 +6260,7 @@ for claim in plan:
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::path::{Path, PathBuf};
 
+        use pohunek_platform::logging::config;
         use serde_json::{json, Value};
 
         use super::{
@@ -6738,7 +6735,7 @@ for claim in plan:
                     )
                     .env(
                         "POHUNEK_HOOK_TRACE_MAX_BYTES",
-                        pohunek_logging::config::HOOK_TRACE_MAX_FILE_BYTES.to_string(),
+                        config::HOOK_TRACE_MAX_FILE_BYTES.to_string(),
                     )
                     .kill_on_drop(true)
                     .output(),
@@ -7002,9 +6999,9 @@ for claim in plan:
                         .to_string_lossy()
                         .into_owned()
                 })
-                .filter(|name| name.starts_with(pohunek_logging::config::HOOK_TRACE_FILE_NAME))
+                .filter(|name| name.starts_with(config::HOOK_TRACE_FILE_NAME))
                 .collect();
-            let file_name = pohunek_logging::config::HOOK_TRACE_FILE_NAME;
+            let file_name = config::HOOK_TRACE_FILE_NAME;
             assert_eq!(
                 family,
                 BTreeSet::from([file_name.to_owned(), format!("{file_name}.1")]),

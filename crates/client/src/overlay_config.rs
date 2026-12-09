@@ -461,8 +461,8 @@ pub async fn diagnose_overlays(
 
 /// Resolve `<config_home>/pohunek`.
 fn config_dir() -> Result<PathBuf, ClientError> {
-    pohunek_paths::config_home()
-        .map(|home| home.join(pohunek_paths::APP_DIR))
+    pohunek_platform::paths::config_home()
+        .map(|home| home.join(pohunek_platform::paths::APP_DIR))
         .map_err(|error| ClientError::OverlayConfiguration {
             path: PathBuf::from(OVERLAY_CONFIG_FILE),
             reason: format!("the config directory cannot be resolved: {error}"),

@@ -54,7 +54,7 @@ impl Paths {
     /// `XDG_STATE_HOME`/`XDG_DATA_HOME`/`XDG_CONFIG_HOME` nor `HOME` is available to
     /// derive the log/data/config directories.
     pub fn resolve() -> Result<Self, DaemonError> {
-        Self::resolve_from(&pohunek_paths::PathEnv::capture())
+        Self::resolve_from(&pohunek_platform::paths::PathEnv::capture())
     }
 
     /// Resolves all daemon paths from explicit environment inputs.
@@ -62,10 +62,12 @@ impl Paths {
     /// # Errors
     ///
     /// Same as [`Paths::resolve`].
-    pub(crate) fn resolve_from(env: &pohunek_paths::PathEnv) -> Result<Self, DaemonError> {
-        let platform = pohunek_paths::Platform::current().map_err(path_error)?;
+    pub(crate) fn resolve_from(
+        env: &pohunek_platform::paths::PathEnv,
+    ) -> Result<Self, DaemonError> {
+        let platform = pohunek_platform::paths::Platform::current().map_err(path_error)?;
         let effective_uid = nix::unistd::Uid::effective().as_raw();
-        let base = pohunek_paths::BasePaths::resolve_for(platform, effective_uid, env)
+        let base = pohunek_platform::paths::BasePaths::resolve_for(platform, effective_uid, env)
             .map_err(path_error)?;
 
         Ok(Self {
@@ -84,9 +86,9 @@ impl Paths {
     /// Runtime directory for assistant material generated for one session or launch.
     #[must_use]
     pub fn assistant_runtime_dir(&self, session_or_launch_id: &str) -> Option<PathBuf> {
-        pohunek_paths::valid_path_id(session_or_launch_id).map(|id| {
+        pohunek_platform::paths::valid_path_id(session_or_launch_id).map(|id| {
             self.runtime_dir
-                .join(pohunek_paths::ASSISTANT_RUNTIME_SUBDIR)
+                .join(pohunek_platform::paths::ASSISTANT_RUNTIME_SUBDIR)
                 .join(id)
         })
     }
@@ -94,53 +96,55 @@ impl Paths {
     /// Returns the owner-private durable host-state directory.
     #[must_use]
     pub fn host_state_dir(&self) -> PathBuf {
-        self.state_dir.join(pohunek_paths::HOST_STATE_SUBDIR)
+        self.state_dir
+            .join(pohunek_platform::paths::HOST_STATE_SUBDIR)
     }
 
     /// Returns the owner-private runtime package store directory.
     #[must_use]
     pub fn plugins_dir(&self) -> PathBuf {
-        self.state_dir.join(pohunek_paths::PLUGINS_SUBDIR)
+        self.state_dir.join(pohunek_platform::paths::PLUGINS_SUBDIR)
     }
 
     /// Returns the stable host identity record path.
     #[must_use]
     pub fn host_identity_path(&self) -> PathBuf {
         self.host_state_dir()
-            .join(pohunek_paths::HOST_IDENTITY_NAME)
+            .join(pohunek_platform::paths::HOST_IDENTITY_NAME)
     }
 
     /// Returns the host approval signing secret path.
     #[must_use]
     pub fn host_approval_key_path(&self) -> PathBuf {
         self.host_state_dir()
-            .join(pohunek_paths::HOST_APPROVAL_KEY_NAME)
+            .join(pohunek_platform::paths::HOST_APPROVAL_KEY_NAME)
     }
 
     /// Returns the durable host governance record path.
     #[must_use]
     pub fn host_governance_path(&self) -> PathBuf {
         self.host_state_dir()
-            .join(pohunek_paths::HOST_GOVERNANCE_NAME)
+            .join(pohunek_platform::paths::HOST_GOVERNANCE_NAME)
     }
 
     /// Returns the cross-process host-state lock path.
     #[must_use]
     pub fn host_state_lock_path(&self) -> PathBuf {
         self.host_state_dir()
-            .join(pohunek_paths::HOST_STATE_LOCK_NAME)
+            .join(pohunek_platform::paths::HOST_STATE_LOCK_NAME)
     }
 
     /// Returns the cross-process data-authority lock path.
     #[must_use]
     pub fn data_authority_lock_path(&self) -> PathBuf {
-        self.data_dir.join(pohunek_paths::DATA_AUTHORITY_LOCK_NAME)
+        self.data_dir
+            .join(pohunek_platform::paths::DATA_AUTHORITY_LOCK_NAME)
     }
 }
 
-fn path_error(err: pohunek_paths::PathError) -> DaemonError {
+fn path_error(err: pohunek_platform::paths::PathError) -> DaemonError {
     match err {
-        pohunek_paths::PathError::MissingEnv { var } => DaemonError::MissingEnv { var },
+        pohunek_platform::paths::PathError::MissingEnv { var } => DaemonError::MissingEnv { var },
         other => DaemonError::Paths(other),
     }
 }
@@ -149,13 +153,13 @@ fn path_error(err: pohunek_paths::PathError) -> DaemonError {
 mod tests {
     use std::path::Path;
 
-    use pohunek_paths::PathEnv;
+    use pohunek_platform::paths::PathEnv;
 
     use super::*;
 
     fn tmp_base(tag: &str) -> PathBuf {
         pohunek_test_support::temp_root()
-            .join(format!("pohunek-paths-{tag}-{}", std::process::id()))
+            .join(format!("pohunek-platform-{tag}-{}", std::process::id()))
     }
 
     /// Every base variable the resolver reads, set to paths below `base`, so a

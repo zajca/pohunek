@@ -195,7 +195,7 @@ pub enum ClientError {
     LocalSocketUnresolvable {
         /// The resolver failure.
         #[source]
-        source: pohunek_paths::PathError,
+        source: pohunek_platform::paths::PathError,
     },
 
     /// The derived socket path violates the socket path contract (not
@@ -204,7 +204,7 @@ pub enum ClientError {
     LocalSocketPathInvalid {
         /// The resolver failure.
         #[source]
-        source: pohunek_paths::PathError,
+        source: pohunek_platform::paths::PathError,
     },
 
     /// An existing runtime directory or socket is a symlink, belongs to
@@ -213,7 +213,7 @@ pub enum ClientError {
     LocalSocketUnsafe {
         /// The resolver failure.
         #[source]
-        source: pohunek_paths::PathError,
+        source: pohunek_platform::paths::PathError,
     },
 
     /// Caller-supplied standalone discovery settings violate required bounds.

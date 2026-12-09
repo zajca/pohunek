@@ -4,7 +4,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use pohunek_logging::{remove_family, Error, Files, Legacy, Policy, Writer};
+use pohunek_platform::logging::{remove_family, Error, Files, Legacy, Policy, Writer};
 
 fn files(active: &str) -> Files {
     Files::new(active, Legacy::None).expect("valid test filename")

@@ -1259,8 +1259,8 @@ mod tests {
         let retained = Arc::clone(&service);
         let root = service.test_state_root().to_path_buf();
         let approval_key = root
-            .join(pohunek_paths::HOST_STATE_SUBDIR)
-            .join(pohunek_paths::HOST_APPROVAL_KEY_NAME);
+            .join(pohunek_platform::paths::HOST_STATE_SUBDIR)
+            .join(pohunek_platform::paths::HOST_APPROVAL_KEY_NAME);
 
         assert!(approval_key.is_file());
         assert!(!format!("{service:?}").contains(&root.display().to_string()));
@@ -1390,13 +1390,13 @@ mod tests {
 
         assert!(root
             .path()
-            .join(pohunek_paths::HOST_STATE_SUBDIR)
-            .join(pohunek_paths::HOST_IDENTITY_NAME)
+            .join(pohunek_platform::paths::HOST_STATE_SUBDIR)
+            .join(pohunek_platform::paths::HOST_IDENTITY_NAME)
             .is_file());
         assert!(!root
             .path()
-            .join(pohunek_paths::HOST_STATE_SUBDIR)
-            .join(pohunek_paths::HOST_STATE_SUBDIR)
+            .join(pohunek_platform::paths::HOST_STATE_SUBDIR)
+            .join(pohunek_platform::paths::HOST_STATE_SUBDIR)
             .exists());
         assert!(!format!("{service:?}").contains(&root.path().display().to_string()));
     }

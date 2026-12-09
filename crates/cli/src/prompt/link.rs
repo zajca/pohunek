@@ -4,18 +4,18 @@
 
 use std::collections::BTreeMap;
 
-use crate::{pick, Error, Provider, GITHUB_BRANCH_FIELD, LINEAR_BRANCH_FIELD};
+use super::{pick, Error, Provider, GITHUB_BRANCH_FIELD, LINEAR_BRANCH_FIELD};
 
 /// Session metadata key for the link provider.
-pub const LINK_PROVIDER_KEY: &str = "link.provider";
+pub(crate) const LINK_PROVIDER_KEY: &str = "link.provider";
 /// Session metadata key for the link kind.
-pub const LINK_KIND_KEY: &str = "link.kind";
+pub(crate) const LINK_KIND_KEY: &str = "link.kind";
 /// Session metadata key for the provider item identifier.
-pub const LINK_ID_KEY: &str = "link.id";
+pub(crate) const LINK_ID_KEY: &str = "link.id";
 /// Session metadata key for the provider item URL.
-pub const LINK_URL_KEY: &str = "link.url";
+pub(crate) const LINK_URL_KEY: &str = "link.url";
 /// Session metadata key for the launch branch.
-pub const LINK_BRANCH_KEY: &str = "link.branch";
+pub(crate) const LINK_BRANCH_KEY: &str = "link.branch";
 
 const LINEAR_PROVIDER_VALUE: &str = "linear";
 const GITHUB_PROVIDER_VALUE: &str = "github";
@@ -24,7 +24,7 @@ const PULL_REQUEST_KIND_VALUE: &str = "pull_request";
 
 /// Provider that owns session link metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionLinkProvider {
+pub(crate) enum SessionLinkProvider {
     /// Linear issue provider.
     Linear,
     /// GitHub provider.
@@ -34,27 +34,17 @@ pub enum SessionLinkProvider {
 impl SessionLinkProvider {
     /// Returns the stable metadata value.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Linear => LINEAR_PROVIDER_VALUE,
             Self::GitHub => GITHUB_PROVIDER_VALUE,
-        }
-    }
-
-    /// Parses the stable metadata value.
-    #[must_use]
-    pub const fn from_metadata(value: &str) -> Option<Self> {
-        match value.as_bytes() {
-            b"linear" => Some(Self::Linear),
-            b"github" => Some(Self::GitHub),
-            _ => None,
         }
     }
 }
 
 /// Provider item kind stored in session link metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionLinkKind {
+pub(crate) enum SessionLinkKind {
     /// Issue work item.
     Issue,
     /// Pull request work item.
@@ -64,37 +54,27 @@ pub enum SessionLinkKind {
 impl SessionLinkKind {
     /// Returns the stable metadata value.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Issue => ISSUE_KIND_VALUE,
             Self::PullRequest => PULL_REQUEST_KIND_VALUE,
-        }
-    }
-
-    /// Parses the stable metadata value.
-    #[must_use]
-    pub const fn from_metadata(value: &str) -> Option<Self> {
-        match value.as_bytes() {
-            b"issue" => Some(Self::Issue),
-            b"pull_request" => Some(Self::PullRequest),
-            _ => None,
         }
     }
 }
 
 /// Opaque provider link metadata written at `session.new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionLinkMetadata {
+pub(crate) struct SessionLinkMetadata {
     /// Provider that owns the linked item.
-    pub provider: SessionLinkProvider,
+    pub(crate) provider: SessionLinkProvider,
     /// Provider item kind.
-    pub kind: SessionLinkKind,
+    pub(crate) kind: SessionLinkKind,
     /// Provider item identifier.
-    pub id: String,
+    pub(crate) id: String,
     /// Provider item URL.
-    pub url: String,
+    pub(crate) url: String,
     /// Branch used for the launched session.
-    pub branch: String,
+    pub(crate) branch: String,
 }
 
 impl SessionLinkMetadata {
@@ -105,7 +85,7 @@ impl SessionLinkMetadata {
     /// Returns [`Error::MissingLinkField`] when a link value is empty or
     /// whitespace-only. Returns [`Error::InvalidLinkField`] when a link value
     /// contains an ASCII control character.
-    pub fn new(
+    pub(crate) fn new(
         provider: SessionLinkProvider,
         kind: SessionLinkKind,
         id: impl Into<String>,
@@ -125,7 +105,7 @@ impl SessionLinkMetadata {
 
     /// Returns metadata keys accepted by `session.new`.
     #[must_use]
-    pub fn to_session_metadata(&self) -> BTreeMap<String, String> {
+    pub(crate) fn to_session_metadata(&self) -> BTreeMap<String, String> {
         BTreeMap::from([
             (
                 LINK_PROVIDER_KEY.to_owned(),
@@ -146,19 +126,6 @@ impl SessionLinkMetadata {
     }
 }
 
-/// Returns a validated session-link metadata value.
-///
-/// # Errors
-///
-/// Returns [`Error::MissingLinkField`] when `value` is empty or whitespace-only.
-/// Returns [`Error::InvalidLinkField`] when `value` contains an ASCII control
-/// character.
-pub fn checked_link_value(field: &'static str, value: impl Into<String>) -> Result<String, Error> {
-    let value = value.into();
-    validate_link_value(field, &value)?;
-    Ok(value)
-}
-
 /// Extracts a provider branch from raw provider JSON.
 ///
 /// The field precedence matches the shared prompt renderer for the selected
@@ -169,7 +136,10 @@ pub fn checked_link_value(field: &'static str, value: impl Into<String>) -> Resu
 /// Returns [`Error::InvalidJson`] when `raw_json` is invalid. Returns
 /// [`Error::MissingRequiredField`] when the provider JSON contains no branch
 /// field accepted by the selected provider.
-pub fn branch_from_provider_json(provider: Provider, raw_json: &str) -> Result<String, Error> {
+pub(crate) fn branch_from_provider_json(
+    provider: Provider,
+    raw_json: &str,
+) -> Result<String, Error> {
     let field = match provider {
         Provider::GitHubPr => GITHUB_BRANCH_FIELD,
         Provider::LinearIssue => LINEAR_BRANCH_FIELD,

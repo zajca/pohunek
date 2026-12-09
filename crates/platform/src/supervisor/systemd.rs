@@ -1324,7 +1324,7 @@ fn live_image_path(executable: &Path) -> std::borrow::Cow<'_, Path> {
 /// compared after resolving symlinks in the recorded path, because
 /// `/proc/<pid>/exe` is always canonical. A worker whose version directory a
 /// repair moved aside still reports the moved path, which counts as the
-/// recorded executable ([`pohunek_paths::is_set_aside_copy`]). Empty arguments
+/// recorded executable ([`crate::paths::is_set_aside_copy`]). Empty arguments
 /// are skipped on both sides since the process inspector omits them. While a unit is
 /// `activating`, the main process may not run `ExecStart` yet, so a mismatch
 /// then leaves it unbound rather than being invalid data.
@@ -1335,7 +1335,7 @@ fn verify_live_command(
 ) -> Result<bool, Error> {
     let image = live_image_path(&live.executable);
     let executable_matches = std::fs::canonicalize(&definition.executable).is_ok_and(|expected| {
-        expected == *image || pohunek_paths::is_set_aside_copy(&expected, &image)
+        expected == *image || crate::paths::is_set_aside_copy(&expected, &image)
     });
     let expected: Vec<String> =
         std::iter::once(definition.executable.to_string_lossy().into_owned())

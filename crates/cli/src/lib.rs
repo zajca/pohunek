@@ -22,6 +22,7 @@ mod hosts;
 mod overlays;
 mod paths;
 mod process;
+mod prompt;
 pub mod host_setup {
     //! Bare `pohunek setup` as a library: the plan, then the apply, against the
     //! installation an explicit [`crate::service::Context`] describes.
@@ -36,7 +37,7 @@ pub mod host_setup {
     /// that serves the installation `base` describes, with the plugin index at
     /// `index_url` when given.
     pub async fn assistant_plan(
-        base: &pohunek_paths::BasePaths,
+        base: &pohunek_platform::paths::BasePaths,
         index_url: Option<&str>,
     ) -> AssistantStep {
         let paths = crate::paths::Paths::from_base(base);
@@ -74,7 +75,7 @@ pub mod upgrade_assistant {
     /// Compares the selected assistant package with `core_version`.
     pub async fn state(
         core_version: &str,
-        base: &pohunek_paths::BasePaths,
+        base: &pohunek_platform::paths::BasePaths,
     ) -> AssistantPackageReport {
         crate::commands::service::assistant_state(core_version, Ok(Paths::from_base(base))).await
     }
@@ -83,7 +84,7 @@ pub mod upgrade_assistant {
     /// install step, as `service upgrade` finishes it.
     pub async fn reconcile(
         report: crate::service::report::UpgradeReport,
-        base: &pohunek_paths::BasePaths,
+        base: &pohunek_platform::paths::BasePaths,
         options: &Options<'_>,
     ) -> crate::service::report::UpgradeReport {
         crate::commands::upgrade_assistant::reconcile(report, Ok(Paths::from_base(base)), options)
@@ -724,8 +725,8 @@ enum PromptAction {
     /// Render a provider prompt template using context JSON from stdin.
     Render {
         /// Provider context shape to build.
-        #[arg(long, value_parser = parse_prompt_provider)]
-        provider: pohunek_prompt::Provider,
+        #[arg(long, value_parser = clap::value_parser!(crate::prompt::Provider))]
+        provider: crate::prompt::Provider,
         /// Provider item identifier (Linear key or GitHub PR number).
         #[arg(long)]
         item_id: String,
@@ -736,8 +737,8 @@ enum PromptAction {
     /// Print provider link metadata using context JSON from stdin.
     Link {
         /// Provider context shape to read.
-        #[arg(long, value_parser = parse_prompt_provider)]
-        provider: pohunek_prompt::Provider,
+        #[arg(long, value_parser = clap::value_parser!(crate::prompt::Provider))]
+        provider: crate::prompt::Provider,
         /// Provider item identifier (Linear key or GitHub PR number).
         #[arg(long)]
         item_id: String,
@@ -3128,12 +3129,6 @@ fn usage_conflict(message: impl std::fmt::Display) -> clap::Error {
         clap::error::ErrorKind::ArgumentConflict,
         format!("{message}\n"),
     )
-}
-
-fn parse_prompt_provider(value: &str) -> Result<pohunek_prompt::Provider, String> {
-    value
-        .parse()
-        .map_err(|err: pohunek_prompt::Error| err.to_string())
 }
 
 fn args_request_host(args: &[std::ffi::OsString]) -> bool {

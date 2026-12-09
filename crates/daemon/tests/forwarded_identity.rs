@@ -110,7 +110,7 @@ impl Fixture {
         self.root
             .join("runtime/pohunek/workers")
             .join(&self.session_id)
-            .join(pohunek_paths::WORKER_SOCKET_NAME)
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME)
     }
 
     /// Connects a controller whose protocol range ends at `maximum`.

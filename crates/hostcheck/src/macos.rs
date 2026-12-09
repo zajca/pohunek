@@ -17,11 +17,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use pohunek_paths::{
+use pohunek_platform::filesystem::{StageOutcome, TrustedDir};
+use pohunek_platform::paths::{
     validate_staged_socket_path, worker_socket_path, Platform, SocketKind, LAUNCHD_SUBDIR,
     SOCKET_NAME, WORKERS_SUBDIR,
 };
-use pohunek_platform::filesystem::{StageOutcome, TrustedDir};
 use protocol::{DoctorCheck, DoctorStatus};
 
 use crate::executable::is_executable_file;
@@ -219,7 +219,7 @@ pub fn resolve_worker_candidate(
         });
     }
     executable_dir.map(|dir| WorkerCandidate {
-        path: dir.join(pohunek_paths::WORKER_EXECUTABLE_NAME),
+        path: dir.join(pohunek_platform::paths::WORKER_EXECUTABLE_NAME),
         source: WorkerSource::Sibling,
     })
 }
@@ -820,7 +820,7 @@ pub fn check_socket_path_length(runtime_dir: &Path) -> DoctorCheck {
             format!("daemon socket path is unusable: {error}; {remediation}"),
         );
     }
-    let longest_session = pohunek_paths::longest_worker_session_id();
+    let longest_session = pohunek_platform::paths::longest_worker_session_id();
     let worker_root = runtime_dir.join(WORKERS_SUBDIR);
     match worker_socket_path(&worker_root, &longest_session, Platform::MacOs) {
         Ok(_) => DoctorCheck::new(
@@ -1185,7 +1185,7 @@ mod tests {
 
         let socket = worker_socket_path(
             &workers,
-            &pohunek_paths::longest_worker_session_id(),
+            &pohunek_platform::paths::longest_worker_session_id(),
             Platform::MacOs,
         )
         .expect("the longest worker socket path fits Darwin's limit");
@@ -1197,7 +1197,7 @@ mod tests {
             root.with_file_name(format!("{FIXTURE_PREFIX}x-9999999-9999-xxxxxxxxxxxxxxxx"));
         worker_socket_path(
             &longer.join("run").join("pohunek").join(WORKERS_SUBDIR),
-            &pohunek_paths::longest_worker_session_id(),
+            &pohunek_platform::paths::longest_worker_session_id(),
             Platform::MacOs,
         )
         .expect_err("a longer fixture prefix overflows the socket limit");
@@ -1671,13 +1671,14 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         set_mode(&state, 0o700);
         set_mode(&logs, 0o700);
-        let definitions = state.join(pohunek_paths::LAUNCHD_SUBDIR);
+        let definitions = state.join(pohunek_platform::paths::LAUNCHD_SUBDIR);
         std::fs::create_dir(&definitions).unwrap();
         set_mode(&definitions, 0o755);
         let real = root.join("real-logs");
         std::fs::create_dir(&real).unwrap();
         set_mode(&real, 0o700);
-        std::os::unix::fs::symlink(&real, logs.join(pohunek_paths::LAUNCHD_SUBDIR)).unwrap();
+        std::os::unix::fs::symlink(&real, logs.join(pohunek_platform::paths::LAUNCHD_SUBDIR))
+            .unwrap();
         let path = OsString::from(bin.as_os_str());
 
         let checks = assembled(&root, path.clone(), None);
@@ -1694,7 +1695,7 @@ mod tests {
         );
 
         set_mode(&definitions, 0o700);
-        std::fs::remove_file(logs.join(pohunek_paths::LAUNCHD_SUBDIR)).unwrap();
+        std::fs::remove_file(logs.join(pohunek_platform::paths::LAUNCHD_SUBDIR)).unwrap();
         let fixed = assembled(&root, path, None);
         for name in ["launchd_definitions_dir", "launchd_log_dir"] {
             let check = fixed.iter().find(|c| c.name == name).unwrap();

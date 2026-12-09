@@ -799,7 +799,7 @@ fn standard_checks(
     overlays: OverlayChecks<'_>,
     search_path: Option<&std::ffi::OsStr>,
 ) -> Vec<DoctorCheck> {
-    let home_dir = std::env::var_os(pohunek_paths::HOME).map(PathBuf::from);
+    let home_dir = std::env::var_os(pohunek_platform::paths::HOME).map(PathBuf::from);
     hostcheck::standard_checks_on(
         StandardCheckInputs {
             socket_dir: &paths.runtime_dir,

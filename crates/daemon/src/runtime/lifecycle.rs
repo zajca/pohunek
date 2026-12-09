@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use pohunek_paths::Platform;
 use pohunek_platform::filesystem::TrustedDir;
+use pohunek_platform::paths::Platform;
 use pohunek_platform::process::{ProcessIdentity, ProcessInspector, StartIdentity};
 use pohunek_platform::supervisor::{
     Error as SupervisorError, ExitEvidence, JobDefinition, JobExit, JobLogs, JobSpec, Namespace,
@@ -377,8 +377,8 @@ impl SubprocessWorkerEnvironment {
         SupervisionConfig {
             namespace: Namespace::derive(
                 uid,
-                &self.state_home.join(pohunek_paths::APP_DIR),
-                &self.runtime_home.join(pohunek_paths::APP_DIR),
+                &self.state_home.join(pohunek_platform::paths::APP_DIR),
+                &self.runtime_home.join(pohunek_platform::paths::APP_DIR),
             ),
             worker_executable,
             service_config: None,
@@ -415,15 +415,18 @@ impl Generation {
     /// Returns `invalid_worker_identity` for a session ID that cannot name a
     /// worker, or `worker_generation_failed` when the OS entropy source fails.
     pub fn mint(session_id: &str, executable: PathBuf) -> Result<Self, ProtocolError> {
-        let mut entropy = [0_u8; pohunek_paths::WORKER_GENERATION_ENTROPY_BYTES];
+        let mut entropy = [0_u8; pohunek_platform::paths::WORKER_GENERATION_ENTROPY_BYTES];
         getrandom::getrandom(&mut entropy).map_err(|error| {
             lifecycle_error(
                 "worker_generation_failed",
                 format!("failed to draw a worker generation: {error}"),
             )
         })?;
-        let key = WorkerKey::new(session_id, pohunek_paths::encode_worker_generation(entropy))
-            .map_err(|error| lifecycle_error("invalid_worker_identity", error.to_string()))?;
+        let key = WorkerKey::new(
+            session_id,
+            pohunek_platform::paths::encode_worker_generation(entropy),
+        )
+        .map_err(|error| lifecycle_error("invalid_worker_identity", error.to_string()))?;
         Ok(Self { key, executable })
     }
 
@@ -1164,7 +1167,7 @@ impl Lifecycle<'_> {
         let socket = self
             .runtime_root
             .join(generation.session_id())
-            .join(pohunek_paths::WORKER_SOCKET_NAME);
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         let worker = loop {
             let attempt = tokio::time::timeout_at(
                 until,
@@ -1439,7 +1442,7 @@ impl JobEnd {
 ///
 /// Refuses a socket the worker could never bind: the published path and the
 /// longest staged bind path beside it must both fit the platform limit
-/// ([`pohunek_paths::worker_socket_path`]).
+/// ([`pohunek_platform::paths::worker_socket_path`]).
 ///
 /// # Errors
 ///
@@ -1457,7 +1460,7 @@ pub(crate) fn worker_socket(
             None,
         )
     })?;
-    match pohunek_paths::worker_socket_path(runtime_root, session_id, platform) {
+    match pohunek_platform::paths::worker_socket_path(runtime_root, session_id, platform) {
         Ok(Some(socket)) => Ok(socket),
         Ok(None) => Err(lifecycle_error(
             "invalid_worker_identity",
@@ -1613,8 +1616,8 @@ fn read_journal(
     session_id: &str,
     worker_id: &str,
 ) -> std::io::Result<JournalFacts> {
-    if pohunek_paths::valid_worker_session_id(session_id).is_none()
-        || pohunek_paths::valid_worker_id(worker_id).is_none()
+    if pohunek_platform::paths::valid_worker_session_id(session_id).is_none()
+        || pohunek_platform::paths::valid_worker_id(worker_id).is_none()
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

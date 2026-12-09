@@ -1570,14 +1570,14 @@ class MacosLaneTests(ScriptScenario):
     def test_a_covering_macos_partition_is_reported_bucket_by_bucket(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lane: 9 tests", result.stdout)
+        self.assertIn("lane: 8 tests", result.stdout)
         self.assertIn("tier: 5 tests", result.stdout)
         self.assertIn("root: 1 tests", result.stdout)
         self.assertIn("fixture: 2 tests", result.stdout)
         self.assertIn("owned-elsewhere: 1 tests", result.stdout)
         self.assertIn("manual: 2 tests", result.stdout)
         self.assertIn(
-            "macOS coverage OK: 20 tests selected exactly once (including ignored tests)",
+            "macOS coverage OK: 19 tests selected exactly once (including ignored tests)",
             result.stdout,
         )
 
@@ -1617,11 +1617,11 @@ class MacosLaneTests(ScriptScenario):
         self.assertIn("'fixture'", result.stderr)
 
     def test_a_package_absent_from_the_archive_fails_the_check(self):
-        self.binaries = [b for b in self.binaries if b["id"] != "pohunek-paths"]
+        self.binaries = [b for b in self.binaries if b["id"] != "pohunek-worker-protocol"]
         self.set_macos_inventory(self.binaries)
         result = self.check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("absent packages=['pohunek-paths']", result.stderr)
+        self.assertIn("absent packages=['pohunek-worker-protocol']", result.stderr)
 
     def test_a_bucket_matching_no_test_is_reported_empty(self):
         fixture_test(self.binaries, "pohunek-platform",
@@ -1640,13 +1640,13 @@ class MacosLaneTests(ScriptScenario):
         self.set_macos_inventory(self.lane_only())
         result = self.check("--scope", "lane")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lane: 9 tests", result.stdout)
+        self.assertIn("lane: 8 tests", result.stdout)
         self.assertIn("root: 1 tests", result.stdout)
         self.assertIn("fixture: 2 tests", result.stdout)
         self.assertIn("owned-elsewhere: 1 tests", result.stdout)
         self.assertIn("manual: 1 tests", result.stdout)
         self.assertNotIn("tier:", result.stdout)
-        self.assertIn("macOS coverage OK: 14 tests", result.stdout)
+        self.assertIn("macOS coverage OK: 13 tests", result.stdout)
 
     def test_lane_scope_lists_only_the_lane_set_and_its_buckets(self):
         self.set_macos_inventory(self.lane_only())

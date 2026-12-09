@@ -102,7 +102,7 @@ use pohunek_daemon::runtime::{
 };
 use pohunek_daemon::session::{SessionRegistry, SessionRegistryConfig, ShellCommand};
 use pohunek_daemon::store::{ResumeBinding, Store, WorktreeBinding};
-use pohunek_paths::{
+use pohunek_platform::paths::{
     APP_DIR, HOST_APPROVAL_KEY_NAME, HOST_GOVERNANCE_NAME, HOST_IDENTITY_NAME,
     HOST_STATE_LOCK_NAME, HOST_STATE_SUBDIR, LOGS_SUBDIR, PLUGINS_SUBDIR, WORKERS_SUBDIR,
 };

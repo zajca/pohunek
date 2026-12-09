@@ -7,7 +7,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 
-use pohunek_paths::valid_install_version;
+use pohunek_platform::paths::valid_install_version;
 
 use super::*;
 

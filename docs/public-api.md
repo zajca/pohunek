@@ -213,7 +213,7 @@ deleted, or truncated implicitly.
 
 The Rust daemon, CLI, workers, and hooks use this shared resolver, and the
 TypeScript SDK (`@pohunek/sdk`) implements the same contract: both are driven by the cases in
-`crates/paths/fixtures/runtime-paths.json`.
+`crates/platform/fixtures/runtime-paths.json`.
 
 The JSON control stream is newline-delimited UTF-8 JSON. One JSON value is sent
 per line. The current daemon and Rust SDK cap control lines at 1 MiB.
@@ -5722,7 +5722,7 @@ Public exports:
 
 - `protocol`: re-export of `pohunek-protocol`.
 - `local_socket_path()` and `local_socket_path_for(platform, effective_uid, env)`:
-  the daemon's local socket path, resolved by the shared `pohunek-paths`
+  the daemon's local socket path, resolved by the shared `pohunek_platform::paths`
   contract (`XDG_RUNTIME_DIR` on Linux, the per-user temporary root on macOS).
   An existing runtime directory or socket must be private to the caller: not a
   symlink, owned by the effective user, no group or other access, a private ACL,

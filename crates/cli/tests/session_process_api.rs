@@ -91,7 +91,7 @@ const OUTPUT_LOG_LINE_ONE: &str = "OUTPUT_SENTINEL_DELTA_\"quoted\"_41f62a";
 const OUTPUT_LOG_LINE_TWO: &str = "OUTPUT_SENTINEL_EPSILON_\\path_79c03b";
 
 struct RedactedRequestLog {
-    writer: pohunek_logging::Writer,
+    writer: pohunek_platform::logging::Writer,
 }
 
 impl RedactedRequestLog {
@@ -102,10 +102,10 @@ impl RedactedRequestLog {
             .and_then(Path::parent)
             .expect("fixture socket lives below test root");
         let log_dir = test_root.join("state/pohunek/logs");
-        let writer = pohunek_logging::Writer::open(
+        let writer = pohunek_platform::logging::Writer::open(
             &log_dir,
-            pohunek_logging::config::daemon_files().expect("daemon log filenames"),
-            pohunek_logging::config::daemon_policy().expect("daemon log policy"),
+            pohunek_platform::logging::config::daemon_files().expect("daemon log filenames"),
+            pohunek_platform::logging::config::daemon_policy().expect("daemon log policy"),
         )
         .expect("open real bounded daemon log sink");
         Self { writer }

@@ -17,20 +17,18 @@ workspace (rooted at the repository root, spanning `sdk/ts/*`) for the TypeScrip
 | `crates/daemon` | `pohunekd`: public control plane, logical session registry, reconciliation, detection, notifications. |
 | `crates/worker-protocol` | Versioned owner-private daemon-to-worker protocol and framing. |
 | `crates/session-worker` | `pohunek-sessiond`: one durable PTY runtime owner per live session. |
-| `crates/cli` | `pohunek`: every command over the control protocol. |
-| `crates/prompt` | Shared prompt rendering + `link.*` metadata schema (CLI and scripts). |
+| `crates/cli` | `pohunek`: every command over the control protocol; its `prompt` module is the shared prompt rendering and `link.*` metadata schema. |
 | `crates/knowledge` | Knowledge-bundle primitives for the assistant and offline docs. |
 | `crates/terminal` | VT screen tracking and attach compositing. |
 | `crates/terminal-ghostty-sys` | Safe Rust bindings to the pinned libghostty-vt static library (issue #2538); the only crate allowed `unsafe`, linked by `crates/terminal`'s `libghostty` feature. |
 | `crates/netbird` | NetBird status parsing, host resolution, bind validation, and overlay adapter. |
 | `crates/overlay-tailscale` | Tailscale status parsing, peer selection, bind validation, and overlay adapter. |
 | `crates/overlay` | Provider-neutral overlay contract, configured registry, and per-overlay routing. |
-| `crates/paths` / `crates/hostcheck` | XDG/socket contract; host environment probes. |
+| `crates/hostcheck` | Host environment probes. |
 | `crates/xtask` | Workspace automation: docs build/check, TS type generation. `plugin build` is a thin wrapper over the kit crate. |
 | `crates/plugin-kit` | `pohunek-plugin-kit`: owner-side plugin kit for plugin repositories: `lint`, `build`, `verify`, `detect-check`, `smoke` and `prove` over one package directory, sharing the isolated-daemon host the `xtask` wrappers use. |
 | `crates/assistant` | Assistant launch orchestration: selects a runtime, reads the knowledge bundle from the assistant context package and sends a launch snapshot (launch metadata only), and calls `session.new` over ordinary protocol requests. |
-| `crates/logging` | Bounded owner-private JSON-lines file logging with rotation shared by the processes of one family. |
-| `crates/platform` | Narrow operating-system contracts shared by the daemon and the session worker: process facts and kernel peer identity. |
+| `crates/platform` | Narrow operating-system contracts shared by the daemon and the session worker: process facts and kernel peer identity, the XDG/socket path contract (`paths`), and bounded owner-private JSON-lines file logging with rotation shared by the processes of one family (`logging`). |
 | `crates/service-config` | Typed owner-private `service.toml` and the upgrade preflight and runtime-plan reports shared by the installer, daemon, and worker. |
 | `crates/shape-guard` | Dev-dependency-only helpers of the persisted-shape guard tests: key and string-leaf collection, enum registry classification, snapshot comparison, and the `unit_values!`/`data_values!` macros. |
 | `crates/test-support` | Test-only helpers: trusted-filesystem fixture roots, hermetic per-test environment, test binary resolution, and bounded readiness waits. |
@@ -277,7 +275,7 @@ The `macOS tier packages (arm64)` job runs the macOS tests of the packages the
 lane does not, on main and nightly only; `scripts/test-partitions` documents
 the selections. The `worker + platform contracts (aarch64-linux)` job
 (`worker-contracts-arm`) runs clippy and the nextest suites of
-`pohunek-platform`, `pohunek-paths`, `pohunek-worker-protocol` and
+`pohunek-platform`, `pohunek-worker-protocol` and
 `pohunek-session-worker`, plus `-p pohunek-cli --test all daemon_packaging`,
 natively on an `ubuntu-24.04-arm` runner; the `test selection verdict` gates it
 and it skips only on the docs-only path.

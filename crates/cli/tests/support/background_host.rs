@@ -113,7 +113,7 @@ fn install_official_packages(env: &TestEnv) {
     let plugins = env
         .state_home()
         .join("pohunek")
-        .join(pohunek_paths::PLUGINS_SUBDIR);
+        .join(pohunek_platform::paths::PLUGINS_SUBDIR);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

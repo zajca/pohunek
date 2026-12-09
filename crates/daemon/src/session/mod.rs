@@ -2776,8 +2776,8 @@ impl SessionRegistry {
         };
         let session_id = id.0.clone();
         tokio::task::spawn_blocking(move || {
-            let files = pohunek_logging::config::worker_files(&session_id)?;
-            pohunek_logging::remove_family(&log_dir, &files)
+            let files = pohunek_platform::logging::config::worker_files(&session_id)?;
+            pohunek_platform::logging::remove_family(&log_dir, &files)
         })
         .await
         .map_err(|_join_error| {

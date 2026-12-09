@@ -119,7 +119,7 @@ relay. The `@pohunek/testkit` root entry runs on Node >= 20 and Bun; the
 ## Runtime paths
 
 `@pohunek/sdk` resolves the daemon socket with the same contract as the Rust
-host components (`crates/paths/fixtures/runtime-paths.json` drives both
+host components (`crates/platform/fixtures/runtime-paths.json` drives both
 implementations):
 
 - An explicit, valid absolute `XDG_RUNTIME_DIR` selects

@@ -223,8 +223,8 @@ impl HostConfig {
     /// cannot be read or parsed, and [`ClientError::SshOptionNotAllowed`] when an
     /// entry sets an SSH option outside [`ADMITTED_OPTION_KEYS`].
     pub fn load() -> Result<Self, ClientError> {
-        let config_dir = pohunek_paths::config_home()
-            .map(|home| home.join(pohunek_paths::APP_DIR))
+        let config_dir = pohunek_platform::paths::config_home()
+            .map(|home| home.join(pohunek_platform::paths::APP_DIR))
             .map_err(|error| ClientError::HostConfiguration {
                 path: PathBuf::from(HOST_CONFIG_FILE),
                 reason: format!("the config directory cannot be resolved: {error}"),

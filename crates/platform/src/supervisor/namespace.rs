@@ -52,9 +52,9 @@ const SERVICE_ID_SEPARATOR: char = '.';
 // Every validated worker key must form a valid service ID, so that
 // `WorkerKey::service_id` cannot fail for names read back from a manager.
 const _: () = assert!(
-    pohunek_paths::MAX_WORKER_SESSION_ID_BYTES
+    crate::paths::MAX_WORKER_SESSION_ID_BYTES
         + SERVICE_ID_SEPARATOR.len_utf8()
-        + pohunek_paths::WORKER_GENERATION_LEN
+        + crate::paths::WORKER_GENERATION_LEN
         <= super::MAX_SERVICE_ID_BYTES,
     "the longest worker session ID and generation must fit a service ID"
 );
@@ -237,16 +237,16 @@ impl WorkerKey {
     /// # Errors
     ///
     /// Returns [`Error::InvalidServiceId`] when either part violates
-    /// `pohunek_paths::valid_worker_session_id` or
-    /// `pohunek_paths::valid_worker_generation`.
+    /// `crate::paths::valid_worker_session_id` or
+    /// `crate::paths::valid_worker_generation`.
     pub fn new(
         session_id: impl Into<String>,
         generation: impl Into<String>,
     ) -> Result<Self, Error> {
         let session_id = session_id.into();
         let generation = generation.into();
-        if pohunek_paths::valid_worker_session_id(&session_id).is_none()
-            || pohunek_paths::valid_worker_generation(&generation).is_none()
+        if crate::paths::valid_worker_session_id(&session_id).is_none()
+            || crate::paths::valid_worker_generation(&generation).is_none()
         {
             return Err(Error::InvalidServiceId(format!(
                 "{session_id}.{generation}"
@@ -490,9 +490,9 @@ mod tests {
     #[test]
     fn longest_worker_keys_form_service_ids() {
         let namespace = namespace();
-        let generation = "z".repeat(pohunek_paths::WORKER_GENERATION_LEN);
+        let generation = "z".repeat(crate::paths::WORKER_GENERATION_LEN);
         for session in [format!("s-{}", u64::MAX), SESSION.to_owned()] {
-            assert!(session.len() <= pohunek_paths::MAX_WORKER_SESSION_ID_BYTES);
+            assert!(session.len() <= crate::paths::MAX_WORKER_SESSION_ID_BYTES);
             let key = WorkerKey::new(session, generation.clone()).expect("longest valid key");
             let id = key.service_id();
             assert_eq!(WorkerKey::from_service_id(&id).expect("round trip"), key);
@@ -511,7 +511,7 @@ mod tests {
         }
         assert_eq!(
             SESSION.len(),
-            pohunek_paths::MAX_WORKER_SESSION_ID_BYTES,
+            crate::paths::MAX_WORKER_SESSION_ID_BYTES,
             "a ULID session ID is the longest accepted"
         );
     }

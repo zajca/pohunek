@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use pohunek_paths::BasePaths;
+use pohunek_platform::paths::BasePaths;
 use pohunek_platform::supervisor::launchd::{LaunchdDaemon, LaunchdSupervisor};
 use pohunek_platform::supervisor::{DaemonSupervisor, JobLogs, Namespace, Supervisor, WorkerKey};
 

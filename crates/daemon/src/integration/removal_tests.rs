@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use pohunek_paths::{PathEnv, Platform};
+use pohunek_platform::paths::{PathEnv, Platform};
 use protocol::{
     ErrorClass, IntegrationDoctorParams, IntegrationFindingCode as Code,
     IntegrationFindingSeverity as Severity, IntegrationInstallState, IntegrationUninstallReport,

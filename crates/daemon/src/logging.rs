@@ -14,7 +14,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use pohunek_logging::Writer;
+use pohunek_platform::logging::Writer;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -174,8 +174,8 @@ fn subscriber(
 fn open_writer(log_dir: &Path) -> Result<Writer, DaemonError> {
     Ok(Writer::open(
         log_dir,
-        pohunek_logging::config::daemon_files()?,
-        pohunek_logging::config::daemon_policy()?,
+        pohunek_platform::logging::config::daemon_files()?,
+        pohunek_platform::logging::config::daemon_policy()?,
     )?)
 }
 

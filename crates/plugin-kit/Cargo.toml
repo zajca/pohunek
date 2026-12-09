@@ -42,7 +42,7 @@ getrandom = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
 pohunek-daemon = { path = "../daemon", optional = true, default-features = false }
 pohunek-package = { workspace = true }
-pohunek-paths = { workspace = true }
+pohunek-platform = { workspace = true }
 pohunek-protocol = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }

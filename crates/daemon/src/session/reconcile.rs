@@ -5,7 +5,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pohunek_platform::{filesystem::TrustedDir, process::BootIdentity, supervisor::WorkerKey};
+use pohunek_platform::{filesystem::TrustedDir, paths, supervisor::WorkerKey};
 use pohunek_service_config::preflight::CODE_WORKER_MARKER_LEGACY;
 use pohunek_session_worker::OutdatedJournal;
 use pohunek_worker_protocol::{
@@ -2853,8 +2853,8 @@ fn warn_unimported_legacy_state(
     }
     let pending_manifest = store.path().parent().map(|data_dir| {
         data_dir
-            .join(pohunek_paths::MIGRATIONS_SUBDIR)
-            .join(pohunek_paths::LEGACY_MANIFEST_NAME)
+            .join(paths::MIGRATIONS_SUBDIR)
+            .join(paths::LEGACY_MANIFEST_NAME)
     });
     if pending_manifest.is_some_and(|path| path.exists()) {
         tracing::warn!(
@@ -3016,7 +3016,7 @@ pub(super) fn scan_worker_journals(
     for session_name in root.entry_names().map_err(std::io::Error::other)? {
         let Some(session_id) = session_name
             .to_str()
-            .filter(|name| pohunek_paths::valid_worker_session_id(name).is_some())
+            .filter(|name| paths::valid_worker_session_id(name).is_some())
             .map(ToOwned::to_owned)
         else {
             continue;
@@ -3038,7 +3038,7 @@ pub(super) fn scan_session_journals(
     let Some(root) = open_journal_root(state_root)? else {
         return Ok(WorkerJournalScan::default());
     };
-    if pohunek_paths::valid_worker_session_id(session_id).is_none() {
+    if paths::valid_worker_session_id(session_id).is_none() {
         return Ok(WorkerJournalScan::default());
     }
     scan_session_directory(
@@ -3099,7 +3099,7 @@ fn scan_session_directory(
         let Some(journal_stem) = journal_name
             .to_str()
             .and_then(|name| name.strip_suffix(".json"))
-            .filter(|stem| pohunek_paths::valid_worker_id(stem).is_some())
+            .filter(|stem| paths::valid_worker_id(stem).is_some())
         else {
             continue;
         };
@@ -3170,9 +3170,9 @@ fn journal_evidence(
     if !journal_schema_supported(evidence.schema_version)
         || evidence.session_id != session_id
         || evidence.worker_id != journal_stem
-        || pohunek_paths::valid_worker_generation(&evidence.generation).is_none()
+        || paths::valid_worker_generation(&evidence.generation).is_none()
         || !evidence.executable.is_absolute()
-        || BootIdentity::parse(evidence.boot_identity.clone()).is_err()
+        || pohunek_platform::process::BootIdentity::parse(evidence.boot_identity.clone()).is_err()
     {
         return Err(JournalReject::Mismatched);
     }
@@ -3205,7 +3205,7 @@ fn discover_runtime_slots(runtime_root: &Path) -> std::io::Result<Vec<(String, P
         let Some(slot) = entry.file_name().to_str().map(ToOwned::to_owned) else {
             continue;
         };
-        let socket = entry.path().join(pohunek_paths::WORKER_SOCKET_NAME);
+        let socket = entry.path().join(paths::WORKER_SOCKET_NAME);
         let socket_type = match std::fs::symlink_metadata(&socket) {
             Ok(metadata) => metadata.file_type(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

@@ -15,7 +15,6 @@ futures = { workspace = true }
 pohunek-netbird = { workspace = true }
 overlay = { workspace = true }
 overlay-tailscale = { workspace = true }
-pohunek-paths = { workspace = true }
 pohunek-platform = { workspace = true }
 pohunek-protocol = { workspace = true }
 serde = { workspace = true }

@@ -9,7 +9,7 @@
 // Rust guideline compliant 2026-11-09
 
 use pohunek_cli::service::Context;
-use pohunek_paths::{BasePaths, PathEnv, Platform};
+use pohunek_platform::paths::{BasePaths, PathEnv, Platform};
 use pohunek_test_support::env::TestEnv;
 
 /// The file name of a workflow unit of `namespace` on this platform.

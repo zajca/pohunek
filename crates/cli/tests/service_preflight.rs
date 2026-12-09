@@ -29,7 +29,7 @@ use pohunek_cli::service::preflight::{
 };
 use pohunek_cli::service::{Context, Error, VERSION};
 use pohunek_daemon::store::{DesiredState, RuntimeRecord, SessionRecord, Store};
-use pohunek_paths::{BasePaths, PathEnv, Platform};
+use pohunek_platform::paths::{BasePaths, PathEnv, Platform};
 use pohunek_platform::process::{HostInspector, ProcessInspector as _};
 use pohunek_platform::supervisor::UnitEnvironment;
 use pohunek_service_config::preflight::{

@@ -92,14 +92,14 @@ use pohunek_service_config::{InputTiming, ServiceConfig, WaitTiming, RUNTIME_DRO
 use protocol::RuntimeId;
 
 /// File name of the unified logical-session metadata store under the data dir.
-const STORE_NAME: &str = pohunek_paths::METADATA_STORE_NAME;
+const STORE_NAME: &str = pohunek_platform::paths::METADATA_STORE_NAME;
 
 /// Subdirectory under the data dir holding per-session git worktrees.
 const WORKTREES_SUBDIR: &str = "worktrees";
 /// Subdirectory under the data dir holding the append-only event log.
 const EVENTS_SUBDIR: &str = "events";
 /// Per-session worker socket root under the owner-private runtime directory.
-const WORKERS_SUBDIR: &str = pohunek_paths::WORKERS_SUBDIR;
+const WORKERS_SUBDIR: &str = pohunek_platform::paths::WORKERS_SUBDIR;
 
 /// Env var enabling opt-in observation of agents outside pohunek-owned PTYs.
 const OBSERVE_EXTERNAL_AGENTS_ENV: &str = "POHUNEK_OBSERVE_EXTERNAL_AGENTS";
@@ -1369,8 +1369,10 @@ async fn native_supervisor(
         pohunek_platform::supervisor::launchd::LaunchdSupervisor::new(
             service.namespace(),
             service.uid(),
-            paths.state_dir.join(pohunek_paths::LAUNCHD_SUBDIR),
-            paths.log_dir.join(pohunek_paths::LAUNCHD_SUBDIR),
+            paths
+                .state_dir
+                .join(pohunek_platform::paths::LAUNCHD_SUBDIR),
+            paths.log_dir.join(pohunek_platform::paths::LAUNCHD_SUBDIR),
             service.deadlines().launchctl_command,
         )?,
     );

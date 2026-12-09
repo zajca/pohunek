@@ -246,7 +246,7 @@ pub fn validate_search_directory(entry: &Path) -> Result<(), SearchPathError> {
         });
     }
     // One spelling per path: no `.`, `..`, repeated, or trailing `/`.
-    if !pohunek_paths::is_normalized_absolute(entry) {
+    if !crate::paths::is_normalized_absolute(entry) {
         return Err(SearchPathError::InvalidEntry {
             reason: "not normalized (`.`, `..`, or a repeated or trailing `/`)",
         });

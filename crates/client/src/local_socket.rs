@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use pohunek_paths::{PathEnv, PathError, Platform};
+use pohunek_platform::paths::{PathEnv, PathError, Platform};
 
 use crate::ClientError;
 

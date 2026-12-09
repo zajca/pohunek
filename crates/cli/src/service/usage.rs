@@ -18,8 +18,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use pohunek_paths::{valid_worker_id, valid_worker_session_id, BasePaths, InstallLayout};
 use pohunek_platform::filesystem::TrustedDir;
+use pohunek_platform::paths::{valid_worker_id, valid_worker_session_id, BasePaths, InstallLayout};
 use pohunek_platform::process::{
     Error as ProcessError, ProcessIdentity, ProcessInspector, StartIdentity,
 };

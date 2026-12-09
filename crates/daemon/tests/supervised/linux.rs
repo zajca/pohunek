@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use pohunek_paths::BasePaths;
+use pohunek_platform::paths::BasePaths;
 use pohunek_platform::supervisor::systemd::{SystemdDaemon, SystemdSupervisor};
 use pohunek_platform::supervisor::{DaemonSupervisor, JobLogs, Namespace, Supervisor, WorkerKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

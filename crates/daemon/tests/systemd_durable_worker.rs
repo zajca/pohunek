@@ -826,10 +826,10 @@ fn assert_worker_sockets_fit<'a>(
     runtime_root: &Path,
     session_ids: impl IntoIterator<Item = &'a String>,
 ) {
-    let platform = pohunek_paths::Platform::current().expect("supported platform");
-    let workers_root = runtime_root.join(pohunek_paths::WORKERS_SUBDIR);
+    let platform = pohunek_platform::paths::Platform::current().expect("supported platform");
+    let workers_root = runtime_root.join(pohunek_platform::paths::WORKERS_SUBDIR);
     for id in session_ids {
-        pohunek_paths::worker_socket_path(&workers_root, id, platform)
+        pohunek_platform::paths::worker_socket_path(&workers_root, id, platform)
             .unwrap_or_else(|error| {
                 panic!("the fixture's worker socket path does not fit: {error}")
             })
@@ -1114,7 +1114,7 @@ impl Fixture {
             .runtime_home
             .join("pohunek/workers")
             .join(session_id)
-            .join(pohunek_paths::WORKER_SOCKET_NAME);
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
         for _ in 0..CONNECT_ATTEMPTS {
             if let Ok(worker) = Worker::connect(&socket, session_id, daemon_id).await {
                 return worker;

@@ -2130,8 +2130,8 @@ impl Store {
         let store = self
             .path
             .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new(pohunek_paths::METADATA_STORE_NAME));
-        let name = pohunek_paths::metadata_store_temp_name(
+            .unwrap_or_else(|| std::ffi::OsStr::new(pohunek_platform::paths::METADATA_STORE_NAME));
+        let name = pohunek_platform::paths::metadata_store_temp_name(
             store,
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),

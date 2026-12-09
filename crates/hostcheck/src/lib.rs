@@ -40,7 +40,7 @@ pub use macos::{
     Runner, Supervision, WorkerCandidate, WorkerSource, WORKER_EXECUTABLE_CHECK,
 };
 pub use overlay_checks::{OverlayChecks, ReportedOverlay};
-pub use pohunek_paths::Platform;
+pub use pohunek_platform::paths::Platform;
 
 /// The agent programs the standard checks probe by name, in report order.
 ///

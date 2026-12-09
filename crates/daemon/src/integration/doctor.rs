@@ -13,8 +13,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
 
-use pohunek_paths::{BasePaths, PathEnv, Platform};
 use pohunek_platform::filesystem::{FileLock, FsError, LockKind, TrustedDir};
+use pohunek_platform::paths::{BasePaths, PathEnv, Platform};
 use protocol::{
     IntegrationAgentDoctor, IntegrationAgentStatus, IntegrationDoctorParams,
     IntegrationDoctorResult, IntegrationFinding, IntegrationFindingCode,

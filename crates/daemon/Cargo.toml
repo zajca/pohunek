@@ -36,13 +36,11 @@ pohunek-knowledge = { workspace = true, features = ["protocol", "agent-skill"] }
 pohunek-hostcheck = { workspace = true }
 # Only with `test-util`; the release daemon does not link it.
 pohunek-test-support = { workspace = true, optional = true }
-pohunek-logging = { workspace = true }
 pohunek-protocol = { workspace = true }
 pohunek-netbird = { workspace = true }
 pohunek-platform = { workspace = true }
 overlay = { workspace = true }
 pohunek-package = { workspace = true }
-pohunek-paths = { workspace = true }
 pohunek-service-config = { workspace = true }
 pohunek-terminal = { workspace = true, default-features = false }
 pohunek-client = { workspace = true }

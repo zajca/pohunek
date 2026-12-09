@@ -18,8 +18,8 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
-use pohunek_paths::DAEMON_EXECUTABLE_NAME;
 use pohunek_platform::filesystem::{AdvisoryLock, EntryKind, FsError, TrustedDir};
+use pohunek_platform::paths::DAEMON_EXECUTABLE_NAME;
 use pohunek_service_config::runtimes::{
     AcceptedGap, CatalogStatus, EnsureReport, IntegrationAction, PackageAction, PackageStatus,
     ProfileAction, ProfileStatus, ACCEPT_GAP_FLAG, DETECT_FLAG, DRY_RUN_FLAG,

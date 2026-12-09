@@ -11,7 +11,7 @@ rust-version.workspace = true
 description = "Shared operating-system contracts for Pohunek host processes."
 
 [dependencies]
-pohunek-paths.workspace = true
+nix = { workspace = true, features = ["user"] }
 regex.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -36,6 +36,8 @@ plist.workspace = true
 # its golden tests run on every host.
 [dev-dependencies]
 plist.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

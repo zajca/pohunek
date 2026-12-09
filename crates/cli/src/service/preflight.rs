@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
-use pohunek_paths::DAEMON_EXECUTABLE_NAME;
+use pohunek_platform::paths::DAEMON_EXECUTABLE_NAME;
 use pohunek_platform::supervisor::SEARCH_PATH_VARIABLE;
 use pohunek_service_config::preflight::{
     preflight_timeout, PreflightReport, PROBE_BUDGET, PROBE_BUDGET_FLAG, RELEASE_PLAN_FLAG,

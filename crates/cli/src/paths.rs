@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use pohunek_client::OriginSource;
-use pohunek_paths::{PathEnv, Platform};
+use pohunek_platform::paths::{PathEnv, Platform};
 
 use crate::error::CliError;
 
@@ -48,15 +48,15 @@ impl Paths {
     /// Returns [`CliError::MissingEnv`] when neither `XDG_DATA_HOME` nor `HOME`
     /// is available.
     pub(crate) fn data_home_only() -> Result<PathBuf, CliError> {
-        pohunek_paths::data_home().map_err(path_error)
+        pohunek_platform::paths::data_home().map_err(path_error)
     }
 
     /// Resolve the owner-private package registry root without runtime paths.
     pub(crate) fn plugins_dir() -> Result<PathBuf, CliError> {
-        pohunek_paths::state_home()
+        pohunek_platform::paths::state_home()
             .map(|path| {
-                path.join(pohunek_paths::APP_DIR)
-                    .join(pohunek_paths::PLUGINS_SUBDIR)
+                path.join(pohunek_platform::paths::APP_DIR)
+                    .join(pohunek_platform::paths::PLUGINS_SUBDIR)
             })
             .map_err(path_error)
     }
@@ -71,8 +71,8 @@ impl Paths {
     /// Returns [`CliError::MissingEnv`] when neither `XDG_CACHE_HOME` nor `HOME`
     /// is available.
     pub(crate) fn cache_dir_only() -> Result<PathBuf, CliError> {
-        pohunek_paths::cache_home()
-            .map(|path| path.join(pohunek_paths::APP_DIR))
+        pohunek_platform::paths::cache_home()
+            .map(|path| path.join(pohunek_platform::paths::APP_DIR))
             .map_err(path_error)
     }
 
@@ -86,8 +86,8 @@ impl Paths {
     /// Returns [`CliError::MissingEnv`] when neither `XDG_CONFIG_HOME` nor
     /// `HOME` is available.
     pub(crate) fn config_dir_only() -> Result<PathBuf, CliError> {
-        pohunek_paths::config_home()
-            .map(|path| path.join(pohunek_paths::APP_DIR))
+        pohunek_platform::paths::config_home()
+            .map(|path| path.join(pohunek_platform::paths::APP_DIR))
             .map_err(path_error)
     }
 
@@ -141,7 +141,7 @@ impl Paths {
     }
 
     /// The CLI paths of an already resolved base layout.
-    pub(crate) fn from_base(base: &pohunek_paths::BasePaths) -> Self {
+    pub(crate) fn from_base(base: &pohunek_platform::paths::BasePaths) -> Self {
         Self {
             runtime_dir: base.runtime_dir.clone(),
             socket: base.socket.clone(),
@@ -163,7 +163,7 @@ impl Paths {
     fn resolve_from(env: &PathEnv) -> Result<Self, CliError> {
         let platform = Platform::current().map_err(path_error)?;
         let effective_uid = nix::unistd::Uid::effective().as_raw();
-        let base = pohunek_paths::BasePaths::resolve_for(platform, effective_uid, env)
+        let base = pohunek_platform::paths::BasePaths::resolve_for(platform, effective_uid, env)
             .map_err(path_error)?;
         Ok(Self {
             runtime_dir: base.runtime_dir,
@@ -178,9 +178,9 @@ impl Paths {
     }
 }
 
-fn path_error(err: pohunek_paths::PathError) -> CliError {
+fn path_error(err: pohunek_platform::paths::PathError) -> CliError {
     match err {
-        pohunek_paths::PathError::MissingEnv { var } => CliError::MissingEnv { var },
+        pohunek_platform::paths::PathError::MissingEnv { var } => CliError::MissingEnv { var },
         other => CliError::Paths(other),
     }
 }

@@ -575,10 +575,10 @@ const ISOLATED_LOCALE: &str = "en_US.UTF-8";
 const ISOLATED_LOCALE: &str = "C.UTF-8";
 
 /// Longest Unix socket path Darwin accepts, terminator included. Mirrors
-/// `DARWIN_SOCKET_PATH_MAX_BYTES` in `crates/paths/src/lib.rs`.
+/// `DARWIN_SOCKET_PATH_MAX_BYTES` in `crates/platform/src/paths/mod.rs`.
 const DARWIN_SOCKET_PATH_MAX_BYTES: usize = 103;
 /// Longest Unix socket path Linux accepts, terminator included. Mirrors
-/// `LINUX_SOCKET_PATH_MAX_BYTES` in `crates/paths/src/lib.rs`.
+/// `LINUX_SOCKET_PATH_MAX_BYTES` in `crates/platform/src/paths/mod.rs`.
 const LINUX_SOCKET_PATH_MAX_BYTES: usize = 107;
 /// Socket path limit of the platform this harness runs on.
 const SOCKET_PATH_MAX_BYTES: usize = if cfg!(target_os = "macos") {
@@ -590,7 +590,7 @@ const SOCKET_PATH_MAX_BYTES: usize = if cfg!(target_os = "macos") {
 /// through `XDG_RUNTIME_DIR`.
 const ISOLATED_RUNTIME_DIRECTORY: &str = "xdg-runtime";
 /// Application directory and socket file the CLI appends to `XDG_RUNTIME_DIR`
-/// (`APP_DIR` and `SOCKET_NAME` in `crates/paths/src/lib.rs`).
+/// (`APP_DIR` and `SOCKET_NAME` in `crates/platform/src/paths/mod.rs`).
 const DAEMON_SOCKET_RELATIVE_PATH: &str = "pohunek/daemon.sock";
 /// Prefix of the production isolation directory; short because the daemon
 /// socket path below it must fit the platform limit.

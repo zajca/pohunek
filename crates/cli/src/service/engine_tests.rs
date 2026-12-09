@@ -20,7 +20,7 @@ use pohunek_daemon::session::upgrade_preflight::PreflightInputs;
 use pohunek_daemon::store::{
     DesiredState, ProjectRecord, RuntimeRecord, SessionRecord, Store as DaemonStore,
 };
-use pohunek_paths::BasePaths;
+use pohunek_platform::paths::{self, BasePaths};
 use pohunek_platform::process::{
     Error as ProcessError, ExitWatch, OwnershipMarkers, ProcessFact, StartIdentity,
 };
@@ -215,7 +215,7 @@ impl AdoptionPreflight for InProcessPreflight {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let paths = context.paths();
             let inputs = PreflightInputs {
-                store_path: paths.data_dir.join(pohunek_paths::METADATA_STORE_NAME),
+                store_path: paths.data_dir.join(paths::METADATA_STORE_NAME),
                 worker_state_root: paths.worker_state_root(),
                 plugins_dir: paths.plugins_dir(),
             };
@@ -2188,17 +2188,13 @@ fn seed_durable_metadata(paths: &BasePaths) {
 /// Backups a schema migration leaves next to the store, plus lookalikes the
 /// purge must keep.
 fn seed_schema_backups(paths: &BasePaths) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let store = std::ffi::OsStr::new(pohunek_paths::METADATA_STORE_NAME);
+    let store = std::ffi::OsStr::new(paths::METADATA_STORE_NAME);
     let backups = vec![
+        paths.data_dir.join(paths::schema_backup_name(store, 1)),
+        paths.data_dir.join(paths::schema_backup_name(store, 42)),
         paths
             .data_dir
-            .join(pohunek_paths::schema_backup_name(store, 1)),
-        paths
-            .data_dir
-            .join(pohunek_paths::schema_backup_name(store, 42)),
-        paths
-            .data_dir
-            .join(pohunek_paths::schema_backup_temp_name(store, 4242, 0)),
+            .join(paths::schema_backup_temp_name(store, 4242, 0)),
     ];
     assert_eq!(
         backups,
@@ -7920,7 +7916,7 @@ fn store_path(harness: &Harness) -> PathBuf {
         .context
         .paths()
         .data_dir
-        .join(pohunek_paths::METADATA_STORE_NAME)
+        .join(paths::METADATA_STORE_NAME)
 }
 
 /// Writes a live session through the daemon's own store and the live journal
@@ -7956,7 +7952,7 @@ fn seed_live_session_at(paths: &BasePaths, executable: &Path, session_id: &str, 
             reason: None,
         },
     };
-    DaemonStore::new(paths.data_dir.join(pohunek_paths::METADATA_STORE_NAME))
+    DaemonStore::new(paths.data_dir.join(paths::METADATA_STORE_NAME))
         .record_session(&record)
         .expect("record session");
     write_live_journal(paths, session_id, worker, executable);
@@ -8532,7 +8528,7 @@ async fn a_session_created_between_staging_and_the_swap_is_caught_by_the_late_pr
     let mut engine = harness.engine();
     engine.before_swap = Some(SwapHook(Box::new(move || {
         seed_live_session_at(&paths, &executable, SESSION, "w-1");
-        let store = paths.data_dir.join(pohunek_paths::METADATA_STORE_NAME);
+        let store = paths.data_dir.join(paths::METADATA_STORE_NAME);
         let body = std::fs::read_to_string(&store).expect("read store");
         let mut line: serde_json::Value = serde_json::from_str(body.trim()).expect("line");
         line.as_object_mut().expect("record").remove("runtime");
@@ -8702,7 +8698,7 @@ async fn a_refused_resume_at_registering_never_touches_the_daemon_and_stays_resu
     let mut resumed = harness.engine();
     resumed.before_swap = Some(SwapHook(Box::new(move || {
         seed_live_session_at(&paths, &executable, SESSION, "w-1");
-        let store = paths.data_dir.join(pohunek_paths::METADATA_STORE_NAME);
+        let store = paths.data_dir.join(paths::METADATA_STORE_NAME);
         let body = std::fs::read_to_string(&store).expect("read store");
         let mut line: serde_json::Value = serde_json::from_str(body.trim()).expect("line");
         line.as_object_mut().expect("record").remove("runtime");
@@ -10569,8 +10565,8 @@ impl Tamper {
         let chmod = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
         };
-        let daemon = dir.join(pohunek_paths::DAEMON_EXECUTABLE_NAME);
-        let worker = dir.join(pohunek_paths::WORKER_EXECUTABLE_NAME);
+        let daemon = dir.join(paths::DAEMON_EXECUTABLE_NAME);
+        let worker = dir.join(paths::WORKER_EXECUTABLE_NAME);
         match self {
             Self::GroupWritableDirectory => {
                 chmod(dir, 0o775);

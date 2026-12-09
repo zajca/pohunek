@@ -15,6 +15,10 @@ mod executable_trust_reasons;
 mod executable_trust_root;
 #[path = "launchd.rs"]
 mod launchd;
+#[path = "logging_rotation.rs"]
+mod logging_rotation;
+#[path = "paths_contract.rs"]
+mod paths_contract;
 #[path = "process_lineage.rs"]
 mod process_lineage;
 #[path = "process_placement.rs"]

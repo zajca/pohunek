@@ -173,15 +173,17 @@ impl Supervisor for SubprocessWorkerLauncher {
                     // XDG bases are owner-managed and may legitimately be 0755.
                     // Creating the private application child also creates a
                     // missing base without ever repairing an existing entry.
-                    prepare_private_directory(&Path::new(base).join(pohunek_paths::APP_DIR))?;
+                    prepare_private_directory(
+                        &Path::new(base).join(pohunek_platform::paths::APP_DIR),
+                    )?;
                 }
             }
             for key in ["XDG_RUNTIME_DIR", "XDG_STATE_HOME"] {
                 if let Some(base) = definition.environment().get(key) {
                     prepare_private_directory(
                         &Path::new(base)
-                            .join(pohunek_paths::APP_DIR)
-                            .join(pohunek_paths::WORKERS_SUBDIR),
+                            .join(pohunek_platform::paths::APP_DIR)
+                            .join(pohunek_platform::paths::WORKERS_SUBDIR),
                     )?;
                 }
             }
@@ -792,7 +794,7 @@ mod test_support {
                 let socket_path = self
                     .runtime_root
                     .join(session_id)
-                    .join(pohunek_paths::WORKER_SOCKET_NAME);
+                    .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
                 let sequence = WORKER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
                 let worker_id = format!("worker-test-{sequence}");
                 let state_dir = self.state_root.join(session_id);
@@ -803,7 +805,8 @@ mod test_support {
                     socket_path,
                     journal_path: state_dir.join(format!("{worker_id}.json")),
                     daemon_socket_path: self.daemon_socket.clone(),
-                    hook_trace_path: state_dir.join(pohunek_logging::config::HOOK_TRACE_FILE_NAME),
+                    hook_trace_path: state_dir
+                        .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
                     config: WorkerConfig::new(),
                 };
                 let deadline = tokio::time::Instant::now() + FORKED_LOCK_RELEASE_BOUND;

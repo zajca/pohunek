@@ -7337,12 +7337,12 @@ async fn delete_session_logs_removes_the_worker_log_family() {
         ..SessionRegistryConfig::default()
     });
     let session_id = SessionId("s-cleanup".to_owned());
-    let files =
-        pohunek_logging::config::worker_files(&session_id.0).expect("safe managed session id");
-    let mut writer = pohunek_logging::Writer::open(
+    let files = pohunek_platform::logging::config::worker_files(&session_id.0)
+        .expect("safe managed session id");
+    let mut writer = pohunek_platform::logging::Writer::open(
         &log_dir,
         files,
-        pohunek_logging::config::worker_policy().expect("valid application policy"),
+        pohunek_platform::logging::config::worker_policy().expect("valid application policy"),
     )
     .expect("open worker log family");
     writer.write_all(b"{\"worker\":\"running\"}\n").unwrap();
@@ -11649,7 +11649,7 @@ async fn codex_hook_journal_survives_daemon_reconciliation() {
         .expect("persist pre-observation daemon snapshot");
     let socket_path = worker_runtime_root
         .join(&created.id.0)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let reconnected = Worker::connect_discovered(&socket_path, "replacement-daemon")
         .await
         .expect("reconnect worker");
@@ -11943,7 +11943,7 @@ async fn a_worker_without_a_journaled_schema_is_reprojected_with_the_runtime_sch
         .expect("persist pre-observation daemon snapshot");
     let socket_path = worker_runtime_root
         .join(&created.id.0)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let reconnected = Worker::connect_discovered(&socket_path, "replacement-daemon")
         .await
         .expect("reconnect worker");
@@ -24280,7 +24280,7 @@ fn tombstones_in(root: &std::path::Path) -> Vec<String> {
         .expect("read the worker state root")
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(pohunek_paths::WORKER_TOMBSTONE_PREFIX))
+        .filter(|name| name.starts_with(pohunek_platform::paths::WORKER_TOMBSTONE_PREFIX))
         .collect()
 }
 
@@ -25466,7 +25466,7 @@ async fn daemon_shutdown_does_not_wait_the_connect_deadline_for_an_exited_worker
 #[tokio::test]
 async fn create_refuses_a_worker_socket_that_cannot_be_bound_before_writing_anything() {
     let store_path = temp_store_path("socket-too-long");
-    let limit = pohunek_paths::Platform::current()
+    let limit = pohunek_platform::paths::Platform::current()
         .expect("supported test platform")
         .socket_path_max_bytes();
     let base = pohunek_test_support::temp_root();
@@ -25474,7 +25474,7 @@ async fn create_refuses_a_worker_socket_that_cannot_be_bound_before_writing_anyt
     let published_tail = format!(
         "/s-{}/{}",
         "0".repeat(26),
-        pohunek_paths::WORKER_SOCKET_NAME
+        pohunek_platform::paths::WORKER_SOCKET_NAME
     );
     // The published socket sits exactly at the limit, so only the longer
     // staged bind path is over it.
@@ -34417,7 +34417,7 @@ async fn managed_search_skips_a_worker_that_predates_output_search() {
         .expect("the test registry owns a runtime root");
     let socket_path = runtime_root
         .join(&created.id.0)
-        .join(pohunek_paths::WORKER_SOCKET_NAME);
+        .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
     let previous = Worker::connect_with_range(
         &socket_path,
         &created.id.0,

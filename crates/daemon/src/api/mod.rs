@@ -59,9 +59,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use overlay::OverlayTransport;
-use pohunek_paths::{validate_staged_socket_path, Platform, SocketKind, STAGED_SOCKET_PREFIX};
 use pohunek_platform::filesystem::{
     EntryIdentity, EntryKind, FsError, MoveOutcome, StageOutcome, TrustedDir,
+};
+use pohunek_platform::paths::{
+    validate_staged_socket_path, Platform, SocketKind, STAGED_SOCKET_PREFIX,
 };
 
 use crate::error::DaemonError;

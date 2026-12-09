@@ -34,7 +34,7 @@ pub use overlay_config::{
     MIN_CONNECTING_STALE_SECS, MIN_READ_CONNECT_TIMEOUT_MS, MIN_READ_DEADLINE_MS,
     OVERLAY_CONFIG_FILE, REMOTE_PORT_ENV,
 };
-pub use pohunek_paths::{PathEnv, PathError, Platform, UnsafeEndpointReason};
+pub use pohunek_platform::paths::{PathEnv, PathError, Platform, UnsafeEndpointReason};
 pub use protocol;
 pub use ssh::{
     HostConfig, HostEntry, HostTransport, SshHost, SshStream, ADMITTED_OPTION_KEYS,

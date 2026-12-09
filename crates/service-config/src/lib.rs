@@ -253,11 +253,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use pohunek_paths::{
+use pohunek_platform::filesystem::{FsError, TrustedDir};
+use pohunek_platform::paths::{
     is_normalized_absolute, valid_install_version, BasePaths, InstallLayout,
     MAX_INSTALL_VERSION_BYTES,
 };
-use pohunek_platform::filesystem::{FsError, TrustedDir};
 use pohunek_platform::shell_env::SearchPath;
 use pohunek_platform::supervisor::{
     Namespace, MAX_JOB_TIMEOUT, MAX_JOB_VALUE_BYTES, MAX_OPEN_FILES, MIN_OPEN_FILES,
@@ -2892,7 +2892,7 @@ fn keep_unknown_keys(
 /// `cache_dir` is the application cache directory (`<XDG_CACHE_HOME>/pohunek`).
 #[must_use]
 pub fn default_session_tmp_root(cache_dir: &Path) -> PathBuf {
-    cache_dir.join(pohunek_paths::SESSION_TMP_SUBDIR)
+    cache_dir.join(pohunek_platform::paths::SESSION_TMP_SUBDIR)
 }
 
 /// [`default_session_tmp_root`] of `cache_dir` as the on-disk string, validated
