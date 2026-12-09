@@ -445,8 +445,11 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)):
 
     1. A pull request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index`
-       to `vX.Y.Z`, the released core tag, never a tag behind it. Owner GO to
-       merge; the merge publishes, because the sign job signs on merge.
+       to `vX.Y.Z`, the released core tag. A `CORE_TAG` behind the release
+       blocks the entry pull request of step 2: `scripts/admit` checks the
+       entry's `core` range against the version `CORE_TAG` names, and
+       `core = ">=X.Y.0, <X.(Y+1).0"` does not admit an older minor. Owner GO
+       to merge; the merge publishes, because the sign job signs on merge.
        Before asking for the GO:
 
        - The index builds the core's `xtask` with
@@ -454,8 +457,8 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
          `libghostty` feature needs `LIBGHOSTTY_VT_DIR`, which a fresh core
          checkout does not have). Build `vX.Y.Z` that way in a fresh checkout
          first: the pull request's own `admission` run executes only `plan`
-         and `verdict`, so the first CI build of the new core is the `sign`
-         run the merge starts, and that run publishes.
+         and `verdict`, so the first build of the new core at `CORE_TAG` is
+         the `sign` run the merge starts, and that run publishes.
        - If the release changed the `xtask index` commands the index calls
          (a flag, a default, a refusal), the wrapper change lands in the
          same pull request as the `CORE_TAG` move, as `--scope` did with

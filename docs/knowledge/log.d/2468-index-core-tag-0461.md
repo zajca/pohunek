@@ -14,8 +14,9 @@
   `cargo build --locked -p xtask --no-default-features`. `xtask` enables the
   `libghostty` feature by default since that release, the feature links the
   prebuilt library named by `LIBGHOSTTY_VT_DIR`, and a fresh core checkout has
-  none, so the plain build fails. That is what the index repository's daily
-  `reprove` run failed on from `v0.46.0` on, and what would
+  none, so the plain build fails. The index repository's daily `reprove` run,
+  which builds the newest core release rather than `CORE_TAG`, failed on it
+  once, on 2026-12-08 when that release was `v0.46.0`; the same build would
   have stopped `sign`, `admission` and step 5 of `scripts/admit` on any 0.46
   `CORE_TAG`. All ten build sites carry the flag (`sign.yml`, `admission.yml`,
   `reprove.yml`, `scripts/sign-build`, `scripts/admit`); at `v0.45.0` it
