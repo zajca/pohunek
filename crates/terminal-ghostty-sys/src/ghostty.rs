@@ -36,6 +36,7 @@
     reason = "this module is the safe wrapper around the libghostty-vt C API"
 )]
 
+use std::cell::Cell;
 use std::ffi::{c_int, c_void, CStr};
 use std::ptr;
 
@@ -128,6 +129,96 @@ pub struct HeadlessTerminal {
     /// derived from a moved `Box`.
     state: *mut CallbackState,
     cell_px: u32,
+    /// Cached render state of [`HeadlessTerminal::visible_text`], NULL until
+    /// the first read; freed in `Drop` before the terminal it reads.
+    render: Cell<ffi::RenderState>,
+}
+
+/// One render-state row iterator, freed when it goes out of scope so a failed
+/// read never leaks it.
+struct RowIterator(ffi::RowIterator);
+
+impl RowIterator {
+    /// Creates an unpopulated iterator.
+    fn new() -> Result<Self, GhosttyError> {
+        let mut iterator: ffi::RowIterator = ptr::null_mut();
+        // SAFETY: a NULL allocator selects the default allocator; the call
+        // writes one live handle, owned by the returned guard.
+        check("render_state_row_iterator_new", unsafe {
+            ffi::ghostty_render_state_row_iterator_new(ptr::null(), &raw mut iterator)
+        })?;
+        Ok(Self(iterator))
+    }
+
+    /// Points the iterator at the viewport rows of `state`.
+    fn populate(&mut self, state: ffi::RenderState) -> Result<(), GhosttyError> {
+        // SAFETY: both handles are live; the key fills this pre-allocated
+        // iterator with the state's rows and leaves ownership with the caller.
+        check("render_state_get row iterator", unsafe {
+            ffi::ghostty_render_state_get(
+                state,
+                ffi::RENDER_STATE_DATA_ROW_ITERATOR,
+                ptr::from_mut(&mut self.0).cast(),
+            )
+        })
+    }
+
+    /// Moves to the next viewport row, top to bottom.
+    fn next(&mut self) -> bool {
+        // SAFETY: the handle is live and owned by this guard.
+        unsafe { ffi::ghostty_render_state_row_iterator_next(self.0) }
+    }
+
+    /// The raw cells of the current row, borrowed from the render state.
+    fn cells(&self) -> Result<&[ffi::Packed], GhosttyError> {
+        let mut view = ffi::CellsView {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        // SAFETY: the iterator is positioned on a row; the key fills `view`
+        // with a borrow of that row's cells.
+        check("render_state_row_get cells", unsafe {
+            ffi::ghostty_render_state_row_get(
+                self.0,
+                ffi::RENDER_ROW_DATA_CELLS_RAW,
+                ptr::from_mut(&mut view).cast(),
+            )
+        })?;
+        if view.len == 0 {
+            return Ok(&[]);
+        }
+        // SAFETY: a successful read promises `view.len` contiguous cell values,
+        // borrowed from the render state, which the caller does not update
+        // before it stops reading this slice.
+        Ok(unsafe { std::slice::from_raw_parts(view.ptr, view.len) })
+    }
+
+    /// Whether the current row soft-wraps into the next one.
+    fn wrapped(&self) -> Result<bool, GhosttyError> {
+        let mut row: ffi::Packed = 0;
+        // SAFETY: the iterator is positioned on a row; the key writes the raw
+        // row value.
+        check("render_state_row_get raw", unsafe {
+            ffi::ghostty_render_state_row_get(
+                self.0,
+                ffi::RENDER_ROW_DATA_RAW,
+                ptr::from_mut(&mut row).cast(),
+            )
+        })?;
+        let mut wrapped = false;
+        // SAFETY: the key outputs a `bool` for the row value just read.
+        check("row_get wrap", unsafe {
+            ffi::ghostty_row_get(row, ffi::ROW_DATA_WRAP, ptr::from_mut(&mut wrapped).cast())
+        })?;
+        Ok(wrapped)
+    }
+}
+
+impl Drop for RowIterator {
+    fn drop(&mut self) {
+        // SAFETY: the handle is live and owned by this guard.
+        unsafe { ffi::ghostty_render_state_row_iterator_free(self.0) };
+    }
 }
 
 impl std::fmt::Debug for HeadlessTerminal {
@@ -231,6 +322,7 @@ impl HeadlessTerminal {
             handle,
             state: Box::into_raw(Box::default()),
             cell_px: config.cell_px,
+            render: Cell::new(ptr::null_mut()),
         };
         terminal.configure(config)?;
         Ok(terminal)
@@ -609,55 +701,139 @@ impl HeadlessTerminal {
     /// previous one instead of breaking the line, and trailing line breaks
     /// are removed.
     ///
+    /// The cells come from the library's render state, the frame view of the
+    /// grid, rather than from one grid reference per cell: a grid reference
+    /// resolves a screen position in the page list on every read, so a
+    /// repaint of a 50x200 screen cost 429 µs on the `repaint_subscriber`
+    /// benchmark of issue #2247, and 411 µs of it was this function (issue
+    /// #2751). The render state hands out one borrowed view of a row's raw
+    /// cells ([`ffi::CellsView`]), and one `cell_get` per cell reads what the
+    /// text needs; a cell that holds a grapheme cluster is the only one that
+    /// still goes through a grid reference, because the cluster's codepoints
+    /// live outside the raw cell.
+    ///
     /// For the history view — the same text plus the scrollback rows the
     /// library retained — use [`HeadlessTerminal::format_plain`].
     ///
     /// # Errors
     ///
-    /// Returns a [`GhosttyError`] when the size, a row flag or a cell read
-    /// fails.
+    /// Returns a [`GhosttyError`] when the render state or a cell read fails.
     pub fn visible_text(&self) -> Result<String, GhosttyError> {
-        let (rows, cols) = self.size()?;
-        let mut wrapped = Vec::with_capacity(usize::from(rows));
-        for row in 0..rows {
-            wrapped.push(self.row_wrapped(row)?);
-        }
+        let state = self.render_state()?;
+        injected_read_fault("render_state_update")?;
+        // SAFETY: both handles are live; the update refreshes the state from
+        // the terminal and does not touch `self.render`.
+        check("render_state_update", unsafe {
+            ffi::ghostty_render_state_update(state, self.handle)
+        })?;
+        let mut iterator = RowIterator::new()?;
+        iterator.populate(state)?;
         let mut text = String::new();
         let mut wrapping = false;
-        for row in 0..rows {
+        let mut row: u16 = 0;
+        while iterator.next() {
+            injected_read_fault("render_state_row")?;
+            let cells = iterator.cells()?;
+            let wrapped = iterator.wrapped()?;
             let mut prev_was_wide = false;
             let mut prev_col: u16 = 0;
-            for col in 0..cols {
-                let cell = self.cell(row, col)?;
+            for (index, cell) in cells.iter().enumerate() {
+                // A terminal row is at most `u16::MAX` cells wide, so the
+                // conversion cannot fail for a row the library reports.
+                let Ok(col) = u16::try_from(index) else {
+                    break;
+                };
+                injected_read_fault("cell_get")?;
+                let mut codepoint: u32 = 0;
+                // SAFETY: `cell` is one value of the current row's view, and
+                // the key documents a `uint32_t` output.
+                check("cell_get codepoint", unsafe {
+                    ffi::ghostty_cell_get(
+                        *cell,
+                        ffi::CELL_DATA_CODEPOINT,
+                        ptr::from_mut(&mut codepoint).cast(),
+                    )
+                })?;
+                let mut wide: c_int = 0;
+                // SAFETY: as above; the key documents a `GhosttyCellWide`
+                // output, which is an `int`.
+                check("cell_get wide", unsafe {
+                    ffi::ghostty_cell_get(
+                        *cell,
+                        ffi::CELL_DATA_WIDE,
+                        ptr::from_mut(&mut wide).cast(),
+                    )
+                })?;
                 if prev_was_wide {
                     // The spacer half of a wide cell emits nothing.
                     prev_was_wide = false;
                     continue;
                 }
-                prev_was_wide = cell.wide;
-                if !cell.text.is_empty() {
-                    for _ in 0..(col - prev_col) {
-                        text.push(' ');
-                    }
-                    prev_col = col;
-                    text.push_str(&cell.text);
-                    prev_col += if cell.wide { 2 } else { 1 };
+                prev_was_wide = wide == ffi::CELL_WIDE_WIDE;
+                if codepoint == 0 {
+                    continue;
                 }
+                let mut content_tag: c_int = ffi::CELL_CONTENT_CODEPOINT;
+                // SAFETY: as above; the key documents a
+                // `GhosttyCellContentTag` output, which is an `int`.
+                check("cell_get content tag", unsafe {
+                    ffi::ghostty_cell_get(
+                        *cell,
+                        ffi::CELL_DATA_CONTENT_TAG,
+                        ptr::from_mut(&mut content_tag).cast(),
+                    )
+                })?;
+                for _ in 0..(col - prev_col) {
+                    text.push(' ');
+                }
+                prev_col = col;
+                if content_tag == ffi::CELL_CONTENT_CODEPOINT {
+                    text.push(char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER));
+                } else {
+                    // A grapheme cluster: its extra codepoints are not in the
+                    // raw cell, so read the whole cluster through its grid
+                    // reference, like every cell was read before issue #2751.
+                    let grid_ref = self.grid_ref(row, col)?;
+                    text.push_str(&Self::graphemes(&grid_ref)?);
+                }
+                prev_col += if wide == ffi::CELL_WIDE_WIDE { 2 } else { 1 };
             }
             // An empty row that continues the previous soft-wrapped line still
             // breaks the text line, as in the vt100 grid.
             if prev_col == 0 && wrapping {
                 text.push('\n');
             }
-            if !wrapped[usize::from(row)] {
+            if !wrapped {
                 text.push('\n');
             }
-            wrapping = wrapped[usize::from(row)];
+            wrapping = wrapped;
+            row = row.saturating_add(1);
         }
         while text.ends_with('\n') {
             text.pop();
         }
         Ok(text)
+    }
+
+    /// The cached render state of [`HeadlessTerminal::visible_text`].
+    ///
+    /// Creating a render state allocates the whole frame view, which measured
+    /// 43 µs on a 50x200 screen; every later update after output costs about
+    /// 1.4 µs. One state per terminal therefore keeps the per-snapshot cost on
+    /// the update path (issue #2751).
+    fn render_state(&self) -> Result<ffi::RenderState, GhosttyError> {
+        let cached = self.render.get();
+        if !cached.is_null() {
+            return Ok(cached);
+        }
+        let mut state: ffi::RenderState = ptr::null_mut();
+        // SAFETY: a NULL allocator selects the default allocator; the call
+        // writes one live handle, freed in `Drop`.
+        check("render_state_new", unsafe {
+            ffi::ghostty_render_state_new(ptr::null(), &raw mut state)
+        })?;
+        self.render.set(state);
+        Ok(state)
     }
 
     /// The full text, without styling: the history view.
@@ -809,6 +985,10 @@ impl Drop for HeadlessTerminal {
         // and is freed only after the terminal, so no callback can run on a
         // freed state.
         unsafe {
+            let render = self.render.get();
+            if !render.is_null() {
+                ffi::ghostty_render_state_free(render);
+            }
             ffi::ghostty_terminal_free(self.handle);
             drop(Box::from_raw(self.state));
         }

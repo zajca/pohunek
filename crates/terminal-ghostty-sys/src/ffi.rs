@@ -44,6 +44,10 @@ pub type GhosttyResult = c_int;
 pub type Terminal = *mut c_void;
 /// `GhosttyFormatter`: opaque handle.
 pub type Formatter = *mut c_void;
+/// `GhosttyRenderState`: opaque handle.
+pub type RenderState = *mut c_void;
+/// `GhosttyRenderStateRowIterator`: opaque handle.
+pub type RowIterator = *mut c_void;
 /// `GhosttyCell` and `GhosttyRow`: packed 64-bit values.
 pub type Packed = u64;
 
@@ -91,6 +95,15 @@ pub struct GridRef {
     pub node: *mut c_void,
     pub x: u16,
     pub y: u16,
+}
+
+/// `GhosttyCellsView`: a borrowed view of `len` contiguous raw cell values.
+/// `screen.h` freezes it at two words on 64-bit targets.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CellsView {
+    pub ptr: *const Packed,
+    pub len: usize,
 }
 
 /// `GhosttySelection`: the cells at both ends (both included) and whether the
@@ -182,8 +195,20 @@ pub const DATA_SCROLLBACK_ROWS: c_int = 15;
 pub const SCREEN_ALTERNATE: c_int = 1;
 
 // `GhosttyCellData` and `GhosttyRowData`.
+pub const CELL_DATA_CODEPOINT: c_int = 1;
+pub const CELL_DATA_CONTENT_TAG: c_int = 2;
 pub const CELL_DATA_WIDE: c_int = 3;
 pub const ROW_DATA_WRAP: c_int = 1;
+
+// `GhosttyCellContentTag`: a cell that carries text inline is a single
+// codepoint; a grapheme cluster's extra codepoints are not in the raw cell.
+pub const CELL_CONTENT_CODEPOINT: c_int = 0;
+
+// `GhosttyRenderStateData`, `GhosttyRenderStateRowData` and the zero overscan
+// the repaint reads with: the row iterator then visits exactly the viewport.
+pub const RENDER_STATE_DATA_ROW_ITERATOR: c_int = 4;
+pub const RENDER_ROW_DATA_RAW: c_int = 2;
+pub const RENDER_ROW_DATA_CELLS_RAW: c_int = 5;
 
 // `GhosttyCellWide`.
 pub const CELL_WIDE_WIDE: c_int = 1;
@@ -316,6 +341,29 @@ extern "C" {
         out_len: *mut usize,
     ) -> GhosttyResult;
     pub fn ghostty_formatter_free(formatter: Formatter);
+
+    pub fn ghostty_render_state_new(
+        allocator: *const c_void,
+        state: *mut RenderState,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_free(state: RenderState);
+    pub fn ghostty_render_state_update(state: RenderState, terminal: Terminal) -> GhosttyResult;
+    pub fn ghostty_render_state_get(
+        state: RenderState,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_row_iterator_new(
+        allocator: *const c_void,
+        out_iterator: *mut RowIterator,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_row_iterator_free(iterator: RowIterator);
+    pub fn ghostty_render_state_row_iterator_next(iterator: RowIterator) -> bool;
+    pub fn ghostty_render_state_row_get(
+        iterator: RowIterator,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
 }
 
 // The mirrors above match the layout the C compiler computed for the target.
@@ -332,6 +380,10 @@ const _: () = {
     assert!(offset_of!(Selection, end) == layout::GRID_REF_SIZE);
     assert!(size_of::<GhosttyString>() == layout::STRING_SIZE);
     assert!(align_of::<GhosttyString>() == layout::STRING_ALIGN);
+    assert!(size_of::<CellsView>() == layout::CELLS_VIEW_SIZE);
+    assert!(align_of::<CellsView>() == layout::CELLS_VIEW_ALIGN);
+    assert!(offset_of!(CellsView, ptr) == layout::CELLS_VIEW_PTR_OFFSET);
+    assert!(offset_of!(CellsView, len) == layout::CELLS_VIEW_LEN_OFFSET);
     assert!(size_of::<ClipboardContent>() == layout::CLIPBOARD_CONTENT_SIZE);
     assert!(align_of::<ClipboardContent>() == layout::CLIPBOARD_CONTENT_ALIGN);
     assert!(size_of::<ClipboardWrite>() == layout::CLIPBOARD_WRITE_SIZE);
