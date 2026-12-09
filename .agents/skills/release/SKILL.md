@@ -445,8 +445,26 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)):
 
     1. A pull request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index`
-       to `vX.Y.Z`. Owner GO to merge; the merge publishes, because the sign
-       job signs on merge.
+       to `vX.Y.Z`, the released core tag (never a tag behind it: the file
+       sat at `v0.45.0` through 0.46.0 and the daily `reprove` run was red
+       the whole time). Owner GO to merge; the merge publishes, because the
+       sign job signs on merge. Before asking for the GO:
+
+       - The index builds the core's `xtask` with
+         `cargo build --locked -p xtask --no-default-features` (the default
+         `libghostty` feature needs `LIBGHOSTTY_VT_DIR`, which a fresh core
+         checkout does not have). Build `vX.Y.Z` that way in a fresh checkout
+         first: the pull request's own `admission` run executes only `plan`
+         and `verdict`, so the first CI build of the new core is the `sign`
+         run the merge starts, and that run publishes.
+       - If the release changed the `xtask index` commands the index calls
+         (a flag, a default, a refusal), the wrapper change lands in the
+         same pull request as the `CORE_TAG` move, as `--scope` did with
+         `v0.46.1`.
+       - Show that the official documents do not change: run
+         `scripts/sign-build official official <work> <sequence>` on `main`
+         and on the branch with the same sequence and `cmp` the two
+         `unsigned-v*.json` and `message-v*.bin` pairs.
     2. After it merges, a pull request adding
        `official/pohunek.context.assistant/X.Y.Z.toml` with
        `kind = "context"`, the release URL, the `SHA256SUMS` digest, both

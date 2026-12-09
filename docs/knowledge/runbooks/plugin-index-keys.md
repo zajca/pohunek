@@ -210,20 +210,27 @@ the index repository and `index-sign-verified` holds no
 `INDEX_SIGNING_KEY_VERIFIED`. While either half is missing the verified jobs of
 `sign.yml` are inert, `build-verified` printing `publish=false` and
 `sign-verified` exiting 0 with one notice, so no run fails over the missing
-half. Finishing both halves does not yet make the tier publish: `sign.yml`
-runs `xtask` at its `CORE_TAG`, still `v0.45.0`, a release that knows one tier
-and whose `index build` has no scope check at all, so `build-verified` succeeds
-and `sign-verified` really signs the verified documents with the verified
-key. The refusal comes one job later: `attach-verified` re-verifies the
-document through `verify_index` -> `check_key_record`
-(`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
-record whose scope is not `official`, so the signature is produced and never
-published. The tier publishes only
-after the index repository bumps `CORE_TAG` past `v0.45.0` to a core release
-that carries the tier-aware `index build`, and passes `--scope verified` to
-that tier's `index build`, `index attach` and `index verify`; on this core all
-three default to `official` and refuse the mismatch
-(`crates/xtask/src/plugin_index/build.rs:223`).
+half. The two halves are all the tier waits for: `sign.yml` runs `xtask` at its
+`CORE_TAG`, `v0.46.1`, a core release whose `index build`, `index attach` and
+`index verify` take `--scope`, and the index repository passes the tier
+through. `scripts/sign-build` gives its tier to both `index build` calls,
+`attach-verified` passes `--scope verified` to `index attach` and
+`index verify`, and `verify-live` passes the scope of the tier it re-queries.
+All three commands default to `official`, and `index build` refuses a key
+record of the other tier (`crates/xtask/src/plugin_index/build.rs:223`), so
+the official chain needs no flag and a verified record can never end up in an
+official document. The verified chain has run only as far as `index build`
+with a throwaway key record; its first run with a real verified signature,
+through `attach-verified`, `publish` and `verify-live`, is the first run after
+the ceremony.
+
+The index repository builds the core's `xtask` with
+`cargo build --locked -p xtask --no-default-features` in every workflow and
+script (`sign.yml`, `admission.yml`, `reprove.yml`, `scripts/sign-build`,
+`scripts/admit`). From core `v0.46.0` on, `xtask` enables the `libghostty`
+feature by default, and that feature links the prebuilt library named by
+`LIBGHOSTTY_VT_DIR`, which a fresh core checkout does not have; no `index` or
+`plugin` command uses the terminal model the feature selects.
 
 ## 3. Rotate or revoke after a leak or loss
 
