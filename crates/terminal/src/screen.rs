@@ -9,6 +9,8 @@
 
 use unicode_width::UnicodeWidthChar;
 
+use crate::lines;
+
 const SCROLLBACK_LINES: usize = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,65 +152,77 @@ impl ScreenTracker {
         self.draw_parser = self.draw_parser.as_ref().map(|_| vte::Parser::new());
     }
 
+    /// Scrapes every visible row once, trimmed of trailing blank cells.
+    ///
+    /// Each row is built into a buffer pre-sized to the terminal width and
+    /// truncated in place. A caller that reads several regions of one screen
+    /// scrapes once and passes these rows to every [`crate::lines`] extractor.
     #[must_use]
-    pub(crate) fn visible_lines(&self) -> Vec<String> {
+    pub fn visible_lines(&self) -> Vec<String> {
         let (rows, cols) = self.parser.screen().size();
 
-        (0..rows).map(|row| self.trimmed_line(row, cols)).collect()
+        (0..rows)
+            .map(|row| {
+                let mut line = String::with_capacity(usize::from(cols));
+                self.push_columns(&mut line, row, 0, cols);
+                // Only spaces: blank cells render as ' ', other whitespace is content.
+                line.truncate(line.trim_end_matches(' ').len());
+                line
+            })
+            .collect()
     }
 
     #[must_use]
     pub fn bottom_lines(&self, count: usize) -> ScreenRegion {
-        let lines = self.visible_lines();
-        let start = lines.len().saturating_sub(count);
-
         ScreenRegion {
-            lines: lines[start..].to_vec(),
+            lines: lines::bottom_lines(&self.visible_lines(), count).to_vec(),
         }
     }
 
     #[must_use]
     pub fn bottom_non_empty_lines(&self, count: usize) -> ScreenRegion {
-        let mut lines = self
-            .visible_lines()
-            .into_iter()
-            .rev()
-            .filter(|line| !line.is_empty())
-            .take(count)
-            .collect::<Vec<_>>();
-        lines.reverse();
-
-        ScreenRegion { lines }
+        ScreenRegion {
+            lines: lines::bottom_non_empty_lines(&self.visible_lines(), count)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        }
     }
 
     /// Returns the first non-empty visible lines, counting from the top.
     #[must_use]
     pub fn top_non_empty_lines(&self, count: usize) -> ScreenRegion {
-        let lines = self
-            .visible_lines()
-            .into_iter()
-            .filter(|line| !line.is_empty())
-            .take(count)
-            .collect();
-
-        ScreenRegion { lines }
+        ScreenRegion {
+            lines: lines::top_non_empty_lines(&self.visible_lines(), count)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        }
     }
 
-    /// Returns a raw terminal-column slice with blank cells preserved.
+    /// Returns a raw terminal-column slice with blank cells preserved; see
+    /// [`Self::push_columns`] for the cell rules.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn slice_columns(&self, row: u16, start_col: u16, width: u16) -> String {
+        let mut text = String::new();
+        self.push_columns(&mut text, row, start_col, width);
+        text
+    }
+
+    /// Appends a raw terminal-column slice to `text`, blank cells as spaces.
     ///
     /// Wide glyphs are emitted only when the requested range includes both
     /// terminal cells. Clipped wide glyph cells and continuation cells are
     /// represented with spaces so region geometry remains stable.
-    #[must_use]
-    pub(crate) fn slice_columns(&self, row: u16, start_col: u16, width: u16) -> String {
+    fn push_columns(&self, text: &mut String, row: u16, start_col: u16, width: u16) {
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
         if row >= rows || start_col >= cols || width == 0 {
-            return String::new();
+            return;
         }
 
         let end_col = start_col.saturating_add(width).min(cols);
-        let mut text = String::new();
         let mut col = start_col;
 
         while col < end_col {
@@ -239,154 +253,45 @@ impl ScreenTracker {
 
             col += if cell.is_wide() { 2 } else { 1 };
         }
-
-        text
     }
 
     #[must_use]
     pub fn recent_text(&self) -> String {
-        let mut lines = self.visible_lines();
-        while lines.last().is_some_and(std::string::String::is_empty) {
-            lines.pop();
-        }
-
-        lines.join("\n")
+        lines::recent_text(&self.visible_lines())
     }
 
-    /// Visible text after the last prompt-marker line.
-    ///
-    /// Mirrors herdr's `after_last_prompt_marker`: returns the lines following
-    /// the last Codex-style prompt marker, or the whole visible text when no
-    /// marker is present.
+    /// Visible text after the last prompt-marker line; see
+    /// [`lines::after_last_prompt_marker`].
     #[must_use]
     pub fn after_last_prompt_marker(&self) -> String {
-        let lines = self.visible_lines();
-        match lines
-            .iter()
-            .rposition(|line| Self::is_prompt_marker_line(line))
-        {
-            Some(index) => lines[index + 1..].join("\n"),
-            None => lines.join("\n"),
-        }
+        lines::after_last_prompt_marker(&self.visible_lines())
     }
 
-    /// Whether the visible grid holds a prompt box: a top border, which is the
-    /// second horizontal rule counting from the bottom.
-    ///
-    /// The structural fact behind an empty [`Self::prompt_box_body`] that an
-    /// empty composer and an absent one share.
+    /// Whether the visible grid holds a prompt box; see
+    /// [`lines::has_prompt_box`].
     #[must_use]
     pub fn has_prompt_box(&self) -> bool {
-        Self::prompt_box_top_border_index(&self.visible_lines()).is_some()
+        lines::has_prompt_box(&self.visible_lines())
     }
 
-    /// Visible text inside the prompt box body.
-    ///
-    /// Mirrors herdr's `prompt_box_body`: the lines between the prompt-box top
-    /// border (the second horizontal rule counting from the bottom) and the next
-    /// horizontal rule below it. Returns an empty string when no box is present.
+    /// Visible text inside the prompt box body; see [`lines::prompt_box_body`].
     #[must_use]
     pub fn prompt_box_body(&self) -> String {
-        let lines = self.visible_lines();
-        let Some(top) = Self::prompt_box_top_border_index(&lines) else {
-            return String::new();
-        };
-
-        let end = lines[top + 1..]
-            .iter()
-            .position(|line| Self::is_horizontal_rule(line))
-            .map_or(lines.len(), |relative| top + 1 + relative);
-
-        lines[top + 1..end].join("\n")
+        lines::prompt_box_body(&self.visible_lines())
     }
 
-    /// Returns the last non-empty line above the prompt-box top border.
-    ///
-    /// Returns an empty string when no Codex-style prompt box is present or no
-    /// content remains above its top border.
+    /// Returns the last non-empty line above the prompt-box top border; see
+    /// [`lines::last_non_empty_above_prompt_box`].
     #[must_use]
     pub fn last_non_empty_above_prompt_box(&self) -> String {
-        let lines = self.visible_lines();
-        let Some(top_border) = Self::prompt_box_top_border_index(&lines) else {
-            return String::new();
-        };
-
-        lines[..top_border]
-            .iter()
-            .rev()
-            .find(|line| !line.is_empty())
-            .cloned()
-            .unwrap_or_default()
+        lines::last_non_empty_above_prompt_box(&self.visible_lines())
     }
 
-    /// Visible text after the last horizontal-rule line.
-    ///
-    /// Mirrors herdr's `after_last_horizontal_rule`: returns the lines after the
-    /// last horizontal rule, or the whole visible text when no rule is present.
+    /// Visible text after the last horizontal-rule line; see
+    /// [`lines::after_last_horizontal_rule`].
     #[must_use]
     pub fn after_last_horizontal_rule(&self) -> String {
-        let lines = self.visible_lines();
-        match lines
-            .iter()
-            .rposition(|line| Self::is_horizontal_rule(line))
-        {
-            Some(index) => lines[index + 1..].join("\n"),
-            None => lines.join("\n"),
-        }
-    }
-
-    fn trimmed_line(&self, row: u16, cols: u16) -> String {
-        self.slice_columns(row, 0, cols)
-            .trim_end_matches(' ')
-            .to_string()
-    }
-
-    /// Codex-style prompt marker line: `›` alone or a `› ` prefix.
-    ///
-    /// Ported verbatim from herdr's `codex_prompt_line`.
-    fn is_prompt_marker_line(line: &str) -> bool {
-        line == "›" || line.starts_with("› ")
-    }
-
-    /// Horizontal-rule line of `─` (U+2500) runs.
-    ///
-    /// Ported verbatim from herdr's `is_horizontal_rule`: a trimmed line is a
-    /// rule when its leading `─` run spans the whole line or has length >= 3.
-    fn is_horizontal_rule(line: &str) -> bool {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-
-        let rule_chars = trimmed.chars().take_while(|&ch| ch == '─').count();
-        if rule_chars == 0 {
-            return false;
-        }
-
-        let rule_bytes = trimmed
-            .char_indices()
-            .nth(rule_chars)
-            .map_or(trimmed.len(), |(index, _)| index);
-        let suffix = trimmed[rule_bytes..].trim_start();
-
-        suffix.is_empty() || rule_chars >= 3
-    }
-
-    /// Index of the prompt-box top border line, if present.
-    ///
-    /// Ported from herdr's `prompt_box_top_border_index`: the second horizontal
-    /// rule counting from the bottom of the visible grid.
-    fn prompt_box_top_border_index(lines: &[String]) -> Option<usize> {
-        let mut border_count = 0;
-        for index in (0..lines.len()).rev() {
-            if Self::is_horizontal_rule(&lines[index]) {
-                border_count += 1;
-                if border_count == 2 {
-                    return Some(index);
-                }
-            }
-        }
-        None
+        lines::after_last_horizontal_rule(&self.visible_lines())
     }
 }
 

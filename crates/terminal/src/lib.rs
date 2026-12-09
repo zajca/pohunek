@@ -4,7 +4,8 @@
 //! instead of drifting copies:
 //!
 //! - [`ScreenTracker`] scrapes visible text and agent prompt/rule structure from
-//!   a PTY byte stream; the daemon uses it for activity detection.
+//!   a PTY byte stream; the daemon uses it for activity detection, reading
+//!   every region of one evaluation from a single scrape through [`lines`].
 //! - [`Compositor`] shadows raw attach output and temporarily draws the session
 //!   menu without sacrificing native terminal scrollback between menu opens.
 //!
@@ -19,6 +20,7 @@
 mod compositor;
 #[cfg(feature = "libghostty")]
 mod ghostty_screen;
+pub mod lines;
 mod links;
 mod menu;
 mod program_status;
