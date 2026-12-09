@@ -1236,11 +1236,17 @@ impl OutputRing {
         let offset = self.next_offset;
         self.bytes.extend(bytes.iter().copied());
         self.next_offset = next;
-        while self.bytes.len() > self.limit {
-            let _ = self.bytes.pop_front();
+        // Evict the overflow in one bulk move: a byte-at-a-time `pop_front`
+        // loop costs one bounds check and one offset bump per evicted byte, so
+        // a 256 KiB read into the default ring spent 258 µs of the 325 µs push
+        // in it (issue #2751).
+        let excess = self.bytes.len().saturating_sub(self.limit);
+        if excess > 0 {
+            self.bytes.drain(..excess);
+            let evicted = u64::try_from(excess).unwrap_or(u64::MAX);
             self.start_offset = self
                 .start_offset
-                .checked_add(1)
+                .checked_add(evicted)
                 .ok_or(RingError::OffsetOverflow)?;
         }
         Ok(offset)
