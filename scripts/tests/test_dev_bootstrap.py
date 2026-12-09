@@ -65,7 +65,6 @@ NEXTEST_VERSION = (
 )
 PYTHON_VERSION = "Python 3.13.1\n"
 BACON_VERSION = "bacon 3.25.0\n"
-HYPERFINE_VERSION = "hyperfine 1.20.0\n"
 MOLD_VERSION = (
     "mold 2.42.1 (9b376bc6a9899d4a16b41777de1f013989459fbc; "
     "compatible with GNU ld)\n"
@@ -81,7 +80,6 @@ NEXTEST_VERSION = (
 )
 PYTHON_VERSION = "Python 3.13.1\n"
 BACON_VERSION = "bacon 3.25.0\n"
-HYPERFINE_VERSION = "hyperfine 1.20.0\n"
 MOLD_VERSION = (
     "mold 2.42.1 (9b376bc6a9899d4a16b41777de1f013989459fbc; "
     "compatible with GNU ld)\n"
@@ -188,7 +186,6 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
         # the rows a scenario changes.
         self.write_tool("cargo-nextest", NEXTEST_VERSION)
         self.write_tool("bacon", BACON_VERSION)
-        self.write_tool("hyperfine", HYPERFINE_VERSION)
         if IS_LINUX:
             self.write_tool("mold", MOLD_VERSION)
 
@@ -261,7 +258,6 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
     def test_report_header_and_everything_current_exits_zero(self):
         self.write_tool("cargo-nextest", NEXTEST_VERSION)
         self.write_tool("bacon", BACON_VERSION)
-        self.write_tool("hyperfine", HYPERFINE_VERSION)
         self.write_tool("mold", MOLD_VERSION)
         status, output = self.run_script()
         self.assertEqual(status, 0, output)
@@ -510,7 +506,6 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
     def test_mold_is_checked_only_on_linux(self):
         self.write_tool("cargo-nextest", NEXTEST_VERSION)
         self.write_tool("bacon", BACON_VERSION)
-        self.write_tool("hyperfine", HYPERFINE_VERSION)
         status, output = self.run_script("--strict")
         self.assertEqual(status, 1 if IS_LINUX else 0, output)
         if IS_LINUX:
@@ -520,7 +515,6 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
 
     def test_missing_optional_tool_fails_only_under_strict(self):
         self.write_tool("cargo-nextest", NEXTEST_VERSION)
-        self.write_tool("hyperfine", HYPERFINE_VERSION)
         if IS_LINUX:
             self.write_tool("mold", MOLD_VERSION)
         status, output = self.run_script()
@@ -536,7 +530,6 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
     def test_too_old_optional_tool_fails_only_under_strict(self):
         self.write_tool("cargo-nextest", NEXTEST_VERSION)
         self.write_tool("bacon", "bacon 3.12.1\n")
-        self.write_tool("hyperfine", HYPERFINE_VERSION)
         if IS_LINUX:
             self.write_tool("mold", MOLD_VERSION)
         status, output = self.run_script()
@@ -868,7 +861,6 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
             "  ok       python3 3.13.1 >= 3.11.0 (required)\n"
             "  ok       hermes-test-python 3.13.1 >= 3.10.0 (required)\n"
             "  ok       bacon 3.25.0 >= 3.13.0 (optional)\n"
-            "  ok       hyperfine 1.20.0 >= 1.9.0 (optional)\n"
             f"{mold}"
             "dev-bootstrap: all checked tools that count are ready\n",
         )
@@ -912,7 +904,7 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
         )
         names = [
             "rustc", "rustc-pin", "cargo-nextest", "python3", "hermes-test-python",
-            "bacon", "hyperfine",
+            "bacon",
         ]
         if IS_LINUX:
             names.append("mold")
@@ -991,13 +983,13 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
                                      ("ok", "not-compared", "ci-only", "not-applicable"))
         if IS_LINUX:
             expected = [
-                "cargo-nextest", "bacon", "hyperfine", "mold", "bun", "dash",
+                "cargo-nextest", "bacon", "mold", "bun", "dash",
                 "shellcheck", "aarch64-apple-darwin", "zig",
                 "systemd-user-manager",
             ]
         elif IS_DARWIN:
             expected = [
-                "cargo-nextest", "bacon", "hyperfine", "bun", "shellcheck",
+                "cargo-nextest", "bacon", "bun", "shellcheck",
                 "launchd-gui-domain",
             ]
         else:

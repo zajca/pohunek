@@ -22,7 +22,7 @@ import hermetic_git  # noqa: F401  (isolates git from the developer's configurat
 
 TESTS = Path(__file__).resolve().parent
 # Modules whose `git` is a stand-in script, not the real program.
-FAKE_GIT = {"test_measure_dev_loop.py"}
+FAKE_GIT = set()
 RUNS_GIT = re.compile(r"""["']git["']|\bgit -C|\bgit init""")
 
 STEPS = textwrap.dedent(
