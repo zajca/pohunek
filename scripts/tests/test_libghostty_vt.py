@@ -78,15 +78,13 @@ WIRED_LANES = {
     "ci.yml:release-build",
     "ci.yml:ts-drift",
     "ci.yml:hermes-package",
-    "ci.yml:package-selection",
-    "ci.yml:package-version-bump",
     "ci.yml:pi-package",
     "ci.yml:codex-package",
     "ci.yml:claude-package",
     "ci.yml:hermes-compatibility-macos",
     "ci.yml:build-bins",
+    "ci.yml:build-xtask",
     "ci.yml:sdk-macos",
-    "ci.yml:docs",
     # Both build the core checkout of a plugin repository; the action lives in
     # that checkout (`core/.github/actions/...`).
     "plugin-ci.yml:check",
@@ -107,6 +105,11 @@ EXEMPT_LANES = {
     "release-evidence.yml:assemble-rehearsal",
     "release-evidence.yml:plugin-lock",
     "plugin-release.yml:build",
+    # These compile nothing: they run the prebuilt `xtask-bin` of
+    # `build-xtask`, which links the library statically (issue #2756).
+    "ci.yml:docs",
+    "ci.yml:package-selection",
+    "ci.yml:package-version-bump",
 }
 # The vt100 fallback lane builds `--no-default-features` on purpose: it must
 # NOT have the action step, it proves the no-Zig, no-C-library product.

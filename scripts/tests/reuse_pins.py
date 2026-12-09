@@ -30,13 +30,13 @@ def pinned_callee():
 
 # Populated by the pin-update procedure; see docs/development.md (Delta dispatch).
 PINNED_BODY_HASHES = {
-  "build-bins": "bec054098cbfb9032dba41419e259a6557d392bf9c88432b9f9a1ca43e430062",
+  "build-bins": "d0de69a55916ea7ed021c25f8a6997925753bd9d8fe2cf25f35a8400c72e5f06",
   "build-tests": "307b4a7850bee315f222249efc91193d34eb125b1409bc3e320437e08801d984",
   "darwin-check": "75779b86268fc3424b10d56a187c9b2ae1bba777e2cb83627253a7bd617c8576",
   "doctests": "c5a7d747f6cf534253eeeb58dc75d7ed00ae57ccca95d08e177d2b6d2110a1be",
   "fast-tests": "5853e210f98a0714566ab91b9f1e10645a2c6ec3557fcb788a1ad250bb6672f0",
   "feature-matrix": "c682ed1bbf180e4f1ac093155d2692abd5282633a67d820bb0a7ffdfa5d6f9dd",
-  "hermes-compatibility-macos": "cd08cfb3d2d7ae45ef3ac91c2890ec4da2bf040e5989ca128a9d0af132fcedde",
+  "hermes-compatibility-macos": "48687e93fe1a5b96038d12c7536193a4d62ec0dfbafda9b19054d52ee41a7148",
   "integration": "c4d3737431dccb7c2cbc49542a0a044438c96681fb03f152c452352f636d6c32",
   "macos-package": "7d01a0e342759c78878ed662a83e7dcf088c6ba5c928031593cb920df14aa526",
   "macos-release-build": "40a70f538d8e47445e17ea34953780d835471b1804abe97f759050cde78728d8",
@@ -47,8 +47,8 @@ PINNED_BODY_HASHES = {
   "sdk-macos": "03582d97c1b3eb0c41a226ba5be9e4f1b99ca6605ef4e1d28913e75d85388829",
   "shear": "f9d426d5fb1894787095f0a30863dc5d07efa3cb0616536985585c81abe3c289",
   "systemd-supervision": "c6747a5b3b74892b7af10e845b2d2b0dd7c01db007c1efa9c9ec146f27c972ea",
-  "test": "439f5de3b1d0d27468f5905b5cf1d5e08a4521e499f8dde784dac520f43ea3c2",
-  "ts-drift": "857b8177c06bf6269ceb1a95c2c167491c15e3c8128010aa9d3f4d063e5f6020",
+  "test": "39bae692d85028c2166a454c67877f18f0e174ca8d229de15e91891423ff484b",
+  "ts-drift": "feed5676210c1ff9a170b4ab2431f44b965826cb4e79682d24a08f82d2c6843b",
   "udeps": "26695af943007931eb663068011ab2ec2bb8e48caee69cf14cd98f52b27683a8",
   "upgrade-test": "5085c4d9086eb08446a2834e80a94fb0538d52e03fab110d3206f9ff17145053",
 }
@@ -58,7 +58,7 @@ PINNED_CALLEE = {".github/workflows/upgrade.yml": "dbbaf2dedcc972d3483fc83d4b074
 # sha256 of the workflow text before `jobs:` (the header comment, `on:`,
 # `run-name`, `concurrency`, `permissions`, the workflow `env:`), taken from
 # ci.yml at pin time.
-PINNED_PREAMBLE = "36bc3d0ff0e55b1554860c5d0ef268ee0fbbea89c81f88bf1e9bd523a8b9c1b9"
+PINNED_PREAMBLE = "6b68f5518cbdbc136c6dc1972b01844257e4be94e28f6f42b175435a6b6eafcb"
 
 
 def pinned_preamble():
