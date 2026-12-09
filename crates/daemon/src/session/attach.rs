@@ -257,7 +257,7 @@ impl SessionRegistry {
         self.prune_expired_pending_attaches().await;
         self.ensure_not_external(id).await?;
         let target_worker_id = {
-            let sessions = self.inner.sessions.write().await;
+            let sessions = self.inner.sessions.read().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             // A lost runtime is refused when the token is redeemed.
             if entry.info.state != SessionState::Running && !runtime_is_lost(entry) {
@@ -270,7 +270,7 @@ impl SessionRegistry {
                 .and_then(|runtime| runtime.worker_id.clone())
         };
         let (live_identity, worker) = {
-            let sessions = self.inner.sessions.write().await;
+            let sessions = self.inner.sessions.read().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
             let worker = match &entry.runtime {
                 RuntimeHandle::Worker(worker) => Some(worker.clone()),
@@ -382,7 +382,7 @@ impl SessionRegistry {
         pending: PendingAttach,
     ) -> Result<RedeemedAttach, ProtocolError> {
         let (runtime, loss_reason, runtime_identity) = {
-            let sessions = self.inner.sessions.write().await;
+            let sessions = self.inner.sessions.read().await;
             let entry = sessions
                 .get(&pending.session_id)
                 .ok_or_else(|| session_not_found(&pending.session_id.0))?;

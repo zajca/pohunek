@@ -177,7 +177,7 @@ impl SessionRegistry {
             return;
         };
         let pinned: Vec<(SessionId, protocol::PackageIdentity, PackageDigest)> = {
-            let entries = self.inner.sessions.write().await;
+            let entries = self.inner.sessions.read().await;
             sessions
                 .iter()
                 .filter_map(|info| {

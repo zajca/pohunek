@@ -337,7 +337,7 @@ impl SessionRegistry {
 
     async fn live_roots(&self) -> Roots {
         let by_group = self.places_by_control_group();
-        let sessions = self.inner.sessions.write().await;
+        let sessions = self.inner.sessions.read().await;
         let mut roots = Roots {
             by_pid: HashMap::new(),
             live: HashSet::new(),
@@ -453,7 +453,7 @@ impl SessionRegistry {
                 Err(Denial::SelfTarget)
             };
         }
-        let sessions = self.inner.sessions.write().await;
+        let sessions = self.inner.sessions.read().await;
         let Some(target_entry) = sessions.get(&target) else {
             return Ok(());
         };

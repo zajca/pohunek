@@ -22,11 +22,11 @@
 //!    resume-binding writes. A writer holds it across the blocking store
 //!    I/O and re-reads the session under `sessions` instead of holding
 //!    `sessions` across the write.
-//! 5. `sessions` maps session ids to entries and is the lock every
-//!    read-mutate-commit of in-memory state takes. `set_metadata` holds it
-//!    across the blocking metadata store write, with `persist_lock` around
-//!    it, so a record writer cannot replace the merged metadata with an
-//!    older snapshot.
+//! 5. `sessions`, a tokio `RwLock`, maps session ids to entries. A lookup that
+//!    only copies out of entries reads it; every read-mutate-commit of
+//!    in-memory state writes it. `set_metadata` holds the write guard across
+//!    the blocking metadata store write, inside `persist_lock`, so a record
+//!    writer cannot replace the merged metadata with an older snapshot.
 //!
 //! The `std::sync` locks are never held across `.await` (clippy-enforced);
 //! tokio locks may be.
@@ -3671,7 +3671,6 @@ impl SessionRegistry {
     pub(crate) async fn hold_sessions_for_test(&self) -> impl Drop + '_ {
         self.inner.sessions.write().await
     }
-
     /// The registry's external session store and observer tasks.
     #[cfg(test)]
     pub(crate) fn external_for_test(&self) -> &ExternalSessions {
@@ -6959,7 +6958,7 @@ impl SessionRegistry {
         let mut sessions = self
             .inner
             .sessions
-            .write()
+            .read()
             .await
             .values()
             .map(|entry| entry.listed_info(&activity_epoch))
@@ -6997,7 +6996,7 @@ impl SessionRegistry {
     /// Inspect a session by id.
     pub async fn inspect(&self, id: &SessionId) -> Result<SessionInfo, ProtocolError> {
         let activity_epoch = self.daemon_instance_id().to_owned();
-        let sessions = self.inner.sessions.write().await;
+        let sessions = self.inner.sessions.read().await;
         if let Some(entry) = sessions.get(id) {
             let mut info = entry.listed_info(&activity_epoch);
             info.attach_ownership = self.attach_ownership_view(id);
@@ -7017,7 +7016,7 @@ impl SessionRegistry {
         match self
             .inner
             .sessions
-            .write()
+            .read()
             .await
             .get(id)
             .map(|e| e.runtime.clone())
@@ -7033,7 +7032,7 @@ impl SessionRegistry {
         match self
             .inner
             .sessions
-            .write()
+            .read()
             .await
             .get(id)
             .map(|e| e.runtime.clone())
@@ -7045,7 +7044,7 @@ impl SessionRegistry {
 
     /// Whether the registry holds a managed session `id`.
     pub(crate) async fn holds(&self, id: &SessionId) -> bool {
-        self.inner.sessions.write().await.contains_key(id)
+        self.inner.sessions.read().await.contains_key(id)
     }
 
     /// Records that input reached the runtime of session `id`.
@@ -7057,7 +7056,7 @@ impl SessionRegistry {
     pub(crate) async fn turn_owner(&self, id: &SessionId) -> Option<TurnOwner> {
         self.inner
             .sessions
-            .write()
+            .read()
             .await
             .get(id)
             .map(SessionEntry::turn_owner)
@@ -7075,7 +7074,7 @@ impl SessionRegistry {
     pub(crate) async fn current_activity(&self, id: &SessionId) -> Option<AgentActivity> {
         self.inner
             .sessions
-            .write()
+            .read()
             .await
             .get(id)
             .and_then(|entry| entry.info.activity)
@@ -7085,7 +7084,7 @@ impl SessionRegistry {
     async fn pinned_definition(&self, id: &SessionId) -> Option<Arc<RuntimeDefinition>> {
         self.inner
             .sessions
-            .write()
+            .read()
             .await
             .get(id)
             .and_then(|entry| entry.pinned.clone())
@@ -7101,7 +7100,7 @@ impl SessionRegistry {
         let pin = self
             .inner
             .sessions
-            .write()
+            .read()
             .await
             .get(&info.id)
             .map(|entry| entry.snapshot.launch_binding.clone())

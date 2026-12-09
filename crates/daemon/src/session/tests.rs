@@ -73,6 +73,7 @@ mod pending_terminal_commit;
 mod pi_launch_hook;
 mod process_evidence;
 mod prompt_accepted;
+mod session_table;
 mod session_tree;
 mod stale_worker_metadata;
 mod stop_monitoring;
@@ -17972,46 +17973,6 @@ async fn adopted_claim_binds_at_the_first_scan() {
         .await;
     assert!(reporter_is_bound(&registry, &created.id).await);
     assert_descendant_claim_kept(&registry, &created.id, "adopted claim").await;
-    registry.stop(&created.id).await.expect("stop the session");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreground_probe_does_not_hold_global_session_lock() {
-    let (registry, inspector, created) = mock_procwatch_registry("foreground-lock").await;
-    inspector.set_descendants(created.pid, Vec::new());
-    inspector.set_foreground_group(created.pid, Some(created.pid));
-    let block = inspector.block_foreground();
-    let _release_guard = ForegroundReleaseGuard(Arc::clone(&block));
-    let scan_registry = registry.clone();
-    let scan_id = created.id.clone();
-    let root_pid = created.pid;
-    let runtime = tokio::runtime::Handle::current();
-    // The probe deliberately blocks synchronously; keep it off Tokio's worker pool.
-    let scan = std::thread::spawn(move || {
-        runtime.block_on(scan_registry.rescan_procwatch_at(&scan_id, root_pid, Instant::now()));
-    });
-
-    let entered = tokio::time::timeout(HANG_GUARD, async {
-        while !block.entered.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-
-    let inspected = if entered.is_ok() {
-        Some(tokio::time::timeout(HANG_GUARD, registry.inspect(&created.id)).await)
-    } else {
-        None
-    };
-
-    block.release();
-    let scan_result = scan.join();
-    entered.expect("foreground probe should start");
-    inspected
-        .expect("inspect was attempted")
-        .expect("inspect must not wait for foreground probe")
-        .expect("inspect session");
-    scan_result.expect("foreground rescan thread");
     registry.stop(&created.id).await.expect("stop the session");
 }
 

@@ -394,7 +394,7 @@ impl SessionRegistry {
         id: &SessionId,
     ) -> Result<protocol::SessionDetectionResult, protocol::ProtocolError> {
         let managed = {
-            let sessions = self.inner.sessions.write().await;
+            let sessions = self.inner.sessions.read().await;
             sessions.get(id).map(|entry| {
                 (
                     entry.detector_preview.clone(),
@@ -421,7 +421,7 @@ impl SessionRegistry {
             .await
             .map_err(|_receive_error| protocol::ProtocolError::session_terminal_unavailable())??;
         let state_source = {
-            let sessions = self.inner.sessions.write().await;
+            let sessions = self.inner.sessions.read().await;
             sessions
                 .get(id)
                 .and_then(|entry| entry.info.activity.map(|_| entry.info.state_source))

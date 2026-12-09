@@ -19,7 +19,7 @@ impl SessionRegistry {
     /// worker cannot answer.
     pub(crate) async fn live_placement(&self, id: &SessionId) -> Option<SessionPlacement> {
         let worker = {
-            let sessions = self.inner.sessions.write().await;
+            let sessions = self.inner.sessions.read().await;
             live_worker(sessions.get(id)?)?
         };
         report_of(&worker).await
@@ -28,7 +28,7 @@ impl SessionRegistry {
     /// The placement check result of every live session whose worker has one.
     pub(crate) async fn live_placements(&self) -> Vec<(SessionId, SessionPlacement)> {
         let workers: Vec<(SessionId, Worker)> = {
-            let sessions = self.inner.sessions.write().await;
+            let sessions = self.inner.sessions.read().await;
             sessions
                 .iter()
                 .filter_map(|(id, entry)| Some((id.clone(), live_worker(entry)?)))
