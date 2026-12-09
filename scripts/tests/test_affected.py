@@ -1,7 +1,6 @@
 """Registration and mapping checks of `scripts/affected` (`cargo ta`), stdlib only.
 
-The script is loaded by path, like `scripts/ci-timings` in
-`test_ci_timings.py`, so these tests run without installing anything. The
+The script is loaded by path, so these tests run without installing anything. The
 repository-level assertion that the script's selection is a superset of
 `cargo xtask affected`'s lives in `crates/xtask/src/affected/mod.rs`
 (`the_script_selects_a_superset_of_the_reviewed_rules`), because the reviewed

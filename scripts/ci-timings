@@ -596,9 +596,8 @@ def render_compare_markdown(baseline, current, rows):
 # The test-execution steps of `.github/workflows/ci.yml`, matched by exact
 # substring: `junit --run` reads a job's test share from the step's own
 # timestamps, because nextest's own test times are parallel and do not add up
-# to wall clock. `scripts/tests/test_ci_timings.py` reads these back from the
-# workflow, so a renamed step fails a test instead of quietening the
-# measurement (the `tests (fast)` merge in #2755 did exactly that).
+# to wall clock. A renamed step quietens the measurement (the `tests (fast)`
+# merge in #2755 did exactly that).
 FAST_STEP_PATTERN = "Run the selected fast shards"
 HEAVY_STEP_PATTERN = "bounded nextest concurrency"
 DOCTESTS_STEP_PATTERN = "Documentation tests"

@@ -304,8 +304,6 @@ Release packaging and contributor verification:
   `--limit` applies per window and a filled window is flagged as possibly
   truncated; run logs are cached per run *and* attempt. The before/after report lives in
   `docs/design/test-performance-report.md`.
-- `scripts/tests/test_ci_timings.py` — regression checks for the timing
-  helper's parsing, medians, and markdown renderers.
 - `scripts/junit-flaky-summary` — lists flaky (failed, then passed on a
   retry) and persistently failed tests from nextest JUnit reports as a
   Markdown table in `$GITHUB_STEP_SUMMARY` (or stdout with `--stdout`); a
@@ -360,17 +358,6 @@ Release packaging and contributor verification:
   locks or probe, and prints a line starting `not seeded (stale seed`;
   `--force-seed` seeds regardless and cannot be combined with `--no-seed`,
   and a staleness signal that cannot be read keeps the seed.
-- `scripts/tests/test_worktree_new.py` — regression checks for its slug and
-  argument validation, fail-closed reflink probe, Cargo and repository lock
-  contention (including two concurrent runs for one slug), layout checks,
-  symlinked seed sources (including nested ones), the private probe
-  directory, rollback of partial `git worktree add` failures, races with
-  plain `git` creating the same worktree or branch, moving the temporary
-  branch, recreating the final branch during rollback, or taking the final
-  name before the rename, a failed worktree removal keeping its branch,
-  NUL-separated worktree listings with newline paths, the temporary-path
-  lifecycle, `--no-seed`, and the stale-seed skip with `--force-seed`, with an
-  injected executor.
 - `.github/workflows/ci.yml`
 - `.github/workflows/release.yml`
 - `sdk/ts/scripts/pack-release.ts` — deterministic per-package npm-pack tarballs

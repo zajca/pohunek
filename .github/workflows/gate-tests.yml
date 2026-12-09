@@ -77,7 +77,7 @@ jobs:
           # The whole prune loop shares one budget that leaves room for
           # the two bounded df calls: PRUNE_BUDGET_SECONDS +
           # 2 * DF_TIMEOUT_SECONDS < timeout-minutes * 60 (480 + 2 x 30 <
-          # 600), enforced by scripts/tests/test_ci_step_bounds.py. Each
+          # 600). Each
           # removal gets the budget that is left, and a removal that finds
           # none left is skipped, so a slow prune on a degraded runner
           # becomes a warning, not a red gate.
@@ -85,8 +85,7 @@ jobs:
           # Bounds each df call as a warning-only diagnostic: the step's
           # timeout-minutes already ends a hung df, and the step stays within
           # 600 s while PRUNE_BUDGET_SECONDS + 2 * DF_TIMEOUT_SECONDS <
-          # timeout-minutes * 60 (enforced by
-          # scripts/tests/test_ci_step_bounds.py).
+          # timeout-minutes * 60.
           DF_TIMEOUT_SECONDS: "30"
         run: |
           set -uo pipefail

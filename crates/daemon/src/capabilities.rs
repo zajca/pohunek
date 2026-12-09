@@ -755,7 +755,6 @@ impl ProbeEnvironment {
 ///
 /// `environment` carries the `PATH` the launched agent will see; the probe
 /// runs under it.
-// production-deadline: #499 pre-existing carrier (daaf6049a) arms VERSION_PROBE_TIMEOUT on the ambient clock
 pub(crate) fn validate_definition_launch(
     definition: &RuntimeDefinition,
     spawn: Spawn<'_>,

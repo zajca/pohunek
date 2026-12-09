@@ -1969,11 +1969,8 @@ jobs:
             # assembler and the signed catalog live in. Of crates/xtask it lists
             # the files the rehearsal's xtask runs can execute (#2211): the
             # manifest, main.rs, lib.rs and the module closure of each
-            # `cargo xtask` / `"$XTASK"` command; the guard in
-            # scripts/tests/test_ci_tiers.py computes that closure and requires
-            # exactly these xtask entries. The product crates,
-            # docs and SDK sources it also reads are left out on purpose; the
-            # guard names them. The rehearsal
+            # `cargo xtask` / `"$XTASK"` command. The product crates,
+            # docs and SDK sources it also reads are left out on purpose. The rehearsal
             # builds the Linux release artifacts from this commit, runs every
             # matrix row, assembles and signs a bundle with a throwaway key and
             # runs the network-isolated archive smoke on it.
@@ -2103,8 +2100,7 @@ jobs:
             # `docs_only_paths` are the selector's `NoRustTests` rules whose only
             # reminder is `docs check` (or none), and `docs_only_mapped` the rules
             # that select tests or other gates inside them (crates/xtask/src/
-            # affected/mod.rs); scripts/tests/test_ci_tiers.py derives both lists
-            # from the selector and requires these exact lists. A toolchain
+            # affected/mod.rs); both lists mirror the selector. A toolchain
             # change is never on the docs-only path, so these filters omit
             # the toolchain inputs the other filters list.
             docs_only_all:

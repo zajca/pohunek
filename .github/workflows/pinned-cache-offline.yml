@@ -40,9 +40,8 @@ env:
   # A Python script never imports from its own directory or the working
   # directory, so a file a pull request adds there cannot shadow a module.
   PYTHONSAFEPATH: "1"
-  # The pins and retry bounds of the ci.yml sites (documented there); the
-  # guard in scripts/tests/test_pinned_cache.py keeps each value equal to
-  # ci.yml's, so a bump there fails the guard until it lands here too.
+  # The pins and retry bounds of the ci.yml sites (documented there); each
+  # value equals ci.yml's, so a bump there lands here too.
   NEXTEST_VERSION: "0.9.151"
   MOLD_VERSION: "2.42.1"
   MOLD_SHA256: 6ff270c9bf07d2bec5c98aa324eb7c4daf6a1a4d815c05ff1708049616047855

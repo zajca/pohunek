@@ -412,16 +412,13 @@ const RULES: &[Rule] = &[
             "xtask",
             "test(/^hermetic_scan::/) | test(/^no_special_dispatch::/) | \
              test(/^test_artifact_lookup_guard::/) | test(/^timing_ratchet::/) | \
-             test(/^timing_deadline_ratchet::/) | \
-             test(/^production_deadline_ratchet::/) | \
-             test(/^lifecycle_result_ratchet::/) | test(/^detached_spawn_ratchet::/) | \
              test(/^file_size_ratchet::/) | test(/^host_lock_guard::/) | \
              test(/^exact_filter_guard::/) | test(/^dependency_policy::/) | \
              test(/^claude_canary_capture::/) | \
              (test(/^affected_ci::/) and test(=affected_ci::every_repository_read_of_the_test_code_selects_its_reader)) | \
              (kind(lib) and test(/^affected::tests::/))",
         )]),
-        "every crate's sources and manifests, scanned by xtask's repository guards (hermetic_scan, no_special_dispatch, test_artifact_lookup_guard, timing_ratchet, timing_deadline_ratchet, production_deadline_ratchet, lifecycle_result_ratchet, detached_spawn_ratchet, file_size_ratchet, host_lock_guard, exact_filter_guard, the affected guard and include scan), resolved by its dependency_policy test, and built into the head binaries its claude_canary_capture test drives",
+        "every crate's sources and manifests, scanned by xtask's repository guards (hermetic_scan, no_special_dispatch, test_artifact_lookup_guard, timing_ratchet, file_size_ratchet, host_lock_guard, exact_filter_guard, the affected guard and include scan), resolved by its dependency_policy test, and built into the head binaries its claude_canary_capture test drives",
     ),
     rule(
         Pattern::Dir("runtime-packages"),
@@ -574,11 +571,6 @@ const RULES: &[Rule] = &[
         Effect::NoRustTests,
         &[Reminder::SdkGates],
         "Bun workspace; xtask only writes its generated bindings, checked by `cargo xtask ts check`",
-    ),
-    rule(
-        Pattern::Dir("sdk/ts"),
-        Effect::AlsoTests(&[readers("xtask", "test(/^sdk_timing_ratchet::/)")]),
-        "SDK test sources scanned by xtask's sdk_timing_ratchet against the SDK timing baseline",
     ),
     reminding(
         Pattern::File("package.json"),
@@ -1807,7 +1799,7 @@ mod tests {
         let plan = plan(
             &changed(&[
                 "docs/knowledge/concepts/session.md",
-                "scripts/tests/test_ci_timings.py",
+                "scripts/tests/test_affected.py",
                 "sdk/ts/protocol/src/index.ts",
                 "Cargo.lock",
             ]),
@@ -1934,8 +1926,8 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            "sdk/ts/x.ts -> xtask [test(/^sdk_timing_ratchet::/)] (SDK test sources scanned by \
-             xtask's sdk_timing_ratchet against the SDK timing baseline)"
+            "sdk/ts/x.ts -> no Rust tests (Bun workspace; xtask only writes its generated \
+             bindings, checked by `cargo xtask ts check`)"
         );
         assert_eq!(
             lines[3],

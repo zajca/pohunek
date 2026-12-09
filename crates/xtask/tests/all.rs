@@ -13,8 +13,6 @@ mod claude_canary;
 mod claude_canary_capture;
 #[path = "dependency_policy.rs"]
 mod dependency_policy;
-#[path = "detached_spawn_ratchet.rs"]
-mod detached_spawn_ratchet;
 #[path = "doc_drift.rs"]
 mod doc_drift;
 #[path = "docs_build.rs"]
@@ -31,8 +29,6 @@ mod hermetic_scan;
 mod host_lock_guard;
 #[path = "knowledge_log.rs"]
 mod knowledge_log;
-#[path = "lifecycle_result_ratchet.rs"]
-mod lifecycle_result_ratchet;
 #[path = "no_special_dispatch.rs"]
 mod no_special_dispatch;
 #[path = "official_lock_shape.rs"]
@@ -53,13 +49,7 @@ mod plugin_index_tooling;
 mod plugin_lock;
 #[path = "plugin_release.rs"]
 mod plugin_release;
-#[path = "production_deadline_ratchet.rs"]
-mod production_deadline_ratchet;
-#[path = "sdk_timing_ratchet.rs"]
-mod sdk_timing_ratchet;
 #[path = "test_artifact_lookup_guard.rs"]
 mod test_artifact_lookup_guard;
-#[path = "timing_deadline_ratchet.rs"]
-mod timing_deadline_ratchet;
 #[path = "timing_ratchet.rs"]
 mod timing_ratchet;

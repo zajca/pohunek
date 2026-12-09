@@ -1,7 +1,6 @@
-//! Lexical helpers shared by the test-code ratchets (`timing_ratchet`,
-//! `timing_deadline_ratchet`, `sdk_timing_ratchet`).
+//! Lexical helpers of the `timing_ratchet` test.
 //!
-//! Each ratchet counts one construct per file in test code against a committed
+//! The ratchet counts one construct per file in test code against a committed
 //! baseline that may only go down, and accepts a `// timing-allowed: #<issue>
 //! <reason>` line comment as an escape hatch. The scanners work on the blanked
 //! views of [`crate::test_code::Views`]; this module holds what they share:

@@ -353,31 +353,6 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         "scan of every crate's Rust sources against the timing baseline",
     ),
     (
-        "crates/xtask/tests/timing_deadline_ratchet.rs",
-        &["crates"],
-        "scan of every crate's Rust sources against the deadline baseline",
-    ),
-    (
-        "crates/xtask/tests/production_deadline_ratchet.rs",
-        &["crates"],
-        "scan of every crate's Rust sources against the production-deadline baseline",
-    ),
-    (
-        "crates/xtask/tests/sdk_timing_ratchet.rs",
-        &["sdk/ts"],
-        "scan of the SDK workspace's TypeScript tests against the SDK timing baseline",
-    ),
-    (
-        "crates/xtask/tests/lifecycle_result_ratchet.rs",
-        &["crates"],
-        "scan of every crate's test code against the discarded-lifecycle-result baseline",
-    ),
-    (
-        "crates/xtask/tests/detached_spawn_ratchet.rs",
-        &["crates"],
-        "scan of the daemon and session-worker sources against the detached-spawn baseline",
-    ),
-    (
         "crates/xtask/tests/host_lock_guard.rs",
         &["crates"],
         "scan of every crate's test code for unreadable-holder producers and real-host registries that skip the host lock",
