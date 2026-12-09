@@ -16,6 +16,9 @@ use protocol::{
 use crate::agent::host::{InputReadiness, RuntimeDefinition, RuntimeHost};
 use crate::procwatch::ProcessFact;
 
+#[cfg(test)]
+mod cache_tests;
+mod latch;
 mod machine;
 mod manifest;
 mod osc;
@@ -23,7 +26,8 @@ mod provider_error;
 mod screen_context;
 mod usage_limit;
 
-use screen_context::{match_context_for, ScreenRows, VisibleLines};
+use latch::{ChunkLatch, OscChanges};
+use screen_context::{match_context_for, EvaluationCache, ScreenRows, VisibleLines};
 
 pub use machine::{ActivityEvidence, ActivityTransition, DetectionConfig, StateMachine};
 pub(crate) use manifest::MAX_MANIFEST_SOURCE_BYTES;
@@ -578,6 +582,8 @@ pub struct Detector {
     /// tick evaluated it. A tick over unchanged context yields the same
     /// evidence, so it skips the manifest evaluation.
     context_dirty: bool,
+    /// The last grid scrape and `input_ready` answer, valid per generation.
+    cache: EvaluationCache,
     /// Monotonic sequence of evidence arrivals that the strict `manifest_idle`
     /// latch judges freshness with: every received OSC title (even one that
     /// repeats its value) and every screen text change or character redraw
@@ -633,6 +639,7 @@ impl Detector {
             process_activity: ProcessActivityScanner::default(),
             needs_visible_recheck: false,
             context_dirty: true,
+            cache: EvaluationCache::default(),
             strict_seq: 0,
             title_seq: 0,
             screen_seq: 0,
@@ -676,12 +683,18 @@ impl Detector {
     pub fn feed(&mut self, now: Instant, bytes: &[u8]) -> Vec<ActivityTransition> {
         // A reconfigure or resize may expose a blocker before the next
         // output clears it. Observe that context before consuming new bytes.
-        self.sight_full_context();
-        self.context_dirty = true;
+        let start = self.sight_full_context();
+        self.cache.remember(&start);
 
         let has_process_activity = self.process_activity.observe(bytes);
-        let recent_before = self.screen.recent_text();
+        // The grid is unchanged since the last evaluation scraped it, so that
+        // scrape is the chunk's starting screen.
+        let rows_before = self.cache.take_scrape(&self.screen);
+        let recent_before = lines::recent_text(&rows_before);
+        let strict_before = self.strict_seq;
+        let paste_before = self.screen.bracketed_paste();
         let mut osc_events = self.osc.advance_with_offsets(bytes);
+        let osc_arrived = !osc_events.is_empty();
         let mut applied_osc_evidence = false;
         // Without the opt-in a 7501 report is no event, so the screen is fed in
         // the same segments as for any other output.
@@ -700,7 +713,7 @@ impl Detector {
         // one inside the same chunk is still working evidence.
         let mut latch = ChunkLatch::new(
             self.latch_gate_open(),
-            recent_before.clone(),
+            Arc::clone(&rows_before),
             self.effective_record().cloned(),
             self.authority_gate().open,
         );
@@ -722,10 +735,25 @@ impl Detector {
 
         // Overall screen change keeps the debounced classification's
         // value-changed freshness semantics, unchanged for activity. The grid
-        // is final from here on, so one scrape serves every evaluation below.
-        let visible = VisibleLines::default();
+        // is final from here on, so one scrape serves every evaluation below;
+        // the last segment's own scrape is that scrape when it made one.
+        let visible = latch
+            .rows
+            .take()
+            .map_or_else(VisibleLines::default, VisibleLines::seeded);
         let recent_after = lines::recent_text(visible.get(&self.screen));
         let screen_changed = recent_after != recent_before;
+        // Any change a detection result reads starts a new generation; a chunk
+        // that restates the screen and the OSC state keeps the cached answers.
+        if visible.get(&self.screen) != &*rows_before
+            || osc_arrived
+            || self.strict_seq != strict_before
+            || self.screen.bracketed_paste() != paste_before
+        {
+            self.context_dirty = true;
+            self.cache.bump();
+        }
+        self.cache.remember(&visible);
         let freshness = ContextFreshness {
             screen: screen_changed,
             osc_title: osc_changes.title,
@@ -741,31 +769,9 @@ impl Detector {
         // winner `tick` observes) only while the screen alone still names a
         // dialog.
         let hit = hit.or_else(|| {
-            if !has_process_activity || freshness.screen {
-                return None;
-            }
-            let winner = self
-                .activity_evidence(&visible, ContextFreshness::all())
-                .filter(|hit| {
-                    hit.evidence.activity == AgentActivity::Blocked && hit.visible_blocker
-                })?;
-            let screen_dialog = |hit: &ManifestEvidenceHit| {
-                hit.evidence.activity == AgentActivity::Blocked
-                    && hit.visible_blocker
-                    && hit.evidence.source == StateSource::Screen
-            };
-            let screen_names_dialog = screen_dialog(&winner)
-                || self
-                    .activity_evidence(
-                        &visible,
-                        ContextFreshness {
-                            screen: true,
-                            osc_title: false,
-                            osc_progress: false,
-                        },
-                    )
-                    .is_some_and(|hit| screen_dialog(&hit));
-            screen_names_dialog.then_some(winner)
+            (has_process_activity && !freshness.screen)
+                .then(|| self.restated_dialog_evidence(&visible))
+                .flatten()
         });
         let has_structured_evidence = hit.is_some();
         // Output that changes no region and applies no event restates the
@@ -808,7 +814,37 @@ impl Detector {
         // usage-limit sighting is read only from a chunk that changed it.
         self.observe_usage_limit_screen(now, screen_changed.then_some(recent_after.as_str()));
 
+        // Byte-driven state changes leave the context as it was, but the next
+        // tick must still reconfirm the unchanged screen against them.
+        if has_process_activity || !transitions.is_empty() {
+            self.context_dirty = true;
+        }
         transitions
+    }
+
+    /// The blocker winner of the whole context while the screen alone still
+    /// names a dialog, for output that restates the screen.
+    fn restated_dialog_evidence(&self, visible: &VisibleLines) -> Option<ManifestEvidenceHit> {
+        let winner = self
+            .activity_evidence(visible, ContextFreshness::all())
+            .filter(|hit| hit.evidence.activity == AgentActivity::Blocked && hit.visible_blocker)?;
+        let screen_dialog = |hit: &ManifestEvidenceHit| {
+            hit.evidence.activity == AgentActivity::Blocked
+                && hit.visible_blocker
+                && hit.evidence.source == StateSource::Screen
+        };
+        let screen_names_dialog = screen_dialog(&winner)
+            || self
+                .activity_evidence(
+                    visible,
+                    ContextFreshness {
+                        screen: true,
+                        osc_title: false,
+                        osc_progress: false,
+                    },
+                )
+                .is_some_and(|hit| screen_dialog(&hit));
+        screen_names_dialog.then_some(winner)
     }
 
     /// Records one usage-limit sighting per screen, never per redraw, up to
@@ -957,6 +993,9 @@ impl Detector {
     /// blocker is recorded before its clear, and the final grid is observed
     /// even when the final byte is itself a control action.
     fn feed_screen_segment(&mut self, bytes: &[u8], latch: &mut ChunkLatch) {
+        // The segment changes the grid, so the rows known so far stop being
+        // current; only the pending-startup path below scrapes the result.
+        let before = latch.rows.take();
         if !self.initial_input_pending {
             if latch.open {
                 self.feed_screen_segment_latched(bytes, latch);
@@ -966,19 +1005,25 @@ impl Detector {
             return;
         }
         if self.input_readiness == InputReadiness::ManifestIdle {
-            self.feed_screen_segment_observed(bytes, latch);
+            let baseline = before.map_or_else(
+                || self.screen.recent_text(),
+                |rows| lines::recent_text(&rows),
+            );
+            self.feed_screen_segment_observed(bytes, latch, baseline);
             return;
         }
-        let recent_before = self.screen.recent_text();
+        let before = before.unwrap_or_else(|| VisibleLines::scrape_now(&self.screen));
         let drew_chars = if latch.open {
             self.feed_screen_segment_latched(bytes, latch)
         } else {
             self.screen.feed(bytes)
         };
-        if self.screen.recent_text() != recent_before || drew_chars {
+        let after = VisibleLines::scrape_now(&self.screen);
+        if lines::recent_text(&after) != lines::recent_text(&before) || drew_chars {
             self.strict_seq += 1;
             self.screen_seq = self.strict_seq;
         }
+        latch.rows = Some(after);
         // Screen evidence received while a title blocker still holds must
         // not become fresh merely because the following OSC clears it.
         self.sight_full_context();
@@ -989,7 +1034,12 @@ impl Detector {
     /// The observer borrows the detector's sequence counters and OSC context
     /// field by field, so the screen tracker can be fed while the observer
     /// keeps mutating the counters.
-    fn feed_screen_segment_observed(&mut self, bytes: &[u8], latch: &mut ChunkLatch) {
+    fn feed_screen_segment_observed(
+        &mut self,
+        bytes: &[u8],
+        latch: &mut ChunkLatch,
+        baseline: String,
+    ) {
         let Detector {
             screen,
             strict_seq,
@@ -1010,7 +1060,7 @@ impl Detector {
             strict_seq: &mut *strict_seq,
             screen_seq: &mut *screen_seq,
             idle_barrier: &mut *idle_barrier,
-            baseline: screen.recent_text(),
+            baseline,
         };
         screen.feed_observed(bytes, &mut |screen: &ScreenTracker, observed| {
             // The observer and the latch read one scrape of this point's grid.
@@ -1249,7 +1299,7 @@ impl Detector {
             || self.state.has_pending()
             || staleness_due
         {
-            let visible = VisibleLines::default();
+            let visible = self.cache.holder();
             let stale_changed = self.update_staleness(now, &visible);
             let held = self.effective_record().is_some();
             let screen_hit = self.manifest_evidence(
@@ -1284,6 +1334,7 @@ impl Detector {
                     );
                 }
             }
+            self.cache.remember(&visible);
             self.context_dirty = false;
         }
         self.needs_visible_recheck = false;
@@ -1310,27 +1361,34 @@ impl Detector {
         // newer than the most recent visible-blocker sighting, so a screen
         // clear alone, or the idle title cached from before the blocker, can
         // never release the latched prompt.
-        let visible = VisibleLines::default();
-        let idle_hit = || {
-            self.manifest_evidence(&visible, ContextFreshness::all(), false, false)
-                .filter(|hit| hit.evidence.activity == AgentActivity::Idle)
-        };
-        let screen_idle =
-            || idle_hit().is_some_and(|hit| hit.evidence.source == StateSource::Screen);
-        match self.input_readiness {
-            InputReadiness::BracketedPaste => self.screen.bracketed_paste() || screen_idle(),
-            InputReadiness::ScreenIdle => screen_idle(),
-            InputReadiness::ManifestIdle => idle_hit().is_some_and(|hit| {
-                matches!(
-                    hit.evidence.source,
-                    StateSource::Screen | StateSource::OscTitle
-                ) && hit.arrival > self.idle_barrier
-            }),
-        }
+        // The answer holds until the screen or OSC state changes, so a poll
+        // over unchanged context neither scrapes nor evaluates the manifest.
+        self.cache.input_ready(|| {
+            let visible = self.cache.holder();
+            let idle_hit = || {
+                self.manifest_evidence(&visible, ContextFreshness::all(), false, false)
+                    .filter(|hit| hit.evidence.activity == AgentActivity::Idle)
+            };
+            let screen_idle =
+                || idle_hit().is_some_and(|hit| hit.evidence.source == StateSource::Screen);
+            let ready = match self.input_readiness {
+                InputReadiness::BracketedPaste => self.screen.bracketed_paste() || screen_idle(),
+                InputReadiness::ScreenIdle => screen_idle(),
+                InputReadiness::ManifestIdle => idle_hit().is_some_and(|hit| {
+                    matches!(
+                        hit.evidence.source,
+                        StateSource::Screen | StateSource::OscTitle
+                    ) && hit.arrival > self.idle_barrier
+                }),
+            };
+            self.cache.remember(&visible);
+            ready
+        })
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.context_dirty = true;
+        self.cache.bump();
         self.screen.resize(rows, cols);
         self.sight_full_context();
     }
@@ -1343,6 +1401,7 @@ impl Detector {
         // what the next evidence publishes.
         self.end_staleness(now, StalenessEnd::Cleared);
         self.context_dirty = true;
+        self.cache.bump_keeping_scrape();
         self.state = StateMachine::new(now, config.detection);
         self.manifest = config.manifest;
         self.osc.set_journal_unmapped(self.program_status_opt_in());
@@ -1380,6 +1439,7 @@ impl Detector {
         self.process_activity.reset();
         self.state.clear_pending();
         self.context_dirty = true;
+        self.cache.bump();
         self.latest_title = None;
         self.latest_progress = None;
         self.latest_cwd_hint = None;
@@ -1460,14 +1520,17 @@ impl Detector {
     }
 
     /// Records only the full-context winner for strict input readiness.
-    fn sight_full_context(&mut self) {
+    ///
+    /// Returns the grid scrape it read, which is valid until the grid changes.
+    fn sight_full_context(&mut self) -> VisibleLines {
+        let visible = self.cache.holder();
         if !self.initial_input_pending || self.input_readiness != InputReadiness::ManifestIdle {
-            return;
+            return visible;
         }
-        let visible = VisibleLines::default();
         if let Some(hit) = self.manifest_evidence(&visible, ContextFreshness::all(), false, false) {
             self.sight_visible_blocker(&hit);
         }
+        visible
     }
 
     /// Records a visible blocker sighting: from now on, idle evidence must be
@@ -1481,6 +1544,9 @@ impl Detector {
             && hit.evidence.activity == AgentActivity::Blocked
             && hit.visible_blocker
         {
+            if self.idle_barrier != self.strict_seq {
+                self.cache.bump_keeping_scrape();
+            }
             self.idle_barrier = self.strict_seq;
         }
     }
@@ -1578,101 +1644,6 @@ impl Detector {
                 },
             )
         })
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct OscChanges {
-    title: bool,
-    progress: bool,
-}
-
-/// The working latch of one `feed` call: a `Working` winner seen at an
-/// intermediate point of the chunk, before a later point hid it.
-struct ChunkLatch {
-    /// Whether further points are still evaluated: the gate was open at the
-    /// chunk start and nothing was sighted yet.
-    open: bool,
-    /// The screen text at the chunk start, for screen freshness.
-    recent_before: String,
-    /// Title and progress changes among the bytes consumed so far.
-    osc_changes: OscChanges,
-    /// The program-status record as held at the latest point of the chunk, so
-    /// every point arbitrates with the record the stream had reached there.
-    program_status: Option<ProgramStatusRecord>,
-    /// Whether characters were drawn at an earlier point of this chunk.
-    drew: bool,
-    evaluations: usize,
-    sighted: Option<ActivityEvidence>,
-    /// The program-status gate is open, so `below_authority` rules are skipped.
-    authority_open: bool,
-}
-
-impl ChunkLatch {
-    fn new(
-        open: bool,
-        recent_before: String,
-        program_status: Option<ProgramStatusRecord>,
-        authority_open: bool,
-    ) -> Self {
-        Self {
-            open,
-            authority_open,
-            program_status,
-            recent_before,
-            osc_changes: OscChanges::default(),
-            drew: false,
-            evaluations: 0,
-            sighted: None,
-        }
-    }
-
-    /// Evaluates the manifest over the context at one point with the freshness
-    /// of the bytes consumed so far, so a cached title never latches on a
-    /// repaint and a visible blocker still outranks a stale spinner. A
-    /// `Working` winner is kept and closes the latch.
-    fn evaluate(
-        &mut self,
-        manifest: &Manifest,
-        rows: ScreenRows<'_>,
-        latest_title: Option<&str>,
-        latest_progress: Option<&str>,
-        drew_chars: bool,
-    ) {
-        if !self.open {
-            return;
-        }
-        self.evaluations += 1;
-        self.drew |= drew_chars;
-        let freshness = if self.program_status.is_some() {
-            ContextFreshness::all()
-        } else {
-            ContextFreshness {
-                screen: self.drew || lines::recent_text(rows.get()) != self.recent_before,
-                osc_title: self.osc_changes.title,
-                osc_progress: self.osc_changes.progress,
-            }
-        };
-        let hit = overlay_program_status(
-            self.program_status.as_ref(),
-            None,
-            manifest_hit(
-                manifest,
-                rows,
-                latest_title,
-                latest_progress,
-                Arrivals::default(),
-                freshness,
-                RecordGate {
-                    held: self.program_status.is_some(),
-                    authority_open: self.authority_open && self.program_status.is_some(),
-                },
-            ),
-        );
-        if let Some(hit) = hit.filter(|hit| hit.evidence.activity == AgentActivity::Working) {
-            self.sighted = Some(hit.evidence);
-            self.open = false;
-        }
     }
 }
 
