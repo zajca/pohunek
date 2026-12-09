@@ -13,7 +13,7 @@
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796649907
+      "index_sequence": 1796739998
     },
     {
       "repo": "pohunekd/plugin-cline",
@@ -27,7 +27,7 @@
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796649907
+      "index_sequence": 1796739998
     },
     {
       "repo": "pohunekd/plugin-muse-code",
@@ -41,7 +41,7 @@
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796649907
+      "index_sequence": 1796739998
     },
     {
       "repo": "pohunekd/plugin-mistral-vibe",
@@ -55,7 +55,7 @@
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796649907
+      "index_sequence": 1796739998
     }
   ]
 }

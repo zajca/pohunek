@@ -2,6 +2,16 @@
 
 User-facing changes of pohunek.
 
+## 0.46.1 - 2026-12-08
+
+### Changed
+
+- The release-upgrade end-to-end test reads the Claude hook delivery the previous release actually uses instead of assuming the static one: a release before `0.46.0` writes `pohunek-agent-state.sh` and `pohunek-agent-notify.sh` into the Claude config home, while from `0.46.0` on (`claude-launch-hook-v1`, [#2553](https://github.com/zajca/pohunek/issues/2553)) the daemon delivers the hooks per launch and `pohunek integration install --agent claude` reports no hook path, so a home with no leftovers stays out of the upgrade plan. The scenario's fake `claude` now runs the hooks the launch delivers and fails when a launch delivers none. This is what the first `main` run after `0.46.0` became the previous release caught (`release_upgrade.rs`, `pohunek-agent-state.sh was not installed`). ([#2776](https://github.com/zajca/pohunek/issues/2776))
+
+### Fixed
+
+- A session that survived a daemon restart can start sessions again. The spawn guard compared the daemon instance id a request carried with the id of the answering process, and that id is minted per process (`d-<pid>-<nanos>-<seq>`), while a surviving session keeps the id of the daemon that started it - so after any restart every `session.new` from a session started before it was refused with `session_right_denied reason=origin_mismatch`. The guard now checks the claimed instance against the instance recorded for that session and still refuses a claim on another session. The daemon also stops logging the unfilled `session runtime is {runtime.state}: {reason}` text and no longer reports a plain file inside a session temporary-directory root as a failed directory deletion. ([#2778](https://github.com/zajca/pohunek/issues/2778))
+
 ## 0.46.0 - 2026-12-07
 
 ### Added
