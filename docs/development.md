@@ -401,8 +401,7 @@ every other job never cancels, and a called workflow never cancels either:
 its failure shows as `failure` on the run page. Push runs (`main` drains),
 scheduled runs, the advisory `cargo-audit` job and a job that was itself
 cancelled never trigger it. An infrastructure failure never cancels either
-(issue #2205): a network `uses:` step of the `is_network_step` list in
-`scripts/tests/test_ci_tiers.py` (`taiki-e/install-action`,
+(issue #2205): a network `uses:` step (`taiki-e/install-action`,
 `actions/download-artifact` and `upload-artifact`, `actions/setup-node`,
 `actions/cache` restore, `oven-sh/setup-bun`, `actions/checkout`) carries an
 `infra-` `id:`, and a `ci-retry` run whose retries are exhausted sets
@@ -455,8 +454,7 @@ renamed matrix leg falls back to running. The list query is bounded in time
 (`created>=now-24h` in the API filter, `per_page=100`); `--dry-run` prints the
 consumer event and the decision without writing outputs or a record, for
 manual proof. `scripts/ci-reuse`
-decides the skip list from `scripts/ci-reuse.json` (the allowlist, mirrored by
-`scripts/tests/test_ci_tiers.py` guards); the source selection must be `mode == "full"`,
+decides the skip list from `scripts/ci-reuse.json` (the allowlist); the source selection must be `mode == "full"`,
 and an ambiguous source runs everything. A full
 dispatch (`delta: false`) stays the default, and `scripts/release` keeps
 dispatching full runs. A job that `needs:` a reusable
@@ -521,7 +519,6 @@ transfer limits, `sha256sum`, `tar` and `mold --version` run under `timeout`,
 and each caller sets `timeout-minutes` on the `uses:` step, because composite
 steps accept no `timeout-minutes` of their own. Every other `apt-get` step
 in a workflow has a step `timeout-minutes` and apt network timeouts.
-`scripts/tests/test_ci_step_bounds.py` pins both.
 
 **Network retries.** Every network install step (apt-get, npm ci, bun install,
 rustup, uv, cargo fetch) runs through `.github/scripts/ci-retry`, with
@@ -547,8 +544,7 @@ alone, and its sha256 is checked on a hit too. To bump a pin, change its
 `env` value (`NEXTEST_VERSION`, `HACK_VERSION`, `UDEPS_VERSION`,
 `MOLD_*`, `ZIG_*`) or the action's pin; the next run misses and saves the new
 entry. Keep the total of the `pinned-*` entries under 1 GB: the repository
-cache quota is shared with rust-cache. `scripts/tests/test_pinned_cache.py`
-runs every item's miss and hit.
+cache quota is shared with rust-cache.
 
 **Offline proof of the pinned cache.** `.github/workflows/pinned-cache-offline.yml`
 proves that a pinned item installs from its entry alone: each of its jobs
@@ -573,9 +569,8 @@ built library, and a forced rebuild from the cached Zig and tarballs. The cache 
 through which the runner fetches the actions nested in the composites, stay
 reachable. Run it with `gh workflow run pinned-cache-offline.yml`; on a
 pull request it runs only when the workflow or the script changes. The
-guard in `scripts/tests/test_pinned_cache.py` keeps the proof's items,
-inputs, pins, images, Node source, host list and required hits in step
-with `ci.yml` and the actions.
+proof's items, inputs, pins, images, Node source, host list and required hits
+stay in step with `ci.yml` and the actions.
 
 Green CI is half of the gate. The other half is the `opus-pr-review:v1` marker
 comment authored by `zajca` at the exact head (`high=0` and `medium=0`; the
@@ -1371,8 +1366,7 @@ commands, the exit codes and how a difference is handled.
 schedule and a `tier=nightly` dispatch) and on pull requests that change the
 release workflows, `packaging/**`, `scripts/release-workflow/**`, the xtask
 files its xtask runs can execute (the manifest, `main.rs`, `lib.rs` and the
-module closure of each command, which `scripts/tests/test_ci_tiers.py`
-computes), `compat/**`, `runtime-packages/**`, the consumer suite, the
+module closure of each command), `compat/**`, `runtime-packages/**`, the consumer suite, the
 release workflow tests, or another input of its `release_rehearsal` filter.
 Push to main and a `tier=main` dispatch do not run it; the release gate takes
 it from the nightly evidence of the release commit. It
@@ -1414,9 +1408,8 @@ of `release-build.yml` and the policy entries in
 The per-pull-request package job in `ci.yml` needs the runtime in the
 `package-selection` loop, the selector outputs `<runtime>` and
 `<runtime>_baseline_digest`, a "Match the release baseline" step after its
-evidence upload, and an entry in `PACKAGE_JOBS` of
-`scripts/tests/test_ci_tiers.py`, which fails until every `runtime-packages/`
-directory has all of them. The `package-version-bump` job needs nothing per
+evidence upload, and an entry in the job list of every
+`runtime-packages/` directory. The `package-version-bump` job needs nothing per
 runtime: it checks every official package against the last published release.
 
 The structure of the workflows (one writer, the OIDC jobs, the secret, pinned

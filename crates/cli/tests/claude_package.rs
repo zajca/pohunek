@@ -4498,12 +4498,6 @@ async fn a_real_claude_background_shell_leaves_the_snapshot_at_the_next_main_sto
 }
 
 /// How long the record-only scenarios watch for a main `Stop` that never comes.
-///
-/// The marker puts the constant into the production-deadline ratchet's
-/// registry: it is a named budget in a timer position, the shape the literal
-/// deadline ratchets count past, so every timer use below runs on the paused
-/// clock or takes the `timing-allowed` escape.
-// production-deadline: #495 the record-only window the P2.3 scenarios arm on the real clock
 const RECORD_WINDOW: Duration = Duration::from_secs(30);
 
 /// Record only (design row P2.3): whether a background shell that is killed

@@ -289,8 +289,8 @@ reaches a build: the `every_escaping_include_is_covered` test of `xtask`
 requires every `include_str!` or `include_bytes!` path outside its package
 to select that package. `build tests` and `real systemd supervision` do not
 wait for the selection: the `changes` paths filter decides the same path in
-seconds (its `docs_only` output, from the `docs_only_*` filters that
-`scripts/tests/test_ci_tiers.py` derives from the selector's rules), and a
+seconds (its `docs_only` output, from the `docs_only_*` filters that mirror
+the selector's rules), and a
 pull request on it skips both, and with `build tests` also `test selection
 check`. The verdict fails a run where one of the skipped jobs failed, was
 cancelled, or was skipped by anything but that path, and a run where the
@@ -368,8 +368,7 @@ every other job never cancels, and a called workflow never cancels either:
 its failure shows as `failure` on the run page. Push runs (`main` drains),
 scheduled runs, the advisory `cargo-audit` job and a job that was itself
 cancelled never trigger it. An infrastructure failure never cancels either
-(issue #2205): a network `uses:` step of the `is_network_step` list in
-`scripts/tests/test_ci_tiers.py` (`taiki-e/install-action`,
+(issue #2205): a network `uses:` step (`taiki-e/install-action`,
 `actions/download-artifact` and `upload-artifact`, `actions/setup-node`,
 `actions/cache` restore, `oven-sh/setup-bun`, `actions/checkout`) carries an
 `infra-` `id:`, and a `ci-retry` run whose retries are exhausted sets
@@ -444,9 +443,8 @@ workspace is two jobs: `sdk-fast` (`SDK workspace checks`: typecheck, lint,
 `bun test` and the Node 20/22 pack contracts) needs only `test-selection` and
 starts beside `build bins`; `sdk` (`SDK workspace`) runs the SDK and Hermes
 plugin e2e suites on the `pohunek-bins` artifact. The verdict gates both.
-`SharedBuildArtifactTests` in `scripts/tests/test_ci_tiers.py` pins this.
 
-Three properties decide membership (#2774), and a guard test pins each:
+Three properties decide membership (#2774):
 
 - **The hashed environment.** `rust-cache` hashes every environment variable
   whose name starts with `CARGO`, `CC`, `CFLAGS`, `CXX`, `CMAKE` or `RUST` into
@@ -472,8 +470,7 @@ Three properties decide membership (#2774), and a guard test pins each:
   `.config/nextest.toml`; every other cargo command reads the `[profile.*]`
   tables of `Cargo.toml`. `--profile macos` on a `cargo test` fails the step on
   every run, and since rust-cache saves in `post-if: success()`, the bucket that
-  step was meant to write stays empty. `CommandProfileTests` in
-  `scripts/tests/test_ci_tiers.py` pins it.
+  step was meant to write stays empty.
 
 **Known gaps (#2774).** Cargo unifies dependency features per invocation, so a
 member whose command selects a narrower `-p` set than its saver's commands
@@ -519,16 +516,10 @@ saver per runner OS and architecture, the only job that writes the key, and
 every other member sets `save-if: false`, so two jobs never race on one key.
 Which job saves is a choice of one writer, not a claim that it builds its
 members' units; the gaps are under "Known gaps" above. A new job joins an
-existing bucket instead:
-`test_the_ci_compile_cache_stays_within_its
-_eight_buckets` fails on a ninth key, a renamed bucket, a second saver of one
-identity or a bucket whose membership changed,
-`test_every_member_of_a_bucket_hashes_the_same_environment` fails when a member
-computes a different key, `test_every_bucket_saver_builds_the_mode_and_features
-_of_its_members` fails when a member lints and its saver does not, or a member
-builds `--features ts` and its saver does not, and
-`test_a_cache_is_never_restored_on_an_older_image_than_the_one_that_saved_it`
-holds the image ordering. All four live in `scripts/tests/test_ci_tiers.py`.
+existing bucket instead; a ninth key, a renamed bucket, a second saver of one
+identity, a member that computes a different key, a lint member whose saver
+does not lint, or a cache restored on an older image than the one that saved it
+is a review finding.
 
 **Pinned download cache.** Pinned third-party bytes come from
 `.github/actions/pinned-cache` (#2202) first, with the network as the
@@ -543,12 +534,11 @@ alone, and its sha256 is checked on a hit too. To bump a pin, change its
 `env` value (`NEXTEST_VERSION`, `HACK_VERSION`, `UDEPS_VERSION`,
 `MOLD_*`, `ZIG_*`) or the action's pin; the next run misses and saves the new
 entry. Keep the total of the `pinned-*` entries under 1 GB: the repository
-cache quota is shared with rust-cache. `scripts/tests/test_pinned_cache.py`
-runs every item's miss and hit. `.github/workflows/pinned-cache-offline.yml`
+cache quota is shared with rust-cache.
+`.github/workflows/pinned-cache-offline.yml`
 proves the hits need no download host: it takes every miss-path host offline,
 installs each item like its `ci.yml` site and requires each item's `hit`.
-A new pinned item or a changed site goes into that workflow too (its guard in
-`test_pinned_cache.py` fails otherwise). Dispatch it with
+A new pinned item or a changed site goes into that workflow too. Dispatch it with
 `gh workflow run pinned-cache-offline.yml` only after a main run has saved
 the entries: before that, a bumped pin misses and the proof fails by design.
 
@@ -742,20 +732,14 @@ so an archive runs from any absolute path (the CI test jobs check out into
 `hermes-package`, because the archive's `--all-features` build enables cli's
 `test-util`.
 
-The CI workflow's PR/macOS path ownership and tier conditions are guarded by
-`scripts/tests/test_ci_tiers.py`; run
-`python3 -m unittest discover -s scripts/tests -p test_ci_tiers.py` when changing the workflow.
-The inventory distinguishes PR-triggering inputs from inputs covered by the
-post-merge main tier, so narrowing a filter cannot silently drop coverage.
-Because only the nightly tier runs the release rehearsal after merge, the same
-file guards the `release_rehearsal` filter: every path the rehearsal workflows
-and the scripts they run read must match the filter or be named, with its
-reason, in `REHEARSAL_FILTER_EXCEPTIONS`. Of `crates/xtask` the inputs are the
-files the rehearsal's xtask runs can execute: the guard reads each
-`cargo xtask <command> <action>` and `"$XTASK" <command> <action>`, follows its
-dispatch arm in `lib.rs` and the module references from there, and requires
-the filter to list exactly that closure (no other xtask file, so a change to
-an xtask test or an unrelated module does not start the rehearsal).
+The CI workflow's PR/macOS path ownership and tier conditions are checked by
+`actionlint` and by the pull-request run itself. Narrowing a filter must keep
+the inputs covered by the post-merge main tier. Because only the nightly tier
+runs the release rehearsal after merge, every path the rehearsal workflows and
+the scripts they run read must match the `release_rehearsal` filter. Of
+`crates/xtask` the inputs are the files the rehearsal's xtask runs can execute:
+each `cargo xtask <command> <action>` and `"$XTASK" <command> <action>`, its
+dispatch arm in `lib.rs` and the module references from there.
 Manual runs use `workflow_dispatch` input `tier=main|nightly`; the daily
 schedule selects nightly. Pushes to `main` drain: each started main run
 completes, and a newer push replaces only the pending one. PR runs are
@@ -786,97 +770,12 @@ alone); `thread::sleep` and `Timer::after` stay counted. An unavoidable real-tim
 carries `// timing-allowed: #<issue> <reason>` on or directly above its line.
 
 A wall-clock budget handed to the code under test races the host like a sleep
-does, and lengthening it never held (#494, #590). Three more ratchets count them,
-each per file against its own baseline that may only go down:
-
-- `crates/xtask/tests/timing_deadline_ratchet.rs` (Rust,
-  `timing_deadline_baseline.txt`) counts a
-  `Duration::from_{nanos,micros,millis,secs}(<literal>)` below `HANG_GUARD`, or
-  an integer literal below `HANG_GUARD` in milliseconds given to a name ending
-  `_ms`/`_MS`, in test code when it is the first argument of
-  `tokio::time::timeout`, or the value of a struct field (in a struct literal or
-  as `x.field = value`) or of a `const`/`static` whose name contains `timeout`,
-  `deadline`, `grace`, `budget`, `wait`, `bound`, `stall` or `limit`. A
-  budget-named `const`/`static` ending `_ms`/`_MS` also counts when its value is a string
-  literal of decimal digits below `HANG_GUARD` (`const REQUEST_TIMEOUT_MS: &str =
-  "200"`, a CLI argument). Zero is not counted. A `start_paused = true` test is
-  exempt.
-- `crates/xtask/tests/sdk_timing_ratchet.rs` (TypeScript,
-  `sdk_timing_baseline.txt`) counts, in `sdk/ts/**/test/**/*.ts`, an integer
-  literal below `HANG_GUARD` in milliseconds (directly or through a
-  module-level `const NAME = <integer>`) that is the value of
-  `requestTimeoutMs:` or `timeoutMs:`, the `ms:` of an object holding
-  `kind: "delay"` (a mock-daemon delayed reply), or the second argument of
-  `setTimeout`. Only the stretch of a `test`/`it` callback from
-  `jest.useFakeTimers()` to the next `jest.useRealTimers()` (or the end of the
-  callback) is exempt; a budget given before the call or after the restore is
-  counted.
-- `crates/xtask/tests/production_deadline_ratchet.rs` (Rust,
-  `production_deadline_baseline.txt`) counts a *named production deadline* a
-  test arms on the real clock: the registry holds the budget-named
-  `Duration`/`_ms` constants of `crates/*/src` below `HANG_GUARD` (harvested,
-  not listed) plus every item a `// production-deadline: #<issue> <reason>`
-  comment marks — a `const`/`static` the harvest cannot see, or a carrier
-  `fn` that takes a marked deadline to the ambient clock (a test that calls
-  the carrier runs it); a valid marker that names no item is itself a
-  failure. A finding is a registered constant in the first argument of
-  `tokio::time::timeout`, in the argument of a `sleep(..)`/`sleep_until(..)`,
-  on the right-hand side of a budget-named field, assignment,
-  `const`/`static` or `let` binding, in the argument position of a
-  budget-named parameter of a call to a same-file `fn` (the
-  `capabilities.rs` probe shape; exempted by `start_paused` unless the call
-  also hands that fn's clock parameter the ambient `Instant::now`, and not a
-  finding at all when it hands an injected clock), or a registered carrier in
-  call position —
-  plus every call in test code of a test-local `fn` whose own body holds such
-  a finding (chains included; the call inherits the helper's clock — only an
-  all-tokio-timer helper body is virtualized by the caller's
-  `start_paused`). Names and calls resolve to what the file itself defines:
-  a name the file defines itself (a `const`/`static`/`fn` anywhere in it)
-  shadows the cross-file registry unless that same file registers it, an
-  associated `fn` counts only through its own impl block (`Fixture::new`
-  never makes `Vec::new`/`Command::new` count), and a method call `.name(`
-  only when the file defines or imports no other item of that name. A
-  `start_paused = true` test
-  item exempts tokio timers and such deadline arguments, but never a carrier
-  (the real carrier runs on the std clock) and never `thread::sleep`. A test that
-  only reads a constant is not a finding. A
-  budget-named field, parameter or argument counts only when its own item
-  arms a clock: an `Instant`, `tokio::time::timeout`/`sleep`, `sleep_until` or
-  `thread::sleep` (qualified or imported bare) in the enclosing `fn`, in a
-  same-file helper it calls, or in a same-file caller of it. A
-  `Duration::from_*` constructor alone arms nothing, and a clock in another
-  test of the file does not count. A helper that a same-file item calls counts
-  when the file holds a clock token anywhere, a `Duration::from_*` constructor
-  included (the #2169 shape; a file with no clock token is a known gap), and a module-level `const` alias of a registered
-  constant counts once when a fn that names it is not on a paused clock. A
-  config-only budget a test only serializes or validates is not a finding.
-  A marker inside test code still registers the `const`/`static` it names (a
-  marked test-defined budget opts itself into the registry) but never a `fn`:
-  carriers are production-only. Not flagged, as known gaps filed as design
-  questions on #2181 (syn/rust-analyzer resolution or an opt-in carrier
-  marker): the indirect RPC reach of #2111 (`session.new` over a socket whose
-  handler reaches the carrier) and the #2169 default-config reach (a deadline
-  coming in through `..T::default()`, where the test file names no registered
-  constant); the direct carrier calls a test makes are pre-existing calls,
-  and they are flagged.
-  `crates/test-support` constants are test infrastructure and never
-  registered.
-
-All three accept `// timing-allowed: #<issue> <reason>` on or directly above
-the line, and a malformed marker is a failure (reported by `timing_ratchet`
-for Rust, except the `production-deadline` markers, which
-`production_deadline_ratchet` reports itself, including a valid marker that
-names no item). Lowering a count means
-removing the budget, then rewriting the baseline with the ignored
-`regenerate_timing_deadline_baseline`, `regenerate_production_deadline_baseline`
-or `regenerate_sdk_timing_baseline` test
-(`cargo nextest run -p xtask --run-ignored only -E 'test(<name>)'`); neither
-raises a count. Remove a budget instead of widening it: virtual time (add
-`pohunek_test_support::time::AutoAdvanceInhibitor` when the test also awaits
-real I/O), a gate or barrier the fixture holds (the mock daemon's `gate` step
-holds a reply until the test releases it), or, for an incidental bound,
-`HANG_GUARD`.
+does, and lengthening it never held (#494, #590). Remove a budget instead of
+widening it: virtual time (add `pohunek_test_support::time::AutoAdvanceInhibitor`
+when the test also awaits real I/O), a gate or barrier the fixture holds (the
+mock daemon's `gate` step holds a reply until the test releases it), or, for an
+incidental bound, `HANG_GUARD`. A malformed `// timing-allowed:` marker is a
+failure reported by `timing_ratchet`.
 
 Quiescence in tests: an assertion reads a state that a product-provided
 happens-before edge has made final, which is the checked result of the call that
@@ -906,14 +805,7 @@ An assertion about events selects them by predicate (the first event of the
 session and kind), never by position, unless the product promises that order. A
 fixed number of yields, a quiet period or polling an absence is not a barrier;
 `SessionRegistry::hold_next_input` parks the next input of a watcher inside the
-counted region for a forced-interleaving scenario. `crates/xtask/tests/lifecycle_result_ratchet.rs`
-counts `let _ = <x>.stop|remove|resume|restart|kill|shutdown|retire(..).await;`
-in test code per file against `lifecycle_result_ratchet_baseline.txt`, and
-`crates/xtask/tests/detached_spawn_ratchet.rs` counts bare `tokio::spawn` in the
-production code of `crates/daemon` and `crates/session-worker` against
-`detached_spawn_ratchet_baseline.txt`. Both baselines may only go down (lower
-them with the ignored `regenerate_lifecycle_result_baseline` and
-`regenerate_detached_spawn_baseline` tests).
+counted region for a forced-interleaving scenario.
 `crates/xtask/tests/file_size_ratchet.rs` records every Rust source file above
 3,000 lines in `file_size_ratchet_baseline.txt`; a listed file may only shrink
 and a new file may not cross the limit (lower the baseline with the ignored

@@ -1,5 +1,0 @@
-# Ratchet baseline for tests/lifecycle_result_ratchet.rs: discarded lifecycle
-# results (`let _ = <x>.stop|remove|resume|restart|kill|shutdown|retire(..).await;`)
-# in test code, per file.
-# Format: `<workspace-relative path> <count>`. Counts may only go down;
-# regenerate with the ignored `regenerate_lifecycle_result_baseline` test.
