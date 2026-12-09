@@ -30,6 +30,7 @@ mod input;
 mod journal;
 mod launch;
 mod lease;
+mod master_writer;
 mod notification;
 mod output;
 mod placement;

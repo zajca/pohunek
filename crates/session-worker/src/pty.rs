@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -25,7 +26,7 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use tracing::{event, Level};
 
 use crate::child_spawn;
-use crate::input::InputWriter;
+use crate::master_writer::MasterWriter;
 use crate::output::OutputCompletion;
 use crate::probe::ForegroundProbeFilter;
 use crate::query::{AttachStreamGuard, AttachedStreams};
@@ -578,15 +579,14 @@ impl PtyOwner {
                 .try_clone_reader()
                 .map_err(|source| PtyError::Allocate(source.to_string()))?,
         ));
-        let writer = MasterWriter {
-            inner: pair
-                .master
+        let writer = MasterWriter::new(
+            pair.master
                 .take_writer()
                 .map_err(|source| PtyError::Allocate(source.to_string()))?,
-            master: borrow_master(&*pair.master)?
+            borrow_master(&*pair.master)?
                 .try_clone_to_owned()
                 .map_err(PtyError::Io)?,
-        };
+        );
         let input = WriteCoordinator::new(writer, input_dedup_entries, input_stall)
             .map_err(|source| PtyError::Io(io::Error::other(source)))?;
         // Armed before the hub sees output, so no query is missed. The server
@@ -685,11 +685,7 @@ impl PtyOwner {
                         &mut buffer,
                         OUTPUT_DRAIN_BATCH_BYTES,
                     ) {
-                        Ok(
-                            OutputReadState::Open
-                            | OutputReadState::Lapsed
-                            | OutputReadState::BudgetExhausted,
-                        ) => {}
+                        Ok(OutputReadState::Open | OutputReadState::BudgetExhausted) => {}
                         Ok(OutputReadState::Eof | OutputReadState::Cancelled) => break,
                         Err(error) => {
                             event!(
@@ -1505,14 +1501,12 @@ fn commit_resize_before_resume(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputReadState {
-    /// Nothing was readable when the drain looked.
-    Open,
-    /// Readiness was reported, but the read then found nothing.
+    /// The master had nothing more to read.
     ///
-    /// Harmless for the reader loop. At a snapshot boundary it can mean the
-    /// terminal holds bytes the master cannot read, which
-    /// [`drain_snapshot_boundary`] resolves before the boundary is taken.
-    Lapsed,
+    /// At a snapshot boundary it can mean the terminal holds bytes the master
+    /// cannot read, which [`drain_snapshot_boundary`] resolves before the
+    /// boundary is taken.
+    Open,
     Eof,
     BudgetExhausted,
     Cancelled,
@@ -1541,98 +1535,8 @@ struct OutputReadiness {
     cancel_reader: OwnedFd,
     /// Write end; one byte arms the cancellation for good.
     cancel_writer: OwnedFd,
-}
-
-/// Input writer over the non-blocking PTY master description.
-///
-/// Output reads need the shared description non-blocking, so a write that
-/// meets a full input queue waits for writability. The wait is bounded by the
-/// stall passed to each write: control writes are bounded so they can never
-/// wedge the control connection, while attach writes pass `None` and wait like
-/// a real terminal.
-struct MasterWriter {
-    inner: Box<dyn io::Write + Send>,
-    /// Duplicate of the master used only to wait for writability.
-    master: OwnedFd,
-}
-
-impl InputWriter for MasterWriter {
-    fn write_within(&mut self, buf: &[u8], stall: Option<Duration>) -> io::Result<usize> {
-        // The stall window starts at the first refused write. Any accepted byte
-        // returns from this call, so each call measures time without progress.
-        let mut deadline = None;
-        loop {
-            match self.inner.write(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let deadline =
-                        *deadline.get_or_insert_with(|| stall.map(|stall| Instant::now() + stall));
-                    wait_writable(&self.master, deadline)?;
-                }
-                result => return result,
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// Waits until the PTY master accepts input or reports why it cannot.
-///
-/// `deadline` bounds the whole wait, so interrupted or spurious wake-ups
-/// continue with the remaining time instead of restarting the bound. `None`
-/// waits indefinitely, which only attach writes request.
-///
-/// # Errors
-///
-/// Returns an I/O error when `poll` fails or the master reports a hangup or
-/// error without writability, so a closed PTY cannot spin its writer. Returns
-/// [`io::ErrorKind::TimedOut`] once `deadline` has passed without writability.
-fn wait_writable(master: &OwnedFd, deadline: Option<Instant>) -> io::Result<()> {
-    loop {
-        let timeout = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "PTY master accepted no input before the stall bound",
-                    ));
-                }
-                Some(duration_timespec(remaining))
-            }
-            None => None,
-        };
-        let mut fds = [PollFd::new(master, PollFlags::OUT)];
-        match poll(&mut fds, timeout.as_ref()) {
-            Ok(_woken) => {
-                let revents = fds[MASTER_SLOT].revents();
-                if revents.contains(PollFlags::OUT) {
-                    return Ok(());
-                }
-                if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "PTY master cannot accept input",
-                    ));
-                }
-            }
-            Err(rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(io::Error::from(error)),
-        }
-    }
-}
-
-/// Converts a bounded wait into the timespec `poll` expects.
-///
-/// Callers bound the duration by `WorkerConfig` validation, so the seconds
-/// value fits `i64` in practice; the saturating conversion only guards the type.
-fn duration_timespec(duration: Duration) -> rustix::event::Timespec {
-    rustix::event::Timespec {
-        tv_sec: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-        tv_nsec: i64::from(duration.subsec_nanos()),
-    }
+    /// Mirrors the latch so a drain checks it without a `poll` per read.
+    cancelled: AtomicBool,
 }
 
 /// Stops PTY output at the terminal until resumed or dropped.
@@ -1917,6 +1821,7 @@ impl OutputReadiness {
             master,
             cancel_reader,
             cancel_writer,
+            cancelled: AtomicBool::new(false),
         })
     }
 
@@ -1946,6 +1851,7 @@ impl OutputReadiness {
 
     /// Arms the cancellation latch; arming it again changes nothing.
     fn cancel(&self) -> Result<(), PtyError> {
+        self.cancelled.store(true, Ordering::Release);
         loop {
             match rustix::io::write(&self.cancel_writer, &[1_u8]) {
                 Ok(_written) => return Ok(()),
@@ -2065,11 +1971,18 @@ fn classify_readiness(
 
 trait OutputReady {
     fn ready(&self, timeout_ms: isize) -> Result<Option<OutputReadyState>, PtyError>;
+
+    /// Whether cancellation was armed, without a system call.
+    fn is_cancelled(&self) -> bool;
 }
 
 impl OutputReady for OutputReadiness {
     fn ready(&self, timeout_ms: isize) -> Result<Option<OutputReadyState>, PtyError> {
         Self::ready(self, timeout_ms)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 }
 
@@ -2098,10 +2011,8 @@ where
                 None => OutputReadState::Open,
             });
         }
-        match readiness.ready(NO_WAIT_MS)? {
-            Some(OutputReadyState::Output) => {}
-            Some(OutputReadyState::Cancelled) => return Ok(OutputReadState::Cancelled),
-            None => return Ok(OutputReadState::Open),
+        if readiness.is_cancelled() {
+            return Ok(OutputReadState::Cancelled);
         }
         match lock_result(reader)?.read(buffer) {
             Ok(0) => return Ok(OutputReadState::Eof),
@@ -2110,13 +2021,12 @@ where
                 drained = drained.saturating_add(read);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            // Readiness can lapse before the read. Darwin refuses to hand a
-            // stopped terminal's queued output to the master even after `poll`
-            // reported it, so an output pause or a `^S` landing in between
-            // would park a blocking read with the ordering gate held until
-            // output resumes; the resume itself waits for that gate.
+            // The master is non-blocking, so an empty queue ends the drain
+            // without a readiness poll. Darwin also answers this for a stopped
+            // terminal's held output, which `drain_snapshot_boundary`
+            // resolves before the boundary is taken.
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return Ok(OutputReadState::Lapsed);
+                return Ok(OutputReadState::Open);
             }
             Err(error) => return Err(PtyError::Io(error)),
         }
@@ -2160,7 +2070,7 @@ where
     H: HeldOutput + ?Sized,
 {
     match drain_available_output(reader, readiness, output, buffer, drain.byte_budget)? {
-        OutputReadState::Open | OutputReadState::Lapsed => {}
+        OutputReadState::Open => {}
         OutputReadState::Eof => return Err(closed_before_boundary(output)),
         OutputReadState::Cancelled => return Err(PtyError::OutputForcedClosed),
         OutputReadState::BudgetExhausted => return Err(PtyError::OutputDrainLimit),
@@ -3585,6 +3495,22 @@ mod tests {
                 .unwrap_or(false)
                 .then_some(OutputReadyState::Output))
         }
+
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// Reader that reports an empty non-blocking master once `inner` is spent.
+    struct PendingAfter<R>(R);
+
+    impl<R: std::io::Read> std::io::Read for PendingAfter<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                read => Ok(read),
+            }
+        }
     }
 
     /// Suspended terminal whose queue the master cannot read, as on Darwin.
@@ -4857,9 +4783,9 @@ mod tests {
     #[tokio::test]
     async fn snapshot_includes_output_ready_before_the_ordering_gate() {
         let readiness = TestReadiness::new([true, false]);
-        let reader = Mutex::new(Box::new(Cursor::new(
+        let reader = Mutex::new(Box::new(PendingAfter(Cursor::new(
             b"\x1b[2J\x1b[Hstable-before-snapshot".to_vec(),
-        )) as Box<dyn std::io::Read + Send>);
+        ))) as Box<dyn std::io::Read + Send>);
         let output = OutputHub::new(64 * 1024, 64 * 1024, 24, 80).expect("output hub");
 
         let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
@@ -4957,7 +4883,7 @@ mod tests {
             .expect("a lapsed read must not park with the ordering gate held")
             .expect("drain task")
             .expect("drain");
-        assert_eq!(state, OutputReadState::Lapsed);
+        assert_eq!(state, OutputReadState::Open);
 
         let _ = pty
             .stop("cleanup", stop_grace(), kill_reap())
@@ -5214,6 +5140,36 @@ mod tests {
             OutputReadState::BudgetExhausted
         );
         assert_eq!(output.next_offset(), OUTPUT_DRAIN_BATCH_BYTES as u64);
+    }
+
+    #[test]
+    fn armed_cancellation_stops_the_drain_before_any_read() {
+        use std::os::fd::AsFd as _;
+
+        let (master, _peer) = std::os::unix::net::UnixStream::pair().expect("readiness fixture");
+        let readiness = super::OutputReadiness::new(master.as_fd()).expect("readiness");
+        readiness.cancel().expect("arm cancellation");
+        let reader = Mutex::new(Box::new(PendingAfter(Cursor::new(b"unread".to_vec())))
+            as Box<dyn std::io::Read + Send>);
+        let output = OutputHub::new(64 * 1024, 64 * 1024, 24, 80).expect("output hub");
+
+        let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
+        assert_eq!(
+            drain_available_output(
+                &reader,
+                &readiness,
+                &output,
+                &mut buffer,
+                OUTPUT_DRAIN_BATCH_BYTES,
+            )
+            .expect("cancelled drain"),
+            OutputReadState::Cancelled
+        );
+        assert_eq!(
+            output.next_offset(),
+            0,
+            "no byte is read after cancellation"
+        );
     }
 
     #[test]
