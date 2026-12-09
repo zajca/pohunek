@@ -32,9 +32,9 @@ const GOLDEN_SCHEMA: u32 = 1;
 /// Digest of the reviewed lock, independent of its mutable version fields.
 ///
 /// Updating the upstream pin requires reviewing the complete lock and changing
-/// this digest in the same compatibility-infrastructure change.
+/// `compat/hermes/compatibility-lock.sha256` (also read by the provision script).
 const EXPECTED_LOCK_SHA256: &str =
-    "dc4b7cc3e7c450609200f629050ece509b53c56a57ee21cdbedb89fa1385602a";
+    include_str!("../../../compat/hermes/compatibility-lock.sha256").trim_ascii();
 /// The pinned source archive digest recorded by the M2 baseline review.
 const EXPECTED_SOURCE_SHA256: &str =
     "1e9319c58a7f5e95808546af1091d58472be7437adc63fae0cbb53316e2711aa";
