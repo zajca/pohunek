@@ -320,19 +320,6 @@ Release packaging and contributor verification:
 - `scripts/tests/test_junit_flaky_summary.py` — regression checks for that
   summary against real nextest JUnit captures in
   `scripts/tests/fixtures/nextest-junit/`.
-- `scripts/measure-dev-loop` — the local dev-loop baseline measurement
-  (issue #163): the `cold`, `warm`, and `incremental` time cases timed
-  with hyperfine or `time.monotonic` in a dedicated, marker-guarded
-  target dir, plus the `debug` tree's hardlink-deduplicated size. Every
-  measured subprocess runs with `CARGO_TARGET_DIR` pinned to that dir,
-  `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` disabled, and all
-  `POHUNEK_*` variables removed; repository/machine metadata lands in
-  every `baseline.json`. Subcommands: `run` (`--dry-run` prints
-  commands without executing), `report`, and `compare`.
-- `scripts/tests/test_measure_dev_loop.py` — regression checks for the
-  local baseline helper's marker-file deletion safety, hardlink size
-  dedup, environment stripping, hyperfine JSON parsing, dry-run plans,
-  and the report/compare renderers; no test starts a real build.
 - `scripts/cargo-sweep-targets` — retention cleanup for per-branch isolated
   Cargo target dirs (`target/<name>`): canonicalizes and sentinel-verifies the
   target root, deletes only entries with Cargo target shape whose newest nested

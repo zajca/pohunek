@@ -1237,8 +1237,7 @@ missing or too-old one. `rustc` (the workspace `rust-version`), `cargo-nextest` 
 file policy; the `pohunek-cli` Hermes tests fail without it, and the printed
 fix mirrors the uv step of the `hermes-test-python` composite action CI calls,
 whose pins it reads; unreadable pins fail that row with `config-error` and
-nothing else) are required; `bacon`, `hyperfine`
-(`scripts/measure-dev-loop`), and `mold` (CI linker only; checked on Linux only) fail only with
+nothing else) are required; `bacon`, `hyperfine`, and `mold` (CI linker only; checked on Linux only) fail only with
 `--strict`. The `rustc-pin` row compares the active `rustc` (first on PATH)
 with the `rust-toolchain.toml` pin and prints the PATH and `rustup toolchain
 install` fix on a mismatch. A mismatch fails only with `--strict`: the
@@ -1347,7 +1346,7 @@ example `valgrind --tool=callgrind` on its test binary) puts most of the time in
 that dependency's own functions. Generic code is instantiated in the calling
 crate and keeps that crate's opt-level, so the override does not reach it. Each
 entry costs one optimized compile of the crate per cold build. Measure the fast
-loop and `scripts/measure-dev-loop` before and after the addition.
+loop before and after the addition.
 
 Reproduce CI timing evidence from `gh` run data. Every fetch accumulates into
 the snapshot `target/ci-timings/ci-runs.json`; passing that file as `--input`
@@ -1377,29 +1376,9 @@ scripts/ci-timings tiers --window 2026-10-15T06:39Z..2026-10-16T13:42Z \
                                   # jobs and macOS jobs per run, job queue
 ```
 
-Record the local baseline before and after a change to the dev loop, and
-reproduce CI timing evidence beside it -- this is the before/after
-procedure for the dev-workflow performance project
-([#163](https://github.com/zajca/pohunek/issues/163)). The local tool
-measures cold/warm/incremental build + test cases into a dedicated target
-dir and records metadata, sizes, and stripped environment variables in
-`baseline.json`; `ci-timings` reports per-run and per-job wall clock, per-step
-medians, and runner minutes from the same run data:
-
-```bash
-python3 scripts/measure-dev-loop run --dry-run    # print the exact commands, run nothing
-python3 scripts/measure-dev-loop run              # cold, warm, incremental, size
-python3 scripts/measure-dev-loop report target/measure-dev-loop-results/<ts>/baseline.json
-python3 scripts/measure-dev-loop compare BEFORE.json AFTER.json
-scripts/ci-timings runs --limit 3 --branch main --event push   # per-run + runner minutes
-scripts/ci-timings steps --input target/ci-timings/ci-runs.json
-scripts/ci-timings compare --baseline 2026-09-14..2026-09-16 \
-    --current 2026-09-20..2026-09-21 --event pull_request
-```
-
-The real measurements are not part of any test or gate; run them
-deliberately, one at a time, and keep the emitted `baseline.json` files
-in the issue's evidence.
+The `ci-timings` measurements are not part of any test or gate; run them
+deliberately and keep the emitted evidence with the dev-workflow performance
+issue ([#163](https://github.com/zajca/pohunek/issues/163)).
 
 Hermes M3 supports the local interactive Hermes Agent runtime in the range its
 package declares (`[0.20.0, 1.0.0)`), verified on the pinned `0.20.0`, and its
