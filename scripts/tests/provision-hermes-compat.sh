@@ -15,7 +15,8 @@ fake_bin="$test_root/bin"
 mkdir -p "$copy_root/scripts" "$copy_root/compat/hermes" "$copy_root/.github/scripts" "$fake_bin"
 cp "$provision" "$copy_root/scripts/"
 cp "$script_root/.github/scripts/ci-retry" "$copy_root/.github/scripts/"
-cp "$script_root/compat/hermes/compatibility-lock.json" "$copy_root/compat/hermes/"
+cp "$script_root/compat/hermes/compatibility-lock.json" \
+  "$script_root/compat/hermes/compatibility-lock.sha256" "$copy_root/compat/hermes/"
 
 # The real python3 path is resolved here because the fakes' PATH is restricted.
 real_python="$(command -v python3)"
@@ -77,7 +78,8 @@ test ! -e "$git_marker"
 
 # The reviewed lock reaches provenance acquisition, where the controlled fake
 # stops the test before any network access or upstream code execution.
-cp "$script_root/compat/hermes/compatibility-lock.json" "$copy_root/compat/hermes/"
+cp "$script_root/compat/hermes/compatibility-lock.json" \
+  "$script_root/compat/hermes/compatibility-lock.sha256" "$copy_root/compat/hermes/"
 if PIP_INDEX_URL="https://example.invalid/private" \
   UV_INDEX_URL="https://example.invalid/private" \
   PATH="$fake_bin:/usr/bin:/bin" \
@@ -200,7 +202,8 @@ if PATH="$bsd_bin" \
 fi
 grep -Fq 'compatibility lock SHA-256 does not match the reviewed digest' "$test_root/stderr"
 test ! -e "$git_marker"
-cp "$script_root/compat/hermes/compatibility-lock.json" "$copy_root/compat/hermes/"
+cp "$script_root/compat/hermes/compatibility-lock.json" \
+  "$script_root/compat/hermes/compatibility-lock.sha256" "$copy_root/compat/hermes/"
 
 # Without either digest tool the provisioner refuses before any upstream command.
 no_digest_bin="$test_root/no-digest-bin"

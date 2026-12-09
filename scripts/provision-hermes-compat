@@ -6,7 +6,7 @@ set -euo pipefail
 readonly SCRIPT_NAME="${0##*/}"
 readonly REQUIRED_ARGUMENTS=1
 readonly LOCK_RELATIVE_PATH="compat/hermes/compatibility-lock.json"
-readonly EXPECTED_LOCK_SHA256="dc4b7cc3e7c450609200f629050ece509b53c56a57ee21cdbedb89fa1385602a"
+readonly LOCK_DIGEST_RELATIVE_PATH="compat/hermes/compatibility-lock.sha256"
 readonly EXPECTED_ARCHIVE_FORMAT="git archive --format=tar"
 readonly PYTHON_MINIMUM_MINOR=11
 readonly PYTHON_MAXIMUM_MINOR=14
@@ -94,6 +94,12 @@ sha256_of "$0" >/dev/null || fail "SHA-256 tool is unusable"
 script_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 lock_path="$script_root/$LOCK_RELATIVE_PATH"
 [[ -f "$lock_path" && ! -L "$lock_path" ]] || fail "compatibility lock is missing or is a symlink"
+lock_digest_path="$script_root/$LOCK_DIGEST_RELATIVE_PATH"
+[[ -f "$lock_digest_path" && ! -L "$lock_digest_path" ]] \
+  || fail "compatibility lock digest file is missing or is a symlink"
+IFS= read -r EXPECTED_LOCK_SHA256 <"$lock_digest_path" || true
+[[ "$EXPECTED_LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+  || fail "compatibility lock digest file is not a SHA-256 hex digest"
 observed_lock_sha256="$(sha256_of "$lock_path")"
 [[ "$observed_lock_sha256" == "$EXPECTED_LOCK_SHA256" ]] \
   || fail "compatibility lock SHA-256 does not match the reviewed digest"
