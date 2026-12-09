@@ -14,6 +14,9 @@ int main(void) {
     LAYOUT("POINT", GhosttyPoint);
     OFFSET("POINT_VALUE", GhosttyPoint, value);
     LAYOUT("GRID_REF", GhosttyGridRef);
+    LAYOUT("CELLS_VIEW", GhosttyCellsView);
+    OFFSET("CELLS_VIEW_PTR", GhosttyCellsView, ptr);
+    OFFSET("CELLS_VIEW_LEN", GhosttyCellsView, len);
     LAYOUT("STRING", GhosttyString);
     LAYOUT("CLIPBOARD_CONTENT", GhosttyClipboardContent);
     LAYOUT("CLIPBOARD_WRITE", GhosttyClipboardWrite);
