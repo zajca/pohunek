@@ -20,9 +20,10 @@
       ],
       "selection_dependent": false,
       "consumers": [
+        "hermes-package",
         "sdk"
       ],
-      "reason": "default-feature build of the shipped binaries; never reused because sdk always runs and downloads this run's archive (hermes-package, the other downloaders excluded from the allowlist, read the release baseline digest from pull_request-only package-selection)"
+      "reason": "default-feature build of the shipped binaries; never reused because its downloaders sdk and hermes-package are excluded from the allowlist and download this run's archive (hermes-package also reads the release baseline digest from pull_request-only package-selection)"
     },
     "build-tests": {
       "names": [

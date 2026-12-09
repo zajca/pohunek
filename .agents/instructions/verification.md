@@ -362,7 +362,8 @@ check rejects that too
 cancels the run, so the jobs that are still running free their runners for
 other work. The cancelling set is the jobs in the `test-selection-verdict`
 `needs:` list minus the advisory `cargo-audit` and the fail-open
-`test-selection` and `reuse` decisions, plus `package-version-bump` and `docs`;
+`test-selection` and `reuse` decisions, plus `package-version-bump`, `docs` and
+`build-xtask` (whose consumers would only see a missing artifact);
 every other job never cancels, and a called workflow never cancels either:
 its failure shows as `failure` on the run page. Push runs (`main` drains),
 scheduled runs, the advisory `cargo-audit` job and a job that was itself
@@ -405,7 +406,7 @@ GITHUB_ENV cleared. An exhausted helper retry marks the job with
 **Compile cache.** `Swatinem/rust-cache` is the only compile-cache layer, and
 its `shared-key` buckets are capped at eight by the reviewed scheme in
 `ci.yml` (#2756): `linux-tests` (debug test builds on ubuntu-26.04: nextest
-archive, doctests, the systemd acceptance tests, the selection audit, plus the
+archive, doctests, the systemd acceptance tests, plus the
 aarch64-linux contract tests, which save under the same name on
 ubuntu-24.04-arm where the appended architecture keeps their entry apart),
 `linux-clippy` (check-mode units only: `cargo clippy` and the `cargo hack`
@@ -418,14 +419,37 @@ because the target triple is not part of the key), `macos-dev`
 `macos-release` (the signed macOS release build and its packaging) and
 `nightly-udeps` (the nightly `cargo-udeps` build).
 
+**Shared build artifacts (#2756).** `build-xtask` builds the head's `xtask` once
+per run (restoring `linux-bins`) and uploads it as `xtask-bin`. `docs`,
+`package-selection`, `package-version-bump`, `ts-drift`, `hermes-package` and the
+nightly `test-selection-audit` download it and run it as `"$XTASK"`; xtask finds
+its checkout from the working directory, so the binary is relocatable. The first
+three compile nothing and restore no compile cache (`docs` keeps cargo only for
+the spike's `cargo metadata --locked`); the other three keep the toolchain for
+the cargo commands they still run (`ts check`'s binding export test, the
+package job's tests, the audit's `cargo fetch`/`cargo metadata`). `test-selection`
+builds its selector from the merge base and never takes the head's binary: a
+pull request does not judge itself. `hermes-package` runs its compatibility gate
+and release consumer on the `pohunek-bins` artifact of `build-bins`, which
+repeats `hermes-package`'s condition so it runs whenever that job does.
+`systemd-supervision` and `upgrade-test` still build their binaries: the first
+runs `cargo test` of the daemon and the cli, and cargo builds a package's
+binaries for its integration tests with that invocation's features (the
+`test-util` self dev-dependency), so the job compiles them either way and its
+`POHUNEK_*_BIN` paths name that build; the second stamps the head version
+(`X+upgrade.<commit>`) when it equals the previous release, so the shipped build
+cannot pass its version check. Every consumer runs under `!cancelled()`, so a
+failed producer fails its download instead of skipping the consumer.
+`SharedBuildArtifactTests` in `scripts/tests/test_ci_tiers.py` pins this.
+
 Three properties decide membership (#2774), and a guard test pins each:
 
 - **The hashed environment.** `rust-cache` hashes every environment variable
   whose name starts with `CARGO`, `CC`, `CFLAGS`, `CXX`, `CMAKE` or `RUST` into
   its key, so every member of a bucket must set the same values. The mold
   `-C link-arg=-fuse-ld=mold` therefore splits a key by itself: the lint bucket
-  runs without it (check mode links nothing) and the `docs` job installs mold to
-  match the binaries bucket. A pin named with a `CARGO_` prefix leaks into every
+  runs without it (check mode links nothing) and every `linux-bins` member sets
+  it like the saver. A pin named with a `CARGO_` prefix leaks into every
   key of the workflow, which is why the cargo-hack and cargo-udeps pins are
   `HACK_VERSION` and `UDEPS_VERSION`.
 - **The compile mode and feature set.** Cargo hashes both into every unit, so a
@@ -457,8 +481,7 @@ xtask` as `build -p xtask`) counts them per restore-only member:
 |---|---|---|
 | `linux-tests` | `systemd-supervision` | ~120 of 385 |
 | `linux-tests` | `doctests` | ~40 of 460 |
-| `linux-tests` | `test-selection-audit` | ~40 of 300 |
-| `linux-bins` | `hermes-package` | ~60 of 375 |
+| `linux-bins` | `hermes-package` | ~60 of 375 (an upper bound: the model counts the `xtask` and default-feature binary builds, which the job takes as artifacts) |
 | `linux-bins` | `pi-package`, `codex-package`, `claude-package` | ~50 of 375 each |
 | `linux-bins` | `upgrade` (`upgrade.yml`) | ~10 of 320 |
 | `macos-dev` | `hermes-compatibility-macos` | ~85 of 380 |
@@ -711,8 +734,9 @@ so an archive runs from any absolute path (the CI test jobs check out into
 `env!("CARGO_MANIFEST_DIR")` in test code (an xtask scan test enforces it).
 `archive.include` in `.config/nextest.toml` makes archive creation fail when
 `pohunek-sessiond` is missing, so daemon tests never run without their worker.
-`build-bins` remains a separate default-feature build for the SDK job, because
-the archive's `--all-features` build enables cli's `test-util`.
+`build-bins` remains a separate default-feature build for the SDK job and
+`hermes-package`, because the archive's `--all-features` build enables cli's
+`test-util`.
 
 The CI workflow's PR/macOS path ownership and tier conditions are guarded by
 `scripts/tests/test_ci_tiers.py`; run

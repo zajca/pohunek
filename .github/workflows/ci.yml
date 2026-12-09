@@ -66,8 +66,8 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI [tier={0}]{
 # decisions and the tier producers whose JUnit reports the verdict's duplicate
 # check aggregates (`macos-tier`, `hermes-package`, `pi-package`,
 # `codex-package`, `claude-package`; a runtime package failure is not a
-# fail-fast condition), plus the two jobs that also carry the step outside the
-# verdict set (`package-version-bump`, `docs`); every other job never cancels,
+# fail-fast condition), plus the jobs that also carry the step outside the
+# verdict set (`package-version-bump`, `docs`, `build-xtask`); every other job never cancels,
 # and a called workflow never cancels either: its failure shows as `failure` on
 # the run page. The step needs `actions: write`, granted per job and never
 # for the workflow (the verdict holds only `actions: read`: it reads other
@@ -138,8 +138,10 @@ env:
   # its worker.
   # Job `build-bins` stays a separate default-feature build: the archive
   # compiles with --all-features, which enables cli's `test-util` seams, and
-  # the SDK e2e job must exercise shipped binaries. The Hermes jobs build their
-  # binaries with default features in-job for the same reason.
+  # the SDK e2e job must exercise shipped binaries. `hermes-package` runs its
+  # gate and release consumer on that artifact for the same reason, and the
+  # macOS Hermes job builds its binaries with default features in-job. Job
+  # `build-xtask` builds the head's `xtask` once for the jobs that only run it.
   # Compile cache (issue #164): Swatinem/rust-cache is the only compile-cache
   # layer. Every Rust job restores one of eight buckets (`shared-key`, issue
   # #2756): linux-tests, linux-clippy, linux-bins, linux-release, linux-darwin,
@@ -148,8 +150,8 @@ env:
   # feed another's artifacts, so a debug test job and a release job never share
   # a tree:
   #   linux-tests    debug test builds on ubuntu-26.04: the nextest archive,
-  #                  doctests, the systemd acceptance tests and the selection
-  #                  audit; the aarch64-linux contract tests save under the same
+  #                  doctests and the systemd acceptance tests; the
+  #                  aarch64-linux contract tests save under the same
   #                  name on ubuntu-24.04-arm, where the architecture appended to
   #                  the key keeps their entry apart
   #   linux-clippy   check-mode units only (`cargo clippy`, `cargo hack ...
@@ -171,7 +173,7 @@ env:
   #     its cache step, because rust-cache hashes those variables into the key:
   #     the mold `-C link-arg=-fuse-ld=mold` in RUSTFLAGS splits a key by
   #     itself, so the lint bucket runs without it (check mode links nothing)
-  #     and `docs` installs mold to match the binaries bucket;
+  #     and every `linux-bins` member sets it like the saver;
   #   * the saver runs the compile mode of its members: `feature-matrix` runs
   #     the powerset of `cargo clippy`, the macOS lane runs the lint as well as
   #     the archive, and the binaries saver builds the `ts`-feature test units
@@ -1087,10 +1089,9 @@ jobs:
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
   # The file-size ratchet (issue #2555) lives in the `docs` job below: it is
-  # the other `cargo xtask` check, and that job restores the `linux-bins`
-  # bucket that `build-bins` writes - the same image, the same hashed mold
-  # RUSTFLAGS, and `build-bins` builds the `xtask` closure for its Hermes
-  # catalog - so the ratchet needs no VM and no cache key of its own (#2755).
+  # the other xtask check, and that job runs the prebuilt `xtask` of
+  # `build-xtask`, so the ratchet needs no VM, no compile and no cache key of
+  # its own (#2755, #2756).
 
   # Lints the macOS-only code on a Linux runner in about two minutes cold
   # (issue #365), so a `cfg(target_os = "macos")` compile or lint error fails a
@@ -2527,7 +2528,7 @@ jobs:
   # pull request with the path absent from its selection.
   test-selection-audit:
     name: test selection audit (G3)
-    needs: [build-tests]
+    needs: [build-tests, build-xtask]
     if: ${{ !cancelled() && needs.build-tests.result == 'success' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'nightly')) }}
     runs-on: ubuntu-26.04
     permissions:
@@ -2559,16 +2560,13 @@ jobs:
           version: ${{ env.MOLD_VERSION }}
           sha256: ${{ env.MOLD_SHA256 }}
 
-      # The selector is built here. xtask::dependency_policy, one of the
-      # audited tests, also needs the locked crates in the registry.
+      # The selector is the prebuilt xtask of `build-xtask`; it runs `cargo
+      # metadata` and `cargo tree`, and xtask::dependency_policy, one of the
+      # audited tests, needs the locked crates in the registry, so the job
+      # keeps the toolchain and fetches them below. The selector and the tests
+      # are prebuilt, so no compile cache is restored.
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: linux-tests
-          save-if: false
 
       - name: Fetch locked dependency sources
         run: |
@@ -2581,13 +2579,15 @@ jobs:
             --backoff "$CI_RETRY_BACKOFF_SECONDS" -- \
             cargo fetch --locked
 
-      # The copy keeps the selector out of target/, where the archive extracts.
-      - name: Build the selector
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked -p xtask --bin xtask
-          cp target/debug/xtask "$RUNNER_TEMP/xtask"
+      # The selector stays out of target/, where the archive extracts.
+      - name: Download the prebuilt selector
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin
+
+      - name: Restore the executable bit of the selector
+        run: chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
 
       - name: Download test archive
         uses: actions/download-artifact@v4
@@ -2619,7 +2619,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" audit-sparse --selector "$RUNNER_TEMP/xtask" --report-dir "$RUNNER_TEMP/test-selection-audit"
+          python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" audit-sparse --selector "$RUNNER_TEMP/xtask-bin/xtask" --report-dir "$RUNNER_TEMP/test-selection-audit"
 
       - name: Summarize the audit
         if: always()
@@ -3042,7 +3042,7 @@ jobs:
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     permissions:
       contents: read
-    needs: [changes, reuse]
+    needs: [changes, reuse, build-xtask]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_ts == 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'ts-drift') }}
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
@@ -3050,6 +3050,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      # The prebuilt xtask of `build-xtask`; a failed build fails this download
+      # instead of skipping the job.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin
+
+      - name: Restore the executable bit of xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       # The pinned static library of the host target (cached on a hit; issue
       # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
@@ -3065,6 +3080,9 @@ jobs:
           version: ${{ env.MOLD_VERSION }}
           sha256: ${{ env.MOLD_SHA256 }}
 
+      # `ts check` runs `cargo test -p pohunek-protocol --features ts` to export
+      # the bindings, so this job keeps the toolchain, the linker and the cache
+      # for that compile; only the xtask build itself is shared.
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
 
@@ -3072,12 +3090,12 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # `linux-bins` restore-only member: the saver (`build-bins`) builds
-          # the workspace binaries and runs xtask, which is what this job needs.
+          # the `ts`-feature binding test units, which is what this job needs.
           shared-key: linux-bins
           save-if: false
 
       - name: TS binding drift
-        run: cargo xtask ts check
+        run: '"$XTASK" ts check'
         env:
           RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
 
@@ -3086,21 +3104,24 @@ jobs:
   # that `compat/hermes/compatibility-lock.json` selects, the package is built
   # from runtime-packages/hermes with `cargo xtask package build`, and the job
   # runs the model-free compatibility gate and a real pinned Hermes session
-  # through the installed package against a loopback provider. It builds the
-  # binaries it tests, so like the other package jobs it depends only on the
-  # package selection.
+  # through the installed package against a loopback provider. The gate and
+  # the release consumer run the default-feature binaries of `build-bins`
+  # (artifact `pohunek-bins`), and every xtask command runs the prebuilt
+  # `xtask` of `build-xtask` (#2756). `build-bins` repeats this job's
+  # condition, so it runs whenever this job does; a failed producer fails a
+  # download here instead of skipping the job.
   hermes-package:
     name: pinned Hermes compatibility (model-free)
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     permissions:
       contents: read
-    needs: package-selection
+    needs: [package-selection, build-bins, build-xtask]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.package-selection.result != 'success' || needs.package-selection.outputs.hermes != 'false') }}
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
-    # The job builds the daemon, the session worker, the CLI and its
-    # integration tests; the Pi and Codex package jobs need about the same
-    # build, so this keeps their 30 minutes plus room for the Hermes
+    # The job builds the daemon, the session worker and the CLI integration
+    # tests with their test features; the Pi and Codex package jobs need about
+    # the same build, so this keeps their 30 minutes plus room for the Hermes
     # provisioning and compatibility gate.
     timeout-minutes: 45
     steps:
@@ -3147,8 +3168,34 @@ jobs:
             ${{ hashFiles('crates/xtask/src/upstream_stage.rs') }}-
             ${{ hashFiles('.github/workflows/ci.yml') }}
 
-      # The compatibility gate itself is driven by `cargo xtask`, which is built
-      # from source in this job, so a toolchain is still required here.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin
+
+      # The binaries under test: the default-feature build of `build-bins`,
+      # kept outside target/ because later cargo steps rebuild binaries there
+      # (the session worker, and `pohunek` with test-only features for the
+      # integration tests). The compatibility gate refuses an executable that
+      # is group- or world-writable.
+      - name: Download the built binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pohunek-bins
+          path: ${{ runner.temp }}/pohunek-bins
+
+      - name: Restore the executable bits of the downloaded binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
+          bins="$RUNNER_TEMP/pohunek-bins"
+          chmod 0755 "$bins/pohunek" "$bins/pohunekd" "$bins/pohunek-sessiond"
+
+      # The session worker, the daemon and the integration tests below are
+      # compiled here, so the toolchain and the compile cache stay.
       - name: Install mold linker
         uses: ./.github/actions/setup-mold
         timeout-minutes: 10
@@ -3200,9 +3247,9 @@ jobs:
           mkdir -p "$stage_root"
           if [[ -d "$cache_dir" ]]; then
             cp -a "$cache_dir" "$stage"
-            cargo xtask compat verify-stage --runtime hermes --dir "$stage_root"
+            "$XTASK" compat verify-stage --runtime hermes --dir "$stage_root"
           else
-            cargo xtask compat stage-upstream --runtime hermes --out "$stage_root"
+            "$XTASK" compat stage-upstream --runtime hermes --out "$stage_root"
             # Copy errors fail the step (no `|| true`): a partial cache_dir
             # under an immutable key would poison every later run until the
             # key changes, and the restored copy is verified on the next hit.
@@ -3219,32 +3266,15 @@ jobs:
           # group-writable framework builds the harness refuses.
           printf 'python=%s\n' "${hermes_bin%/*}/python" >> "$GITHUB_OUTPUT"
 
-      # The binaries under test, built as the `build-bins` job builds them.
-      - name: Build daemon, session worker, and CLI
-        run: cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli
-
-      # Later cargo steps rebuild binaries in target/debug (the session worker,
-      # and `pohunek` with test-only features for the integration tests), so
-      # the release consumer gets this copy of the default-feature binaries
-      # built above.
-      - name: Keep the built binaries for the release consumer
-        shell: bash
-        run: |
-          set -euo pipefail
-          bins="$RUNNER_TEMP/pohunek-bins"
-          mkdir -p "$bins"
-          cp target/debug/pohunek target/debug/pohunekd target/debug/pohunek-sessiond "$bins/"
-          chmod 0755 "$bins/pohunek" "$bins/pohunekd" "$bins/pohunek-sessiond"
-
       # The gate installs the operator plugin from this archive through the
-      # daemon built above.
+      # downloaded daemon.
       - name: Build the package deterministically
         id: package
         shell: bash
         run: |
           set -euo pipefail
-          cargo xtask package verify runtime-packages/hermes
-          cargo xtask package build runtime-packages/hermes --output "$RUNNER_TEMP/hermes.tar.zst" \
+          "$XTASK" package verify runtime-packages/hermes
+          "$XTASK" package build runtime-packages/hermes --output "$RUNNER_TEMP/hermes.tar.zst" \
             --evidence-dir "$RUNNER_TEMP/package-evidence-hermes"
           echo "archive=$RUNNER_TEMP/hermes.tar.zst" >> "$GITHUB_OUTPUT"
 
@@ -3284,10 +3314,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x target/debug/pohunek target/debug/pohunekd target/debug/pohunek-sessiond
-          cargo xtask hermes compatibility \
+          "$XTASK" hermes compatibility \
             --hermes-bin "${{ steps.hermes.outputs.bin }}" \
-            --bin-dir "$(realpath target/debug)" \
+            --bin-dir "$(realpath "$RUNNER_TEMP/pohunek-bins")" \
             --package "${{ steps.package.outputs.archive }}"
 
       # The test daemon spawns the session worker found beside the test
@@ -3307,7 +3336,7 @@ jobs:
           set -euo pipefail
           rm -rf "$STAGE_ROOT/hermes"
           cp -a "$CACHE_DIR" "$STAGE_ROOT/hermes"
-          cargo xtask compat verify-stage --runtime hermes --dir "$STAGE_ROOT"
+          "$XTASK" compat verify-stage --runtime hermes --dir "$STAGE_ROOT"
 
       # One real pinned Hermes turn through the selected package and the public
       # session commands against a loopback model. Only the test receives the
@@ -3337,15 +3366,15 @@ jobs:
           set -euo pipefail
           rm -rf "$STAGE_ROOT/hermes"
           cp -a "$CACHE_DIR" "$STAGE_ROOT/hermes"
-          cargo xtask compat verify-stage --runtime hermes --dir "$STAGE_ROOT"
+          "$XTASK" compat verify-stage --runtime hermes --dir "$STAGE_ROOT"
 
       # The release consumer suite in row mode on the package built above, as
       # scripts/release-workflow/run-row calls it: a throwaway catalog for the
       # archive, a scrubbed environment, the stage's bin directory first on
       # PATH, a short root outside any Git checkout (socket path length; the
       # CLI refuses a Hermes home inside a Git workspace), and the
-      # default-feature binaries this job built, copied aside before any later
-      # cargo step rebuilt them. It
+      # default-feature binaries of `build-bins`, which no cargo step of this
+      # job rebuilds. It
       # installs the package, installs the operator plugin from it, and drives
       # one turn, stop and resume against the loopback model
       # (docs/development.md, "Release consumer suite"). The report must name
@@ -3432,11 +3461,12 @@ jobs:
   package-selection:
     name: runtime package selection
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
-    if: ${{ github.event_name == 'pull_request' }}
+    # `!cancelled()`: a failed `build-xtask` fails the download below, so the
+    # selection fails (every package job runs) instead of being skipped.
+    needs: build-xtask
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
       contents: read
-    env:
-      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     outputs:
       packages: ${{ steps.select.outputs.packages }}
       core_changed: ${{ steps.select.outputs.core_changed }}
@@ -3455,28 +3485,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
-      - name: Provide libghostty-vt
-        uses: ./.github/actions/libghostty-vt
-        timeout-minutes: 30
+      # The job's xtask commands (`package affected`, `package baseline`) run
+      # the prebuilt binary and start neither cargo nor rustc, so the job needs
+      # no toolchain and compiles nothing.
+      - name: Download the prebuilt xtask
+        id: infra-1
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          target: x86_64-unknown-linux-gnu
-      - name: Install mold linker
-        uses: ./.github/actions/setup-mold
-        timeout-minutes: 10
-        with:
-          version: ${{ env.MOLD_VERSION }}
-          sha256: ${{ env.MOLD_SHA256 }}
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin
 
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: linux-bins
-          save-if: false
+      - name: Restore the executable bit of xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       # The base commit comes through the environment, never interpolated into
       # the script. Any failure fails the job, which runs every package job.
@@ -3486,7 +3510,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          cargo xtask package affected --base "$BASE_SHA" --json > "$RUNNER_TEMP/package-affected.json"
+          "$XTASK" package affected --base "$BASE_SHA" --json > "$RUNNER_TEMP/package-affected.json"
 
       # The workspace version names the baseline release. Read here, without
       # the token: the version script is checkout code. A workspace version
@@ -3534,7 +3558,7 @@ jobs:
           RELEASE_DIR: ${{ steps.release.outputs.dir }}
         run: |
           set -euo pipefail
-          cargo xtask package baseline --catalog "$RELEASE_DIR/runtime-catalog.json" \
+          "$XTASK" package baseline --catalog "$RELEASE_DIR/runtime-catalog.json" \
             --anchor packaging/runtime-catalog-anchor.json --release-dir "$RELEASE_DIR" \
             --version "$VERSION" --json > "$RUNNER_TEMP/package-baseline.json"
 
@@ -3583,12 +3607,13 @@ jobs:
   package-version-bump:
     name: package version bump
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
-    if: ${{ github.event_name == 'pull_request' }}
+    # `!cancelled()`: a failed `build-xtask` fails the download below, so the
+    # gate fails instead of being skipped.
+    needs: build-xtask
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
       contents: read
       actions: write
-    env:
-      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
         id: infra-1
@@ -3597,28 +3622,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
-      - name: Provide libghostty-vt
-        uses: ./.github/actions/libghostty-vt
-        timeout-minutes: 30
+      # `package bump` runs the prebuilt binary and starts neither cargo nor
+      # rustc, so the job needs no toolchain and compiles nothing.
+      - name: Download the prebuilt xtask
+        id: infra-2
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          target: x86_64-unknown-linux-gnu
-      - name: Install mold linker
-        uses: ./.github/actions/setup-mold
-        timeout-minutes: 10
-        with:
-          version: ${{ env.MOLD_VERSION }}
-          sha256: ${{ env.MOLD_SHA256 }}
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin
 
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: linux-bins
-          save-if: false
+      - name: Restore the executable bit of xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       # The version script is checkout code, so this step runs without the token.
       # A standalone assignment fails the step when the script fails; inside
@@ -3701,17 +3719,17 @@ jobs:
             echo "::warning::no published release at or below the workspace version; the version bump gate is undecided"
             exit 0
           fi
-          cargo xtask package bump --catalog "$RELEASE_DIR/runtime-catalog.json" \
+          "$XTASK" package bump --catalog "$RELEASE_DIR/runtime-catalog.json" \
             --anchor packaging/runtime-catalog-anchor.json --release-dir "$RELEASE_DIR" \
             --version "$VERSION" --json > "$RUNNER_TEMP/package-bump.json"
           if [ "$(jq -r '.verdict' "$RUNNER_TEMP/package-bump.json")" = undecided ]; then
             echo "::warning::the catalog of release v$VERSION is absent; the version bump gate is undecided"
           fi
       - name: Cancel the run (fail fast)
-        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         uses: ./.github/actions/cancel-run
       - name: Note the infrastructure failure (no cancel)
-        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure')
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure')
         shell: bash
         run: |
           set -euo pipefail
@@ -4576,15 +4594,95 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Build the three runnable binaries exactly once. The SDK e2e job reuses
-  # this artifact instead of rebuilding Rust (issue #122).
+  # Builds the head tree's `xtask` once per run and shares the binary as the
+  # `xtask-bin` artifact (issue #2756). `docs`, `package-selection`,
+  # `package-version-bump`, `ts-drift`, `hermes-package` and the nightly
+  # `test-selection-audit` run it from their own checkout: xtask finds the
+  # checkout from its working directory at run time, never from the path that
+  # compiled it. `test-selection` builds its own selector from the merge base,
+  # because a pull request never judges itself with its own selector, and
+  # `build-bins` keeps `cargo xtask` because it is the `linux-bins` saver whose
+  # tree this job restores. No `if`: `docs` runs on every event.
+  build-xtask:
+    name: build xtask
+    runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
+    # `actions: write` for the fail-fast step: an xtask that does not build
+    # fails the pull request, and its consumers only see a missing artifact.
+    permissions:
+      contents: read
+      actions: write
+    env:
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@v4
+        id: infra-1
+        with:
+          persist-credentials: false
+
+      # The pinned static library of the host target (cached on a hit; issue
+      # #2538): xtask's dependency closure links it. Exports LIBGHOSTTY_VT_DIR.
+      # The library is linked statically, so a consumer of the binary needs
+      # neither the library nor this step.
+      - name: Provide libghostty-vt
+        uses: ./.github/actions/libghostty-vt
+        timeout-minutes: 30
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Install mold linker
+        uses: ./.github/actions/setup-mold
+        timeout-minutes: 10
+        with:
+          version: ${{ env.MOLD_VERSION }}
+          sha256: ${{ env.MOLD_SHA256 }}
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # `linux-bins` restore-only member: the saver (`build-bins`) runs
+          # `cargo xtask`, so the tree holds the xtask closure.
+          shared-key: linux-bins
+          save-if: false
+
+      - name: Build xtask
+        run: cargo build --locked -p xtask --bin xtask
+
+      # A consumer restores the executable bit after the download (the
+      # artifact does not keep file modes). One day, like the nextest
+      # archive: the consumers run in the same run.
+      - name: Upload xtask
+        id: infra-2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xtask-bin
+          path: target/debug/xtask
+          retention-days: 1
+          if-no-files-found: error
+      - name: Cancel the run (fail fast)
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/cancel-run
+      - name: Note the infrastructure failure (no cancel)
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
+
+  # Build the three runnable binaries exactly once. The SDK e2e job and
+  # `hermes-package` reuse this artifact instead of rebuilding them (issues
+  # #122, #2756).
   # Skipped on the docs-only path of a pull request (#1218): a narrowed
   # selection whose every changed file has no Rust tests and no gate but
-  # `docs check`. Any other outcome of the selection runs it.
+  # `docs check`. Any other outcome of the selection runs it, and so does a
+  # run of `hermes-package`: its condition is repeated here, because a docs-only
+  # pull request still runs that job when the release baseline has no verified
+  # Hermes digest (a version bump before its release is published).
   build-bins:
     name: build bins (pohunekd + pohunek-sessiond + pohunek)
-    needs: [test-selection, reuse]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-bins') }}
+    needs: [test-selection, reuse, package-selection]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true' || needs.package-selection.result != 'success' || needs.package-selection.outputs.hermes != 'false') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-bins') }}
     runs-on: ubuntu-24.04 # glibc floor of the shipped binaries (#1731)
     permissions:
       contents: read
@@ -4618,7 +4716,7 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # Designated `linux-bins` saver; the upgrade workflow, the runtime
-          # packages, the docs ratchet and `ts-drift` restore it. This job and
+          # packages, `build-xtask` and `ts-drift` restore it. This job and
           # the upgrade job run on ubuntu-24.04, the glibc floor of the shipped
           # binaries, and hash the same RUSTFLAGS (#2774).
           shared-key: linux-bins
@@ -4930,8 +5028,8 @@ jobs:
         run: cargo audit
 
   # The docs check of the knowledge bundle, plus the file-size ratchet (#2555,
-  # folded in by #2755). Both are `cargo xtask` checks on the same tree, so one
-  # job and one compile cache serve both. The ratchet compares every crate with
+  # folded in by #2755). Both are xtask checks on the same tree, so one job and
+  # the one prebuilt `xtask` of `build-xtask` serve both. The ratchet compares every crate with
   # the baseline at the merge base, so a hand-raised entry fails even though the
   # written baseline allows it. It runs on every event without the test
   # selection: a narrowed selection could leave out the file that grew, and
@@ -4942,16 +5040,12 @@ jobs:
   # the base commit's, and the push's base is a different commit.
   docs:
     name: docs check (schema + drift + source-map + runbooks + secrets + release)
+    needs: build-xtask
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     permissions:
       contents: read
       actions: write
-    env:
-      # The mold flags, identical to the `linux-bins` saver: rust-cache hashes
-      # RUSTFLAGS into the key, so a docs job without them computed a key no
-      # saver ever wrote and stayed cold on every run (#2774).
-      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
         id: infra-1
@@ -4960,45 +5054,47 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install mold linker
-        uses: ./.github/actions/setup-mold
-        timeout-minutes: 10
+      # Every xtask command of this job runs the prebuilt binary and none of
+      # them starts cargo or rustc, so the job compiles nothing. A failed
+      # `build-xtask` fails this download instead of skipping the job.
+      - name: Download the prebuilt xtask
+        id: infra-2
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          version: ${{ env.MOLD_VERSION }}
-          sha256: ${{ env.MOLD_SHA256 }}
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
-      - name: Provide libghostty-vt
-        uses: ./.github/actions/libghostty-vt
-        timeout-minutes: 30
-        with:
-          target: x86_64-unknown-linux-gnu
+      - name: Restore the executable bit of xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
+
+      # Cargo for the spike lock check below; nothing here builds.
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          # The `linux-bins` bucket, saved by `build-bins`: same image, same
-          # default features, same hashed RUSTFLAGS (#2774).
-          shared-key: linux-bins
-          save-if: false
 
       # The spike is a standalone workspace outside the root one, so a version or
       # dependency bump of the root never reaches its lock: that lock pins the
       # path crates by version, and `--locked` then refuses every spike command
       # before compiling. The spike lane only starts on pull requests that touch
       # those paths, so a stale lock would stay invisible on main without this
-      # check (issue #2764).
+      # check (issue #2764). `cargo metadata` downloads the crates whose
+      # manifests it reads, so it runs through the network retry helper.
       - name: The spike workspace's lock is current
         timeout-minutes: 10
-        run: >-
-          cargo metadata --locked --format-version 1
-          --manifest-path spikes/libghostty-vt/Cargo.toml > /dev/null
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label cargo-metadata-spike \
+            --attempts "$CI_RETRY_ATTEMPTS" \
+            --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS" \
+            --backoff "$CI_RETRY_BACKOFF_SECONDS" -- \
+            cargo metadata --locked --format-version 1 \
+            --manifest-path spikes/libghostty-vt/Cargo.toml > /dev/null
 
       - name: docs check
-        run: cargo xtask docs check
+        run: '"$XTASK" docs check'
 
       # A pull request compares with its base commit, a push with the commit
       # it was pushed from, and every other event with the default base (the
@@ -5021,11 +5117,11 @@ jobs:
               fi
               ;;
           esac
-          cargo xtask file-size "${base[@]}"
+          "$XTASK" file-size "${base[@]}"
 
       - name: plugin features-check
         timeout-minutes: 10
-        run: cargo xtask plugin features-check
+        run: '"$XTASK" plugin features-check'
 
       # The official plugin snapshot of #1618. On the nightly tier only: the
       # check warns when the published index admits a newer plugin than
@@ -5044,13 +5140,13 @@ jobs:
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS" \
             --backoff "$CI_RETRY_BACKOFF_SECONDS" -- \
-            cargo xtask plugin lock-check
+            "$XTASK" plugin lock-check
 
       - name: Cancel the run (fail fast)
-        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         uses: ./.github/actions/cancel-run
       - name: Note the infrastructure failure (no cancel)
-        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure')
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure')
         shell: bash
         run: |
           set -euo pipefail

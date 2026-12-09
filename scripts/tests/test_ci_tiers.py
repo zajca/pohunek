@@ -528,7 +528,7 @@ PACKAGE_FILTERS = {
     "hermes": "^hermes_package::",
 }
 PACKAGE_SELECTOR = "package-selection"
-PACKAGE_SELECT_COMMAND = 'cargo xtask package affected --base "$BASE_SHA" --json'
+PACKAGE_SELECT_COMMAND = '"$XTASK" package affected --base "$BASE_SHA" --json'
 
 
 def evaluate_job_condition(
@@ -2326,8 +2326,8 @@ class FailFastTests(unittest.TestCase):
 
     The cancelling set is the jobs in `test-selection-verdict`'s `needs:` list
     minus the advisory `audit` and the fail-open `test-selection` and `reuse`
-    decisions, plus the two jobs that also carry the step outside the verdict
-    set (`package-version-bump`, `docs`). Every other job never cancels, and
+    decisions, plus the jobs that also carry the step outside the verdict
+    set (`package-version-bump`, `docs`, `build-xtask`). Every other job never cancels, and
     a called workflow never cancels either. The infrastructure marking is the
     `env.CI_INFRA_FAILURE` marker (set by `.github/scripts/ci-retry` when its
     retries are exhausted) plus an `infra-` `id:` on every network step of
@@ -2343,10 +2343,11 @@ class FailFastTests(unittest.TestCase):
         "audit", "test-selection-verdict", "test-selection", "package-selection", "reuse",
         "macos-tier", "hermes-package", "pi-package", "codex-package", "claude-package",
     }
-    # The two cancelling jobs outside the verdict set: a deterministic
-    # failure of the docs check or the version bump gate decides the pull
-    # request, so it ends the run instead of waiting on the verdict.
-    OUTSIDE = {"package-version-bump", "docs"}
+    # The cancelling jobs outside the verdict set: a deterministic failure of
+    # the docs check, the version bump gate or the shared xtask build (whose
+    # consumers only see a missing artifact, #2756) decides the pull request,
+    # so it ends the run instead of waiting on the verdict.
+    OUTSIDE = {"package-version-bump", "docs", "build-xtask"}
     # Called workflows of ci.yml (checked against the workflow, not copied).
     CALLED = {
         "upgrade-test",
@@ -2365,7 +2366,7 @@ class FailFastTests(unittest.TestCase):
 
     def cancelling_set(self) -> set[str]:
         # The jobs that carry the cancel step: exactly the verdict set minus
-        # the excluded advisory, fail-open and aggregate jobs, plus the two
+        # the excluded advisory, fail-open and aggregate jobs, plus the
         # cancelling jobs outside the verdict set.
         jobs = workflow_jobs()
         verdict = set(job_needs(jobs["test-selection-verdict"]))
@@ -2379,8 +2380,8 @@ class FailFastTests(unittest.TestCase):
         jobs = workflow_jobs()
         cancelling = self.cancelling_set()
         # The verdict needs minus the excluded advisory, fail-open, aggregate
-        # and tier-producer jobs, plus the two cancelling jobs outside the
-        # verdict set: the docs job is one of those two, so the count of the
+        # and tier-producer jobs, plus the cancelling jobs outside the
+        # verdict set: the docs job is one of those, so the count of the
         # jobs inside the verdict set is one lower since the file-size job
         # folded into it (#2755).
         self.assertEqual(len(cancelling - self.OUTSIDE), 16)
@@ -2619,7 +2620,12 @@ class RuntimePackageSelectionTests(unittest.TestCase):
 
     def test_the_selector_runs_the_xtask_command_on_pull_requests(self):
         selector = workflow_jobs()[PACKAGE_SELECTOR]
-        self.assertEqual(self.condition(PACKAGE_SELECTOR), "github.event_name == 'pull_request'")
+        # `!cancelled()`: a failed `build-xtask` fails the selector's download,
+        # and a failed selection runs every package job (#2756).
+        self.assertEqual(self.condition(PACKAGE_SELECTOR),
+                         "!cancelled() && github.event_name == 'pull_request'")
+        self.assertEqual(job_needs(selector), ["build-xtask"])
+        assert_runs_the_prebuilt_xtask(self, selector)
         self.assertIn(PACKAGE_SELECT_COMMAND, selector)
         self.assertIn("          BASE_SHA: ${{ github.event.pull_request.base.sha }}\n", selector)
         self.assertIn("set -euo pipefail", selector)
@@ -2635,9 +2641,12 @@ class RuntimePackageSelectionTests(unittest.TestCase):
     def test_package_jobs_depend_on_the_selector_and_carry_no_path_lists(self):
         jobs = workflow_jobs()
         changes = jobs["changes"]
+        # Besides the selector, a package job needs only the producers of the
+        # prebuilt artifacts it runs (#2756), never a paths filter.
+        producers = {"hermes-package": ["build-bins", "build-xtask"]}
         for job, package in PACKAGE_JOBS.items():
             with self.subTest(job=job):
-                self.assertRegex(jobs[job], rf"(?m)^    needs: {PACKAGE_SELECTOR}$")
+                self.assertEqual(job_needs(jobs[job]), [PACKAGE_SELECTOR, *producers.get(job, [])])
                 self.assertNotIn("needs.changes", jobs[job])
                 self.assertNotIn(f"{package}_package", changes)
                 with self.assertRaises(AssertionError):
@@ -2701,6 +2710,23 @@ def step_script(step: str) -> str:
     if match is None:
         raise AssertionError(f"step has no run block: {step!r}")
     return "".join(line[10:] if line.strip() else line for line in match.group(1).splitlines(True))
+
+
+# The artifact action pins the shared binaries travel through (#2756).
+DOWNLOAD_ARTIFACT_PIN = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0"
+UPLOAD_ARTIFACT_PIN = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2"
+
+
+def assert_runs_the_prebuilt_xtask(test: unittest.TestCase, job: str) -> None:
+    """The job downloads `xtask-bin`, restores its mode, exports `XTASK`, and
+    never builds xtask itself through `cargo xtask` (#2756)."""
+    download = [step for step in job_steps(job).values() if "          name: xtask-bin\n" in step]
+    test.assertEqual(len(download), 1, "one download of the prebuilt xtask")
+    test.assertIn(f"uses: {DOWNLOAD_ARTIFACT_PIN}\n", download[0])
+    test.assertIn('chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"', job)
+    test.assertIn('echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"', job)
+    run_lines = [line for line in job.splitlines() if not line.lstrip().startswith("#")]
+    test.assertFalse([line for line in run_lines if "cargo xtask" in line], "no `cargo xtask` run line")
 
 
 # The nextest profile the package jobs run their test binary under.
@@ -2794,8 +2820,10 @@ class RuntimePackageEvidenceTests(unittest.TestCase):
                 names = list(steps)
                 build = steps["Build the package deterministically"]
                 evidence_dir = f'"$RUNNER_TEMP/package-evidence-{package}"'
+                # `hermes-package` runs the prebuilt xtask of `build-xtask` (#2756).
+                xtask = '"$XTASK"' if job == "hermes-package" else "cargo xtask"
                 self.assertIn(
-                    f'cargo xtask package build runtime-packages/{package} --output "$RUNNER_TEMP/{package}.tar.zst" \\\n'
+                    f'{xtask} package build runtime-packages/{package} --output "$RUNNER_TEMP/{package}.tar.zst" \\\n'
                     f"            --evidence-dir {evidence_dir}\n",
                     build,
                 )
@@ -2851,15 +2879,24 @@ def missing(reason: str, version_not_bumped: bool = False) -> dict:
     return {"verdict": "missing", "reason": reason, "digest": None, "version_not_bumped": version_not_bumped}
 
 
-FAKE_CARGO = """#!/bin/sh
-printf '%s\\n' "$*" >> "$FAKE_LOG"
+# The prebuilt xtask the selector runs through `$XTASK` (#2756).
+FAKE_XTASK = """#!/bin/sh
+printf 'xtask %s\\n' "$*" >> "$FAKE_LOG"
 case "$*" in
-    "xtask package affected "*) cat "$FAKE_AFFECTED" ;;
-    "xtask package baseline "*)
+    "package affected "*) cat "$FAKE_AFFECTED" ;;
+    "package baseline "*)
         [ "$FAKE_BASELINE_EXIT" = 0 ] || { echo "package baseline: unreadable checkout" >&2; exit "$FAKE_BASELINE_EXIT"; }
         cat "$FAKE_BASELINE" ;;
-    *) echo "unexpected cargo $*" >&2; exit 97 ;;
+    *) echo "unexpected xtask $*" >&2; exit 97 ;;
 esac
+"""
+
+# A job that runs only the prebuilt xtask never starts cargo: any call is
+# logged and fails, so the exact call log of a simulated run catches it.
+FAKE_CARGO_REFUSED = """#!/bin/sh
+printf 'cargo %s\\n' "$*" >> "$FAKE_LOG"
+echo "cargo must not run in this job: cargo $*" >&2
+exit 97
 """
 
 FAKE_GH = """#!/bin/sh
@@ -2942,7 +2979,7 @@ class SelectorRun:
         self.runner_temp.mkdir()
         bin_dir = self.home / "bin"
         bin_dir.mkdir()
-        for name, body in (("cargo", FAKE_CARGO), ("gh", FAKE_GH)):
+        for name, body in (("xtask", FAKE_XTASK), ("cargo", FAKE_CARGO_REFUSED), ("gh", FAKE_GH)):
             (bin_dir / name).write_text(body)
             (bin_dir / name).chmod(0o755)
         # Link timeout from the host so the workflow step can use it
@@ -2956,6 +2993,8 @@ class SelectorRun:
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "RUNNER_TEMP": str(self.runner_temp),
             "GITHUB_REPOSITORY": "zajca/pohunek",
+            # The download step exports the prebuilt binary's path.
+            "XTASK": str(bin_dir / "xtask"),
             "FAKE_LOG": str(self.log),
             "FAKE_AFFECTED": str(self.home / "affected.json"),
             "FAKE_BASELINE": str(self.home / "baseline.json"),
@@ -3039,10 +3078,17 @@ class RuntimePackageBaselineTests(unittest.TestCase):
     def test_the_selector_reads_the_baseline_only_from_the_release_of_the_workspace_version(self):
         selector = workflow_jobs()[PACKAGE_SELECTOR]
         self.assertRegex(selector, r"(?m)^    permissions:\n      contents: read\n")
+        steps = job_steps(selector)
+        # The one artifact the selector downloads is this run's prebuilt xtask
+        # (#2756): the selector program, never baseline data, and never from
+        # another run (no `run-id`, no token).
+        xtask = steps["Download the prebuilt xtask"]
+        self.assertIn("          name: xtask-bin\n", xtask)
+        self.assertNotRegex(xtask, r"run-id|github-token|repository:")
+        without_xtask = selector.replace(xtask, "")
         for forbidden in ("actions/download-artifact", "actions/cache", "gh run download", "--run-id", "--latest"):
             with self.subTest(forbidden=forbidden):
-                self.assertNotIn(forbidden, selector)
-        steps = job_steps(selector)
+                self.assertNotIn(forbidden, without_xtask)
         self.assertIn(
             'echo "version=$(scripts/release-workflow/version rehearsal "")" >> "$GITHUB_OUTPUT"',
             step_script(steps["Read the workspace version"]),
@@ -3285,11 +3331,12 @@ printf '%s\\n' "$*" >> "$FAKE_LOG"
 cat "$FAKE_TAGS"
 """
 
-FAKE_CARGO_BUMP = """#!/bin/sh
-printf '%s\\n' "$*" >> "$FAKE_LOG"
+# The prebuilt xtask the gate runs through `$XTASK` (#2756).
+FAKE_XTASK_BUMP = """#!/bin/sh
+printf 'xtask %s\\n' "$*" >> "$FAKE_LOG"
 case "$*" in
-    "xtask package bump "*) cat "$FAKE_BUMP"; exit "$FAKE_BUMP_EXIT" ;;
-    *) echo "unexpected cargo $*" >&2; exit 97 ;;
+    "package bump "*) cat "$FAKE_BUMP"; exit "$FAKE_BUMP_EXIT" ;;
+    *) echo "unexpected xtask $*" >&2; exit 97 ;;
 esac
 """
 
@@ -3339,6 +3386,8 @@ def run_bump_step(
             "RUNNER_TEMP": str(runner_temp),
             "GITHUB_OUTPUT": str(output),
             "GITHUB_REPOSITORY": "zajca/pohunek",
+            # The download step exports the prebuilt binary's path.
+            "XTASK": str(bin_dir / "xtask"),
             "PACKAGE_BUMP_RELEASE_LIMIT": workflow_env("PACKAGE_BUMP_RELEASE_LIMIT"),
             "PACKAGE_BASELINE_FETCH_TIMEOUT": workflow_env("PACKAGE_BASELINE_FETCH_TIMEOUT"),
             "FAKE_LOG": str(log),
@@ -3366,7 +3415,11 @@ class RuntimePackageVersionBumpTests(unittest.TestCase):
         condition = re.search(r"(?m)^    if: \$\{\{ (.+) \}\}$", jobs[self.JOB])
         self.assertIsNotNone(condition)
         assert condition is not None
-        self.assertEqual(condition.group(1), "github.event_name == 'pull_request'")
+        # `!cancelled()`: a failed `build-xtask` fails the gate's download
+        # instead of skipping the gate (#2756).
+        self.assertEqual(condition.group(1), "!cancelled() && github.event_name == 'pull_request'")
+        self.assertEqual(job_needs(jobs[self.JOB]), ["build-xtask"])
+        assert_runs_the_prebuilt_xtask(self, jobs[self.JOB])
         self.assertIn("    name: package version bump\n", jobs[self.JOB])
         self.assertIn("      contents: read\n", jobs[self.JOB])
         for name, body in jobs.items():
@@ -3387,7 +3440,7 @@ class RuntimePackageVersionBumpTests(unittest.TestCase):
     def test_the_gate_checks_the_released_catalog_with_the_xtask_command(self):
         script = re.sub(r"\s*\\\n\s*", " ", step_script(bump_job_step("Check the version bump")))
         self.assertIn(
-            'cargo xtask package bump --catalog "$RELEASE_DIR/runtime-catalog.json" '
+            '"$XTASK" package bump --catalog "$RELEASE_DIR/runtime-catalog.json" '
             '--anchor packaging/runtime-catalog-anchor.json --release-dir "$RELEASE_DIR" '
             '--version "$VERSION" --json > "$RUNNER_TEMP/package-bump.json"',
             script,
@@ -3468,11 +3521,12 @@ class RuntimePackageVersionBumpTests(unittest.TestCase):
                         "FAKE_BUMP": "@HOME@/bump.json",
                         "FAKE_BUMP_EXIT": exit_code,
                     },
-                    {"cargo": FAKE_CARGO_BUMP},
+                    {"xtask": FAKE_XTASK_BUMP, "cargo": FAKE_CARGO_REFUSED},
                     {"bump.json": json.dumps(report)},
                 )
                 self.assertEqual(completed.returncode, int(exit_code), completed.stderr)
                 self.assertIn("xtask package bump --catalog", completed.log)
+                self.assertNotIn("cargo ", completed.log)
                 self.assertEqual("::warning::" in completed.stdout, verdict == "undecided")
 
     def test_no_published_release_skips_the_check_with_a_warning(self):
@@ -3480,7 +3534,7 @@ class RuntimePackageVersionBumpTests(unittest.TestCase):
             self,
             "Check the version bump",
             {"VERSION": "", "RELEASE_DIR": "", "FAKE_BUMP": "@HOME@/bump.json", "FAKE_BUMP_EXIT": "0"},
-            {"cargo": FAKE_CARGO_BUMP},
+            {"xtask": FAKE_XTASK_BUMP, "cargo": FAKE_CARGO_REFUSED},
             {"bump.json": "{}"},
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -5389,12 +5443,39 @@ class DocsOnlyPathTests(unittest.TestCase):
     """A pull request whose every change is prose skips the build and lint gates."""
 
     def runs(self, job, *, event="pull_request", cancelled=False, selection="success",
-             plan=None, bins="success"):
+             plan=None, bins="success", packages="success", hermes="false"):
+        # `packages`/`hermes`: the package selection's result and its Hermes
+        # output; the default is a successful selection that skips Hermes.
         return bool(evaluate_needs_expression(
             job_condition(job), event=event, cancelled=cancelled,
-            results={TEST_SELECTOR: selection, "build-bins": bins},
-            outputs={TEST_SELECTOR: DOCS_ONLY_PLAN if plan is None else plan},
+            results={TEST_SELECTOR: selection, "build-bins": bins, PACKAGE_SELECTOR: packages},
+            outputs={TEST_SELECTOR: DOCS_ONLY_PLAN if plan is None else plan,
+                     PACKAGE_SELECTOR: {"hermes": hermes}},
         ))
+
+    def test_the_binaries_are_built_whenever_the_hermes_package_job_runs(self):
+        """Issue #2756: `hermes-package` runs on the `pohunek-bins` artifact, and
+        a docs-only pull request still runs it when the release baseline has no
+        verified Hermes digest, so `build-bins` runs on every path that job
+        runs on: a skipped producer would fail the download for no reason."""
+        self.assertIn("build-bins", job_needs(workflow_jobs()["hermes-package"]))
+        self.assertIn(PACKAGE_SELECTOR, job_needs(workflow_jobs()["build-bins"]))
+        plans = (DOCS_ONLY_PLAN, {**DOCS_ONLY_PLAN, "docs_only": "false"}, {})
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            for selection in ("success", "failure", "skipped"):
+                for plan in plans:
+                    for packages in ("success", "failure", "skipped"):
+                        for hermes in ("true", "false", ""):
+                            case = {"event": event, "selection": selection, "plan": plan,
+                                    "packages": packages, "hermes": hermes}
+                            if not self.runs("hermes-package", **case):
+                                continue
+                            with self.subTest(**case):
+                                self.assertTrue(self.runs("build-bins", **case))
+        # The docs-only path with a verified Hermes baseline still skips both.
+        self.assertFalse(self.runs("hermes-package"))
+        self.assertFalse(self.runs("build-bins"))
+        self.assertTrue(self.runs("build-bins", hermes="true"))
 
     def test_the_gate_jobs_run_unless_the_selection_takes_the_docs_only_path(self):
         for job in DOCS_ONLY_JOBS:
@@ -5950,10 +6031,13 @@ class RunnerImageTests(unittest.TestCase):
     # would race, which is why an identity maps to one saver (#2774).
     CACHE_BUCKETS = {
         "linux-tests": ({("linux", "x64"): "build-tests",
-                         ("linux", "arm64"): "worker-contracts-arm"}, 3),
+                         ("linux", "arm64"): "worker-contracts-arm"}, 2),
         "linux-clippy": ({("linux", "x64"): "feature-matrix"}, 1),
         "linux-darwin": ({("linux", "x64"): "darwin-check"}, 0),
-        "linux-bins": ({("linux", "x64"): "build-bins"}, 9),
+        # Issue #2756: the jobs that only run xtask (`docs`, the package
+        # selection and the version bump gate) take the prebuilt binary of
+        # `build-xtask` and restore no tree; `build-xtask` restores this one.
+        "linux-bins": ({("linux", "x64"): "build-bins"}, 7),
         "linux-release": ({("linux", "x64"): "release-build"}, 0),
         "macos-dev": ({("darwin", "arm64"): "platform-contracts"}, 3),
         "macos-release": ({("darwin", "arm64"): "macos-release-build"}, 1),
@@ -6174,16 +6258,19 @@ class SelectionAuditTests(unittest.TestCase):
         self.assertFalse(any(fnmatch.fnmatchcase("test-selection-audit", glob.strip().strip("{}"))
                              for glob in pattern.group(1).split(",")))
 
-    def runs(self, *, event, tier="", cancelled=False, build="success"):
+    def runs(self, *, event, tier="", cancelled=False, build="success", xtask="success"):
         return bool(evaluate_needs_expression(
             job_condition(AUDIT_JOB), event=event, tier=tier, cancelled=cancelled,
-            results={"build-tests": build},
+            results={"build-tests": build, "build-xtask": xtask},
         ))
 
     def test_the_audit_runs_on_the_nightly_tier_after_a_built_archive(self):
-        self.assertEqual(job_needs(workflow_jobs()[AUDIT_JOB]), ["build-tests"])
+        self.assertEqual(job_needs(workflow_jobs()[AUDIT_JOB]), ["build-tests", "build-xtask"])
         self.assertTrue(self.runs(event="schedule"))
         self.assertTrue(self.runs(event="workflow_dispatch", tier="nightly"))
+        # A failed selector build is not a reason to skip: the audit runs and
+        # its selector download fails, so the nightly evidence reads red.
+        self.assertTrue(self.runs(event="schedule", xtask="failure"))
         for kwargs in (
             {"event": "pull_request"}, {"event": "push"},
             {"event": "workflow_dispatch", "tier": "main"},
@@ -6202,20 +6289,29 @@ class SelectionAuditTests(unittest.TestCase):
         self.assertNotIn(name, config["required_jobs"]["main"])
 
     def test_the_audit_runs_the_archive_with_the_selector_of_its_tree(self):
-        steps = job_steps(workflow_jobs()[AUDIT_JOB])
+        job = workflow_jobs()[AUDIT_JOB]
+        steps = job_steps(job)
         names = list(steps)
-        build = steps["Build the selector"]
-        self.assertIn("cargo build --locked -p xtask --bin xtask", step_script(build))
-        self.assertIn('cp target/debug/xtask "$RUNNER_TEMP/xtask"', step_script(build))
+        # The selector of the audited tree is the head's xtask that
+        # `build-xtask` built in this run (#2756), downloaded outside target/,
+        # where the archive extracts. The job compiles nothing, so it restores
+        # no compile cache.
+        selector = steps["Download the prebuilt selector"]
+        self.assertIn("          name: xtask-bin\n", selector)
+        self.assertIn("          path: ${{ runner.temp }}/xtask-bin\n", selector)
+        self.assertIn('        run: chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"\n',
+                      steps["Restore the executable bit of the selector"])
+        self.assertNotIn("Swatinem/rust-cache", job)
+        self.assertNotRegex(job, r"cargo build\b")
         self.assertIn("          name: nextest-archive\n", steps["Download test archive"])
         run = steps["Run every package from its own sparse tree"]
         self.assertIn(
             'python3 scripts/test-partitions --archive-file '
             '"$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" audit-sparse '
-            '--selector "$RUNNER_TEMP/xtask" --report-dir "$RUNNER_TEMP/test-selection-audit"',
+            '--selector "$RUNNER_TEMP/xtask-bin/xtask" --report-dir "$RUNNER_TEMP/test-selection-audit"',
             step_script(run))
-        # The selector leaves target/ before the archive extracts into it.
-        self.assertLess(names.index("Build the selector"), names.index("Download test archive"))
+        self.assertLess(names.index("Restore the executable bit of the selector"),
+                        names.index("Run every package from its own sparse tree"))
         self.assertLess(names.index("Download test archive"),
                         names.index("Run every package from its own sparse tree"))
         for name in ("Summarize the audit", "Upload the audit reports"):
@@ -6402,6 +6498,110 @@ class PinnedInstallToolTests(unittest.TestCase):
                 self.assertGreaterEqual([int(part) for part in match.group(1).split(".")], floor)
                 pins.add(match.group(1))
         self.assertEqual(len(pins), 1, pins)
+
+
+class SharedBuildArtifactTests(unittest.TestCase):
+    """Issue #2756: `xtask` and the default-feature binaries are built once per
+    run and shared as artifacts; a job that only runs them compiles nothing."""
+
+    # Every job that runs the prebuilt `xtask-bin` artifact.
+    XTASK_CONSUMERS = {
+        "docs", "package-selection", "package-version-bump", "ts-drift",
+        "hermes-package", "test-selection-audit",
+    }
+    # Consumers that run nothing but the prebuilt binary and `gh`/`jq`: no
+    # toolchain, no linker, no compile cache.
+    TOOLCHAIN_FREE = {"package-selection", "package-version-bump"}
+    # Every job that runs the `pohunek-bins` artifact of `build-bins`.
+    BINS_CONSUMERS = {"sdk", "hermes-package"}
+
+    @staticmethod
+    def downloaders(artifact: str) -> set[str]:
+        return {
+            name for name, job in workflow_jobs().items()
+            if "    steps:\n" in job and any(
+                "actions/download-artifact@" in step and f"          name: {artifact}\n" in step
+                for step in job_steps(job).values())
+        }
+
+    def test_xtask_is_built_once_on_every_event_and_uploaded_for_one_day(self):
+        job = workflow_jobs()["build-xtask"]
+        # No needs and no condition: `docs` runs on every event.
+        self.assertEqual(job_needs(job), [])
+        self.assertNotRegex(job, r"(?m)^    if:")
+        steps = job_steps(job)
+        self.assertIn("        run: cargo build --locked -p xtask --bin xtask\n", steps["Build xtask"])
+        upload = steps["Upload xtask"]
+        self.assertIn(f"uses: {UPLOAD_ARTIFACT_PIN}\n", upload)
+        self.assertIn("          name: xtask-bin\n", upload)
+        self.assertIn("          path: target/debug/xtask\n", upload)
+        self.assertIn("          retention-days: 1\n", upload)
+        self.assertIn("          if-no-files-found: error\n", upload)
+        # The only job that uploads the artifact.
+        uploaders = {name for name, body in workflow_jobs().items()
+                     if "    steps:\n" in body and any(
+                         "actions/upload-artifact@" in step and "          name: xtask-bin\n" in step
+                         for step in job_steps(body).values())}
+        self.assertEqual(uploaders, {"build-xtask"})
+
+    def test_every_xtask_consumer_needs_the_build_and_fails_red_without_it(self):
+        self.assertEqual(self.downloaders("xtask-bin"), self.XTASK_CONSUMERS)
+        jobs = workflow_jobs()
+        for name in sorted(self.XTASK_CONSUMERS):
+            with self.subTest(job=name):
+                self.assertIn("build-xtask", job_needs(jobs[name]))
+                # `!cancelled()` keeps the job running after a failed build, so
+                # its download fails the job instead of a silent skip.
+                self.assertTrue(job_condition(name).startswith("!cancelled() && ")
+                                or job_condition(name) == "!cancelled()", job_condition(name))
+                if name != "test-selection-audit":
+                    assert_runs_the_prebuilt_xtask(self, jobs[name])
+
+    def test_jobs_that_only_run_xtask_restore_no_toolchain_or_compile_cache(self):
+        jobs = workflow_jobs()
+        for name in sorted(self.TOOLCHAIN_FREE):
+            with self.subTest(job=name):
+                for forbidden in ("./.github/actions/setup-rust", "Swatinem/rust-cache",
+                                  "./.github/actions/setup-mold", "./.github/actions/libghostty-vt"):
+                    self.assertNotIn(forbidden, jobs[name])
+                self.assertNotRegex(jobs[name], r"(?m)^      RUSTFLAGS:")
+        # `docs` keeps cargo for the spike's `cargo metadata --locked`, which
+        # compiles nothing, so it restores no compile cache and links nothing.
+        docs = jobs["docs"]
+        self.assertIn("./.github/actions/setup-rust", docs)
+        for forbidden in ("Swatinem/rust-cache", "./.github/actions/setup-mold",
+                          "./.github/actions/libghostty-vt"):
+            self.assertNotIn(forbidden, docs)
+        self.assertNotRegex(docs, r"cargo (build|test|run|nextest)\b")
+
+    def test_the_pull_request_selector_is_still_built_from_the_merge_base(self):
+        # A pull request never judges itself: the selector comes from the merge
+        # base through scripts/ci-test-selection, never from this run's head.
+        job = workflow_jobs()[TEST_SELECTOR]
+        self.assertNotIn("xtask-bin", job)
+        self.assertNotIn("build-xtask", job_needs(job))
+        self.assertIn('scripts/ci-test-selection --base "$BASE_SHA" --out "$out"', job)
+
+    def test_the_hermes_package_job_runs_the_shared_default_feature_binaries(self):
+        self.assertEqual(self.downloaders("pohunek-bins"), self.BINS_CONSUMERS)
+        for name in sorted(self.BINS_CONSUMERS):
+            with self.subTest(job=name):
+                self.assertIn("build-bins", job_needs(workflow_jobs()[name]))
+        job = workflow_jobs()["hermes-package"]
+        steps = job_steps(job)
+        download = steps["Download the built binaries"]
+        self.assertIn(f"uses: {DOWNLOAD_ARTIFACT_PIN}\n", download)
+        self.assertIn("          path: ${{ runner.temp }}/pohunek-bins\n", download)
+        # The gate refuses a group- or world-writable executable.
+        self.assertIn('chmod 0755 "$bins/pohunek" "$bins/pohunekd" "$bins/pohunek-sessiond"',
+                      step_script(steps["Restore the executable bits of the downloaded binaries"]))
+        # The default-feature build is not repeated here; the gate and the
+        # release consumer run the downloaded copy.
+        self.assertNotIn("cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli\n", job)
+        self.assertIn('--bin-dir "$(realpath "$RUNNER_TEMP/pohunek-bins")"',
+                      step_script(steps["Check pinned Hermes compatibility"]))
+        self.assertIn('"$RUNNER_TEMP/pohunek-bins/pohunek-sessiond" "$work/bin/"',
+                      step_script(steps["Run the release consumer suite for Hermes (row mode)"]))
 
 
 if __name__ == "__main__":
