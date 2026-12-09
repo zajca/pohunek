@@ -36,7 +36,7 @@ PINNED_BODY_HASHES = {
   "doctests": "c5a7d747f6cf534253eeeb58dc75d7ed00ae57ccca95d08e177d2b6d2110a1be",
   "fast-tests": "5853e210f98a0714566ab91b9f1e10645a2c6ec3557fcb788a1ad250bb6672f0",
   "feature-matrix": "c682ed1bbf180e4f1ac093155d2692abd5282633a67d820bb0a7ffdfa5d6f9dd",
-  "hermes-compatibility-macos": "48687e93fe1a5b96038d12c7536193a4d62ec0dfbafda9b19054d52ee41a7148",
+  "hermes-compatibility-macos": "97c08b54818cbf3e6336a59e08ed2c1d415044cab9659696c23a0cb0f9b81a1b",
   "integration": "c4d3737431dccb7c2cbc49542a0a044438c96681fb03f152c452352f636d6c32",
   "macos-package": "7d01a0e342759c78878ed662a83e7dcf088c6ba5c928031593cb920df14aa526",
   "macos-release-build": "40a70f538d8e47445e17ea34953780d835471b1804abe97f759050cde78728d8",
