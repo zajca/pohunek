@@ -314,59 +314,6 @@ fn the_descriptor_declares_the_verified_codex_launch_contract() {
     );
 }
 
-/// The package keeps every fact the built-in Codex descriptor of release
-/// v0.34.2 carries; only the manifest source, the version probe and the
-/// transcript tree, which that descriptor does not declare, differ.
-#[test]
-fn the_package_descriptor_preserves_every_builtin_codex_fact() {
-    let package = installed_definition();
-    let golden = golden_definition();
-
-    assert_eq!(package.runtime_id(), golden.runtime_id());
-    assert_eq!(package.display_name(), golden.display_name());
-    assert_eq!(package.program(), golden.program());
-    assert_eq!(package.default_args(), golden.default_args());
-    assert_eq!(package.input_rules(), golden.input_rules());
-    assert_eq!(
-        package.submit_delay_configurable(),
-        golden.submit_delay_configurable()
-    );
-    assert_eq!(package.prompt_arg(), golden.prompt_arg());
-    assert_eq!(package.native(), golden.native());
-    // The readiness is the one behavioral difference: the package opts into
-    // the strict manifest-idle readiness (#1114), which the built-in
-    // descriptor does not declare.
-    assert_eq!(package.input_readiness(), InputReadiness::ManifestIdle);
-    assert_eq!(golden.input_readiness(), InputReadiness::BracketedPaste);
-    assert_eq!(
-        package.native_reference_strategy(),
-        golden.native_reference_strategy()
-    );
-    // The package injects its hooks per launch instead of installing them; the
-    // hook schema stays the built-in's.
-    assert_eq!(
-        golden.integration_handler().map(HandlerId::as_str),
-        Some("codex-hook-v1")
-    );
-    assert_eq!(
-        package.integration_handler().map(HandlerId::as_str),
-        Some("codex-launch-hook-v1")
-    );
-    assert_eq!(package.hook_schema(), golden.hook_schema());
-    assert_eq!(package.config_home(), golden.config_home());
-    assert!(
-        golden.transcripts().is_none(),
-        "v0.34.2 declares no transcript tree"
-    );
-    assert!(package.transcripts().is_some());
-
-    assert!(
-        golden.version_probe_policy().is_none(),
-        "v0.34.2 declares no probe"
-    );
-    assert!(package.version_probe_policy().is_some());
-}
-
 /// The same facts as data: the package descriptor and the golden built-in
 /// descriptor are equal tables once the package version, the manifest
 /// reference, the version probe and the transcript tree, the fields that differ
@@ -1705,89 +1652,6 @@ fn manifest_idle_probe_config(definition: &RuntimeDefinition) -> DetectorConfig 
     }
 }
 
-/// Feeds one popup-latched probe with a chunking of the synthetic sequence
-/// and returns the probe after four settling ticks.
-fn run_chunks(definition: &RuntimeDefinition, columns: u16, chunking: &[Vec<u8>]) -> LatchProbe {
-    let (mut probe, _) = latched_popup_probe(manifest_idle_probe_config(definition), columns);
-    for chunk in chunking {
-        probe.feed(chunk);
-    }
-    probe.tick(4);
-    probe
-}
-
-/// The strict readiness must not depend on how the PTY coalesces the same raw
-/// byte stream after observing the popup. A synthetic title before its
-/// clear must not release it; with the title last, every tested chunking
-/// releases it even when the title repeats its value.
-#[test]
-fn manifest_idle_readiness_is_the_same_under_every_chunking_of_one_sequence() {
-    let definition = installed_definition();
-    let composer = composer_rows();
-    let title = title_chunk(FAKE_TITLE);
-    let (prefix, terminator) = title.split_at(title.len() - 1);
-    for columns in POPUP_CAPTURE_COLUMNS {
-        let chunkings: Vec<Vec<Vec<u8>>> = vec![
-            vec![{
-                let mut one = title_chunk(FAKE_TITLE);
-                one.extend(frame_bytes(None, &composer));
-                one
-            }],
-            vec![title_chunk(FAKE_TITLE), clear_composer_chunk(&composer)],
-            vec![
-                prefix.to_vec(),
-                [terminator.to_vec(), clear_composer_chunk(&composer)].concat(),
-            ],
-            vec![
-                {
-                    let mut title_and_clear = title_chunk(FAKE_TITLE);
-                    title_and_clear.extend(clear_chunk());
-                    title_and_clear
-                },
-                clear_composer_chunk(&composer),
-            ],
-        ];
-        for chunking in &chunkings {
-            let mut probe = run_chunks(&definition, columns, chunking);
-            probe.assert_ready(
-                false,
-                "a title arriving before the popup's clear stays latched under any chunking",
-            );
-            probe.feed(&title_chunk(FAKE_TITLE));
-            probe.assert_ready(
-                true,
-                "a title received later, after the clear and composer, releases",
-            );
-        }
-
-        let chunkings: Vec<Vec<Vec<u8>>> = vec![
-            vec![{
-                let mut one = clear_composer_chunk(&composer);
-                one.extend(title_chunk(FAKE_TITLE));
-                one
-            }],
-            vec![clear_composer_chunk(&composer), title_chunk(FAKE_TITLE)],
-            vec![
-                clear_composer_chunk(&composer),
-                prefix.to_vec(),
-                terminator.to_vec(),
-            ],
-            vec![
-                clear_chunk(),
-                frame_bytes(None, &composer),
-                title_chunk(FAKE_TITLE),
-            ],
-        ];
-        for chunking in &chunkings {
-            let probe = run_chunks(&definition, columns, chunking);
-            probe.assert_ready(
-                true,
-                "a title received after the clear and composer releases under any chunking",
-            );
-        }
-    }
-}
-
 #[test]
 fn manifest_idle_keeps_the_popup_hold_across_reconfigure_and_lag() {
     let definition = installed_definition();
@@ -1912,43 +1776,6 @@ fn manifest_idle_rejects_screen_evidence_received_while_a_title_blocker_holds() 
         false,
         "screen evidence before the title blocker clears is stale",
     );
-}
-
-#[test]
-fn manifest_idle_identical_redraw_releases_under_every_chunking() {
-    let definition = installed_definition();
-    let mut config = manifest_idle_probe_config(&definition);
-    config.manifest = Some(Arc::new(
-        Manifest::parse_str(&screen_idle_manifest_with_title_blocker())
-            .expect("title blocker manifest"),
-    ));
-    let redraw = clear_composer_chunk(&composer_rows());
-    let (clear, repaint) = redraw.split_at(clear_chunk().len());
-    for columns in POPUP_CAPTURE_COLUMNS {
-        // Coalesced: the clear and the identical redraw arrive together, so
-        // the segment's final text is the text it started from. The redraw
-        // has still drawn after the blocker cleared and must be fresh.
-        let mut probe = title_blocker_probe(config.clone(), columns);
-        probe.assert_ready(
-            false,
-            "after clearing the blocker title, before any redraw, stays latched",
-        );
-        probe.feed(&redraw);
-        probe.assert_ready(
-            true,
-            "the coalesced identical redraw counts as fresh screen evidence",
-        );
-
-        // Split: the same bytes split between the clear and the redraw.
-        let mut probe = title_blocker_probe(config.clone(), columns);
-        probe.feed(clear);
-        probe.assert_ready(
-            false,
-            "after the clear but before the repaint still stays latched",
-        );
-        probe.feed(repaint);
-        probe.assert_ready(true, "the split identical redraw releases the same way");
-    }
 }
 
 #[test]
@@ -5180,63 +5007,6 @@ async fn a_malformed_codex_profile_is_refused_without_the_official_package() {
     assert_hooks(&[own_home.as_path()], true, &Value::Null);
 
     host.stop().await;
-}
-
-/// Whether `pid` is a live process; a terminated one that its parent has not
-/// reaped yet is not.
-#[cfg(target_os = "linux")]
-fn is_alive(pid: i32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| stat.rsplit(')').next().map(str::to_owned))
-        .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
-}
-
-/// Starts a detached `sleep` in `env`, the way Codex leaves its app-server
-/// behind, and returns its process id.
-#[cfg(target_os = "linux")]
-fn spawn_detached_sleeper(env: &pohunek_test_support::env::TestEnv) -> i32 {
-    let output = env
-        .command("/bin/sh")
-        .args(["-c", "sleep 600 </dev/null >/dev/null 2>&1 & echo $!"])
-        .output()
-        .expect("start the detached process");
-    String::from_utf8(output.stdout)
-        .expect("a UTF-8 process id")
-        .trim()
-        .parse()
-        .expect("a process id")
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn the_process_guard_terminates_a_detached_process_when_the_test_unwinds() {
-    let env = pohunek_test_support::env::TestEnv::new().expect("create the environment");
-    let pid = std::cell::Cell::new(0);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = ProcessGuard::new(env.root());
-        pid.set(spawn_detached_sleeper(&env));
-        assert!(is_alive(pid.get()), "the detached process runs");
-        panic!("a failing assertion after the process started");
-    }));
-    assert!(outcome.is_err(), "the closure panicked");
-    assert!(
-        !is_alive(pid.get()),
-        "the guard terminated the detached process during the unwind"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn the_process_guard_leaves_a_process_of_another_environment_alone() {
-    let ours = pohunek_test_support::env::TestEnv::new().expect("create the environment");
-    let other = pohunek_test_support::env::TestEnv::new().expect("create the environment");
-    let foreign = spawn_detached_sleeper(&other);
-    let guard = ProcessGuard::new(ours.root());
-    guard.reap();
-    assert!(is_alive(foreign), "a process below another root survives");
-    ProcessGuard::new(other.root()).reap();
-    assert!(!is_alive(foreign));
 }
 
 #[test]

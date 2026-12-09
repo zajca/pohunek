@@ -717,55 +717,6 @@ fn the_descriptor_declares_the_verified_claude_launch_contract() {
     );
 }
 
-/// The package keeps every fact the built-in Claude descriptor of release
-/// v0.34.2 carries; only the manifest source, the version probe, the transcript
-/// tree and the input readiness, which that descriptor does not declare, differ,
-/// and the integration handler, which delivers the same hooks per launch
-/// instead of installing them.
-#[test]
-fn the_package_descriptor_preserves_every_builtin_claude_fact() {
-    let package = installed_definition();
-    let golden = golden_definition();
-
-    assert_eq!(package.runtime_id(), golden.runtime_id());
-    assert_eq!(package.display_name(), golden.display_name());
-    assert_eq!(package.program(), golden.program());
-    assert_eq!(package.default_args(), golden.default_args());
-    assert_eq!(package.input_rules(), golden.input_rules());
-    assert_eq!(
-        package.submit_delay_configurable(),
-        golden.submit_delay_configurable()
-    );
-    assert_eq!(package.prompt_arg(), golden.prompt_arg());
-    assert_eq!(package.native(), golden.native());
-    assert_eq!(
-        package.native_reference_strategy(),
-        golden.native_reference_strategy()
-    );
-    assert_eq!(
-        golden.integration_handler().map(HandlerId::as_str),
-        Some("claude-hook-v1")
-    );
-    assert_eq!(
-        package.integration_handler().map(HandlerId::as_str),
-        Some("claude-launch-hook-v1"),
-        "the package delivers the same hooks by launch injection"
-    );
-    assert_eq!(package.hook_schema(), golden.hook_schema());
-    assert_eq!(package.config_home(), golden.config_home());
-    assert!(
-        golden.transcripts().is_none(),
-        "v0.34.2 declares no transcript tree"
-    );
-    assert!(package.transcripts().is_some());
-
-    assert!(
-        golden.version_probe_policy().is_none(),
-        "v0.34.2 declares no probe"
-    );
-    assert!(package.version_probe_policy().is_some());
-}
-
 /// The same facts as data: the package descriptor and the golden built-in
 /// descriptor are equal tables once the package version, the manifest
 /// reference, the version probe, the transcript tree and the input readiness,
