@@ -478,6 +478,13 @@ invoke native resume. A job whose worker is proven dead has its generation's
 leftover processes swept by ownership marker before the session is reported
 `lost`; unavailable or ambiguous supervisor evidence never kills anything.
 
+Sessions outlive the daemon but not the user's service manager: a worker lives in
+its generation's job and cgroup (`user@<uid>.service` on Linux; the `gui/<uid>`
+domain on macOS), so logout, reboot, a worker failure or the end of that manager
+ends it, and the session becomes `lost` with `runtime_lost`. Worker memory limits
+from `[memory_bounds]` are systemd properties of those jobs and of the session
+slice; launchd enforces no per-job memory bound.
+
 The control connection between the daemon and one worker never waits on a peer
 that is not reading. The daemon drains the connection with one reader task per
 lease: events are discarded and each response reaches the exchange that waits

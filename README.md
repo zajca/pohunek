@@ -65,10 +65,13 @@ pohunek session diff buildbox/s-01J00000000000000000000000
 ```
 
 Close the terminal, restart or upgrade the daemon: the session keeps the same
-PTY and child PID. Logout, a host reboot, or a worker failure ends that runtime
-generation; the session then shows `runtime.state=lost`, is never restarted
-behind your back, and `pohunek session resume` recovers it on purpose when the
-agent's native session id was captured.
+PTY and child PID. Logout, a host reboot, a worker failure, or the end of your
+user service manager (`user@<uid>.service` on Linux, where a global OOM kill
+takes every session with it; the `gui/<uid>` launchd domain on macOS) ends that
+runtime generation; the session then
+shows `runtime.state=lost`, is never restarted behind your back, and
+`pohunek session resume` recovers it on purpose when the agent's native session
+id was captured.
 
 ## Why not a multiplexer and ssh
 
