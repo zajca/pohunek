@@ -20,5 +20,5 @@
   overlay out is never cached as complete. `pohunek-client` adds
   `discover_hosts_report` and `collect_resolution_notes`.
 - An address that both overlays report is withheld from discovery
-  (`reason = address_ambiguous`) and refused for `<overlay>:<selector>` with
-  `overlay_host_ambiguous`.
+  (`reason = address_ambiguous`) and refused for a bare name or
+  `<overlay>:<selector>` with `overlay_host_ambiguous`.

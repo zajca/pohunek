@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use overlay::{
     BindAddrError, CandidateIdentity, ConfiguredTransport, DiscoveredPeer, ExternalIdentity,
-    ExternalIdentityKind, OverlayError, OverlayFuture, OverlayId, OverlayRegistry,
+    ExternalIdentityKind, HostTarget, OverlayError, OverlayFuture, OverlayId, OverlayRegistry,
     OverlayTransport, RegistryError, ResolvedPeer, ResolvedSelector,
 };
 
@@ -18,6 +19,8 @@ struct MemoryTransport {
     peer_id_resolutions: HashMap<String, Result<ResolvedPeer, OverlayError>>,
     fqdn_resolutions: HashMap<String, Result<ResolvedPeer, OverlayError>>,
     own_names: Vec<String>,
+    /// How many times the registry listed this overlay's peers.
+    peer_listings: Arc<AtomicUsize>,
 }
 
 impl MemoryTransport {
@@ -31,6 +34,7 @@ impl MemoryTransport {
             peer_id_resolutions: HashMap::new(),
             fqdn_resolutions: HashMap::new(),
             own_names: Vec::new(),
+            peer_listings: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -48,6 +52,7 @@ impl MemoryTransport {
             peer_id_resolutions: HashMap::new(),
             fqdn_resolutions: HashMap::new(),
             own_names: Vec::new(),
+            peer_listings: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -186,6 +191,7 @@ impl OverlayTransport for MemoryTransport {
     }
 
     fn discover_peers(&self) -> OverlayFuture<'_, Vec<DiscoveredPeer>> {
+        self.peer_listings.fetch_add(1, Ordering::SeqCst);
         let result = self.listener.clone().map(|_| self.peers.clone());
         Box::pin(async move { result })
     }
@@ -341,6 +347,38 @@ async fn qualified_host_is_refused_when_another_overlay_reports_its_address() {
         .await
         .expect("a failed overlay reports no address");
     assert_eq!(route.addr, SocketAddr::new(shared, 17001));
+}
+
+/// An overlay that already failed while a bare name was resolved is not read
+/// again to cross-check the winning address: a provider that hangs costs one
+/// deadline, not two.
+#[tokio::test]
+async fn a_failed_overlay_is_not_read_again_for_a_bare_name() {
+    let listener = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let address: IpAddr = "100.64.0.2".parse().expect("peer address");
+    let mut healthy = MemoryTransport::new("first", listener);
+    healthy.add_member(address);
+    healthy.add_peer("build", Some("first-build"), Some(address));
+    let failed = MemoryTransport::unavailable("second");
+    let listings = Arc::clone(&failed.peer_listings);
+    let registry =
+        OverlayRegistry::new(vec![configured(healthy, 17001), configured(failed, 17002)])
+            .expect("registry");
+
+    let (route, failures) = registry
+        .resolve_host_noted("build")
+        .await
+        .expect("the healthy overlay resolves the name");
+    assert_eq!(route.addr, SocketAddr::new(address, 17001));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let (target, failures) = registry
+        .resolve_target_noted("build")
+        .await
+        .expect("the healthy overlay resolves the target");
+    assert!(matches!(target, HostTarget::Remote(_)));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+
+    assert_eq!(listings.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

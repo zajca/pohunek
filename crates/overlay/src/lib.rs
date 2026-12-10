@@ -214,7 +214,7 @@ pub enum RegistryError {
         /// so `candidates` is a lower bound.
         unlisted: bool,
     },
-    /// A provider-qualified host resolved to an address that another configured
+    /// A host resolved to an address that another configured
     /// overlay reports for one of its peers or for this machine, so a dial to it
     /// could leave through the wrong overlay interface.
     #[error(
@@ -965,7 +965,7 @@ impl OverlayRegistry {
         match routes.len() {
             1 => {
                 let route = routes.remove(0);
-                self.refuse_shared_address(host, &route.overlay, route.addr.ip())
+                self.refuse_shared_address(host, &route.overlay, &failures, route.addr.ip())
                     .await?;
                 Ok((route, failures))
             }
@@ -1002,7 +1002,7 @@ impl OverlayRegistry {
         };
         match resolved {
             Ok(peer) => {
-                self.refuse_shared_address(host, &overlay, peer.address)
+                self.refuse_shared_address(host, &overlay, &[], peer.address)
                     .await?;
                 Ok(OverlayRoute {
                     overlay,
@@ -1046,15 +1046,19 @@ impl OverlayRegistry {
     ///
     /// Both control planes can assign from one range, so the kernel may send a
     /// dial to the wrong interface. An overlay whose provider cannot be read
-    /// has no route to conflict with and is skipped. A registry with one
-    /// overlay does no extra provider read.
+    /// has no route to conflict with and is skipped; so is an overlay in
+    /// `failed`, which already spent its deadline during this resolution. A
+    /// registry with one overlay does no extra provider read.
     async fn refuse_shared_address(
         &self,
         host: &str,
         overlay: &OverlayId,
+        failed: &[OverlayFailure],
         address: IpAddr,
     ) -> Result<(), RegistryError> {
-        let others = self.entries().iter().filter(|entry| entry.id() != overlay);
+        let others = self.entries().iter().filter(|entry| {
+            entry.id() != overlay && failed.iter().all(|failure| failure.overlay != *entry.id())
+        });
         let reads = join_all(
             others
                 .map(|entry| async move { (entry.id().clone(), entry.discover_snapshot().await) }),
@@ -1178,7 +1182,7 @@ impl OverlayRegistry {
         match routes.len() {
             1 => {
                 let route = routes.remove(0);
-                self.refuse_shared_address(host, &route.overlay, route.addr.ip())
+                self.refuse_shared_address(host, &route.overlay, &failures, route.addr.ip())
                     .await?;
                 Ok((HostTarget::Remote(route), failures))
             }
@@ -1216,7 +1220,7 @@ impl OverlayRegistry {
         match entry.transport.resolve_selector(selector).await {
             Ok(ResolvedSelector::LocalHost) => Ok(HostTarget::Local),
             Ok(ResolvedSelector::Peer(peer)) => {
-                self.refuse_shared_address(host, &overlay, peer.address)
+                self.refuse_shared_address(host, &overlay, &[], peer.address)
                     .await?;
                 Ok(HostTarget::Remote(OverlayRoute {
                     overlay,
