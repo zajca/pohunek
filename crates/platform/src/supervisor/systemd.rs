@@ -34,6 +34,12 @@
 //! | `WorkingDirectory` | `s` | definition working directory | Deterministic start directory. |
 //! | `LimitNOFILE` / `LimitNOFILESoft` | `t` | definition open-file limit | Same descriptor budget as the launchd backend. |
 //! | `StandardOutput` / `StandardError` | `s` | `journal` | Worker stdio stays in the user journal. |
+//! | `MemoryHigh` / `MemoryMax` / `MemorySwapMax` | `t` | definition memory bounds, in bytes | Only set when `[memory_bounds]` configures them; an absent bound adds no property, so the unit keeps systemd's `infinity`. |
+//!
+//! The sessions slice takes its bounds from [`SystemdSupervisor::apply_slice_memory`],
+//! a runtime `SetUnitProperties` call; the persistent slice unit file carries
+//! accounting only. Without memory-controller delegation to the user manager
+//! the manager accepts every bound and enforces none.
 //!
 //! systemd expands `$VAR`, `${VAR}`, and `$$` in every argv word of a plain
 //! `ExecStart` when it spawns the process, so a path containing `$` would run
@@ -107,8 +113,8 @@ use zbus::proxy::CacheProperties;
 use zbus::{OwnedObjectPath, Variant};
 
 use super::{
-    DaemonSupervisor, DefinitionFacts, Error, ExitEvidence, JobDefinition, JobExit, Namespace,
-    Operation, RestartPolicy, ServiceId, ServiceObservation, ServiceState, Supervisor,
+    DaemonSupervisor, DefinitionFacts, Error, ExitEvidence, JobDefinition, JobExit, MemoryLimits,
+    Namespace, Operation, RestartPolicy, ServiceId, ServiceObservation, ServiceState, Supervisor,
     UnitEnvironment, WorkerKey, MAX_JOB_TIMEOUT,
 };
 use crate::filesystem::{EntryKind, FsError, StageOutcome, TrustedDir};
@@ -128,6 +134,7 @@ const MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
 const MANAGER_ENVIRONMENT_PROPERTY: &str = "Environment";
 const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
+const SLICE_INTERFACE: &str = "org.freedesktop.systemd1.Slice";
 
 /// Job mode for starting a unit.
 ///
@@ -272,6 +279,75 @@ impl SystemdSupervisor {
     #[must_use]
     pub fn namespace(&self) -> &Namespace {
         &self.namespace
+    }
+
+    /// Applies `limits` to the sessions slice as runtime properties.
+    ///
+    /// All three memory properties are replaced together, an unset bound as
+    /// `infinity`, so a bound removed from the configuration does not linger.
+    /// Runtime properties last as long as the user manager, which is the
+    /// lifetime of the slice's control group, and are not written to a unit
+    /// file. The call loads the slice when the manager has not yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the manager is unreachable or rejects the
+    /// properties.
+    pub async fn apply_slice_memory(&self, limits: MemoryLimits) -> Result<(), Error> {
+        const OPERATION: &str = "apply_slice_memory";
+
+        limits.validate()?;
+        let slice = self.namespace.sessions_slice();
+        self.bus
+            .manager(OPERATION)
+            .await?
+            .call::<_, _, ()>(
+                "SetUnitProperties",
+                &(slice.as_str(), true, replacing_memory_properties(limits)),
+            )
+            .await
+            .map_err(|source| bus_error(OPERATION, source))
+    }
+
+    /// Reads the memory bounds the manager applies to the sessions slice and to
+    /// every live worker generation unit of this namespace.
+    ///
+    /// A worker unit that vanishes while being read is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the manager is unreachable or a read fails
+    /// for a reason other than a missing unit.
+    pub async fn effective_memory(&self) -> Result<EffectiveMemory, Error> {
+        const OPERATION: &str = "effective_memory";
+
+        let slice = self.namespace.sessions_slice();
+        let slice_limits = match self.bus.get_unit(&slice).await {
+            Ok(path) => {
+                let unit = self.bus.proxy(path, SLICE_INTERFACE, OPERATION).await?;
+                read_memory_limits(&unit, OPERATION).await?
+            }
+            Err(source) if classify(&source) == Fault::Missing => None,
+            Err(source) => return Err(bus_error(OPERATION, source)),
+        };
+        let discovery = self.discover_units().await?;
+        let mut workers = Vec::with_capacity(discovery.observations.len());
+        for observation in discovery.observations {
+            let (_key, name) = self.unit_name(&observation.id)?;
+            let path = match self.bus.get_unit(&name).await {
+                Ok(path) => path,
+                Err(source) if classify(&source) == Fault::Missing => continue,
+                Err(source) => return Err(bus_error(OPERATION, source)),
+            };
+            let unit = self.bus.proxy(path, SERVICE_INTERFACE, OPERATION).await?;
+            if let Some(limits) = read_memory_limits(&unit, OPERATION).await? {
+                workers.push((observation.id, limits));
+            }
+        }
+        Ok(EffectiveMemory {
+            slice: slice_limits,
+            workers,
+        })
     }
 
     /// Discovers this namespace's worker units and reports rejected names.
@@ -1187,7 +1263,7 @@ fn worker_properties(
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    Ok(vec![
+    let mut properties = vec![
         (
             "Description",
             Variant::from(format!(
@@ -1220,7 +1296,70 @@ fn worker_properties(
         ("LimitNOFILESoft", Variant::from(definition.open_files())),
         ("StandardOutput", Variant::from("journal")),
         ("StandardError", Variant::from("journal")),
-    ])
+    ];
+    properties.extend(memory_properties(definition.memory()));
+    Ok(properties)
+}
+
+/// D-Bus value systemd reads as "no bound" for a memory property.
+const MEMORY_INFINITY: u64 = u64::MAX;
+
+/// The memory properties of `limits`; a bound that is not set adds none, so a
+/// definition without memory bounds starts exactly the unit it always did.
+fn memory_properties(limits: MemoryLimits) -> Vec<(&'static str, Variant<'static>)> {
+    [
+        ("MemoryHigh", limits.high),
+        ("MemoryMax", limits.max),
+        ("MemorySwapMax", limits.swap_max),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|bytes| (name, Variant::from(bytes))))
+    .collect()
+}
+
+/// Every memory property of `limits`, an unset bound as `infinity`, so a
+/// runtime update replaces the whole set instead of leaving a stale bound.
+fn replacing_memory_properties(limits: MemoryLimits) -> Vec<(&'static str, Variant<'static>)> {
+    [
+        ("MemoryHigh", limits.high),
+        ("MemoryMax", limits.max),
+        ("MemorySwapMax", limits.swap_max),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name, Variant::from(value.unwrap_or(MEMORY_INFINITY))))
+    .collect()
+}
+
+/// Reads the three memory bounds of one unit through its type interface; a
+/// property systemd reports as `infinity` is no bound. `None` means the unit
+/// vanished while it was read.
+async fn read_memory_limits(
+    unit: &zbus::Proxy<'_>,
+    operation: &'static str,
+) -> Result<Option<MemoryLimits>, Error> {
+    let mut limits = MemoryLimits::NONE;
+    for (name, slot) in [
+        ("MemoryHigh", &mut limits.high),
+        ("MemoryMax", &mut limits.max),
+        ("MemorySwapMax", &mut limits.swap_max),
+    ] {
+        match unit.get_property::<u64>(name).await {
+            Ok(value) => *slot = (value != MEMORY_INFINITY).then_some(value),
+            Err(source) if classify(&source) == Fault::Missing => return Ok(None),
+            Err(source) => return Err(bus_error(operation, source)),
+        }
+    }
+    Ok(Some(limits))
+}
+
+/// The memory bounds the user manager applies, as `doctor` compares them with
+/// `service.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveMemory {
+    /// Bounds of the sessions slice; `None` when the manager has not loaded it.
+    pub slice: Option<MemoryLimits>,
+    /// Bounds of each live worker generation unit, by service ID.
+    pub workers: Vec<(ServiceId, MemoryLimits)>,
 }
 
 /// Converts a validated timeout to systemd microseconds, rounding up so a

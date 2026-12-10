@@ -19,6 +19,7 @@ pub mod bounded_command;
 #[cfg(unix)]
 pub mod filesystem;
 pub mod logging;
+pub mod memory;
 pub mod paths;
 pub mod peer;
 pub mod process;
