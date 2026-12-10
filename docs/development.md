@@ -339,6 +339,13 @@ that path too.
   `tier=nightly` dispatch of `main` or of a maintainer branch. Before a release,
   `scripts/release` requires that evidence on the release commit and, when it
   pushes the candidate, dispatches the missing tier itself.
+  The nightly `release rehearsal` also runs `Verify packaged daemon against
+  pinned Hermes` on all four Linux daemon archives (gnu and musl, x86_64 and
+  Arm64), so a regression in that gate surfaces before the tag. It provisions
+  Python, uv and the pinned Hermes source, which is why an ordinary pull-request
+  rehearsal skips it; it builds a throwaway catalog and trust anchor, so it does
+  not need the signed release catalog, and the tag-triggered Release keeps the
+  same gate.
 
 ### When the macOS lanes run
 

@@ -186,10 +186,10 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
 
    Note for Arm64 Linux: the `binaries-arm` Hermes steps (setup-python, setup-uv,
    `provision-hermes-compat`, `xtask hermes compatibility`,
-   `smoke-hermes-plugin-release`) run only when `mode == 'release'`, so a
-   rehearsal never exercises them — the tag's release run is their first run on
-   aarch64. A failure there stops the release before `publish`, so it is safe,
-   but expect it to be untested on the first aarch64 release night (#2557).
+   `smoke-hermes-plugin-release`) run when `mode == 'release'` or on the nightly
+   tier (`inputs.nightly == 'true'`), so a pull-request rehearsal never
+   exercises them but the nightly rehearsal does (#2768). A failure there stops
+   the release before `publish`, so it is safe.
 
    **Also confirm the tap CI of the bump.** The published release dispatches
    `zajca/homebrew-pohunek`, whose `bump.yml` rewrites the formula, pushes to
@@ -575,10 +575,10 @@ tag's run is its first run. The category is **jobs a tag run reaches and nothing
 reaches**, which is narrower than "`mode == 'release'`" and has two shapes:
 
 - **Release-only by condition:** `attest` (`release-evidence.yml:377`), `assemble`
-  (`:583`), `attest-bundle` (`:797`), `smoke-scenarios` (`:833`), and the Hermes steps of
-  **both** binaries jobs, x86_64 (`release-build.yml:221-227`, `:356-372`) and Arm64
-  (`:470-476`, `:589-605`). `smoke-scenarios`' scenarios are rehearsed through `ci.yml:2907`,
-  but that job's wiring is not.
+  (`:583`), `attest-bundle` (`:797`), `smoke-scenarios` (`:833`). `smoke-scenarios`' scenarios are rehearsed through
+  `ci.yml:2907`, but that job's wiring is not. The Hermes steps of both binaries jobs
+  (`release-build.yml:221-227`, `:356-375`, `:473-479`, `:592-611`) also run on the
+  nightly tier, so they are not release-only.
 - **Release-only by trigger:** the inline jobs of `release.yml`, whose only trigger is the tag
   push (`:37-40`) - `publish`, `tier-evidence`, `stage-macos`, `package-macos`,
   `verify-macos`, `docs-gate` (`:114`), `sdk-gate` (`:162`) and `libghostty-darwin` (`:303`).

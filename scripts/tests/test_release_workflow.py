@@ -1719,6 +1719,23 @@ class PinningTests(ReleaseWorkflowFiles):
         self.assertNotIn("pull_request", header)
         self.assertNotIn("workflow_dispatch", header)
 
+    def test_the_pinned_hermes_verification_runs_on_a_tag_and_on_the_nightly_tier(self):
+        # A release-only condition surfaces a defect in the gate after the tag
+        # exists (#2765); the nightly tier must reach it on every daemon leg.
+        condition = "if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}"
+        for job in ("binaries", "binaries-arm"):
+            block = jobs(self.build)[job]
+            for step in (
+                "Install Python for Hermes release verification",
+                "Install uv for Hermes release verification",
+                "Provision locked Hermes runtime",
+                "Verify packaged daemon against pinned Hermes",
+            ):
+                with self.subTest(job=job, step=step):
+                    match = re.search(rf"(?m)^      - name: {re.escape(step)}\n        (if: .*)$", block)
+                    self.assertIsNotNone(match)
+                    self.assertEqual(match.group(1), condition)
+
 
 class AssetNameTests(ReleaseWorkflowFiles):
     @classmethod
