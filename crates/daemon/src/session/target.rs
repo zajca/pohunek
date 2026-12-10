@@ -913,6 +913,8 @@ impl SessionRegistry {
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         };
         let preparing_info = SessionInfo {
@@ -1637,6 +1639,8 @@ impl SessionRegistry {
                 loss_reason: None,
                 exit: None,
                 loss_cause: None,
+                loss_detected_at: None,
+                loss_group: None,
                 generation_recorded: None,
             }),
         })

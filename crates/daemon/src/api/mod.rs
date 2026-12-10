@@ -589,6 +589,7 @@ const CANCEL_ON_HANGUP: &[&str] = &[
     method::SESSION_OUTPUT,
     method::SESSION_WAIT_TURN,
     method::SESSION_SEARCH,
+    method::SESSION_LOSS_GROUPS,
     method::COMMAND_RUN,
 ];
 

@@ -91,6 +91,17 @@ async fn run_async(cli: Cli, args: Vec<std::ffi::OsString>, json: bool) -> ExitC
     if let Some(err) = session_wait_usage_error(&cli) {
         return error::render_clap_error(&err, error::args_request_json(&args));
     }
+    if let Commands::Session {
+        action: super::SessionAction::Recovery(action),
+    } = &cli.command
+    {
+        if let Some(message) = action.mixed_host_error(&cli.host) {
+            return error::render_clap_error(
+                &usage_conflict(message),
+                error::args_request_json(&args),
+            );
+        }
+    }
     // Box the large dispatch future so this entrypoint future stays small.
     let (outcome, notes) = pohunek_client::collect_resolution_notes(Box::pin(run(cli))).await;
     let code = render_outcome(outcome, json);

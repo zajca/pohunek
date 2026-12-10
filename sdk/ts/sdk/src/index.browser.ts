@@ -13,6 +13,8 @@ export type {
   ObservedErrorClass,
   ObservedProtocolError,
 } from "./error";
+export { SESSION_RUNTIME_NOT_RECOVERABLE_CODE } from "./recover";
+export type { MemberOutcome, MemberRecovery, RecoverSessionsOptions } from "./recover";
 export { CompatError, downgradeRequestParams, upgradeEventPayload, upgradeResult } from "./compat";
 export { sessionCondition } from "./condition";
 export type {
@@ -37,6 +39,7 @@ export {
   DEFAULT_REQUEST_TIMEOUT_MS,
   LIFECYCLE_STEP_BOUND_MS,
   RESUME_SWEEP_PASSES,
+  SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,

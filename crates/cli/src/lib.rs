@@ -120,7 +120,7 @@ pub use crate::entry::run_cli;
 use crate::entry::run_synchronous;
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::{Target, LOCAL_HOST};
+use crate::target::{effective_host, target_host, Target, LOCAL_HOST};
 
 /// pohunek: durable coding-agent sessions across your own machines.
 #[derive(Debug, Parser)]
@@ -1592,6 +1592,10 @@ enum SessionAction {
         json: bool,
     },
 
+    /// List the sessions the host lost and recover them in place.
+    #[command(flatten)]
+    Recovery(commands::session_recover::RecoveryAction),
+
     /// Resize a managed session terminal.
     Resize {
         target: Target,
@@ -1923,6 +1927,7 @@ impl SessionAction {
             | SessionAction::Adopt { json, .. }
             | SessionAction::Diff { json, .. } => *json,
             SessionAction::Retention { action } => action.wants_json(),
+            SessionAction::Recovery(action) => action.wants_json(),
         }
     }
 }
@@ -2371,6 +2376,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         json,
                     )
                     .await?;
+                }
+                SessionAction::Recovery(action) => {
+                    if !action.run(&global_host, &paths).await? {
+                        exit = ExitCode::FAILURE;
+                    }
                 }
                 SessionAction::Resize {
                     target,
@@ -2947,20 +2957,6 @@ fn resolve_assistant_options(
     })
 }
 
-/// Resolve the effective host for a command.
-///
-/// A positional [`Target`]'s host (when present) wins over the global `--host`
-/// flag; otherwise the global flag is used. `None` (no target) means "use the
-/// global flag" (commands that take only the flag). The returned string is the
-/// host name the transport selects on (`local`, or an overlay peer name).
-#[must_use]
-fn effective_host(global: &str, target: Option<&Target>) -> String {
-    match target.and_then(|t| t.host.as_deref()) {
-        Some(host) => host.to_owned(),
-        None => global.to_owned(),
-    }
-}
-
 /// Every host the parsed command will select: the effective host of each
 /// target, a positional host, or the global `--host` flag where the command
 /// reads it. A flag that the command ignores, or that each explicit target
@@ -3034,6 +3030,7 @@ fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&
         | SessionAction::Rename { target, .. }
         | SessionAction::Adopt { target, .. }
         | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
+        SessionAction::Recovery(action) => action.hosts(global),
         SessionAction::Wait { target, .. } if !target.is_empty() => target
             .iter()
             .map(|target| target_host(target, global))
@@ -3044,11 +3041,6 @@ fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&
             .collect(),
         _ => vec![global],
     }
-}
-
-/// The host `target` selects: its own host, or the global `--host`.
-fn target_host<'a>(target: &'a Target, global: &'a str) -> &'a str {
-    target.host.as_deref().unwrap_or(global)
 }
 
 /// Usage message for a legacy `session wait` with several targets.

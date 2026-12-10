@@ -193,6 +193,16 @@ export type HostCapabilities = {
    */
   session_remove_tree_supported?: boolean;
   /**
+   * Whether the daemon accepts `session.loss_groups`, the read-only
+   * listing of lost sessions by loss group with an optional recovery
+   * preflight.
+   *
+   * A daemon that predates the method omits it, which decodes as `false`;
+   * it would answer `method_not_found`. `false` is likewise omitted on
+   * the wire.
+   */
+  session_loss_groups_supported?: boolean;
+  /**
    * Whether the daemon accepts `session.adopt`, which gives a session a
    * new parent.
    *

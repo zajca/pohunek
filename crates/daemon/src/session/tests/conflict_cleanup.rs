@@ -133,6 +133,8 @@ impl Fixture {
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         });
         db.record_session(&record)

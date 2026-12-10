@@ -132,7 +132,7 @@ Interpret the runtime independently from the agent lifecycle:
 | `live` | The daemon controls the current worker generation | Attach or continue normally |
 | `reconnecting` | Reconciliation knows the worker but has not finished adoption; `runtime_supervision_unavailable` means the service manager could not be inspected | Wait; reconciliation retries on its own. Do not recover or restart the worker |
 | `terminal` | The worker observed child exit | Inspect the terminal result; acknowledge or recover explicitly when eligible |
-| `lost` | The PTY generation no longer exists; `runtime_lost` after its journaled worker ended and the ownership-marker sweep was confirmed (or blocked only by processes with unreadable markers while the user manager that held the worker is proven gone, `loss_cause=user_manager_lost`), `runtime_lost_cleanup_unconfirmed` when that sweep could not be confirmed, or `worker_unavailable` when no worker journal exists for the generation | Preserve the logical record; use explicit native recovery only when available. After `runtime_lost_cleanup_unconfirmed`, check `ps` for that session's processes first |
+| `lost` | The PTY generation no longer exists; `runtime_lost` after its journaled worker ended and the ownership-marker sweep was confirmed (or blocked only by processes with unreadable markers while the user manager that held the worker is proven gone, `loss_cause=user_manager_lost`), `runtime_lost_cleanup_unconfirmed` when that sweep could not be confirmed, or `worker_unavailable` when no worker journal exists for the generation | Preserve the logical record; use explicit native recovery only when available. After `runtime_lost_cleanup_unconfirmed`, check `ps` for that session's processes first. Losses detected within 120 s of each other (`[recovery] loss_group_window_ms`, default 120000) share a `loss_group`; see [Recover a host-wide loss](#recover-a-host-wide-loss) |
 | `conflict` | More than one or mismatched runtime identity is present: `runtime_supervision_ambiguous` (job present, worker socket silent, journal not terminal) or `runtime_identity_mismatch` (job definition or process does not match the record) | Preserve evidence; the daemon never kills a worker automatically and re-checks the conflict in the background (1 s doubling to 60 s) until it adopts the worker `live` (only while no other socket claims the session) or the session becomes `lost`. `session stop` ends a conflict whose recorded identity the journal proves; `session rm` removes the logical record. |
 | `incompatible` | A live worker has no compatible private protocol (`worker_protocol_incompatible`), or its journal names a release before 0.33.1, whose children carry no worker-instance marker (`worker_marker_legacy`) | Run a compatible daemon; leave the worker alive |
 
@@ -305,6 +305,47 @@ The old generation must be proven ended first; two generations of one session
 are never live at once. Clients receive
 `session_native_recovered` and must present the generation change visibly.
 Shell sessions and uncaptured agent sessions cannot be reconstructed.
+
+## Recover a host-wide loss
+
+One event (the host running out of memory, a user manager shutdown, a reboot)
+can lose many sessions at once. Each lost runtime carries `loss_group` and
+`loss_detected_at`; the losses of one daemon-start reconcile pass share a group,
+and live losses share the open group while each is detected within
+`[recovery] loss_group_window_ms` (default 120 s) of its latest member.
+
+1. List the groups: `pohunek session lost`. Each group shows its member count,
+   the first detection time, the causes and how many members can be recovered.
+   Sessions with no group (a loss recorded before groups existed) are listed as
+   `ungrouped`; recover those by naming them.
+2. Preview the plan: `pohunek session recover --group <group-id> --dry-run`
+   (or `--latest`, `--since <RFC 3339 time>`, or session targets). Every member
+   is `would_recover` or `not_recoverable`, with the reason `session resume`
+   would return. The preview runs the same checks as the resume, including the
+   native transcript check.
+3. Recover: run the same command without `--dry-run`. Each `would_recover`
+   member is resumed under its own id, in detection order, one at a time. A
+   `not_recoverable` member is listed with its reason and, where there is one,
+   a `relaunch` hint: start a new session with the same agent and working
+   directory through `session new`. That creates a new session id, and nothing
+   is launched for it.
+4. Read the result. The command exits non-zero when a member was refused or its
+   outcome is unknown. An unknown outcome (`session_resume_outcome_unknown`)
+   means the resume may still complete: run `session inspect` on that session
+   before retrying it. Rerunning is safe for a member already recovered, because
+   it is then no longer lost and is skipped.
+
+A `would_recover` member can carry the advisory `runtime_lost_cleanup_unconfirmed`.
+The preview does not run the marker sweep that the resume runs, so the resume's
+outcome can differ; check `ps` for the session's processes first, as in the
+`lost` row of the table above.
+
+`--accept-profile-change` also resumes members refused only because their
+profile changed (`agent_profile_changed`). The local daemon honors it; a remote
+host refuses it, as `session resume` does.
+
+Recovery is sequential on purpose. Memory budgeting for a large recovery is
+tracked separately (#425).
 
 ## Worker journal retention
 

@@ -2,8 +2,8 @@
 //!
 //! Sessions are addressed as `<host>/<session-id>` (or a bare `<session-id>` for
 //! the implicit local host). The parser only extracts the two parts; the
-//! *effective host* (which selects the transport) is decided by `main::
-//! effective_host`, and whether a host string is local is decided by
+//! *effective host* (which selects the transport) is decided by
+//! [`effective_host`], and whether a host string is local is decided by
 //! [`is_local_host`]: `local`, an empty name, or this machine's own overlay name
 //! as [`prime_local_aliases`] resolved it for the current command line.
 //!
@@ -138,6 +138,25 @@ async fn own_overlay_names<'a>(
         }
     }
     Ok(aliases)
+}
+
+/// Resolve the effective host for a command.
+///
+/// A positional [`Target`]'s host (when present) wins over the global `--host`
+/// flag; otherwise the global flag is used. `None` (no target) means "use the
+/// global flag" (commands that take only the flag). The returned string is the
+/// host name the transport selects on (`local`, or an overlay peer name).
+#[must_use]
+pub(crate) fn effective_host(global: &str, target: Option<&Target>) -> String {
+    match target.and_then(|t| t.host.as_deref()) {
+        Some(host) => host.to_owned(),
+        None => global.to_owned(),
+    }
+}
+
+/// The host `target` selects: its own host, or the global `--host`.
+pub(crate) fn target_host<'a>(target: &'a Target, global: &'a str) -> &'a str {
+    target.host.as_deref().unwrap_or(global)
 }
 
 /// A parsed session target.

@@ -84,6 +84,7 @@ fn capabilities(runtimes: Vec<AgentRuntime>) -> HostCapabilities {
         session_list_tree_filters_supported: true,
         session_retention_selector_supported: true,
         session_remove_tree_supported: false,
+        session_loss_groups_supported: false,
         session_adopt_supported: false,
         session_screen_links_supported: false,
         subscribe_heartbeat: None,

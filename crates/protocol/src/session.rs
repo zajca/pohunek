@@ -3372,6 +3372,19 @@ pub struct SessionRuntime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub loss_cause: Option<String>,
+    /// When the daemon committed this loss (RFC 3339 UTC). Set only while
+    /// `state` is `lost`; absent for a loss recorded before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub loss_detected_at: Option<String>,
+    /// The group this loss belongs to: an opaque `lg-` id shared by the
+    /// sessions lost in one daemon-start reconcile pass, or detected within
+    /// the configured window of each other while the daemon runs. Set only
+    /// while `state` is `lost`; absent for a loss recorded before the field
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub loss_group: Option<String>,
     /// Whether the daemon's record of this `conflict` runtime names the worker
     /// generation (the supervised job) that `session.stop` and `session.remove`
     /// prove before they act. Set only while [`Self::state`] is `conflict`;

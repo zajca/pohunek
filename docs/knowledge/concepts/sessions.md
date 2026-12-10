@@ -1277,6 +1277,16 @@ processes first. Web removal only calls `session.remove` and so never consent. A
 a daemon without the method the CLI reports `method_not_found` with an upgrade
 hint.
 
+A `lost` runtime records when the daemon committed the loss (`loss_detected_at`)
+and the loss group it belongs to (`loss_group`, an `lg-` id). The losses of one
+daemon-start reconcile pass share a group; live losses share the open group
+while each is detected within `[recovery] loss_group_window_ms` (120 s by
+default) of the group's latest member. Both fields clear when the runtime leaves
+`lost`, and a loss recorded before they existed has neither. `pohunek session
+lost` lists the groups, and `pohunek session recover` resumes a group's members
+one at a time through the same explicit `session resume`; see
+[debug a session runtime](../runbooks/debug-session-runtime.md).
+
 Reconciliation joins the service manager's jobs with worker sockets and
 journals for each worker generation. It reports `runtime_lost` when a worker's
 job ended while its journal still said live, after sweeping that generation's

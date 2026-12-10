@@ -4,10 +4,9 @@
 
 use super::{
     agent_not_resumable, host, input_rules_for_definition, is_terminal,
-    resume_pty_command_from_launch, runtime_error, session_not_found, warn, LaunchOpts,
-    NativeSessionLaunch, Ordering, PathBuf, ProtocolError, PtySessionSpec, ResumeBinding,
-    SessionEntry, SessionId, SessionInfo, SessionRef, SessionRefKind, SessionRegistry,
-    ValidatedLaunchProgram,
+    resume_pty_command_from_launch, runtime_error, warn, LaunchOpts, NativeSessionLaunch, Ordering,
+    PathBuf, ProtocolError, PtySessionSpec, ResumeBinding, SessionEntry, SessionId, SessionInfo,
+    SessionRef, SessionRefKind, SessionRegistry, ValidatedLaunchProgram,
 };
 
 use std::collections::BTreeMap;
@@ -15,6 +14,7 @@ use std::io;
 use std::sync::Arc;
 
 use super::launch_input::{pin_git_hooks_off, LaunchSubject};
+use super::recovery_preflight::PreparedRecovery;
 use crate::agent::host::{
     CheckoutTrust, LaunchPin, ProfileRevision, RuntimeDefinition, RuntimeHost,
 };
@@ -548,81 +548,17 @@ impl SessionRegistry {
         // reference to it. Taken before the lifecycle guard.
         let package_authority = self.inner.packages.hold_launch().await;
         let guard = self.lock_lifecycle(id).await;
-        let (binding, definition, registration, record) = {
-            let sessions = self.inner.sessions.write().await;
-            let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
-            let binding = Self::resume_binding_from_entry(id, entry);
-            // The runtime is resolved before the capability gate: a session whose
-            // runtime is not installed reports that, and its binding stays as is.
-            let definition = self.binding_definition(&binding)?;
-            if !entry.info.capabilities.resume {
-                return Err(agent_not_resumable(&entry.info.agent));
-            }
-            let runtime_state = entry.info.runtime.as_ref().map(|runtime| runtime.state);
-            let eligible = matches!(
-                runtime_state,
-                Some(protocol::RuntimeState::Terminal | protocol::RuntimeState::Lost)
-            ) || (runtime_state.is_none() && is_terminal(entry.info.state));
-            if !eligible {
-                let state = runtime_state.map_or_else(
-                    || format!("{:?}", entry.info.state).to_lowercase(),
-                    |state| format!("{state:?}").to_lowercase(),
-                );
-                return Err(runtime_error(
-                    "session_runtime_not_recoverable",
-                    format!(
-                        "session {} runtime is {state}; native recovery requires terminal or lost",
-                        id.0
-                    ),
-                ));
-            }
-            (
-                binding,
-                definition,
-                super::target::PtyRegistration::Recover {
-                    transaction_id: format!(
-                        "recover-{}",
-                        self.inner.next_write_id.fetch_add(1, Ordering::Relaxed)
-                    ),
-                    previous_worker_id: entry
-                        .info
-                        .runtime
-                        .as_ref()
-                        .and_then(|runtime| runtime.worker_id.clone()),
-                    previous_worker_instance_id: entry
-                        .info
-                        .runtime
-                        .as_ref()
-                        .and_then(|runtime| runtime.worker_instance_id.clone()),
-                    previous_cleanup_unconfirmed: entry.info.runtime.as_ref().is_some_and(
-                        |runtime| {
-                            runtime.state == protocol::RuntimeState::Lost
-                                && runtime.loss_reason.as_deref()
-                                    == Some(super::supervision::RUNTIME_LOST_CLEANUP_UNCONFIRMED)
-                        },
-                    ),
-                    previous_job: entry.job.clone(),
-                    previous_runtime_generation: entry
-                        .info
-                        .runtime
-                        .as_ref()
-                        .map_or(protocol::RuntimeGeneration::new(0), |runtime| {
-                            runtime.runtime_generation
-                        }),
-                    created_at: entry.info.created_at.clone(),
-                    previous_native_report: entry.last_native_report.clone().map(Box::new),
-                    runtime_watch_cancel: entry.runtime_watch_cancel.clone(),
-                },
-                Self::session_record(id, entry, entry.desired_state, None),
-            )
-        };
-        let launch = binding_native_launch(&binding, &definition)
-            .ok_or_else(|| agent_not_resumable(&binding.agent))?;
-        self.hook_recovery_journal_error(&record, &binding, &launch)
+        let PreparedRecovery {
+            binding,
+            seed,
+            relaunch,
+        } = self
+            .recovery_preflight(id, change, &search_path, None)
             .await?;
-        #[cfg(test)]
-        self.hold_definition().await;
-        let relaunch = self.plan_relaunch(&binding, definition, launch, change, &search_path)?;
+        let registration = seed.into_registration(format!(
+            "recover-{}",
+            self.inner.next_write_id.fetch_add(1, Ordering::Relaxed)
+        ));
 
         let info = match self
             .resume_binding_with_registration(
@@ -651,7 +587,7 @@ impl SessionRegistry {
     ///
     /// Returns a typed error when the target or its generation cannot be
     /// verified before a new worker is created.
-    async fn hook_recovery_journal_error(
+    pub(super) async fn hook_recovery_journal_error(
         &self,
         record: &crate::store::SessionRecord,
         binding: &ResumeBinding,
@@ -823,7 +759,7 @@ impl SessionRegistry {
     /// # Errors
     ///
     /// Returns the [`recovery_definition`] errors.
-    fn binding_definition(
+    pub(super) fn binding_definition(
         &self,
         binding: &ResumeBinding,
     ) -> Result<Arc<RuntimeDefinition>, ProtocolError> {
@@ -954,13 +890,14 @@ impl SessionRegistry {
     /// `agent_binary_missing` when the frozen program no longer resolves to an
     /// executable, and `agent_runtime_unsupported` when the version probe
     /// rejects the executable that does.
-    fn plan_relaunch(
+    pub(super) fn plan_relaunch(
         &self,
         binding: &ResumeBinding,
         definition: Arc<RuntimeDefinition>,
         launch: NativeSessionLaunch,
         change: ProfileChange,
         search_path: &crate::runtime::SearchPath,
+        probes: Option<&super::recovery_preflight::ProbeMemo>,
     ) -> Result<RelaunchPlan, ProtocolError> {
         // Build the native reference from the field the frozen reference kind
         // names, so a `path`-kind spec applies the absolute-path guard and an
@@ -977,11 +914,14 @@ impl SessionRegistry {
             profile.env.as_slice(),
             search_path.as_os_str(),
         );
-        let validated_program = host::validate_launch_runtime(
-            &definition,
-            host::Spawn::Program(&program),
-            &environment,
-        )?;
+        let validated_program = match probes {
+            Some(probes) => probes.validate(&definition, &program, &environment)?,
+            None => host::validate_launch_runtime(
+                &definition,
+                host::Spawn::Program(&program),
+                &environment,
+            )?,
+        };
         Ok(RelaunchPlan {
             definition,
             launch,
@@ -1058,6 +998,7 @@ impl SessionRegistry {
             launch,
             change,
             &self.search_path_snapshot(),
+            None,
         )?;
         let id = SessionId(binding.session_id.clone());
         let guard = self.lock_lifecycle(&id).await;
@@ -1299,7 +1240,7 @@ impl SessionRegistry {
 /// conversations elsewhere, and `agent_native_reference_missing` when the
 /// conversation is not found or cannot be verified; the caller must not launch
 /// anything.
-async fn verify_recovery_reference(
+pub(super) async fn verify_recovery_reference(
     binding: &ResumeBinding,
     relaunch: &RelaunchPlan,
 ) -> Result<(), ProtocolError> {

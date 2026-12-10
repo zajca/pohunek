@@ -348,6 +348,8 @@ fn session_info() -> SessionInfo {
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         }),
         agent_options: std::collections::BTreeMap::new(),

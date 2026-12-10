@@ -21,7 +21,8 @@ Start with public, non-destructive inspection:
 2. Run `pohunek session inspect <target> --json`.
 3. Record `runtime.state`, `runtime.worker_id`, `runtime.worker_instance_id`,
    decimal-string `runtime.runtime_generation`, `runtime.last_connected_at`,
-   and `runtime.loss_reason`.
+   `runtime.loss_reason`, and for a lost runtime `runtime.loss_detected_at` and
+   `runtime.loss_group`.
 4. On the session's host, run `pohunek service status --json`. Each entry in
    `workers` is one worker generation (`session_id`, `generation`,
    `service_id`, `state`, `pid`, and the proven executable and arguments). A
@@ -348,6 +349,11 @@ Interpret runtime states as follows:
   that held the worker is gone (look at `journalctl -u user@<uid>.service` in the
   system journal for its memory verdict) or `host_restarted` after a reboot; no
   `loss_cause` means the journal proved neither.
+  When several sessions were lost together, `pohunek session lost --json` shows
+  their groups (`loss_group`, first detection time, causes and the recoverable
+  count). Before any recovery, `pohunek session recover --group <id> --dry-run`
+  reports each member as `would_recover` or `not_recoverable` with the reason a
+  resume would return; it changes nothing.
   When the daemon observed the end
   (the worker job ended and was retired, a host restart) the session shows
   `failed` with no activity; a loss without that proof (reason

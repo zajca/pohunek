@@ -1035,6 +1035,7 @@ fn apply_service_settings(config: &mut SessionRegistryConfig, service: &ServiceC
     config.event_retention = service.event_retention();
     config.inventory_probe = service.inventory_probe();
     config.worker_journal_max_age = service.worker_journal_max_age();
+    config.loss_group_window = service.loss_group_window();
     config.notification_settings = service.notifications();
     config.subscriptions = service.subscriptions();
 }

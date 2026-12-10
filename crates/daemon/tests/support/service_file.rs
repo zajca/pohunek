@@ -90,6 +90,7 @@ pub(crate) fn write_service_file_at(
         subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
         memory_bounds: pohunek_service_config::MemoryBounds::default(),
         memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
+        loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
         open_files: OPEN_FILES,
     })
     .expect("valid service configuration");

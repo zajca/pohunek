@@ -152,6 +152,12 @@
 //! it. A previous release that reads a file with the table reports it as an
 //! unknown table and keeps the journals.
 //!
+//! `[recovery]` sets the window that groups runtime losses detected close
+//! together; see [`DEFAULT_LOSS_GROUP_WINDOW`]. The table and its
+//! `loss_group_window_ms` key are optional, a file that lacks them means the
+//! default, and the writer omits the table while the key equals the default, so
+//! a previous release still reads the file unless the operator set it.
+//!
 //! # Compatibility
 //!
 //! `schema_version` changes only for a breaking change: a removed or renamed
@@ -466,6 +472,19 @@ pub const MIN_WORKER_JOURNAL_AGE_DAYS: u64 = 1;
 
 /// Largest accepted `worker_journals.max_age_days`.
 pub const MAX_WORKER_JOURNAL_AGE_DAYS: u64 = 365;
+
+/// Loss-group window used when `[recovery]` names none.
+///
+/// Runtime losses detected within this window form one group. 120 seconds
+/// covers systemd-oomd ending several units in sequence and the daemon's
+/// conflict re-check backoff, which grows from 1 s to 60 s (see
+/// `docs/runbooks/durable-session-workers.md`). Raising it merges unrelated
+/// losses into one group; lowering it splits one incident into several.
+pub const DEFAULT_LOSS_GROUP_WINDOW: Duration = Duration::from_secs(120);
+
+/// Smallest accepted `recovery.loss_group_window_ms`; the largest is
+/// [`MAX_DEADLINE`].
+pub const MIN_LOSS_GROUP_WINDOW_MS: u64 = 1;
 
 /// Seconds in one day, the unit of `events.max_age_days`.
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -1320,6 +1339,10 @@ pub struct ConfigSpec {
     pub memory_bounds: MemoryBounds,
     /// Thresholds of the host memory pressure watcher.
     pub memory_watch: MemoryWatch,
+    /// Window within which runtime losses detected close together form one
+    /// group; a whole number of milliseconds within
+    /// [`MIN_LOSS_GROUP_WINDOW_MS`]`..=`[`MAX_DEADLINE`].
+    pub loss_group_window: Duration,
     /// Open-file limit applied to supervised jobs.
     pub open_files: u64,
 }
@@ -1354,6 +1377,7 @@ pub struct ServiceConfig {
     subscriptions: SubscriptionSettings,
     memory_bounds: MemoryBounds,
     memory_watch: MemoryWatch,
+    loss_group_window: Duration,
     open_files: u64,
     unknown: UnknownKeys,
 }
@@ -1475,6 +1499,7 @@ impl ServiceConfig {
             subscriptions: spec.subscriptions,
             memory_bounds: spec.memory_bounds,
             memory_watch: spec.memory_watch,
+            loss_group_window: spec.loss_group_window,
             open_files: spec.open_files,
             unknown: UnknownKeys::default(),
         })
@@ -1731,6 +1756,7 @@ impl ServiceConfig {
             subscriptions: RawSubscriptions::from(self.subscriptions),
             memory_bounds: RawMemoryBounds::from(self.memory_bounds),
             memory_watch: RawMemoryWatch::from(self.memory_watch),
+            recovery: RawRecovery::from(self.loss_group_window),
             limits: RawLimits {
                 open_files: self.open_files,
             },
@@ -1773,6 +1799,7 @@ impl ServiceConfig {
             subscriptions: self.subscriptions,
             memory_bounds: self.memory_bounds,
             memory_watch: self.memory_watch,
+            loss_group_window: self.loss_group_window,
             open_files: self.open_files,
         }
     }
@@ -1987,6 +2014,12 @@ impl ServiceConfig {
         self.memory_watch
     }
 
+    /// Window within which runtime losses detected close together form one group.
+    #[must_use]
+    pub fn loss_group_window(&self) -> Duration {
+        self.loss_group_window
+    }
+
     /// Returns the open-file limit for supervised jobs.
     #[must_use]
     pub fn open_files(&self) -> u64 {
@@ -2068,6 +2101,8 @@ struct RawConfig {
     memory_bounds: RawMemoryBounds,
     #[serde(default, skip_serializing_if = "RawMemoryWatch::is_default")]
     memory_watch: RawMemoryWatch,
+    #[serde(default, skip_serializing_if = "RawRecovery::is_default")]
+    recovery: RawRecovery,
     limits: RawLimits,
 }
 
@@ -2515,6 +2550,58 @@ fn is_default_worker_journal_max_age_days(value: &u64) -> bool {
     *value == default_worker_journal_max_age_days()
 }
 
+/// The optional `[recovery]` table: its key is optional and omitted while it
+/// equals its default.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RawRecovery {
+    #[serde(
+        default = "default_loss_group_window_ms",
+        skip_serializing_if = "is_default_loss_group_window_ms"
+    )]
+    loss_group_window_ms: u64,
+}
+
+impl RawRecovery {
+    /// Whether the key equals its default, so the whole table is omitted.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A value of the key that is not its default, used only to derive the set
+    /// of known keys.
+    fn known_keys_sample() -> Self {
+        Self {
+            loss_group_window_ms: default_loss_group_window_ms() + 1,
+        }
+    }
+}
+
+impl Default for RawRecovery {
+    fn default() -> Self {
+        Self::from(DEFAULT_LOSS_GROUP_WINDOW)
+    }
+}
+
+impl From<Duration> for RawRecovery {
+    fn from(window: Duration) -> Self {
+        Self {
+            loss_group_window_ms: millis(window),
+        }
+    }
+}
+
+fn default_loss_group_window_ms() -> u64 {
+    millis(DEFAULT_LOSS_GROUP_WINDOW)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_loss_group_window_ms(value: &u64) -> bool {
+    *value == default_loss_group_window_ms()
+}
+
 /// The optional `[notifications]` table: each key is optional and omitted while
 /// it equals its default.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2918,6 +3005,7 @@ fn parse_upgrade_source_with(
                 subscriptions: RawSubscriptions::default(),
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
+                recovery: RawRecovery::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 7);
@@ -2949,6 +3037,7 @@ fn parse_upgrade_source_with(
                 subscriptions: RawSubscriptions::default(),
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
+                recovery: RawRecovery::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 2);
@@ -2980,6 +3069,7 @@ fn parse_upgrade_source_with(
                 subscriptions: RawSubscriptions::default(),
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
+                recovery: RawRecovery::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 4);
@@ -3007,6 +3097,7 @@ fn parse_upgrade_source_with(
                 subscriptions: RawSubscriptions::default(),
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
+                recovery: RawRecovery::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 5);
@@ -3034,6 +3125,7 @@ fn parse_upgrade_source_with(
                 subscriptions: RawSubscriptions::default(),
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
+                recovery: RawRecovery::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 6);
@@ -3065,6 +3157,7 @@ fn parse_upgrade_source_with(
                 subscriptions: RawSubscriptions::default(),
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
+                recovery: RawRecovery::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 3);
@@ -3153,6 +3246,7 @@ impl RawConfig {
             subscriptions: RawSubscriptions::known_keys_sample(),
             memory_bounds: RawMemoryBounds::known_keys_sample(),
             memory_watch: RawMemoryWatch::known_keys_sample(),
+            recovery: RawRecovery::known_keys_sample(),
             limits: RawLimits { open_files: 0 },
         }
     }
@@ -3405,6 +3499,10 @@ fn diagnostic_with_hint(path: &Path, text: &str, error: &toml::de::Error) -> Str
 }
 
 /// Converts the parsed current shape into validated typed values.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one field assignment per ConfigSpec field, kept in one literal"
+)]
 fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
     let search_path = SearchPath::new(
         raw.environment
@@ -3432,6 +3530,15 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
             value: journal_age_days,
             min: MIN_WORKER_JOURNAL_AGE_DAYS,
             max: MAX_WORKER_JOURNAL_AGE_DAYS,
+        });
+    }
+    let loss_group_window_ms = raw.recovery.loss_group_window_ms;
+    if !(MIN_LOSS_GROUP_WINDOW_MS..=millis(MAX_DEADLINE)).contains(&loss_group_window_ms) {
+        return Err(ConfigError::OutOfRange {
+            key: "recovery.loss_group_window_ms",
+            value: loss_group_window_ms,
+            min: MIN_LOSS_GROUP_WINDOW_MS,
+            max: millis(MAX_DEADLINE),
         });
     }
     ServiceConfig::new(ConfigSpec {
@@ -3503,6 +3610,7 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
         },
         memory_bounds: raw.memory_bounds.typed()?,
         memory_watch: raw.memory_watch.typed()?,
+        loss_group_window: Duration::from_millis(loss_group_window_ms),
         open_files: raw.limits.open_files,
     })
 }
@@ -3755,7 +3863,14 @@ fn validate_retention(spec: &ConfigSpec) -> Result<(), ConfigError> {
     validate_event_retention(spec.event_retention)?;
     validate_worker_journal_max_age(spec.worker_journal_max_age)?;
     validate_notification_settings(spec.notifications)?;
-    validate_subscription_settings(spec.subscriptions)
+    validate_subscription_settings(spec.subscriptions)?;
+    validate_loss_group_window(spec.loss_group_window)
+}
+
+/// Validates the `[recovery]` window: a whole number of milliseconds within
+/// `1 ms..=MAX_DEADLINE`.
+fn validate_loss_group_window(window: Duration) -> Result<(), ConfigError> {
+    validate_duration("recovery.loss_group_window_ms", window)
 }
 
 /// Validates each `[subscriptions]` bound and that the heartbeat range is not

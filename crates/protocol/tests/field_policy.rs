@@ -609,6 +609,8 @@ const ROWS: &[Row] = &[
     row!(SessionInputParams, Lenient, LENIENT_PARAMS),
     row!(SessionInputResult, Lenient, LENIENT_RESULT),
     row!(SessionListParams, Lenient, LENIENT_PARAMS),
+    row!(SessionLossGroupsParams, Strict, PARAMS_STRICT),
+    row!(SessionLossGroupsResult, Lenient, LENIENT_RESULT),
     row!(SessionNativeRecoveredEvent, Lenient, LENIENT_EVENT),
     row!(SessionNewParams, Lenient, LENIENT_PARAMS),
     row!(SessionNewResult, Lenient, LENIENT_RESULT),

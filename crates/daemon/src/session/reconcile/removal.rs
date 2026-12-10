@@ -1043,6 +1043,8 @@ impl SessionRegistry {
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         });
         self.insert_unavailable_record(record, RuntimeState::Terminal, "worker_journal_terminal")

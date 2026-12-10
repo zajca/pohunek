@@ -795,6 +795,8 @@ mod tests {
             loss_reason: (state == RuntimeState::Lost).then(|| "worker_unavailable".to_owned()),
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         }
     }

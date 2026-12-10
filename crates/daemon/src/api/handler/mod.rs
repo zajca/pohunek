@@ -584,6 +584,9 @@ async fn handle_negotiated(
         method::SESSION_REMOVE_TREE => {
             session::handle_session_remove_tree(request, &state.sessions).await
         }
+        method::SESSION_LOSS_GROUPS => {
+            session::handle_session_loss_groups(request, &state.sessions).await
+        }
         method::SESSION_ATTACH => session::handle_session_attach(request, &state.sessions).await,
         method::SESSION_DETACH => session::handle_session_detach(request, &state.sessions).await,
         method::SESSION_RESIZE => session::handle_session_resize(request, &state.sessions).await,

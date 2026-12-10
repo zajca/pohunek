@@ -1080,6 +1080,8 @@ impl SessionRegistry {
         let Some(store) = self.inner.store.clone() else {
             return Ok(());
         };
+        // Every loss this pass commits joins one group.
+        let _startup_pass = self.inner.loss_groups.begin_startup_pass();
         let (records, resume_bindings, rejected) = load_durable_state(Arc::clone(&store)).await?;
         warn_unimported_legacy_state(&store, &records, &resume_bindings);
         let mut resume_bindings = resume_bindings

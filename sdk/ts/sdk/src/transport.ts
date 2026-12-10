@@ -64,6 +64,9 @@ const SESSION_RESUME_STEPS = 1 + SWEEP_STEPS + 2 + 1;
 const SESSION_STOP_STEPS = 1 + SWEEP_STEPS + 1;
 /** Budget for `session.resume`. */
 export const SESSION_RESUME_REQUEST_BUDGET_MS = SESSION_RESUME_STEPS * LIFECYCLE_STEP_BOUND_MS;
+/** Budget for `session.loss_groups`; equals the Rust client's, which covers a
+ * preflight that checks every selected lost session in turn. */
+export const SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS = 5 * 60 * 1_000;
 /** Budget for `session.stop`. */
 export const SESSION_STOP_REQUEST_BUDGET_MS = SESSION_STOP_STEPS * LIFECYCLE_STEP_BOUND_MS;
 /** Longest one worktree hook layer runs; a shared fixture ties it to the

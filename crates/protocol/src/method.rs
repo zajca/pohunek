@@ -29,17 +29,17 @@ use crate::{
     SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
     SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
     SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams,
-    SessionInputResult, SessionListParams, SessionNewParams, SessionNewResult, SessionOutputParams,
-    SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams,
-    SessionReleaseAgentResult, SessionRemoveResult, SessionRemoveTreeParams,
-    SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams,
-    SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
-    SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
-    SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
-    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
-    SessionStopResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
-    SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams,
-    WorktreeRemoveResult,
+    SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult,
+    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
+    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
+    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
+    SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
+    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
+    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
+    SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams,
+    SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult,
+    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
+    SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -225,6 +225,15 @@ method_table!(
     SessionRemoveTreeResult,
     "SessionRemoveTreeParams",
     "SessionRemoveTreeResult";
+
+    /// List lost sessions by loss group, optionally with the recovery preflight.
+    SessionLossGroups,
+    SESSION_LOSS_GROUPS,
+    "session.loss_groups",
+    SessionLossGroupsParams,
+    SessionLossGroupsResult,
+    "SessionLossGroupsParams",
+    "SessionLossGroupsResult";
 
     /// Give a session a new parent, owner only.
     SessionAdopt,
