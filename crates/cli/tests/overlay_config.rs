@@ -262,6 +262,10 @@ fn the_environment_override_wins_over_the_file() {
 /// names the file, quotes no file value, and is reported before any provider
 /// call.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of unusable files, each a few lines"
+)]
 fn an_unusable_file_content_fails_before_any_provider_call() {
     let oversized = format!("# {}\n", "x".repeat(OVERSIZED_FILE_BYTES));
     let cases: Vec<Case> = vec![
@@ -274,25 +278,29 @@ fn an_unusable_file_content_fails_before_any_provider_call() {
         (
             "duplicate",
             b"providers = [\"netbird\", \"netbird\"]\n".to_vec(),
-            &["more than one overlay"],
+            &["more than once"],
             &[],
         ),
         (
             "empty list",
             b"providers = []\n".to_vec(),
-            &["exactly one overlay provider"],
+            &["at least one overlay provider"],
             &[],
-        ),
-        (
-            "two providers",
-            b"providers = [\"netbird\", \"tailscale\"]\n".to_vec(),
-            &["more than one overlay", "#1113"],
-            &["tailscale"],
         ),
         (
             "two entries, one of them not a string",
             b"providers = [\"netbird\", 1]\n".to_vec(),
-            &["more than one overlay", "#1113"],
+            &["unknown overlay id"],
+            &[],
+        ),
+        (
+            "netbird table without netbird in providers",
+            b"providers = [\"tailscale\"]\n\n[netbird]\nsubnet = \"100.64.0.0/10\"\n\n\
+              [netbird.static_peers.vps2]\naddress = \"100.64.0.21\"\n\
+              fqdn = \"vps2.remote-box.netbird.test\"\n\
+              host_id = \"host_CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n"
+                .to_vec(),
+            &["the netbird table requires netbird in providers"],
             &[],
         ),
         (
