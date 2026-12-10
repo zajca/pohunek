@@ -10,16 +10,18 @@ import type { SessionId } from "./SessionId";
  * back as a bare id, so a client that does not request the override keeps
  * speaking the shape every daemon of the protocol window understands.
  */
-export type SessionResumeParams = SessionId | {
-  /**
-   * The session to resume.
-   */
-  session_id: SessionId;
-  /**
-   * Relaunch under the session's current host profile although it
-   * changed since the session was launched, or never recorded a
-   * revision. Accepted from the local owner only; the resumed session
-   * freezes the current revision.
-   */
-  accept_profile_change: boolean;
-};
+export type SessionResumeParams =
+  | SessionId
+  | {
+      /**
+       * The session to resume.
+       */
+      session_id: SessionId;
+      /**
+       * Relaunch under the session's current host profile although it
+       * changed since the session was launched, or never recorded a
+       * revision. Accepted from the local owner only; the resumed session
+       * freezes the current revision.
+       */
+      accept_profile_change: boolean;
+    };

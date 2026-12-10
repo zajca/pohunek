@@ -29,6 +29,20 @@ The three packages ship as release tarballs (`pohunek-ts-protocol`,
 `pohunek-ts-sdk`, `pohunek-ts-testkit`); `sdk/ts/sdk/README.md` has the install
 and usage details.
 
+### Generated bindings
+
+`cargo xtask ts generate` exports the Rust wire types with `ts-rs` and writes
+the SDK scaffolding next to them, then formats the whole directory with
+Prettier through `sdk/ts/scripts/format-generated.ts`; `.prettierrc.json` and
+the `prettier` pin of the root `package.json` decide the committed layout. The
+Rust generator therefore emits no canonical formatting, and the generated files
+are never hand-edited. Generation needs the Bun workspace installed
+(`bun install` in the repository root, as for every other SDK command); the
+`ts-drift` CI job installs Bun and the locked dependencies before it runs
+`cargo xtask ts check`, which formats its scratch copy the same way, so a
+changed Prettier pin or configuration fails that gate instead of reaching the
+committed bindings unnoticed.
+
 ## WebSocket relay transport
 
 Browser code cannot dial daemon sockets or overlay TCP, so it imports `Client`

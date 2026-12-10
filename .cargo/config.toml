@@ -5,9 +5,10 @@ xtask = "run -p xtask --"
 #
 # None of them passes `--all-features`. Together with the dev-dependencies
 # below, that keeps every feature a local test needs, and it drops
-# `pohunek-protocol/ts`, whose export tests write the 315 TypeScript bindings
-# into the tree and format them through dprint's parser chain on every run; the
-# bindings belong to `cargo xtask ts generate`, and the every-feature build
+# `pohunek-protocol/ts`, whose export tests write unformatted copies of the 332
+# TypeScript bindings into the git-ignored `crates/protocol/bindings`; the
+# committed bindings belong to `cargo xtask ts generate`, which formats them
+# with Prettier through Bun, and the every-feature build
 # stays in CI (`build-tests` archives the workspace with `--all-features`, the
 # clippy gate lints it, and the `ts-drift` job runs `cargo xtask ts check`).
 # For a `-p <crate>` run the flag also enabled features that no dev-dependency

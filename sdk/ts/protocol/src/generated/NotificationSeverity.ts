@@ -3,9 +3,4 @@
 /**
  * User-facing urgency class for a notification.
  */
-export type NotificationSeverity =
-  | "info"
-  | "success"
-  | "warning"
-  | "error"
-  | "action_required";
+export type NotificationSeverity = "info" | "success" | "warning" | "error" | "action_required";

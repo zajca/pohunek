@@ -4,9 +4,4 @@
  * Durable lifecycle state for a known relay enrollment.
  */
 export type EnrollmentStatus =
-  | "disabled"
-  | "pending_local_commit"
-  | "active"
-  | "rotating"
-  | "quarantined"
-  | "locally_unenrolled";
+  "disabled" | "pending_local_commit" | "active" | "rotating" | "quarantined" | "locally_unenrolled";

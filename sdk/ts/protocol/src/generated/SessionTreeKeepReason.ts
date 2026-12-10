@@ -4,9 +4,4 @@
  * Why `session.remove_tree` kept one node of the tree.
  */
 export type SessionTreeKeepReason =
-  | "live"
-  | "not_removable"
-  | "external"
-  | "worktree_held"
-  | "descendant_kept"
-  | "descendant_added";
+  "live" | "not_removable" | "external" | "worktree_held" | "descendant_kept" | "descendant_added";

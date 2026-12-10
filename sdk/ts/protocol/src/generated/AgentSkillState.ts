@@ -3,11 +3,4 @@
 /**
  * Condition of the bundled agent skill in one agent home.
  */
-export type AgentSkillState =
-  | "absent"
-  | "current"
-  | "stale"
-  | "modified"
-  | "foreign"
-  | "unsafe"
-  | "unsupported";
+export type AgentSkillState = "absent" | "current" | "stale" | "modified" | "foreign" | "unsafe" | "unsupported";

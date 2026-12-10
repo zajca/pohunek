@@ -3,6 +3,4 @@
 /**
  * Why an [`AgentOptionChoice`] is unavailable.
  */
-export type AgentOptionUnavailable =
-  | "runtime_too_old"
-  | "runtime_version_unknown";
+export type AgentOptionUnavailable = "runtime_too_old" | "runtime_version_unknown";

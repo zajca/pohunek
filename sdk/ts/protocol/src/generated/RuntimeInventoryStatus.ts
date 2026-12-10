@@ -3,9 +3,4 @@
 /**
  * Discovery classification for one independently surviving worker.
  */
-export type RuntimeInventoryStatus =
-  | "managed"
-  | "orphaned"
-  | "conflict"
-  | "incompatible"
-  | "identity_mismatch";
+export type RuntimeInventoryStatus = "managed" | "orphaned" | "conflict" | "incompatible" | "identity_mismatch";

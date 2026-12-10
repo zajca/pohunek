@@ -3,9 +3,4 @@
 /**
  * Lifecycle of one provider-managed subagent.
  */
-export type SubagentLifecycle =
-  | "running"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "lost";
+export type SubagentLifecycle = "running" | "completed" | "failed" | "cancelled" | "lost";

@@ -9,19 +9,19 @@
  */
 export type HostClass =
   | {
-    "classification": "reachable_daemon";
-    /**
-     * The daemon version the peer reported. At most
-     * [`MAX_HOST_DAEMON_VERSION_BYTES`] bytes when present.
-     */
-    daemon_version: string;
-  }
+      "classification": "reachable_daemon";
+      /**
+       * The daemon version the peer reported. At most
+       * [`MAX_HOST_DAEMON_VERSION_BYTES`] bytes when present.
+       */
+      daemon_version: string;
+    }
   | {
-    "classification": "version_mismatch";
-    /**
-     * The protocol version the peer's daemon reported.
-     */
-    daemon_protocol_version: number;
-  }
+      "classification": "version_mismatch";
+      /**
+       * The protocol version the peer's daemon reported.
+       */
+      daemon_protocol_version: number;
+    }
   | { "classification": "unreachable" }
   | { "classification": "candidate" };

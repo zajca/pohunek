@@ -722,8 +722,9 @@ the measurement path behind
 
 The local aliases (`cargo t`, `cargo ti`, `cargo tw`) build no `--all-features`.
 For these runs the flag added `pohunek-protocol/ts`, whose export tests write
-the committed TypeScript bindings into the tree and format them through dprint's
-parser chain on every run; they belong to `cargo xtask ts generate`. For a
+unformatted copies of the TypeScript bindings into the git-ignored
+`crates/protocol/bindings`; the committed bindings belong to `cargo xtask ts
+generate`, which formats them with Prettier through Bun. For a
 narrowed `-p <crate>` run it also enabled features no dev-dependency of that
 crate turned on, so each crate whose own tests need one declares a self
 dev-dependency for it: `test-util` of the cli, the daemon and the session

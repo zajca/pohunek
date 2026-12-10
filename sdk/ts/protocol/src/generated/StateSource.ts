@@ -9,9 +9,4 @@
  * the wire contract; the detection engine that produces it lands in a later
  * milestone.
  */
-export type StateSource =
-  | "osc_title"
-  | "osc_progress"
-  | "screen"
-  | "process"
-  | "report";
+export type StateSource = "osc_title" | "osc_progress" | "screen" | "process" | "report";

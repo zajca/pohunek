@@ -12,56 +12,61 @@ import type { SessionRuntimeIdentity } from "./SessionRuntimeIdentity";
  * (`replay`, `output`, `snapshot`) require one, metadata-only kinds
  * (`runtime`, `gap`, `exit`) forbid one.
  */
-export type AttachStreamFrame =
-  & {
-    /**
-     * Base64-encoded payload bytes. Absent for metadata-only frames.
-     */
-    bytes?: string;
-  }
-  & ({
-    "kind": "runtime";
-    /**
-     * Worker instance and logical-session generation the stream emits.
-     */
-    runtime: SessionRuntimeIdentity;
-  } | {
-    "kind": "replay";
-    /**
-     * Offset of the first payload byte.
-     */
-    offset: OutputOffset;
-  } | {
-    "kind": "output";
-    /**
-     * Offset of the first payload byte.
-     */
-    offset: OutputOffset;
-  } | {
-    "kind": "snapshot";
-    /**
-     * Complete terminal state beside the fragment.
-     */
-    snapshot: AttachSnapshot;
-    /**
-     * Position of this frame's payload inside the complete repaint.
-     *
-     * Absent when the payload is the whole repaint (an older daemon);
-     * additive within the public window, so older clients ignore it.
-     */
-    fragment?: AttachRepaintFragment;
-  } | {
-    "kind": "gap";
-    /**
-     * First missing byte offset.
-     */
-    missing_start: OutputOffset;
-    /**
-     * Offset immediately after the missing range.
-     */
-    missing_end: OutputOffset;
-    /**
-     * Snapshot and live-output resume watermark.
-     */
-    watermark: OutputOffset;
-  } | { "kind": "exit" });
+export type AttachStreamFrame = {
+  /**
+   * Base64-encoded payload bytes. Absent for metadata-only frames.
+   */
+  bytes?: string;
+} & (
+  | {
+      "kind": "runtime";
+      /**
+       * Worker instance and logical-session generation the stream emits.
+       */
+      runtime: SessionRuntimeIdentity;
+    }
+  | {
+      "kind": "replay";
+      /**
+       * Offset of the first payload byte.
+       */
+      offset: OutputOffset;
+    }
+  | {
+      "kind": "output";
+      /**
+       * Offset of the first payload byte.
+       */
+      offset: OutputOffset;
+    }
+  | {
+      "kind": "snapshot";
+      /**
+       * Complete terminal state beside the fragment.
+       */
+      snapshot: AttachSnapshot;
+      /**
+       * Position of this frame's payload inside the complete repaint.
+       *
+       * Absent when the payload is the whole repaint (an older daemon);
+       * additive within the public window, so older clients ignore it.
+       */
+      fragment?: AttachRepaintFragment;
+    }
+  | {
+      "kind": "gap";
+      /**
+       * First missing byte offset.
+       */
+      missing_start: OutputOffset;
+      /**
+       * Offset immediately after the missing range.
+       */
+      missing_end: OutputOffset;
+      /**
+       * Snapshot and live-output resume watermark.
+       */
+      watermark: OutputOffset;
+    }
+  | { "kind": "exit" }
+);

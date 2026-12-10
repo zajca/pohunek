@@ -4,8 +4,4 @@
  * How the detector reached its current reading of the screen.
  */
 export type ExplainOutcome =
-  | "rule_matched"
-  | "rule_suppressed"
-  | "no_rule_matched"
-  | "no_manifest"
-  | "detection_disabled";
+  "rule_matched" | "rule_suppressed" | "no_rule_matched" | "no_manifest" | "detection_disabled";

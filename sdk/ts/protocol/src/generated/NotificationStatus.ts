@@ -3,9 +3,4 @@
 /**
  * Lifecycle status of a durable notification.
  */
-export type NotificationStatus =
-  | "unread"
-  | "read"
-  | "acknowledged"
-  | "archived"
-  | "deleted";
+export type NotificationStatus = "unread" | "read" | "acknowledged" | "archived" | "deleted";

@@ -3,10 +3,12 @@
 /**
  * The launch selector a recovery command passes to reach a config home.
  */
-export type IntegrationSelector = { "kind": "default" } | {
-  "kind": "profile";
-  /**
-   * Host profile name.
-   */
-  name: string;
-};
+export type IntegrationSelector =
+  | { "kind": "default" }
+  | {
+      "kind": "profile";
+      /**
+       * Host profile name.
+       */
+      name: string;
+    };

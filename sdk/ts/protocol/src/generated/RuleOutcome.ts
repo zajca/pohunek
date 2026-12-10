@@ -4,10 +4,4 @@
  * What one manifest rule did in the current evaluation.
  */
 export type RuleOutcome =
-  | "won"
-  | "outranked"
-  | "no_match"
-  | "region_absent"
-  | "composer_fact_unknown"
-  | "needs_held_record"
-  | "authority_open";
+  "won" | "outranked" | "no_match" | "region_absent" | "composer_fact_unknown" | "needs_held_record" | "authority_open";

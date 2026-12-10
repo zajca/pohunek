@@ -5,22 +5,25 @@ import type { PackageDigest } from "./PackageDigest";
 /**
  * How an archive is trusted when it is installed.
  */
-export type PackageTrust = {
-  "kind": "explicit_digest";
-  /**
-   * The digest the archive must have.
-   */
-  digest: PackageDigest;
-} | {
-  "kind": "catalog";
-  /**
-   * Absolute path of the catalog document on the daemon host.
-   */
-  catalog_path: string;
-} | {
-  "kind": "index";
-  /**
-   * Absolute path of the index document on the daemon host.
-   */
-  index_path: string;
-};
+export type PackageTrust =
+  | {
+      "kind": "explicit_digest";
+      /**
+       * The digest the archive must have.
+       */
+      digest: PackageDigest;
+    }
+  | {
+      "kind": "catalog";
+      /**
+       * Absolute path of the catalog document on the daemon host.
+       */
+      catalog_path: string;
+    }
+  | {
+      "kind": "index";
+      /**
+       * Absolute path of the index document on the daemon host.
+       */
+      index_path: string;
+    };
