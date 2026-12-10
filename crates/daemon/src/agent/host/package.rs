@@ -1006,14 +1006,15 @@ fn detection_manifest(
             reason: "could not be read from the verified package",
         },
     })?;
-    let invalid = || DefinitionError::Field {
+    let invalid = |detail: &str| DefinitionError::InvalidManifest {
         field: "detect_manifest",
-        reason: "is not a valid detection manifest",
+        detail: crate::detect::bounded_diagnostic(detail),
     };
-    let text = std::str::from_utf8(&bytes).map_err(|_error| invalid())?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_error| invalid("the file is not UTF-8 text"))?;
     Manifest::parse_str(text)
         .map(Arc::new)
-        .map_err(|_error| invalid())
+        .map_err(|error| invalid(&error.diagnostic(text)))
 }
 
 /// A selected, enabled package whose definition loaded.

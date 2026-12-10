@@ -645,10 +645,16 @@ fn embedded_manifest_checks() -> Vec<DoctorCheck> {
         .into_iter()
         .map(|(runtime, source)| {
             let (status, detail) = match crate::detect::Manifest::parse_str(source) {
-                Ok(_) => (DoctorStatus::Ok, "Embedded detection manifest is valid."),
-                Err(_) => (
+                Ok(_) => (
+                    DoctorStatus::Ok,
+                    "Embedded detection manifest is valid.".to_owned(),
+                ),
+                Err(error) => (
                     DoctorStatus::Fail,
-                    "Embedded detection manifest is invalid; repair the daemon build input.",
+                    format!(
+                        "Embedded detection manifest is invalid ({}); repair the daemon build input.",
+                        crate::detect::bounded_diagnostic(&error.to_string())
+                    ),
                 ),
             };
             DoctorCheck::new(format!("agent_manifest_embedded_{runtime}"), status, detail)
@@ -665,23 +671,29 @@ fn manifest_override_checks(profiles: &crate::agent::ProfileRegistry) -> Vec<Doc
                 let (status, detail) = match result {
                     Ok(true) => (
                         DoctorStatus::Ok,
-                        "Manifest override is valid and intentionally disables detection.",
+                        "Manifest override is valid and intentionally disables detection."
+                            .to_owned(),
                     ),
                     Ok(false) if referenced => (
                         DoctorStatus::Ok,
-                        "Manifest override is valid and takes precedence for its configured profile.",
+                        "Manifest override is valid and takes precedence for its configured profile."
+                            .to_owned(),
                     ),
                     Ok(false) => (
                         DoctorStatus::Ok,
-                        "Unreferenced manifest override is valid.",
+                        "Unreferenced manifest override is valid.".to_owned(),
                     ),
-                    Err(crate::agent::DoctorManifestError::Invalid) if referenced => (
+                    Err(crate::agent::DoctorManifestError::Invalid { detail }) if referenced => (
                         DoctorStatus::Fail,
-                        "A configured profile references a missing or invalid manifest override; repair the override.",
+                        format!(
+                            "A configured profile references a missing or invalid manifest override ({detail}); repair the override."
+                        ),
                     ),
-                    Err(crate::agent::DoctorManifestError::Invalid) => (
+                    Err(crate::agent::DoctorManifestError::Invalid { detail }) => (
                         DoctorStatus::Warn,
-                        "An unreferenced manifest override is invalid; repair or remove it.",
+                        format!(
+                            "An unreferenced manifest override is invalid ({detail}); repair or remove it."
+                        ),
                     ),
                 };
                 DoctorCheck::new(

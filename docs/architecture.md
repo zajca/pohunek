@@ -1592,6 +1592,13 @@ the screen rules stay the fallback.
   `session.detection` expose the fallback, when active, as `fallback` with
   `record_state`, `record_age_ms`, `rule_id` and `screen_state`; older SDKs
   ignore the unknown key.
+- **Explain.** `session.detection` also returns an optional `explain` section,
+  computed per request by evaluating the manifest over the context `tick`
+  reads, through the same rule loop the detector matches with, so the
+  explanation cannot drift from the decision. It reports the manifest identity,
+  the winner and flags, each rule's outcome, a suppressed winner (a
+  `skip_state_update` viewer, or a held record that decided instead of the
+  screen winner) and the pending candidate. It carries no terminal text.
 - **Probe answer.** Programs such as Claude Code and Pi enable their reports only
   after the terminal echoes the probe. The session worker answers it when the
   launch's manifest sets `answer_probe = true` (see Durable Session Workers).

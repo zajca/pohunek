@@ -27,6 +27,8 @@ mod codex_program_status_session;
 mod composer_absent;
 #[path = "control_connection_deadlock.rs"]
 mod control_connection_deadlock;
+#[path = "detection_explain_session.rs"]
+mod detection_explain_session;
 #[path = "ensure_runtimes.rs"]
 mod ensure_runtimes;
 #[path = "forced_close_stop.rs"]
@@ -53,6 +55,8 @@ mod instance_lock;
 mod malloc_arena_bound;
 #[path = "manager_path.rs"]
 mod manager_path;
+#[path = "manifest_diagnostics.rs"]
+mod manifest_diagnostics;
 #[path = "manifest_skip_state.rs"]
 mod manifest_skip_state;
 #[path = "notification_store_format3.rs"]

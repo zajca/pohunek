@@ -415,9 +415,11 @@ pub(crate) enum DoctorProfileError {
     RuntimeUnavailable,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum DoctorManifestError {
-    Invalid,
+    /// The override is missing or does not parse; `detail` is the bounded
+    /// diagnostic.
+    Invalid { detail: String },
 }
 
 /// The package pin a host profile carries, as [`ProfileRegistry::profile_pin`]
@@ -559,20 +561,18 @@ impl ProfileRegistry {
                 results.push((
                     "invalid-name".to_owned(),
                     false,
-                    Err(DoctorManifestError::Invalid),
+                    Err(DoctorManifestError::Invalid {
+                        detail: "the file name is not a valid manifest name".to_owned(),
+                    }),
                 ));
                 continue;
             };
             let is_referenced = referenced.remove(&name);
-            let result = resolve_manifest(&name, dir, Some(&name))
-                .map(|source| source.is_some_and(|source| source.disables_detection()))
-                .map_err(|_error| DoctorManifestError::Invalid);
+            let result = doctor_manifest(&name, dir, &name);
             results.push((name, is_referenced, result));
         }
         for name in referenced.difference(&present) {
-            let result = resolve_manifest(name, dir, Some(name))
-                .map(|source| source.is_some_and(|source| source.disables_detection()))
-                .map_err(|_error| DoctorManifestError::Invalid);
+            let result = doctor_manifest(name, dir, name);
             results.push((name.clone(), true, result));
         }
         results.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1976,6 +1976,42 @@ fn resolve_manifest(
     let Some(manifest_name) = manifest_name else {
         return Ok(None);
     };
+    let content = read_manifest_text(name, dir, manifest_name)?;
+    let manifest = Manifest::parse_str(&content)
+        .map_err(|err| invalid_profile(name, &format!("manifest '{manifest_name}': {err}")))?;
+    Ok(Some(ManifestSource {
+        manifest,
+        text: content,
+    }))
+}
+
+/// The doctor's reading of one override: whether it intentionally disables
+/// detection. It runs the reads and the parse of [`resolve_manifest`] and
+/// names a parse failure without quoting the file.
+fn doctor_manifest(
+    name: &str,
+    dir: &Path,
+    manifest_name: &str,
+) -> Result<bool, DoctorManifestError> {
+    let content = read_manifest_text(name, dir, manifest_name).map_err(|_error| {
+        DoctorManifestError::Invalid {
+            detail: "the file is missing, unsafe or unreadable".to_owned(),
+        }
+    })?;
+    Manifest::parse_str(&content)
+        .map(|manifest| manifest.disables_detection())
+        .map_err(|error| DoctorManifestError::Invalid {
+            detail: crate::detect::bounded_diagnostic(&error.diagnostic(&content)),
+        })
+}
+
+/// Reads `<dir>/manifests/<manifest_name>.toml` under the profile file's
+/// charset, containment and size guards.
+fn read_manifest_text(
+    name: &str,
+    dir: &Path,
+    manifest_name: &str,
+) -> Result<String, ProtocolError> {
     validate_name("manifest", manifest_name)?;
     let path = dir.join("manifests").join(format!("{manifest_name}.toml"));
     if !path.is_file() {
@@ -1996,24 +2032,13 @@ fn resolve_manifest(
         };
         invalid_profile(name, &format!("manifest '{manifest_name}': {reason}"))
     })?;
-    let manifest = Manifest::parse_str(&content)
-        .map_err(|err| invalid_profile(name, &format!("manifest '{manifest_name}': {err}")))?;
-    Ok(Some(ManifestSource {
-        manifest,
-        text: content,
-    }))
+    Ok(content)
 }
 
 /// A parsed override manifest with the file text it was parsed from.
 struct ManifestSource {
     manifest: Manifest,
     text: String,
-}
-
-impl ManifestSource {
-    fn disables_detection(&self) -> bool {
-        self.manifest.disables_detection()
-    }
 }
 
 /// `runtime/agent_profile_not_found`: a name resolved to neither a host profile nor

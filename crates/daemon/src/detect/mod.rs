@@ -16,6 +16,7 @@ use crate::procwatch::ProcessFact;
 mod arbitration;
 #[cfg(test)]
 mod cache_tests;
+mod explain;
 mod latch;
 mod machine;
 mod manifest;
@@ -34,8 +35,9 @@ use osc::evaluated_title;
 use process_activity::ProcessActivityScanner;
 use screen_context::{match_context_for, EvaluationCache, VisibleLines};
 
+pub use explain::MAX_EXPLAIN_RULE_ID_BYTES;
 pub use machine::{ActivityEvidence, ActivityTransition, DetectionConfig, StateMachine};
-pub(crate) use manifest::MAX_MANIFEST_SOURCE_BYTES;
+pub(crate) use manifest::{bounded_diagnostic, truncated, MAX_MANIFEST_SOURCE_BYTES};
 pub use manifest::{
     Manifest, ManifestError, ManifestMatch, ManifestRegion, MatchContext, MatcherKind,
     ProcessMatchers, ProgramStatusConfig,
@@ -338,7 +340,9 @@ impl DetectorConfig {
                 detection: DetectionConfig::default(),
                 input_readiness: readiness_of(host.definition_for_pin(base, pin))
                     .for_manifest(&manifest),
-                manifest: Some(Arc::new(manifest)),
+                manifest: Some(Arc::new(
+                    manifest.with_origin(protocol::ManifestOrigin::ProfileOverride),
+                )),
                 launch_name: None,
                 runtime_version: None,
                 gate_waived: false,
@@ -362,7 +366,9 @@ impl DetectorConfig {
         match (override_manifest, definition) {
             (Some(manifest), definition) => Self {
                 detection: DetectionConfig::default(),
-                manifest: Some(Arc::new(manifest)),
+                manifest: Some(Arc::new(
+                    manifest.with_origin(protocol::ManifestOrigin::ProfileOverride),
+                )),
                 input_readiness: definition
                     .map_or_else(InputReadiness::default, RuntimeDefinition::input_readiness),
                 launch_name: None,
@@ -403,7 +409,9 @@ impl DetectorConfig {
             Some(manifest) => Self {
                 detection: DetectionConfig::default(),
                 input_readiness: readiness_of(host.resolve_ref(base)).for_manifest(&manifest),
-                manifest: Some(Arc::new(manifest)),
+                manifest: Some(Arc::new(
+                    manifest.with_origin(protocol::ManifestOrigin::ProfileOverride),
+                )),
                 launch_name: None,
                 runtime_version: None,
                 gate_waived: false,
@@ -440,6 +448,7 @@ pub(crate) fn shared_generic_shell_manifest() -> &'static Arc<Manifest> {
         Arc::new(
             Manifest::parse_str(GENERIC_SHELL_MANIFEST)
                 .expect("generic shell manifest must parse")
+                .with_origin(protocol::ManifestOrigin::Builtin)
                 .without_working_latch(),
         )
     })

@@ -1,16 +1,18 @@
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 use std::sync::Arc;
 
 pub use crate::procwatch::ProcessMatchers;
 use package::version_probe::ProbeVersion;
-use protocol::AgentActivity;
+use protocol::{AgentActivity, ManifestOrigin, RuleFlags, RuleOutcome};
+use sha2::{Digest as _, Sha256};
 
 mod error;
 mod matcher;
 mod parser;
 
+pub(crate) use error::{bounded_diagnostic, truncated};
 pub use error::{ManifestError, MatcherKind};
 
 use matcher::MatchEvaluation;
@@ -41,6 +43,25 @@ pub struct Manifest {
     uses_composer_fact: bool,
     /// Whether any rule sets `skip_state_update`.
     uses_skip_state: bool,
+    /// Where the source came from, for diagnostics. A parse reports
+    /// [`ManifestOrigin::Package`]; the other loaders mark theirs.
+    origin: ManifestOrigin,
+}
+
+/// What one rule did in an explained evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuleEvaluation {
+    pub(crate) rule_id: String,
+    pub(crate) priority: i32,
+    pub(crate) region: ManifestRegion,
+    pub(crate) outcome: RuleOutcome,
+}
+
+/// The winner of an explained evaluation and every rule's outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExplainedMatch {
+    pub(crate) winner: Option<(ManifestMatch, RuleFlags)>,
+    pub(crate) rules: Vec<RuleEvaluation>,
 }
 
 /// A manifest compiles deterministically from its source, so two manifests
@@ -113,7 +134,38 @@ impl Manifest {
             latches_working: true,
             uses_composer_fact,
             uses_skip_state,
+            origin: ManifestOrigin::Package,
         })
+    }
+
+    /// Marks where the manifest was loaded from.
+    #[must_use]
+    pub(crate) fn with_origin(mut self, origin: ManifestOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// Where the manifest was loaded from.
+    #[must_use]
+    pub(crate) fn origin(&self) -> ManifestOrigin {
+        self.origin
+    }
+
+    /// `sha256:<64 hex digits>` of the manifest source.
+    #[must_use]
+    pub(crate) fn source_digest(&self) -> String {
+        let digest = Sha256::digest(self.source.as_bytes());
+        let mut text = String::from("sha256:");
+        for byte in digest {
+            write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        text
+    }
+
+    /// Number of rules the manifest declares.
+    #[must_use]
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
     }
 
     /// Marks the manifest as one whose working rules are too loose to latch
@@ -144,36 +196,73 @@ impl Manifest {
     }
 
     fn winning_rule(&self, context: &MatchContext) -> Option<&Rule> {
+        self.evaluate(context, None)
+    }
+
+    /// The winner of `context` with what every rule did, in manifest order.
+    ///
+    /// It runs the loop of [`Self::match_context`], so the explanation and the
+    /// matching cannot drift apart.
+    #[must_use]
+    pub(crate) fn explain_match(&self, context: &MatchContext) -> ExplainedMatch {
+        let mut rules = Vec::with_capacity(self.rules.len());
+        let winner = self.evaluate(context, Some(&mut rules));
+        ExplainedMatch {
+            winner: winner.map(|rule| (rule.to_match(), rule.flags())),
+            rules,
+        }
+    }
+
+    /// Picks the highest-priority matching rule; the first one wins a tie.
+    /// With a `trace`, one entry per rule is appended in manifest order.
+    fn evaluate(
+        &self,
+        context: &MatchContext,
+        mut trace: Option<&mut Vec<RuleEvaluation>>,
+    ) -> Option<&Rule> {
         let mut evaluation = MatchEvaluation::new(context);
-        let mut best_match = None;
+        let mut best_match: Option<&Rule> = None;
+        let mut best_entry: Option<usize> = None;
 
         for rule in &self.rules {
-            if rule.overrides_program_status && !context.program_status_held {
-                continue;
-            }
-            if rule.below_authority && context.authority_open {
-                continue;
-            }
-
-            if !evaluation.has_region_text(&rule.region) {
-                continue;
-            }
-            if self.uses_composer_fact
+            let skipped = if rule.overrides_program_status && !context.program_status_held {
+                Some(RuleOutcome::NeedsHeldRecord)
+            } else if rule.below_authority && context.authority_open {
+                Some(RuleOutcome::AuthorityOpen)
+            } else if !evaluation.has_region_text(&rule.region) {
+                Some(RuleOutcome::RegionAbsent)
+            } else if self.uses_composer_fact
                 && rule.gate.uses_composer_fact()
                 && context.prompt_box().is_none()
             {
-                continue;
-            }
-
-            if !rule.gate.matches(&rule.region, &mut evaluation) {
-                continue;
-            }
-
-            if best_match
-                .as_ref()
-                .is_none_or(|current: &&Rule| rule.priority > current.priority)
-            {
-                best_match = Some(rule);
+                Some(RuleOutcome::ComposerFactUnknown)
+            } else if !rule.gate.matches(&rule.region, &mut evaluation) {
+                Some(RuleOutcome::NoMatch)
+            } else {
+                None
+            };
+            let outcome = match skipped {
+                Some(outcome) => outcome,
+                None if best_match.is_none_or(|current| rule.priority > current.priority) => {
+                    best_match = Some(rule);
+                    RuleOutcome::Won
+                }
+                None => RuleOutcome::Outranked,
+            };
+            if let Some(entries) = trace.as_deref_mut() {
+                if outcome == RuleOutcome::Won {
+                    // The previous winner now ranks below this rule.
+                    if let Some(previous) = best_entry.and_then(|index| entries.get_mut(index)) {
+                        previous.outcome = RuleOutcome::Outranked;
+                    }
+                    best_entry = Some(entries.len());
+                }
+                entries.push(RuleEvaluation {
+                    rule_id: rule.id.clone(),
+                    priority: rule.priority,
+                    region: rule.region.clone(),
+                    outcome,
+                });
             }
         }
 

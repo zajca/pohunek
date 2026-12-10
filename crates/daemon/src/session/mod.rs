@@ -148,6 +148,7 @@ mod conflict_stop;
 use conflict_stop::CommittedStop;
 mod create_request;
 mod detector;
+use detector::DetectionSnapshot;
 mod diff;
 mod forward;
 mod hooks;
@@ -1707,13 +1708,6 @@ struct DetectorConfigUpdate {
 struct DetectionPreviewRequest {
     minimum_config_generation: u64,
     reply: oneshot::Sender<Result<DetectionSnapshot, protocol::ProtocolError>>,
-}
-
-/// What the detector task answers a `session.detection` request with.
-#[derive(Debug)]
-struct DetectionSnapshot {
-    previews: Vec<protocol::DetectionRegionPreview>,
-    status: crate::detect::DetectorStatus,
 }
 
 struct DetectorInputs {

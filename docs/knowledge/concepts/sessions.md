@@ -40,7 +40,9 @@ Automation can observe a managed terminal without attaching. Use
 `links` array lists the `http(s)` URLs in the text and the OSC 8 hyperlinks with
 their first cell; they are data only, nothing opens a URL),
 `pohunek session detection <target> --json` for the active detector's region
-previews and complete supported region-kind set,
+previews, complete supported region-kind set and an `explain` section that says
+why the detector holds its activity (the manifest, the winning rule, every
+rule's outcome, a suppressed winner and the pending candidate),
 `pohunek session read <target> --source recent --lines 100 --json` for the newest
 bounded current-screen text. Current workers safely report `source_used:
 "visible"` for recent, unwrapped, and detection requests because they do not

@@ -16,13 +16,13 @@ crates/cli/tests/hermes_package.rs 3958
 crates/cli/tests/pi_package.rs 3682
 crates/cli/tests/session_process_api.rs 3763
 crates/client/src/transport.rs 4395
-crates/daemon/src/detect/mod.rs 3651
+crates/daemon/src/detect/mod.rs 3660
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8607
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
-crates/daemon/src/session/mod.rs 11712
+crates/daemon/src/session/mod.rs 11706
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6245
 crates/daemon/src/session/reconcile.rs 3466
 crates/daemon/src/session/reconcile/tests.rs 19237
@@ -37,7 +37,7 @@ crates/daemon/tests/remote_tcp.rs 3627
 crates/daemon/tests/upgrade_preflight.rs 3999
 crates/platform/src/filesystem.rs 5810
 crates/protocol/src/session.rs 5307
-crates/protocol/tests/roundtrip.rs 7039
+crates/protocol/tests/roundtrip.rs 7033
 crates/service-config/src/lib.rs 4159
 crates/service-config/tests/service_config.rs 3634
 crates/session-worker/src/pty.rs 5341

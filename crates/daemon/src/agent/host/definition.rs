@@ -140,6 +140,15 @@ pub enum DefinitionError {
         /// Fixed description of the violated rule.
         reason: &'static str,
     },
+    /// The detection manifest a field names does not parse; `detail` is the
+    /// parse diagnostic, cut to a fixed length.
+    #[error("{field} is not a valid detection manifest: {detail}")]
+    InvalidManifest {
+        /// Field that names the manifest.
+        field: &'static str,
+        /// The bounded diagnostic of the parse failure.
+        detail: String,
+    },
     /// `detect_manifest` names a manifest the source cannot provide.
     #[error("detect_manifest does not name an available detection manifest")]
     UnknownManifest,

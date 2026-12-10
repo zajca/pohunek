@@ -114,6 +114,246 @@ impl SessionDetectionParams {
     }
 }
 
+/// Where the active detection manifest came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ManifestOrigin.ts"))]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum ManifestOrigin {
+    /// A runtime package.
+    Package,
+    /// An owner file that overrides the package manifest for one profile.
+    ProfileOverride,
+    /// A manifest compiled into the daemon.
+    Builtin,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(ManifestOrigin);
+
+/// How the detector reached its current reading of the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ExplainOutcome.ts"))]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum ExplainOutcome {
+    /// A rule won and its state is the screen reading.
+    RuleMatched,
+    /// A rule won but did not decide the state; `suppression` says why.
+    RuleSuppressed,
+    /// The manifest has rules and none matched; the byte fallback decides.
+    NoRuleMatched,
+    /// The session runs without a manifest.
+    NoManifest,
+    /// The manifest has no rules and no process matchers, so detection is off.
+    DetectionDisabled,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(ExplainOutcome);
+
+/// What one manifest rule did in the current evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "RuleOutcome.ts"))]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum RuleOutcome {
+    /// The rule matched and has the highest priority.
+    Won,
+    /// The rule matched but a rule that comes first or ranks higher won.
+    Outranked,
+    /// The rule's matchers did not match its region text.
+    NoMatch,
+    /// The rule's region has no text in the evaluated context.
+    RegionAbsent,
+    /// The rule reads the prompt-box fact and the screen does not provide it.
+    ComposerFactUnknown,
+    /// The rule overrides a program-status record and none is held.
+    NeedsHeldRecord,
+    /// The rule serves releases below the authority gate and the gate is open.
+    AuthorityOpen,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(RuleOutcome);
+
+/// Why a winning rule did not decide the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SuppressionReason.ts"))]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum SuppressionReason {
+    /// The winner is a viewer overlay (`skip_state_update`): the previous
+    /// state stays.
+    SkipStateUpdate,
+    /// A held program-status record decided instead of the screen winner.
+    ProgramStatusRecord,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(SuppressionReason);
+
+/// The detection manifest a session runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ManifestIdentity.ts"))]
+pub struct ManifestIdentity {
+    /// Where the manifest came from.
+    pub origin: ManifestOrigin,
+    /// `sha256:<64 hex digits>` of the manifest source.
+    pub digest: String,
+    /// Number of rules the manifest declares.
+    pub rule_count: u32,
+}
+
+/// The behaviour flags of a rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "RuleFlags.ts"))]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent manifest rule flags mirrored from the manifest keys"
+)]
+pub struct RuleFlags {
+    /// The rule names a dialog the user must answer.
+    #[serde(default)]
+    pub visible_blocker: bool,
+    /// The rule beats a non-blocked held program-status record.
+    #[serde(default)]
+    pub overrides_program_status: bool,
+    /// The rule serves releases below the authority gate only.
+    #[serde(default)]
+    pub below_authority: bool,
+    /// The rule marks a viewer overlay that keeps the previous state.
+    #[serde(default)]
+    pub skip_state_update: bool,
+}
+
+/// The winning rule of the current evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ExplainRule.ts"))]
+pub struct ExplainRule {
+    /// The rule id, cut at a character boundary when it is very long.
+    pub rule_id: String,
+    /// The rule priority.
+    pub priority: i32,
+    /// Canonical region syntax, such as `bottom_lines(11)`.
+    pub region: String,
+    /// The state the rule names.
+    pub state: AgentActivity,
+    /// The rule's flags.
+    #[serde(default)]
+    pub flags: RuleFlags,
+}
+
+/// One rule's outcome in the current evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ExplainRuleResult.ts"))]
+pub struct ExplainRuleResult {
+    /// The rule id, cut at a character boundary when it is very long.
+    pub rule_id: String,
+    /// The rule priority.
+    pub priority: i32,
+    /// Canonical region syntax.
+    pub region: String,
+    /// What the rule did.
+    pub outcome: RuleOutcome,
+}
+
+/// Why a winning rule did not decide the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ExplainSuppression.ts"))]
+pub struct ExplainSuppression {
+    /// What kept the winner from deciding.
+    pub reason: SuppressionReason,
+    /// The suppressed winner, when a rule won.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub rule_id: Option<String>,
+}
+
+/// A debounced candidate that has not published yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ExplainPending.ts"))]
+pub struct ExplainPending {
+    /// The activity the candidate would publish.
+    pub activity: AgentActivity,
+    /// The source of the candidate's evidence.
+    pub source: StateSource,
+    /// Confirmations counted so far.
+    pub confirmations: u32,
+    /// Confirmations that publish the candidate.
+    pub required_confirmations: u32,
+    /// Milliseconds since the candidate was first seen.
+    pub first_seen_age_ms: u64,
+    /// Milliseconds of startup grace left; zero once the grace has elapsed.
+    pub startup_grace_remaining_ms: u64,
+}
+
+/// Why the detector holds its current activity, returned by
+/// `session.detection`.
+///
+/// It carries rule ids, regions, numbers and enums only: terminal text stays
+/// in the previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "DetectionExplain.ts"))]
+pub struct DetectionExplain {
+    /// The activity the detector's state machine has published, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub activity: Option<AgentActivity>,
+    /// The manifest the session runs; absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub manifest: Option<ManifestIdentity>,
+    /// How the screen reading was reached.
+    pub outcome: ExplainOutcome,
+    /// The winning rule, for `rule_matched` and `rule_suppressed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub winner: Option<ExplainRule>,
+    /// Why the winner did not decide the state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub suppression: Option<ExplainSuppression>,
+    /// The candidate that has not published yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub pending: Option<ExplainPending>,
+    /// Every rule of the manifest in manifest order.
+    #[serde(default)]
+    pub rules: Vec<ExplainRuleResult>,
+}
+
 /// Active detector regions returned by `session.detection`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -132,6 +372,11 @@ pub struct SessionDetectionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub status: Option<DetectionStatus>,
+    /// Why the detector holds its current activity. Absent from a daemon that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub explain: Option<DetectionExplain>,
 }
 
 /// The evidence behind a session's activity, returned by `session.detection`.

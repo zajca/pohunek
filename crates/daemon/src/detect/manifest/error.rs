@@ -55,6 +55,85 @@ pub enum ManifestError {
     },
 }
 
+impl ManifestError {
+    /// A one-line description of the failure that quotes no manifest text.
+    ///
+    /// The variants' own `Display` quotes rule ids and patterns, and a TOML
+    /// error quotes the offending source line, which can carry an owner secret
+    /// such as an `[env]` entry. This names the kind of failure, its numbers
+    /// and, for a TOML error, the line and the parser's message. `source` is
+    /// the text that failed to parse.
+    #[must_use]
+    pub(crate) fn diagnostic(&self, source: &str) -> String {
+        match self {
+            Self::Toml(error) => match error.span() {
+                Some(span) => {
+                    let line = source
+                        .get(..span.start)
+                        .map_or(1, |head| head.matches('\n').count() + 1);
+                    format!("TOML error at line {line}: {}", error.message())
+                }
+                None => format!("TOML error: {}", error.message()),
+            },
+            Self::SourceTooLarge { .. }
+            | Self::TooManyRules { .. }
+            | Self::TooManyGates { .. }
+            | Self::TooManyMatchers { .. }
+            | Self::MaxDepthExceeded { .. }
+            | Self::InvalidProgramStatusStaleAfter { .. } => self.to_string(),
+            Self::InvalidState { .. } => "a rule has an invalid state".to_owned(),
+            Self::InvalidRegion { .. } => "a rule has an invalid region".to_owned(),
+            Self::MissingGate { .. } => "a rule has no gate matchers".to_owned(),
+            Self::InvalidRegex { .. } => "a rule has an invalid regex".to_owned(),
+            Self::MatcherTooLong { kind, len, max, .. } => {
+                format!("a rule has a {kind:?} matcher of {len} bytes, max {max}")
+            }
+            Self::EmptyMatcher { kind, .. } => format!("a rule has an empty {kind:?} matcher"),
+            Self::ComposerAbsentNotTrue { .. } => {
+                "a rule sets composer_absent to false; only true is accepted".to_owned()
+            }
+            Self::InvalidProgramStatusApp { .. } => {
+                "[program_status] app is not 1-32 characters of [A-Za-z0-9_.+-]".to_owned()
+            }
+            Self::InvalidProgramStatusAuthority { .. } => {
+                "[program_status] authority_from is not a MAJOR.MINOR.PATCH version".to_owned()
+            }
+            Self::BelowAuthorityWithoutGate { .. } => {
+                "a rule sets below_authority without [program_status] authority_from".to_owned()
+            }
+            Self::OverrideWithoutProgramStatus { .. } => {
+                "a rule sets overrides_program_status without a [program_status] table".to_owned()
+            }
+            Self::ConflictingRuleFlags { flag, other, .. } => format!(
+                "a rule sets {flag} together with {other}; a rule cannot both withhold and assert state"
+            ),
+        }
+    }
+}
+
+/// Longest manifest parse diagnostic a refusal or a doctor check carries, in
+/// bytes.
+///
+/// A manifest is host- or package-authored text and a TOML or regex error can
+/// echo a source line, so the diagnostic is cut to keep one refusal or one
+/// doctor line short.
+pub(crate) const MAX_MANIFEST_DIAGNOSTIC_BYTES: usize = 512;
+
+/// `text` cut to at most `max` bytes at a character boundary.
+pub(crate) fn truncated(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The diagnostic of a manifest parse failure, bounded for a refusal or a
+/// doctor check.
+pub(crate) fn bounded_diagnostic(text: &str) -> String {
+    truncated(text, MAX_MANIFEST_DIAGNOSTIC_BYTES).to_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatcherKind {
     Contains,

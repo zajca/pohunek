@@ -11,6 +11,29 @@ use super::{
     TurnActivity,
 };
 
+/// What the detector task answers a `session.detection` request with.
+#[derive(Debug)]
+pub(super) struct DetectionSnapshot {
+    previews: Vec<protocol::DetectionRegionPreview>,
+    status: crate::detect::DetectorStatus,
+    explain: Option<protocol::DetectionExplain>,
+}
+
+#[cfg(test)]
+impl DetectionSnapshot {
+    /// A snapshot of previews and status that carries no explanation.
+    pub(super) fn bare(
+        previews: Vec<protocol::DetectionRegionPreview>,
+        status: crate::detect::DetectorStatus,
+    ) -> Self {
+        Self {
+            previews,
+            status,
+            explain: None,
+        }
+    }
+}
+
 /// The sending half of a session's detector output.
 ///
 /// Each chunk is counted as pending input before the detector can see it, and
@@ -208,9 +231,11 @@ fn reply_to_preview(
         apply_detector_config(detector, tick, applied_generation, update);
     }
 
-    let _ = request.reply.send(Ok(super::DetectionSnapshot {
+    let now = crate::time::now();
+    let _ = request.reply.send(Ok(DetectionSnapshot {
         previews: detector.region_previews(),
-        status: detector.status(crate::time::now()),
+        status: detector.status(now),
+        explain: Some(detector.explain(now)),
     }));
 }
 
@@ -445,6 +470,7 @@ impl SessionRegistry {
                 .collect(),
             previews,
             status: Some(status),
+            explain: snapshot.explain,
         })
     }
 

@@ -81,8 +81,10 @@ pub use decimal::{
 };
 #[doc(inline)]
 pub use detection::{
-    AuthorityGate, AuthorityGateReason, DetectionRegionKind, DetectionRegionPreview,
-    DetectionStatus, ProgramStatusFallback, SessionDetectionParams, SessionDetectionResult,
+    AuthorityGate, AuthorityGateReason, DetectionExplain, DetectionRegionKind,
+    DetectionRegionPreview, DetectionStatus, ExplainOutcome, ExplainPending, ExplainRule,
+    ExplainRuleResult, ExplainSuppression, ManifestIdentity, ManifestOrigin, ProgramStatusFallback,
+    RuleFlags, RuleOutcome, SessionDetectionParams, SessionDetectionResult, SuppressionReason,
 };
 #[doc(inline)]
 pub use discovery::{

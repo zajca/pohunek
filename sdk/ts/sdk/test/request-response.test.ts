@@ -107,6 +107,29 @@ describe("Client request/response", () => {
     }
   });
 
+  test("sessionDetection sends session.detection for the target and returns the daemon result", async () => {
+    const detection = {
+      session_id: "s-target",
+      supported_regions: [],
+      previews: [],
+    } as const;
+    const daemon = await startUnixDaemon([
+      { kind: "reply", line: (requestLine) => okResponseLine(requestIdFromLine(requestLine), detection) },
+    ]);
+    try {
+      const client = await connectClient(daemon);
+
+      const result = await client.sessionDetection({ session_id: "s-target" });
+
+      expect(result).toEqual(detection);
+      const sent = parseRequestLine(await daemon.nextRequest());
+      expect(sent["method"]).toBe("session.detection");
+      expect(sent["params"]).toEqual({ session_id: "s-target" });
+    } finally {
+      await daemon.close();
+    }
+  });
+
   test("call accepts every canonical 32-byte Base64URL final character for host and approval-key identifiers", async () => {
     for (const finalCharacter of "AEIMQUYcgkosw048") {
       const status = {

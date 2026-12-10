@@ -196,14 +196,26 @@ fn session_wait_result_bases() -> Vec<Value> {
 }
 
 fn session_detection_result_bases() -> Vec<Value> {
-    vec![json!({
+    let base = json!({
         "session_id": "s-1", "supported_regions": ["osc_title"],
         "previews": [{"kind": "osc_title", "region": "osc_title", "text": "t"}],
-    })]
+    });
+    let mut explained = base.clone();
+    explained["explain"] = json!({
+        "outcome": "rule_matched",
+        "manifest": {"origin": "package", "digest": format!("sha256:{}", "0".repeat(64)), "rule_count": 1},
+        "winner": {"rule_id": "idle", "priority": 1, "region": "osc_title", "state": "idle"},
+        "rules": [{"rule_id": "idle", "priority": 1, "region": "osc_title", "outcome": "won"}],
+    });
+    vec![base, explained]
 }
 
 fn detection_region_preview_bases() -> Vec<Value> {
     vec![json!({"kind": "osc_title", "region": "osc_title", "text": "t"})]
+}
+
+fn explain_rule_result_bases() -> Vec<Value> {
+    vec![json!({"rule_id": "idle", "priority": 1, "region": "osc_title", "outcome": "won"})]
 }
 
 fn report_native_id_result_bases() -> Vec<Value> {
@@ -325,6 +337,13 @@ const ROWS: &[Row] = &[
         Relax,
         [],
         Probe::Documents(detection_region_preview_bases),
+        WIRE_ONLY
+    ),
+    row!(
+        ExplainRuleResult,
+        Relax,
+        [],
+        Probe::Documents(explain_rule_result_bases),
         WIRE_ONLY
     ),
     row!(

@@ -60,6 +60,16 @@ pub(super) struct Rule {
 }
 
 impl Rule {
+    /// The behaviour flags of this rule.
+    pub(super) fn flags(&self) -> protocol::RuleFlags {
+        protocol::RuleFlags {
+            visible_blocker: self.visible_blocker,
+            overrides_program_status: self.overrides_program_status,
+            below_authority: self.below_authority,
+            skip_state_update: self.skip_state_update,
+        }
+    }
+
     /// The public view of this rule as a match result.
     pub(super) fn to_match(&self) -> super::ManifestMatch {
         super::ManifestMatch {

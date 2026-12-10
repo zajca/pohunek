@@ -14719,7 +14719,7 @@ async fn detection_rpc_returns_a_bounded_typed_error_for_oversized_previews() {
         .status(std::time::Instant::now());
         request
             .reply
-            .send(Ok(super::DetectionSnapshot { previews, status }))
+            .send(Ok(super::DetectionSnapshot::bare(previews, status)))
             .expect("preview reply");
     });
     let request = Request::new(
