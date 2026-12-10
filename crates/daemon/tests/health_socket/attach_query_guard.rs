@@ -597,6 +597,15 @@ async fn a_clock_lapse_leaves_one_answerer_for_the_first_query() {
         "the single reply is the viewer's distinctive CPR, not the worker's: {dump:?}"
     );
 
+    // The promoted viewer recognises itself by its stream id and reads
+    // owner=true, without any resize probe.
+    let raw = inspect_attach_ownership_raw(&mut control, &created.id).await;
+    assert_eq!(
+        client_entry_by_stream_id(&raw, &viewer_result.stream_id)["owner"],
+        Value::Bool(true),
+        "the promoted viewer reads owner=true on its own entry: {raw}"
+    );
+
     stop_session(&mut control, &created.id).await;
     let _ = shutdown.send(());
     let _ = handle.await;
