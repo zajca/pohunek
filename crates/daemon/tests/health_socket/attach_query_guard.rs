@@ -23,6 +23,7 @@
 
 // Rust guideline compliant 2026-11-30
 
+use super::attach_stream_id::{client_entry_by_stream_id, inspect_attach_ownership_raw};
 use super::*;
 
 /// Reads one byte exactly, then prints it the way the scenarios read PTY

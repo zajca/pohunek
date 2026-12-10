@@ -12,11 +12,11 @@ use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::{
-    envelope::StateSource, ActivityRevision, BackgroundRevision, OutputOffset, PackageDigest,
-    ProcessStartIdentity, ProtocolError, ReportSequence, RuntimeGeneration, RuntimeRef,
-    SessionSecretEnv, SubagentRevision, TerminalWatermark, MAX_SESSION_ID_BYTES,
-    MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES, MAX_SESSION_SEARCH_HITS,
-    MAX_SESSION_SEARCH_HITS_PER_SESSION, MAX_SESSION_SEARCH_PATTERN_BYTES,
+    attach_ownership::SessionAttachOwnership, envelope::StateSource, ActivityRevision,
+    BackgroundRevision, OutputOffset, PackageDigest, ProcessStartIdentity, ProtocolError,
+    ReportSequence, RuntimeGeneration, RuntimeRef, SessionSecretEnv, SubagentRevision,
+    TerminalWatermark, MAX_SESSION_ID_BYTES, MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES,
+    MAX_SESSION_SEARCH_HITS, MAX_SESSION_SEARCH_HITS_PER_SESSION, MAX_SESSION_SEARCH_PATTERN_BYTES,
     MAX_SESSION_SEARCH_TARGETS, MAX_SESSION_SEARCH_TIMEOUT_MS, MAX_SESSION_WAIT_MS,
     MAX_WORKER_INSTANCE_ID_BYTES,
 };
@@ -3970,45 +3970,6 @@ pub struct SpawnedBy {
     /// instance on this host or another host, since a worker keeps its launch
     /// daemon id across daemon restarts.
     pub daemon_id: String,
-}
-
-/// Attach ownership view attached to a `session.inspect` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "SessionAttachOwnership.ts"))]
-pub struct SessionAttachOwnership {
-    /// Current owner, when the session has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub owner: Option<SessionAttachClient>,
-    /// Every client currently attached, owner included. Each entry carries its
-    /// attach `stream_id`, so a client finds its own entry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clients: Vec<SessionAttachClient>,
-}
-
-/// One client attached to a session, as reported by `session.inspect`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "SessionAttachClient.ts"))]
-pub struct SessionAttachClient {
-    /// Self-declared label from `session.attach`, when provided.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub client_label: Option<String>,
-    /// Wall-clock milliseconds since the Unix epoch when the client attached.
-    pub since_ms: u64,
-    /// Whether this client is the session's current owner.
-    pub owner: bool,
-    /// Whether the client's stream is still connected. The owner stays listed,
-    /// with `connected = false`, for the grace period after it disconnects.
-    pub connected: bool,
-    /// Attach stream id of this client: the `stream_id` its `session.attach`
-    /// returned. Set on `clients` entries only; the `owner` entry can name a
-    /// minted token that has not redeemed yet, and that id must not be exposed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub stream_id: Option<String>,
 }
 
 /// Summary returned by session lifecycle methods and published by events.

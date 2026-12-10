@@ -22,6 +22,7 @@
 
 mod agent_options;
 mod assistant;
+mod attach_ownership;
 mod attach_stream;
 mod capabilities;
 mod command;
@@ -57,6 +58,8 @@ pub use assistant::{
     AssistantMaterializeParams, AssistantMaterializeResult, ConceptDeprecation, ConceptIntent,
     ConceptMeta, ConceptType, ASSISTANT_CONTEXT_PACKAGE_ID,
 };
+#[doc(inline)]
+pub use attach_ownership::{SessionAttachClient, SessionAttachOwnership};
 #[doc(inline)]
 pub use attach_stream::{
     AttachFrameError, AttachRepaintFragment, AttachSnapshot, AttachStreamFrame,
@@ -199,16 +202,16 @@ pub use session::{
     DetectionRegionKind, DetectionRegionPreview, DetectionStatus, FetchRefRequest, FetchedRef,
     ObservationParamsError, OnDiverged, ProgramStatusFallback, RuntimeExit, RuntimeInventoryEntry,
     RuntimeInventoryEvent, RuntimeInventoryStatus, RuntimeState, ScreenLink, ScreenLinkSource,
-    ScreenModelId, SessionAdoptParams, SessionAdoptResult, SessionAttachClient,
-    SessionAttachOwnership, SessionAttachParams, SessionAttachResult, SessionBackground,
-    SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams, SessionDetachResult,
-    SessionDetectionParams, SessionDetectionResult, SessionDiffParams, SessionDiffResult,
-    SessionEvent, SessionId, SessionInfo, SessionInitialInput, SessionInitialInputDrop,
-    SessionInitialInputState, SessionInputParams, SessionInputResult, SessionInputWait,
-    SessionListFilter, SessionListParams, SessionNativeRecoveredEvent, SessionNewParams,
-    SessionNewResult, SessionOutputGap, SessionOutputParams, SessionOutputResult, SessionPlacement,
-    SessionPlacementProcess, SessionReadFormat, SessionReadParams, SessionReadResult,
-    SessionReadSource, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
+    ScreenModelId, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
+    SessionAttachResult, SessionBackground, SessionCapabilities, SessionCapabilityRefusals,
+    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
+    SessionDiffParams, SessionDiffResult, SessionEvent, SessionId, SessionInfo,
+    SessionInitialInput, SessionInitialInputDrop, SessionInitialInputState, SessionInputParams,
+    SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
+    SessionNativeRecoveredEvent, SessionNewParams, SessionNewResult, SessionOutputGap,
+    SessionOutputParams, SessionOutputResult, SessionPlacement, SessionPlacementProcess,
+    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
+    SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
     SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
     SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
     SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,

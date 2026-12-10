@@ -30,13 +30,13 @@ crates/daemon/src/session/tests.rs 34453
 crates/daemon/src/store/mod.rs 3959
 crates/daemon/src/worktree/tests.rs 3342
 crates/daemon/tests/ensure_runtimes.rs 7636
-crates/daemon/tests/health_socket.rs 11123
+crates/daemon/tests/health_socket.rs 11030
 crates/daemon/tests/package_methods.rs 6902
 crates/daemon/tests/program_status_session.rs 3436
 crates/daemon/tests/remote_tcp.rs 3627
 crates/daemon/tests/upgrade_preflight.rs 3999
 crates/platform/src/filesystem.rs 5810
-crates/protocol/src/session.rs 5575
+crates/protocol/src/session.rs 5543
 crates/protocol/tests/roundtrip.rs 7039
 crates/service-config/src/lib.rs 4159
 crates/service-config/tests/service_config.rs 3634
