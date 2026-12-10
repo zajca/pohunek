@@ -715,6 +715,23 @@ fn a_qualified_shared_address_is_refused() {
     assert!(recover(&output).contains("tailscale"), "{}", text(&output));
 }
 
+/// A bare name that only one overlay knows is refused as well when its address
+/// is also reported by the other overlay.
+#[test]
+fn a_bare_name_on_a_shared_address_is_refused() {
+    let fixture = shared_address_fixture();
+
+    let (output, dialed) = fixture.dial("a");
+
+    assert_eq!(
+        error_code(&output),
+        "overlay_host_ambiguous",
+        "{}",
+        text(&output)
+    );
+    assert!(dialed.is_empty(), "{dialed:?}");
+}
+
 /// `NetBird` peer `a` and Tailscale peer `b` both report [`SHARED_ADDRESS`].
 fn shared_address_fixture() -> Fixture {
     Fixture::with(

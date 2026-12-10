@@ -37,7 +37,7 @@ pub use overlay_config::{
 };
 pub use pohunek_platform::paths::{PathEnv, PathError, Platform, UnsafeEndpointReason};
 pub use protocol;
-pub use resolution_notes::take_resolution_notes;
+pub use resolution_notes::collect_resolution_notes;
 pub use ssh::{
     HostConfig, HostEntry, HostTransport, SshHost, SshStream, ADMITTED_OPTION_KEYS,
     HOST_CONFIG_FILE, SSH_PROGRAM,

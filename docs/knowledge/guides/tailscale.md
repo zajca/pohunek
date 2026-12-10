@@ -202,8 +202,8 @@ port = 18722
   from `100.64.0.0/10`. When a peer of one overlay lists an address that a peer
   or this machine of the other overlay lists, discovery shows the peer as an
   address-less candidate (`reason = address_ambiguous`) and
-  `<overlay>:<selector>` for it is refused with `overlay_host_ambiguous`; change
-  the address assignment on one overlay.
+  both the bare name and `<overlay>:<selector>` for it are refused with
+  `overlay_host_ambiguous`; change the address assignment on one overlay.
 - **`[netbird]` static peers** are accepted whenever `netbird` is in `providers`.
 
 ## Troubleshooting

@@ -8,28 +8,35 @@
 
 // Rust guideline compliant 2026-12-10
 
-use std::sync::{Mutex, PoisonError};
+use std::cell::RefCell;
+use std::future::Future;
 
 use overlay::{HostTarget, OverlayFailure, OverlayRegistry, RegistryError};
 
-/// Notes recorded by this process, in the order they were first recorded.
-static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+tokio::task_local! {
+    /// Notes of the innermost [`collect_resolution_notes`] scope of this task.
+    static NOTES: RefCell<Vec<String>>;
+}
 
-/// Records one note per failed overlay for `host`. A note already recorded is
-/// not recorded again, because one command resolves a name more than once.
+/// Records one note per failed overlay for `host` in the enclosing collection
+/// scope. A note already recorded is not recorded again, because one command
+/// resolves a name more than once. Outside a scope nothing is recorded.
 pub(crate) fn record(host: &str, failures: &[OverlayFailure]) {
-    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
-    for failure in failures {
-        let message = crate::error::overlay_error_to_protocol(&failure.error).msg;
-        let note = format!(
-            "overlay {} is unavailable ({message}); host '{host}' was resolved on the other \
-             configured overlays only",
-            failure.overlay
-        );
-        if !notes.contains(&note) {
-            notes.push(note);
+    // Without a scope nobody asked for notes, so the access error is dropped.
+    let _outside_scope = NOTES.try_with(|notes| {
+        let mut notes = notes.borrow_mut();
+        for failure in failures {
+            let message = crate::error::overlay_error_to_protocol(&failure.error).msg;
+            let note = format!(
+                "overlay {} is unavailable ({message}); host '{host}' was resolved on the \
+                 other configured overlays only",
+                failure.overlay
+            );
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
         }
-    }
+    });
 }
 
 /// [`OverlayRegistry::resolve_host`] that records the failed overlays it
@@ -54,12 +61,18 @@ pub(crate) async fn resolve_target(
     Ok(target)
 }
 
-/// Takes the notes recorded so far, leaving none behind.
+/// Runs `future` and returns its output with the notes left by every host it
+/// resolved on this task, in the order they were first recorded.
 ///
 /// A host resolved through [`crate::connect_raw`] and the other connection
-/// functions can leave a note; a caller that prints diagnostics calls this
-/// once its command is done.
-#[must_use]
-pub fn take_resolution_notes() -> Vec<String> {
-    std::mem::take(&mut *NOTES.lock().unwrap_or_else(PoisonError::into_inner))
+/// functions can leave a note. Work spawned onto another task is not
+/// collected, and a process that never opens a scope keeps no notes.
+pub async fn collect_resolution_notes<F: Future>(future: F) -> (F::Output, Vec<String>) {
+    NOTES
+        .scope(RefCell::new(Vec::new()), async {
+            let output = future.await;
+            let notes = NOTES.with(|notes| std::mem::take(&mut *notes.borrow_mut()));
+            (output, notes)
+        })
+        .await
 }

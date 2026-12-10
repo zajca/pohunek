@@ -963,7 +963,12 @@ impl OverlayRegistry {
             });
         }
         match routes.len() {
-            1 => Ok((routes.remove(0), failures)),
+            1 => {
+                let route = routes.remove(0);
+                self.refuse_shared_address(host, &route.overlay, route.addr.ip())
+                    .await?;
+                Ok((route, failures))
+            }
             count if count > 1 => Err(RegistryError::AmbiguousHost {
                 host: host.to_owned(),
                 candidates: routes.iter().map(route_candidate).collect(),
@@ -1171,7 +1176,12 @@ impl OverlayRegistry {
             return Ok((HostTarget::Local, failures));
         }
         match routes.len() {
-            1 => Ok((HostTarget::Remote(routes.remove(0)), failures)),
+            1 => {
+                let route = routes.remove(0);
+                self.refuse_shared_address(host, &route.overlay, route.addr.ip())
+                    .await?;
+                Ok((HostTarget::Remote(route), failures))
+            }
             count if count > 1 => Err(RegistryError::AmbiguousHost {
                 host: host.to_owned(),
                 candidates: routes.iter().map(route_candidate).collect(),

@@ -319,6 +319,14 @@ async fn qualified_host_is_refused_when_another_overlay_reports_its_address() {
         registry.resolve_target("first:build").await,
         Err(RegistryError::AddressShared { .. })
     ));
+    assert!(matches!(
+        registry.resolve_host("build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+    assert!(matches!(
+        registry.resolve_target("build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
 
     let mut alone = MemoryTransport::new("first", listener);
     alone.add_member(shared);

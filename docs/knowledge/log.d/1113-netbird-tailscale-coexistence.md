@@ -18,7 +18,7 @@
   STATUS and VERSION and keep the rows of one machine on two overlays adjacent,
   unmerged. A failed overlay is named on stderr and a listing that left an
   overlay out is never cached as complete. `pohunek-client` adds
-  `discover_hosts_report` and `take_resolution_notes`.
+  `discover_hosts_report` and `collect_resolution_notes`.
 - An address that both overlays report is withheld from discovery
   (`reason = address_ambiguous`) and refused for `<overlay>:<selector>` with
   `overlay_host_ambiguous`.

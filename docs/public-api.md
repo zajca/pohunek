@@ -6003,9 +6003,11 @@ Public exports:
   A caller must not store a report with failures as a complete snapshot: the
   CLI cache and the daemon cache skip it, so a recovered overlay's peers show up
   on the next call.
-- `take_resolution_notes()`: drains the notes the connection functions
-  recorded when an unqualified host name resolved on the healthy overlays while
-  another configured overlay failed. The library never prints them.
+- `collect_resolution_notes(future)`: runs `future` and returns its output with
+  the notes the connection functions recorded on the same task when an
+  unqualified host name resolved on the healthy overlays while another
+  configured overlay failed. Outside such a scope nothing is recorded, and the
+  library never prints the notes.
 - Raw and attach helpers: `connect_raw*` and `attach_raw*`.
 
 Host configuration: `hosts.toml` in the same owner-private config directory
