@@ -92,7 +92,13 @@ async fn run_async(cli: Cli, args: Vec<std::ffi::OsString>, json: bool) -> ExitC
         return error::render_clap_error(&err, error::args_request_json(&args));
     }
     // Box the large dispatch future so this entrypoint future stays small.
-    render_outcome(Box::pin(run(cli)).await, json)
+    let code = render_outcome(Box::pin(run(cli)).await, json);
+    // A host name that resolved while another overlay failed names that overlay,
+    // after the command's own output.
+    for note in pohunek_client::take_resolution_notes() {
+        eprintln!("note: {note}");
+    }
+    code
 }
 
 /// Runs a command that never awaits. These commands ignore `--host`, so they

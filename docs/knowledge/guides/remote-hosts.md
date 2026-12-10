@@ -16,8 +16,9 @@ team client; it does not alter the owner path described here.
 
 ## Overlay configuration
 
-A host works over exactly one overlay provider. Without configuration that is
-NetBird on TCP port 18722. The optional owner-private file
+A host works over one overlay provider, or over NetBird and Tailscale together
+(see [Run NetBird and Tailscale together](tailscale.md#run-netbird-and-tailscale-together)).
+Without configuration that is NetBird on TCP port 18722. The optional owner-private file
 `~/.config/pohunek/overlays.toml` (`$XDG_CONFIG_HOME/pohunek/overlays.toml`)
 sets the provider and the port for the CLI, the daemon and Rust clients alike:
 
@@ -55,8 +56,11 @@ connecting_stale_secs = 10      # optional; how long a Connecting peer stays dia
   sets one of them (`deny_unknown_fields`) and its daemon will not start, so a
   rollback must drop them from the file first.
 
-- `providers` lists exactly one id, `netbird` or `tailscale`. Several
-  entries are refused until one host can run several overlays (#1113).
+- `providers` lists one or both ids, `netbird` and `tailscale`, each at most
+  once; the list order is the registry order. An empty list, an unknown id and
+  a repeated id are refused with `overlay_configuration_invalid`. With both ids
+  on Linux, `pohunek doctor` warns about the Tailscale firewall rule
+  ([guide](tailscale.md#run-netbird-and-tailscale-together)).
 - `port` is optional and must be in `1..=65535`; it is the port the daemon
   listens on and the CLI dials, on every host that reads the file.
 - `status_timeout_secs` is optional, in `1..=120`, default 10: the longest the
@@ -274,7 +278,12 @@ discovery on a model's behalf. Its policy allows only explicitly listed hosts;
 a wildcard requires explicit install-time confirmation. See
 [Hermes operator](hermes-operator.md#access-policy-and-targets).
 
-Unqualified names that resolve in more than one overlay fail closed. Clients
+Unqualified names that resolve in more than one overlay fail closed
+(`overlay_host_ambiguous`); the `recover` hint offers `<overlay>:<name>` for
+each overlay that matched exactly one peer, followed by the `peer~` and `fqdn~`
+selectors. `pohunek host list` shows OVERLAY and FQDN columns and keeps the rows
+of one machine on two overlays next to each other, unmerged (stable host
+identity is #81). Clients
 keep the overlay-qualified stable peer identity and discovered port for display,
 caching, reconnects, and external attach. Each new connection re-resolves that
 identity through current provider state; only control and raw attach opened by

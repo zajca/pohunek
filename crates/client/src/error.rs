@@ -729,7 +729,7 @@ impl ClientError {
     }
 }
 
-fn overlay_error_to_protocol(error: &overlay::OverlayError) -> ProtocolError {
+pub(crate) fn overlay_error_to_protocol(error: &overlay::OverlayError) -> ProtocolError {
     let overlay = error.overlay().as_str();
     match error {
         overlay::OverlayError::CliMissing { refused, .. } => ProtocolError::new(
@@ -829,11 +829,27 @@ fn registry_error_to_protocol(error: &overlay::RegistryError) -> ProtocolError {
             format!("overlay '{overlay}' is not configured"),
             Some("run `pohunek host list` to see configured overlay selectors".to_owned()),
         ),
-        overlay::RegistryError::AmbiguousHost { candidates, .. } => ProtocolError::new(
+        overlay::RegistryError::AddressShared { overlays, .. } => ProtocolError::new(
             ErrorClass::Discovery,
             "overlay_host_ambiguous",
             error.to_string(),
-            Some(ambiguity_hint(candidates)),
+            Some(format!(
+                "change the address assignment on one of the overlays ({}) so that no two overlays \
+                 report the same address, then retry",
+                overlays
+                    .iter()
+                    .map(overlay::OverlayId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        ),
+        overlay::RegistryError::AmbiguousHost {
+            host, candidates, ..
+        } => ProtocolError::new(
+            ErrorClass::Discovery,
+            "overlay_host_ambiguous",
+            error.to_string(),
+            Some(ambiguity_hint(host, candidates)),
         ),
         overlay::RegistryError::HostUnavailable { failures, .. } if failures.len() == 1 => {
             overlay_error_to_protocol(&failures[0].error)
@@ -867,7 +883,12 @@ fn exact_version_range(version: ProtocolVersion) -> ProtocolVersionRange {
 
 /// Recovery text for an ambiguous host: the provider-qualified selectors that
 /// each name one candidate.
-fn ambiguity_hint(candidates: &[overlay::HostCandidate]) -> String {
+///
+/// When `host` is an unqualified name that two overlays each resolve, the
+/// readable `<overlay>:<host>` form comes first for every overlay that matched
+/// exactly one peer: `<overlay>:<host>` reaches the provider's own resolution,
+/// which returns that single peer.
+fn ambiguity_hint(host: &str, candidates: &[overlay::HostCandidate]) -> String {
     // A selector that could also match another candidate would not pick one
     // host: an FQDN selector is offered only when no other candidate of the same
     // overlay carries that name, because `<overlay>:fqdn~...` matches within its
@@ -888,14 +909,49 @@ fn ambiguity_hint(candidates: &[overlay::HostCandidate]) -> String {
             selectors.extend(candidate.qualified_selector());
         }
     }
-    if selectors.is_empty() {
+    let names = overlay_name_selectors(host, candidates);
+    selectors.retain(|selector| !names.contains(selector));
+    if selectors.is_empty() && names.is_empty() {
         "select the provider-qualified selector shown by `pohunek host list`".to_owned()
     } else {
         format!(
             "select one host with a provider-qualified selector: {}",
-            selectors.into_iter().collect::<Vec<_>>().join(", ")
+            names
+                .into_iter()
+                .chain(selectors)
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
+}
+
+/// `<overlay>:<host>` for each overlay, in candidate order, that matched `host`
+/// with exactly one non-local candidate while the ambiguity spans several
+/// overlays. A qualified `host` (it holds a `:` and is not an IP literal) gets
+/// none, so no `a:b:c` selector is offered.
+fn overlay_name_selectors(host: &str, candidates: &[overlay::HostCandidate]) -> Vec<String> {
+    let unqualified = !host.contains(':') || host.parse::<IpAddr>().is_ok();
+    let mut overlays: Vec<&overlay::OverlayId> = Vec::new();
+    for candidate in candidates {
+        if !overlays.contains(&&candidate.overlay) {
+            overlays.push(&candidate.overlay);
+        }
+    }
+    if !unqualified || overlays.len() < 2 {
+        return Vec::new();
+    }
+    overlays
+        .into_iter()
+        .filter_map(|overlay| {
+            let mut matched = candidates
+                .iter()
+                .filter(|candidate| &candidate.overlay == overlay);
+            match (matched.next(), matched.next()) {
+                (Some(only), None) if !only.identity.local => Some(format!("{overlay}:{host}")),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// The overlay and socket address a failed connection dialled, for messages.
@@ -935,7 +991,7 @@ mod tests {
             candidate(CandidateIdentity::peer(None, Some("twin.test"))),
             candidate(CandidateIdentity::peer(Some("key-3"), Some("twin.test"))),
         ];
-        let hint = ambiguity_hint(&twins);
+        let hint = ambiguity_hint("twin.test", &twins);
         assert!(hint.contains("netbird:peer~"), "{hint}");
         assert!(!hint.contains("netbird:fqdn~"), "{hint}");
 
@@ -947,9 +1003,9 @@ mod tests {
             candidate(CandidateIdentity::peer(None, Some("box.test"))),
             candidate(CandidateIdentity::peer(None, Some("BOX.test"))),
         ];
-        assert!(!ambiguity_hint(&cased).contains("fqdn~"));
+        assert!(!ambiguity_hint("box.test", &cased).contains("fqdn~"));
         assert_eq!(
-            ambiguity_hint(&indistinguishable),
+            ambiguity_hint("twin.test", &indistinguishable),
             "select the provider-qualified selector shown by `pohunek host list`"
         );
     }

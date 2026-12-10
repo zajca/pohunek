@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pohunek_client::{
-    discover_hosts_with_options, resolve_host_peer_in, DiscoveryOptions, OverlayRegistry,
+    discover_hosts_report, resolve_host_peer_in, DiscoveryOptions, OverlayRegistry,
     DISCOVERY_CACHE_TTL,
 };
 use protocol::{HostRecord, HostResolution, ProtocolVersionRange, SUPPORTED_PROTOCOL_VERSIONS};
@@ -83,15 +83,19 @@ impl DiscoveryCache {
             }
         }
         let options = DiscoveryOptions::new().with_protocol_range(range);
-        let records = discover_hosts_with_options(&self.registry, options).await?;
-        guard.insert(
-            range,
-            CacheEntry {
-                fetched: Instant::now(),
-                records: records.clone(),
-            },
-        );
-        Ok(records)
+        let report = discover_hosts_report(&self.registry, options).await?;
+        // A discovery that left an overlay out is not a complete snapshot: caching it
+        // would hide the overlay's peers for the whole TTL after it recovers.
+        if report.failures.is_empty() {
+            guard.insert(
+                range,
+                CacheEntry {
+                    fetched: Instant::now(),
+                    records: report.records.clone(),
+                },
+            );
+        }
+        Ok(report.records)
     }
 
     /// Resolve `route` against the configured overlays.

@@ -34,13 +34,28 @@ use crate::paths::Paths;
 /// configuration is invalid, or the persistent cache cannot be safely used.
 pub(crate) async fn run_discover(refresh: bool, json: bool) -> Result<(), CliError> {
     let cache_dir = Paths::cache_dir_only()?;
-    let records = fetch_records(&cache_dir, refresh).await?;
+    let report = crate::commands::discovery_cache::report(&cache_dir, refresh).await?;
+    // Stdout carries the listing only (`--json` stays a bare array); an overlay
+    // that was left out is named on stderr.
+    for failure in &report.failures {
+        eprintln!("{}", failure_note(failure));
+    }
+    let records = report.records;
     if json {
         print!("{}", crate::commands::render_json(&records)?);
     } else {
         print!("{}", render_records_human(&records));
     }
     Ok(())
+}
+
+/// The stderr line that names an overlay a discovery left out.
+fn failure_note(failure: &pohunek_client::DiscoveryFailure) -> String {
+    format!(
+        "note: overlay {} is unavailable ({}); its peers are not listed; run `pohunek doctor`",
+        sanitize(&failure.overlay),
+        sanitize(&failure.message)
+    )
 }
 
 /// Run `host list`: the same discovery core as `discover`, emphasizing the
@@ -165,11 +180,21 @@ const LOCAL_STATUS: &str = "local";
 
 /// Render the enumerated hosts as an aligned table.
 ///
-/// This machine's own record comes first, named by its own overlay name and
+/// This machine's own records come first, named by their own overlay name and
 /// routed as `local`: that name selects the local daemon in `--host` on this
-/// machine and over the overlay from every peer. Its status carries the result
-/// of the probe of its own overlay address.
+/// machine and over the overlay from every peer. Their status carries the result
+/// of the probe of their own overlay address. The peers follow, sorted by name
+/// (ASCII case-insensitive) and then in discovery order, so one machine that is
+/// on two overlays shows as adjacent rows that differ in OVERLAY, FQDN and
+/// ROUTE; the rows are never merged.
 fn render_records_human(records: &[HostRecord]) -> String {
+    let mut ordered = records.iter().collect::<Vec<_>>();
+    ordered.sort_by_cached_key(|record| {
+        (
+            !record.local,
+            (!record.local).then(|| display_name(record).to_ascii_lowercase()),
+        )
+    });
     let route_of = |record: &HostRecord| {
         if record.local {
             return crate::target::LOCAL_HOST.to_owned();
@@ -182,8 +207,8 @@ fn render_records_human(records: &[HostRecord]) -> String {
         .and_then(|host_id| pohunek_client::remote_host_with_port(&host_id, record.port).ok())
         .unwrap_or_else(|| "-".to_owned())
     };
-    let rows = records
-        .iter()
+    let rows = ordered
+        .into_iter()
         .map(|record| {
             let (status, mut version) = class_columns(&record.class);
             if let Some(reason) = &record.reason {
@@ -207,45 +232,57 @@ fn render_records_human(records: &[HostRecord]) -> String {
                 (false, _) => status.to_owned(),
             };
             [
-                record
-                    .name
-                    .clone()
-                    .or_else(|| record.address.clone())
-                    .unwrap_or_else(|| "-".to_owned()),
+                display_name(record).to_owned(),
+                record.overlay.clone(),
+                record.fqdn.clone().unwrap_or_else(|| "-".to_owned()),
                 route_of(record),
                 status,
                 version,
             ]
         })
         .collect::<Vec<_>>();
-    let route_header = "ROUTE";
-
-    let name_width = rows
-        .iter()
-        .map(|row| row[0].len())
-        .max()
-        .unwrap_or(0)
-        .max("NAME".len());
-    let route_width = rows
-        .iter()
-        .map(|row| row[1].len())
-        .max()
-        .unwrap_or(0)
-        .max(route_header.len());
+    let headers = ["NAME", "OVERLAY", "FQDN", "ROUTE"];
+    let widths: [usize; 4] = std::array::from_fn(|column| {
+        rows.iter()
+            .map(|row| row[column].len())
+            .chain([headers[column].len()])
+            .max()
+            .unwrap_or(0)
+    });
 
     let mut output = String::new();
     let _ = writeln!(
         output,
-        "{:<name_width$}  {:<route_width$}  STATUS         VERSION",
-        "NAME", route_header,
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  STATUS         VERSION",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
     );
-    for [name, route, status, version] in rows {
+    for [name, overlay, fqdn, route, status, version] in rows {
         let _ = writeln!(
             output,
-            "{name:<name_width$}  {route:<route_width$}  {status:<13}  {version}",
+            "{name:<w0$}  {overlay:<w1$}  {fqdn:<w2$}  {route:<w3$}  {status:<13}  {version}",
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
         );
     }
     output
+}
+
+/// The NAME cell of a record: its name, else its address, else `-`.
+fn display_name(record: &HostRecord) -> &str {
+    record
+        .name
+        .as_deref()
+        .or(record.address.as_deref())
+        .unwrap_or("-")
 }
 
 /// The status label + version cell for a classification.

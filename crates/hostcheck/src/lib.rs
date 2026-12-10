@@ -180,6 +180,7 @@ pub fn linux_checks_on(
         dir_writable("log_dir_writable", inputs.log_dir, "log directory"),
     ]);
     checks.extend(overlay_checks::cli_checks(inputs.overlays));
+    checks.extend(overlay_checks::coexistence_checks(inputs.overlays));
     checks.push(DoctorCheck::new(
         "schema_version",
         DoctorStatus::Warn,

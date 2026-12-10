@@ -9,14 +9,15 @@ mod local_socket;
 mod notifications;
 mod overlay_config;
 mod paging;
+mod resolution_notes;
 mod ssh;
 mod transport;
 
 #[doc(inline)]
 pub use discovery::{
-    discover_hosts, discover_hosts_with_options, DiscoveryOptions, DEFAULT_DISCOVERY_DEADLINE,
-    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, DISCOVERY_CACHE_TTL,
-    DISCOVERY_LOCK_WAIT_MARGIN, MAX_DISCOVERY_DEADLINE,
+    discover_hosts, discover_hosts_report, discover_hosts_with_options, DiscoveryFailure,
+    DiscoveryOptions, DiscoveryReport, DEFAULT_DISCOVERY_DEADLINE, DEFAULT_PROBE_CONCURRENCY,
+    DEFAULT_PROBE_TIMEOUT, DISCOVERY_CACHE_TTL, DISCOVERY_LOCK_WAIT_MARGIN, MAX_DISCOVERY_DEADLINE,
 };
 pub use error::ClientError;
 pub use local_socket::{local_socket_path, local_socket_path_for};
@@ -36,6 +37,7 @@ pub use overlay_config::{
 };
 pub use pohunek_platform::paths::{PathEnv, PathError, Platform, UnsafeEndpointReason};
 pub use protocol;
+pub use resolution_notes::take_resolution_notes;
 pub use ssh::{
     HostConfig, HostEntry, HostTransport, SshHost, SshStream, ADMITTED_OPTION_KEYS,
     HOST_CONFIG_FILE, SSH_PROGRAM,

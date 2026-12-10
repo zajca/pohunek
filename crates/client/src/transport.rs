@@ -2873,16 +2873,14 @@ async fn select_host(
     let target = RemoteTarget::parse(host)?;
     let selected = async {
         if target.port.is_some() {
-            registry
-                .resolve_host(target.selector)
+            crate::resolution_notes::resolve_host(registry, target.selector)
                 .await
                 .map(|route| Selected::Route {
                     route,
                     port: target.port,
                 })
         } else {
-            registry
-                .resolve_target(target.selector)
+            crate::resolution_notes::resolve_target(registry, target.selector)
                 .await
                 .map(|selected| match selected {
                     HostTarget::Local => Selected::Local,

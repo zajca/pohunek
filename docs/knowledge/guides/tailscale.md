@@ -17,7 +17,8 @@ everything the two overlays share (discovery, `--host` routes, diagnostics).
 
 ## Turn it on
 
-A host works over exactly one overlay. Write the owner-private
+A host works over one overlay, or over NetBird and Tailscale together ([Run
+NetBird and Tailscale together](#run-netbird-and-tailscale-together)). Write the owner-private
 `~/.config/pohunek/overlays.toml` (`$XDG_CONFIG_HOME/pohunek/overlays.toml`),
 mode `0600`, in a directory only you can write:
 
@@ -149,11 +150,61 @@ policy already reaches the port from every device, including devices of other
 members and shared machines: tighten it before you rely on it. Headscale policy
 files use a different dialect; consult its documentation for the same rules.
 
-## One overlay per host
+## Run NetBird and Tailscale together
 
-`providers` lists one id. A host that must be reachable over both NetBird and
-Tailscale is not supported until [#1113](https://github.com/zajca/pohunek/issues/1113);
-several entries are refused with `overlay_configuration_invalid`.
+One host can run both overlays. List both ids; the order is the registry order,
+which is also the order of discovery results and doctor rows. Listing an id
+twice, an unknown id or an empty list is refused with
+`overlay_configuration_invalid`.
+
+```toml
+providers = ["netbird", "tailscale"]
+port = 18722
+```
+
+- **One port, one listener per overlay.** `port` is shared. The daemon binds
+  each overlay's own node address on that port and retries an overlay whose CLI
+  or address is missing without stopping the other.
+- **Linux drops NetBird traffic while the Tailscale rule is active.** The
+  Tailscale client on Linux installs a firewall rule that drops traffic from
+  `100.64.0.0/10` that is not Tailscale traffic, and NetBird addresses are in
+  that range. Remove the rule with the tailnet policy node attribute
+  `disable-linux-cgnat-drop-rule` (see [Tailscale's CGNAT
+  interoperability](https://tailscale.com/docs/reference/cgnat-interoperability)
+  for the policy-file entry), or start Tailscale with `--netfilter-mode=nodivert`,
+  which takes precedence and leaves all firewall management to you. Either way
+  this removes Tailscale's anti-spoofing protection for `100.64.0.0/10`: keep
+  reverse-path filtering enabled (`sysctl net.ipv4.conf.all.rp_filter`).
+  macOS and Windows install no such rule. Pohunek does not change firewall rules.
+- **Doctor warns, never fails, on Linux.** `pohunek doctor` and `daemon.doctor`
+  report one `overlay_coexistence` warning whenever both ids are configured. The
+  check cannot tell whether the rule is active because reading the firewall rules
+  needs root; it is reported even when the Tailscale CLI is missing. macOS never
+  reports it.
+- **A name on both overlays fails closed.** `--host box` fails with
+  `overlay_host_ambiguous` and the hint names `netbird:box` and `tailscale:box`
+  (each offered only when that overlay holds exactly one `box`) next to the
+  `peer~` and `fqdn~` identity forms. `netbird:box` and `tailscale:box` dial that
+  overlay's address.
+- **Two records per machine.** A machine that is on both overlays is two
+  records in `host list`, each with its own route; the OVERLAY and FQDN columns
+  tell them apart. Pohunek does not merge them (stable host identity is
+  [#81](https://github.com/zajca/pohunek/issues/81)), so `--all-hosts` fan-out
+  reaches that machine once per overlay.
+- **One failing provider hides nothing else.** With one overlay down (CLI
+  missing, stopped, unreadable) `host list` and `host discover` list the other
+  overlay's peers and print `note: overlay <id> is unavailable (...)` on stderr;
+  `--json` stdout stays a bare array. Such a partial listing is not cached, so a
+  recovered overlay shows up on the next call. An unqualified name that only the
+  healthy overlay knows still resolves there, with the same note: qualify the
+  selector (`tailscale:box`) when the name could belong to the other overlay.
+- **An address both overlays report is withheld.** Both control planes assign
+  from `100.64.0.0/10`. When a peer of one overlay lists an address that a peer
+  or this machine of the other overlay lists, discovery shows the peer as an
+  address-less candidate (`reason = address_ambiguous`) and
+  `<overlay>:<selector>` for it is refused with `overlay_host_ambiguous`; change
+  the address assignment on one overlay.
+- **`[netbird]` static peers** are accepted whenever `netbird` is in `providers`.
 
 ## Troubleshooting
 

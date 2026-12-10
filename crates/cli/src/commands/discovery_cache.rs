@@ -57,6 +57,16 @@ struct RegistryRoute {
 
 /// Return a fresh standalone discovery snapshot, refreshing the cache if needed.
 pub(crate) async fn records(cache_root: &Path, refresh: bool) -> Result<Vec<HostRecord>, CliError> {
+    Ok(records_in(cache_root, refresh, None).await?.records)
+}
+
+/// Like [`records`], and reports the overlays a live discovery left out.
+///
+/// A snapshot served from the cache is complete, so its report has no failures.
+pub(crate) async fn report(
+    cache_root: &Path,
+    refresh: bool,
+) -> Result<pohunek_client::DiscoveryReport, CliError> {
     records_in(cache_root, refresh, None).await
 }
 
@@ -69,14 +79,16 @@ pub(crate) async fn records_with_registry(
     refresh: bool,
     registry: pohunek_client::OverlayRegistry,
 ) -> Result<Vec<HostRecord>, CliError> {
-    records_in(cache_root, refresh, Some(registry)).await
+    Ok(records_in(cache_root, refresh, Some(registry))
+        .await?
+        .records)
 }
 
 async fn records_in(
     cache_root: &Path,
     refresh: bool,
     registry: Option<pohunek_client::OverlayRegistry>,
-) -> Result<Vec<HostRecord>, CliError> {
+) -> Result<pohunek_client::DiscoveryReport, CliError> {
     let registry = match registry {
         Some(registry) => registry,
         None => pohunek_client::default_overlay_registry()?,
@@ -85,7 +97,7 @@ async fn records_in(
     let options = pohunek_client::DiscoveryOptions::new().covering(&registry);
     records_with(cache_root, refresh, routes, options, move |options| {
         let registry = registry.clone();
-        async move { Ok(pohunek_client::discover_hosts_with_options(&registry, options).await?) }
+        async move { Ok(pohunek_client::discover_hosts_report(&registry, options).await?) }
     })
     .await
 }
@@ -101,27 +113,38 @@ fn registry_routes(registry: &pohunek_client::OverlayRegistry) -> Vec<RegistryRo
         .collect()
 }
 
+/// A complete discovery: every configured overlay answered.
+fn complete(records: Vec<HostRecord>) -> pohunek_client::DiscoveryReport {
+    pohunek_client::DiscoveryReport {
+        records,
+        failures: Vec::new(),
+    }
+}
+
 /// Cache orchestration with an injected discovery operation.
 ///
 /// Keeping the I/O-producing operation at this internal boundary makes cache
 /// correctness deterministic in tests without changing production behavior.
+/// A discovery that left an overlay out is returned but never stored: a stored
+/// partial snapshot would hide the overlay's peers until the TTL ends, and a
+/// refresh must not replace an earlier complete snapshot with it.
 async fn records_with<F, Fut>(
     cache_root: &Path,
     refresh: bool,
     routes: Vec<RegistryRoute>,
     options: pohunek_client::DiscoveryOptions,
     discover: F,
-) -> Result<Vec<HostRecord>, CliError>
+) -> Result<pohunek_client::DiscoveryReport, CliError>
 where
     F: Fn(pohunek_client::DiscoveryOptions) -> Fut,
-    Fut: Future<Output = Result<Vec<HostRecord>, CliError>>,
+    Fut: Future<Output = Result<pohunek_client::DiscoveryReport, CliError>>,
 {
     let dir = cache_root.join(CACHE_SUBDIR);
     ensure_private_dir(&dir)?;
     let before = load_fresh(&dir, &routes)?;
     if !refresh {
         if let Some(snapshot) = before.as_ref() {
-            return Ok(snapshot.records.clone());
+            return Ok(complete(snapshot.records.clone()));
         }
     }
 
@@ -132,20 +155,22 @@ where
     // always reaches the network.
     if let Some(snapshot) = load_fresh(&dir, &routes)? {
         if snapshot.fetched_unix_nanos > before_fetched {
-            return Ok(snapshot.records);
+            return Ok(complete(snapshot.records));
         }
     }
 
-    let records = discover(options).await?;
-    let snapshot = Snapshot {
-        schema: CACHE_SCHEMA,
-        fetched_unix_nanos: unix_nanos()?,
-        protocol: options.protocol_range(),
-        routes,
-        records: records.clone(),
-    };
-    store_atomic(&dir, &snapshot)?;
-    Ok(records)
+    let report = discover(options).await?;
+    if report.failures.is_empty() {
+        let snapshot = Snapshot {
+            schema: CACHE_SCHEMA,
+            fetched_unix_nanos: unix_nanos()?,
+            protocol: options.protocol_range(),
+            routes,
+            records: report.records.clone(),
+        };
+        store_atomic(&dir, &snapshot)?;
+    }
+    Ok(report)
 }
 
 fn load_fresh(dir: &Path, routes: &[RegistryRoute]) -> Result<Option<Snapshot>, CliError> {
@@ -469,13 +494,13 @@ mod tests {
                 let calls = Arc::clone(&hit_calls);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![record("unexpected")])
+                    Ok(complete(vec![record("unexpected")]))
                 }
             },
         )
         .await
         .expect("hit");
-        assert_eq!(hit[0].name.as_deref(), Some("cached"));
+        assert_eq!(hit.records[0].name.as_deref(), Some("cached"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let refresh_calls = Arc::clone(&calls);
@@ -488,13 +513,13 @@ mod tests {
                 let calls = Arc::clone(&refresh_calls);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![record("refreshed")])
+                    Ok(complete(vec![record("refreshed")]))
                 }
             },
         )
         .await
         .expect("refresh");
-        assert_eq!(refreshed[0].name.as_deref(), Some("refreshed"));
+        assert_eq!(refreshed.records[0].name.as_deref(), Some("refreshed"));
         let before = fs::read(dir.join(CACHE_FILE)).expect("before failed refresh");
         let failed = records_with(
             &root,
@@ -528,7 +553,7 @@ mod tests {
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(25)).await;
-                        Ok(vec![record("once")])
+                        Ok(complete(vec![record("once")]))
                     }
                 },
             )
@@ -546,7 +571,7 @@ mod tests {
                     let calls = Arc::clone(&right_calls);
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(vec![record("twice")])
+                        Ok(complete(vec![record("twice")]))
                     }
                 },
             )

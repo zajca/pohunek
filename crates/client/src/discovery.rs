@@ -231,6 +231,40 @@ pub async fn discover_hosts_with_options(
     registry: &OverlayRegistry,
     options: DiscoveryOptions,
 ) -> Result<Vec<HostRecord>, crate::ClientError> {
+    Ok(discover_hosts_report(registry, options).await?.records)
+}
+
+/// One configured overlay that contributed nothing to a discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryFailure {
+    /// Stable overlay identifier.
+    pub overlay: String,
+    /// Human-readable, non-secret reason.
+    pub message: String,
+}
+
+/// The outcome of one discovery: the records and the overlays that were left out.
+///
+/// A discovery with failures lists only the healthy overlays' peers, so a
+/// caller must not store it as a complete snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryReport {
+    /// Classified hosts of every overlay that answered.
+    pub records: Vec<HostRecord>,
+    /// Overlays that failed or missed the deadline, in registry order.
+    pub failures: Vec<DiscoveryFailure>,
+}
+
+/// Discover peers like [`discover_hosts_with_options`] and report which
+/// overlays failed.
+///
+/// # Errors
+///
+/// The errors of [`discover_hosts_with_options`].
+pub async fn discover_hosts_report(
+    registry: &OverlayRegistry,
+    options: DiscoveryOptions,
+) -> Result<DiscoveryReport, crate::ClientError> {
     let origin = options.origin_source().resolve()?;
     discover_with_registry(registry, options, origin).await
 }
@@ -239,7 +273,7 @@ async fn discover_with_registry(
     registry: &OverlayRegistry,
     options: DiscoveryOptions,
     origin: Option<RequestOrigin>,
-) -> Result<Vec<HostRecord>, crate::ClientError> {
+) -> Result<DiscoveryReport, crate::ClientError> {
     let deadline = tokio::time::Instant::now() + registry.outer_budget(options.deadline());
     let mut results = Vec::with_capacity(registry.entries().len());
     let mut completed = vec![false; registry.entries().len()];
@@ -262,6 +296,9 @@ async fn discover_with_registry(
     };
     drop(pending);
 
+    // Failures are reported in registry order, whether the provider answered
+    // with an error or missed the deadline.
+    let mut reported: Vec<(usize, DiscoveryFailure)> = Vec::new();
     if providers_timed_out {
         for (index, configured) in registry.entries().iter().enumerate() {
             if !completed[index] {
@@ -269,6 +306,11 @@ async fn discover_with_registry(
                     overlay = %configured.id(),
                     "one configured overlay exceeded the discovery deadline"
                 );
+                let error = overlay::OverlayError::StateUnavailable {
+                    overlay: configured.id().clone(),
+                    detail: "the provider did not answer before the discovery deadline".to_owned(),
+                };
+                reported.push((index, failure_of(configured.id(), &error)));
             }
         }
     }
@@ -278,7 +320,7 @@ async fn discover_with_registry(
     let mut identities = Vec::new();
     let mut failures = Vec::new();
     let mut healthy_overlays = 0_usize;
-    for (_, overlay, result) in results {
+    for (index, overlay, result) in results {
         match result {
             Ok(snapshot) => {
                 healthy_overlays += 1;
@@ -291,10 +333,12 @@ async fn discover_with_registry(
                     error = %error,
                     "one configured overlay was unavailable during discovery"
                 );
+                reported.push((index, failure_of(&overlay, &error)));
                 failures.push(OverlayFailure { overlay, error });
             }
         }
     }
+    reported.sort_by_key(|(index, _)| *index);
     if healthy_overlays == 0 {
         if providers_timed_out {
             return Err(crate::ClientError::RemoteDiscoveryFailed {
@@ -303,6 +347,7 @@ async fn discover_with_registry(
         }
         return Err(crate::ClientError::OverlayDiscoveryFailed { failures });
     }
+    withhold_cross_overlay_addresses(&mut snapshots, &identities);
     // Probed concurrently: the local daemon's probe must not take time from the
     // peer probes.
     let (mut records, peers) = tokio::join!(
@@ -310,7 +355,58 @@ async fn discover_with_registry(
         discover_peers(snapshots, options, origin.as_ref(), Some(deadline)),
     );
     records.extend(peers);
-    Ok(records)
+    Ok(DiscoveryReport {
+        records,
+        failures: reported.into_iter().map(|(_, failure)| failure).collect(),
+    })
+}
+
+/// The report entry of an overlay whose provider read failed.
+fn failure_of(overlay: &overlay::OverlayId, error: &overlay::OverlayError) -> DiscoveryFailure {
+    DiscoveryFailure {
+        overlay: overlay.to_string(),
+        message: crate::error::overlay_error_to_protocol(error).msg,
+    }
+}
+
+/// Withholds every peer address that two overlays list, counting each overlay's
+/// own address too.
+///
+/// Both control planes can assign from the same range, so one address may name
+/// a peer of each overlay, and the kernel may send a dial to the wrong
+/// interface. An affected peer stays in the list as an address-less candidate
+/// ([`RoutedPeer::address_ambiguous`]), so no route is built from it. An
+/// address repeated inside one overlay is withheld by its provider already.
+fn withhold_cross_overlay_addresses(
+    peers: &mut [RoutedPeer],
+    identities: &[overlay::LocalIdentity],
+) {
+    let mut holders: std::collections::HashMap<std::net::IpAddr, Vec<&overlay::OverlayId>> =
+        std::collections::HashMap::new();
+    for peer in peers.iter() {
+        if let Some(addr) = peer.addr {
+            holders.entry(addr.ip()).or_default().push(&peer.overlay);
+        }
+    }
+    for identity in identities {
+        if let Some(address) = identity.address {
+            holders.entry(address).or_default().push(&identity.overlay);
+        }
+    }
+    let shared = holders
+        .into_iter()
+        .filter(|(_, overlays)| overlays.iter().any(|overlay| *overlay != overlays[0]))
+        .map(|(address, _)| address)
+        .collect::<std::collections::HashSet<_>>();
+    if shared.is_empty() {
+        return;
+    }
+    for peer in peers {
+        if peer.addr.is_some_and(|addr| shared.contains(&addr.ip())) {
+            peer.addr = None;
+            peer.address_ambiguous = true;
+        }
+    }
 }
 
 /// One record per overlay that reported this machine's own identity in the same
@@ -1164,7 +1260,8 @@ mod tests {
 
         let records = discover_with_registry(&registry, DiscoveryOptions::new(), None)
             .await
-            .expect("healthy overlay remains available");
+            .expect("healthy overlay remains available")
+            .records;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].overlay, "memory");
         assert_eq!(records[0].port, 17002);
@@ -1252,7 +1349,8 @@ mod tests {
 
         let records = discover_with_registry(&registry, options, None)
             .await
-            .expect("healthy overlay must survive another provider timing out");
+            .expect("healthy overlay must survive another provider timing out")
+            .records;
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].name.as_deref(), Some("healthy-peer"));
