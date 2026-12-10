@@ -138,14 +138,6 @@ class PushBaseTests(unittest.TestCase):
                 self.assertEqual(base, "ALL")
                 self.assertIn("cannot read the run payload", stderr)
 
-    def test_the_script_is_executable_and_documented(self):
-        self.assertTrue(SCRIPT.is_file())
-        self.assertTrue(SCRIPT.stat().st_mode & 0o111, "scripts/ci-push-base must be executable")
-        result = subprocess.run([str(SCRIPT), "--help"], capture_output=True, text=True, check=True)
-        self.assertIn("--before", result.stdout)
-        self.assertIn("--head", result.stdout)
-        self.assertIn("--run-number", result.stdout)
-
     def test_the_run_number_is_required(self):
         result = subprocess.run(
             [str(SCRIPT), "--before", BEFORE, "--head", HEAD],

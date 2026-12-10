@@ -667,17 +667,9 @@ class ArchiveActionTests(ScriptScenario):
         self.assertIn("overlap=", result.stderr)
         self.assertEqual(len(self.nextest_calls()), 5)
 
-    def test_an_archive_built_at_any_path_is_accepted_without_calling_nextest(self):
-        result = self.run_script("filter", "core", "--archive-file", str(self.archive))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            result.stdout.strip(),
-            shard_expressions(self.config_fast_filter())["core"])
-        self.assertEqual(self.nextest_calls(), [])
-
     def test_a_missing_archive_is_refused_without_calling_nextest(self):
         result = self.run_script(
-            "filter", "core", "--archive-file", str(self.root / "absent.tar.zst"))
+            "check", "--archive-file", str(self.root / "absent.tar.zst"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nextest archive not found", result.stderr)
         self.assertEqual(self.nextest_calls(), [])
@@ -967,18 +959,8 @@ class PartActionTests(ScriptScenario):
 class EntrypointTests(ScriptScenario):
     """The script run as a program, as CI runs it."""
 
-    def test_filter_prints_the_shard_expression(self):
-        expected = shard_expressions(self.config_fast_filter())
-        printed = {}
-        for shard in SHARD_NAMES:
-            result = self.run_script("filter", shard)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            printed[shard] = result.stdout.strip()
-        self.assertEqual(printed, expected)
-        self.assertEqual(len(set(printed.values())), len(printed))
-
     def test_an_invalid_shard_or_action_fails(self):
-        for arguments in (("filter", "bogus"), ("bogus", "core"), ("run",), ()):
+        for arguments in (("filter", "core"), ("bogus", "core"), ("run",), ()):
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(self.run_script(*arguments).returncode, 0)
 
@@ -1107,7 +1089,8 @@ class PlanActionTests(ScriptScenario):
                 self.assertEqual(result.stdout, "")
 
     def test_selection_is_refused_outside_plan_run_and_check(self):
-        result = self.run_script("filter", "core", "--selection", "selection.json")
+        result = self.run_script("check-macos", "--archive-file", "a.tar.zst",
+                                 "--selection", "selection.json")
         self.assertEqual(result.returncode, 2)
         self.assertIn("--selection applies to plan, run, check and run-macos only", result.stderr)
         result = self.run_script("run-macos-tier", "--archive-file", "a.tar.zst",

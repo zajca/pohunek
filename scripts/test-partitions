@@ -993,7 +993,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=("run", "check", "filter", "plan", "check-macos", "check-ignored-buckets",
+        choices=("run", "check", "plan", "check-macos", "check-ignored-buckets",
                  "audit-sparse", *MACOS_RUN_SETS),
     )
     parser.add_argument("shard", nargs="?", choices=SHARDS)
@@ -1133,10 +1133,7 @@ def main():
         verify_coverage(expressions, archive, selection, plan)
         return
     if args.shard is None:
-        parser.error("run and filter require a shard")
-    if args.action == "filter":
-        print(expressions[args.shard])
-        return
+        parser.error("run requires a shard")
     profile = shard_profile(args.shard)
     expression = expressions[args.shard]
     if selection is not None:
