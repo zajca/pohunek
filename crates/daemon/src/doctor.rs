@@ -73,6 +73,7 @@ pub(crate) async fn report(
     probe_clock: &ProbeClock,
     probe_budget: Duration,
     referenced: Option<&RetainedDigests>,
+    memory_checks: Vec<DoctorCheck>,
 ) -> Result<DoctorReport, DoctorReportError> {
     let paths = paths.clone();
     let doctor_paths = paths.clone();
@@ -134,6 +135,7 @@ pub(crate) async fn report(
     checks.push(rejected_lines_check(rejected_lines));
     checks.push(placement_check(placements));
     checks.push(session_rights_check(worker_units, root_findings));
+    checks.extend(memory_checks);
     Ok(bounded_report(checks))
 }
 
@@ -1576,6 +1578,7 @@ mod tests {
             &ProbeClock::default(),
             hostcheck::AGENT_RUNTIME_PROBE_BUDGET,
             None,
+            Vec::new(),
         )
         .await
         .expect("doctor report");
@@ -1663,6 +1666,7 @@ mod tests {
             &ProbeClock::default(),
             hostcheck::AGENT_RUNTIME_PROBE_BUDGET,
             None,
+            Vec::new(),
         )
         .await
         .expect("doctor report");

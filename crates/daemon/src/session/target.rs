@@ -605,6 +605,18 @@ impl SessionRegistry {
             })
     }
 
+    /// What `daemon.doctor` reports about memory bounds and pressure, when the
+    /// daemon supervises workers natively.
+    pub(crate) fn memory_diagnostics(
+        &self,
+    ) -> Option<Arc<crate::memory_doctor::MemoryDiagnostics>> {
+        self.inner
+            .config
+            .supervision
+            .as_ref()
+            .and_then(|supervision| supervision.memory_diagnostics.clone())
+    }
+
     /// The owner of the package lifecycle and of the trust that authorizes
     /// official packages.
     pub(crate) fn package_authority(&self) -> &Arc<crate::packages::PackageAuthority> {

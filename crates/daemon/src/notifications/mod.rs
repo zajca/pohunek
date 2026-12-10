@@ -154,6 +154,19 @@ pub(crate) const ATTENTION_DEDUPE_KEY_PREFIX: &str = "attention";
 /// they require a session suffix.
 pub(crate) const TURN_DEDUPE_KEY_PREFIX: &str = "turn";
 
+/// Prefix of the dedupe keys of the daemon's own host memory pressure notices.
+///
+/// Only the daemon creates them (`memory_pressure:warning` and
+/// `memory_pressure:critical`); every RPC create that names the prefix is
+/// refused, so no client can forge or suppress a notice.
+pub(crate) const MEMORY_PRESSURE_DEDUPE_KEY_PREFIX: &str = "memory_pressure";
+
+/// Dedupe key of the host notice of a warning level.
+pub(crate) const MEMORY_PRESSURE_WARNING_KEY: &str = "memory_pressure:warning";
+
+/// Dedupe key of the host notice of a critical level.
+pub(crate) const MEMORY_PRESSURE_CRITICAL_KEY: &str = "memory_pressure:critical";
+
 /// Secret-like metadata keys rejected before notification storage.
 const SECRET_METADATA_KEYS: &[&str] = &[
     "token",
@@ -316,7 +329,7 @@ impl NotificationError {
                 "invalid_notification_dedupe_key",
                 self.to_string(),
                 Some(
-                    "send attention:<session_id> only for attention notifications and turn:<session_id> only for turn reports, with a matching session_id"
+                    "send attention:<session_id> only for attention notifications and turn:<session_id> only for turn reports, with a matching session_id; the memory_pressure prefix belongs to the daemon"
                         .to_owned(),
                 ),
             ),
@@ -512,6 +525,31 @@ impl NotificationService {
         self.commit_record(record, Instant::now())
     }
 
+    /// Create or dedupe one of the daemon's host notices: a `system` record
+    /// without a session under `memory_pressure:warning` or
+    /// `memory_pressure:critical`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`NotificationError`] when the record is not a well-formed host
+    /// notice, the store is unavailable, or the store cannot append the action.
+    pub(crate) fn create_host_notice(
+        &self,
+        params: NotificationCreateParams,
+    ) -> Result<NotificationCreateResult, NotificationError> {
+        if !is_host_notice(params.kind, params.dedupe_key.as_deref()) {
+            return Err(NotificationError::InvalidDedupeKey {
+                key: params.dedupe_key.unwrap_or_default(),
+                reason: "a host notice is a system record under a memory_pressure dedupe key",
+            });
+        }
+        let prepared = self.prepare_record_from(params, timestamp_now(), true)?;
+        if let Some(reason) = prepared.unavailable {
+            return Err(NotificationError::unavailable(reason));
+        }
+        self.commit_record(prepared.record, Instant::now())
+    }
+
     /// Create or dedupe a notification with producer metadata.
     ///
     /// Metadata is validated against the daemon allowlist before storage.
@@ -626,7 +664,9 @@ impl NotificationService {
             .sweep(now, self.inner.settings.record_ttl_secs)?;
         let mut deleted = 0;
         for record in &removed {
-            if is_attention_kind(record.kind) && record.status != NotificationStatus::Deleted {
+            if is_stored_record(record.kind, record.dedupe_key.as_deref())
+                && record.status != NotificationStatus::Deleted
+            {
                 self.emit_deleted(&record.id);
                 deleted += 1;
             }
@@ -705,6 +745,17 @@ impl NotificationService {
         params: NotificationCreateParams,
         created_at: String,
     ) -> Result<DeferredNotification, NotificationError> {
+        self.prepare_record_from(params, created_at, false)
+    }
+
+    /// [`Self::prepare_record`] for a producer that may be the daemon itself;
+    /// `daemon_origin` admits the reserved host notice keys.
+    fn prepare_record_from(
+        &self,
+        params: NotificationCreateParams,
+        created_at: String,
+        daemon_origin: bool,
+    ) -> Result<DeferredNotification, NotificationError> {
         let unavailable = match self.inner.store.ensure_available() {
             Ok(()) => None,
             Err(NotificationError::Unavailable { reason }) => Some(reason),
@@ -716,8 +767,10 @@ impl NotificationService {
             params.session_id.as_ref(),
             params.kind,
             params.dedupe_key.as_deref(),
+            daemon_origin,
         )?;
-        let inbox = unavailable.is_none() && is_attention_kind(params.kind);
+        let inbox =
+            unavailable.is_none() && is_stored_record(params.kind, params.dedupe_key.as_deref());
         params.metadata = if inbox {
             validate_metadata(&params.metadata)?
         } else {
@@ -764,8 +817,8 @@ impl NotificationService {
         record: NotificationRecord,
         minted: Instant,
     ) -> Result<NotificationCreateResult, NotificationError> {
-        if !is_attention_kind(record.kind) {
-            // Only attention kinds are ever stored.
+        if !is_stored_record(record.kind, record.dedupe_key.as_deref()) {
+            // Only attention kinds and the daemon's host notices are ever stored.
             return Ok(NotificationCreateResult {
                 created: false,
                 record,
@@ -883,10 +936,31 @@ fn validate_reserved_dedupe_key(
     session_id: Option<&protocol::SessionId>,
     kind: NotificationKind,
     dedupe_key: Option<&str>,
+    daemon_origin: bool,
 ) -> Result<(), NotificationError> {
     let Some(dedupe_key) = dedupe_key else {
         return Ok(());
     };
+    if is_memory_pressure_key(dedupe_key) {
+        // The daemon's host notice is a `system` record of the whole host,
+        // created under exactly one of its two keys.
+        let well_formed = matches!(
+            dedupe_key,
+            MEMORY_PRESSURE_WARNING_KEY | MEMORY_PRESSURE_CRITICAL_KEY
+        ) && kind == NotificationKind::System
+            && session_id.is_none();
+        return match (daemon_origin, well_formed) {
+            (true, true) => Ok(()),
+            (true, false) => Err(NotificationError::InvalidDedupeKey {
+                key: dedupe_key.to_owned(),
+                reason: "a memory_pressure notice is a system record without a session",
+            }),
+            (false, _) => Err(NotificationError::InvalidDedupeKey {
+                key: dedupe_key.to_owned(),
+                reason: "the memory_pressure dedupe key prefix is reserved for the daemon",
+            }),
+        };
+    }
     let Some((prefix, suffix)) = reserved_dedupe_session_suffix(dedupe_key) else {
         return Ok(());
     };
@@ -1028,6 +1102,29 @@ pub(crate) fn is_attention_kind(kind: NotificationKind) -> bool {
         kind,
         NotificationKind::AgentBlocked | NotificationKind::ApprovalRequired
     )
+}
+
+/// Whether `dedupe_key` is in the daemon's `memory_pressure` namespace.
+fn is_memory_pressure_key(dedupe_key: &str) -> bool {
+    dedupe_key == MEMORY_PRESSURE_DEDUPE_KEY_PREFIX
+        || dedupe_key
+            .strip_prefix(MEMORY_PRESSURE_DEDUPE_KEY_PREFIX)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Whether a record is one of the daemon's host memory pressure notices.
+pub(crate) fn is_host_notice(kind: NotificationKind, dedupe_key: Option<&str>) -> bool {
+    kind == NotificationKind::System
+        && matches!(
+            dedupe_key,
+            Some(MEMORY_PRESSURE_WARNING_KEY | MEMORY_PRESSURE_CRITICAL_KEY)
+        )
+}
+
+/// Whether the inbox holds a record of `kind` under `dedupe_key`: an attention
+/// record or a host notice. Every other kind is accepted and dropped.
+pub(crate) fn is_stored_record(kind: NotificationKind, dedupe_key: Option<&str>) -> bool {
+    is_attention_kind(kind) || is_host_notice(kind, dedupe_key)
 }
 
 /// Whether `kind` is a turn report (`turn_completed`, `error`): a signal for

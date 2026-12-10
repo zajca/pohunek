@@ -16,8 +16,8 @@ use tracing::warn;
 
 use super::{
     apply_status, inside_attention_window, is_attention_dedupe_key, is_attention_kind,
-    parse_timestamp, same_source_namespace, source_priority, NotificationError, ResolveAsOf,
-    SourcePriority,
+    is_host_notice, is_stored_record, parse_timestamp, same_source_namespace, source_priority,
+    NotificationError, ResolveAsOf, SourcePriority,
 };
 
 /// Directory under the daemon data dir holding notification state.
@@ -573,7 +573,7 @@ impl NotificationStore {
         let mut records: Vec<NotificationRecord> = self
             .all()
             .into_iter()
-            .filter(|record| is_attention_kind(record.kind))
+            .filter(|record| is_stored_record(record.kind, record.dedupe_key.as_deref()))
             .filter(|record| {
                 status.map_or(record.status != NotificationStatus::Deleted, |status| {
                     record.status == status
@@ -683,7 +683,8 @@ fn find_existing_source(
 }
 
 fn resolve_key_matches_kind(dedupe_key: &str, kind: NotificationKind) -> bool {
-    is_attention_dedupe_key(dedupe_key) && is_attention_kind(kind)
+    (is_attention_dedupe_key(dedupe_key) && is_attention_kind(kind))
+        || is_host_notice(kind, Some(dedupe_key))
 }
 
 /// Whether the sweep removes `record` at `now`.
@@ -692,7 +693,9 @@ fn record_expired(
     now: time::OffsetDateTime,
     ttl: time::Duration,
 ) -> Result<bool, NotificationError> {
-    if !is_attention_kind(record.kind) || record.status == NotificationStatus::Deleted {
+    if !is_stored_record(record.kind, record.dedupe_key.as_deref())
+        || record.status == NotificationStatus::Deleted
+    {
         return Ok(true);
     }
     let resolved_at = match record.status {

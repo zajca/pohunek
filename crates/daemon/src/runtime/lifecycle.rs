@@ -31,8 +31,8 @@ use pohunek_platform::filesystem::TrustedDir;
 use pohunek_platform::paths::Platform;
 use pohunek_platform::process::{ProcessIdentity, ProcessInspector, StartIdentity};
 use pohunek_platform::supervisor::{
-    Error as SupervisorError, ExitEvidence, JobDefinition, JobExit, JobLogs, JobSpec, Namespace,
-    RestartPolicy, ServiceId, ServiceObservation, ServiceState, WorkerKey,
+    Error as SupervisorError, ExitEvidence, JobDefinition, JobExit, JobLogs, JobSpec, MemoryLimits,
+    Namespace, RestartPolicy, ServiceId, ServiceObservation, ServiceState, WorkerKey,
 };
 use protocol::{ErrorClass, ProtocolError, RuntimeExit};
 use serde::Deserialize;
@@ -306,6 +306,11 @@ pub struct SupervisionConfig {
     /// The service manager whose `PATH` the daemon follows; `None` keeps the
     /// `PATH` the daemon process started with.
     pub manager_path: Option<super::manager_path::ManagerPath>,
+    /// Memory bounds of each new worker generation, in bytes; a live worker
+    /// keeps the bounds it started with.
+    pub memory: MemoryLimits,
+    /// What `daemon.doctor` reports about memory; `None` omits the checks.
+    pub memory_diagnostics: Option<Arc<crate::memory_doctor::MemoryDiagnostics>>,
 }
 
 impl SupervisionConfig {
@@ -396,6 +401,8 @@ impl SubprocessWorkerEnvironment {
             working_directory: self.home.clone(),
             worker_logs: None,
             manager_path: None,
+            memory: MemoryLimits::NONE,
+            memory_diagnostics: None,
         }
     }
 }
@@ -546,7 +553,8 @@ pub fn job_definition(
         exit_timeout: config.worker_exit_timeout,
         restart: RestartPolicy::Never,
         open_files: config.open_files,
-    })
+    })?
+    .with_memory(config.memory)
 }
 
 fn path_argument(path: &Path) -> Result<String, SupervisorError> {
