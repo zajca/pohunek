@@ -175,6 +175,14 @@ daemon refuse startup with the named configuration error, and the writer omits
 the table while every key equals its default, so a previous release still reads
 the file unless the operator set a key. Concurrent inventories probe each
 program once. The daemon reads edits when it starts.
+The optional `[recovery]` table holds `loss_group_window_ms = 120000` (`1..=600000`):
+the window within which runtime losses detected while the daemon runs join one
+loss group (`session lost`, `session recover --group`). A loss found by the
+startup reconcile pass always forms one group, whatever the window. The writer
+omits the table while the key equals its default, so a previous release still
+reads the file unless the operator set it. Lowering the window splits one
+incident into several groups; raising it can merge unrelated losses. The daemon
+reads edits when it starts.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how
 long the journal directory `<state>/workers/<session>/` of a session that no
 longer exists must be untouched before the daemon's startup collection may

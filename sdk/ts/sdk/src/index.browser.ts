@@ -13,6 +13,8 @@ export type {
   ObservedErrorClass,
   ObservedProtocolError,
 } from "./error";
+export { SESSION_RUNTIME_NOT_RECOVERABLE_CODE } from "./recover";
+export type { MemberOutcome, MemberRecovery, RecoverSessionsOptions } from "./recover";
 export { CompatError, downgradeRequestParams, upgradeEventPayload, upgradeResult } from "./compat";
 export { sessionCondition } from "./condition";
 export type {

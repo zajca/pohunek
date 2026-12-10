@@ -13,10 +13,10 @@ use pohunek_service_config::{
     ConfigError, ConfigSpec, Deadlines, InputTiming, InventoryProbe, KeepaliveTiming, RequiredHook,
     ServiceConfig, WaitTiming, DEFAULT_CREATE_DRAIN, DEFAULT_EVENT_RETENTION,
     DEFAULT_HOOK_STDERR_TAIL_BYTES, DEFAULT_INPUT_TIMING, DEFAULT_INVENTORY_PROBE,
-    DEFAULT_KEEPALIVE_TIMING, DEFAULT_NOTIFICATION_SETTINGS, DEFAULT_REGISTRY_SHUTDOWN,
-    DEFAULT_SUBSCRIPTION_SETTINGS, DEFAULT_WAIT_TIMING, DEFAULT_WORKER_JOURNAL_MAX_AGE,
-    MAX_ALLOWLIST_ENTRIES, MAX_CONFIG_BYTES, MAX_DEADLINE, MAX_HOOK_STDERR_TAIL_BYTES,
-    MAX_PATTERN_BYTES, MAX_SEARCH_PATH_BYTES, MIN_WORKER_ANSWER,
+    DEFAULT_KEEPALIVE_TIMING, DEFAULT_LOSS_GROUP_WINDOW, DEFAULT_NOTIFICATION_SETTINGS,
+    DEFAULT_REGISTRY_SHUTDOWN, DEFAULT_SUBSCRIPTION_SETTINGS, DEFAULT_WAIT_TIMING,
+    DEFAULT_WORKER_JOURNAL_MAX_AGE, MAX_ALLOWLIST_ENTRIES, MAX_CONFIG_BYTES, MAX_DEADLINE,
+    MAX_HOOK_STDERR_TAIL_BYTES, MAX_PATTERN_BYTES, MAX_SEARCH_PATH_BYTES, MIN_WORKER_ANSWER,
 };
 use tempfile::TempDir;
 
@@ -248,6 +248,7 @@ fn spec() -> ConfigSpec {
         subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
         memory_bounds: pohunek_service_config::MemoryBounds::default(),
         memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
+        loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
         open_files: 8192,
     }
 }
@@ -3455,15 +3456,42 @@ fn with_subscriptions(lines: &str) -> String {
     )
 }
 
-/// A file without `[subscriptions]` means the documented defaults, and a
-/// rewrite does not add the table; custom values load, are known keys, and are
-/// written back.
+/// Appends a `[recovery]` table with `lines` to the golden file, before `[limits]`.
+fn with_recovery(lines: &str) -> String {
+    replace(
+        GOLDEN,
+        "[limits]",
+        &format!("[recovery]\n{lines}\n\n[limits]"),
+    )
+}
+
+/// A file without `[subscriptions]` or `[recovery]` means the documented
+/// defaults, and a rewrite does not add either table; custom values load, are
+/// known keys, and are written back.
 #[test]
 fn subscription_settings_default_round_trip_and_are_known_keys() {
     let fixture = Fixture::new();
     let loaded = fixture.load(GOLDEN).expect("load the golden file");
     assert_eq!(loaded.subscriptions(), DEFAULT_SUBSCRIPTION_SETTINGS);
     assert!(!loaded.to_toml().contains("[subscriptions]"));
+    assert_eq!(loaded.loss_group_window(), DEFAULT_LOSS_GROUP_WINDOW);
+    assert!(!loaded.to_toml().contains("[recovery]"));
+
+    let recovery = fixture
+        .load(&with_recovery("loss_group_window_ms = 5000"))
+        .expect("load a custom loss-group window");
+    assert_eq!(recovery.loss_group_window(), Duration::from_secs(5));
+    assert!(
+        recovery.unknown_keys().is_empty(),
+        "{:?}",
+        recovery.unknown_keys()
+    );
+    let rendered = recovery.to_toml();
+    assert!(
+        rendered.contains("loss_group_window_ms = 5000"),
+        "{rendered}"
+    );
+    assert_eq!(fixture.load(&rendered).expect("reload"), recovery);
 
     let custom = fixture
         .load(&with_subscriptions(
@@ -3522,6 +3550,29 @@ fn subscription_settings_outside_their_bounds_are_refused_by_key() {
             Err(ConfigError::OutOfRange { key: found, .. }) => assert_eq!(found, key, "{line}"),
             other => panic!("{line} must be refused, got {other:?}"),
         }
+    }
+
+    // The window is whole milliseconds from 1 ms to MAX_DEADLINE, inclusive.
+    let max_ms = u64::try_from(MAX_DEADLINE.as_millis()).expect("the deadline bound fits");
+    for ms in [0_u64, max_ms + 1] {
+        match fixture.load(&with_recovery(&format!("loss_group_window_ms = {ms}"))) {
+            Err(ConfigError::OutOfRange {
+                key,
+                value,
+                min,
+                max,
+            }) => assert_eq!(
+                (key, value, min, max),
+                ("recovery.loss_group_window_ms", ms, 1, max_ms),
+                "{ms} ms must be refused by key"
+            ),
+            other => panic!("{ms} ms must be refused, got {other:?}"),
+        }
+    }
+    for ms in [1_u64, max_ms] {
+        fixture
+            .load(&with_recovery(&format!("loss_group_window_ms = {ms}")))
+            .expect("the bounds are inclusive");
     }
 }
 

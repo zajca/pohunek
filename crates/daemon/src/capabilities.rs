@@ -429,6 +429,7 @@ fn capability_snapshot(
         session_list_tree_filters_supported: true,
         session_retention_selector_supported: true,
         session_remove_tree_supported: true,
+        session_loss_groups_supported: true,
         session_adopt_supported: true,
         session_screen_links_supported: true,
         // The heartbeat bounds come from service config; the `host.inspect`

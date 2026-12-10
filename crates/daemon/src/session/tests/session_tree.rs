@@ -1499,6 +1499,8 @@ async fn remove_tree_reports_a_refused_root_after_removing_its_children() {
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         });
     };

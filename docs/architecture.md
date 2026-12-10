@@ -1014,7 +1014,7 @@ release-notes line for each one that changed.
 `metadata.jsonl` holds four record kinds: session, resume, worktree and project.
 Each line carries `schema_version`; a line without it is schema 1. The current
 value is `STORE_SCHEMA_VERSION` (`crates/daemon/src/store/schema.rs`, currently
-22), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
+23), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
 protocol field that reaches `info` is a persisted-shape change too.
 
 Startup order in `crates/daemon/src/main.rs`:
@@ -2494,6 +2494,19 @@ Durability tiers (honest about limits):
    they treat the session as ended and not stoppable. Rolled back to a release
    that predates this presentation, the stored `failed` record is aged by the
    shorter terminal window when automatic retention is enabled.
+
+Losses detected together form a loss group for host-wide recovery. A lost
+runtime carries `loss_detected_at` (the time the daemon committed the loss) and
+`loss_group` (an opaque `lg-` ULID) while it stays lost, and both are cleared
+when it leaves `lost`. The losses of one daemon-start reconcile pass share one
+group. A live loss joins the open group while it is detected within
+`[recovery] loss_group_window_ms` (default 120 s) of the group's latest member,
+and otherwise opens a new group. A loss recorded before these fields existed has
+neither. Store schema 23 adds the fields as optional keys with a no-op
+migration from 22. `session.loss_groups` is read-only; with `preflight` it runs
+the checks of `session.resume` for each member without writing or launching.
+Recovery itself stays one `session.resume` per session, run one at a time by the
+client, so every rule below applies to each member.
 
 Recovery safety rules:
 

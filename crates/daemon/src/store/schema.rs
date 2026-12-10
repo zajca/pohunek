@@ -35,7 +35,7 @@ use super::{
 ///
 /// Bump it, and add a [`MIGRATIONS`] step, whenever the serialized shape of a
 /// persisted record kind changes.
-pub const STORE_SCHEMA_VERSION: u32 = 22;
+pub const STORE_SCHEMA_VERSION: u32 = 23;
 
 /// Schema assumed for a line that has no `schema_version` field.
 pub(super) const UNVERSIONED_LINE_SCHEMA: u32 = 1;
@@ -137,6 +137,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 21,
         apply: migrate_v21_to_v22,
+    },
+    Migration {
+        from: 22,
+        apply: migrate_v22_to_v23,
     },
 ];
 
@@ -338,6 +342,14 @@ fn migrate_v20_to_v21(_record: &mut Map<String, Value>) {}
 /// recorded; its session takes the profile file as it reads at its first use,
 /// which is how every schema 21 session reads. The step changes nothing.
 fn migrate_v21_to_v22(_record: &mut Map<String, Value>) {}
+
+/// Schema 22 to 23: the runtime of a lost session may carry
+/// `loss_detected_at` and `loss_group`.
+///
+/// A loss recorded under schema 22 has neither: it reads as a loss without a
+/// recorded detection time or group, and a rewrite never invents one. The step
+/// changes nothing.
+fn migrate_v22_to_v23(_record: &mut Map<String, Value>) {}
 
 /// Removes the fork keys from one native launch spec.
 #[expect(

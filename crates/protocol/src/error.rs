@@ -57,6 +57,8 @@ pub const SESSION_LIST_TREE_FILTERS_UNSUPPORTED_CODE: &str =
 /// Error code a client raises when the daemon cannot honor a retention sweep selector.
 pub const SESSION_RETENTION_SELECTOR_UNSUPPORTED_CODE: &str =
     "session_retention_selector_unsupported";
+/// Error code a client raises when the daemon does not serve `session.loss_groups`.
+pub const SESSION_LOSS_GROUPS_UNSUPPORTED_CODE: &str = "session_loss_groups_unsupported";
 /// Error code a client raises when the daemon cannot honor `session.remove_tree`.
 pub const SESSION_REMOVE_TREE_UNSUPPORTED_CODE: &str = "session_remove_tree_unsupported";
 /// Error code a client raises when the daemon does not serve `session.search`.
@@ -1957,6 +1959,23 @@ impl ProtocolError {
             format!(
                 "{target} predates sweep selectors and would sweep everything eligible; nothing was sent"
             ),
+            Some("upgrade the daemon, then retry".to_owned()),
+        )
+    }
+
+    /// The `daemon/session_loss_groups_unsupported` error a client raises
+    /// before it sends `session.loss_groups` to a daemon that does not serve
+    /// the method.
+    #[must_use]
+    pub fn session_loss_groups_unsupported(host: Option<&str>) -> Self {
+        let target = host.map_or_else(
+            || "the local daemon".to_owned(),
+            |route| format!("host '{route}'"),
+        );
+        Self::new(
+            ErrorClass::Daemon,
+            SESSION_LOSS_GROUPS_UNSUPPORTED_CODE,
+            format!("{target} predates session.loss_groups; nothing was sent"),
             Some("upgrade the daemon, then retry".to_owned()),
         )
     }

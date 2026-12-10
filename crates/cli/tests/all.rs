@@ -194,6 +194,8 @@ mod session_new_outcome;
 mod session_new_request_id;
 #[path = "session_process_api.rs"]
 mod session_process_api;
+#[path = "session_recover.rs"]
+mod session_recover;
 #[path = "session_rights.rs"]
 mod session_rights;
 #[path = "session_search_json.rs"]

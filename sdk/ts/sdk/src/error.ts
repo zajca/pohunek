@@ -54,6 +54,7 @@ export const ClientErrorCode = {
   SessionListTreeFiltersUnsupported: "session_list_tree_filters_unsupported",
   SessionRetentionSelectorUnsupported: "session_retention_selector_unsupported",
   SessionRemoveTreeUnsupported: "session_remove_tree_unsupported",
+  SessionLossGroupsUnsupported: "session_loss_groups_unsupported",
   SessionSearchUnsupported: "session_search_unsupported",
   CommandUnsupported: "command_unsupported",
   PackageInstallCommandsUnsupported: "package_install_commands_unsupported",
@@ -88,6 +89,7 @@ export type ClientErrorKind =
   | "sessionListTreeFiltersUnsupported"
   | "sessionRetentionSelectorUnsupported"
   | "sessionRemoveTreeUnsupported"
+  | "sessionLossGroupsUnsupported"
   | "sessionSearchUnsupported"
   | "commandUnsupported"
   | "packageInstallCommandsUnsupported";
@@ -488,6 +490,25 @@ export class ClientError extends Error {
       protocolError(
         ClientErrorClass.Daemon,
         ClientErrorCode.SessionRemoveTreeUnsupported,
+        msg,
+        "upgrade the daemon, then retry",
+      ),
+    );
+  }
+
+  /**
+   * The daemon does not advertise `session_loss_groups_supported`, so it would
+   * answer `method_not_found`; the client refuses to send the listing.
+   */
+  public static sessionLossGroupsUnsupported(host: string | undefined): ClientError {
+    const target = daemonTarget(host);
+    const msg = `${target} predates session.loss_groups; nothing was sent`;
+    return new ClientError(
+      "sessionLossGroupsUnsupported",
+      msg,
+      protocolError(
+        ClientErrorClass.Daemon,
+        ClientErrorCode.SessionLossGroupsUnsupported,
         msg,
         "upgrade the daemon, then retry",
       ),

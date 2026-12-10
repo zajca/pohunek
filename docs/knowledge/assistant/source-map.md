@@ -39,6 +39,9 @@ Current CLI and command surface:
 - `crates/cli/src/commands/attach.rs`
 - `crates/cli/src/commands/health.rs`
 - `crates/cli/src/commands/session.rs`
+- `crates/cli/src/commands/session_recover.rs` — `session lost` and `session recover`:
+  the selectors, the preflight-driven plan, the sequential resume loop and the
+  exit status.
 - `crates/cli/src/commands/project.rs`
 - `crates/cli/src/commands/notifications.rs`
 - `crates/cli/src/commands/host_fanout.rs`
@@ -545,6 +548,11 @@ Daemon, sessions, integrations, and project state:
   rule behind `session_right_denied`.
 - `crates/daemon/src/session/adopt.rs` — `session.adopt`: the owner-only parent
   change and the cascade registration that refuses it inside a `remove_tree`.
+- `crates/daemon/src/session/loss_group.rs` — the loss group a lost runtime
+  joins: the startup pass, the live window and the first-classification stamp.
+- `crates/daemon/src/session/recovery_preflight.rs` — the pre-launch checks of a
+  native recovery, shared by `session.resume` and `session.loss_groups`
+  (`preflight`); it writes and launches nothing.
 - `crates/daemon/src/agent/profile/rights.rs` — the profile `[rights]` table
   (`owner_equivalent`, `spawn_profiles`).
 - `crates/daemon/src/session/turn_wait.rs` — `session.wait_turn`: edge-triggered
@@ -843,6 +851,9 @@ Protocol contracts and transport:
 - `crates/client/src/discovery.rs`
 
 - `crates/client/src/lib.rs`
+- `crates/client/src/recover.rs` — `Client::recover_sessions`, the sequential
+  `session.resume` loop and its `recovered`, `refused`, `skipped` and
+  `outcome_unknown` member outcomes.
 - `crates/client/src/local_socket.rs` — `local_socket_path()` and its typed
   `LocalSocketUnresolvable`, `LocalSocketPathInvalid` and `LocalSocketUnsafe`
   errors, resolved and verified through `crates/platform/src/paths/mod.rs`.
@@ -879,6 +890,8 @@ Protocol contracts and transport:
 - `crates/protocol/src/runtime_id.rs`
 - `crates/protocol/src/session.rs`
 - `crates/protocol/src/project.rs`
+- `crates/protocol/src/recovery.rs` — `session.loss_groups` params and result,
+  `LossGroup`, `RecoveryCandidate`, `RecoveryOutcome` and `RecoveryRelaunch`.
 - `crates/protocol/src/capabilities.rs`
 - `crates/protocol/src/integration.rs`
 - `crates/protocol/src/error.rs`

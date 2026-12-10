@@ -99,6 +99,8 @@ mod remote_tcp;
 mod resize_after_restart;
 #[path = "runtime_drop_wedged_blocking.rs"]
 mod runtime_drop_wedged_blocking;
+#[path = "service_config_start.rs"]
+mod service_config_start;
 #[path = "session_owner_death.rs"]
 mod session_owner_death;
 #[path = "session_policy_file.rs"]
@@ -147,6 +149,8 @@ mod store_schema_20;
 mod store_schema_21;
 #[path = "store_schema_22.rs"]
 mod store_schema_22;
+#[path = "store_schema_23.rs"]
+mod store_schema_23;
 #[path = "store_schema_5.rs"]
 mod store_schema_5;
 #[path = "store_schema_6.rs"]

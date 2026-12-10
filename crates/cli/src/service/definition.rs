@@ -119,6 +119,7 @@ pub(crate) fn config_with_search_path(
         subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
         memory_bounds: pohunek_service_config::MemoryBounds::default(),
         memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
+        loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
         open_files: settings::OPEN_FILES,
     })?)
 }

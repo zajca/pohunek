@@ -1136,6 +1136,8 @@ fn session_info_orders_buffered_agent_state_against_its_activity_cursor() {
         loss_reason: None,
         exit: None,
         loss_cause: None,
+        loss_detected_at: None,
+        loss_group: None,
         generation_recorded: None,
     };
     let event =
@@ -4025,6 +4027,7 @@ fn host_capabilities_json_shape_roundtrips() {
         session_list_tree_filters_supported: true,
         session_retention_selector_supported: true,
         session_remove_tree_supported: false,
+        session_loss_groups_supported: false,
         session_adopt_supported: false,
         session_screen_links_supported: false,
         subscribe_heartbeat: None,

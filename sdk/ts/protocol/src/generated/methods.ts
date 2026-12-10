@@ -80,6 +80,8 @@ import type {
   SessionInputParams,
   SessionInputResult,
   SessionListParams,
+  SessionLossGroupsParams,
+  SessionLossGroupsResult,
   SessionNewParams,
   SessionNewResult,
   SessionOutputParams,
@@ -166,6 +168,7 @@ export interface Methods {
   "session.input": { params: SessionInputParams; output: SessionInputResult };
   "session.inspect": { params: SessionId; output: SessionInfo };
   "session.list": { params: SessionListParams; output: SessionInfo[] };
+  "session.loss_groups": { params: SessionLossGroupsParams; output: SessionLossGroupsResult };
   "session.new": { params: SessionNewParams; output: SessionNewResult };
   "session.output": { params: SessionOutputParams; output: SessionOutputResult };
   "session.read": { params: SessionReadParams; output: SessionReadResult };
@@ -236,6 +239,7 @@ export const METHOD_NAMES = [
   "session.input",
   "session.inspect",
   "session.list",
+  "session.loss_groups",
   "session.new",
   "session.output",
   "session.read",

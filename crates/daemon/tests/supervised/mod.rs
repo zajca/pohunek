@@ -849,6 +849,8 @@ impl Installation {
                 loss_reason: runtime.reason.clone(),
                 exit: None,
                 loss_cause: None,
+                loss_detected_at: None,
+                loss_group: None,
                 generation_recorded: None,
             }),
             cols: 80,
@@ -1265,6 +1267,7 @@ fn service_config(
         subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
         memory_bounds: pohunek_service_config::MemoryBounds::default(),
         memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
+        loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
         open_files: OPEN_FILES,
     })
     .expect("valid service configuration")

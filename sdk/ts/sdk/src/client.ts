@@ -16,8 +16,11 @@ import {
   type ProtocolVersionRange,
   type SessionDetectionParams,
   type SessionDetectionResult,
+  type SessionId,
   type SessionInfo,
   type SessionListParams,
+  type SessionLossGroupsParams,
+  type SessionLossGroupsResult,
   type SessionOutputParams,
   type SessionOutputResult,
   type SessionInputParams,
@@ -40,6 +43,7 @@ import { decodeResponse, type Request, type Response } from "./envelope";
 import { decodeHostGovernanceInspect } from "./governance";
 import { hasValidWireOrigin, type RequestOrigin } from "./origin";
 import { compareStrings, everyPage, PROJECT_LIST, SESSION_LIST, type PageSource } from "./paging";
+import { runRecovery, type MemberRecovery, type RecoverSessionsOptions } from "./recover";
 import { Subscription } from "./subscription";
 import type { ConnectOptions, ControlChannel, ResolvedConnectOptions, Transport } from "./transport";
 import {
@@ -340,6 +344,27 @@ export class Client {
     return this.callDedicated("session.search", params, budget);
   }
 
+  /**
+   * Lists the sessions the host lost, grouped by loss group. The request is
+   * refused before it is sent when the daemon does not advertise
+   * `session_loss_groups_supported`.
+   */
+  public async sessionLossGroups(params: SessionLossGroupsParams): Promise<SessionLossGroupsResult> {
+    return this.call("session.loss_groups", params);
+  }
+
+  /**
+   * Resumes `ids` one at a time, in the order given, through `session.resume`.
+   * A refusal or an unknown outcome is recorded and the next session still runs.
+   * `onEach` sees every member as soon as its outcome is known.
+   */
+  public async recoverSessions(
+    ids: readonly SessionId[],
+    options: RecoverSessionsOptions = {},
+  ): Promise<MemberRecovery[]> {
+    return runRecovery(ids, (params) => this.call("session.resume", params), options);
+  }
+
   public async sessionOutput(params: SessionOutputParams): Promise<SessionOutputResult> {
     if (params.wait_ms !== undefined) {
       return this.callDedicated("session.output", params, params.wait_ms);
@@ -535,6 +560,12 @@ export class Client {
       await this.requireCapability(connection, {
         flag: "session_remove_tree_supported",
         unsupported: (host) => ClientError.sessionRemoveTreeUnsupported(host),
+      });
+    }
+    if (request.method === "session.loss_groups") {
+      await this.requireCapability(connection, {
+        flag: "session_loss_groups_supported",
+        unsupported: (host) => ClientError.sessionLossGroupsUnsupported(host),
       });
     }
     // A daemon that predates `session.search` answers `method_not_found`; the

@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "loss_groups.rs"]
+mod loss_groups;
+
 const LAUNCH: &str = "fixture-claude-launch";
 const CLEAR: &str = "fixture-claude-clear";
 const SELECTED: &str = "fixture-claude-selected";
@@ -49,7 +52,7 @@ struct ClaudeRig {
     _bin: TestDir,
     _state: TestDir,
     cwd: TestDir,
-    _agents: TestDir,
+    agents: TestDir,
     _config: TestDir,
 }
 
@@ -209,7 +212,7 @@ impl ClaudeRig {
             _bin: bin,
             _state: state,
             cwd,
-            _agents: agents,
+            agents,
             _config: config,
         }
     }

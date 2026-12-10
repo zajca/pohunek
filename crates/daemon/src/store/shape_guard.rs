@@ -84,6 +84,7 @@ const SHAPE_SNAPSHOTS: &[(u32, &str)] = &[
     (20, include_str!("fixtures/shape/schema-20.txt")),
     (21, include_str!("fixtures/shape/schema-21.txt")),
     (22, include_str!("fixtures/shape/schema-22.txt")),
+    (23, include_str!("fixtures/shape/schema-23.txt")),
 ];
 
 /// A profile revision: 64 lowercase hex digits.
@@ -253,6 +254,8 @@ fn session_json_with(recovery: &Value) -> Value {
                 "last_connected_at": "2026-01-01T00:00:01Z",
                 "loss_reason": "none",
                 "loss_cause": "user_manager_lost",
+                "loss_detected_at": "2026-01-01T00:00:03Z",
+                "loss_group": "lg-01J0000000000000000000000A",
                 "exit": {
                     "cause": "oom_kill",
                     "signal": 15,
@@ -544,12 +547,16 @@ fn assert_every_field_is_reviewed(
         loss_reason,
         exit,
         loss_cause,
+        loss_detected_at,
+        loss_group,
         generation_recorded: _,
     }) = session_runtime
     {
         let _: &RuntimeState = runtime_state;
         let _: &Option<String> = loss_reason;
         let _: &Option<String> = loss_cause;
+        let _: &Option<String> = loss_detected_at;
+        let _: &Option<String> = loss_group;
         if let Some(protocol::RuntimeExit {
             cause,
             signal: _,
@@ -895,6 +902,8 @@ const ABSOLUTE_FREE: &[&str] = &[
     "session.info.runtime.exit.oom_killer",
     "session.info.runtime.exit.ended_at",
     "session.info.runtime.loss_cause",
+    "session.info.runtime.loss_detected_at",
+    "session.info.runtime.loss_group",
     "session.info.subagents[].id",
     "session.info.subagents[].parent_id",
     "session.info.subagents[].provider",
@@ -944,7 +953,8 @@ const ABSOLUTE_FREE: &[&str] = &[
 /// digests, provider strings, argument literals, user metadata (`metadata.*`),
 /// and the open-string fields an older reader cannot reject
 /// (`transaction.phase`, `runtime.reason`, `info.runtime.loss_reason`,
-/// `info.runtime.loss_cause`, `info.runtime.exit.cause`, `exit.oom_killer`,
+/// `info.runtime.loss_cause`, `info.runtime.loss_detected_at`,
+/// `info.runtime.loss_group`, `info.runtime.exit.cause`, `exit.oom_killer`,
 /// `exit.ended_at`). Each entry lists the leaf paths it covers; an
 /// entry that matches no sample leaf fails the guard.
 fn free_text() -> Vec<Vec<String>> {

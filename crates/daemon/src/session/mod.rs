@@ -156,6 +156,7 @@ mod input;
 mod journal_gc;
 mod lag;
 mod launch_input;
+mod loss_group;
 use launch_input::LaunchSubject;
 mod native_attestation;
 mod native_repair;
@@ -174,6 +175,7 @@ mod profile_secret_env_tests;
 mod profile_use;
 mod read;
 mod reconcile;
+mod recovery_preflight;
 mod search;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use reconcile::worker_import_probe;
@@ -646,6 +648,10 @@ pub struct SessionRegistryConfig {
     /// `service.toml`). Defaults to
     /// [`pohunek_service_config::DEFAULT_WORKER_JOURNAL_MAX_AGE`].
     pub worker_journal_max_age: std::time::Duration,
+    /// How close in time two live losses must be detected to share a loss
+    /// group (`[recovery] loss_group_window_ms` of `service.toml`). Defaults to
+    /// [`pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW`].
+    pub loss_group_window: std::time::Duration,
     /// Debounce, dedupe window and record lifetime of the notification inbox
     /// (`[notifications]` of `service.toml`). Defaults to
     /// [`pohunek_service_config::DEFAULT_NOTIFICATION_SETTINGS`].
@@ -876,6 +882,7 @@ impl Default for SessionRegistryConfig {
             probe_clock: crate::capabilities::ProbeClock::default(),
             doctor_probe_budget: hostcheck::AGENT_RUNTIME_PROBE_BUDGET,
             worker_journal_max_age: pohunek_service_config::DEFAULT_WORKER_JOURNAL_MAX_AGE,
+            loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
             notification_settings: pohunek_service_config::DEFAULT_NOTIFICATION_SETTINGS,
             subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
             retention_policy_path: None,
@@ -928,6 +935,8 @@ struct SessionRegistryInner {
     /// Sessions shown only by an in-memory placeholder because the write of
     /// their classification failed, with the state and reason shown.
     unpersisted_classifications: std::sync::Mutex<HashMap<String, (RuntimeState, String)>>,
+    /// Stamps every runtime that becomes lost with its detection time and group.
+    loss_groups: loss_group::LossGroups,
     /// Where an approval notice on a session's terminal becomes attention;
     /// bound once by the daemon after the notification components exist.
     approval_notice_sink: std::sync::OnceLock<crate::notifications::ApprovalNoticeSink>,
@@ -2366,6 +2375,8 @@ fn exit_transition(
         runtime.loss_reason = None;
         runtime.exit = None;
         runtime.loss_cause = None;
+        runtime.loss_detected_at = None;
+        runtime.loss_group = None;
     }
     // A runtime that was unavailable ends as the terminal runtime it is.
     if matches!(candidate.runtime, RuntimeHandle::Unavailable(_)) {
@@ -3175,6 +3186,7 @@ impl SessionRegistry {
                 runtime_inventory: Mutex::new(Vec::new()),
                 create_claims: std::sync::Mutex::new(HashMap::new()),
                 unpersisted_classifications: std::sync::Mutex::new(HashMap::new()),
+                loss_groups: loss_group::LossGroups::new(config.loss_group_window),
                 approval_notice_sink: std::sync::OnceLock::new(),
                 unrecorded_exits: std::sync::Mutex::new(HashMap::new()),
                 pending_attaches: Mutex::new(HashMap::new()),
@@ -8595,6 +8607,8 @@ impl SessionRegistry {
             runtime.loss_reason = Some(WORKER_CONNECTION_LOST.to_owned());
             runtime.exit = None;
             runtime.loss_cause = None;
+            runtime.loss_detected_at = None;
+            runtime.loss_group = None;
         }
         entry.info.updated_at = timestamp_now();
         drop(sessions);
@@ -8635,7 +8649,11 @@ impl SessionRegistry {
             candidate.runtime = RuntimeHandle::Unavailable(state);
             candidate.info.background = None;
             if let Some(runtime) = candidate.info.runtime.as_mut() {
+                let was_lost = runtime.state == RuntimeState::Lost;
                 classification.apply_exit(runtime);
+                self.inner
+                    .loss_groups
+                    .stamp(runtime, state, was_lost, &timestamp_now());
                 runtime.state = state;
                 runtime.loss_reason = Some(reason.to_owned());
             }
@@ -8737,6 +8755,8 @@ impl SessionRegistry {
                 runtime.loss_reason = None;
                 runtime.exit = None;
                 runtime.loss_cause = None;
+                runtime.loss_detected_at = None;
+                runtime.loss_group = None;
             }
             candidate.info.updated_at = timestamp_now();
             (base, candidate)
@@ -10013,6 +10033,10 @@ fn validate_new_params(params: &SessionNewParams) -> Result<(), ProtocolError> {
 /// # Errors
 ///
 /// Returns `bad_request` for an invalid session name.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one struct literal initializes every field of the intent record"
+)]
 fn create_intent_record(
     id: &SessionId,
     params: &SessionNewParams,
@@ -10055,6 +10079,8 @@ fn create_intent_record(
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         }),
         cols: params.cols,

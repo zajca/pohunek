@@ -622,6 +622,8 @@ impl SessionRegistry {
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         });
         record.info.updated_at = now;
@@ -1068,6 +1070,11 @@ impl SessionRegistry {
         }
         let state = classification.state();
         let now = timestamp_now();
+        let was_lost = record
+            .info
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.state == RuntimeState::Lost);
         let runtime = record.info.runtime.get_or_insert(SessionRuntime {
             state,
             runtime_generation: protocol::RuntimeGeneration::new(1),
@@ -1078,9 +1085,12 @@ impl SessionRegistry {
             loss_reason: Some(reason.to_owned()),
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         });
         classification.apply_exit(runtime);
+        self.inner.loss_groups.stamp(runtime, state, was_lost, &now);
         runtime.state = state;
         runtime.loss_reason = (state != RuntimeState::Terminal).then(|| reason.to_owned());
         record.runtime.state = state;
@@ -1288,6 +1298,8 @@ impl SessionRegistry {
                         loss_reason: None,
                         exit: None,
                         loss_cause: None,
+                        loss_detected_at: None,
+                        loss_group: None,
                         generation_recorded: None,
                     })
                     .state = RuntimeState::Terminal;

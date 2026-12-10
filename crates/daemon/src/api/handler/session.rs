@@ -8,11 +8,12 @@
 use protocol::{
     ErrorClass, ProtocolError, Request, Response, SessionAdoptParams, SessionAttachParams,
     SessionDetachParams, SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams,
-    SessionListParams, SessionNewParams, SessionNewResult, SessionOutputParams, SessionReadParams,
-    SessionReleaseAgentParams, SessionRemoveTreeParams, SessionRenameParams,
-    SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
-    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionSearchParams, SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
+    SessionListParams, SessionLossGroupsParams, SessionNewParams, SessionNewResult,
+    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveTreeParams,
+    SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams,
+    SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
+    SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionWaitParams,
+    SessionWaitTurnParams,
 };
 
 use super::audit;
@@ -260,6 +261,22 @@ pub(super) async fn handle_session_remove_tree(
         Err(err) => return error_value(request, err),
     };
     match crate::session::remove_tree::remove_tree(sessions, &params).await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.loss_groups`: list the lost sessions by loss group, with the
+/// recovery preflight when asked. Read-only.
+pub(super) async fn handle_session_loss_groups(
+    request: &Request,
+    sessions: &SessionRegistry,
+) -> Response {
+    let params = match parse_optional_params::<SessionLossGroupsParams>(request) {
+        Ok(params) => params,
+        Err(err) => return error_value(request, err),
+    };
+    match sessions.loss_groups(&params).await {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

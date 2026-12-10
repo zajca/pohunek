@@ -2218,6 +2218,8 @@ async fn replacement_registry_preserves_native_recovery_binding() {
             loss_reason: None,
             exit: None,
             loss_cause: None,
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         }),
         cols: 80,
@@ -2328,6 +2330,8 @@ async fn replacement_registry_preserves_native_recovery_binding() {
                     loss_reason: None,
                     exit: None,
                     loss_cause: None,
+                    loss_detected_at: None,
+                    loss_group: None,
                     generation_recorded: None,
                 }),
                 ..info
@@ -3804,6 +3808,8 @@ fn identity_record() -> SessionRecord {
                 loss_reason: None,
                 exit: None,
                 loss_cause: None,
+                loss_detected_at: None,
+                loss_group: None,
                 generation_recorded: None,
             }),
             cols: 80,
@@ -8032,6 +8038,8 @@ generation "$1"
             loss_reason: Some("runtime_lost".to_owned()),
             exit: None,
             loss_cause: Some("host_restarted".to_owned()),
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         });
         store.record_session(&record).expect("store failed+lost");
@@ -17859,6 +17867,8 @@ mod previous_release {
                 ended_at: None,
             }),
             loss_cause: Some("user_manager_lost".to_owned()),
+            loss_detected_at: None,
+            loss_group: None,
             generation_recorded: None,
         });
         store.record_session(&record).expect("store failed+lost");

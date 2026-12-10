@@ -60,6 +60,8 @@ fn lost_runtime(exit: Option<RuntimeExit>) -> SessionRuntime {
         loss_reason: Some("runtime_lost".to_owned()),
         exit,
         loss_cause: None,
+        loss_detected_at: None,
+        loss_group: None,
         generation_recorded: None,
     }
 }

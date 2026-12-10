@@ -847,7 +847,7 @@ impl Client {
     }
 
     /// Route of the remote host this client talks to, `None` for the local daemon.
-    fn remote_host(&self) -> Option<&str> {
+    pub(crate) fn remote_host(&self) -> Option<&str> {
         match &self.endpoint {
             Endpoint::Remote { host, .. } => Some(host),
             Endpoint::Local(_) => None,
@@ -1768,7 +1768,7 @@ impl Client {
             .await
     }
 
-    async fn call_dedicated<M>(
+    pub(crate) async fn call_dedicated<M>(
         &self,
         params: M::Params,
         wire_timeout_ms: u32,
