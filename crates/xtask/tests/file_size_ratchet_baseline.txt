@@ -22,7 +22,7 @@ crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8607
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
-crates/daemon/src/session/mod.rs 11706
+crates/daemon/src/session/mod.rs 11704
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6245
 crates/daemon/src/session/reconcile.rs 3466
 crates/daemon/src/session/reconcile/tests.rs 19237
