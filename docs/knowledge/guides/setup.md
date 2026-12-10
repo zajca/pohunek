@@ -337,7 +337,11 @@ fails; optional capabilities are at most `warn`.
 
 Linux: `bin:git` (required), `bin:codex`, `bin:claude`, the socket, state and
 log directory writability checks, one `<overlay>_cli` check per configured
-overlay (`netbird_cli` for the default NetBird overlay), and `schema_version`.
+overlay (`netbird_cli` for the default NetBird overlay), `overlay_coexistence`
+(a warning, only when `overlays.toml` lists both `netbird` and `tailscale`: the
+Tailscale client's firewall rule drops NetBird traffic until it is removed, see
+[Run NetBird and Tailscale together](tailscale.md#run-netbird-and-tailscale-together);
+macOS never reports it), and `schema_version`.
 The provider and port the remote listener uses come from the optional
 `overlays.toml`; see [Remote hosts](remote-hosts.md#overlay-configuration).
 A provider CLI that is missing or untrusted fails its check when

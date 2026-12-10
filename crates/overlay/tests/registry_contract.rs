@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use overlay::{
     BindAddrError, CandidateIdentity, ConfiguredTransport, DiscoveredPeer, ExternalIdentity,
-    ExternalIdentityKind, OverlayError, OverlayFuture, OverlayId, OverlayRegistry,
+    ExternalIdentityKind, HostTarget, OverlayError, OverlayFuture, OverlayId, OverlayRegistry,
     OverlayTransport, RegistryError, ResolvedPeer, ResolvedSelector,
 };
 
@@ -18,6 +19,8 @@ struct MemoryTransport {
     peer_id_resolutions: HashMap<String, Result<ResolvedPeer, OverlayError>>,
     fqdn_resolutions: HashMap<String, Result<ResolvedPeer, OverlayError>>,
     own_names: Vec<String>,
+    /// How many times the registry listed this overlay's peers.
+    peer_listings: Arc<AtomicUsize>,
 }
 
 impl MemoryTransport {
@@ -31,6 +34,7 @@ impl MemoryTransport {
             peer_id_resolutions: HashMap::new(),
             fqdn_resolutions: HashMap::new(),
             own_names: Vec::new(),
+            peer_listings: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -48,6 +52,7 @@ impl MemoryTransport {
             peer_id_resolutions: HashMap::new(),
             fqdn_resolutions: HashMap::new(),
             own_names: Vec::new(),
+            peer_listings: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -186,6 +191,7 @@ impl OverlayTransport for MemoryTransport {
     }
 
     fn discover_peers(&self) -> OverlayFuture<'_, Vec<DiscoveredPeer>> {
+        self.peer_listings.fetch_add(1, Ordering::SeqCst);
         let result = self.listener.clone().map(|_| self.peers.clone());
         Box::pin(async move { result })
     }
@@ -267,9 +273,10 @@ async fn qualified_host_uses_only_named_overlay_and_its_port() {
     let mut first = MemoryTransport::new("first", listener);
     first.add_member(address);
     first.add_peer("build", Some("first-build"), Some(address));
+    let second_address = "100.64.0.3".parse().expect("second peer address");
     let mut second = MemoryTransport::new("second", listener);
-    second.add_member(address);
-    second.add_peer("build", Some("second-build"), Some(address));
+    second.add_member(second_address);
+    second.add_peer("build", Some("second-build"), Some(second_address));
     let registry = OverlayRegistry::new(vec![configured(first, 17001), configured(second, 17002)])
         .expect("registry");
 
@@ -279,10 +286,131 @@ async fn qualified_host_uses_only_named_overlay_and_its_port() {
         .expect("qualified host");
     assert_eq!(route.overlay.as_str(), "second");
     assert_eq!(route.peer_id.as_deref(), Some("second-build"));
-    assert_eq!(route.addr, SocketAddr::new(address, 17002));
+    assert_eq!(route.addr, SocketAddr::new(second_address, 17002));
     assert!(matches!(
         registry.resolve_host("missing:build").await,
         Err(RegistryError::OverlayNotConfigured(id)) if id.as_str() == "missing"
+    ));
+}
+
+/// A qualified host whose address another overlay reports for a peer or for
+/// this machine is refused, because a dial to it may leave through the other
+/// overlay's interface. An unreadable other overlay has no route to conflict
+/// with.
+#[tokio::test]
+async fn qualified_host_is_refused_when_another_overlay_reports_its_address() {
+    let listener = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let shared: IpAddr = "100.64.0.2".parse().expect("shared address");
+    let mut first = MemoryTransport::new("first", listener);
+    first.add_member(shared);
+    first.add_peer("build", Some("first-build"), Some(shared));
+    let mut second = MemoryTransport::new("second", listener);
+    second.add_member(shared);
+    second.add_peer("other", Some("second-other"), Some(shared));
+    let registry = OverlayRegistry::new(vec![configured(first, 17001), configured(second, 17002)])
+        .expect("registry");
+
+    let refused = registry
+        .resolve_host("first:build")
+        .await
+        .expect_err("a shared address is refused");
+    assert!(matches!(
+        &refused,
+        RegistryError::AddressShared { host, address, overlays }
+            if host == "first:build"
+                && *address == shared
+                && overlays.iter().map(OverlayId::as_str).eq(["second"])
+    ));
+    assert!(matches!(
+        registry.resolve_target("first:build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+    assert!(matches!(
+        registry.resolve_host("build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+    assert!(matches!(
+        registry.resolve_target("build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+
+    let mut alone = MemoryTransport::new("first", listener);
+    alone.add_member(shared);
+    alone.add_peer("build", Some("first-build"), Some(shared));
+    let registry = OverlayRegistry::new(vec![
+        configured(alone, 17001),
+        configured(MemoryTransport::unavailable("down"), 17002),
+    ])
+    .expect("registry with a failed overlay");
+    let route = registry
+        .resolve_host("first:build")
+        .await
+        .expect("a failed overlay reports no address");
+    assert_eq!(route.addr, SocketAddr::new(shared, 17001));
+}
+
+/// An overlay that already failed while a bare name was resolved is not read
+/// again to cross-check the winning address: a provider that hangs costs one
+/// deadline, not two.
+#[tokio::test]
+async fn a_failed_overlay_is_not_read_again_for_a_bare_name() {
+    let listener = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let address: IpAddr = "100.64.0.2".parse().expect("peer address");
+    let mut healthy = MemoryTransport::new("first", listener);
+    healthy.add_member(address);
+    healthy.add_peer("build", Some("first-build"), Some(address));
+    let failed = MemoryTransport::unavailable("second");
+    let listings = Arc::clone(&failed.peer_listings);
+    let registry =
+        OverlayRegistry::new(vec![configured(healthy, 17001), configured(failed, 17002)])
+            .expect("registry");
+
+    let (route, failures) = registry
+        .resolve_host_noted("build")
+        .await
+        .expect("the healthy overlay resolves the name");
+    assert_eq!(route.addr, SocketAddr::new(address, 17001));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let (target, failures) = registry
+        .resolve_target_noted("build")
+        .await
+        .expect("the healthy overlay resolves the target");
+    assert!(matches!(target, HostTarget::Remote(_)));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+
+    assert_eq!(listings.load(Ordering::SeqCst), 0);
+}
+
+/// An overlay whose resolution failed although its state was readable, such as
+/// a disconnected peer, still lists its addresses and is still cross-checked.
+#[tokio::test]
+async fn a_readable_overlay_that_failed_the_name_is_still_cross_checked() {
+    let listener = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let shared: IpAddr = "100.64.0.2".parse().expect("shared address");
+    let mut healthy = MemoryTransport::new("first", listener);
+    healthy.add_member(shared);
+    healthy.add_peer("build", Some("first-build"), Some(shared));
+    let mut stale = MemoryTransport::new("second", listener);
+    stale.add_member(shared);
+    stale.add_peer("other", Some("second-other"), Some(shared));
+    stale.resolutions.insert(
+        "build".to_owned(),
+        Err(OverlayError::PeerNotConnected {
+            host: "build".to_owned(),
+            overlay: stale.id.clone(),
+            state: "Disconnected".to_owned(),
+        }),
+    );
+    let registry = OverlayRegistry::new(vec![configured(healthy, 17001), configured(stale, 17002)])
+        .expect("registry");
+
+    assert!(matches!(
+        registry.resolve_host("build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+    assert!(matches!(
+        registry.resolve_target("build").await,
+        Err(RegistryError::AddressShared { .. })
     ));
 }
 
@@ -379,12 +507,27 @@ async fn ipv6_literals_distinguish_unqualified_peers_qualifiers_and_socket_addre
                 && candidates.iter().map(|c| c.overlay.as_str()).eq(["first", "second"])
     ));
 
+    // The same address on both overlays is refused even when qualified.
+    assert!(matches!(
+        registry.resolve_host("second:fd00::2").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+
+    let other: IpAddr = "fd00::3".parse().expect("second peer address");
+    let mut first = MemoryTransport::new("first", listener);
+    first.add_member(address);
+    first.add_peer("fd00::2", Some("first-v6"), Some(address));
+    let mut second = MemoryTransport::new("second", listener);
+    second.add_member(other);
+    second.add_peer("fd00::3", Some("second-v6"), Some(other));
+    let registry = OverlayRegistry::new(vec![configured(first, 17001), configured(second, 17002)])
+        .expect("distinct addresses");
     let route = registry
-        .resolve_host("second:fd00::2")
+        .resolve_host("second:fd00::3")
         .await
         .expect("qualified IPv6 peer");
     assert_eq!(route.overlay.as_str(), "second");
-    assert_eq!(route.addr, SocketAddr::new(address, 17002));
+    assert_eq!(route.addr, SocketAddr::new(other, 17002));
     assert!(matches!(
         registry.resolve_host("[fd00::2]:17002").await,
         Err(RegistryError::InvalidQualifiedHost(host)) if host == "[fd00::2]:17002"

@@ -2,7 +2,8 @@
 //!
 //! The checks are generic over the overlay id: a caller probes its configured
 //! `OverlayRegistry` and passes the [`OverlayDiagnostic`]s in, so a new provider
-//! gets its checks without a change here.
+//! gets its checks without a change here. The one provider-pair rule is
+//! [`coexistence_checks`], which knows the `netbird` and `tailscale` ids.
 //!
 //! Two kinds of check come out of one diagnostic:
 //!
@@ -29,6 +30,29 @@ const LISTENER_CHECK_SUFFIX: &str = "_listener";
 
 /// Start of a listener check detail; the configured port follows up to `;`.
 const LISTENER_PORT_PREFIX: &str = "port=";
+
+/// Name of the check that warns about running `NetBird` and Tailscale together.
+const COEXISTENCE_CHECK: &str = "overlay_coexistence";
+
+/// Overlay id of `NetBird`; equals `netbird::NETBIRD_OVERLAY_ID`. `hostcheck`
+/// depends on `overlay` only, so the provider crates are not imported, and the
+/// CLI coexistence scenarios pin the equality end to end.
+const NETBIRD_ID: &str = "netbird";
+
+/// Overlay id of Tailscale; equals `overlay_tailscale::TAILSCALE_OVERLAY_ID`.
+const TAILSCALE_ID: &str = "tailscale";
+
+/// Detail of the coexistence warning. It states that the rule's state cannot be
+/// read without root, and names both ways to remove it with their cost.
+const COEXISTENCE_DETAIL: &str = "netbird and tailscale are both configured. On Linux the \
+Tailscale client installs a firewall rule that drops traffic from 100.64.0.0/10 that is not \
+Tailscale traffic, so NetBird traffic on this host is dropped while the rule is active. \
+Pohunek cannot tell whether it is active, because reading the firewall rules needs root. \
+Remove the rule with the tailnet policy node attribute disable-linux-cgnat-drop-rule, or run \
+Tailscale with --netfilter-mode=nodivert, which takes precedence and leaves all firewall \
+management to you. Either way this removes Tailscale's anti-spoofing protection for \
+100.64.0.0/10; keep reverse-path filtering enabled. See \"Run NetBird and Tailscale together\" \
+in the Tailscale guide.";
 
 /// The configured overlays a doctor probe reports on.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +95,32 @@ pub fn cli_checks(overlays: OverlayChecks<'_>) -> Vec<DoctorCheck> {
         .iter()
         .map(|diagnostic| cli_check(diagnostic, overlays.from_file))
         .collect()
+}
+
+/// The `overlay_coexistence` check when the Linux host configures `NetBird` and
+/// Tailscale together, and nothing otherwise.
+///
+/// The check is keyed on the configured ids, not on CLI health: the Tailscale
+/// rule matters as soon as Tailscale is installed. The detail is one constant
+/// without host data, so the CLI/daemon merge keeps a single row. Callers add it
+/// to the Linux list only; macOS installs no such rule.
+#[must_use]
+pub fn coexistence_checks(overlays: OverlayChecks<'_>) -> Vec<DoctorCheck> {
+    let configured = |id: &str| {
+        overlays
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.overlay.as_str() == id)
+    };
+    if configured(NETBIRD_ID) && configured(TAILSCALE_ID) {
+        vec![DoctorCheck::new(
+            COEXISTENCE_CHECK,
+            DoctorStatus::Warn,
+            COEXISTENCE_DETAIL,
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 /// One `overlay_<overlay>_listener` check per configured overlay.

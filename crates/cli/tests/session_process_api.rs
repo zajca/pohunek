@@ -2670,11 +2670,9 @@ fn host_commands_treat_the_machines_own_overlay_name_as_local() {
     );
     let table = utf8(&listed.stdout);
     let first_row = table.lines().nth(1).expect("a row below the header");
-    assert_eq!(
-        first_row.split_whitespace().take(3).collect::<Vec<_>>(),
-        ["fixture-self", "local", "local"],
-        "{table}"
-    );
+    let own_row = ["fixture-self", "netbird", SELF_FQDN, "local", "local"];
+    let first_cells = first_row.split_whitespace().take(5);
+    assert_eq!(first_cells.collect::<Vec<_>>(), own_row, "{table}");
 
     // With a stuck overlay CLI, the cached records, this machine's included,
     // print without waiting for it.
@@ -2692,11 +2690,9 @@ fn host_commands_treat_the_machines_own_overlay_name_as_local() {
     );
     let table = utf8(&listed.stdout);
     assert!(
-        table.lines().any(|row| row.split_whitespace().take(3).eq([
-            "fixture-self",
-            "local",
-            "local"
-        ])),
+        table
+            .lines()
+            .any(|row| row.split_whitespace().take(5).eq(own_row)),
         "{table}"
     );
     assert!(

@@ -5996,6 +5996,18 @@ Public exports:
   remote peers; the machine itself is added as a `local: true` record for each
   overlay that reports its identity, and clients that fan out add their
   Unix-socket target explicitly and skip that record.
+- `discover_hosts_report(registry, options)`: the same discovery as
+  `discover_hosts_with_options`, returned as a `DiscoveryReport { records,
+  failures }`. `failures` holds one `DiscoveryFailure { overlay, message }` per
+  configured overlay that failed or missed the deadline, in registry order.
+  A caller must not store a report with failures as a complete snapshot: the
+  CLI cache and the daemon cache skip it, so a recovered overlay's peers show up
+  on the next call.
+- `collect_resolution_notes(future)`: runs `future` and returns its output with
+  the notes the connection functions recorded on the same task when an
+  unqualified host name resolved on the healthy overlays while another
+  configured overlay failed. Outside such a scope nothing is recorded, and the
+  library never prints the notes.
 - Raw and attach helpers: `connect_raw*` and `attach_raw*`.
 
 Host configuration: `hosts.toml` in the same owner-private config directory
@@ -6063,7 +6075,7 @@ the CLI, the daemon and external Rust clients share. It reads
 `<config>/pohunek/overlays.toml` (`XDG_CONFIG_HOME`, else `~/.config`):
 
 ```toml
-providers = ["netbird"]   # exactly one overlay provider per host: "netbird" or "tailscale"
+providers = ["netbird"]   # "netbird", "tailscale" or both, each once; the order is the registry order
 port = 18722              # optional; TCP port of the remote control listener
 status_timeout_secs = 10  # optional; longest a provider status probe may run, 1..=120
 read_connect_timeout_ms = 1500  # optional; read-only connection setup and resolution, 100..=10000
@@ -6124,10 +6136,18 @@ the status lists for another peer, for this machine, or in any of the peer's
 addresses (a Tailscale node lists several) is never a route: a selector that reaches
 it fails as `overlay_host_ambiguous` naming every peer that lists it, and
 `host list` and `host discover` keep those peers as `candidate` records without
-an address and with `reason = "address_ambiguous"`. `providers` takes
-exactly one known id (`netbird` or `tailscale`); several providers on one host are not
-supported yet and fail with a message that points to
-[#1113](https://github.com/zajca/pohunek/issues/1113). The environment variable
+an address and with `reason = "address_ambiguous"`. An address that peers of
+two overlays (or a peer and this machine's own address on another overlay) both
+list is withheld the same way across overlays, and a bare name or
+`<overlay>:<selector>` that resolves to such an address fails as `overlay_host_ambiguous`. `providers`
+takes a non-empty list of known ids (`netbird`, `tailscale`), each at most once,
+so one host can run both; an empty list, an unknown id and a repeated id fail
+with `overlay_configuration_invalid`. The `[netbird]` table is accepted whenever
+`netbird` is listed. On Linux with both ids, `pohunek doctor` and `daemon.doctor`
+report one `overlay_coexistence` warning about the Tailscale firewall rule
+that drops `100.64.0.0/10` traffic that is not Tailscale's (see the
+[Tailscale guide](knowledge/guides/tailscale.md#run-netbird-and-tailscale-together));
+macOS never reports it. The environment variable
 `POHUNEK_REMOTE_PORT` overrides `port` for development and tests; a service-started
 daemon does not receive it, so a port that must reach both the daemon and the
 CLI belongs in the file. Every failure, including an unusable
@@ -6217,7 +6237,10 @@ Connection APIs:
   provider's `resolve_selector` matches its own identity at the same steps as
   a peer's, so a name both carry is `overlay_host_ambiguous`, whose message
   lists every matching host and whose `recover` text names the
-  selector of each: provider-qualified for a peer, `local` for this machine. `local`, an
+  selector of each: provider-qualified for a peer, `local` for this machine.
+  When an unqualified name matches on two or more overlays, the hint lists
+  `<overlay>:<name>` first for each overlay that matched exactly one peer, then
+  the `peer~` and `fqdn~` forms. `local`, an
   unknown name, an unavailable provider, and a `@<port>` route answer `false`.
   `Client::connect` applies the same rule, so the CLI's alias table only saves
   a lookup (see `docs/cli.md`, host resolution).

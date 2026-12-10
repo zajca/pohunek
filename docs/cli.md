@@ -49,7 +49,16 @@ reads it. A `--host` that the command ignores, or that an explicit
 `<host>/<session-id>` overrides, is never looked up, so it cannot fail the
 command.
 
-`pohunek host list` and `host discover` show this machine first, named by its
+`pohunek host list` and `host discover` print the columns NAME, OVERLAY, FQDN,
+ROUTE, STATUS and VERSION. This machine's rows come first; the peers follow
+sorted by name (ASCII case-insensitive), so a machine that is on two overlays
+shows as two adjacent rows that differ in OVERLAY, FQDN and ROUTE. The rows are
+never merged. When a configured overlay is unavailable, its peers are not listed
+and one line `note: overlay <id> is unavailable (<reason>); its peers are not
+listed; run `pohunek doctor`` goes to stderr (`--json` keeps stdout a bare
+array); such a partial listing is never cached. A `--host` name that resolved
+while another overlay failed prints the same kind of note after the command's
+output. This machine's own record is named by its
 own overlay name, with route `local`. In `--json` it is one record per overlay
 that reports the machine's identity, marked `"local": true`, with `peer_id`
 `null`; peer records carry no `local` key. Its classification comes from the
@@ -227,13 +236,13 @@ references resolve on the *target* host.
 
 #### Overlay configuration
 
-A host works over one overlay provider. Without configuration that is NetBird
-on TCP port 18722. An owner-private `~/.config/pohunek/overlays.toml`
-(`$XDG_CONFIG_HOME/pohunek/overlays.toml`) names the provider and the port;
-both the CLI and the daemon read it:
+A host works over one overlay provider, or over NetBird and Tailscale together.
+Without configuration that is NetBird on TCP port 18722. An owner-private
+`~/.config/pohunek/overlays.toml` (`$XDG_CONFIG_HOME/pohunek/overlays.toml`)
+names the providers and the port; both the CLI and the daemon read it:
 
 ```toml
-providers = ["netbird"]   # exactly one provider: "netbird" or "tailscale"
+providers = ["netbird"]   # "netbird", "tailscale" or both, each once: ["netbird", "tailscale"]
 port = 18722              # optional, 1..=65535
 ```
 

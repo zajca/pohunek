@@ -92,6 +92,10 @@ mod notification_lifecycle_cut;
 mod notifications_list_paging;
 #[path = "notifications_watch.rs"]
 mod notifications_watch;
+#[path = "overlay_coexistence.rs"]
+mod overlay_coexistence;
+#[path = "overlay_coexistence_daemon.rs"]
+mod overlay_coexistence_daemon;
 #[path = "overlay_config.rs"]
 mod overlay_config;
 #[path = "overlay_diagnostics.rs"]

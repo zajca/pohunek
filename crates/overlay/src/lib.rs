@@ -214,6 +214,21 @@ pub enum RegistryError {
         /// so `candidates` is a lower bound.
         unlisted: bool,
     },
+    /// A host resolved to an address that another configured
+    /// overlay reports for one of its peers or for this machine, so a dial to it
+    /// could leave through the wrong overlay interface.
+    #[error(
+        "host '{host}' resolves to {address}, an address that another configured overlay also \
+         reports for a peer or for this machine"
+    )]
+    AddressShared {
+        /// User-provided host selector.
+        host: String,
+        /// The address both overlays report.
+        address: IpAddr,
+        /// The other overlays that report the address, in registry order.
+        overlays: Vec<OverlayId>,
+    },
     /// No configured overlay knows the requested host.
     #[error("host '{0}' was not found in any configured overlay")]
     HostUnknown(String),
@@ -880,8 +895,28 @@ impl OverlayRegistry {
     ///
     /// Returns typed unknown, ambiguous, or aggregated provider failures.
     pub async fn resolve_host(&self, host: &str) -> Result<OverlayRoute, RegistryError> {
+        self.resolve_host_noted(host).await.map(|(route, _)| route)
+    }
+
+    /// [`Self::resolve_host`] and the overlays that failed while the route was
+    /// still found on a healthy one.
+    ///
+    /// An unqualified selector resolves on the healthy overlays only; the
+    /// returned failures tell the caller that a failed overlay may have held a
+    /// peer of that name too. A provider-qualified selector returns none.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::resolve_host`].
+    pub async fn resolve_host_noted(
+        &self,
+        host: &str,
+    ) -> Result<(OverlayRoute, Vec<OverlayFailure>), RegistryError> {
         if host.parse::<IpAddr>().is_err() && host.contains(':') {
-            return self.resolve_qualified_host(host).await;
+            return self
+                .resolve_qualified_host(host)
+                .await
+                .map(|route| (route, Vec::new()));
         }
 
         let mut routes = Vec::new();
@@ -920,6 +955,7 @@ impl OverlayRegistry {
         }
         if collided {
             collisions.extend(routes.iter().map(route_candidate));
+            self.order_by_registry(&mut collisions);
             return Err(RegistryError::AmbiguousHost {
                 host: host.to_owned(),
                 candidates: collisions,
@@ -927,7 +963,12 @@ impl OverlayRegistry {
             });
         }
         match routes.len() {
-            1 => Ok(routes.remove(0)),
+            1 => {
+                let route = routes.remove(0);
+                self.refuse_shared_address(host, &route.overlay, &failures, route.addr.ip())
+                    .await?;
+                Ok((route, failures))
+            }
             count if count > 1 => Err(RegistryError::AmbiguousHost {
                 host: host.to_owned(),
                 candidates: routes.iter().map(route_candidate).collect(),
@@ -960,14 +1001,18 @@ impl OverlayRegistry {
             None => entry.transport.resolve_peer(selector).await,
         };
         match resolved {
-            Ok(peer) => Ok(OverlayRoute {
-                overlay,
-                peer_id: peer.peer_id,
-                display_name: peer.display_name,
-                fqdn: peer.fqdn,
-                addr: SocketAddr::new(peer.address, entry.port()),
-                expected_host_id: peer.expected_host_id,
-            }),
+            Ok(peer) => {
+                self.refuse_shared_address(host, &overlay, &[], peer.address)
+                    .await?;
+                Ok(OverlayRoute {
+                    overlay,
+                    peer_id: peer.peer_id,
+                    display_name: peer.display_name,
+                    fqdn: peer.fqdn,
+                    addr: SocketAddr::new(peer.address, entry.port()),
+                    expected_host_id: peer.expected_host_id,
+                })
+            }
             Err(OverlayError::HostUnknown { .. }) => {
                 Err(RegistryError::HostUnknown(host.to_owned()))
             }
@@ -986,6 +1031,78 @@ impl OverlayRegistry {
         }
     }
 
+    /// Orders `candidates` by the position of their overlay in the registry.
+    /// The sort is stable, so the candidates of one overlay keep their order.
+    fn order_by_registry(&self, candidates: &mut [HostCandidate]) {
+        candidates.sort_by_key(|candidate| {
+            self.entries()
+                .iter()
+                .position(|entry| entry.id() == &candidate.overlay)
+        });
+    }
+
+    /// Fails closed when `address`, resolved on `overlay`, is also reported by
+    /// another configured overlay for one of its peers or for this machine.
+    ///
+    /// Both control planes can assign from one range, so the kernel may send a
+    /// dial to the wrong interface. An overlay whose provider cannot be read
+    /// has no route to conflict with and is skipped; so is an overlay in
+    /// `failed` whose state could not be read during this resolution, which
+    /// would only spend its deadline again. An overlay that failed for another
+    /// reason, such as a disconnected peer, read its state and is still
+    /// checked. A registry with one overlay does no extra provider read.
+    async fn refuse_shared_address(
+        &self,
+        host: &str,
+        overlay: &OverlayId,
+        failed: &[OverlayFailure],
+        address: IpAddr,
+    ) -> Result<(), RegistryError> {
+        let unread = |entry: &ConfiguredTransport| {
+            failed.iter().any(|failure| {
+                failure.overlay == *entry.id()
+                    && matches!(
+                        failure.error,
+                        OverlayError::StateUnavailable { .. }
+                            | OverlayError::CliMissing { .. }
+                            | OverlayError::StateRestricted { .. }
+                    )
+            })
+        };
+        let others = self
+            .entries()
+            .iter()
+            .filter(|entry| entry.id() != overlay && !unread(entry));
+        let reads = join_all(
+            others
+                .map(|entry| async move { (entry.id().clone(), entry.discover_snapshot().await) }),
+        )
+        .await;
+        let overlays = reads
+            .into_iter()
+            .filter_map(|(other, read)| {
+                let snapshot = read.ok()?;
+                let listed = snapshot
+                    .peers
+                    .iter()
+                    .any(|peer| peer.addr.is_some_and(|addr| addr.ip() == address))
+                    || snapshot
+                        .local
+                        .is_some_and(|local| local.address == Some(address));
+                listed.then_some(other)
+            })
+            .collect::<Vec<_>>();
+        if overlays.is_empty() {
+            Ok(())
+        } else {
+            Err(RegistryError::AddressShared {
+                host: host.to_owned(),
+                address,
+                overlays,
+            })
+        }
+    }
+
     /// Resolve one unqualified or provider-qualified host to this machine or to
     /// one remote peer.
     ///
@@ -1000,8 +1117,26 @@ impl OverlayRegistry {
     /// Returns the typed unknown, ambiguous, or aggregated provider failures of
     /// [`Self::resolve_host`].
     pub async fn resolve_target(&self, host: &str) -> Result<HostTarget, RegistryError> {
+        self.resolve_target_noted(host)
+            .await
+            .map(|(target, _)| target)
+    }
+
+    /// [`Self::resolve_target`] and the overlays that failed while the target
+    /// was still found on a healthy one, as in [`Self::resolve_host_noted`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::resolve_target`].
+    pub async fn resolve_target_noted(
+        &self,
+        host: &str,
+    ) -> Result<(HostTarget, Vec<OverlayFailure>), RegistryError> {
         if host.parse::<IpAddr>().is_err() && host.contains(':') {
-            return self.resolve_qualified_target(host).await;
+            return self
+                .resolve_qualified_target(host)
+                .await
+                .map(|target| (target, Vec::new()));
         }
 
         let mut local_overlays = Vec::new();
@@ -1048,6 +1183,7 @@ impl OverlayRegistry {
                 identity: CandidateIdentity::this_machine(Some(host)),
             }));
             collisions.extend(routes.iter().map(route_candidate));
+            self.order_by_registry(&mut collisions);
             return Err(RegistryError::AmbiguousHost {
                 host: host.to_owned(),
                 candidates: collisions,
@@ -1055,10 +1191,15 @@ impl OverlayRegistry {
             });
         }
         if !local_overlays.is_empty() {
-            return Ok(HostTarget::Local);
+            return Ok((HostTarget::Local, failures));
         }
         match routes.len() {
-            1 => Ok(HostTarget::Remote(routes.remove(0))),
+            1 => {
+                let route = routes.remove(0);
+                self.refuse_shared_address(host, &route.overlay, &failures, route.addr.ip())
+                    .await?;
+                Ok((HostTarget::Remote(route), failures))
+            }
             count if count > 1 => Err(RegistryError::AmbiguousHost {
                 host: host.to_owned(),
                 candidates: routes.iter().map(route_candidate).collect(),
@@ -1092,14 +1233,18 @@ impl OverlayRegistry {
             .ok_or_else(|| RegistryError::OverlayNotConfigured(overlay.clone()))?;
         match entry.transport.resolve_selector(selector).await {
             Ok(ResolvedSelector::LocalHost) => Ok(HostTarget::Local),
-            Ok(ResolvedSelector::Peer(peer)) => Ok(HostTarget::Remote(OverlayRoute {
-                overlay,
-                peer_id: peer.peer_id,
-                display_name: peer.display_name,
-                fqdn: peer.fqdn,
-                addr: SocketAddr::new(peer.address, entry.port()),
-                expected_host_id: peer.expected_host_id,
-            })),
+            Ok(ResolvedSelector::Peer(peer)) => {
+                self.refuse_shared_address(host, &overlay, &[], peer.address)
+                    .await?;
+                Ok(HostTarget::Remote(OverlayRoute {
+                    overlay,
+                    peer_id: peer.peer_id,
+                    display_name: peer.display_name,
+                    fqdn: peer.fqdn,
+                    addr: SocketAddr::new(peer.address, entry.port()),
+                    expected_host_id: peer.expected_host_id,
+                }))
+            }
             Err(OverlayError::HostUnknown { .. }) => {
                 Err(RegistryError::HostUnknown(host.to_owned()))
             }

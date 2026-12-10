@@ -14,6 +14,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
@@ -45,6 +46,8 @@ const BOUND: usize = 1500;
 struct StubOverlay {
     id: OverlayId,
     peers: Vec<DiscoveredPeer>,
+    /// While set, listing peers fails as an unreadable provider does.
+    unreadable: Arc<AtomicBool>,
 }
 
 impl OverlayTransport for StubOverlay {
@@ -85,7 +88,17 @@ impl OverlayTransport for StubOverlay {
 
     fn discover_peers(&self) -> OverlayFuture<'_, Vec<DiscoveredPeer>> {
         let peers = self.peers.clone();
-        Box::pin(async move { Ok(peers) })
+        let unreadable = self.unreadable.load(Ordering::SeqCst);
+        let overlay = self.id.clone();
+        Box::pin(async move {
+            if unreadable {
+                return Err(OverlayError::StateUnavailable {
+                    overlay,
+                    detail: "the provider output is unreadable".to_owned(),
+                });
+            }
+            Ok(peers)
+        })
     }
 
     fn resolve_selector<'a>(&'a self, host: &'a str) -> OverlayFuture<'a, ResolvedSelector> {
@@ -114,13 +127,27 @@ fn registry(peers: usize) -> OverlayRegistry {
 }
 
 fn registry_with(peers: Vec<DiscoveredPeer>, port: u16) -> OverlayRegistry {
-    let transport = StubOverlay {
-        id: OverlayId::new(OVERLAY).expect("overlay id"),
-        peers,
-    };
-    OverlayRegistry::new(vec![
-        ConfiguredTransport::new(Arc::new(transport), port).expect("configured transport")
-    ])
+    stub_registry(&[(OVERLAY, peers, Arc::new(AtomicBool::new(false)))], port)
+}
+
+/// One stub overlay per entry, each listing its peers unless its flag is set.
+fn stub_registry(
+    overlays: &[(&str, Vec<DiscoveredPeer>, Arc<AtomicBool>)],
+    port: u16,
+) -> OverlayRegistry {
+    OverlayRegistry::new(
+        overlays
+            .iter()
+            .map(|(id, peers, unreadable)| {
+                let transport = StubOverlay {
+                    id: OverlayId::new(*id).expect("overlay id"),
+                    peers: peers.clone(),
+                    unreadable: Arc::clone(unreadable),
+                };
+                ConfiguredTransport::new(Arc::new(transport), port).expect("configured transport")
+            })
+            .collect(),
+    )
     .expect("registry")
 }
 
@@ -329,6 +356,67 @@ async fn a_peer_with_over_cap_identity_fields_is_kept_with_omitted_fields_and_a_
         record["peer_id"].is_null(),
         "over-cap peer_id omitted: {record}"
     );
+
+    daemon.stop().await;
+}
+
+/// An address-less peer, which stays an unprobed candidate.
+fn candidate(name: &str) -> DiscoveredPeer {
+    DiscoveredPeer {
+        peer_id: Some(format!("{name}-id")),
+        display_name: Some(name.to_owned()),
+        fqdn: Some(format!("{name}.overlay.test")),
+        address: None,
+        address_ambiguous: false,
+    }
+}
+
+/// A discovery that left an overlay out is not cached: once that overlay's
+/// provider is readable again, the next `host.discover` lists its peers well
+/// inside the cache TTL.
+#[tokio::test]
+async fn a_discovery_without_an_overlay_is_not_served_after_the_overlay_recovers() {
+    let unreadable = Arc::new(AtomicBool::new(true));
+    let registry = stub_registry(
+        &[
+            (
+                "first",
+                vec![candidate("first-peer")],
+                Arc::new(AtomicBool::new(false)),
+            ),
+            (
+                "second",
+                vec![candidate("second-peer")],
+                Arc::clone(&unreadable),
+            ),
+        ],
+        PORT,
+    );
+    let daemon = Daemon::start_with_registry("hd-partial", registry).await;
+
+    let partial = discover(&daemon.socket)
+        .await
+        .into_result()
+        .expect("one readable overlay still lists");
+    let names = |result: &Value| -> Vec<String> {
+        result
+            .as_array()
+            .expect("the peer records")
+            .iter()
+            .filter_map(|record| record["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(names(&partial), ["first-peer"], "{partial}");
+
+    unreadable.store(false, Ordering::SeqCst);
+    let recovered = discover(&daemon.socket)
+        .await
+        .into_result()
+        .expect("the recovered overlay lists");
+
+    let mut listed = names(&recovered);
+    listed.sort();
+    assert_eq!(listed, ["first-peer", "second-peer"], "{recovered}");
 
     daemon.stop().await;
 }

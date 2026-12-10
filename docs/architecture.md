@@ -2258,9 +2258,11 @@ its own non-zero daemon port. The registry is built by one loader in
 with the `POHUNEK_REMOTE_PORT` development override. The file and its directory are read
 through the trusted-directory checks (owner, no foreign write access, mode
 `0600`, at most 64 KiB), and any problem is `overlay_configuration_invalid`
-before a provider is consulted. A host runs exactly one provider: the loader
-rejects a list of several, and the registry types stay multi-entry for
-[#1113](https://github.com/zajca/pohunek/issues/1113). The daemon validates the
+before a provider is consulted. A host can run NetBird and Tailscale together:
+the loader accepts each known id once, in registry order, and the daemon binds
+one listener per entry on the shared port. An address that two overlays both
+report is withheld from discovery and refused for provider-qualified selectors,
+and discovery that left an overlay out is never cached as complete. The daemon validates the
 file first, before locks, store migration and worker adoption. Daemon listeners run concurrently for every
 entry; discovery aggregates providers concurrently while isolating a failed
 provider from healthy results. An unqualified selector matching multiple

@@ -174,11 +174,8 @@ impl Provider {
     }
 }
 
-/// Issue that lifts the one-overlay-per-host limit, named in the error.
-const MULTI_OVERLAY_ISSUE: &str = "#1113";
-
-/// One `providers` entry. A non-string entry is kept as such, so the entry
-/// count is checked before the entries are.
+/// One `providers` entry. A non-string entry is kept as such and rejected as
+/// an unknown overlay id.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Entry {
@@ -503,8 +500,9 @@ fn read_file(config_dir: &Path) -> Result<Option<String>, ClientError> {
 
 /// Parse and validate the file text.
 ///
-/// The provider count is checked before the ids, so a list of several entries
-/// always reports the one-overlay limit.
+/// The provider list is checked in the order: not empty, every entry a known
+/// id, no id twice. The accepted order is the registry order, which is also
+/// the order of discovery results and doctor rows.
 fn parse(text: &str) -> Result<OverlayConfig, String> {
     // Parser messages can quote file values, so only the line survives.
     let raw: RawConfig = toml_edit::de::from_str(text).map_err(|error| {
@@ -519,13 +517,7 @@ fn parse(text: &str) -> Result<OverlayConfig, String> {
         )
     })?;
     if raw.providers.is_empty() {
-        return Err("providers must name exactly one overlay provider".to_owned());
-    }
-    if raw.providers.len() > 1 {
-        return Err(format!(
-            "providers names more than one overlay; one overlay per host is supported \
-             (running several on one host is tracked in {MULTI_OVERLAY_ISSUE})"
-        ));
+        return Err("providers must name at least one overlay provider".to_owned());
     }
     let providers = raw
         .providers
@@ -541,6 +533,11 @@ fn parse(text: &str) -> Result<OverlayConfig, String> {
                 KNOWN_PROVIDER_IDS.join(", ")
             )
         })?;
+    for (index, provider) in providers.iter().enumerate() {
+        if providers[..index].contains(provider) {
+            return Err("providers lists an overlay id more than once".to_owned());
+        }
+    }
     let port = match raw.port {
         None => DEFAULT_REMOTE_PORT,
         Some(port) => u16::try_from(port)
@@ -643,8 +640,8 @@ fn parse_connecting_stale(raw: Option<i64>) -> Result<Duration, String> {
 /// per-entry fields, then uniqueness across entries. Messages name the
 /// validated entry key but never a value from the file.
 fn parse_static_peers(providers: &[Provider], netbird: &RawNetbird) -> Result<StaticPeers, String> {
-    if providers != [Provider::Netbird] {
-        return Err("the netbird table requires providers = [\"netbird\"]".to_owned());
+    if !providers.contains(&Provider::Netbird) {
+        return Err("the netbird table requires netbird in providers".to_owned());
     }
     let (network, prefix) = parse_subnet(&netbird.subnet)?;
     if netbird.static_peers.is_empty() || netbird.static_peers.len() > MAX_STATIC_PEERS {

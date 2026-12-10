@@ -77,8 +77,15 @@ fn each_configured_overlay_gets_a_cli_check_in_the_probe_list() {
     let names: Vec<&str> = checks.iter().map(|check| check.name.as_str()).collect();
     let first = names.iter().position(|name| *name == "netbird_cli");
     assert_eq!(
-        first.map(|position| &names[position..=position + 2]),
-        Some(&["netbird_cli", "tailscale_cli", "schema_version"][..]),
+        first.map(|position| &names[position..=position + 3]),
+        Some(
+            &[
+                "netbird_cli",
+                "tailscale_cli",
+                "overlay_coexistence",
+                "schema_version"
+            ][..]
+        ),
         "{names:?}"
     );
     assert_eq!(status_of(&checks, "netbird_cli").status, DoctorStatus::Ok);
@@ -86,6 +93,54 @@ fn each_configured_overlay_gets_a_cli_check_in_the_probe_list() {
     assert_eq!(tailscale.status, DoctorStatus::Fail, "{tailscale:?}");
     assert!(tailscale.detail.contains("tailscale"), "{tailscale:?}");
     assert!(tailscale.detail.contains("overlays.toml"), "{tailscale:?}");
+}
+
+/// The Linux probe list warns about `NetBird` next to Tailscale, and the macOS
+/// list never does: macOS installs no firewall rule that drops CGNAT traffic.
+#[test]
+fn only_the_linux_probe_list_carries_the_coexistence_warning() {
+    let root = tempdir().expect("fixture root");
+    let diagnostics = [
+        ready("netbird", 18722, "100.92.0.7:18722"),
+        ready("tailscale", 18722, "100.64.0.7:18722"),
+    ];
+    let inputs = StandardCheckInputs {
+        socket_dir: &root.path().join("run"),
+        state_dir: &root.path().join("data"),
+        log_dir: &root.path().join("logs"),
+        config_dir: &root.path().join("config"),
+        home_dir: None,
+        effective_uid: 0,
+        worker: None,
+        access_dirs: &[],
+        supervision: Supervision::Unknown,
+        overlays: OverlayChecks {
+            diagnostics: &diagnostics,
+            from_file: true,
+        },
+    };
+    let facts = hostcheck::MacosFacts {
+        shell: None,
+        etc_shells: None,
+        path_var: None,
+        launchd_domain: None,
+        osascript_present: false,
+        security_tool_present: false,
+        login_keychain_present: false,
+    };
+
+    let macos = hostcheck::macos::standard_checks(&inputs, &facts);
+    let linux = linux_checks(inputs);
+
+    let warning = status_of(&linux, "overlay_coexistence");
+    assert_eq!(warning.status, DoctorStatus::Warn, "{warning:?}");
+    assert!(
+        macos
+            .iter()
+            .all(|check| check.name != "overlay_coexistence"),
+        "{macos:?}"
+    );
+    assert!(macos.iter().any(|check| check.name == "tailscale_cli"));
 }
 
 /// The same missing CLI only warns when the overlay is the default of an absent
