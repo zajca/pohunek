@@ -284,6 +284,22 @@ async fn a_healthy_store_writes_the_format_marker_and_stays_available() {
         .call::<method::NotificationCreate>(create_params())
         .await
         .expect("a healthy store accepts a notification");
+    // The memory_pressure dedupe keys belong to the daemon: no client can forge
+    // or suppress a host notice.
+    for key in ["memory_pressure:warning", "memory_pressure:critical"] {
+        let mut forged = create_params();
+        forged.kind = NotificationKind::System;
+        forged.severity = NotificationSeverity::Warning;
+        forged.dedupe_key = Some(key.to_owned());
+        let refused = client
+            .call::<method::NotificationCreate>(forged)
+            .await
+            .expect_err("a client cannot create a host memory notice");
+        assert_eq!(
+            unavailable_code(&refused),
+            "invalid_notification_dedupe_key"
+        );
+    }
     let listed = client
         .call::<method::NotificationList>(NotificationListParams::default())
         .await

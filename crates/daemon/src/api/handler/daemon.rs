@@ -60,7 +60,11 @@ pub(super) async fn handle_daemon_doctor(
         }
     };
     let search_path = sessions.refreshed_search_path().await;
-    match crate::doctor::report(
+    let memory_checks = match sessions.memory_diagnostics() {
+        Some(diagnostics) => diagnostics.checks().await,
+        None => Vec::new(),
+    };
+    match crate::doctor::report_with_memory(
         &paths,
         governance,
         sessions.active_supervision(),
@@ -79,6 +83,7 @@ pub(super) async fn handle_daemon_doctor(
         sessions.probe_clock(),
         sessions.doctor_probe_budget(),
         referenced.as_ref(),
+        memory_checks,
     )
     .await
     {

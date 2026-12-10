@@ -55,6 +55,12 @@ use pohunek_daemon::discovery::DiscoveryCache;
 use pohunek_daemon::events::{spawn_drain, EventLog};
 use pohunek_daemon::governance::HostGovernanceService;
 use pohunek_daemon::lock::InstanceLock;
+#[cfg(target_os = "linux")]
+use pohunek_daemon::memory_doctor::SystemdEffectiveMemory;
+use pohunek_daemon::memory_doctor::{MemoryBackend, MemoryDiagnostics};
+#[cfg(target_os = "linux")]
+use pohunek_daemon::memory_live::SystemdLiveSessions;
+use pohunek_daemon::memory_watch::{LiveSourceFactory, MemoryRuntime, MemoryStatus};
 use pohunek_daemon::notifications::{
     spawn_notification_retention, spawn_projector, AttentionCoordinator, NotificationService,
     NOTIFICATIONS_SUBDIR,
@@ -78,6 +84,9 @@ use pohunek_daemon::session::{
 };
 use pohunek_daemon::shutdown::{drop_runtime, DaemonShutdown, ShutdownPlan, Stage};
 use pohunek_daemon::{logging, DaemonError, Paths, DAEMON_VERSION};
+#[cfg(target_os = "linux")]
+use pohunek_platform::memory::MemorySampler;
+use pohunek_platform::supervisor::MemoryLimits;
 use pohunek_platform::supervisor::{self, Namespace};
 use pohunek_service_config::preflight::{
     MAX_PROBE_BUDGET_SECS, MIN_PROBE_BUDGET_SECS, PROBE_BUDGET, PROBE_BUDGET_FLAG,
@@ -88,7 +97,9 @@ use pohunek_service_config::runtimes::{
     DETECT_FLAG, DRY_RUN_FLAG, ENSURE_REPORT_VERSION, ENSURE_RUNTIMES_ARG, RELEASE_RUNTIME_DIR,
     RUNTIME_FLAG,
 };
-use pohunek_service_config::{InputTiming, ServiceConfig, WaitTiming, RUNTIME_DROP_BOUND};
+use pohunek_service_config::{
+    InputTiming, MemoryWatch, ServiceConfig, WaitTiming, RUNTIME_DROP_BOUND,
+};
 use protocol::RuntimeId;
 
 /// File name of the unified logical-session metadata store under the data dir.
@@ -703,7 +714,7 @@ async fn run() -> Result<(), DaemonError> {
         worker_state_root: Some(paths.state_dir.join(WORKERS_SUBDIR)),
         ..SessionRegistryConfig::default()
     };
-    let (sessions, shutdown_plan) =
+    let (sessions, shutdown_plan, memory_runtime) =
         build_session_registry(config, &store_path, &paths, mode).await?;
     let tasks = DaemonShutdown::new(shutdown_plan);
     // Load the durable retention policy before anything can sweep: a corrupt or
@@ -740,6 +751,7 @@ async fn run() -> Result<(), DaemonError> {
         &notifications,
     )?;
     spawn_notification_retention(&tasks, notifications.clone());
+    memory_runtime.spawn(&tasks, &sessions, notifications.clone());
     spawn_session_retention(&tasks, sessions.clone());
     // Spawn the debounce coordinator: it owns the lifecycle of session-scoped
     // agent_blocked/approval_required notifications and of the turn signals,
@@ -1089,15 +1101,29 @@ fn configured_store_tmp_root(
 ///
 /// `store_path` names the metadata store whose key separates this daemon's
 /// session temporary directories from another store's below the same root.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per supervision mode, each spelling out its whole supervision config"
+)]
 async fn build_session_registry(
     mut config: SessionRegistryConfig,
     store_path: &Path,
     paths: &Paths,
     mode: SupervisionMode,
-) -> Result<(SessionRegistry, ShutdownPlan), DaemonError> {
+) -> Result<(SessionRegistry, ShutdownPlan, MemoryRuntime), DaemonError> {
     let bootstrap_environment = bootstrap_environment()?;
     let working_directory = worker_working_directory(&bootstrap_environment)?;
     let mut plan = ShutdownPlan::default();
+    // Workers that are direct children (dev/test) share the host with the test
+    // processes around them, so nothing watches their memory.
+    let mut memory_runtime = MemoryRuntime {
+        settings: pohunek_service_config::DEFAULT_MEMORY_WATCH,
+        status: MemoryStatus::new(
+            false,
+            Some("memory pressure is not watched while workers run as direct children."),
+        ),
+        live: None,
+    };
     let (supervision, supervisor): (SupervisionConfig, Arc<dyn WorkerLauncher>) = match mode {
         SupervisionMode::Native(path) => {
             let service = ServiceConfig::load(&path)?;
@@ -1117,7 +1143,15 @@ async fn build_session_registry(
             }
             apply_service_settings(&mut config, &service);
             config.session_tmp_root = Some(configured_store_tmp_root(&service, store_path)?);
-            let (supervisor, worker_logs) = native_supervisor(&service, paths).await?;
+            #[cfg(target_os = "linux")]
+            let memory = native_memory_bounds(&service)?;
+            #[cfg(target_os = "macos")]
+            let memory = native_memory_bounds(&service);
+            let (supervisor, worker_logs, native_memory) =
+                native_supervisor(&service, paths, memory.slice).await?;
+            let (runtime, memory_diagnostics) =
+                native_memory_runtime(service.memory_watch(), memory, native_memory);
+            memory_runtime = runtime;
             let manager_path = follow_manager_path(&service).await;
             if let Some(manager_path) = &manager_path {
                 manager_path.refresh().await;
@@ -1143,6 +1177,8 @@ async fn build_session_registry(
                     working_directory,
                     worker_logs,
                     manager_path,
+                    memory: memory.session,
+                    memory_diagnostics: Some(memory_diagnostics),
                 },
                 supervisor,
             )
@@ -1184,6 +1220,8 @@ async fn build_session_registry(
                     working_directory,
                     worker_logs: None,
                     manager_path: None,
+                    memory: MemoryLimits::NONE,
+                    memory_diagnostics: None,
                 },
                 Arc::new(SubprocessWorkerLauncher::new()),
             )
@@ -1191,7 +1229,60 @@ async fn build_session_registry(
     };
     config.supervision = Some(supervision);
     let sessions = production_registry(config, supervisor)?;
-    Ok((sessions, plan))
+    Ok((sessions, plan, memory_runtime))
+}
+
+/// What a native supervisor contributes to memory diagnostics and watching.
+struct NativeMemory {
+    /// How `doctor` reads the bounds the service manager applies.
+    backend: MemoryBackend,
+    /// How the watcher finds the live sessions; `None` when this platform has
+    /// no memory figures to watch.
+    live: Option<LiveSourceFactory>,
+}
+
+/// The watcher's runtime and the diagnostics `daemon.doctor` reports, sharing
+/// one status.
+fn native_memory_runtime(
+    watch: MemoryWatch,
+    bounds: pohunek_daemon::memory_bounds::ResolvedMemoryBounds,
+    native: NativeMemory,
+) -> (MemoryRuntime, Arc<MemoryDiagnostics>) {
+    let (status, live) = memory_watch_state(watch, native.live);
+    let diagnostics = Arc::new(MemoryDiagnostics::new(
+        bounds,
+        native.backend,
+        status.clone(),
+    ));
+    (
+        MemoryRuntime {
+            settings: watch,
+            status,
+            live,
+        },
+        diagnostics,
+    )
+}
+
+/// The status `doctor` reports and the live-session source the watcher uses,
+/// or no source when the watcher is disabled or the platform cannot sample.
+fn memory_watch_state(
+    watch: MemoryWatch,
+    live: Option<LiveSourceFactory>,
+) -> (MemoryStatus, Option<LiveSourceFactory>) {
+    if !watch.enabled {
+        return (
+            MemoryStatus::new(false, Some("disabled by [memory_watch] enabled = false.")),
+            None,
+        );
+    }
+    match live {
+        Some(live) => (MemoryStatus::new(true, None), Some(live)),
+        None => (
+            MemoryStatus::new(false, Some("not sampled on this platform.")),
+            None,
+        ),
+    }
 }
 
 /// Builds the production registry, or the test-host-view one of a spawned test
@@ -1293,7 +1384,7 @@ fn bootstrap_environment() -> Result<BTreeMap<String, String>, DaemonError> {
 }
 
 /// Native worker supervisor and the log naming its definitions must use.
-type NativeSupervisor = (Arc<dyn WorkerLauncher>, Option<LogNaming>);
+type NativeSupervisor = (Arc<dyn WorkerLauncher>, Option<LogNaming>, NativeMemory);
 
 /// Connects the systemd user manager that runs workers as transient units.
 ///
@@ -1305,13 +1396,72 @@ type NativeSupervisor = (Arc<dyn WorkerLauncher>, Option<LogNaming>);
 async fn native_supervisor(
     service: &ServiceConfig,
     _paths: &Paths,
+    slice_memory: MemoryLimits,
 ) -> Result<NativeSupervisor, DaemonError> {
     let supervisor = pohunek_platform::supervisor::systemd::SystemdSupervisor::connect(
         service.namespace(),
         service.deadlines().launchctl_command,
     )
     .await?;
-    Ok((Arc::new(supervisor), None))
+    // The bounds are runtime properties of the slice, set before any worker
+    // generation starts, so editing service.toml and restarting the daemon is
+    // enough to change or remove them.
+    pohunek_daemon::memory_live::reconcile_slice_memory(&supervisor, slice_memory).await?;
+    let sampler = MemorySampler::host().map_err(std::io::Error::other)?;
+    let backend = MemoryBackend::Systemd(Arc::new(SystemdEffectiveMemory::new(
+        supervisor.clone(),
+        sampler,
+        service.uid(),
+    )));
+    let live: LiveSourceFactory = {
+        let supervisor = supervisor.clone();
+        Arc::new(move |sessions| {
+            Arc::new(SystemdLiveSessions::new(
+                supervisor.clone(),
+                sessions.clone(),
+            ))
+        })
+    };
+    Ok((
+        Arc::new(supervisor),
+        None,
+        NativeMemory {
+            backend,
+            live: Some(live),
+        },
+    ))
+}
+
+/// Resolves the `[memory_bounds]` of `service` to byte limits.
+///
+/// A percentage resolves against the host's physical memory.
+#[cfg(target_os = "linux")]
+fn native_memory_bounds(
+    service: &ServiceConfig,
+) -> Result<pohunek_daemon::memory_bounds::ResolvedMemoryBounds, DaemonError> {
+    Ok(pohunek_daemon::memory_bounds::resolve_memory_bounds(
+        service.memory_bounds(),
+        || {
+            pohunek_platform::memory::MemorySampler::host()?
+                .host_memory()
+                .map(|memory| memory.total_bytes)
+        },
+    )?)
+}
+
+/// launchd enforces no per-job memory bound, so a configured one is reported
+/// and ignored.
+#[cfg(target_os = "macos")]
+fn native_memory_bounds(
+    service: &ServiceConfig,
+) -> pohunek_daemon::memory_bounds::ResolvedMemoryBounds {
+    if !service.memory_bounds().is_empty() {
+        warn!("service.toml [memory_bounds] is ignored: launchd enforces no per-job memory bound");
+    }
+    pohunek_daemon::memory_bounds::ResolvedMemoryBounds {
+        session: MemoryLimits::NONE,
+        slice: MemoryLimits::NONE,
+    }
 }
 
 /// The service manager `PATH` the daemon follows, when its job inherits it.
@@ -1364,6 +1514,7 @@ async fn follow_manager_path(_service: &ServiceConfig) -> Option<ManagerPath> {
 async fn native_supervisor(
     service: &ServiceConfig,
     paths: &Paths,
+    _slice_memory: MemoryLimits,
 ) -> Result<NativeSupervisor, DaemonError> {
     let supervisor = Arc::new(
         pohunek_platform::supervisor::launchd::LaunchdSupervisor::new(
@@ -1378,7 +1529,14 @@ async fn native_supervisor(
     );
     let naming = Arc::clone(&supervisor);
     let worker_logs = LogNaming::new(move |key| naming.worker_logs(key));
-    Ok((supervisor, Some(worker_logs)))
+    Ok((
+        supervisor,
+        Some(worker_logs),
+        NativeMemory {
+            backend: MemoryBackend::Launchd,
+            live: None,
+        },
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

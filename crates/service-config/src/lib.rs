@@ -73,6 +73,12 @@
 //! probe_cache_max_entries = 256                    # 1..=4096
 //! probe_parallelism = 32                           # 1..=256
 //!
+//! [memory_bounds]                                  # optional table; Linux/systemd only
+//! session_max = "12G"                              # bytes (K/M/G/T) or 1%..=100% of RAM
+//!
+//! [memory_watch]                                   # optional table; every key optional
+//! available_warn_percent = 15                      # see `MemoryWatch` for every key
+//!
 //! [limits]
 //! open_files = 8192                                # 256..=1048576
 //! ```
@@ -127,6 +133,16 @@
 //! and the bounds of the `heartbeat_ms` a subscriber may request; see
 //! [`DEFAULT_SUBSCRIPTION_SETTINGS`]. The table and each key are optional and a
 //! value equal to its default is not written.
+//!
+//! `[memory_bounds]` limits the memory of each worker generation unit
+//! (`session_high`, `session_max`, `session_swap_max`) and of the sessions slice
+//! (`slice_high`, `slice_max`, `slice_swap_max`); `[memory_watch]` sets the
+//! thresholds of the host memory pressure watcher. See [`MemoryBounds`],
+//! [`MemoryBound`] and [`MemoryWatch`]. Both tables and every key are optional,
+//! an absent bound means no bound, the watcher defaults are
+//! [`DEFAULT_MEMORY_WATCH`], and the writer omits a table while it is empty or
+//! equals its defaults. A previous release reports either table as unknown, so
+//! after a rollback new worker generations start without bounds.
 //!
 //! `[worker_journals]` bounds how long the daemon keeps the journal directory of
 //! a session that no longer exists; see [`DEFAULT_WORKER_JOURNAL_MAX_AGE`]. The
@@ -266,11 +282,22 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, ImDocument, Item, Table, TableLike};
 
 mod error;
+mod inventory;
+mod memory;
 pub mod preflight;
 pub mod runtimes;
 
 #[doc(inline)]
 pub use error::ConfigError;
+use inventory::{validate_inventory_probe, RawInventory};
+#[doc(inline)]
+pub use memory::{
+    MemoryBound, MemoryBounds, MemoryWatch, DEFAULT_MEMORY_WATCH, MAX_MEMORY_CLEAR_MARGIN_PERCENT,
+    MAX_MEMORY_SAMPLE_INTERVAL_MS, MAX_MEMORY_WATCH_COUNT, MAX_MEMORY_WATCH_PERCENT,
+    MIN_MEMORY_BOUND_BYTES, MIN_MEMORY_SAMPLE_INTERVAL_MS, MIN_MEMORY_WATCH_COUNT,
+    MIN_MEMORY_WATCH_PERCENT,
+};
+use memory::{RawMemoryBounds, RawMemoryWatch};
 
 /// The only schema version this crate reads and writes.
 ///
@@ -1289,6 +1316,10 @@ pub struct ConfigSpec {
     pub notifications: NotificationSettings,
     /// Event channel capacities and heartbeat bounds of `subscribe` streams.
     pub subscriptions: SubscriptionSettings,
+    /// Memory bounds of worker generation units and the sessions slice.
+    pub memory_bounds: MemoryBounds,
+    /// Thresholds of the host memory pressure watcher.
+    pub memory_watch: MemoryWatch,
     /// Open-file limit applied to supervised jobs.
     pub open_files: u64,
 }
@@ -1321,6 +1352,8 @@ pub struct ServiceConfig {
     worker_journal_max_age: Duration,
     notifications: NotificationSettings,
     subscriptions: SubscriptionSettings,
+    memory_bounds: MemoryBounds,
+    memory_watch: MemoryWatch,
     open_files: u64,
     unknown: UnknownKeys,
 }
@@ -1336,6 +1369,10 @@ impl ServiceConfig {
     /// [`ConfigError::Precision`], [`ConfigError::AllowlistSize`],
     /// [`ConfigError::InvalidPattern`], [`ConfigError::DuplicatePattern`], or
     /// [`ConfigError::WaitDefaultAboveMax`] for the respective invalid value.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one validation or field per setting of the configuration"
+    )]
     pub fn new(spec: ConfigSpec) -> Result<Self, ConfigError> {
         let layout = validate_prefix(&spec.prefix)?;
         if valid_install_version(&spec.active_version).is_none() {
@@ -1402,6 +1439,8 @@ impl ServiceConfig {
         validate_required_hooks(&spec.hook_required)?;
         let trusted_repositories = parse_trusted_repositories(&spec.trusted_repositories)?;
         validate_inventory_probe(spec.inventory_probe)?;
+        spec.memory_bounds.validate()?;
+        spec.memory_watch.validate()?;
         validate_retention(&spec)?;
         if !(MIN_OPEN_FILES..=MAX_OPEN_FILES).contains(&spec.open_files) {
             return Err(ConfigError::OutOfRange {
@@ -1434,6 +1473,8 @@ impl ServiceConfig {
             worker_journal_max_age: spec.worker_journal_max_age,
             notifications: spec.notifications,
             subscriptions: spec.subscriptions,
+            memory_bounds: spec.memory_bounds,
+            memory_watch: spec.memory_watch,
             open_files: spec.open_files,
             unknown: UnknownKeys::default(),
         })
@@ -1688,6 +1729,8 @@ impl ServiceConfig {
             worker_journals: RawWorkerJournals::from(self.worker_journal_max_age),
             notifications: RawNotifications::from(self.notifications),
             subscriptions: RawSubscriptions::from(self.subscriptions),
+            memory_bounds: RawMemoryBounds::from(self.memory_bounds),
+            memory_watch: RawMemoryWatch::from(self.memory_watch),
             limits: RawLimits {
                 open_files: self.open_files,
             },
@@ -1728,6 +1771,8 @@ impl ServiceConfig {
             worker_journal_max_age: self.worker_journal_max_age,
             notifications: self.notifications,
             subscriptions: self.subscriptions,
+            memory_bounds: self.memory_bounds,
+            memory_watch: self.memory_watch,
             open_files: self.open_files,
         }
     }
@@ -1930,6 +1975,18 @@ impl ServiceConfig {
         self.subscriptions
     }
 
+    /// Memory bounds of worker generation units and the sessions slice.
+    #[must_use]
+    pub fn memory_bounds(&self) -> MemoryBounds {
+        self.memory_bounds
+    }
+
+    /// Thresholds of the host memory pressure watcher.
+    #[must_use]
+    pub fn memory_watch(&self) -> MemoryWatch {
+        self.memory_watch
+    }
+
     /// Returns the open-file limit for supervised jobs.
     #[must_use]
     pub fn open_files(&self) -> u64 {
@@ -2007,6 +2064,10 @@ struct RawConfig {
     notifications: RawNotifications,
     #[serde(default, skip_serializing_if = "RawSubscriptions::is_default")]
     subscriptions: RawSubscriptions,
+    #[serde(default, skip_serializing_if = "RawMemoryBounds::is_default")]
+    memory_bounds: RawMemoryBounds,
+    #[serde(default, skip_serializing_if = "RawMemoryWatch::is_default")]
+    memory_watch: RawMemoryWatch,
     limits: RawLimits,
 }
 
@@ -2402,39 +2463,6 @@ impl RawCheckoutTrust {
     }
 }
 
-/// On-disk `[inventory]` table in milliseconds.
-///
-/// Every key is optional: a file that lacks one means its default, and the
-/// writer omits a key that equals its default, so a file written without a
-/// deliberate setting stays readable by a release that predates the table.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the keys are the four probe settings"
-)]
-struct RawInventory {
-    #[serde(
-        default = "default_probe_cache_ttl_ms",
-        skip_serializing_if = "is_default_probe_cache_ttl_ms"
-    )]
-    probe_cache_ttl_ms: u64,
-    #[serde(
-        default = "default_probe_failure_ttl_ms",
-        skip_serializing_if = "is_default_probe_failure_ttl_ms"
-    )]
-    probe_failure_ttl_ms: u64,
-    #[serde(
-        default = "default_probe_cache_max_entries",
-        skip_serializing_if = "is_default_probe_cache_max_entries"
-    )]
-    probe_cache_max_entries: u32,
-    #[serde(
-        default = "default_probe_parallelism",
-        skip_serializing_if = "is_default_probe_parallelism"
-    )]
-    probe_parallelism: u32,
-}
-
 /// The optional `[worker_journals]` table: its key is optional and omitted
 /// while it equals its default.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2709,89 +2737,6 @@ fn is_default_record_ttl_secs(value: &u64) -> bool {
     *value == default_record_ttl_secs()
 }
 
-impl RawInventory {
-    /// Whether every key equals its default, so the whole table is omitted.
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// A value of every key, none at its default, used only to derive the set
-    /// of known keys.
-    fn known_keys_sample() -> Self {
-        Self {
-            probe_cache_ttl_ms: default_probe_cache_ttl_ms() + 1,
-            probe_failure_ttl_ms: default_probe_failure_ttl_ms() + 1,
-            probe_cache_max_entries: default_probe_cache_max_entries() + 1,
-            probe_parallelism: default_probe_parallelism() + 1,
-        }
-    }
-}
-
-impl Default for RawInventory {
-    fn default() -> Self {
-        Self::from(DEFAULT_INVENTORY_PROBE)
-    }
-}
-
-impl From<InventoryProbe> for RawInventory {
-    fn from(probe: InventoryProbe) -> Self {
-        Self {
-            probe_cache_ttl_ms: millis(probe.cache_ttl),
-            probe_failure_ttl_ms: millis(probe.failure_ttl),
-            probe_cache_max_entries: probe.cache_max_entries,
-            probe_parallelism: probe.parallelism,
-        }
-    }
-}
-
-fn default_probe_cache_ttl_ms() -> u64 {
-    millis(DEFAULT_INVENTORY_PROBE.cache_ttl)
-}
-
-fn default_probe_failure_ttl_ms() -> u64 {
-    millis(DEFAULT_INVENTORY_PROBE.failure_ttl)
-}
-
-fn default_probe_cache_max_entries() -> u32 {
-    DEFAULT_INVENTORY_PROBE.cache_max_entries
-}
-
-fn default_probe_parallelism() -> u32 {
-    DEFAULT_INVENTORY_PROBE.parallelism
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes the field by reference"
-)]
-fn is_default_probe_cache_ttl_ms(value: &u64) -> bool {
-    *value == default_probe_cache_ttl_ms()
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes the field by reference"
-)]
-fn is_default_probe_failure_ttl_ms(value: &u64) -> bool {
-    *value == default_probe_failure_ttl_ms()
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes the field by reference"
-)]
-fn is_default_probe_cache_max_entries(value: &u32) -> bool {
-    *value == default_probe_cache_max_entries()
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes the field by reference"
-)]
-fn is_default_probe_parallelism(value: &u32) -> bool {
-    *value == default_probe_parallelism()
-}
-
 /// On-disk `[hooks]` table.
 #[derive(Debug, Serialize, Deserialize)]
 struct RawHooks {
@@ -2971,6 +2916,8 @@ fn parse_upgrade_source_with(
                 worker_journals: previous.worker_journals,
                 notifications: previous.notifications,
                 subscriptions: RawSubscriptions::default(),
+                memory_bounds: RawMemoryBounds::default(),
+                memory_watch: RawMemoryWatch::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 7);
@@ -3000,6 +2947,8 @@ fn parse_upgrade_source_with(
                 worker_journals: RawWorkerJournals::default(),
                 notifications: RawNotifications::default(),
                 subscriptions: RawSubscriptions::default(),
+                memory_bounds: RawMemoryBounds::default(),
+                memory_watch: RawMemoryWatch::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 2);
@@ -3029,6 +2978,8 @@ fn parse_upgrade_source_with(
                 worker_journals: RawWorkerJournals::default(),
                 notifications: RawNotifications::default(),
                 subscriptions: RawSubscriptions::default(),
+                memory_bounds: RawMemoryBounds::default(),
+                memory_watch: RawMemoryWatch::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 4);
@@ -3054,6 +3005,8 @@ fn parse_upgrade_source_with(
                 worker_journals: RawWorkerJournals::default(),
                 notifications: RawNotifications::default(),
                 subscriptions: RawSubscriptions::default(),
+                memory_bounds: RawMemoryBounds::default(),
+                memory_watch: RawMemoryWatch::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 5);
@@ -3079,6 +3032,8 @@ fn parse_upgrade_source_with(
                 worker_journals: RawWorkerJournals::default(),
                 notifications: RawNotifications::default(),
                 subscriptions: RawSubscriptions::default(),
+                memory_bounds: RawMemoryBounds::default(),
+                memory_watch: RawMemoryWatch::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 6);
@@ -3108,6 +3063,8 @@ fn parse_upgrade_source_with(
                 worker_journals: RawWorkerJournals::default(),
                 notifications: RawNotifications::default(),
                 subscriptions: RawSubscriptions::default(),
+                memory_bounds: RawMemoryBounds::default(),
+                memory_watch: RawMemoryWatch::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 3);
@@ -3194,6 +3151,8 @@ impl RawConfig {
             worker_journals: RawWorkerJournals::known_keys_sample(),
             notifications: RawNotifications::known_keys_sample(),
             subscriptions: RawSubscriptions::known_keys_sample(),
+            memory_bounds: RawMemoryBounds::known_keys_sample(),
+            memory_watch: RawMemoryWatch::known_keys_sample(),
             limits: RawLimits { open_files: 0 },
         }
     }
@@ -3542,6 +3501,8 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
             heartbeat_min_ms: raw.subscriptions.heartbeat_min_ms,
             heartbeat_max_ms: raw.subscriptions.heartbeat_max_ms,
         },
+        memory_bounds: raw.memory_bounds.typed()?,
+        memory_watch: raw.memory_watch.typed()?,
         open_files: raw.limits.open_files,
     })
 }
@@ -3764,29 +3725,6 @@ fn validate_duration(key: &'static str, value: Duration) -> Result<(), ConfigErr
             value: u64::try_from(value.as_millis()).unwrap_or(u64::MAX),
             min: 1,
             max: millis(MAX_DEADLINE),
-        });
-    }
-    Ok(())
-}
-
-/// Validates each `[inventory]` bound.
-fn validate_inventory_probe(probe: InventoryProbe) -> Result<(), ConfigError> {
-    validate_duration("inventory.probe_cache_ttl_ms", probe.cache_ttl)?;
-    validate_duration("inventory.probe_failure_ttl_ms", probe.failure_ttl)?;
-    if !(MIN_PROBE_CACHE_ENTRIES..=MAX_PROBE_CACHE_ENTRIES).contains(&probe.cache_max_entries) {
-        return Err(ConfigError::OutOfRange {
-            key: "inventory.probe_cache_max_entries",
-            value: u64::from(probe.cache_max_entries),
-            min: u64::from(MIN_PROBE_CACHE_ENTRIES),
-            max: u64::from(MAX_PROBE_CACHE_ENTRIES),
-        });
-    }
-    if !(MIN_PROBE_PARALLELISM..=MAX_PROBE_PARALLELISM).contains(&probe.parallelism) {
-        return Err(ConfigError::OutOfRange {
-            key: "inventory.probe_parallelism",
-            value: u64::from(probe.parallelism),
-            min: u64::from(MIN_PROBE_PARALLELISM),
-            max: u64::from(MAX_PROBE_PARALLELISM),
         });
     }
     Ok(())

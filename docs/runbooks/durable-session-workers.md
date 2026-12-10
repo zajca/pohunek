@@ -17,6 +17,7 @@ token the daemon mints and persists before it starts the job.
 | Daemon | `pohunek-<ns>-daemon.service`, `Restart=on-failure` | agent `io.github.zajca.pohunek.<ns>.daemon` in `~/Library/LaunchAgents`, `KeepAlive={SuccessfulExit=false}` with `ThrottleInterval` |
 | Worker generation | transient unit `pohunek-<ns>-worker-<session-id>-<generation>.service`, `Restart=no`, `KillMode=control-group`, `SendSIGHUP=yes` | job `io.github.zajca.pohunek.<ns>.worker.<session-id>.<generation>`, `RunAtLoad`, no `KeepAlive`, `AbandonProcessGroup=false`, `ExitTimeOut` from `service.toml` |
 | Accounting | slice `pohunek-<ns>-sessions.slice` (`MemoryAccounting`, `TasksAccounting`) | open-file limit from `service.toml` on every job |
+| Memory | `MemoryHigh`, `MemoryMax`, `MemorySwapMax` from `[memory_bounds]`: on each worker unit at its start, on the slice at every daemon start | none; launchd enforces no per-job memory bound |
 
 Worker jobs have no unit file or `LaunchAgents` entry. On Linux they exist only
 in the running user manager. On macOS their definitions live in
@@ -29,10 +30,42 @@ killing the daemon closes public and private controller connections but does
 not stop a worker or signal its child. Worker jobs have no restart policy: once
 a worker exits, restarting it cannot reconstruct the destroyed PTY.
 
-Workers live for the login session. Closing a terminal or locking the screen is
-safe. Logging out or rebooting ends every worker job; after the next login the
-daemon reports those sessions `lost` with reason `runtime_lost` and never
-restarts or resurrects them.
+Workers survive closing a terminal, locking the screen, and restarting, crashing
+or upgrading the daemon. They do not survive logout or reboot, a worker failure,
+or the end of the user manager (`user@<uid>.service` on Linux, which holds every
+worker's cgroup, so a global OOM kill of it ends every session; the `gui/<uid>`
+launchd domain on macOS, which logout ends). A jetsam kill ends a worker on
+macOS. Each such loss ends as `lost` with reason `runtime_lost`; the daemon
+never restarts or resurrects the session.
+
+## Memory bounds and pressure
+
+`[memory_bounds]` (see [setup](../knowledge/guides/setup.md)) applies only on
+Linux. Check that the memory controller is delegated to the user manager; without
+it systemd accepts the bounds and enforces none:
+
+```bash
+cat /sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers
+```
+
+The output must list `memory`. Keep `session_high` below `session_max` so the
+kernel throttles a worker before it kills it. Slice bounds take effect after a
+daemon restart, which also resets a slice whose bounds were removed from
+`service.toml`; they are runtime properties that last until logout or reboot.
+A slice bound below the memory or swap the live sessions hold is not applied
+(the daemon logs a warning and `memory_bounds` stays `warn`): lowering a live
+`MemoryMax` under its usage would OOM-kill the sessions. Restart the daemon once
+they use less.
+A worker keeps the bounds it started with, so a change reaches
+only new worker generations; `pohunek doctor` reports `memory_bounds` as `warn`
+while a live worker runs under older bounds. `memory_pressure` in
+`pohunek doctor` shows the watcher level, `MemAvailable`, free swap and PSI
+`avg60`. The watcher raises one host `system` notification per escalation, with
+dedupe key `memory_pressure:warning` or `memory_pressure:critical`, that names
+the signals and the top sessions. Killing processes does not free the Shmem the
+notification reports (tmpfs held on the host); see issue
+[#250](https://github.com/zajca/pohunek/issues/250). The watcher does not run on
+macOS, where `memory_pressure` reports "not sampled on this platform".
 
 ## Verify a Lossless Daemon Restart
 

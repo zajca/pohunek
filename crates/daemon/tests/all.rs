@@ -59,6 +59,8 @@ mod manager_path;
 mod manifest_diagnostics;
 #[path = "manifest_skip_state.rs"]
 mod manifest_skip_state;
+#[path = "memory_pressure.rs"]
+mod memory_pressure;
 #[path = "notification_store_format3.rs"]
 mod notification_store_format3;
 #[path = "notifications_unavailable.rs"]

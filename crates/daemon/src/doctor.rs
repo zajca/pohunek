@@ -57,7 +57,7 @@ pub struct DoctorReportError;
     clippy::too_many_arguments,
     reason = "Each argument is a distinct piece of daemon state the report reads."
 )]
-pub(crate) async fn report(
+pub(crate) async fn report_with_memory(
     paths: &Paths,
     governance: &HostGovernanceService,
     supervision: Option<ActiveSupervision>,
@@ -73,6 +73,7 @@ pub(crate) async fn report(
     probe_clock: &ProbeClock,
     probe_budget: Duration,
     referenced: Option<&RetainedDigests>,
+    memory_checks: Vec<DoctorCheck>,
 ) -> Result<DoctorReport, DoctorReportError> {
     let paths = paths.clone();
     let doctor_paths = paths.clone();
@@ -134,7 +135,56 @@ pub(crate) async fn report(
     checks.push(rejected_lines_check(rejected_lines));
     checks.push(placement_check(placements));
     checks.push(session_rights_check(worker_units, root_findings));
+    checks.extend(memory_checks);
     Ok(bounded_report(checks))
+}
+
+/// [`report_with_memory`] for a daemon that reports no memory checks.
+///
+/// # Errors
+///
+/// Returns [`DoctorReportError`] when the bounded blocking host-check task fails.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument is a distinct piece of daemon state the report reads."
+)]
+pub(crate) async fn report(
+    paths: &Paths,
+    governance: &HostGovernanceService,
+    supervision: Option<ActiveSupervision>,
+    catalog_trust: &CatalogTrust,
+    profiles: &crate::agent::ProfileRegistry,
+    base_env: pohunek_worker_protocol::BaseEnv,
+    search_path: Option<std::ffi::OsString>,
+    overlays: OverlayChecks<'_>,
+    include_profile_homes: bool,
+    rejected_lines: RejectedLinesState,
+    placements: &[(protocol::SessionId, protocol::SessionPlacement)],
+    root_findings: &crate::session::rights::RootFindings,
+    probe_clock: &ProbeClock,
+    probe_budget: Duration,
+    referenced: Option<&RetainedDigests>,
+) -> Result<DoctorReport, DoctorReportError> {
+    report_with_memory(
+        paths,
+        governance,
+        supervision,
+        catalog_trust,
+        profiles,
+        base_env,
+        search_path,
+        overlays,
+        include_profile_homes,
+        rejected_lines,
+        placements,
+        root_findings,
+        probe_clock,
+        probe_budget,
+        referenced,
+        Vec::new(),
+    )
+    .await
 }
 
 /// Space held for the response envelope around the JSON doctor report.

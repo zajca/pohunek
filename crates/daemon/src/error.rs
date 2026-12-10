@@ -162,6 +162,10 @@ pub enum DaemonError {
     #[error("native worker supervisor is unavailable: {0}")]
     Supervisor(#[from] pohunek_platform::supervisor::Error),
 
+    /// A configured `[memory_bounds]` value cannot be resolved to byte limits.
+    #[error("memory bounds are unusable: {0}")]
+    MemoryBounds(#[from] crate::memory_bounds::MemoryBoundsError),
+
     /// Generic I/O error not tied to a specific resource above.
     #[error("io error: {0}")]
     Io(#[from] io::Error),

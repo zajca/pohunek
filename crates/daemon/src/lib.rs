@@ -24,6 +24,11 @@ pub mod host_state;
 pub mod lock;
 pub mod logging;
 pub mod malloc;
+pub mod memory_bounds;
+pub mod memory_doctor;
+#[cfg(target_os = "linux")]
+pub mod memory_live;
+pub mod memory_watch;
 pub mod paths;
 
 pub mod api;

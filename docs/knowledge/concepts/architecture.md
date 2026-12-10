@@ -151,7 +151,11 @@ login service of pohunek itself (`pohunek service install`).
 and the canonical state and runtime roots, so separate installations never
 adopt or retire each other's jobs. Workers live for the login session: closing
 a terminal or locking the screen is safe, while logout or reboot ends them and
-the next login reports those sessions `lost` without restarting them.
+the next login reports those sessions `lost` without restarting them. A worker
+also ends with its own failure or with the user service manager: on Linux
+`user@<uid>.service`, which holds every worker's cgroup (a global OOM kill of it
+ends all sessions); on macOS the `gui/<uid>` domain, and a jetsam kill ends the
+worker itself. Each such loss is reported `lost` with `runtime_lost`.
 
 ## Owner paths and the accepted relay direction
 

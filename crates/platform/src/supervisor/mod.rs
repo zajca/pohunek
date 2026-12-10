@@ -418,6 +418,65 @@ pub struct JobSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobDefinition {
     spec: JobSpec,
+    memory: MemoryLimits,
+}
+
+/// Memory bounds of one job or slice, in bytes.
+///
+/// `None` leaves the bound to the manager's own default (`infinity` on
+/// systemd). Only the systemd backend enforces them; the launchd backend
+/// accepts and ignores them, because `HardResourceLimits` does not bound the
+/// resident set on current macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MemoryLimits {
+    /// `MemoryHigh`: the kernel throttles and reclaims above this.
+    pub high: Option<u64>,
+    /// `MemoryMax`: the kernel kills above this.
+    pub max: Option<u64>,
+    /// `MemorySwapMax`: swap the unit may use.
+    pub swap_max: Option<u64>,
+}
+
+impl MemoryLimits {
+    /// No bound at all.
+    pub const NONE: Self = Self {
+        high: None,
+        max: None,
+        swap_max: None,
+    };
+
+    /// Whether no bound is set.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        *self == Self::NONE
+    }
+
+    /// Checks that each set bound is positive and that `high` does not exceed `max`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidDefinition`] when a bound is zero (a zero
+    /// `MemoryMax` kills every process at once) or `high` is above `max`.
+    pub fn validate(&self) -> Result<(), Error> {
+        for (name, value) in [
+            ("MemoryHigh", self.high),
+            ("MemoryMax", self.max),
+            ("MemorySwapMax", self.swap_max),
+        ] {
+            // A zero `MemorySwapMax` is valid: it forbids swap.
+            if value == Some(0) && name != "MemorySwapMax" {
+                return Err(invalid(format!("{name} must be greater than zero")));
+            }
+        }
+        if let (Some(high), Some(max)) = (self.high, self.max) {
+            if high > max {
+                return Err(invalid(format!(
+                    "MemoryHigh {high} exceeds MemoryMax {max}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl JobDefinition {
@@ -462,7 +521,28 @@ impl JobDefinition {
                 spec.open_files
             )));
         }
-        Ok(Self { spec })
+        Ok(Self {
+            spec,
+            memory: MemoryLimits::NONE,
+        })
+    }
+
+    /// Returns the definition with `memory` as the job's memory bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidDefinition`] when `memory` fails
+    /// [`MemoryLimits::validate`].
+    pub fn with_memory(mut self, memory: MemoryLimits) -> Result<Self, Error> {
+        memory.validate()?;
+        self.memory = memory;
+        Ok(self)
+    }
+
+    /// Returns the memory bounds; [`MemoryLimits::NONE`] unless set.
+    #[must_use]
+    pub fn memory(&self) -> MemoryLimits {
+        self.memory
     }
 
     /// Returns the absolute executable.

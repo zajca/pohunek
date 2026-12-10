@@ -603,10 +603,15 @@ and the daemon log has the panic.
   lost, and a child that left the worker's job keeps the removal refused until
   it is ended by hand.
 
-Workers live only as long as the login session. Closing a terminal or locking
-the screen is safe. Logging out or rebooting ends every worker job; after the
-next login the daemon reports those sessions `lost` with `runtime_lost` and
-never restarts them. Use `pohunek session resume <id>` to recover a session
+Workers live only as long as the login session. Closing a terminal, restarting
+or upgrading the daemon, or locking the screen is safe. Logging out, rebooting
+or a worker failure ends the job. So does the end of the user service manager:
+on Linux `user@<uid>.service`, where a global OOM kill ends every worker in its
+cgroup; on macOS the `gui/<uid>` launchd domain, which logout ends. A jetsam kill
+ends the macOS worker itself. The session becomes `lost` with `runtime_lost`
+(`loss_cause=user_manager_lost` when the user manager is gone). After logout or
+reboot the daemon reports those sessions `lost` at the next login; it never
+restarts them. Use `pohunek session resume <id>` to recover a session
 with a native recovery reference into a new worker generation.
 
 Restarting the daemon job is safe for workers, but it closes current public

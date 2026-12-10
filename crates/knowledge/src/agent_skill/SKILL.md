@@ -151,7 +151,7 @@ To follow specific sessions, prefer the turn wait of the next section, which
 is driven by a cursor and loses nothing between two calls. For a filtered
 stream of attention records instead, `notifications watch` takes `--session`,
 `--kind` (`agent_blocked` or `approval_required`), and `--unread`; the inbox
-holds attention only, never a finished turn:
+holds attention records and the daemon's host memory notices, never a finished turn:
 
 ```sh
 pohunek notifications watch --session <session-id> --kind agent_blocked --unread --json

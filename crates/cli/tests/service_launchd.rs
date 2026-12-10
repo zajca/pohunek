@@ -27,7 +27,7 @@ async fn install_status_upgrade_refuse_and_uninstall_against_launchd() {
         .supervisor_dir()
         .join(format!("{daemon_label}.plist"));
 
-    let workers = native::lifecycle(&installation).await;
+    let workers = Box::pin(native::lifecycle(&installation)).await;
 
     assert!(!agent.exists(), "{} is left behind", agent.display());
     assert!(

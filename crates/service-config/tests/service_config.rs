@@ -8,9 +8,7 @@ use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pohunek_platform::filesystem::FsError;
-use pohunek_platform::shell_env::SearchPath;
-use pohunek_platform::supervisor::Namespace;
+use pohunek_platform::{filesystem::FsError, shell_env::SearchPath, supervisor::Namespace};
 use pohunek_service_config::{
     ConfigError, ConfigSpec, Deadlines, InputTiming, InventoryProbe, KeepaliveTiming, RequiredHook,
     ServiceConfig, WaitTiming, DEFAULT_CREATE_DRAIN, DEFAULT_EVENT_RETENTION,
@@ -23,7 +21,7 @@ use pohunek_service_config::{
 use tempfile::TempDir;
 
 /// The schema example from the crate contract.
-const GOLDEN: &str = r#"schema_version = 8
+pub(crate) const GOLDEN: &str = r#"schema_version = 8
 prefix = "/home/u/.local"
 active_version = "0.31.6"
 
@@ -159,14 +157,14 @@ const REQUIRED_KEYS: [&str; 31] = [
 ];
 
 /// A `0700` config directory inside a canonical temporary root.
-struct Fixture {
+pub(crate) struct Fixture {
     _temp: TempDir,
     root: PathBuf,
     config_dir: PathBuf,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let temp = pohunek_test_support::tempdir().expect("create temp dir");
         let root = fs::canonicalize(temp.path()).expect("canonicalize temp dir");
         let config_dir = root.join("config");
@@ -196,7 +194,7 @@ impl Fixture {
         path
     }
 
-    fn load(&self, text: &str) -> Result<ServiceConfig, ConfigError> {
+    pub(crate) fn load(&self, text: &str) -> Result<ServiceConfig, ConfigError> {
         ServiceConfig::load(&self.write(text, 0o600))
     }
 
@@ -208,7 +206,7 @@ impl Fixture {
     }
 }
 
-fn replace(text: &str, from: &str, to: &str) -> String {
+pub(crate) fn replace(text: &str, from: &str, to: &str) -> String {
     assert!(text.contains(from), "fixture lacks {from:?}");
     text.replacen(from, to, 1)
 }
@@ -248,6 +246,8 @@ fn spec() -> ConfigSpec {
         worker_journal_max_age: DEFAULT_WORKER_JOURNAL_MAX_AGE,
         notifications: DEFAULT_NOTIFICATION_SETTINGS,
         subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
+        memory_bounds: pohunek_service_config::MemoryBounds::default(),
+        memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
         open_files: 8192,
     }
 }

@@ -183,6 +183,46 @@ table while the key equals its default, so a previous release still reads the
 file; a previous release that reads the table reports it as an unknown table
 and keeps the journals. Removing a session deletes its journal directory right
 after its record.
+The optional `[memory_bounds]` table (Linux only; launchd enforces no per-job
+memory bound and the daemon ignores the table on macOS) sets the systemd memory
+limits of the workers and the session slice. `session_high`, `session_max` and
+`session_swap_max` apply as `MemoryHigh`, `MemoryMax` and `MemorySwapMax` of each
+worker generation's transient unit; `slice_high`, `slice_max` and
+`slice_swap_max` apply the same properties to `pohunek-<ns>-sessions.slice`.
+Each key is optional and an unset key leaves that limit off. A value is a byte
+count with an optional `K`, `M`, `G` or `T` suffix (base 1024), or `N%` (`1..=100`)
+of physical RAM, resolved from `MemTotal` when the bound is applied. Every byte
+bound but a swap bound (which may be `0` to forbid swap) is at least 256 MiB,
+`high` must not exceed `max`, and `session_max` must
+not exceed `slice_max` when both are set. The daemon applies the slice bounds at
+every start, so edit the file and restart the daemon. The live workers already sit
+in the slice, so a slice bound below the memory or swap the slice holds at that
+moment is held back: the daemon logs a warning, keeps the slice's current value
+for that property, and `pohunek doctor` reports `memory_bounds` as `warn` until a
+later restart finds the sessions below the bound. Worker bounds apply to new
+worker generations only; a live worker keeps the bounds it started with, and
+`pohunek doctor` reports the difference. Enforcement needs the memory controller
+delegated to `user@<uid>.service`: `cgroup.controllers` in its cgroup directory
+must list `memory`, otherwise systemd accepts the bounds and enforces nothing.
+Set `session_high` below `session_max` so the kernel throttles a worker before it
+kills it. After a rollback to the previous release the table is ignored and new
+worker generations start unbounded.
+The optional `[memory_watch]` table configures the daemon's Linux memory-pressure
+watcher. It samples `/proc/meminfo`, `/proc/pressure/memory` and each live
+session's cgroup `memory.current` and `memory.swap.current` every
+`sample_interval_ms = 30000` (`5000..=600000`). The levels are Normal, Warning and
+Critical. `available_warn_percent = 15` and `available_critical_percent = 5` set
+the `MemAvailable` thresholds (critical must sit below warn), and
+`swap_free_warn_percent = 25` and `swap_free_critical_percent = 10` set the free
+swap thresholds, which are ignored on a host without swap.
+`psi_some_avg60_warn_percent = 20` and `psi_full_avg60_critical_percent = 10`
+set the PSI `avg60` thresholds, ignored without `/proc/pressure/memory`; each
+must lie strictly above `clear_margin_percent`.
+`clear_margin_percent = 5` is the hysteresis a signal must clear before its level
+ends, `confirm_samples = 2` (`1..=10`) is the number of consecutive samples that
+debounce a level change, and `top_sessions = 3` (`1..=10`) is how many sessions
+the notification names. `enabled = true` turns the watcher off when `false`. The
+daemon reads both tables when it starts.
 `<ns>` is a 12-hex-digit namespace derived from the user ID and the state and
 runtime roots, so separate installations never touch each other's jobs.
 They never share a prefix either: the first install claims it in
@@ -341,7 +381,8 @@ overlay (`netbird_cli` for the default NetBird overlay), `overlay_coexistence`
 (a warning, only when `overlays.toml` lists both `netbird` and `tailscale`: the
 Tailscale client's firewall rule drops NetBird traffic until it is removed, see
 [Run NetBird and Tailscale together](tailscale.md#run-netbird-and-tailscale-together);
-macOS never reports it), and `schema_version`.
+macOS never reports it), `schema_version`, and the daemon-side `memory_bounds` and
+`memory_pressure` checks (both platforms; see the table below).
 The provider and port the remote listener uses come from the optional
 `overlays.toml`; see [Remote hosts](remote-hosts.md#overlay-configuration).
 A provider CLI that is missing or untrusted fails its check when
@@ -377,6 +418,8 @@ For detailed hook findings, including Python interpreter readiness, run
 | `service_search_path_agents` | `warn` | CLI doctor only, macOS, with an installed `service.toml` that records a search path: `claude` or `codex` resolves through the search path your login shell reports now but not through the one recorded in `service.toml`, so the daemon, which runs with the recorded path, does not find it (an agent profile with an absolute `program` still starts). The detail names the program and where the login shell finds it; compare with `pohunek service refresh-path --dry-run`, then record the path with `pohunek service refresh-path`. The probe runs the same bounded login-shell discovery as `refresh-path`, takes no transaction lock and reports nothing when the shell fails or hangs, on a host that records no path, without an installation that loads and verifies (for example a runtime root that does not exist yet), or while a transaction record is pending (`pohunek service status` names it). `ok` when every program the login shell resolves also resolves through the recorded path. |
 | `working_directory` | `fail` | CLI doctor only: the current directory cannot be determined (removed or unreadable), so `filesystem_access` cannot probe it. Run doctor from an existing readable directory. |
 | `worker_executable` | `fail` (or `warn` for an older worker without capability reporting) | The daemon probes the worker executable used by its active supervision with a bounded, scrubbed `--protocol-info` call. Missing or unsafe executables, malformed capability data, unreadable journal schemas, and non-overlapping private protocol ranges fail with fixed redacted remediation. A worker that exits unsuccessfully for `--protocol-info` but returns a valid `pohunek-sessiond <version>` from bounded `--version` is reported as unverified (`warn`); malformed successful capability output is an error. `pohunek doctor` prefers the daemon's result. Without a reachable daemon the CLI derives the candidate like `pohunek daemon start`: installed `service.toml`, then `POHUNEK_WORKER_BIN` (any present value is used, an empty one included, and rejected unless absolute), then next to the located `pohunekd` (made absolute). |
+| `memory_bounds` | `warn` | Daemon-side. Compares the effective `MemoryHigh`, `MemoryMax` and `MemorySwapMax` of the session slice and of each live worker with `[memory_bounds]`. Warns when the memory controller is not delegated to `user@<uid>.service` (the bounds are accepted but not enforced), when the slice differs from the config (restart the daemon), or when a live worker runs under older bounds. `ok` with "no bounds configured" when the table is absent; on macOS `ok` with "launchd enforces no per-job memory bound". |
+| `memory_pressure` | `warn` | Daemon-side. Reports the watcher level, `MemAvailable`, free swap and PSI `avg60`. Warns at Warning or Critical, when PSI is unavailable, or when the last sample failed. `ok` with "disabled" when `[memory_watch] enabled = false`; on macOS the check reports "not sampled on this platform". |
 | launchd checks (`launchd_domain`, `launchd_definitions_dir`, `launchd_log_dir`, `launchd_agents_dir`, `launchd_job`) | see below | Required only for a native launchd service (`--service-config`). A `--dev-subprocess` daemon (for example over SSH, with no `gui/<uid>` domain) omits them. When a daemon answers, `pohunek doctor` takes the launchd checks from its own report: a subprocess daemon reports none, so the CLI drops its local copies even when a `service.toml` is installed, and a native daemon's are merged with the local ones. Only when no daemon answers does the CLI infer the mode from `service.toml` (installed means native, otherwise unknown); an unknown mode reports them but a failure is at most a `warn`. |
 | `launchd_domain` | `fail` when absent, `warn` when inconclusive | `launchctl print gui/<uid>` (fixed `/bin/launchctl`, argv only, 10 s deadline) reports whether the graphical domain exists. `pohunek doctor` calls `daemon.doctor` with a request timeout derived from that deadline plus reply headroom, so a wedged `launchctl` is reported by the daemon instead of the client giving up first. A bare SSH session without a console login has none. |
 | `launchd_job` | `fail` for a failed job, or a loaded job without a process while no daemon answers; else `warn` | CLI doctor only: the installed daemon job's state from `pohunek service status`. launchd reports a loaded job as `running` or `unknown` (no process) and records no exit, so an `unknown` job is fatal only when the doctor also cannot reach the daemon. Not installed is a `warn`; a manually started daemon is valid. A pending install or upgrade is reported alongside the job state, never instead of it. |
