@@ -1263,6 +1263,8 @@ fn service_config(
         worker_journal_max_age: pohunek_service_config::DEFAULT_WORKER_JOURNAL_MAX_AGE,
         notifications: pohunek_service_config::DEFAULT_NOTIFICATION_SETTINGS,
         subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
+        memory_bounds: pohunek_service_config::MemoryBounds::default(),
+        memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
         open_files: OPEN_FILES,
     })
     .expect("valid service configuration")

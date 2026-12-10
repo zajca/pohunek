@@ -3,5 +3,7 @@
 //! and every test keeps the module path of the file it lives in, so a review
 //! finds a test where it always lived.
 
+#[path = "memory_tables.rs"]
+mod memory_tables;
 #[path = "service_config.rs"]
 mod service_config;

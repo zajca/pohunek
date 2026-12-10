@@ -37,7 +37,7 @@ crates/daemon/tests/upgrade_preflight.rs 3999
 crates/platform/src/filesystem.rs 5810
 crates/protocol/src/session.rs 5307
 crates/protocol/tests/roundtrip.rs 7033
-crates/service-config/src/lib.rs 4159
+crates/service-config/src/lib.rs 4097
 crates/service-config/tests/service_config.rs 3634
 crates/session-worker/src/pty.rs 5341
 crates/session-worker/src/server.rs 12535

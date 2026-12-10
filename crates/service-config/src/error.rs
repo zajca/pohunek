@@ -148,6 +148,35 @@ pub enum ConfigError {
         /// The recorded ceiling in milliseconds.
         max_ms: u64,
     },
+    /// A `[memory_bounds]` value is not a byte count or a percentage of RAM.
+    ///
+    /// The value is not echoed: a hand-edited file may hold a secret there.
+    #[error(
+        "service config key {key} must be a byte count with an optional K, M, G or T suffix \
+         (base 1024) or a percentage of physical memory from 1% to 100%: {reason}"
+    )]
+    InvalidMemoryBound {
+        /// The rejected key.
+        key: &'static str,
+        /// Why the value was rejected.
+        reason: &'static str,
+    },
+    /// A `[memory_bounds]` value is below the smallest bound a session can run in.
+    #[error("service config key {key} is below the {min_bytes}-byte minimum memory bound")]
+    MemoryBoundTooSmall {
+        /// The rejected key.
+        key: &'static str,
+        /// The smallest accepted byte count.
+        min_bytes: u64,
+    },
+    /// Two related `[memory_bounds]` or `[memory_watch]` values contradict each other.
+    #[error("service config key {key} conflicts with {limit}; see the documented ordering")]
+    InconsistentMemorySettings {
+        /// The key that breaks the ordering.
+        key: &'static str,
+        /// The key it is ordered against.
+        limit: &'static str,
+    },
     /// A duration cannot be recorded as whole milliseconds.
     #[error("service config key {key} must be a whole number of milliseconds")]
     Precision {

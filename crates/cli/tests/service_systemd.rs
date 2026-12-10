@@ -23,7 +23,7 @@ async fn install_status_upgrade_refuse_and_uninstall_against_the_user_manager() 
         .supervisor_dir()
         .join(namespace.daemon_unit());
 
-    native::lifecycle(&installation).await;
+    Box::pin(native::lifecycle(&installation)).await;
 
     assert!(!unit.exists(), "{} is left behind", unit.display());
     assert!(!installation
