@@ -521,6 +521,33 @@ identity, a member that computes a different key, a lint member whose saver
 does not lint, or a cache restored on an older image than the one that saved it
 is a review finding.
 
+**The release workflows' shared xtask (#2786).** `release-build.yml` builds the
+library-free `xtask` (`cargo build --locked -p xtask --no-default-features`, the
+vt100 fallback) once per runner image it is needed on — `ubuntu-24.04`,
+`ubuntu-24.04-arm` and `macos-15` — in its `xtask` job and uploads
+`xtask-bin-<runner>`. The job restores no compile cache: the bucket of a debug
+build belongs to the lane that saves it, and the arm image must stay out of the
+x86_64 `ci-` entry (#2557), so one cold build per image replaces a build in
+every consuming job.
+`binaries`, `binaries-arm`, `packages` and `rehearsal-macos` of that workflow
+and `rows`, `plugin-lock`, `assemble-rehearsal` and `smoke` of
+`release-evidence.yml` download the artifact of their own runner image, restore
+the executable bit (an artifact keeps no file mode) and run it as `"$XTASK"`;
+none of them compiles one. The binary links no libghostty-vt and no matrix
+target, which is what lets a cross leg's host tool run on a runner that never
+exports that leg's `LIBGHOSTTY_VT_DIR` (issues #2538 P3b, #2765), and xtask
+finds its checkout from the working directory, so the downloaded file is
+relocatable. `scripts/build-hermes-package` builds its package through the same
+binary when the caller sets `XTASK`, and keeps its own
+`cargo run -p xtask --no-default-features` for the gates that run it outside a
+release workflow. The signing `assemble` is the one job of the pair that still
+builds its own: it restores no input, no attestation covers a shared binary, and
+a working-tree tool of another job must not end up under the release signature.
+`release.yml`'s own gates (`docs-gate`, `sdk-gate`, `stage-macos`,
+`verify-macos`) keep their own builds: they run before `build`, the caller job
+that produces this artifact in a release run, and the macOS ones need a
+macOS-built binary.
+
 **Pinned download cache.** Pinned third-party bytes come from
 `.github/actions/pinned-cache` (#2202) first, with the network as the
 retried fallback: mold, zig and uv through their setup actions, nextest and

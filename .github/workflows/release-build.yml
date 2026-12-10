@@ -13,6 +13,8 @@ name: Release build
 # workflow (issue #1613).
 #
 # Artifacts (names are the contract with release-evidence.yml):
+#   xtask-bin-<runner>          the run's own `xtask`, built once per runner
+#                               image (issue #2786) and run by both workflows
 #   build-<component>-<target>  the archive and its .sha256
 #   build-kit-<target>          the plugin kit bundle and its .sha256 (the
 #                               attest job covers `build-*`, so the bundle is
@@ -98,6 +100,61 @@ jobs:
           set -euo pipefail
           version="$(scripts/release-workflow/version "$MODE" "$REF_NAME")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # The run's own `xtask`: the release half of the shared-artifact scheme of
+  # #2756 (issue #2786). Both release workflows compile it once per runner
+  # image here, and every job that runs it downloads `xtask-bin-<runner>`
+  # instead of building its own.
+  #
+  # `--no-default-features` is the product's supported vt100 fallback, so this
+  # binary links no libghostty-vt and no matrix target: a host tool of a cross
+  # leg must stay independent of LIBGHOSTTY_VT_DIR, which names that leg's
+  # target (issues #2538 P3b, #2765). Every consumer runs it as `"$XTASK"`;
+  # xtask finds its checkout from the working directory, so the downloaded
+  # binary is relocatable.
+  #
+  # One binary per runner image, because a job runs the tool on its own runner,
+  # never on the one that built it. The signing `assemble` job of
+  # release-evidence.yml is the one consumer that keeps building its own: it
+  # restores no input, so no working-tree artifact of another job can end up
+  # under its signature.
+  #
+  # No compile cache is restored: the bucket of a debug build belongs to the
+  # lane that saves it (`linux-bins`, `macos-dev`) and #2557 keeps the arm image
+  # out of the x86_64 `ci-` entry, so this job pays one cold build per image
+  # (a few minutes for the closure) instead of once per consuming job.
+  xtask:
+    name: Build xtask (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Build xtask
+        run: cargo build --locked -p xtask --no-default-features
+
+      # The artifact keeps no file mode: a consumer restores the executable bit
+      # after the download. A rerun of the job replaces the upload of its
+      # failed attempt.
+      - name: Upload xtask
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xtask-bin-${{ matrix.runner }}
+          path: target/debug/xtask
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
   # The aarch64-apple-darwin libghostty-vt library, cross-built on Linux (the
   # pinned Zig is an x86_64 Linux binary) for the macOS and Linux arm64 jobs
@@ -195,7 +252,7 @@ jobs:
   # dir with the features of all three of its packages.
   binaries:
     name: Build ${{ matrix.target }} (${{ matrix.components }})
-    needs: [meta]
+    needs: [meta, xtask]
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
@@ -216,6 +273,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      # The run's shared xtask (issue #2786): this job runs it for the docs
+      # site, the throwaway anchor and the Hermes checks, and builds none.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin-ubuntu-24.04
+          path: ${{ runner.temp }}/xtask-bin
+
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       - name: Install Python for Hermes release verification
         if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
@@ -256,9 +328,9 @@ jobs:
         with:
           target: ${{ matrix.target }}
 
-      # Every job links host binaries (build scripts, `cargo xtask docs site`)
-      # with the job-level mold RUSTFLAGS; only the musl target link itself
-      # drops mold, in the "Build and package each component" step.
+      # Every job links host binaries (build scripts) with the job-level mold
+      # RUSTFLAGS; only the musl target link itself drops mold, in the "Build
+      # and package each component" step.
       - name: Install mold linker
         uses: ./.github/actions/setup-mold
         timeout-minutes: 10
@@ -278,9 +350,7 @@ jobs:
           shared-key: ci-
 
       - name: Build docs artifacts
-        # Host tool: built without the library, because LIBGHOSTTY_VT_DIR names
-        # the matrix target (musl on that leg), not the host (issue #2538 P3b).
-        run: cargo run -p xtask --no-default-features -- docs site
+        run: '"$XTASK" docs site'
 
       # The throwaway anchor replaces the production one in this ephemeral
       # checkout only; stage-archive copies it into the daemon archive alone.
@@ -289,9 +359,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Host tool, built without the library (see "Build docs artifacts").
-          cargo build --locked -p xtask --no-default-features
-          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/rehearsal-trust \
+          scripts/release-workflow/rehearsal-trust \
             "$RUNNER_TEMP/rehearsal-trust" "$GITHUB_RUN_ID" "$GITHUB_SHA"
           cp "$RUNNER_TEMP/rehearsal-trust/anchor.json" packaging/runtime-catalog-anchor.json
 
@@ -390,14 +458,15 @@ jobs:
           test -x "$packaged_smoke"
           package_dir="$extract_dir/hermes-package"
           mkdir "$package_dir"
-          # Host tools, built without the library (see "Build docs artifacts");
-          # the package build inside the script passes the same flag, because on
-          # the musl leg LIBGHOSTTY_VT_DIR names the matrix target, not the host.
+          # Host tools: the run's shared xtask, built without the library, so a
+          # cross leg's host tool never links the matrix target (issues #2538
+          # P3b, #2765). scripts/build-hermes-package builds the package through
+          # the same `XTASK`.
           scripts/build-hermes-package "$package_dir/hermes.tar.zst"
-          cargo run -p xtask --no-default-features -- hermes throwaway-catalog \
+          "$XTASK" hermes throwaway-catalog \
             --package "$package_dir/hermes.tar.zst" \
             --output-dir "$package_dir/trust"
-          cargo run -p xtask --no-default-features -- hermes compatibility \
+          "$XTASK" hermes compatibility \
             --hermes-bin "$HERMES_BIN" \
             --bin-dir "$release_root" \
             --package "$package_dir/hermes.tar.zst"
@@ -443,7 +512,7 @@ jobs:
   # The cross-built library of the matrix target comes from `libghostty-cross`.
   binaries-arm:
     name: Build ${{ matrix.target }} (cli daemon, arm64)
-    needs: [meta, libghostty-cross]
+    needs: [meta, libghostty-cross, xtask]
     runs-on: ubuntu-24.04-arm
     env:
       RUSTFLAGS: -D warnings
@@ -468,6 +537,21 @@ jobs:
       - name: Verify native runner architecture
         shell: bash
         run: test "$(uname -m)" = "aarch64"
+
+      # The run's shared xtask (issue #2786): this job runs it for the docs
+      # site, the throwaway anchor and the Hermes checks, and builds none.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin-ubuntu-24.04-arm
+          path: ${{ runner.temp }}/xtask-bin
+
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       - name: Install Python for Hermes release verification
         if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
@@ -517,9 +601,7 @@ jobs:
           shared-key: release-linux-arm
 
       - name: Build docs artifacts
-        # Host tool: built without the library, because LIBGHOSTTY_VT_DIR names
-        # the matrix target (musl on that leg), not the host (issue #2538 P3b).
-        run: cargo run -p xtask --no-default-features -- docs site
+        run: '"$XTASK" docs site'
 
       # The throwaway anchor replaces the production one in this ephemeral
       # checkout only; stage-archive copies it into the daemon archive alone.
@@ -528,9 +610,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Host tool, built without the library (see "Build docs artifacts").
-          cargo build --locked -p xtask --no-default-features
-          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/rehearsal-trust \
+          scripts/release-workflow/rehearsal-trust \
             "$RUNNER_TEMP/rehearsal-trust" "$GITHUB_RUN_ID" "$GITHUB_SHA"
           cp "$RUNNER_TEMP/rehearsal-trust/anchor.json" packaging/runtime-catalog-anchor.json
 
@@ -626,14 +706,15 @@ jobs:
           test -x "$packaged_smoke"
           package_dir="$extract_dir/hermes-package"
           mkdir "$package_dir"
-          # Host tools, built without the library (see "Build docs artifacts");
-          # the package build inside the script passes the same flag, because on
-          # the musl leg LIBGHOSTTY_VT_DIR names the matrix target, not the host.
+          # Host tools: the run's shared xtask, built without the library, so a
+          # cross leg's host tool never links the matrix target (issues #2538
+          # P3b, #2765). scripts/build-hermes-package builds the package through
+          # the same `XTASK`.
           scripts/build-hermes-package "$package_dir/hermes.tar.zst"
-          cargo run -p xtask --no-default-features -- hermes throwaway-catalog \
+          "$XTASK" hermes throwaway-catalog \
             --package "$package_dir/hermes.tar.zst" \
             --output-dir "$package_dir/trust"
-          cargo run -p xtask --no-default-features -- hermes compatibility \
+          "$XTASK" hermes compatibility \
             --hermes-bin "$HERMES_BIN" \
             --bin-dir "$release_root" \
             --package "$package_dir/hermes.tar.zst"
@@ -863,7 +944,7 @@ jobs:
   # packs the TypeScript SDK tarballs.
   packages:
     name: Build the runtime package archives and the SDK tarballs
-    needs: [meta]
+    needs: [meta, xtask]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -873,24 +954,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      # xtask links the workspace crates the release binaries link.
-      - name: Provide libghostty-vt
-        uses: ./.github/actions/libghostty-vt
-        timeout-minutes: 30
+      # The run's shared xtask (issue #2786): this job verifies and archives the
+      # runtime packages with it, and packs the SDK tarballs with Bun. It
+      # compiles nothing and restores no compile cache.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          target: x86_64-unknown-linux-gnu
+          name: xtask-bin-ubuntu-24.04
+          path: ${{ runner.temp }}/xtask-bin
 
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: release-packages
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build xtask
-        run: cargo build --locked -p xtask
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       - name: Verify and build every runtime package
         shell: bash
@@ -898,7 +976,7 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/build-packages \
+          scripts/release-workflow/build-packages \
             "$VERSION" "$RUNNER_TEMP/package-archives" "$RUNNER_TEMP/package-evidence"
 
       # A rerun of the job, for example after a failed SDK pack, replaces the
@@ -984,7 +1062,7 @@ jobs:
   rehearsal-macos:
     name: Build and sign cli and daemon for aarch64-apple-darwin (rehearsal)
     if: ${{ inputs.mode == 'rehearsal' }}
-    needs: [meta, libghostty-cross]
+    needs: [meta, libghostty-cross, xtask]
     runs-on: macos-15
     timeout-minutes: 120
     permissions:
@@ -999,6 +1077,21 @@ jobs:
       - name: Verify native runner architecture
         shell: bash
         run: test "$(uname -m)" = "arm64"
+
+      # The run's shared xtask (issue #2786): this job runs it for the docs site
+      # and the throwaway anchor, and builds none.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin-macos-15
+          path: ${{ runner.temp }}/xtask-bin
+
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -1015,7 +1108,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build offline documentation
-        run: cargo xtask docs site
+        run: '"$XTASK" docs site'
 
       # Only the daemon archive carries the anchor; the cli staging never
       # reads it.
@@ -1023,8 +1116,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p xtask
-          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/rehearsal-trust \
+          scripts/release-workflow/rehearsal-trust \
             "$RUNNER_TEMP/rehearsal-trust" "$GITHUB_RUN_ID" "$GITHUB_SHA"
           cp "$RUNNER_TEMP/rehearsal-trust/anchor.json" packaging/runtime-catalog-anchor.json
 

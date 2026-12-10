@@ -47,6 +47,11 @@ name: Release evidence
 #                     (a skipped job would otherwise let a caller proceed),
 #                     plus the caller's `scenarios_result` in a rehearsal
 #
+# Every job that runs `xtask` downloads the run's prebuilt, library-free
+# `xtask-bin-<runner>` artifact of release-build.yml (issue #2786) instead of
+# compiling its own; `assemble` is the exception and builds one, because it
+# restores no input and no attestation covers a shared binary.
+#
 # Trust model. `rows`, `assemble*` and `smoke` run repository code
 # and hold a read-only token; none of them can create an attestation or write
 # to the repository. `attest`, `attest-kit` and `attest-bundle` are the only
@@ -148,24 +153,24 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # One job per runner runs the runner's rows in sequence (run-rows). The
-  # setup is paid once: the toolchain, the consumer and xtask builds, Node,
-  # Python and uv, and the downloads. Rows share the job's account, so each
-  # row gets a fresh, empty, owner-only root for HOME, the XDG directories,
-  # TMPDIR, cwd and its staged upstream (npm and uv caches included), and
-  # run-rows checks after each row that it left no process, no root, no user
-  # service or launchd job and no keychain item behind, and that nothing a
-  # later row trusts changed (xtask, the consumer, the scripts, the archives,
-  # earlier attestations, the Node, uv and Python installs, the checkout). The
-  # daemon under test supervises its workers as direct children, so no row
-  # uses the systemd user manager or the launchd user domain; the model stubs
-  # bind ephemeral loopback ports. Rows run one at a time. A failing row stops
-  # the rows after it only when it changed the account or what they trust, or
-  # the guards could not check it. See the docstring of run-rows.
+  # setup is paid once: the consumer build, the downloads (the run's prebuilt
+  # xtask among them, issue #2786), Node, Python and uv. Rows share the job's
+  # account, so each row gets a fresh, empty, owner-only root for HOME, the XDG
+  # directories, TMPDIR, cwd and its staged upstream (npm and uv caches
+  # included), and run-rows checks after each row that it left no process, no
+  # root, no user service or launchd job and no keychain item behind, and that
+  # nothing a later row trusts changed (xtask, the consumer, the scripts, the
+  # archives, earlier attestations, the Node, uv and Python installs, the
+  # checkout). The daemon under test supervises its workers as direct children,
+  # so no row uses the systemd user manager or the launchd user domain; the
+  # model stubs bind ephemeral loopback ports. Rows run one at a time. A failing
+  # row stops the rows after it only when it changed the account or what they
+  # trust, or the guards could not check it. See the docstring of run-rows.
   # The libghostty-vt libraries for aarch64-apple-darwin and the Arm64 Linux
   # targets, cross-built on Linux (the pinned Zig is an x86_64 Linux binary);
-  # the macOS rows and smoke legs download the darwin library and the Linux
-  # arm64 legs the gnu library through `libghostty-vt-macos` and
-  # `libghostty-vt-linux-arm` (issue #2538, #2557).
+  # the macOS rows download the darwin library and the Linux arm64 rows the gnu
+  # library through `libghostty-vt-macos` and `libghostty-vt-linux-arm` (issue
+  # #2538, #2557).
   libghostty-cross:
     name: libghostty-vt for the cross-built targets
     needs: [plan]
@@ -227,6 +232,21 @@ jobs:
         with:
           persist-credentials: false
 
+      # The run's shared xtask (issue #2786), built by release-build.yml on this
+      # runner image. The rows hash it as one of the files they trust.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin-${{ matrix.runner }}
+          path: ${{ runner.temp }}/xtask-bin
+
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
+
       - name: Provide libghostty-vt (x86_64 Linux)
         if: runner.os == 'linux' && runner.arch == 'X64'
         uses: ./.github/actions/libghostty-vt
@@ -259,9 +279,6 @@ jobs:
 
       - name: Build the consumer executable
         run: scripts/release-workflow/build-consumer "$RUNNER_TEMP/consumer"
-
-      - name: Build xtask
-        run: cargo build --locked -p xtask
 
       # The consumer leaves the job before any upstream code runs in it.
       # Every upload of this job overwrites its artifact, so that a rerun of
@@ -335,7 +352,7 @@ jobs:
           OUT_DIR: ${{ runner.temp }}/rows
         run: |
           set -euo pipefail
-          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/run-rows
+          scripts/release-workflow/run-rows
 
       - name: Upload the attestations
         if: ${{ matrix.rows != '' }}
@@ -507,17 +524,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
+      # The run's shared xtask (issue #2786), built by release-build.yml.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xtask-bin-ubuntu-24.04
+          path: ${{ runner.temp }}/xtask-bin
 
-      - name: Build xtask
-        run: cargo build --locked -p xtask --no-default-features
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       - name: Check the lock against the published index
         shell: bash
         run: |
           set -euo pipefail
-          "$PWD/target/debug/xtask" plugin lock-check
+          "$XTASK" plugin lock-check
 
   prove:
     name: Prove every locked plugin
@@ -595,8 +620,11 @@ jobs:
       # Only the release archives enter the bundle: the kit bundles
       # (`build-kit-*`, issue #1613) are attested with the other producer
       # artifacts but travel to the kit repository, never here.
-      # No cache is restored in this job (it holds the signing secret), so the
-      # assembler xtask is built without the library (issue #2538 P3b).
+      # No cache is restored and no artifact of another job is trusted in this
+      # job (it holds the signing secret): the assembler xtask is built here,
+      # without the library (issue #2538 P3b), instead of downloading the run's
+      # shared one (issue #2786). No attestation covers a shared binary, and a
+      # working-tree tool of another job must not end up under this signature.
       - name: Download the Linux cli archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -698,8 +726,8 @@ jobs:
       # Only the release archives enter the rehearsal bundle: the kit
       # bundles (`build-kit-*`, issue #1613) are attested with the other
       # producer artifacts but travel to the kit repository, never here.
-      # No cache is restored in this job, so the assembler xtask is built
-      # without the library (issue #2538 P3b).
+      # This job signs nothing with the release key, so it runs the run's shared
+      # xtask (issue #2786) instead of building one.
       - name: Download the Linux cli archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -737,17 +765,21 @@ jobs:
           pattern: attestation-*
           path: ${{ runner.temp }}/dl/attestations
 
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # The run's shared xtask (issue #2786), built by release-build.yml. This
+      # job signs nothing with the release key and nothing here is attested, so
+      # it takes the shared binary.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          shared-key: release-rows-${{ runner.os }}-${{ runner.arch }}
-          save-if: false
+          name: xtask-bin-ubuntu-24.04
+          path: ${{ runner.temp }}/xtask-bin
 
-      - name: Build xtask
-        run: cargo build --locked -p xtask --no-default-features
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       - name: Collect the inputs
         run: |
@@ -764,7 +796,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/assemble \
+          scripts/release-workflow/assemble \
             rehearsal "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/bundle"
 
       - name: Upload the rehearsal bundle
@@ -845,7 +877,7 @@ jobs:
   # above (in a rehearsal, in ci.yml).
   smoke:
     name: Archive smoke (network-isolated, ${{ matrix.os }}, ${{ matrix.smoke_target }})
-    needs: [plan, rows, assemble, assemble-rehearsal, libghostty-cross]
+    needs: [plan, rows, assemble, assemble-rehearsal]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && (needs.assemble.result == 'success' || needs.assemble-rehearsal.result == 'success') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -879,35 +911,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Provide libghostty-vt (x86_64 Linux)
-        if: runner.os == 'linux' && runner.arch == 'X64'
-        uses: ./.github/actions/libghostty-vt
-        timeout-minutes: 30
+      # The run's shared xtask (issue #2786), built by release-build.yml on the
+      # runner image of this leg. The smoke compiles nothing: the bundle carries
+      # the released binaries, the consumer arrives prebuilt, and the library
+      # the archives were linked against is not needed to run them.
+      - name: Download the prebuilt xtask
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          target: x86_64-unknown-linux-gnu
+          name: xtask-bin-${{ matrix.os }}
+          path: ${{ runner.temp }}/xtask-bin
 
-      - name: Provide libghostty-vt (arm64 Linux)
-        if: runner.os == 'linux' && runner.arch == 'ARM64'
-        uses: ./.github/actions/libghostty-vt-linux-arm
-        timeout-minutes: 30
-        with:
-          artifact: libghostty-vt-aarch64-unknown-linux-gnu-evidence
-          target: aarch64-unknown-linux-gnu
-
-      - name: Provide libghostty-vt (macOS)
-        if: runner.os == 'macos'
-        uses: ./.github/actions/libghostty-vt-macos
-        with:
-          artifact: libghostty-vt-darwin-evidence
-
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: release-rows-${{ runner.os }}-${{ runner.arch }}
-          save-if: false
+      - name: Restore the executable bit of the prebuilt xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
+          echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
       - name: Download the release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -943,9 +962,6 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Build xtask
-        run: cargo build --locked -p xtask
-
       # A throwaway step: it only proves that the runner can isolate the
       # network, and says how.
       - name: Probe the network isolation strategy
@@ -964,7 +980,7 @@ jobs:
           SMOKE_TARGET: ${{ matrix.smoke_target }}
         run: |
           set -euo pipefail
-          XTASK="$PWD/target/debug/xtask" scripts/release-workflow/run-smoke "$RUNNER_TEMP/bundle"
+          scripts/release-workflow/run-smoke "$RUNNER_TEMP/bundle"
 
   # The caller proceeds on this workflow's result. A job skipped by an `if`
   # counts as success to the caller, so this job requires exactly the jobs of
