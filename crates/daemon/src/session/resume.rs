@@ -552,7 +552,9 @@ impl SessionRegistry {
             binding,
             seed,
             relaunch,
-        } = self.recovery_preflight(id, change, &search_path).await?;
+        } = self
+            .recovery_preflight(id, change, &search_path, None)
+            .await?;
         let registration = seed.into_registration(format!(
             "recover-{}",
             self.inner.next_write_id.fetch_add(1, Ordering::Relaxed)
@@ -895,6 +897,7 @@ impl SessionRegistry {
         launch: NativeSessionLaunch,
         change: ProfileChange,
         search_path: &crate::runtime::SearchPath,
+        probes: Option<&super::recovery_preflight::ProbeMemo>,
     ) -> Result<RelaunchPlan, ProtocolError> {
         // Build the native reference from the field the frozen reference kind
         // names, so a `path`-kind spec applies the absolute-path guard and an
@@ -911,11 +914,14 @@ impl SessionRegistry {
             profile.env.as_slice(),
             search_path.as_os_str(),
         );
-        let validated_program = host::validate_launch_runtime(
-            &definition,
-            host::Spawn::Program(&program),
-            &environment,
-        )?;
+        let validated_program = match probes {
+            Some(probes) => probes.validate(&definition, &program, &environment)?,
+            None => host::validate_launch_runtime(
+                &definition,
+                host::Spawn::Program(&program),
+                &environment,
+            )?,
+        };
         Ok(RelaunchPlan {
             definition,
             launch,
@@ -992,6 +998,7 @@ impl SessionRegistry {
             launch,
             change,
             &self.search_path_snapshot(),
+            None,
         )?;
         let id = SessionId(binding.session_id.clone());
         let guard = self.lock_lifecycle(&id).await;

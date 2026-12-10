@@ -44,6 +44,8 @@ struct ClaudeRig {
     /// `GIT_CONFIG_COUNT` and its pairs 0 to 3.
     git_env_log: PathBuf,
     ack_log: PathBuf,
+    /// One line per version probe the fixture program answered.
+    version_probe_log: PathBuf,
     config_home: PathBuf,
     worker_state_root: PathBuf,
     store_path: PathBuf,
@@ -113,6 +115,7 @@ impl ClaudeRig {
         let argv_log = state.join("argv.log");
         let git_env_log = state.join("git-env.log");
         let ack_log = state.join("hook-ack.log");
+        let version_probe_log = state.join("version-probe.log");
         let script = bin.join("fixture-agent.sh");
         write_executable(
             &script,
@@ -145,9 +148,10 @@ impl ClaudeRig {
         write_executable(
             &program,
             &format!(
-                "#!/bin/sh\n{}exec {:?} \"$@\"\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo probe >> {probes:?}; fi\n{}exec {:?} \"$@\"\n",
                 official_runtimes::sh_version_answer("claude"),
                 image.display().to_string(),
+                probes = version_probe_log.display().to_string(),
             ),
         );
         std::fs::write(
@@ -204,6 +208,7 @@ impl ClaudeRig {
             argv_log,
             git_env_log,
             ack_log,
+            version_probe_log,
             config_home,
             worker_state_root,
             store_path,

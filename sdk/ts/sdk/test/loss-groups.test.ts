@@ -5,7 +5,12 @@ import {
   type SessionLossGroupsParams,
   type SessionLossGroupsResult,
 } from "@pohunek/protocol";
-import { Client, ClientError, connectTcp } from "@pohunek/sdk";
+import {
+  Client,
+  ClientError,
+  SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
+  connectTcp,
+} from "@pohunek/sdk";
 import {
   errResponseLine,
   minimalSessionInfo,
@@ -27,6 +32,9 @@ const HOST = "netbird:loss-groups";
 const SETTLE_MS = 100;
 // Equal to the suite hang guard: a lost reply fails the test instead of a short client deadline.
 const REQUEST_TIMEOUT_MS = 120_000;
+// A reply that outlasts the short client timeout but fits the dedicated budget.
+const SHORT_REQUEST_TIMEOUT_MS = 200;
+const SLOW_REPLY_MS = 800;
 const RESUME_REFUSED_CODE = "session_not_found";
 const RESUME_REFUSED_MSG = "no lost session with that id";
 
@@ -158,6 +166,30 @@ describe("session.loss_groups against a mock daemon", () => {
       "session.loss_groups",
     ]);
     expect(seen[1]?.["params"]).toEqual({ preflight: false });
+    await client.close();
+  });
+
+  test("a reply slower than the default request timeout is awaited within the dedicated budget", async () => {
+    const slowReply = new Promise<void>((resolve) => setTimeout(resolve, SLOW_REPLY_MS));
+    const daemon = track(await startTcpDaemon([
+      inspectStep({ session_loss_groups_supported: true }),
+      {
+        kind: "gate",
+        ready: slowReply,
+        line: (line) => okResponseLine(requestIdFromLine(line), loss()),
+      },
+    ]));
+    if (daemon.endpoint.kind !== "tcp") {
+      throw new Error("loss groups tests require a real TCP endpoint");
+    }
+    const client = await connectTcp(
+      HOST,
+      { host: daemon.endpoint.host, port: daemon.endpoint.port },
+      { requestTimeoutMs: SHORT_REQUEST_TIMEOUT_MS },
+    );
+
+    expect(SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS).toBe(5 * 60 * 1_000);
+    expect(await client.sessionLossGroups({ preflight: true })).toEqual(loss());
     await client.close();
   });
 

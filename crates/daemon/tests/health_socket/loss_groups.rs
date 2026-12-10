@@ -135,6 +135,11 @@ impl ClaudeRig {
         id
     }
 
+    /// How many version probes the fixture program has answered so far.
+    fn version_probes(&self) -> usize {
+        std::fs::read_to_string(&self.version_probe_log).map_or(0, |log| log.lines().count())
+    }
+
     /// Adds a profile of the fixture agent that switches native recovery off.
     fn write_not_resumable_profile(&self) {
         let profile = std::fs::read_to_string(self.agents.join("claude-fixture.toml"))
@@ -441,6 +446,41 @@ async fn the_preflight_of_a_mixed_group_matches_resume_and_writes_nothing() {
         }
         assert_eq!(&rig.runtime_of(id).await, before, "{id:?} stays as it was");
     }
+    rig.abandon().await;
+}
+
+/// A preflight over several members of one runtime spawns one version probe,
+/// not one per member.
+#[tokio::test]
+async fn the_preflight_probes_each_distinct_runtime_once() {
+    let mut rig = ClaudeRig::new("loss-group-probes").await;
+    let incident = start_incident(&mut rig).await;
+    let mut rig = rig.lose_and_restart().await;
+
+    let probes_before = rig.version_probes();
+    let report = rig
+        .loss_groups(serde_json::json!({"preflight": true}))
+        .await;
+
+    // Three members reach the launch validation: the two that resume and the
+    // one whose transcript is gone.
+    let reached = [
+        &incident.resumable,
+        &incident.resumable_two,
+        &incident.missing_transcript,
+    ];
+    let members = report.members.expect("the preflight lists its members");
+    assert!(
+        reached
+            .iter()
+            .all(|id| members.iter().any(|member| &member.session_id == *id)),
+        "{members:?}"
+    );
+    assert_eq!(
+        rig.version_probes() - probes_before,
+        1,
+        "one probe serves every member of the runtime"
+    );
     rig.abandon().await;
 }
 

@@ -48,6 +48,7 @@ import { Subscription } from "./subscription";
 import type { ConnectOptions, ControlChannel, ResolvedConnectOptions, Transport } from "./transport";
 import {
   resolveConnectOptions,
+  SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
@@ -350,7 +351,11 @@ export class Client {
    * `session_loss_groups_supported`.
    */
   public async sessionLossGroups(params: SessionLossGroupsParams): Promise<SessionLossGroupsResult> {
-    return this.call("session.loss_groups", params);
+    return this.callDedicated(
+      "session.loss_groups",
+      params,
+      SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
+    );
   }
 
   /**
@@ -878,6 +883,7 @@ export class Client {
       | "session.input"
       | "session.output"
       | "session.search"
+      | "session.loss_groups"
       | "session.wait"
       | "session.wait_turn",
   >(

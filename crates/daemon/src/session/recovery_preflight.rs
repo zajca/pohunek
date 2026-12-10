@@ -8,8 +8,9 @@
 
 // Rust guideline compliant 2026-06-26
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use protocol::{
     LossGroup, ProtocolError, RecoveryCandidate, RecoveryOutcome, RecoveryRelaunch, RuntimeState,
@@ -28,11 +29,69 @@ use super::{
     agent_not_resumable, is_terminal, runtime_error, session_not_found, Generation, ResumeBinding,
     SessionRegistry,
 };
-use crate::agent::host::RuntimeDefinition;
+use crate::agent::host::{self, RuntimeDefinition};
+use crate::agent::ValidatedLaunchProgram;
+use crate::capabilities::dispatch::OwnerLocations;
+use crate::capabilities::ProbeEnvironment;
 use crate::store::{NativeIdentityOrdering, SessionRecord};
 
 /// Cause key of a member whose loss carries no recorded cause at all.
 const UNKNOWN_LOSS_CAUSE: &str = "unknown";
+
+/// What decides a launch validation: the runtime, the program resolved and the
+/// environment the version probe runs in.
+#[derive(PartialEq, Eq, Hash)]
+struct ProbeKey {
+    runtime_id: String,
+    program: String,
+    launch_path: Option<OsString>,
+    owner_locations: OwnerLocations,
+    search_path: Option<OsString>,
+}
+
+/// The launch validations of one `session.loss_groups` call.
+///
+/// Members that share a runtime, program and probe environment share one
+/// version probe, so the preflight of a host-wide loss spawns one probe per
+/// distinct runtime and not one per lost session.
+#[derive(Default)]
+pub(super) struct ProbeMemo {
+    entries: Mutex<HashMap<ProbeKey, Result<Option<ValidatedLaunchProgram>, ProtocolError>>>,
+}
+
+impl ProbeMemo {
+    /// The validation of `program` under `environment`, probing at most once
+    /// per distinct key.
+    pub(super) fn validate(
+        &self,
+        definition: &RuntimeDefinition,
+        program: &str,
+        environment: &ProbeEnvironment,
+    ) -> Result<Option<ValidatedLaunchProgram>, ProtocolError> {
+        let key = ProbeKey {
+            runtime_id: definition.runtime_id().as_str().to_owned(),
+            program: program.to_owned(),
+            launch_path: environment.launch_path.clone(),
+            owner_locations: environment.owner_locations.clone(),
+            search_path: environment.search_path.clone(),
+        };
+        if let Some(known) = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            return known.clone();
+        }
+        let validated =
+            host::validate_launch_runtime(definition, host::Spawn::Program(program), environment);
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, validated.clone());
+        validated
+    }
+}
 
 /// What a recovery replaces: the previous runtime generation of a lost or
 /// terminal session, read while the checks run.
@@ -102,6 +161,7 @@ impl SessionRegistry {
         id: &SessionId,
         change: ProfileChange,
         search_path: &crate::runtime::SearchPath,
+        probes: Option<&ProbeMemo>,
     ) -> Result<PreparedRecovery, ProtocolError> {
         let RecoverySnapshot {
             binding,
@@ -115,7 +175,8 @@ impl SessionRegistry {
             .await?;
         #[cfg(test)]
         self.hold_definition().await;
-        let relaunch = self.plan_relaunch(&binding, definition, launch, change, search_path)?;
+        let relaunch =
+            self.plan_relaunch(&binding, definition, launch, change, search_path, probes)?;
         Ok(PreparedRecovery {
             binding,
             seed,
@@ -191,10 +252,11 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         search_path: &crate::runtime::SearchPath,
+        probes: &ProbeMemo,
     ) -> Result<RecoveryVerdict, ProtocolError> {
         self.ensure_not_external(id).await?;
         let prepared = self
-            .recovery_preflight(id, ProfileChange::Refuse, search_path)
+            .recovery_preflight(id, ProfileChange::Refuse, search_path, Some(probes))
             .await?;
         verify_recovery_reference(&prepared.binding, &prepared.relaunch).await?;
         Ok(RecoveryVerdict {
@@ -263,9 +325,10 @@ impl SessionRegistry {
     async fn preflight_members(&self, lost: &mut [SessionInfo]) -> Vec<RecoveryCandidate> {
         self.enrich_native_activity(lost).await;
         let search_path = self.refreshed_search_path().await;
+        let probes = ProbeMemo::default();
         let mut candidates = Vec::with_capacity(lost.len());
         for session in lost.iter() {
-            let verdict = self.would_resume(&session.id, &search_path).await;
+            let verdict = self.would_resume(&session.id, &search_path, &probes).await;
             candidates.push(candidate(session, verdict));
         }
         candidates

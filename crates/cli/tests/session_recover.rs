@@ -382,3 +382,20 @@ fn latest_selects_the_group_detected_last() {
     assert_eq!(selected.as_deref(), Some(GROUP));
     assert_eq!(resumes(&seen), [("s-ok".to_owned(), false)]);
 }
+
+/// Targets on different hosts are refused with a usage error before any
+/// request, so a target of another host never resolves on the first one.
+#[test]
+fn targets_on_different_hosts_are_refused_before_any_request() {
+    let (answer, seen) = daemon(true, Vec::new(), Vec::new(), |_, _| Err(String::new()));
+
+    let output = run_against_scripted_daemon(
+        &["session", "recover", "local/s-1", "elsewhere/reviewer"],
+        answer,
+    );
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("must all be on one host"), "{stderr}");
+    assert!(methods(&seen).is_empty(), "{:?}", methods(&seen));
+}

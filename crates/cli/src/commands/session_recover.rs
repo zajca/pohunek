@@ -23,7 +23,7 @@ use super::session::resolve_target_pinned;
 use crate::client::{Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::{effective_host, target_host, Target};
+use crate::target::{effective_host, target_host, Target, LOCAL_HOST};
 
 /// Error code a preflight reports for a session whose profile changed since
 /// launch; `--accept-profile-change` resumes such a member anyway.
@@ -106,6 +106,31 @@ impl RecoveryAction {
                 .collect(),
             Self::Lost { .. } | Self::Recover { .. } => vec![global],
         }
+    }
+
+    /// A usage message when the targets sit on different effective hosts.
+    ///
+    /// Recovery is one connection to one host, and a target resolves by
+    /// session id or name on that host only, so a target of another host
+    /// would silently resolve to a different session.
+    pub(crate) fn mixed_host_error(&self, global: &str) -> Option<String> {
+        let Self::Recover { target, .. } = self else {
+            return None;
+        };
+        let normalized = |entry: &Target| {
+            let host = effective_host(global, Some(entry));
+            if crate::target::is_local_host(&host) {
+                LOCAL_HOST.to_owned()
+            } else {
+                host
+            }
+        };
+        let first = target.first().map(normalized)?;
+        let other = target.iter().map(normalized).find(|host| *host != first)?;
+        Some(format!(
+            "`session recover` targets must all be on one host, got `{first}` and `{other}`; \
+             run one recover per host"
+        ))
     }
 
     /// Runs the command; `false` means an attempted member failed.
