@@ -20,7 +20,8 @@ with `pohunek attach`.
 Exactly one attached client owns a session's PTY size and input; other attached
 clients are viewers whose input is dropped and whose resize is refused. The
 owner and the attached clients are visible on `pohunek session inspect`
-(`attach_ownership`). A viewer attach prints a notice in the CLI. A disconnected
+(`attach_ownership`); a client recognises its own entry by the `stream_id` its
+attach returned. A viewer attach prints a notice in the CLI. A disconnected
 owner's grace lapses on the daemon's own timer at the deadline, so a connected
 `auto` client is promoted and the worker learns the role before a later
 terminal query is answered. A reattach

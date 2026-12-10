@@ -21,4 +21,10 @@ export type SessionAttachClient = {
    * with `connected = false`, for the grace period after it disconnects.
    */
   connected: boolean;
+  /**
+   * Attach stream id of this client: the `stream_id` its `session.attach`
+   * returned. Set on `clients` entries only; the `owner` entry can name a
+   * minted token that has not redeemed yet, and that id must not be exposed.
+   */
+  stream_id?: string;
 };

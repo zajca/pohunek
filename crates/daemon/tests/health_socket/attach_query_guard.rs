@@ -23,6 +23,7 @@
 
 // Rust guideline compliant 2026-11-30
 
+use super::attach_stream_id::{client_entry_by_stream_id, inspect_attach_ownership_raw};
 use super::*;
 
 /// Reads one byte exactly, then prints it the way the scenarios read PTY
@@ -595,6 +596,15 @@ async fn a_clock_lapse_leaves_one_answerer_for_the_first_query() {
     assert_eq!(
         dump, "1b5b373b3952",
         "the single reply is the viewer's distinctive CPR, not the worker's: {dump:?}"
+    );
+
+    // The promoted viewer recognises itself by its stream id and reads
+    // owner=true, without any resize probe.
+    let raw = inspect_attach_ownership_raw(&mut control, &created.id).await;
+    assert_eq!(
+        client_entry_by_stream_id(&raw, &viewer_result.stream_id)["owner"],
+        Value::Bool(true),
+        "the promoted viewer reads owner=true on its own entry: {raw}"
     );
 
     stop_session(&mut control, &created.id).await;

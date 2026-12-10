@@ -11,7 +11,8 @@ export type SessionAttachOwnership = {
    */
   owner?: SessionAttachClient;
   /**
-   * Every client currently attached, owner included.
+   * Every client currently attached, owner included. Each entry carries its
+   * attach `stream_id`, so a client finds its own entry.
    */
   clients?: Array<SessionAttachClient>;
 };

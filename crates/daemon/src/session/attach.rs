@@ -637,6 +637,9 @@ impl SessionRegistry {
                 since_ms: state.owner.as_ref().map_or(0, |owner| owner.since_ms),
                 owner: true,
                 connected: state.owner_gone_at.is_none(),
+                // The owner can be a minted token that has not redeemed yet;
+                // exposing its id would let a caller redeem it.
+                stream_id: None,
             });
         let clients = state
             .clients
@@ -646,6 +649,7 @@ impl SessionRegistry {
                 since_ms: record.since_ms,
                 owner: owner_stream.as_deref() == Some(stream_id.as_str()),
                 connected: true,
+                stream_id: Some(stream_id.clone()),
             })
             .collect();
         Some(protocol::SessionAttachOwnership { owner, clients })
