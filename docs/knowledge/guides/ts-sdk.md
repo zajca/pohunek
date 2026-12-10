@@ -37,11 +37,12 @@ Prettier through `sdk/ts/scripts/format-generated.ts`; `.prettierrc.json` and
 the `prettier` pin of the root `package.json` decide the committed layout. The
 Rust generator therefore emits no canonical formatting, and the generated files
 are never hand-edited. Generation needs the Bun workspace installed
-(`bun install` in the repository root, as for every other SDK command); the
-`ts-drift` CI job installs Bun and the locked dependencies before it runs
-`cargo xtask ts check`, which formats its scratch copy the same way, so a
-changed Prettier pin or configuration fails that gate instead of reaching the
-committed bindings unnoticed.
+(`bun install` in the repository root, as for every other SDK command); every
+CI job that runs `cargo xtask ts check` — the `ts-drift` drift job and the
+release `docs-gate` — installs Bun and the locked workspace dependencies first.
+`check` formats its scratch copy the same way, so a changed Prettier pin or
+configuration fails that gate instead of reaching the committed bindings
+unnoticed.
 
 ## WebSocket relay transport
 
