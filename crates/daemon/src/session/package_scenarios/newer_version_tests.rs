@@ -2015,3 +2015,114 @@ async fn a_stopped_session_on_a_revoked_digest_is_already_not_resumable_in_the_p
         .expect_err("resume refuses the revoked digest");
     assert_eq!(refused.code, "package_revoked");
 }
+
+/// The recovery preflight judges each lost member by the package version it
+/// is pinned to: after the agent moved past the older range, the member of the
+/// older local package would not recover while the member of the newer local
+/// package of the same runtime would.
+#[tokio::test]
+async fn the_recovery_preflight_judges_members_of_two_package_versions_apart() {
+    let older = PI.older();
+    let newer = PI.newer();
+    let store_path = temp_store_path("loss-preflight-versions");
+    let fixture = Fixture::with_anchor_and_store(
+        "loss-preflight-versions-plugins",
+        anchor(&[&signing_key("root")], Vec::new()),
+        store_path,
+    );
+    let home = fixture.dir.join("agent-home");
+    fs::create_dir_all(&home).expect("the agent home");
+    let agent = fixture.dir.join("pi-agent");
+    PI.write_agent(&agent, PI.in_both);
+
+    let mut members = Vec::new();
+    for (profile, package) in [("pinned-older", &older), ("pinned-newer", &newer)] {
+        fixture.write_profile(profile, &Shape::Plain.profile_text(&PI, &agent, &home));
+        seed_record_into(
+            &fixture,
+            package,
+            PI.runtime,
+            package::registry::PackageSource::ExplicitDigest,
+            false,
+        );
+        fixture
+            .host
+            .reload()
+            .expect("reload the seeded local record");
+        let bound = fixture
+            .registry
+            .packages()
+            .package_bind_profile(PackageBindProfileParams {
+                expected_previous: None,
+                profile: profile.to_owned(),
+                digest: Some(package.digest.clone()),
+                dry_run: false,
+            })
+            .await
+            .expect("bind the profile");
+        assert_eq!(bound.status, PackageBindStatus::Bound);
+        let created = fixture
+            .registry
+            .create(protocol::SessionNewParams {
+                agent: profile.to_owned(),
+                cwd: Some(temp_dir("loss-preflight-versions")),
+                ..params()
+            })
+            .await
+            .expect("a session of the pinned package");
+        let reference = created
+            .native_session_id
+            .clone()
+            .expect("the session holds its assigned reference");
+        let conversations = home.join("sessions").join(profile);
+        fs::create_dir_all(&conversations).expect("the conversation directory");
+        fs::write(conversations.join(format!("0_{reference}.jsonl")), b"{}\n")
+            .expect("the conversation");
+        fixture
+            .registry
+            .stop(&created.id)
+            .await
+            .expect("stop the session");
+        members.push(created.id);
+    }
+    {
+        let mut sessions = fixture.registry.inner.sessions.write().await;
+        for id in &members {
+            sessions
+                .get_mut(id)
+                .expect("session entry")
+                .info
+                .runtime
+                .as_mut()
+                .expect("runtime record")
+                .state = protocol::RuntimeState::Lost;
+        }
+    }
+    // The agent moved to a release only the newer package's range accepts.
+    PI.write_agent(&agent, PI.only_new);
+
+    let report = fixture
+        .registry
+        .loss_groups(&protocol::SessionLossGroupsParams {
+            preflight: true,
+            ..protocol::SessionLossGroupsParams::default()
+        })
+        .await
+        .expect("the preflight lists the lost members");
+    let outcome_of = |id: &SessionId| {
+        report
+            .members
+            .as_ref()
+            .and_then(|members| members.iter().find(|member| &member.session_id == id))
+            .map(|member| member.outcome)
+            .expect("the member is listed")
+    };
+    assert_eq!(
+        outcome_of(&members[0]),
+        protocol::RecoveryOutcome::NotRecoverable
+    );
+    assert_eq!(
+        outcome_of(&members[1]),
+        protocol::RecoveryOutcome::WouldRecover
+    );
+}
