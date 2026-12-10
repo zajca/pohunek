@@ -4,38 +4,26 @@
 # workflow is not referenced by ci.yml, its required-jobs aggregation,
 # scripts/ci-reuse or scripts/ci-budgets.json.
 #
+# It runs on demand only (`gh workflow run libghostty-spike.yml`): a pull
+# request never starts it (issue #2815). PR-time coverage of the musl
+# libghostty link belongs to #2765, after which this workflow and the spike
+# workspace are deleted.
+#
 # Its lock is a separate lock, so the root bump never reaches it: when a release
 # or a dependency bump changes the path crates' versions, refresh it with
 # `cargo update --manifest-path spikes/libghostty-vt/Cargo.toml -p pohunek-terminal
 # -p pohunek-terminal-ghostty-sys`. The docs job of ci.yml fails when it is
-# stale, because no push to main runs this workflow (issue #2764).
-#
-# Run it with `gh workflow run libghostty-spike.yml`.
+# stale (issue #2764).
 name: libghostty-vt spike
 
 # Linux jobs are pinned to ubuntu-24.04, never ubuntu-latest.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - spikes/libghostty-vt/**
-      # The spike drives the shipped seam now: the sys crate owns the FFI and
-      # crates/terminal owns the backend switch (issue #2538 P2).
-      - crates/terminal-ghostty-sys/**
-      - crates/terminal/**
-      - scripts/build-libghostty-vt
-      - scripts/libghostty-vt*
-      - .github/actions/libghostty-vt/**
-      # The macOS jobs link the library through the macOS action; a PR that
-      # touches only that action must start the spike too (issue #2578).
-      - .github/actions/libghostty-vt-macos/**
-      - .github/workflows/libghostty-spike.yml
 
 permissions: {}
 
 concurrency:
   group: libghostty-spike-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # A Python script never imports from its own directory or the working
@@ -90,32 +78,10 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    outputs:
-      macos: ${{ steps.gate.outputs.run }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
           persist-credentials: false
-
-      # A pull request runs the measurements and the macOS job only when it
-      # touches a build or measurement input; a dispatch always runs them. The
-      # job-level `if` of the macOS job reads this output, so no macOS runner
-      # starts when the gate is off.
-      - name: Decide whether the measurements and the macOS job run
-        id: gate
-        env:
-          EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -eu
-          if [ "$EVENT" = workflow_dispatch ] || git diff --name-only "$BASE_SHA" "$HEAD_SHA" |
-            grep -Eq '^(spikes/libghostty-vt/(Cargo.(toml|lock)|scripts/|config/|fixtures/|src/(lib|config|trace|expect|model|replay|report|ghostty_model|vt100_model|registry).rs|src/bin/(size-probe|throughput).rs)|crates/terminal-ghostty-sys/|crates/terminal/|scripts/(libghostty-vt.pin.toml|build-libghostty-vt|libghostty-vt-abi-probe.c)|.github/actions/(libghostty-vt|libghostty-vt-macos)/|.github/workflows/libghostty-spike.yml)'; then
-            echo run=true >> "$GITHUB_OUTPUT"
-          else
-            echo run=false >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Install musl toolchain
         timeout-minutes: 10
@@ -192,7 +158,6 @@ jobs:
       # sizes, link checks and throughput, per target (scripts/measure). The
       # numbers describe this runner and are indicative.
       - name: Measure (glibc and musl)
-        if: steps.gate.outputs.run == 'true'
         timeout-minutes: 40
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -209,7 +174,6 @@ jobs:
           done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: steps.gate.outputs.run == 'true'
         with:
           name: spike-measurements-linux
           path: ${{ runner.temp }}/measurements
@@ -231,11 +195,9 @@ jobs:
 
   # Links the cross-built macOS arm64 library on the release runner with the
   # deployment target of the release, and checks the minimum OS of the binary.
-  # Runs on dispatch, or on a pull request that touches a build input.
   spike-libghostty-macos:
     name: spike (libghostty, macos arm64)
     needs: spike-libghostty-linux
-    if: needs.spike-libghostty-linux.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     permissions:

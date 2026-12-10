@@ -1,21 +1,16 @@
 name: CI
 
-# Test everything on every push to main and on every pull request: formatting,
-# lints (warnings are errors), the full test suite, and a release build of both
-# binaries so a broken release profile is caught before tagging. Doctests run on
-# every pull request. The release build (job `release-build`) runs on push to
-# main, the daily schedule, and manual dispatch, and on pull requests only when
-# the `release` paths filter matches (manifests, lockfile, .cargo, toolchain
-# pins, the release/CI workflows, scripts/release, packaging). The release
-# rehearsal (jobs `release-rehearsal-build`, `release-rehearsal-scenarios` and
-# `release-rehearsal`) runs the reusable release workflows with a throwaway key
-# and publishes nothing; it is part of the nightly tier, not of the main tier.
-# The rehearsal's synthetic-archive smoke scenarios (#1259) are their own job
-# that needs only this checkout, so they start in parallel with the build.
-# A pull request whose every change is on the selector's docs-only path skips
-# `build-tests` and `systemd-supervision` through the `changes` job's
-# `docs_only` output (#2210); the test selection verdict fails the run unless
-# the selection takes that path too.
+# Test everything on every push to main, every pull request, a daily schedule
+# and a manual `main`/`nightly` dispatch. A pull request whose every change is
+# on the selector's docs-only path skips `build-tests` and `systemd-supervision`
+# through the `changes` job's `docs_only` output (#2210); the test selection
+# verdict fails the run unless the selection takes that path too. The release
+# build runs on push, schedule and dispatch, and on a pull request only when the
+# `release` paths filter matches; the release rehearsal is nightly-tier only.
+# The CI layout, the job graph and the test-selection chain are described in
+# docs/development.md ("CI workflow layout"); the cache buckets, the network
+# retries and the pinned downloads in .agents/instructions/verification.md.
+#
 # Runner images are pinned (#1731), never ubuntu-latest. The nextest archive producer (build-tests) and every job
 # that consumes its archive run on ubuntu-26.04, together, so they share one glibc. Jobs that build or run the
 # shipped binaries stay on ubuntu-24.04: the acceptance guests carry glibc 2.41 and `glibc-check` rejects binaries
@@ -24,12 +19,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    # The pre-fix activity set, pinned: `labeled`/`unlabeled` are excluded on
-    # purpose — a label event would cancel and restart every pull request's
-    # full CI on every label edit (issue #2599). The `macos-gate` label must
-    # therefore be on the PR before its first push; a PR that already ran
-    # unlabelled gets the lane by a re-push (or a `main` tier dispatch of
-    # its head), not by a label event.
+    # `labeled`/`unlabeled` are excluded on purpose: a label event would cancel
+    # and restart every pull request's full CI on every label edit (#2599). Put
+    # the `macos-gate` label on a PR before its first push.
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
@@ -50,47 +42,22 @@ on:
         default: false
         type: boolean
   # Daily sweep to catch regressions in jobs that are path-filtered out on
-  # normal PRs (issue #125). Runs at 05:00 UTC; `pull_request_target`
-  # is intentionally avoided to keep the default pull-request provenance model.
+  # normal PRs (#125); `pull_request_target` is never used.
   schedule:
     - cron: '0 5 * * *'
 
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI [tier={0}]{1}{2}', inputs.tier, inputs.dispatch_id != '' && format(' [dispatch={0}]', inputs.dispatch_id) || '', inputs.delta && ' [delta]' || '') || ' ' }}
 
 
-# A cancelling-set job that fails deterministically in a pull request or
-# `workflow_dispatch` run cancels the run (#1075): the job's
-# `Cancel the run (fail fast)` step uses .github/actions/cancel-run. The
-# cancelling set is the jobs in the `test-selection-verdict` `needs:` list
-# minus the advisory `audit`, the fail-open `test-selection` and `reuse`
-# decisions and the tier producers whose JUnit reports the verdict's duplicate
-# check aggregates (`macos-tier`, `hermes-package`, `pi-package`,
-# `codex-package`, `claude-package`; a runtime package failure is not a
-# fail-fast condition), plus the jobs that also carry the step outside the
-# verdict set (`package-version-bump`, `docs`, `build-xtask`); every other job never cancels,
-# and a called workflow never cancels either: its failure shows as `failure` on
-# the run page. The step needs `actions: write`, granted per job and never
-# for the workflow (the verdict holds only `actions: read`: it reads other
-# runs' artifacts and never cancels). Push runs, scheduled runs, the advisory
-# audit job and a
-# job that was itself cancelled never trigger it. The failing job and the
-# run end as `cancelled`, so no job shows `failure` on the run page; the
-# `::error` annotation on the failed job's check run (and its job summary)
-# names the job's display name, job id, link and failed step.
-# Infrastructure marking (#2205) is deterministic: `env.CI_INFRA_FAILURE` (set
-# by .github/scripts/ci-retry when its retries are exhausted) or a failed
-# network `uses:` step tagged with an `infra-` id (taiki-e/install-action,
-# actions/download-artifact and upload-artifact, actions/setup-node,
-# actions/cache restore, oven-sh/setup-bun, actions/checkout). A failure
-# tagged as infrastructure (an exhausted retry or a failed network step)
-# never runs the cancel step; instead the `Note the infrastructure failure
-# (no cancel)` step writes a `::notice` and the run continues. Check the
-# step log: a deterministic failure of a retried command is tagged too,
-# so rerunning the failed job alone recovers only from a flaky download.
-# A new PR push cancels the PR's run in progress (latest wins). Pushes to main
-# drain (#1209): the running main run completes, and GitHub keeps only the
-# newest push pending behind it, replacing an older pending one. Each scheduled
-# or manual run gets its own group, so it neither cancels nor waits for those.
+# Fail-fast and infrastructure marking are described in
+# .agents/instructions/verification.md ("Fail fast", "Network retries"). The cancelling set is the `test-selection-verdict` `needs:`
+# list minus the advisory `audit`, the fail-open `test-selection` and `reuse`
+# decisions and the tier producers whose JUnit reports the verdict aggregates
+# (`macos-tier`, `hermes-package`, `pi-package`, `codex-package`,
+# `claude-package`), plus `package-version-bump`, `docs` and `build-xtask`. The
+# step needs `actions: write`, granted per job and never for the workflow. A
+# new PR push cancels the PR's run in progress; main pushes drain (#1209); a
+# scheduled or manual run gets its own group.
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'push' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -101,192 +68,38 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  # Disable incremental compilation in CI: rust-cache strips incremental
-  # artifacts before persisting anyway, so producing them only wastes time.
-  # Kept explicit (issue #124) so every job benefits even before restore.
+  # rust-cache strips incremental artifacts before persisting anyway (#124).
   CARGO_INCREMENTAL: "0"
-  # G2 of #1218: a narrowed pull request runs its tests from a sparse tree
-  # holding only the files whose change selects them. Off until three
-  # consecutive nightly G3 runs on main pass, plus the local preflight.
+  # G2 of #1218: off until three consecutive nightly G3 runs on main pass.
   TEST_SELECTION_SPARSE: "false"
-  # Push reuse (issue #2204): a main push reuses the green jobs of a green
-  # same-tree run (PR, prior main push, or tier=main delta dispatch) from
-  # the last 24 hours. Setting this to "false" turns push reuse off; a
-  # tier=main delta dispatch is unaffected.
+  # Push reuse (#2204): "false" turns it off; a delta dispatch is unaffected.
   CI_REUSE_PUSH: "true"
-  # A Python script never imports from its own directory or the working
-  # directory, so a file a pull request adds there cannot shadow a module.
+  # A Python script never imports from its own or the working directory, so a
+  # file a pull request adds there cannot shadow a module.
   PYTHONSAFEPATH: "1"
-  # Test binaries (issue #170): job `build-tests` compiles the workspace test
-  # binaries once (`cargo nextest archive --workspace --all-features`) and
-  # uploads the archive. The Rust test jobs (the fast shards, which run in one
-  # job, and the heavy parts, which run one per job) download it and run from
-  # it via scripts/test-partitions --archive-file; the script regressions job
-  # runs no Rust test and takes no archive. A job downloads the archive and
-  # extracts it once: the fast job runs every selected shard from that one
-  # extraction (#2755), and `scripts/test-partitions` keeps a checkout's
-  # extraction and reuses it through its provenance record, so the check steps
-  # of the heavy job extract once as well. The Rust test jobs install only
-  # cargo-nextest, no rust-cache (each heavy part
-  # also needs the fetched crate sources for xtask::dependency_policy). Tests
-  # resolve binaries and sources at run time (`CARGO_BIN_EXE_*`,
-  # `CARGO_MANIFEST_DIR`, the worker beside the test binaries), so the archive
-  # is relocatable: the test jobs check the repository out into `relocated/`,
-  # a different absolute path than the one `build-tests` compiled at, and every
-  # run proves it. `.config/nextest.toml` archive.include makes the archive
-  # build fail when pohunek-sessiond is missing, so a test never runs without
-  # its worker.
-  # Job `build-bins` stays a separate default-feature build: the archive
-  # compiles with --all-features, which enables cli's `test-util` seams, and
-  # the SDK e2e job must exercise shipped binaries. `hermes-package` runs its
-  # gate and release consumer on that artifact for the same reason, and the
-  # macOS Hermes job builds its binaries with default features in-job. Job
-  # `build-xtask` builds the head's `xtask` once for the jobs that only run it.
-  # Compile cache (issue #164): Swatinem/rust-cache is the only compile-cache
-  # layer. Every Rust job restores one of eight buckets (`shared-key`, issue
-  # #2756): linux-tests, linux-clippy, linux-bins, linux-release, linux-darwin,
-  # macos-dev, macos-release, nightly-udeps. A bucket never mixes build
-  # profiles, toolchains or runner images in a way that lets one lane evict or
-  # feed another's artifacts, so a debug test job and a release job never share
-  # a tree:
-  #   linux-tests    debug test builds on ubuntu-26.04: the nextest archive,
-  #                  doctests and the systemd acceptance tests; the
-  #                  aarch64-linux contract tests save under the same
-  #                  name on ubuntu-24.04-arm, where the architecture appended to
-  #                  the key keeps their entry apart
-  #   linux-clippy   check-mode units only (`cargo clippy`, `cargo hack ...
-  #                  clippy`): cargo hashes the compile mode into every unit, so
-  #                  a build-mode saver never warms a lint lane
-  #   linux-bins     debug default-feature binaries, xtask, the runtime
-  #                  packages and the `ts`-feature binding test, on ubuntu-24.04
-  #                  (the glibc floor)
-  #   linux-release  the workspace release build on ubuntu-24.04
-  #   linux-darwin   the aarch64-apple-darwin clippy cross-build on 24.04: its
-  #                  own bucket, because rust-cache hashes the OS and the CPU but
-  #                  not the target triple, so these units would collide with the
-  #                  host ones of linux-clippy
-  #   macos-dev      the macOS test archive, lint and doctests (macos-15)
-  #   macos-release  the signed macOS release build and its packaging
-  #   nightly-udeps  the nightly cargo-udeps build
-  # Two properties decide membership, and a guard test pins both (#2774):
-  #   * every member of a bucket hashes the same RUST*/CARGO* environment at
-  #     its cache step, because rust-cache hashes those variables into the key:
-  #     the mold `-C link-arg=-fuse-ld=mold` in RUSTFLAGS splits a key by
-  #     itself, so the lint bucket runs without it (check mode links nothing)
-  #     and every `linux-bins` member sets it like the saver;
-  #   * the saver runs the compile mode of its members: `feature-matrix` runs
-  #     the powerset of `cargo clippy`, the macOS lane runs the lint as well as
-  #     the archive, and the binaries saver builds the `ts`-feature test units
-  #     that `ts-drift` compiles. The guard behind this is two regexes over the
-  #     job text, so it checks the mode and the `ts` feature, never the unit
-  #     set: a saver is not implied to hold every unit a member compiles.
-  # The key names neither the image nor the architecture: a cache is never
-  # restored on an older image than the one that saved it (a bucket saved on
-  # ubuntu-24.04 may feed ubuntu-26.04, never the reverse), and rust-cache
-  # appends the runner OS and architecture to the key, so the arm64 lane cannot
-  # read the x86_64 tree. The full key also hashes the toolchain and the Cargo
-  # manifests. rust-cache saves only on a key miss and the first finisher wins,
-  # so each bucket has one designated saver per runner OS and architecture: the
-  # only job that writes that key, while every other job in the bucket sets
-  # `save-if: false`, so two jobs never race on one entry. Which job saves is a
-  # choice of one writer, not a claim that it builds what its members build: no
-  # saver is a superset of its members, because cargo unifies dependency
-  # features per invocation, and `macos-package` even builds a debug closure its
-  # release saver never holds. The gaps are measured, accepted and listed under
-  # "Known gaps" in .agents/instructions/verification.md. The saver saves only
-  # for refs/heads/main (push, schedule, and dispatch on main): PR runs restore
-  # main's entries and never evict them.
-  # The mold -C link-arg=-fuse-ld=mold RUSTFLAGS live in each Rust job's
-  # `env`, not here. .github/actions/setup-mold puts mold on PATH without
-  # touching /usr/bin/ld: only those RUSTFLAGS select mold.
-  # Pinned download cache (#2202): `.github/actions/pinned-cache` is the one
-  # mechanism that caches pinned third-party bytes, one `actions/cache` entry
-  # per item whose key holds the pins that select its bytes. Its restore
-  # phase computes the key and returns `key`, `path` and `hit`; its save
-  # phase takes them back after the caller's verified install, on a miss
-  # only. mold, zig and uv go through their setup actions, which stash only
-  # the release archive and check its sha256 on the hit path too. nextest
-  # and systemd-oomd are one step each (install, check and save inside the
-  # action); each locked npm tree is a restore step before and a save step
-  # after its release check. apt and npm miss installs run through
-  # `ci-retry`. A bumped pin misses and saves fresh. New pinned bytes go
-  # through this action, never through a per-site `actions/cache` step.
-  # Pinned cargo-install tools for taiki-e/install-action: the newest
-  # crates.io releases on 2026-11-13. NEXTEST_VERSION stays at or above the
-  # `nextest-version` minimum in .config/nextest.toml. Bump each version
-  # alone; the guard test rejects an unpinned `tool:` under
-  # taiki-e/install-action. The names carry no `CARGO_` prefix on purpose:
-  # rust-cache hashes every `CARGO*`/`RUST*` variable into its cache key, so a
-  # pin named `CARGO_HACK_VERSION` would split the key of every job in this
-  # workflow away from a workflow that shares a bucket but does not set it
-  # (#2774).
+  # Test binaries (#170): `build-tests` compiles the workspace test binaries into
+  # one relocatable archive that the Rust test jobs run through scripts/test-partitions
+  # in a relocated checkout; `build-bins` stays a separate default-feature build for
+  # the SDK e2e and `hermes-package`, and `build-xtask` builds the head's xtask once.
+  # Cache buckets, the pinned download cache and the retry bounds are in
+  # .agents/instructions/verification.md; mold RUSTFLAGS live in each Rust job's `env`.
   NEXTEST_VERSION: "0.9.151"
   HACK_VERSION: "0.6.46"
   UDEPS_VERSION: "0.1.61"
-  # Pinned mold release for .github/actions/setup-mold. MOLD_SHA256 is the
-  # sha256 GitHub publishes for the release asset
-  # mold-2.42.1-x86_64-linux.tar.gz (`gh api repos/rui314/mold/releases/tags/v2.42.1`,
-  # asset `digest`), cross-checked against a local download. Bump both together, and in
-  # upgrade.yml, gate-tests.yml, release.yml and release-build.yml.
+  # Pinned mold for .github/actions/setup-mold with the asset's sha256; bump both
+  # with the other workflows that pin mold.
   MOLD_VERSION: "2.42.1"
   MOLD_SHA256: 6ff270c9bf07d2bec5c98aa324eb7c4daf6a1a4d815c05ff1708049616047855
-  # Pinned zig release for .github/actions/setup-zig, used only as the C compiler
-  # of the `darwin-check` job. ZIG_SHA256 is the sha256 ziglang.org publishes for
-  # zig-x86_64-linux-0.17.0.tar.xz (https://ziglang.org/download/index.json).
-  # Bump both together.
+  # Pinned zig for .github/actions/setup-zig (the `darwin-check` C compiler) with the
+  # archive's sha256; bump both together.
   ZIG_VERSION: "0.17.0"
   ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
-  # Time limit of the release baseline download in `package-selection`. The
-  # assets it selects are small (release v0.34.2: 10 files, 15 KB in all), so
-  # a healthy download is one API listing plus a request per file, done in
-  # seconds; two minutes leaves room for slow requests and larger packages. A
-  # download that runs out of time counts as failed: every package job runs.
+  # Release baseline download limit of `package-selection`: a timeout counts as a
+  # failed download, so every package job runs.
   PACKAGE_BASELINE_FETCH_TIMEOUT: 120s
-  # Retry bounds for `.github/scripts/ci-retry`, shared by every network
-  # install that runs through it (apt-get, npm ci, bun install, rustup, uv,
-  # cargo fetch; issue #2201). Three attempts with a 10 s backoff bound every
-  # class: each attempt carries its own connect/total timeout (apt 30/180 s,
-  # the rest 180 s), so a hung mirror fails an attempt instead of the step.
-  # The worst case (3 x (180 s + KILL_GRACE_SECONDS) + 10 s + 20 s backoff)
-  # fits the smallest 10-minute step limit with headroom.
-  # Attempt timeouts come from the one calibrated set of CI_RETRY_* values
-  # in this workflow's top-level env (p90 of 29 successful main runs plus
-  # headroom, per command class: cargo fetch 7 s, apt/oomd 17 s, bun 3 s,
-  # rustup 13 s, uv 8 s, zig 16 s; `scripts/ci-timings steps --limit 30`)
-  # and from the matching action/retry knobs named in each comment below:
-  # - apt: Acquire::http(s)::Timeout=30 already on every call (apt docs:
-  #   `man apt.conf`, the `Acquire::http::Timeout` option); the helper
-  #   bounds the total.
-  # - npm: the tool defaults stay in force (npm docs:
-  #   https://docs.npmjs.com/cli/v11/using-npm/config#fetch-timeout and
-  #   #fetch-retries: --fetch-timeout=300000, --fetch-retries=2). npm's own
-  #   retries run inside one install; the helper bounds the total install
-  #   time and retries the whole install after npm's retries are exhausted.
-  # - bun: the tool default stays in force (BUN_CONFIG_HTTP_RETRY_COUNT=5,
-  #   bun docs: https://bun.sh/docs/installation#configuring-bun; bun has
-  #   no timeout knob). One timed-out request already ends the attempt,
-  #   so the helper retries the whole install instead.
-  # - rustup: RUSTUP_DOWNLOAD_TIMEOUT bounds each download from inside and
-  #   RUSTUP_MAX_RETRIES retries it (rustup docs:
-  #   https://rust-lang.github.io/rustup/devel/environment-variables.html);
-  #   RUSTUP_DOWNLOAD_TIMEOUT equals the helper attempt timeout, so the
-  #   helper always fires first and bounds a hung install whose request
-  #   never returns.
-  # - uv: the tool defaults stay in force (uv docs:
-  #   https://docs.astral.sh/uv/reference/settings/#http-timeout:
-  #   UV_HTTP_TIMEOUT/UV_HTTP_CONNECT_TIMEOUT, UV_HTTP_RETRIES); the
-  #   helper retries a hung download whose request never returns.
-  # - cargo: the tool defaults stay in force (cargo docs:
-  #   https://doc.rust-lang.org/cargo/reference/config.html#netretry:
-  #   CARGO_NET_RETRY, CARGO_HTTP_TIMEOUT). CARGO_NET_RETRY retries
-  #   spurious failures inside cargo and CARGO_HTTP_TIMEOUT bounds each
-  #   request; the helper retries a hung fetch whose request never
-  #   returns.
-  # - setup-zig: curl --connect-timeout/--max-time (mold parity, plus a
-  #   stall --speed-limit/--speed-time since curl retries only attempts that
-  #   return, curl docs: https://curl.se/docs/manpage.html) bound each
-  #   download; the helper is not wrapped around curl because a curl
-  #   transfer is already one bounded attempt.
+  # Retry bounds of .github/scripts/ci-retry (#2201): each attempt is bounded by its
+  # own timeout, so a hung mirror fails an attempt instead of the step ("Network
+  # retries" in .agents/instructions/verification.md).
   CI_RETRY_ATTEMPTS: "3"
   CI_RETRY_BACKOFF_SECONDS: "10"
   CI_RETRY_ATTEMPT_TIMEOUT_APT_SECONDS: "180"
@@ -295,11 +108,8 @@ env:
   CI_RETRY_ATTEMPT_TIMEOUT_RUSTUP_SECONDS: "180"
   CI_RETRY_ATTEMPT_TIMEOUT_UV_SECONDS: "180"
   CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS: "180"
-  # Releases listed by `package-version-bump` to find the last released
-  # version at or below the workspace version. `gh release list` returns the
-  # newest releases first, and the wanted release is the newest one at or
-  # below the workspace version; 200 is far more releases than are published
-  # between two workspace version bumps.
+  # Releases listed by `package-version-bump` to find the last one at or below the
+  # workspace version.
   PACKAGE_BUMP_RELEASE_LIMIT: 200
 
 jobs:
@@ -451,22 +261,20 @@ jobs:
 
   platform-contracts:
     name: platform contracts (arm64)
-    # macOS runners are costly (issue #125): run in the main/nightly tiers or
-    # on a PR that carries the `macos-gate` label and whose platform inputs
-    # change via the paths filter. A narrowed
-    # selection whose lane part selects no lane package skips it (#1225).
+    # macOS runners are costly (#125): the main/nightly tiers, or a pull request with
+    # the `macos-gate` label and changed platform inputs; a narrowed selection without
+    # lane packages skips it (#1225).
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-gate') && needs.changes.outputs.macos == 'true' && (needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.lane != 'false'))) && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'platform-contracts') }}
     needs: [changes, test-selection, libghostty-darwin, reuse]
     runs-on: macos-15
     permissions:
       contents: read
       actions: write
-    # The lane's test phase takes about 450 s on macos-15; the rest of the
-    # budget covers the toolchain, cache restore and a cold build.
+    # The test phase takes about 450 s on macos-15; the rest covers toolchain, cache
+    # restore and a cold build.
     timeout-minutes: 45
     env:
-      # Compile against the oldest supported macOS, 14.0. CI tests on macOS 15
-      # only; macOS 14 is a supported build target without CI acceptance.
+      # Compile against the oldest supported macOS, 14.0; acceptance runs on 15 only.
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       # mold is Linux-only: keep the default linker on macOS runners.
       RUSTFLAGS: -D warnings
@@ -476,9 +284,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cross-built library for aarch64-apple-darwin, uploaded by the
-      # `libghostty-darwin` producer job (cached on a hit; issue #2538).
-      # Exports LIBGHOSTTY_VT_DIR.
+      # The cross-built aarch64-apple-darwin libghostty from `libghostty-darwin`; exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt-macos
         with:
@@ -487,11 +293,9 @@ jobs:
         shell: bash
         run: test "$(uname -m)" = "arm64"
 
-      # The documented macOS contributor path (issue #801): the dev-bootstrap
-      # scenarios under the runner's own python3, and the real host's native
-      # path, which must report the launchd gui/<uid> domain every launchd
-      # suite below needs. `shell: bash` adds pipefail, so a non-zero
-      # dev-bootstrap exit fails the step while tee still shows its document.
+      # The documented macOS contributor path (#801): the dev-bootstrap scenarios under
+      # the runner's own python3, then the real host's native path, which must report the
+      # launchd gui/<uid> domain the suites below need.
       - name: Check the macOS contributor path
         shell: bash
         run: |
@@ -518,15 +322,9 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Designated `macos-dev` saver: the only job that writes this key
-          # (#2774). It runs the lint, the nextest archive, the doctests and the
-          # wider dev build below, so its members restore one tree. That tree is
-          # not a superset of theirs: cargo unifies dependency features per
-          # invocation, so `macos-tier`, `hermes-compatibility-macos` and
-          # `sdk-macos` each compile third-party units no saver command builds
-          # (see the next build step and "Known gaps" in
-          # .agents/instructions/verification.md). The lane runs on main, nightly
-          # and the labelled pull requests, so `save-if` still gates the write.
+          # Designated `macos-dev` saver, the only writer of this key (#2774): it runs the
+          # lint, the archive, the doctests and the wider dev build below ("Known gaps" in
+          # .agents/instructions/verification.md).
           shared-key: macos-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -540,38 +338,28 @@ jobs:
       - name: Verify native APFS test volume
         run: diskutil info / | grep -q 'Type (Bundle):.*apfs'
 
-      # Issue #100: every launchd suite needs the logged-in GUI session's
-      # `gui/<uid>` domain. Its absence is a hard failure, never a skip.
+      # Every launchd suite needs the logged-in GUI session's `gui/<uid>` domain
+      # (#100); its absence is a hard failure, never a skip.
       - name: Require the launchd gui domain
         run: /bin/launchctl print "gui/$(id -u)" >/dev/null
 
-      # Linux clippy never compiles the launchd backend or other
-      # `cfg(target_os = "macos")` code, so the lane lints it natively. The
-      # lint is not replaced by scripts/darwin-check, which runs --all-features.
-      # pohunek-worker-protocol must stay free of platform code (issue #98).
+      # Linux clippy never compiles the launchd backend or other macOS-only code, so the
+      # lane lints it natively; scripts/darwin-check does not replace the lint because it
+      # runs --all-features. pohunek-worker-protocol must stay free of platform code (#98).
       - name: Lint macOS lane packages
         run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --all-targets -- -D warnings
 
-      # One archive holds the test binaries of the nine lane packages, and the
-      # binaries the tests spawn by path. The macos profile in
-      # .config/nextest.toml sets the thread count, retries and the launchd
-      # test group for the run below.
+      # One archive holds the nine lane packages' test binaries and the binaries they
+      # spawn; the `macos` nextest profile sets thread count, retries and the test group.
       - name: Build macOS lane archive
         if: ${{ !cancelled() }}
         run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
 
-      # Designated `macos-dev` saver (#2774): the members of that bucket archive
-      # and run a wider package set, so this step widens the dev tree they
-      # restore.
-      # `cargo test --no-run` and `cargo nextest archive` produce the same build
-      # units in the same cargo profile (`macos` is a nextest profile of
-      # .config/nextest.toml, not a cargo one, and the archive builds in cargo's
-      # default test profile). The tree this job writes accordingly holds the
-      # archive and this build, but not what a member compiles under its own
-      # `-p` selection: cargo unifies dependency features per invocation, so
-      # `macos-tier`, `sdk-macos` and `hermes-compatibility-macos` each compile
-      # some third-party units no saver builds. Measured and accepted, see
-      # "Known gaps" in .agents/instructions/verification.md.
+      # Designated `macos-dev` saver (#2774): that bucket's members archive and run a
+      # wider package set, so this step widens the dev tree they restore.
+      # `cargo test --no-run` and `cargo nextest archive` produce the same build units in
+      # the same cargo profile; what a member compiles under its own `-p` selection is
+      # measured and accepted ("Known gaps" in .agents/instructions/verification.md).
       - name: Build the macOS dev units of the wider bucket
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-run -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask
@@ -582,11 +370,9 @@ jobs:
         run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-lane.tar.zst" check-macos --scope lane
 
       # Covers the Darwin process backend (same-user facts, descendants, cwd,
-      # controlling-terminal groups, the kqueue NOTE_EXIT watch), the Darwin peer
-      # backend (LOCAL_PEERCRED, LOCAL_PEERPID, and the last_pid drift that
-      # Binding::revalidate must reject), and the real gui/<uid> launchd suites.
-      # Those paths run only on a native runner.
-      # Independent of the check: the tests still run when the partition check fails.
+      # controlling-terminal groups, the kqueue NOTE_EXIT watch), the Darwin peer backend
+      # (LOCAL_PEERCRED, LOCAL_PEERPID, the last_pid drift Binding::revalidate must
+      # reject) and the real gui/<uid> launchd suites: native only.
       - name: Download test selection
         if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
         id: infra-3
@@ -595,11 +381,9 @@ jobs:
           name: test-selection
           path: ${{ runner.temp }}/test-selection
 
-      # A narrowed selection runs the lane tests of its lane part; the lint
-      # and the doctests stay whole. `SKIP_OWNED_BY` repeats the
-      # `hermes-compatibility-macos` condition: when that job runs, it runs the
-      # `hermes_package` module with the ignored real-Hermes tests, so the lane
-      # leaves that module out (#1226).
+      # A narrowed selection runs the lane tests of its lane part; lint and doctests stay
+      # whole. `SKIP_OWNED_BY` repeats the `hermes-compatibility-macos` condition, whose
+      # job runs that module with the ignored real-Hermes tests (#1226).
       - name: Run macOS lane tests
         if: ${{ !cancelled() }}
         shell: bash
@@ -614,7 +398,7 @@ jobs:
             python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-lane.tar.zst" run-macos ${SKIP_OWNED_BY:+--skip-owned-by "$SKIP_OWNED_BY"}
           fi
 
-      # nextest runs no doctests, so the lane packages' doc examples run here,
+      # nextest runs no doctests, so the lane packages' doc examples run here
       # natively, where their Darwin code paths are compiled.
       - name: Run macOS lane doctests
         if: ${{ !cancelled() }}
@@ -622,9 +406,8 @@ jobs:
 
       - name: Test the root-only trust rejections
         if: ${{ !cancelled() }}
-        # The foreign-owned and root-owned fixtures need root. The lane's test
-        # binaries are run from the archive extracted by the steps above, so no
-        # root-owned file is written under target/, which rust-cache saves.
+        # The foreign-owned and root-owned fixtures need root; the lane's binaries run
+        # from the archive extracted above, so nothing root-owned lands under target/.
         shell: bash
         run: |
           set -euo pipefail
@@ -640,9 +423,8 @@ jobs:
           if entry is None:
               sys.exit(f'no {binary_id} test binary in the archive metadata')
           path = entry['binary-path']
-          # The archive records the build-time target directory; extraction
-          # places the binaries under <root>/target. Only that extracted copy
-          # is the binary this run built, so no other path is accepted.
+          # The archive records its build-time target directory, so extraction places the
+          # binaries under <root>/target; only that copy is the binary this run built.
           if os.path.isabs(path):
               if not path.startswith(target_dir + '/'):
                   sys.exit(f'binary path {path} is outside the recorded target directory {target_dir}')
@@ -659,8 +441,8 @@ jobs:
             test_name="$2"
             output="$RUNNER_TEMP/root-test-$test_name.txt"
             (cd "$PWD/crates/platform" && sudo env TMPDIR=/tmp "$binary" "$test_name" --ignored --exact) | tee "$output"
-            # libtest exits 0 when the filter matches nothing, so require that
-            # exactly this one test ran and passed.
+            # libtest exits 0 when the filter matches nothing, so require exactly this one
+            # test to have run and passed.
             grep -qx 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]* filtered out; finished in .*' "$output" \
               || { echo "the root test $test_name did not run exactly once" >&2; exit 1; }
           }
@@ -691,8 +473,8 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # The macOS packages the PR lane does not test (issue #361): their macOS-only
-  # test code runs here on main and nightly, never on a pull request.
+  # The macOS packages the pull request lane does not test (#361): their
+  # macOS-only test code runs here on main and nightly only.
   macos-tier:
     name: macOS tier packages (arm64)
     # No pull_request branch: this job never starts on a pull request.
@@ -711,9 +493,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cross-built library for aarch64-apple-darwin, uploaded by the
-      # `libghostty-darwin` producer job (cached on a hit; issue #2538).
-      # Exports LIBGHOSTTY_VT_DIR.
+      # The cross-built aarch64-apple-darwin libghostty from `libghostty-darwin`; exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt-macos
         with:
@@ -749,9 +529,8 @@ jobs:
       # dependency graph, which an archive build does not fetch.
       - name: Fetch locked crate sources
         run: |
-          # CARGO_NET_RETRY retries spurious failures inside cargo with a
-          # per-request CARGO_HTTP_TIMEOUT; the helper retries a hung fetch
-          # whose request never returns.
+          # CARGO_NET_RETRY retries spurious failures inside cargo with a per-request
+          # CARGO_HTTP_TIMEOUT; the helper retries a hung fetch whose request never returns.
           "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label cargo-fetch \
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS" \
@@ -810,9 +589,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cross-built library for aarch64-apple-darwin, uploaded by the
-      # `libghostty-darwin` producer job (cached on a hit; issue #2538).
-      # Exports LIBGHOSTTY_VT_DIR.
+      # The cross-built aarch64-apple-darwin libghostty from `libghostty-darwin`; exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt-macos
         with:
@@ -891,9 +668,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cross-built library for aarch64-apple-darwin, uploaded by the
-      # `libghostty-darwin` producer job (cached on a hit; issue #2538).
-      # Exports LIBGHOSTTY_VT_DIR.
+      # The cross-built aarch64-apple-darwin libghostty from `libghostty-darwin`; exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt-macos
         with:
@@ -922,8 +697,7 @@ jobs:
       - name: Build offline documentation
         run: cargo xtask docs site
 
-      # The version-A binaries come from `macos-release-build`; this job does
-      # not compile them.
+      # The version-A binaries come from `macos-release-build`.
       - name: Download the daemon binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -1021,9 +795,8 @@ jobs:
           PKG_ACCEPT_UPGRADE_ARCHIVE: ${{ steps.package-b.outputs.archive }}
         run: scripts/acceptance/macos-package-install
 
-  # Skipped on the docs-only path of a pull request (#1218): a narrowed
-  # selection whose every changed file has no Rust tests and no gate but
-  # `docs check`. Any other outcome of the selection runs it.
+  # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
+  # whose every changed file has no Rust tests and no gate but `docs check`.
   test:
     name: fmt + clippy
     needs: [test-selection, reuse]
@@ -1102,9 +875,8 @@ jobs:
   # `zig cc`, which carries the macOS libc headers. Runs on every event, like
   # `fmt + clippy`: one cheap job whose failure is the signal, with no paths
   # filter that could hide a macOS-only break.
-  # Skipped on the docs-only path of a pull request (#1218): a narrowed
-  # selection whose every changed file has no Rust tests and no gate but
-  # `docs check`. Any other outcome of the selection runs it.
+  # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
+  # whose every changed file has no Rust tests and no gate but `docs check`.
   darwin-check:
     name: macOS lint from Linux (aarch64-apple-darwin clippy)
     needs: [test-selection, reuse]
@@ -1195,13 +967,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The merge base of a pull request and its base commit needs history;
-          # every other event runs every test from this commit alone.
+          # The merge base of a pull request needs history; every other event
+          # runs every test from this commit alone.
           fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -1227,8 +998,8 @@ jobs:
           save-if: false
 
       # The event and the base commit reach the script only through the
-      # environment. It writes a full selection naming the cause whenever it
-      # cannot select.
+      # environment; an unselectable diff writes a full selection naming the
+      # cause.
       - name: Select the tests
         id: select
         shell: bash
@@ -1246,15 +1017,13 @@ jobs:
           cat "$out/outputs.env" >> "$GITHUB_OUTPUT"
           cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
-      # The selection and the plan are written by scripts of the head tree.
-      # They may narrow the run only when the test pipeline, every file that
-      # decides or runs the CI test jobs, equals its merge-base copy: then the
-      # head scripts are the merge base's. This step alone writes `narrowed`,
-      # and every job that skips or narrows tests requires it.
-      # Trust bound: a pull request runs its own ci.yml, so one that rewrites
-      # it can remove any check, as in any design. Such a change is in the
-      # pipeline (`.github/`), so its run never narrows, and its protection is
-      # the review of workflow changes.
+      # The selection and the plan are written by the head tree's scripts. They
+      # may narrow the run only when the test pipeline (every file that decides or
+      # runs the CI test jobs) equals its merge-base copy, so the head scripts are
+      # the merge base's; this step alone writes `narrowed`. A pull request runs
+      # its own ci.yml, so a rewrite could remove any check: such a diff is in the
+      # pipeline, its run never narrows, and the review of workflow changes
+      # protects it.
       - name: Decide whether the selection narrows the run
         id: narrow
         shell: bash
@@ -1265,18 +1034,18 @@ jobs:
         run: |
           set -euo pipefail
           # The CI_RULES paths of `cargo xtask affected` and the files
-          # scripts/test-partitions reads. All of scripts/: a file added next
-          # to a script can shadow a module it imports.
+          # scripts/test-partitions reads: all of scripts/, because a file added
+          # next to a script can shadow a module it imports.
           pipeline=(
             .github
             .config/nextest.toml
             scripts
           )
           # The base the selection diffs from (`resolve_base` in
-          # scripts/ci-test-selection): the tip a merge ref was built on, so a
+          # scripts/ci-test-selection) is the tip a merge ref was built on, so a
           # base branch that moved since the event adds no pipeline change the
-          # pull request did not make (#2704). Plain git here: this step is the
-          # trust check of the head tree's scripts and must not run them.
+          # pull request did not make (#2704). Plain git here: this step trusts
+          # the head tree's scripts and must not run them.
           resolved="$BASE_SHA"
           if git rev-parse -q --verify 'HEAD^2' > /dev/null \
             && ! git rev-parse -q --verify 'HEAD^3' > /dev/null \
@@ -1318,17 +1087,12 @@ jobs:
           retention-days: 2
           if-no-files-found: error
 
-  # Finds the green legs of the previous same-tree runs and decides which
-  # jobs this run reuses (issues #2203, #2204). Runs on a tier=main dispatch
-  # with delta=true, and on pushes (same tree, per-job newest green leg).
-  # On a push with CI_REUSE_PUSH != 'true', the kill-switch step emits
-  # skip=[] (every job runs); the decide and upload steps are skipped and
-  # no reuse record is uploaded. The job therefore always succeeds when
-  # the switch is off, and downstream jobs that need `reuse.outputs.skip`
-  # still evaluate (they use `!cancelled()`). Never on schedule or
-  # tier=nightly. Every other event skips it, and each reusable job reads
-  # its `skip` output (a failed `reuse` run fails the verdict, so no job
-  # is wrongly skipped).
+  # Finds the green legs of the previous same-tree runs and decides which jobs
+  # this run reuses (#2203, #2204): on a tier=main dispatch with delta=true, and
+  # on pushes (per-job newest green leg). With CI_REUSE_PUSH != 'true' or on any
+  # other event the kill-switch step emits skip=[] and no record is uploaded, so
+  # the job always succeeds; a failed `reuse` run fails the verdict, so no job is
+  # wrongly skipped.
   reuse:
     name: reuse green jobs
     runs-on: ubuntu-24.04
@@ -1477,18 +1241,17 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Every selected fast shard runs in this one job (#2755): one checkout, one
-  # toolchain install, one `nextest-archive` download and one extraction
+  # Every selected fast shard runs in this one job, and so does the check that
+  # the planned shards hold every selected test: one checkout, one toolchain
+  # install, one `nextest-archive` download and one extraction
   # (`scripts/test-partitions` reuses the extraction of a checkout through its
-  # provenance record), so two VMs and two archive downloads per run
-  # disappear. The shards run one after another in `FAST_SHARDS` order and the
-  # step reports every shard that failed at the end, so one broken shard never
-  # hides the result of the others on a push or scheduled run, where nothing
-  # cancels the run.
+  # provenance record). The shards run one after another in `FAST_SHARDS` order
+  # and the step reports every shard that failed at the end, so one broken shard
+  # never hides the result of the others on a push or scheduled run.
   fast-tests:
     name: tests (fast)
     needs: [build-tests, test-selection, reuse]
-    if: ${{ !cancelled() && needs.build-tests.result == 'success' && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.fast_shards != '[]') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'fast-tests') }}
+    if: ${{ !cancelled() && needs.build-tests.result == 'success' && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'fast-tests') }}
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -1507,14 +1270,11 @@ jobs:
           path: relocated
           persist-credentials: false
 
-      # The sparse test tree and the relocated checkout hold no .github/actions
-      # at the workspace root when the cancel step runs, so the action is copied
-      # out of the checkout next to it.
+      # The sparse tree and the relocated checkout hold no .github/actions, so the action is copied next to it.
       - name: Keep the fail-fast action
         run: cp -R .github/actions/cancel-run "$GITHUB_WORKSPACE/cancel-run-action"
 
-      # The relocated checkout cannot resolve `./.github/actions/...` either:
-      # the pinned-cache action is copied out next to it, like cancel-run.
+      # The relocated checkout cannot resolve `./.github/actions/...` either, so this action is copied out too.
       - name: Keep the pinned-cache action
         run: cp -R .github/actions/pinned-cache "$GITHUB_WORKSPACE/pinned-cache-action"
 
@@ -1540,9 +1300,15 @@ jobs:
           name: test-selection
           path: ${{ runner.temp }}/test-selection
 
-      # A test that runs cargo, such as `cargo metadata` in xtask's affected
-      # tests, finds the pinned toolchain installed. Otherwise rustup installs
-      # it mid-test, and concurrent installs race on ~/.rustup/downloads.
+      # Skipping the shards a narrowed plan does not start can drop no selected test:
+      # every selected test must lie in a planned shard, and the archive is local here,
+      # so the check costs seconds.
+      - name: Verify the planned shards hold every selected test
+        if: github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true'
+        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" check --selection "$RUNNER_TEMP/test-selection/selection.json"
+
+      # A test that runs cargo (`cargo metadata` in xtask's affected tests) finds
+      # the pinned toolchain installed instead of racing on ~/.rustup/downloads.
       - name: Install Rust toolchain
         uses: ./relocated/.github/actions/setup-rust
 
@@ -1552,9 +1318,8 @@ jobs:
       - name: Check the Rust toolchain pin
         run: scripts/check-rust-toolchain-pin
 
-      # The tests run from a tree holding only the files whose change selects
-      # them, so a read of any other path fails instead of passing with the
-      # test skipped. A run without sparse.txt keeps the full tree.
+      # The tests run from a tree holding only the files whose change selects them, so
+      # a read of any other path fails instead of passing with the test skipped.
       - name: Keep only the selection's files in the tree
         if: env.TEST_SELECTION_SPARSE == 'true' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true'
         shell: bash
@@ -1566,16 +1331,10 @@ jobs:
             echo "sparse tree of $(wc -l < "$sparse") files"
           fi
 
-      # The attach liveness kernel scenario enters its private network namespace
-      # with `unshare -rn` as the user who runs the shard: its hermetic fixtures
-      # live in the runner-owned `0700` `TMPDIR` base, so the route has to keep
-      # that identity, which the mapped user namespace does. Ubuntu 24.04 and
-      # later, this runner included, ship
-      # `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses the call
-      # with `write failed /proc/self/uid_map: Operation not permitted`. The
-      # runner is ephemeral and the knob is per boot, so it is lifted here
-      # rather than letting the row fall back to a root-run namespace; the row
-      # refuses that fallback under CI, so a lost step fails instead of passing.
+      # The attach liveness kernel scenario enters its private network namespace with
+      # `unshare -rn` as the shard's user, which the mapped user namespace keeps. Ubuntu
+      # 24.04 and later ship `kernel.apparmor_restrict_unprivileged_userns=1`, which
+      # refuses it, so the ephemeral runner's per-boot knob is lifted here (#2518).
       - name: Allow unprivileged user namespaces (attach liveness kernel row)
         shell: bash
         run: |
@@ -1587,8 +1346,10 @@ jobs:
             exit 1
           fi
 
-      # No dependency on Clippy, PostgreSQL, PTYs, or the release build.
+      # No dependency on Clippy, PostgreSQL, PTYs, or the release build. A
+      # narrowed selection that plans no fast shard leaves only the check above.
       - name: Run the selected fast shards
+        if: env.FAST_SHARDS != '[]'
         shell: bash
         env:
           NARROWED: ${{ github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
@@ -1598,8 +1359,7 @@ jobs:
           if [ "$NARROWED" = true ]; then
             selection=(--selection "$RUNNER_TEMP/test-selection/selection.json")
           fi
-          # The planned shards, one per line. The job `if:` already refuses a
-          # narrowed run that planned none, and a malformed list fails here.
+          # The planned shards, one per line; a malformed list fails here.
           readarray -t shards < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["FAST_SHARDS"])))')
           if [ "${#shards[@]}" -eq 0 ]; then
             echo "::error::the test selection planned no fast shard"
@@ -1609,8 +1369,7 @@ jobs:
           failed=()
           for shard in "${shards[@]}"; do
             echo "::group::fast shard $shard"
-            # One shard keeps the reports of the ones before it: copy the
-            # report out before the next run overwrites it.
+            # Keep each report: the next shard overwrites this path.
             rm -f target/nextest/ci/junit.xml
             if python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" run "$shard" "${selection[@]}"; then
               echo "fast shard $shard: passed"
@@ -1623,8 +1382,7 @@ jobs:
             fi
             echo "::endgroup::"
           done
-          # Every shard ran, so a failure is reported with the whole picture
-          # instead of stopping at the first one.
+          # Report every failed shard with the whole picture, not the first.
           if [ "${#failed[@]}" -gt 0 ]; then
             echo "::error::fast shards failed: ${failed[*]}"
             exit 1
@@ -1640,8 +1398,7 @@ jobs:
             python3 scripts/junit-flaky-summary --label "fast $(basename "$report" .xml)" "$report"
           done
 
-      # One artifact for the job: its reports are per shard, so a per-shard
-      # duplicate stays visible inside one source of the duplicate check.
+      # One artifact for the job, so a per-shard duplicate stays visible in one source.
       - name: Upload the fast shards' reports
         if: always()
         id: infra-5
@@ -1660,14 +1417,10 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-    # Determine which CI jobs the changed files require. Heavy non-default jobs
-  # (feature-powerset, macOS contracts, Hermes compatibility, and TS-binding
-  # drift) only run when their inputs change or on a schedule; the
-  # always-critical jobs (fmt, clippy, fast tests, heavy tests, doctests,
-  # docs check) still run on every push and PR. The release build
-  # is gated by the `release` filter. Every
-  # filter lists rust-toolchain.toml and .github/actions/setup-rust/**, so a
-  # toolchain pin change runs every Rust job.
+    # Determine which CI jobs the changed files require: the heavy non-default jobs run
+    # when their inputs change or on a schedule, the always-critical ones on every push
+    # and pull request, and the release build behind the `release` filter. Every filter
+    # lists the toolchain and setup-rust inputs, so a pin change runs every Rust job.
   changes:
     name: required jobs (paths filter)
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
@@ -1676,11 +1429,9 @@ jobs:
       actions: write
     outputs:
       feature_matrix: ${{ steps.push-base.outputs.force == 'true' || steps.filter.outputs.feature_matrix == 'true' }}
-      # A pull request whose every `macos`-matched changed file is under
-      # `crates/*/tests/**` of a `macos`-owned crate (what the `macos_tests`
-      # companion filter counts) is a tests-only diff and does not select the
-      # macOS lane (issue #2599); any other matched file — a `src/` file, a
-      # manifest, a script, the workflow or the toolchain — keeps it.
+      # A pull request whose every `macos`-matched file is under `crates/*/tests/**`
+      # (the `macos_tests` count) does not select the macOS lane (#2599); any other
+      # matched file keeps it.
       macos: ${{ steps.filter.outputs.macos == 'true' && steps.filter.outputs.macos_count != steps.filter.outputs.macos_tests_count }}
       macos_package: ${{ steps.filter.outputs.macos_package }}
       sdk_macos: ${{ steps.filter.outputs.sdk_macos }}
@@ -1690,22 +1441,18 @@ jobs:
       release_rehearsal: ${{ steps.filter.outputs.release_rehearsal }}
       release_gate: ${{ steps.filter.outputs.release_gate }}
       upgrade: ${{ steps.filter.outputs.upgrade }}
-      # Every changed file is on a docs-only path of the selector and none on
-      # a path it maps (the `docs_only_*` filters below).
+      # Every changed file is on a docs-only path and none on a mapped one.
       docs_only: ${{ steps.filter.outputs.docs_only_paths_count == steps.filter.outputs.docs_only_all_count && steps.filter.outputs.docs_only_mapped_count == '0' }}
     steps:
-      # Push events (after merge to main) resolve the filter with git commands
-      # against the previous commit, which needs more than a depth-1 checkout.
+      # Push events diff against the previous commit, which needs full history.
       - uses: actions/checkout@v4
         id: infra-1
         with:
           fetch-depth: 2
           persist-credentials: false
-      # Every job of the run checks out GITHUB_SHA (the merge ref of a pull
-      # request, the run's commit otherwise), so this tree is the tree the run
-      # tests. scripts/ci-evidence reads it from the artifact name to accept a
-      # dispatch run as evidence for another commit of the same tree; its
-      # tree_match_max_age_days stays below the retention.
+      # Every job checks out GITHUB_SHA, so this tree is the tested tree;
+      # scripts/ci-evidence reads it from the artifact name to accept a dispatch run as
+      # evidence for another commit of the same tree.
       - name: Record the tested tree
         id: tree
         shell: bash
@@ -1725,15 +1472,11 @@ jobs:
           # A re-run of this job uploads the same record again.
           overwrite: true
           if-no-files-found: error
-      # A newer push to main replaces a still-pending older run (#1209), so
-      # this push's own diff (`event.before..after`) can be missing the
-      # replaced merge's files: a docs-only merge B that replaced a
-      # crate-changing merge A filters as docs-only and would skip the job A
-      # required (#2755). scripts/ci-push-base names the head of the newest
-      # completed main push run, so the filter diffs everything merged since
-      # CI last ran. A missing API payload yields `force`, and then the
-      # powerset runs instead of being skipped: running a job that was not
-      # required is safe, skipping one that was required is not.
+      # A newer push to main replaces a still-pending older run (#1209), so this
+      # push's own diff can miss the replaced merge's files (#2755). `scripts/ci-push-base`
+      # names the head of the newest completed main push run, so the filter diffs
+      # everything merged since CI last ran; a missing API payload yields `force`, since
+      # running an unrequired job is safe and skipping a required one is not.
       - name: Base the paths filter on the last completed main push run
         id: push-base
         if: github.event_name == 'push'
@@ -1766,10 +1509,8 @@ jobs:
         with:
           base: ${{ steps.push-base.outputs.base }}
           filters: |
-            # cargo-hack feature-powerset is expensive (issue #125): run only
-            # on schedule or when the dependency graph, feature set, or any
-            # workspace Rust source changes — the powerset compiles feature
-            # branches of source code, not just manifests.
+            # The powerset compiles source, not just manifests: schedule, or a graph, feature
+            # or source change (#125).
             feature_matrix:
               - 'Cargo.toml'
               - 'crates/**/Cargo.toml'
@@ -1782,17 +1523,9 @@ jobs:
               - '.github/actions/setup-zig/**'
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/pinned-cache/**'
-            # macOS platform, path, private-protocol, session-worker, daemon,
-            # CLI, launchd, and Hermes filesystem contracts run on the native
-            # arm64 runner (issues #96-#100 and #125): gate on every crate
-            # exercised by the job and every crate the daemon and CLI link, the cross-platform dependency graph, and
-            # the Cargo configuration (.cargo/config.toml carries Apple-specific
-            # linker/target flags that can break only the macOS build). The root
-            # manifest is included because these crates inherit workspace
-            # package, dependency, and lint settings from it. The job also runs
-            # the macOS contributor path (scripts/dev-bootstrap and its
-            # scenarios, issue #801), and the lane's nextest profile and runner
-            # (.config/nextest.toml, scripts/test-partitions, issue #361).
+            # The native arm64 lane covers every crate the job exercises and the daemon and CLI
+            # link, the dependency graph, the Cargo configuration (Apple flags), the nextest
+            # profile and runner, and the macOS contributor path (#96-#100, #125, #361, #801).
             macos:
               - 'Cargo.toml'
               - 'crates/platform/**'
@@ -1829,13 +1562,9 @@ jobs:
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/libghostty-vt-macos/**'
               - '.github/actions/setup-zig/**'
-            # Companion counting filter of `macos` (issue #2599): the `tests/`
-            # subtrees of exactly the crates `macos` owns, nothing else. The
-            # `macos` job output compares its `_count` with `macos_count`: when
-            # every `macos`-matched changed file lies under one of these, the
-            # diff is tests-only and does not select the macOS lane. It
-            # deliberately omits the toolchain, lockfile and workflow inputs,
-            # so a toolchain-only diff still keeps the lane.
+            # Companion counting filter of `macos` (#2599): the `tests/` subtrees of exactly
+            # the crates `macos` owns. Omitting the toolchain, lockfile and workflow inputs
+            # keeps a toolchain-only diff in the lane.
             macos_tests:
               - 'crates/platform/tests/**'
               - 'crates/worker-protocol/tests/**'
@@ -1855,12 +1584,8 @@ jobs:
               - 'crates/overlay-tailscale/tests/**'
               - 'crates/assistant/tests/**'
               - 'crates/package/tests/**'
-            # Native macOS release packaging (issue #104): PRs gate the archive
-            # scripts, install acceptance and launchd service code. Main and
-            # nightly runs cover the complete packaged daemon dependency tree.
-            # The macOS package job is part of PR CI only when its packaging,
-            # install-acceptance, or launchd-specific inputs change. Main and
-            # nightly runs provide the broad package-build coverage.
+            # Native macOS packaging (#104): a pull request gates the archive scripts, install
+            # acceptance and launchd code; main and nightly cover the packaged dependency tree.
             macos_package:
               - 'packaging/**'
               - 'scripts/acceptance/macos-package-install'
@@ -1871,9 +1596,8 @@ jobs:
               - 'rust-toolchain.toml'
               - '.github/actions/setup-rust/**'
               - '.github/actions/libghostty-vt-macos/**'
-            # The SDK workspace runs natively on Apple Silicon against the
-            # real macOS daemon (issue #103): PRs run it for SDK workspace
-            # inputs; main and nightly also exercise the Rust binaries.
+            # The SDK workspace on Apple Silicon against the real macOS daemon (#103); a pull
+            # request runs it for SDK workspace inputs.
             sdk_macos:
               - 'sdk/ts/**'
               - 'package.json'
@@ -1883,14 +1607,10 @@ jobs:
               - 'rust-toolchain.toml'
               - '.github/actions/setup-rust/**'
               - '.github/actions/libghostty-vt-macos/**'
-            # Narrow PR filter of the pinned Hermes compatibility job on macOS
-            # (issue #125): the locked runtime metadata, the Hermes package,
-            # the CLI's Hermes integration, the Hermes harness of xtask, the
-            # provisioner, the package and smoke scripts and their tests. On
-            # pull requests the job also runs whenever the runtime package
-            # selection selects the Hermes package, which every core change
-            # and every file of the package does; main and nightly always run
-            # it. The Linux `hermes-package` job follows the selection only.
+            # The pinned Hermes compatibility job on macOS (#125): the locked runtime
+            # metadata, the package, the CLI's Hermes integration, the xtask harness, the
+            # provisioner and the smoke scripts. A pull request adds it when the package
+            # selection selects Hermes; main and nightly always run it.
             hermes_macos:
               - 'compat/hermes/**'
               - 'runtime-packages/hermes/**'
@@ -1915,11 +1635,8 @@ jobs:
               - '.github/actions/setup-uv/**'
               - '.github/actions/pinned-cache/**'
               - '.github/actions/libghostty-vt-macos/**'
-            # Generated TS binding drift lives under a schedule or when the
-            # protocol surface or generation driver changes (issue #125).
-            # Covers both generators' inputs and outputs: the main protocol
-            # bindings and the emitted JSON fixtures that `cargo xtask ts check`
-            # regenerates.
+            # Generated TypeScript binding drift: the protocol surface, its driver and its
+            # emitted fixtures (#125).
             docs_ts:
               - 'crates/protocol/**'
               - 'crates/xtask/Cargo.toml'
@@ -1934,11 +1651,9 @@ jobs:
               - '.github/actions/pinned-cache/**'
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/setup-zig/**'
-            # The release build catches a broken release profile before
-            # tagging. That is caused by profile/manifest, lockfile, Cargo
-            # configuration, toolchain, or packaging changes; ordinary source
-            # edits already compile in the debug jobs. The root manifest
-            # carries `[profile.release]`.
+            # The release profile, its manifests, the lockfile, the Cargo configuration and the
+            # toolchain (#125); ordinary source edits compile in the debug jobs, and the root
+            # manifest carries `[profile.release]`.
             release:
               - 'Cargo.toml'
               - 'crates/**/Cargo.toml'
@@ -1956,18 +1671,10 @@ jobs:
               - '.github/actions/pinned-cache/**'
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/setup-zig/**'
-            # Release rehearsal (issue #150): the release workflows, the
-            # packaging and assembly tools, the compatibility matrix and locks,
-            # the official packages, the consumer suite, the scripts the rows
-            # and the archive smoke run, the SDK pack inputs, and the crates the
-            # assembler and the signed catalog live in. Of crates/xtask it lists
-            # the files the rehearsal's xtask runs can execute (#2211): the
-            # manifest, main.rs, lib.rs and the module closure of each
-            # `cargo xtask` / `"$XTASK"` command. The product crates,
-            # docs and SDK sources it also reads are left out on purpose. The rehearsal
-            # builds the Linux release artifacts from this commit, runs every
-            # matrix row, assembles and signs a bundle with a throwaway key and
-            # runs the network-isolated archive smoke on it.
+            # Release rehearsal (#150): the release workflows, the packaging and assembly tools,
+            # the compatibility matrix and locks, the official packages, the consumer suite,
+            # the scripts the rows and the archive smoke run, the SDK pack inputs, and the
+            # crates/xtask files its xtask runs can execute (#2211).
             release_rehearsal:
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
@@ -2037,11 +1744,8 @@ jobs:
               - 'scripts/build-libghostty-vt'
               - 'scripts/libghostty-vt-abi-probe.c'
               - 'scripts/libghostty-vt.pin.toml'
-            # The release gate's test steps (gate-tests.yml) run on a pull
-            # request that changes what they run or how: the two workflows,
-            # the nextest profiles and shard filters, and the partition and
-            # flake scripts, and the toolchain pin every filter reacts to.
-            # Other pull requests leave them to the nightly tier.
+            # The gate's test steps run on a pull request that changes what they run or how;
+            # others leave them to the nightly tier.
             release_gate:
               - '.github/workflows/release.yml'
               - '.github/workflows/gate-tests.yml'
@@ -2055,12 +1759,10 @@ jobs:
               - '.github/actions/pinned-cache/**'
               - '.github/actions/setup-zig/**'
               - '.github/actions/libghostty-vt/**'
-            # Upgrade from the previous release's published binaries to this
-            # build with a live session (issue #525): the crates that decide
-            # whether a live session survives (public protocol, worker
-            # protocol, daemon, worker, CLI service engine) and the crates
-            # they link that carry state or paths, the installer wrapper, and
-            # the harness itself.
+            # Upgrade from the previous release's published binaries to this build with a live
+            # session (#525): the crates deciding whether a session survives (public protocol,
+            # worker protocol, daemon, worker, CLI service engine), the crates they link that
+            # carry state or paths, the installer wrapper and the harness.
             upgrade:
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -2084,18 +1786,12 @@ jobs:
               - '.github/actions/setup-zig/**'
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/pinned-cache/**'
-            # The docs-only path of a pull request (#2210), decided by
-            # counting: the `docs_only` output is true when every changed file
-            # matches `docs_only_paths` and none matches `docs_only_mapped`.
-            # The pinned paths-filter has only a per-step `predicate-quantifier`,
-            # and `every` there means "a file matches all patterns", so the rule
-            # is expressed with the per-filter `_count` outputs instead.
-            # `docs_only_paths` are the selector's `NoRustTests` rules whose only
-            # reminder is `docs check` (or none), and `docs_only_mapped` the rules
-            # that select tests or other gates inside them (crates/xtask/src/
-            # affected/mod.rs); both lists mirror the selector. A toolchain
-            # change is never on the docs-only path, so these filters omit
-            # the toolchain inputs the other filters list.
+            # The docs-only path of a pull request (#2210), decided by counting: `docs_only` is
+            # true when every changed file matches `docs_only_paths` and none matches
+            # `docs_only_mapped` (hence the per-filter `_count` outputs of the pinned
+            # paths-filter). Both lists mirror the selector's `NoRustTests` rules in
+            # crates/xtask/src/affected/mod.rs and omit the toolchain inputs, because a
+            # toolchain change is never docs-only.
             docs_only_all:
               - '**'
             docs_only_paths:
@@ -2122,11 +1818,9 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Issue #2208: the script regressions have their own job. The job runs
-  # `python3 -m unittest discover` over scripts/tests on every run except a
-  # narrowed selection whose `script_tests` output is false. Cancels the run
-  # on a deterministic failure like every other verdict-needs job; its
-  # checkout is the only network step, so its infra id is `infra-1`.
+  # The script regressions run in their own job (#2208) on every run except a
+  # narrowed selection with `script_tests` false; its checkout is its only network
+  # step, so its infra id is `infra-1`.
   script-tests:
     name: script regressions
     needs: [test-selection, reuse]
@@ -2181,13 +1875,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The heavy parts; part 1 also proves the partition. The count
-        # stays in `HEAVY_PARTS` below: the run step builds `--part K/N`
-        # from the leg and that value.
+        # The heavy parts; part 1 also proves the partition, and `HEAVY_PARTS` feeds the run step's `--part K/N`.
         part: [1, 2, 3]
     env:
-      # The number of heavy parts (issue #774). `scripts/test-partitions`
-      # reads N from the `--part K/N` argument, never from a literal.
+      # The number of heavy parts (#774); `scripts/test-partitions` reads N from `--part K/N`.
       HEAVY_PARTS: "3"
     defaults:
       run:
@@ -2199,14 +1890,11 @@ jobs:
           path: relocated
           persist-credentials: false
 
-      # The sparse test tree and the relocated checkout hold no .github/actions
-      # at the workspace root when the cancel step runs, so the action is copied
-      # out of the checkout next to it.
+      # The sparse tree and the relocated checkout hold no .github/actions, so the action is copied next to it.
       - name: Keep the fail-fast action
         run: cp -R .github/actions/cancel-run "$GITHUB_WORKSPACE/cancel-run-action"
 
-      # The relocated checkout cannot resolve `./.github/actions/...` either:
-      # the pinned-cache action is copied out next to it, like cancel-run.
+      # The relocated checkout cannot resolve `./.github/actions/...` either, so this action is copied out too.
       - name: Keep the pinned-cache action
         run: cp -R .github/actions/pinned-cache "$GITHUB_WORKSPACE/pinned-cache-action"
 
@@ -2217,17 +1905,15 @@ jobs:
           item: nextest
           version: ${{ env.NEXTEST_VERSION }}
 
-      # xtask::dependency_policy reads `cargo metadata --offline`, so this job
-      # needs the locked crates in the cargo registry. It compiles nothing
-      # else: the test binaries come from the archive.
+      # xtask::dependency_policy reads `cargo metadata --offline`, so the job needs the
+      # locked crates in the registry; the test binaries come from the archive.
       - name: Install Rust toolchain
         uses: ./relocated/.github/actions/setup-rust
 
       - name: Fetch locked dependency sources
         run: |
-          # CARGO_NET_RETRY retries spurious failures inside cargo with a
-          # per-request CARGO_HTTP_TIMEOUT; the helper retries a hung fetch
-          # whose request never returns.
+          # CARGO_NET_RETRY retries spurious failures inside cargo with a per-request
+          # CARGO_HTTP_TIMEOUT; the helper retries a hung fetch whose request never returns.
           "$GITHUB_WORKSPACE/relocated/.github/scripts/ci-retry" --label cargo-fetch \
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS" \
@@ -2249,9 +1935,8 @@ jobs:
           name: test-selection
           path: ${{ runner.temp }}/test-selection
 
-      # Runs before the next step may narrow the tree, so a narrowed pull
-      # request still proves every discovered test is assigned exactly once.
-      # A narrowed selection's own check follows in the same process.
+      # Runs before the tree narrows, so a narrowed pull request still proves every
+      # discovered test is assigned exactly once; its own check follows in-process.
       - name: Prove the test partition on the whole tree
         if: matrix.part == 1
         shell: bash
@@ -2265,16 +1950,14 @@ jobs:
           fi
           python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" check --parts "$HEAVY_PARTS" "${selection[@]}"
 
-      # An ignored test of the macOS packages must be in exactly one
-      # MACOS_BUCKETS bucket (or be Linux-only), so a new one fails here and
-      # not on the macOS job.
+      # An ignored test of the macOS packages must be in exactly one MACOS_BUCKETS
+      # bucket (or be Linux-only), so a new one fails here and not on the macOS job.
       - name: Prove every ignored macOS-package test is bucketed
         if: matrix.part == 1
         run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" check-ignored-buckets
 
-      # The tests run from a tree holding only the files whose change selects
-      # them, so a read of any other path fails instead of passing with the
-      # test skipped. A run without sparse.txt keeps the full tree.
+      # The tests run from a tree holding only the files whose change selects them, so
+      # a read of any other path fails instead of passing with the test skipped.
       - name: Keep only the selection's files in the tree
         if: env.TEST_SELECTION_SPARSE == 'true' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true'
         shell: bash
@@ -2304,8 +1987,8 @@ jobs:
         if: always()
         run: python3 scripts/junit-flaky-summary --label "heavy ${{ matrix.part }}/3" target/nextest/heavy/junit.xml
 
-      # Per-test timing evidence for the test-performance work (JUnit `time`
-      # attributes). Nextest writes the report under its own storage directory.
+      # Per-test timing evidence for the test-performance work: the JUnit `time`
+      # attributes nextest writes under its own storage directory.
       - name: Upload integration test report
         if: always()
         id: infra-5
@@ -2324,16 +2007,14 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Issue #100: the ignored real-systemd suites drive the runner's own systemd
-  # user manager (transient worker units, the namespaced daemon unit, the
-  # `pohunek service` transactions, and the workflow plugin units of #326). Hosted Ubuntu runners run a user manager
-  # without lingering; the bus address is exported because the job shell does
-  # not carry one.
+  # The ignored real-systemd suites drive the runner's own user manager (#100):
+  # transient worker units, the namespaced daemon unit, the `pohunek service`
+  # transactions and the workflow plugin units of #326. The bus address is exported
+  # because the job shell carries none.
   systemd-supervision:
     name: real systemd supervision
-    # Skipped on the docs-only path of a pull request by the same `changes`
-    # clause as `build-tests` (#2210); the verdict's check of that skip
-    # against the selection covers this job too.
+    # Skipped on the docs-only path by the same `changes` clause as `build-tests`
+    # (#2210); the verdict checks that skip against the selection.
     needs: [reuse, changes]
     if: ${{ !cancelled() && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'systemd-supervision') && !(github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-26.04
@@ -2347,8 +2028,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -2367,9 +2047,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # `linux-tests` is saved by the archive producer on this image; this
-          # job restores it and the ubuntu-24.04 `linux-bins` tree stays out of
-          # an ubuntu-26.04 job's reach.
+          # `linux-tests` is saved by the archive producer on this image, so the
+          # ubuntu-24.04 `linux-bins` tree stays out of an ubuntu-26.04 job's reach.
           shared-key: linux-tests
           save-if: false
 
@@ -2379,8 +2058,8 @@ jobs:
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=${XDG_RUNTIME_DIR}/bus" >> "$GITHUB_ENV"
           systemctl --user is-system-running --wait || systemctl --user is-system-running | grep -qx degraded
 
-      # The oomd scenario asserts swap exists: the host must expose it.
-      # Some runners have none, so make the precondition true here.
+      # The oomd scenario asserts swap exists, which some runners do not expose, so
+      # the precondition is made true here.
       - name: Ensure swap for the systemd-oomd scenario
         timeout-minutes: 2
         run: |
@@ -2396,10 +2075,8 @@ jobs:
           fi
           [ "$(tail -n +2 /proc/swaps | grep -c . || true)" -gt 0 ] || { echo "no swap after setup"; exit 1; }
 
-      # The exit-evidence OOM scenarios need the user manager to enforce
-      # MemoryMax, which requires the memory controller to be delegated to
-      # it; the step also prints swap and system PSI for the oomd
-      # scenario's diagnosis.
+      # The exit-evidence OOM scenarios need the user manager to enforce MemoryMax,
+      # which requires the memory controller delegated to it.
       - name: Show the controllers delegated to the user manager
         run: |
           systemctl show -p Delegate -p DelegateControllers user@"$(id -u)".service || true
@@ -2407,11 +2084,9 @@ jobs:
           swapon --show || true
           cat /proc/pressure/memory || true
 
-      # The exit-evidence scenario for a worker that systemd-oomd kills needs
-      # the daemon running on the host; the scenario fails with a stated
-      # precondition when it is not.
-      # Composite steps take no `timeout-minutes`; this bounds the retried
-      # apt download, the dpkg install and the cache save together.
+      # The exit-evidence scenario for a worker that systemd-oomd kills needs the
+      # daemon running on the host and fails with a stated precondition otherwise; the
+      # timeout bounds the retried apt download, the install and the cache save together.
       - name: Install and start the pinned systemd-oomd
         uses: ./.github/actions/pinned-cache
         timeout-minutes: 10
@@ -2456,29 +2131,28 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --locked -p pohunek-cli --test all -- --ignored --test-threads 1 'service_systemd::'
 
-      # Issue #1013: bare `pohunek setup` against the user manager, including
-      # the fresh-host run from a signed release.
+      # Bare `pohunek setup` against the user manager, including the fresh-host run from
+      # a signed release (#1013).
       - name: pohunek setup on a host
         if: ${{ !cancelled() }}
         run: cargo test --locked -p pohunek-cli --test all -- --ignored --test-threads 1 'setup_host_native::'
 
-      # The `pohunek setup` binary runs that plan a fresh host read the PATH
-      # the systemd user manager gives the daemon job.
+      # A fresh host runs `pohunek setup` with the PATH the systemd user manager
+      # gives the daemon job.
       - name: pohunek setup binary on a fresh host
         if: ${{ !cancelled() }}
         run: cargo test --locked -p pohunek-cli --test all -- --ignored --test-threads 1 'setup_host::'
 
-      # The configuration-migration checks run the real CLI; on Linux the check
-      # needs the user manager, so this lane gives it the real bus (the hermetic
-      # lanes assert the refusal instead).
+      # The configuration-migration checks run the real CLI, which on Linux needs the
+      # user manager, so this lane gives it the real bus; the hermetic lanes assert the
+      # refusal instead.
       - name: pohunek service check of an older configuration
         if: ${{ !cancelled() }}
         run: cargo test --locked -p pohunek-cli --test all -- --test-threads 1 'service_config_migration::'
 
-      # Issue #186: the `privileged_` scenarios start a bystander in a scope of
-      # the system manager through `sudo systemd-run --scope`, which only a CI
-      # runner (passwordless sudo) may do; a local run skips them with
-      # `--skip privileged_`.
+      # The `privileged_` scenarios start a bystander in a system-manager scope through
+      # `sudo systemd-run --scope` (#186), which only a runner with passwordless sudo may
+      # do; a local run skips them with `--skip privileged_`.
       - name: Supervised worker lifecycle
         if: ${{ !cancelled() }}
         env:
@@ -2489,20 +2163,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --locked -p pohunek-cli --test all -- --ignored --test-threads 1 'service_upgrade::'
 
-      # Issue #422: the `privileged_` scenario kills and restarts the runner's
-      # own user manager through `sudo`, so it runs alone and last; every step
-      # above has finished with the original manager.
+      # The `privileged_` scenario kills and restarts the runner's own user manager through
+      # `sudo` (#422), so it runs alone and last, after every step above finished with the
+      # original manager.
       - name: Daemon after the user manager is killed
         if: ${{ !cancelled() }}
         env:
           POHUNEK_PRIVILEGED_E2E: "1"
         run: 'cargo test --locked -p pohunek-daemon --test all systemd_durable_worker::privileged_ -- --ignored --test-threads 1 --nocapture'
 
-  # Issue #525: a session started on the previous release survives
-  # `pohunek service upgrade` to this build. The job is the reusable
-  # upgrade.yml, which downloads the previous release's published binaries and
-  # runs scripts/upgrade-test; it is skipped, not failed, when no relevant path
-  # changed.
+  # A session started on the previous release survives `pohunek service upgrade` to
+  # this build (#525). The job is the reusable upgrade.yml, which downloads the
+  # previous release's binaries and runs scripts/upgrade-test; it is skipped, not
+  # failed, when no relevant path changed.
   upgrade-test:
     name: upgrade from the previous release
     needs: [changes, reuse]
@@ -2529,8 +2202,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -2549,19 +2221,17 @@ jobs:
           version: ${{ env.MOLD_VERSION }}
           sha256: ${{ env.MOLD_SHA256 }}
 
-      # The selector is the prebuilt xtask of `build-xtask`; it runs `cargo
-      # metadata` and `cargo tree`, and xtask::dependency_policy, one of the
-      # audited tests, needs the locked crates in the registry, so the job
-      # keeps the toolchain and fetches them below. The selector and the tests
-      # are prebuilt, so no compile cache is restored.
+      # The selector is the prebuilt xtask of `build-xtask`, which runs `cargo metadata`
+      # and `cargo tree`; xtask::dependency_policy, one of the audited tests, needs the
+      # locked crates in the registry, so the job keeps the toolchain and fetches them.
+      # The selector and the tests are prebuilt, so no compile cache is restored.
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
 
       - name: Fetch locked dependency sources
         run: |
-          # CARGO_NET_RETRY retries spurious failures inside cargo with a
-          # per-request CARGO_HTTP_TIMEOUT; the helper retries a hung fetch
-          # whose request never returns.
+          # CARGO_NET_RETRY retries spurious failures inside cargo with a per-request
+          # CARGO_HTTP_TIMEOUT; the helper retries a hung fetch whose request never returns.
           "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label cargo-fetch \
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS" \
@@ -2584,15 +2254,12 @@ jobs:
           name: nextest-archive
           path: ${{ runner.temp }}/nextest-archive
 
-      # The audit runs the whole archive, the `cli` shard included, and that
-      # shard holds the attach liveness kernel row: it enters its private
-      # network namespace with `unshare -rn` as the user who runs the shard, and
-      # it refuses the `sudo`-root fallback under CI. This runner ships
-      # `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses that call
-      # with `write failed /proc/self/uid_map: Operation not permitted`, so the
-      # knob is lifted here as `fast-tests` and the gate's `tests` job lift it;
-      # the runner is ephemeral and the knob is per boot. Without the step the
-      # audit failed on that one row every night (#2518).
+      # The audit runs the whole archive, the `cli` shard included, whose attach
+      # liveness kernel row enters a network namespace with `unshare -rn` and refuses
+      # the `sudo`-root fallback under CI. This runner ships
+      # `kernel.apparmor_restrict_unprivileged_userns=1`, so the per-boot knob is lifted
+      # here as `fast-tests` and `tests` lift it; without it one row failed every night
+      # (#2518).
       - name: Allow unprivileged user namespaces (attach liveness kernel row)
         shell: bash
         run: |
@@ -2627,88 +2294,20 @@ jobs:
           path: ${{ runner.temp }}/test-selection-audit/
           if-no-files-found: warn
 
-  # Skipping the shards a narrowed plan does not start can drop no selected
-  # test: every selected test must lie in a planned shard. It runs on every
-  # narrowed selection, whichever test jobs that selection starts.
-  test-selection-check:
-    name: test selection check
-    needs: [build-tests, test-selection]
-    if: ${{ !cancelled() && needs.build-tests.result == 'success' && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-      actions: write
-    defaults:
-      run:
-        working-directory: relocated
-    steps:
-      - uses: actions/checkout@v4
-        id: infra-1
-        with:
-          path: relocated
-          persist-credentials: false
-
-      # The sparse test tree and the relocated checkout hold no .github/actions
-      # at the workspace root when the cancel step runs, so the action is copied
-      # out of the checkout next to it.
-      - name: Keep the fail-fast action
-        run: cp -R .github/actions/cancel-run "$GITHUB_WORKSPACE/cancel-run-action"
-
-      # The relocated checkout cannot resolve `./.github/actions/...` either:
-      # the pinned-cache action is copied out next to it, like cancel-run.
-      - name: Keep the pinned-cache action
-        run: cp -R .github/actions/pinned-cache "$GITHUB_WORKSPACE/pinned-cache-action"
-
-      - name: Restore the pinned cargo-nextest
-        id: infra-2
-        uses: ./pinned-cache-action
-        with:
-          item: nextest
-          version: ${{ env.NEXTEST_VERSION }}
-
-      - name: Download test archive
-        id: infra-3
-        uses: actions/download-artifact@v4
-        with:
-          name: nextest-archive
-          path: ${{ runner.temp }}/nextest-archive
-
-      - name: Download test selection
-        id: infra-4
-        uses: actions/download-artifact@v4
-        with:
-          name: test-selection
-          path: ${{ runner.temp }}/test-selection
-
-      - name: Verify the planned shards hold every selected test
-        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/nextest-archive/nextest-archive.tar.zst" check --selection "$RUNNER_TEMP/test-selection/selection.json"
-      - name: Cancel the run (fail fast)
-        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && steps.infra-4.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-        uses: ./cancel-run-action
-      - name: Note the infrastructure failure (no cancel)
-        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure' || steps.infra-3.outcome == 'failure' || steps.infra-4.outcome == 'failure')
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
-
-  # A skipped test job counts as passed, so this job fails a run where a test
-  # job failed, was cancelled, or was skipped without a narrowed selection of
-  # a pull request that plans nothing for it. The gate
-  # jobs of the docs-only path must succeed or be skipped by that path, and the
-  # macOS lane by its paths filter or a narrowed selection without lane tests.
-  # `build tests` (and with it `test selection check`) may be skipped by the
-  # `changes` docs-only clause only when the selection takes the docs-only
-  # path too; `real systemd supervision` shares that clause, so a docs-only
-  # skip the selection does not confirm always fails this job.
-  # It is also the run's one aggregator of the per-job JUnit reports: the
-  # same-OS duplicate check (#1226, folded in by #2755) runs here on the runs
-  # that execute the whole tier, so it costs no VM of its own. Its producers
-  # are `needs` below, so the reports of the run are complete when it reads
-  # them.
+  # A skipped test job counts as passed, so this job fails a run where a test job
+  # failed, was cancelled, or was skipped without a narrowed selection that plans
+  # nothing for it. The docs-only gate jobs must succeed or be skipped by that path,
+  # and the macOS lane by its paths filter or a narrowed selection without lane
+  # tests. `changes` may skip `build tests` and `tests (fast)` only when the
+  # selection takes the docs-only path too; `real systemd supervision` shares that
+  # clause, so an unconfirmed docs-only skip always fails this job.
+  #
+  # It is also the run's only aggregator of the per-job JUnit reports: the same-OS
+  # duplicate check (#1226, folded in by #2755) runs here, so it costs no VM of its
+  # own, and its producers are `needs` below.
   test-selection-verdict:
     name: test selection verdict
-    needs: [changes, test-selection, build-tests, test-selection-check, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk-fast, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, reuse]
+    needs: [changes, test-selection, build-tests, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk-fast, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, reuse]
     if: ${{ always() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     # `actions: read` reads other runs' artifacts by run id (the reuse record's
@@ -2717,22 +2316,18 @@ jobs:
       contents: read
       actions: read
     steps:
-      # Each test runs at most once per OS in a run (#1226): these steps read
-      # every JUnit report of the run and fail on a test two jobs of the same OS
-      # ran, unless scripts/test-duplicates.json allows it with a reason. They
-      # run in the main and nightly tiers, where every test job runs; a pull
-      # request runs neither the tier's macOS jobs nor the package jobs and
-      # skips them. They run first, so a failing verdict step below never
-      # leaves a duplicate unchecked.
-      # Only this workflow's test jobs: the release rehearsal's reusable
-      # workflow uploads its own JUnit reports, which these steps do not wait
-      # for. On a delta dispatch or a push, the reused jobs ran in their source
-      # runs (possibly more than one, issue #2204), so their JUnit reports
-      # live there. Each reused job's reports come from the run its
-      # `ci-reuse-<tree>` record entry names (per-job `run_id`, never by
-      # run age), downloaded first; then this run's own reports overwrite
-      # them, so each job contributes the report it ran here (a rerun job
-      # uploads to this run, never to the source).
+      # Each test runs at most once per OS in a run (#1226): these steps read every
+      # JUnit report of the run and fail on a test two jobs of the same OS ran, unless
+      # scripts/test-duplicates.json allows it with a reason. They run in the main and
+      # nightly tiers, where every test job runs, and they run first, so a failing
+      # verdict step below never leaves a duplicate unchecked.
+      #
+      # Only this workflow's test jobs: the release rehearsal's reusable workflow uploads
+      # its own reports, which these steps do not wait for. On a delta dispatch or a push
+      # the reused jobs ran in their source runs (possibly more than one, issue #2204),
+      # so each reused job's reports are downloaded from the run its `ci-reuse-<tree>`
+      # entry names (per-job `run_id`, never by run age) and this run's own reports
+      # overwrite them, so each job contributes the report it ran here.
       - name: Check out the duplicate check
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         uses: actions/checkout@v4
@@ -2778,10 +2373,10 @@ jobs:
           echo "::error::the reuse job failed, so no skip is trusted"
           exit 1
       - name: Fail a test job that failed or was skipped without a narrowed selection or a reuse skip
-        if: ${{ needs.build-tests.result != 'success' && !(needs.build-tests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-tests') || (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true'))) || (needs.fast-tests.result != 'success' && !(needs.fast-tests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'fast-tests') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode != 'full' && needs.test-selection.outputs.fast_shards == '[]')))) || (needs.integration.result != 'success' && !(needs.integration.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'integration') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode != 'full' && needs.test-selection.outputs.heavy == 'false')))) || (needs.script-tests.result != 'success' && !(needs.script-tests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'script-tests') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode != 'full' && needs.test-selection.outputs.script_tests == 'false')))) || needs.test-selection-check.result == 'failure' || needs.test-selection-check.result == 'cancelled' || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode != 'full' && needs.test-selection-check.result != 'success' && !(needs.test-selection-check.result == 'skipped' && github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) }}
+        if: ${{ needs.build-tests.result != 'success' && !(needs.build-tests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-tests') || (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true'))) || (needs.fast-tests.result != 'success' && !(needs.fast-tests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'fast-tests') || (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')))) || (needs.integration.result != 'success' && !(needs.integration.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'integration') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode != 'full' && needs.test-selection.outputs.heavy == 'false')))) || (needs.script-tests.result != 'success' && !(needs.script-tests.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'script-tests') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode != 'full' && needs.test-selection.outputs.script_tests == 'false')))) }}
         shell: bash
         env:
-          RESULTS: "selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }} changes=${{ needs.changes.result }} changes_docs_only=${{ needs.changes.outputs.docs_only }} build=${{ needs.build-tests.result }} check=${{ needs.test-selection-check.result }} fast=${{ needs.fast-tests.result }} heavy=${{ needs.integration.result }} script=${{ needs.script-tests.result }}"
+          RESULTS: "selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }} changes=${{ needs.changes.result }} changes_docs_only=${{ needs.changes.outputs.docs_only }} build=${{ needs.build-tests.result }} fast=${{ needs.fast-tests.result }} heavy=${{ needs.integration.result }} script=${{ needs.script-tests.result }}"
         run: |
           echo "::error::test jobs did not run as the selection requires: $RESULTS"
           exit 1
@@ -2793,9 +2388,9 @@ jobs:
         run: |
           echo "::error::gate jobs did not run as the selection requires: $RESULTS"
           exit 1
-      # The ratchet runs inside the `docs` job on every event and is never a
-      # reuse consumer, so a skip is never expected: a cancelled or failed run
-      # leaves it unproven.
+      # The ratchet runs inside the `docs` job on every event and is never a reuse
+      # consumer, so a skip is never expected: a cancelled or failed run leaves it
+      # unproven.
       - name: Fail the file-size ratchet that did not pass
         if: ${{ needs.docs.result != 'success' }}
         shell: bash
@@ -2812,8 +2407,8 @@ jobs:
         run: |
           echo "::error::the macOS lane did not run as the selection requires: $RESULTS"
           exit 1
-      # Under the lane's `SKIP_OWNED_BY` condition the lane leaves the
-      # `hermes_package` tests to the Hermes macOS job, so that job must pass.
+      # Under the lane's `SKIP_OWNED_BY` condition the lane leaves the `hermes_package`
+      # tests to the Hermes macOS job, so that job must pass.
       - name: Fail a Hermes macOS job that did not pass the tests the lane left to it and was not reused
         if: ${{ (github.event_name != 'pull_request' || (needs.changes.outputs.hermes_macos == 'true' && contains(github.event.pull_request.labels.*.name, 'macos-gate'))) && needs.hermes-compatibility-macos.result != 'success' && !(needs.hermes-compatibility-macos.result == 'skipped' && contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'hermes-compatibility-macos')) }}
         shell: bash
@@ -2822,9 +2417,8 @@ jobs:
         run: |
           echo "::error::the Hermes macOS job did not pass the hermes_package tests the macOS lane left to it: $RESULTS"
           exit 1
-      # The Arm64 Linux lane never skips but on the docs-only path of a pull
-      # request (its own if), and it is not a reuse consumer, so a skip needs
-      # no reuse excuse.
+      # The Arm64 Linux lane skips only on the docs-only path of a pull request (its own
+      # if) and is not a reuse consumer, so a skip needs no reuse excuse.
       - name: Fail the Arm64 Linux lane that failed or was skipped without the docs-only path
         if: ${{ needs.worker-contracts-arm.result != 'success' && !(needs.worker-contracts-arm.result == 'skipped' && (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true')) }}
         shell: bash
@@ -2834,9 +2428,8 @@ jobs:
           echo "::error::the Arm64 Linux lane did not run as the selection requires: $RESULTS"
           exit 1
 
-  # Skipped on the docs-only path of a pull request (#1218): a narrowed
-  # selection whose every changed file has no Rust tests and no gate but
-  # `docs check`. Any other outcome of the selection runs it.
+  # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
+  # whose every changed file has no Rust tests and no gate but `docs check`.
   doctests:
     name: doctests
     needs: [test-selection, reuse]
@@ -2918,8 +2511,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -3055,8 +2647,7 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
           echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -3108,21 +2699,17 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.package-selection.result != 'success' || needs.package-selection.outputs.hermes != 'false') }}
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
-    # The job builds the daemon, the session worker and the CLI integration
-    # tests with their test features; the Pi and Codex package jobs need about
-    # the same build, so this keeps their 30 minutes plus room for the Hermes
-    # provisioning and compatibility gate.
+    # Builds the daemon, the session worker and the CLI integration tests with their
+    # test features, plus Hermes provisioning and the compatibility gate.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      # Bootstrap python3 for the provisioner's helper programs and the shell
-      # tests. The Hermes venv itself runs the standalone CPython that the
-      # provisioner pins and verifies, never this interpreter.
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # Bootstrap python3 for the provisioner's helpers and the shell tests; the venv
+      # runs the provisioner's pinned CPython. The pinned static libghostty of the host
+      # target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -3138,13 +2725,9 @@ jobs:
         with:
           enable-cache: true
 
-      # Cache the staged pinned Hermes runtime. Inputs that drive staging:
-      # the lock file, the provisioner script (which also pins the standalone
-      # CPython the venv is built from, inside the install root), its test,
-      # the stage layout and manifests of `cargo xtask compat stage-upstream`
-      # (crates/xtask/src/upstream_stage.rs); uv
-      # itself is already cached via `enable-cache` above, so this is just
-      # the resolved runtime. Key on all of them so any change restages.
+      # Cache the staged pinned runtime, keyed on the lock, the provisioner (it pins the
+      # venv's CPython), its test, and the stage layout and manifests of `cargo xtask
+      # compat stage-upstream`.
       - name: Cache Hermes runtime
         uses: actions/cache/restore@v4
         with:
@@ -3162,11 +2745,8 @@ jobs:
           name: xtask-bin
           path: ${{ runner.temp }}/xtask-bin
 
-      # The binaries under test: the default-feature build of `build-bins`,
-      # kept outside target/ because later cargo steps rebuild binaries there
-      # (the session worker, and `pohunek` with test-only features for the
-      # integration tests). The compatibility gate refuses an executable that
-      # is group- or world-writable.
+      # The binaries under test, kept outside target/ because later cargo steps rebuild
+      # binaries there; the gate refuses a group- or world-writable executable.
       - name: Download the built binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -3182,8 +2762,8 @@ jobs:
           bins="$RUNNER_TEMP/pohunek-bins"
           chmod 0755 "$bins/pohunek" "$bins/pohunekd" "$bins/pohunek-sessiond"
 
-      # The session worker, the daemon and the integration tests below are
-      # compiled here, so the toolchain and the compile cache stay.
+      # The session worker, the daemon and the integration tests compile here, so the
+      # toolchain and the compile cache stay.
       - name: Install mold linker
         uses: ./.github/actions/setup-mold
         timeout-minutes: 10
@@ -3209,18 +2789,10 @@ jobs:
       - name: Check fail-closed Hermes provisioning
         run: scripts/tests/provision-hermes-compat.sh
 
-      # `compat stage-upstream` runs the provisioner in place at
-      # `<stage_root>/hermes` and records every byte in STAGE.sha256 and
-      # STAGE.links. The stage is only ever used at that path, because its
-      # console scripts name the venv interpreter by absolute path, so a cache
-      # hit restores it there. `compat verify-stage` then detects drift and
-      # consumer writes against the manifests and the committed lock and
-      # provisioner; the manifests travel inside the cached tree, so trust in
-      # a restored cache rests on the cache key and the cache's branch
-      # scoping, not on the manifests. The cache is a copy taken before any
-      # consumer ran: Hermes, its sessions and the CLI's isolated-mode Python
-      # probes write into the stage they use, so each later consumer step
-      # gets a fresh restore of that copy
+      # `compat stage-upstream` provisions in place at `<stage_root>/hermes`, the only
+      # usable path because the console scripts name the venv interpreter absolutely, and
+      # records STAGE.sha256 and STAGE.links; `compat verify-stage` checks a restored
+      # cache tree-locally, so trust rests on the cache key and branch scoping
       # (docs/knowledge/concepts/upstream-staging.md).
       - name: Provision locked Hermes runtime
         id: hermes
@@ -3238,9 +2810,8 @@ jobs:
             "$XTASK" compat verify-stage --runtime hermes --dir "$stage_root"
           else
             "$XTASK" compat stage-upstream --runtime hermes --out "$stage_root"
-            # Copy errors fail the step (no `|| true`): a partial cache_dir
-            # under an immutable key would poison every later run until the
-            # key changes, and the restored copy is verified on the next hit.
+            # Copy errors fail the step: a partial cache_dir under an immutable key would
+            # poison every later run; the restored copy is verified.
             rm -rf "$cache_dir"
             cp -a "$stage" "$cache_dir"
           fi
@@ -3249,13 +2820,10 @@ jobs:
           [[ -f "$hermes_bin" && -x "$hermes_bin" ]] \
             || { echo "provisioned Hermes executable missing at $hermes_bin" >&2; exit 1; }
           printf 'bin=%s\n' "$hermes_bin" >> "$GITHUB_OUTPUT"
-          # The pinned venv interpreter carries PyYAML; the package tests'
-          # plugin harness needs it, and runner Pythons lack it or are
-          # group-writable framework builds the harness refuses.
+          # The pinned venv interpreter carries PyYAML for the package tests' plugin harness.
           printf 'python=%s\n' "${hermes_bin%/*}/python" >> "$GITHUB_OUTPUT"
 
-      # The gate installs the operator plugin from this archive through the
-      # downloaded daemon.
+      # The gate installs the operator plugin from this archive through the daemon.
       - name: Build the package deterministically
         id: package
         shell: bash
@@ -3266,8 +2834,7 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/package-evidence-hermes"
           echo "archive=$RUNNER_TEMP/hermes.tar.zst" >> "$GITHUB_OUTPUT"
 
-      # Uploaded right after the build, so the evidence of the archive under
-      # test survives a failing gate or test run.
+      # Uploaded right after the build, so the evidence survives a failing test run.
       - name: Upload the package evidence
         uses: actions/upload-artifact@v4
         with:
@@ -3275,12 +2842,6 @@ jobs:
           path: ${{ runner.temp }}/package-evidence-hermes
           if-no-files-found: error
 
-      # A verified baseline means the selector rebuilt this package from this
-      # commit and got the digest of the released archive, so the archive
-      # under test must be the released one. A different digest means two
-      # builds of identical inputs disagree: the package build is not
-      # reproducible, and the job fails. The digest is read only from a
-      # successful selection.
       - name: Match the release baseline
         shell: bash
         env:
@@ -3307,14 +2868,11 @@ jobs:
             --bin-dir "$(realpath "$RUNNER_TEMP/pohunek-bins")" \
             --package "${{ steps.package.outputs.archive }}"
 
-      # The test daemon spawns the session worker found beside the test
-      # profile, and the release-install scenarios stage the daemon and the
-      # worker as a sealed archive, so both are built from this checkout.
+      # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
       - name: Build the session worker and the daemon
         run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper
 
-      # The gate wrote into the stage it used; the session runs on a fresh
-      # restore of the untouched copy at the same absolute path.
+      # The gate wrote into the stage it used; the session runs on a fresh restore.
       - name: Restore the pristine Hermes stage
         shell: bash
         env:
@@ -3326,13 +2884,9 @@ jobs:
           cp -a "$CACHE_DIR" "$STAGE_ROOT/hermes"
           "$XTASK" compat verify-stage --runtime hermes --dir "$STAGE_ROOT"
 
-      # One real pinned Hermes turn through the selected package and the public
-      # session commands against a loopback model. Only the test receives the
-      # provisioned executable path; PATH stays the runner's. The `package`
-      # nextest profile runs the binary serially with a per-test timeout and
-      # writes a JUnit report. nextest writes it only when the run ends, so a
-      # report the build cache restored under target/ is removed first and
-      # never stands in for this run.
+      # One real pinned Hermes turn through the selected package and the public session
+      # commands against a loopback model; only the test receives the provisioned
+      # executable path, and a report restored under target/ is removed first.
       - name: Drive a real pinned Hermes session through the package
         env:
           POHUNEK_HERMES_E2E: "1"
@@ -3342,9 +2896,8 @@ jobs:
           rm -f target/nextest/package/junit.xml
           cargo nextest run --locked --profile package -p pohunek-cli --test all -E 'test(/^hermes_package::/)' --run-ignored all --test-threads 1
 
-      # The session test wrote into the stage it used; the release consumer
-      # runs on another fresh restore of the untouched copy at the same
-      # absolute path.
+      # The session test wrote into the stage it used; the release consumer runs on
+      # another fresh restore of the untouched copy.
       - name: Restore the pristine Hermes stage for the release consumer
         shell: bash
         env:
@@ -3357,16 +2910,10 @@ jobs:
           "$XTASK" compat verify-stage --runtime hermes --dir "$STAGE_ROOT"
 
       # The release consumer suite in row mode on the package built above, as
-      # scripts/release-workflow/run-row calls it: a throwaway catalog for the
-      # archive, a scrubbed environment, the stage's bin directory first on
-      # PATH, a short root outside any Git checkout (socket path length; the
-      # CLI refuses a Hermes home inside a Git workspace), and the
-      # default-feature binaries of `build-bins`, which no cargo step of this
-      # job rebuilds. It
-      # installs the package, installs the operator plugin from it, and drives
-      # one turn, stop and resume against the loopback model
-      # (docs/development.md, "Release consumer suite"). The report must name
-      # the archive's digest.
+      # scripts/release-workflow/run-row calls it: a throwaway catalog, a scrubbed
+      # environment, the stage's bin first on PATH and the `build-bins` binaries. The
+      # report must name the archive's digest (docs/development.md, "Release consumer
+      # suite").
       - name: Run the release consumer suite for Hermes (row mode)
         shell: bash
         env:
@@ -3402,9 +2949,8 @@ jobs:
           jq -e --arg digest "$digest" \
             '.runtime == "hermes" and .package_digest == $digest' "$work/report.json"
 
-      # Persist the staged runtime only after the compatibility gate passed:
-      # `if: success()` plus this position (after the check) means a broken
-      # or partial runtime is never uploaded under the immutable cache key.
+      # Persist the staged runtime only after the gate passed, so a broken or partial
+      # runtime is never uploaded under the immutable cache key.
       - name: Persist Hermes runtime cache
         if: success()
         uses: actions/cache/save@v4
@@ -3429,27 +2975,20 @@ jobs:
           path: target/nextest/package/junit.xml
           if-no-files-found: warn
 
-  # Runtime package selection for pull requests (issue #149). `cargo xtask
-  # package affected` classifies every file the pull request changes against
-  # its base commit: a file of `runtime-packages/<p>/` or `compat/<p>/` selects
-  # package <p>, reviewed prose selects nothing, and every other file (any
-  # crate, manifest, lockfile, Cargo or toolchain configuration, workflow,
-  # script, packaging, or a file a crate embeds) is a core change that selects
-  # every official package. `cargo xtask package baseline` then checks each
-  # package against the signed release of the workspace version: a package
-  # whose bytes, lock and fixtures the release `v<version>` built and attested
-  # is `verified`, any other is `missing`. A package job is selected (`true`)
-  # when the core changed, its package changed, or its baseline is not
-  # verified, so a pull request skips a package only when it is unchanged, the
-  # core is unchanged and the signed release proves the package. The package
-  # jobs below skip only when this job succeeded and reported their package as
-  # `false`; a failed or skipped selection runs every package job. Push,
-  # schedule and dispatch runs skip this job and run every package job.
+  # Runtime package selection for pull requests (#149): `cargo xtask package
+  # affected` classifies every changed file (a `runtime-packages/<p>/` or
+  # `compat/<p>/` file selects <p>, reviewed prose selects nothing, and every
+  # other file is a core change that selects every package), and `cargo xtask
+  # package baseline` checks each against the signed release: `verified` when
+  # `v<version>` attested its bytes, lock and fixtures, `missing` otherwise. A
+  # job skips only when this job succeeded and reported its package as `false`;
+  # a failed or skipped selection runs every package job, and push, schedule and
+  # dispatch skip this job.
   package-selection:
     name: runtime package selection
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     # `!cancelled()`: a failed `build-xtask` fails the download below, so the
-    # selection fails (every package job runs) instead of being skipped.
+    # selection fails and every package job runs, instead of being skipped.
     needs: build-xtask
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
@@ -3468,13 +3007,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The merge base of the pull request and its base commit needs history.
+          # The merge base of the pull request needs history.
           fetch-depth: 0
           persist-credentials: false
 
-      # The job's xtask commands (`package affected`, `package baseline`) run
-      # the prebuilt binary and start neither cargo nor rustc, so the job needs
-      # no toolchain and compiles nothing.
+      # The job's xtask commands (`package affected`, `package baseline`) run the
+      # prebuilt binary and start neither cargo nor rustc, so it needs no toolchain.
       - name: Download the prebuilt xtask
         id: infra-1
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -3489,8 +3027,8 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
           echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
-      # The base commit comes through the environment, never interpolated into
-      # the script. Any failure fails the job, which runs every package job.
+      # The base commit comes through the environment, never interpolated into the
+      # script; any failure fails the job, which runs every package job.
       - name: Classify the changed files
         shell: bash
         env:
@@ -3499,9 +3037,9 @@ jobs:
           set -euo pipefail
           "$XTASK" package affected --base "$BASE_SHA" --json > "$RUNNER_TEMP/package-affected.json"
 
-      # The workspace version names the baseline release. Read here, without
-      # the token: the version script is checkout code. A workspace version
-      # that is not X.Y.Z fails the job, which runs every package job.
+      # The workspace version names the baseline release, read here without the token
+      # because the version script is checkout code; a version that is not X.Y.Z fails
+      # the job, which runs every package job.
       - name: Read the workspace version
         id: version
         shell: bash
@@ -3509,14 +3047,12 @@ jobs:
           set -euo pipefail
           echo "version=$(scripts/release-workflow/version rehearsal "")" >> "$GITHUB_OUTPUT"
 
-      # The baseline is the GitHub Release `v<workspace version>` of this
-      # repository, never "latest", read with the run's read-only token. This
-      # step runs only `gh` and system tools, never checkout code. The assets
-      # land outside the checkout: an untracked file in the work tree would
-      # count as a change. A download that fails or exceeds
-      # PACKAGE_BASELINE_FETCH_TIMEOUT leaves the directory empty, so the
-      # verifier reports every package missing and every package job runs; the
-      # download never fails the job.
+      # The baseline is the GitHub Release `v<workspace version>` of this repository,
+      # never "latest", read with the run's read-only token by `gh` and system tools,
+      # never checkout code. The assets land outside the checkout, where an untracked
+      # file would count as a change. A download that fails or exceeds
+      # PACKAGE_BASELINE_FETCH_TIMEOUT leaves the directory empty, so the verifier
+      # reports every package missing and every package job runs.
       - name: Fetch the release baseline
         id: release
         shell: bash
@@ -3535,9 +3071,9 @@ jobs:
           fi
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
-      # Anything read from the release only ever makes a package missing. The
-      # verifier exits non-zero only when the checkout itself is unreadable;
-      # that fails the job, which runs every package job.
+      # Anything read from the release only ever makes a package missing; the verifier
+      # exits non-zero only for an unreadable checkout, which fails the job and runs
+      # every package job.
       - name: Verify the release baseline
         shell: bash
         env:
@@ -3549,11 +3085,11 @@ jobs:
             --anchor packaging/runtime-catalog-anchor.json --release-dir "$RELEASE_DIR" \
             --version "$VERSION" --json > "$RUNNER_TEMP/package-baseline.json"
 
-      # A package runs when the core changed, the package changed, or its
-      # baseline is not verified; a package absent from the verdicts is not
-      # verified. `<p>_baseline_digest` carries a verified baseline digest for
-      # the package job to compare its rebuilt archive with, empty otherwise.
-      # Verdicts of another release or of an unknown shape fail the job.
+      # A package runs when the core or the package changed or its baseline is not
+      # verified (a package absent from the verdicts is not verified).
+      # `<p>_baseline_digest` carries the verified digest the package job compares its
+      # rebuilt archive with, empty otherwise; another release or an unknown shape
+      # fails the job.
       - name: Select the runtime packages
         id: select
         shell: bash
@@ -3581,21 +3117,18 @@ jobs:
             done
           } >> "$GITHUB_OUTPUT"
 
-  # Version gate of the official packages (issue #894). `cargo xtask package
-  # bump` fails a pull request that changes a package's archive without a
-  # version above the released versions of that runtime. It compares against
-  # the last published release at or below the workspace version, not the
-  # workspace version itself, so the gate keeps working while a release is
-  # being prepared. A violation or an unverifiable catalog fails the job. A
-  # release that cannot be listed or downloaded only leaves the gate undecided,
-  # with a warning: an outage must not block every pull request, and a catalog
-  # that is present is never accepted without its verification. No package job
-  # needs this job.
+  # Version gate of the official packages (#894): `cargo xtask package bump` fails
+  # a pull request that changes a package's archive without a version above that
+  # runtime's released versions. It compares against the last published release at
+  # or below the workspace version, so the gate keeps working while a release is
+  # prepared. A violation or an unverifiable catalog fails the job; a release that
+  # cannot be listed or downloaded only leaves the gate undecided with a warning,
+  # since an outage must not block every pull request. No package job needs it.
   package-version-bump:
     name: package version bump
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
-    # `!cancelled()`: a failed `build-xtask` fails the download below, so the
-    # gate fails instead of being skipped.
+    # `!cancelled()`: a failed `build-xtask` fails the download below, so the gate
+    # fails instead of being skipped.
     needs: build-xtask
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
@@ -3609,8 +3142,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # `package bump` runs the prebuilt binary and starts neither cargo nor
-      # rustc, so the job needs no toolchain and compiles nothing.
+      # `package bump` runs the prebuilt binary, so the job needs no toolchain.
       - name: Download the prebuilt xtask
         id: infra-2
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -3625,9 +3157,9 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
           echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
 
-      # The version script is checkout code, so this step runs without the token.
-      # A standalone assignment fails the step when the script fails; inside
-      # `echo` the failure would leave an empty version and skip the gate.
+      # The version script is checkout code, so this step runs without the token. A
+      # standalone assignment fails the step; inside `echo` the failure would leave an
+      # empty version and skip the gate.
       - name: Read the workspace version
         id: version
         shell: bash
@@ -3636,10 +3168,9 @@ jobs:
           version="$(scripts/release-workflow/version rehearsal "")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The last published release at or below the workspace version: the
-      # highest `vX.Y.Z` tag among the listed non-draft, non-pre-release
-      # releases whose version does not exceed the workspace version. Empty
-      # when there is none or the listing fails. This step runs only `gh` and
+      # The last published release at or below the workspace version: the highest
+      # `vX.Y.Z` tag among the listed non-draft, non-pre-release releases whose version
+      # does not exceed it; empty when there is none or the listing fails. Only `gh` and
       # system tools, never checkout code, with the run's read-only token.
       - name: Select the last released version
         id: release
@@ -3658,8 +3189,8 @@ jobs:
           while IFS= read -r tag; do
             [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || continue
             candidate="${BASH_REMATCH[1]}"
-            # `sort -V` keeps the candidate at or below the workspace version
-            # only when it sorts last of the two (equal versions included).
+            # `sort -V` keeps the candidate at or below the workspace version only when it
+            # sorts last of the two, equal versions included.
             [ "$(printf '%s\n%s\n' "$candidate" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ] || continue
             if [ -z "$released" ] || [ "$(printf '%s\n%s\n' "$released" "$candidate" | sort -V | tail -n 1)" = "$candidate" ]; then
               released="$candidate"
@@ -3667,11 +3198,10 @@ jobs:
           done <<< "$tags"
           echo "version=$released" >> "$GITHUB_OUTPUT"
 
-      # The catalog of the released version, the only release file the gate
-      # reads: a changed package is judged by the catalog's entries, and an
-      # unchanged one passes whatever its archive says. A download that fails
-      # or exceeds PACKAGE_BASELINE_FETCH_TIMEOUT leaves the directory empty,
-      # which the gate reports as undecided; the download never fails the job.
+      # The catalog of the released version, the only release file the gate reads: a
+      # changed package is judged by its entries and an unchanged one passes whatever
+      # its archive says. A download that fails or exceeds PACKAGE_BASELINE_FETCH_TIMEOUT
+      # leaves the directory empty, which the gate reports as undecided.
       - name: Fetch the released baseline
         id: fetch
         if: ${{ steps.release.outputs.version != '' }}
@@ -3691,10 +3221,9 @@ jobs:
           fi
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
-      # Checkout code runs here, without the token. The command exits non-zero
-      # for a failing package, for a catalog that does not verify and for an
-      # unreadable checkout; an absent catalog exits 0 with the `undecided`
-      # verdict, which is reported as a warning.
+      # Checkout code runs here, without the token. The command exits non-zero for a
+      # failing package, for a catalog that does not verify and for an unreadable
+      # checkout; an absent catalog exits 0 with the `undecided` warning.
       - name: Check the version bump
         shell: bash
         env:
@@ -3722,13 +3251,12 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Official Pi runtime package against the real, locked Pi release. The job
-  # installs the npm tree pinned by `compat/pi/npm/package-lock.json`,
-  # builds the package with `cargo xtask package build`, installs it into a real
-  # daemon through a signed runtime catalog and drives a real `pi` through launch,
-  # detection and resume. The model is a loopback stub: no provider, no
-  # credential and no model call. The always-running unit tests in the same
-  # test binary keep the descriptor, the supported range and the lock in sync;
+  # Official Pi runtime package against the real, locked Pi release: the job
+  # installs the npm tree pinned by `compat/pi/npm/package-lock.json`, builds the
+  # package with `cargo xtask package build`, installs it into a real daemon through
+  # a signed runtime catalog and drives a real `pi` through launch, detection and
+  # resume. The model is a loopback stub: no provider, credential or model call. The
+  # always-running unit tests keep the descriptor, supported range and lock in sync;
   # this job proves the locked release still behaves as they say.
   pi-package:
     name: Pi runtime package (locked release, model-free)
@@ -3746,8 +3274,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -3827,8 +3354,7 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/package-evidence-pi"
           echo "POHUNEK_PI_PACKAGE_ARCHIVE=$RUNNER_TEMP/pi.tar.zst" >> "$GITHUB_ENV"
 
-      # Uploaded right after the build, so the evidence of the archive under
-      # test survives a failing test run.
+      # Uploaded right after the build, so the archive's evidence survives a failing run.
       - name: Upload the package evidence
         uses: actions/upload-artifact@v4
         with:
@@ -3836,12 +3362,6 @@ jobs:
           path: ${{ runner.temp }}/package-evidence-pi
           if-no-files-found: error
 
-      # A verified baseline means the selector rebuilt this package from this
-      # commit and got the digest of the released archive, so the archive
-      # under test must be the released one. A different digest means two
-      # builds of identical inputs disagree: the package build is not
-      # reproducible, and the job fails. The digest is read only from a
-      # successful selection.
       - name: Match the release baseline
         shell: bash
         env:
@@ -3862,10 +3382,8 @@ jobs:
       - name: Build the session worker
         run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
 
-      # The `package` nextest profile runs the binary serially with a per-test
-      # timeout and writes a JUnit report. nextest writes it only when the run
-      # ends, so a report the build cache restored under target/ is removed
-      # first and never stands in for this run.
+      # The `package` profile runs the binary serially with a per-test timeout and
+      # writes JUnit only at the end; a restored report is removed first.
       - name: Drive the real Pi through the installed package
         run: |
           rm -f target/nextest/package/junit.xml
@@ -3910,8 +3428,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -3983,8 +3500,7 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/package-evidence-codex"
           echo "POHUNEK_CODEX_PACKAGE_ARCHIVE=$RUNNER_TEMP/codex.tar.zst" >> "$GITHUB_ENV"
 
-      # Uploaded right after the build, so the evidence of the archive under
-      # test survives a failing test run.
+      # Uploaded right after the build, so the archive's evidence survives a failing run.
       - name: Upload the package evidence
         uses: actions/upload-artifact@v4
         with:
@@ -3992,12 +3508,6 @@ jobs:
           path: ${{ runner.temp }}/package-evidence-codex
           if-no-files-found: error
 
-      # A verified baseline means the selector rebuilt this package from this
-      # commit and got the digest of the released archive, so the archive
-      # under test must be the released one. A different digest means two
-      # builds of identical inputs disagree: the package build is not
-      # reproducible, and the job fails. The digest is read only from a
-      # successful selection.
       - name: Match the release baseline
         shell: bash
         env:
@@ -4018,10 +3528,8 @@ jobs:
       - name: Build the session worker
         run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
 
-      # The `package` nextest profile runs the binary serially with a per-test
-      # timeout and writes a JUnit report. nextest writes it only when the run
-      # ends, so a report the build cache restored under target/ is removed
-      # first and never stands in for this run.
+      # The `package` profile runs the binary serially with a per-test timeout and
+      # writes JUnit only at the end; a restored report is removed first.
       - name: Drive the real Codex
         run: |
           rm -f target/nextest/package/junit.xml
@@ -4072,8 +3580,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -4153,8 +3660,7 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/package-evidence-claude"
           echo "POHUNEK_CLAUDE_PACKAGE_ARCHIVE=$RUNNER_TEMP/claude.tar.zst" >> "$GITHUB_ENV"
 
-      # Uploaded right after the build, so the evidence of the archive under
-      # test survives a failing test run.
+      # Uploaded right after the build, so the archive's evidence survives a failing run.
       - name: Upload the package evidence
         uses: actions/upload-artifact@v4
         with:
@@ -4162,12 +3668,6 @@ jobs:
           path: ${{ runner.temp }}/package-evidence-claude
           if-no-files-found: error
 
-      # A verified baseline means the selector rebuilt this package from this
-      # commit and got the digest of the released archive, so the archive
-      # under test must be the released one. A different digest means two
-      # builds of identical inputs disagree: the package build is not
-      # reproducible, and the job fails. The digest is read only from a
-      # successful selection.
       - name: Match the release baseline
         shell: bash
         env:
@@ -4188,10 +3688,8 @@ jobs:
       - name: Build the session worker
         run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
 
-      # The `package` nextest profile runs the binary serially with a per-test
-      # timeout and writes a JUnit report. nextest writes it only when the run
-      # ends, so a report the build cache restored under target/ is removed
-      # first and never stands in for this run.
+      # The `package` profile runs the binary serially with a per-test timeout and
+      # writes JUnit only at the end; a restored report is removed first.
       - name: Drive the real Claude Code
         run: |
           rm -f target/nextest/package/junit.xml
@@ -4216,9 +3714,8 @@ jobs:
   # is skipped.
   hermes-compatibility-macos:
     name: pinned Hermes compatibility (macOS arm64, model-free)
-    # A pull request runs it only for its narrow input filter (issue #1050);
-    # core inputs are covered by the main and nightly tiers. The Linux
-    # `hermes-package` job follows the runtime package selection instead.
+    # A pull request runs it only for its narrow input filter (#1050); core inputs
+    # belong to main and nightly, and `hermes-package` follows the package selection.
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.macos-release-build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-gate') && needs.changes.outputs.hermes_macos == 'true')) && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'hermes-compatibility-macos') }}
     needs: [changes, macos-release-build, libghostty-darwin, reuse]
     runs-on: macos-15
@@ -4229,9 +3726,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       # mold is Linux-only: keep the default linker on macOS runners.
       RUSTFLAGS: -D warnings
-    # The debug build of the CLI integration tests for the real Hermes session
-    # takes a large share of a cold run; the release daemon comes from
-    # `macos-release-build`.
+    # The debug build of the real-Hermes CLI integration tests is a large share of a
+    # cold run; the release daemon comes from `macos-release-build`.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -4239,9 +3735,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cross-built library for aarch64-apple-darwin, uploaded by the
-      # `libghostty-darwin` producer job (cached on a hit; issue #2538).
-      # Exports LIBGHOSTTY_VT_DIR.
+      # The cross-built aarch64-apple-darwin libghostty from `libghostty-darwin`; exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt-macos
         with:
@@ -4250,10 +3744,9 @@ jobs:
         shell: bash
         run: test "$(uname -m)" = "arm64"
 
-      # Bootstrap python3 for the provisioner's helper programs and the shell
-      # tests. setup-python installs the python.org framework build here, whose
-      # bin/python3.x re-executes Python.app; the Hermes venv therefore runs
-      # the provisioner's pinned non-framework standalone CPython instead.
+      # Bootstrap python3 for the provisioner's helpers and the shell tests: setup-python
+      # installs the python.org framework build, whose bin/python3.x re-executes
+      # Python.app, so the venv runs the pinned standalone CPython instead.
       - name: Install Python
         uses: actions/setup-python@v5
         with:
@@ -4264,9 +3757,8 @@ jobs:
         with:
           enable-cache: true
 
-      # The runtime is provisioned by scripts/provision-hermes-compat, which
-      # needs curl, git, pkill, python3, tar, uv, and one SHA-256 tool (macOS
-      # ships shasum).
+      # scripts/provision-hermes-compat needs curl, git, pkill, python3, tar, uv and a
+      # SHA-256 tool (macOS ships shasum).
       - name: Require provisioning prerequisites
         shell: /bin/bash {0}
         run: |
@@ -4277,8 +3769,8 @@ jobs:
           done
           /bin/bash --version | head -n 1
 
-      # Same inputs as the Linux runtime cache plus the CPU architecture; a
-      # runtime provisioned on Linux is never restored here.
+      # Same inputs as the Linux runtime cache plus the CPU architecture, so a runtime
+      # provisioned on Linux is never restored here.
       - name: Cache Hermes runtime
         id: infra-2
         uses: actions/cache/restore@v4
@@ -4307,8 +3799,8 @@ jobs:
           item: nextest
           version: ${{ env.NEXTEST_VERSION }}
 
-      # Runs the shell tests with /bin/bash (3.2) first on PATH, so the
-      # provisioner and the smoke run under the stock macOS shell.
+      # /bin/bash (3.2) comes first on PATH, so the provisioner and the smoke run under
+      # the stock macOS shell.
       - name: Check fail-closed Hermes provisioning and smoke scripts
         shell: /bin/bash {0}
         run: |
@@ -4316,12 +3808,9 @@ jobs:
           PATH="/bin:$PATH" /bin/bash scripts/tests/provision-hermes-compat.sh
           PATH="/bin:$PATH" /bin/bash scripts/tests/smoke-hermes-plugin-release.sh
 
-      # Staged and verified as in the Linux job. /bin (bash 3.2) comes first
-      # on the PATH the provisioner inherits through `compat stage-upstream`.
-      # A cache hit takes about 1.5 minutes (copy, cargo index update, xtask
-      # build, verification) and a miss adds the provisioner's bounded
-      # downloads; the step timeout turns a hang in either path into a failure
-      # within minutes instead of the job timeout.
+      # Staged and verified as in the Linux job, with /bin (bash 3.2) first on the PATH
+      # the provisioner inherits. A hit takes about 1.5 minutes, a miss adds the bounded
+      # downloads, and the step timeout bounds a hang in either path.
       - name: Provision locked Hermes runtime
         id: hermes
         shell: /bin/bash {0}
@@ -4338,9 +3827,8 @@ jobs:
             cargo xtask compat verify-stage --runtime hermes --dir "$stage_root"
           else
             PATH="/bin:$PATH" cargo xtask compat stage-upstream --runtime hermes --out "$stage_root"
-            # A partial cache_dir under an immutable key would poison later
-            # runs, so a copy error fails the step; the restored copy is
-            # verified on the next hit.
+            # A partial cache_dir under an immutable key would poison later runs, so a copy
+            # error fails the step; the restored copy is verified on the next hit.
             rm -rf "$cache_dir"
             cp -a "$stage" "$cache_dir"
           fi
@@ -4349,21 +3837,17 @@ jobs:
           [[ -f "$hermes_bin" && -x "$hermes_bin" ]] \
             || { echo "provisioned Hermes executable missing at $hermes_bin" >&2; exit 1; }
           printf 'bin=%s\n' "$hermes_bin" >> "$GITHUB_OUTPUT"
-          # The pinned venv interpreter carries PyYAML; the package tests'
-          # plugin harness needs it, and runner Pythons lack it or are
-          # group-writable framework builds the harness refuses.
+          # The pinned venv interpreter carries PyYAML for the package tests' plugin harness.
           printf 'python=%s\n' "${hermes_bin%/*}/python" >> "$GITHUB_OUTPUT"
 
-      # The hermes harness tests construct a `TestEnv`, which arms the
-      # test-owner reaper; a native nextest run builds no binaries, so build
-      # the reaper before the first test step.
+      # The hermes harness tests construct a `TestEnv`, which arms the test-owner reaper,
+      # so build the binaries first; a native nextest run builds none.
       - name: Build the test-owner reaper
         run: cargo build --locked -p pohunek-test-support --bin pohunek-test-reaper
 
-      # Every xtask lib test whose name contains `hermes`, one process each.
-      # Each run keeps its JUnit report under its own name, because both runs
-      # of this job write the macos profile's single report path; that path is
-      # cleared first, so a run that writes no report copies none.
+      # Every xtask lib test whose name contains `hermes`, one process each; each run
+      # keeps its JUnit report under its own name because both share one report path,
+      # which is cleared first.
       - name: Test Hermes harness natively
         shell: /bin/bash {0}
         run: |
@@ -4378,8 +3862,7 @@ jobs:
       - name: Build offline documentation
         run: cargo xtask docs site
 
-      # The version-A binaries come from `macos-release-build`; this job does
-      # not compile them.
+      # The version-A binaries come from `macos-release-build`.
       - name: Download the daemon binaries
         id: infra-4
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -4401,10 +3884,9 @@ jobs:
           done
           echo "bindir=$bindir" >> "$GITHUB_OUTPUT"
 
-      # The archive is packaged with the release scripts and extracted outside
-      # the checkout, so the gate and the smoke can only use what the published
-      # macOS daemon archive contains: the binaries and the packaged smoke
-      # script.
+      # The archive is packaged with the release scripts and extracted outside the
+      # checkout, so the gate and the smoke only use what the published macOS daemon
+      # archive holds.
       - name: Package and extract the daemon archive outside the source tree
         id: packaged
         shell: /bin/bash {0}
@@ -4431,9 +3913,9 @@ jobs:
           test -x "$packaged_dir/packaging/smoke-hermes-plugin-release"
           printf 'dir=%s\n' "$packaged_dir" >> "$GITHUB_OUTPUT"
 
-      # The gate and the smoke install the operator plugin from the Hermes
-      # runtime package, built here from runtime-packages/hermes. The smoke's
-      # catalog is signed with a throwaway key that only its anchor trusts.
+      # The gate and the smoke install the runtime package built here from
+      # runtime-packages/hermes; the smoke's catalog is signed with a throwaway key that
+      # only its anchor trusts.
       - name: Build the Hermes runtime package and its throwaway catalog
         id: package
         shell: /bin/bash {0}
@@ -4457,8 +3939,7 @@ jobs:
             --bin-dir "${{ steps.packaged.outputs.dir }}" \
             --package "${{ steps.package.outputs.dir }}/hermes.tar.zst"
 
-      # The previous step wrote into the stage it used; the next one runs on
-      # a fresh restore of the untouched copy at the same absolute path.
+      # The previous step wrote into the stage it used; the next runs on a fresh restore.
       - name: Restore the pristine Hermes stage
         shell: /bin/bash {0}
         env:
@@ -4481,9 +3962,8 @@ jobs:
             "${{ steps.package.outputs.dir }}/trust/runtime-catalog-anchor.json" \
             "${{ steps.hermes.outputs.bin }}"
 
-      # The CLI-only host route: a sealed copy of the archive that carries the
-      # package, its throwaway catalog and the anchor that trusts it, installed
-      # with no daemon running.
+      # The CLI-only host route: a sealed copy of the archive carrying the package, its
+      # throwaway catalog and the trusting anchor, installed with no daemon running.
       - name: Smoke packaged plugin installation without a daemon
         shell: /bin/bash {0}
         run: |
@@ -4507,14 +3987,11 @@ jobs:
           "$sealed/packaging/smoke-hermes-plugin-release" --no-daemon "$sealed" \
             "${{ steps.hermes.outputs.bin }}"
 
-      # The test daemon spawns the session worker found beside the test
-      # profile, and the release-install scenarios stage the daemon and the
-      # worker as a sealed archive, so both are built from this checkout.
+      # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
       - name: Build the session worker and the daemon
         run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper
 
-      # The previous step wrote into the stage it used; the next one runs on
-      # a fresh restore of the untouched copy at the same absolute path.
+      # The previous step wrote into the stage it used; the next runs on a fresh restore.
       - name: Restore the pristine Hermes stage
         shell: /bin/bash {0}
         env:
@@ -4526,9 +4003,9 @@ jobs:
           cp -a "$CACHE_DIR" "$STAGE_ROOT/hermes"
           cargo xtask compat verify-stage --runtime hermes --dir "$STAGE_ROOT"
 
-      # One real pinned Hermes turn through the selected package and the public
-      # session commands against a loopback model, natively on arm64. Only the
-      # test receives the provisioned executable path; PATH stays the runner's.
+      # One real pinned Hermes turn through the selected package and the public session
+      # commands against a loopback model, natively on arm64; only the test receives the
+      # provisioned executable path, PATH stays the runner's.
       - name: Drive a real pinned Hermes session through the package
         env:
           POHUNEK_HERMES_E2E: "1"
@@ -4579,15 +4056,11 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Builds the head tree's `xtask` once per run and shares the binary as the
-  # `xtask-bin` artifact (issue #2756). `docs`, `package-selection`,
-  # `package-version-bump`, `ts-drift`, `hermes-package` and the nightly
-  # `test-selection-audit` run it from their own checkout: xtask finds the
-  # checkout from its working directory at run time, never from the path that
-  # compiled it. `test-selection` builds its own selector from the merge base,
-  # because a pull request never judges itself with its own selector, and
-  # `build-bins` keeps `cargo xtask` because it is the `linux-bins` saver whose
-  # tree this job restores. No `if`: `docs` runs on every event.
+  # Builds the head tree's `xtask` once per run and shares it as the `xtask-bin`
+  # artifact (#2756). The consumers run it from their own checkout, because xtask
+  # finds the checkout from its working directory at run time, never from the path
+  # that compiled it; `test-selection` builds its own selector from the merge base,
+  # and `build-bins` keeps `cargo xtask` as the `linux-bins` saver.
   build-xtask:
     name: build xtask
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
@@ -4680,8 +4153,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the default features link it now. Exports LIBGHOSTTY_VT_DIR.
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -4700,10 +4172,9 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Designated `linux-bins` saver; the upgrade workflow, the runtime
-          # packages, `build-xtask` and `ts-drift` restore it. This job and
-          # the upgrade job run on ubuntu-24.04, the glibc floor of the shipped
-          # binaries, and hash the same RUSTFLAGS (#2774).
+          # Designated `linux-bins` saver; the upgrade workflow, the runtime packages,
+          # `build-xtask` and `ts-drift` restore it. This job and the upgrade job run on
+          # ubuntu-24.04, the glibc floor of the shipped binaries (#2774).
           shared-key: linux-bins
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -4713,9 +4184,8 @@ jobs:
         run: cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli
 
       # `ts-drift` runs `cargo xtask ts check`, whose export step is `cargo test
-      # -p pohunek-protocol --features ts`: test-mode units with the `ts`
-      # feature. Building them here puts that member's units in the tree instead
-      # of leaving it cold on every run (#2774).
+      # -p pohunek-protocol --features ts`: building those units here fills that
+      # member's part of the tree instead of leaving it cold on every run (#2774).
       - name: Build the TypeScript binding export test
         run: cargo test --locked -p pohunek-protocol --features ts --no-run
 
@@ -4730,11 +4200,10 @@ jobs:
             target/debug/pohunek
           if-no-files-found: error
 
-      # The daemon serves `hermes` only from the official Hermes package, so the
-      # Hermes plugin e2e installs the archive built from runtime-packages/hermes
-      # through a throwaway signed catalog whose trust anchor it places beside
-      # its own copy of the daemon. The SDK job has no Rust toolchain, so both
-      # are built here.
+      # The daemon serves `hermes` only from the official Hermes package, so the Hermes
+      # plugin e2e installs the archive built from runtime-packages/hermes through a
+      # throwaway signed catalog whose trust anchor it places beside its own copy of the
+      # daemon. The SDK job has no Rust toolchain, so both are built here.
       - name: Build the Hermes package and its throwaway catalog
         run: |
           set -euo pipefail
@@ -4762,13 +4231,12 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  # Skipped on the docs-only path of a pull request (#1218): a narrowed
-  # selection whose every changed file has no Rust tests and no gate but
-  # `docs check`. Any other outcome of the selection runs it.
-  # The Rust-independent SDK checks (#2756): typecheck, lint, unit tests and
-  # the Node pack contracts read only the TypeScript workspace, so they start
-  # beside `build bins` instead of after it. `SDK workspace` runs the e2e
-  # suites that need the built binaries.
+  # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
+  # whose every changed file has no Rust tests and no gate but `docs check`.
+  # The Rust-independent SDK checks (#2756): typecheck, lint, unit tests and the
+  # Node pack contracts read only the TypeScript workspace, so they start beside
+  # `build bins` instead of after it; `SDK workspace` runs the e2e suites that need
+  # the built binaries.
   sdk-fast:
     name: SDK workspace checks (typecheck, lint, unit tests, pack contract)
     runs-on: ubuntu-24.04 # same image as the e2e half, the glibc floor (#1731)
@@ -4789,10 +4257,8 @@ jobs:
         with:
           bun-version: 1.3.11
 
-      # `bun install` re-downloads every registry tarball without a cache.
-      # Reuse Bun's global package cache, keyed by bun.lock and the
-      # setup-bun bun-version pin above, so repeat runs install from disk
-      # instead of the network.
+      # `bun install` re-downloads every tarball without a cache: reuse Bun's global
+      # package cache, keyed by bun.lock and the setup-bun pin above.
       - name: Cache Bun packages
         id: infra-3
         uses: actions/cache@v4
@@ -4804,10 +4270,8 @@ jobs:
 
       - name: Install workspace dependencies
         run: |
-          # Bun retries a failed request (tool default
-          # BUN_CONFIG_HTTP_RETRY_COUNT=5, https://bun.sh/docs/installation#configuring-bun;
-          # bun has no timeout knob) but gives up after one timeout: the
-          # helper retries the whole install instead.
+          # Bun retries a failed request (BUN_CONFIG_HTTP_RETRY_COUNT=5) but gives up
+          # after one timeout: the helper retries the whole install instead.
           "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label bun-install-sdk \
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_BUN_SECONDS" \
@@ -4878,10 +4342,8 @@ jobs:
         with:
           bun-version: 1.3.11
 
-      # `bun install` re-downloads every registry tarball without a cache.
-      # Reuse Bun's global package cache, keyed by bun.lock and the
-      # setup-bun bun-version pin above, so repeat runs install from disk
-      # instead of the network.
+      # `bun install` re-downloads every tarball without a cache: reuse Bun's global
+      # package cache, keyed by bun.lock and the setup-bun pin above.
       - name: Cache Bun packages
         id: infra-3
         uses: actions/cache@v4
@@ -4893,10 +4355,8 @@ jobs:
 
       - name: Install workspace dependencies
         run: |
-          # Bun retries a failed request (tool default
-          # BUN_CONFIG_HTTP_RETRY_COUNT=5, https://bun.sh/docs/installation#configuring-bun;
-          # bun has no timeout knob) but gives up after one timeout: the
-          # helper retries the whole install instead.
+          # Bun retries a failed request (BUN_CONFIG_HTTP_RETRY_COUNT=5) but gives up
+          # after one timeout: the helper retries the whole install instead.
           "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label bun-install-sdk \
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_BUN_SECONDS" \
@@ -4969,9 +4429,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cross-built library for aarch64-apple-darwin, uploaded by the
-      # `libghostty-darwin` producer job (cached on a hit; issue #2538).
-      # Exports LIBGHOSTTY_VT_DIR.
+      # The cross-built aarch64-apple-darwin libghostty from `libghostty-darwin`; exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt-macos
         with:
@@ -5009,10 +4467,8 @@ jobs:
 
       - name: Install workspace dependencies
         run: |
-          # Bun retries a failed request (tool default
-          # BUN_CONFIG_HTTP_RETRY_COUNT=5, https://bun.sh/docs/installation#configuring-bun;
-          # bun has no timeout knob) but gives up after one timeout: the
-          # helper retries the whole install instead.
+          # Bun retries a failed request (BUN_CONFIG_HTTP_RETRY_COUNT=5) but gives up
+          # after one timeout: the helper retries the whole install instead.
           "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label bun-install-sdk-macos \
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_BUN_SECONDS" \
@@ -5038,9 +4494,8 @@ jobs:
   # feature matrix, and unused dependencies. Kept off the critical `test` job so
   # an advisory in a transitive crate stays visible without masking a real
   # failure.
-  # Skipped on the docs-only path of a pull request (#1218): a narrowed
-  # selection whose every changed file has no Rust tests and no gate but
-  # `docs check`. Any other outcome of the selection runs it.
+  # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
+  # whose every changed file has no Rust tests and no gate but `docs check`.
   audit:
     name: cargo-audit (RustSec advisories)
     needs: test-selection
@@ -5097,9 +4552,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Every xtask command of this job runs the prebuilt binary and none of
-      # them starts cargo or rustc, so the job compiles nothing. A failed
-      # `build-xtask` fails this download instead of skipping the job.
+      # Every xtask command of this job runs the prebuilt binary and none starts cargo
+      # or rustc, so the job compiles nothing; a failed `build-xtask` fails this download
+      # instead of skipping the job.
       - name: Download the prebuilt xtask
         id: infra-2
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -5119,12 +4574,11 @@ jobs:
         uses: ./.github/actions/setup-rust
 
       # The spike is a standalone workspace outside the root one, so a version or
-      # dependency bump of the root never reaches its lock: that lock pins the
-      # path crates by version, and `--locked` then refuses every spike command
-      # before compiling. The spike lane only starts on pull requests that touch
-      # those paths, so a stale lock would stay invisible on main without this
-      # check (issue #2764). `cargo metadata` downloads the crates whose
-      # manifests it reads, so it runs through the network retry helper.
+      # dependency bump of the root never reaches its lock: that lock pins the path
+      # crates by version, and `--locked` then refuses every spike command. Its workflow
+      # runs on manual dispatch only, so a stale lock would stay invisible without this
+      # check (issue #2764); `cargo metadata` downloads manifests, so it runs through the
+      # network retry helper.
       - name: The spike workspace's lock is current
         timeout-minutes: 10
         run: |
@@ -5139,9 +4593,9 @@ jobs:
       - name: docs check
         run: '"$XTASK" docs check'
 
-      # A pull request compares with its base commit, a push with the commit
-      # it was pushed from, and every other event with the default base (the
-      # branch it forked from). A new ref reports the null id.
+      # A pull request compares with its base commit, a push with the commit it was
+      # pushed from, and every other event with the default base; a new ref reports the
+      # null id.
       - name: Check the ratchet against the merge base
         shell: bash
         env:
@@ -5166,19 +4620,18 @@ jobs:
         timeout-minutes: 10
         run: '"$XTASK" plugin features-check'
 
-      # The official plugin snapshot of #1618. On the nightly tier only: the
-      # check warns when the published index admits a newer plugin than
-      # packaging/official-plugins.lock.json lists, and fails when the index no
-      # longer authorizes a locked archive. A nightly report keeps the drift
-      # visible without turning every pull request red for an index change; a
-      # release refuses a revoked lock through the same command.
+      # The official plugin snapshot of #1618, on the nightly tier only: it warns when
+      # the published index admits a newer plugin than packaging/official-plugins.lock.json
+      # lists and fails when the index no longer authorizes a locked archive, so drift
+      # stays visible without reddening every pull request; a release refuses a revoked
+      # lock through the same command.
       - name: plugin lock-check (nightly)
         if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'nightly') }}
         timeout-minutes: 10
         run: |
-          # A lost transfer is retried like every other network step of this
-          # workflow; exhausted retries mark the job as an infrastructure
-          # failure. A revoked lock is content, not transport: it fails here.
+          # A lost transfer is retried like every other network step of this workflow and
+          # exhausted retries mark the job as an infrastructure failure; a revoked lock is
+          # content, not transport, and fails here.
           "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label plugin-lock \
             --attempts "$CI_RETRY_ATTEMPTS" \
             --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS" \
@@ -5200,18 +4653,16 @@ jobs:
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     permissions:
       contents: read
-    # Expensive (issue #125): run only on schedule, manual dispatch (always a
-    # full run), or when the dependency graph / feature set / CI workflow
-    # changes (#2755). A push to main is one of the events the filter decides,
-    # and the `changes` job bases that decision on the head of the last
-    # completed main push run, so a merge whose own run was replaced (#1209)
-    # still selects the powerset. A merge that touches no listed path skips it
-    # and waits for the nightly run, which still runs it unconditionally.
+    # Expensive (#125): run only on schedule, manual dispatch (always a full run) or
+    # when the dependency graph, feature set or CI workflow changes (#2755). `changes`
+    # bases the push decision on the head of the last completed main push run, so a
+    # merge whose own run was replaced (#1209) still selects the powerset; a merge
+    # touching no listed path skips it until the nightly run, which always runs it.
     needs: [changes, reuse]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.feature_matrix == 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'feature-matrix') }}
     env:
-      # Check mode only: no mold link argument, which `linux-clippy` hashes into
-      # the key (#2774).
+      # Check mode only: no mold link argument, which `linux-clippy` hashes into the key
+      # (#2774).
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
@@ -5223,10 +4674,9 @@ jobs:
         with:
           components: clippy
 
-      # The pinned static library of the host target (cached on a hit; issue
-      # #2538): the powerset below compiles every feature combination, among
-      # them `libghostty`, whose build script links the library. Exports
-      # LIBGHOSTTY_VT_DIR.
+      # The pinned static library of the host target (cached on a hit; #2538): the
+      # powerset compiles every feature combination, among them `libghostty`, whose
+      # build script links it. Exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt
         timeout-minutes: 30
@@ -5236,10 +4686,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Designated `linux-clippy` saver: the powerset and the
-          # `--all-features` lint below cover the `--all-features --all-targets`
-          # lint of `fmt + clippy`, and this is the oldest image of the bucket,
-          # so the ubuntu-26.04 member may restore it (#2774).
+          # Designated `linux-clippy` saver: the powerset and the `--all-features` lint
+          # below cover the `--all-features --all-targets` lint of `fmt + clippy`, and this
+          # is the oldest image of the bucket, so the ubuntu-26.04 member may restore it
+          # (#2774).
           shared-key: linux-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -5248,25 +4698,23 @@ jobs:
         with:
           tool: cargo-hack@${{ env.HACK_VERSION }}
 
-      # Validates every feature combination compiles. knowledge gates its
-      # protocol bridge behind the `protocol` feature; --all-features only
-      # exercises the everything-on case.
+      # Validates that every feature combination compiles: knowledge gates its protocol
+      # bridge behind `protocol`, which --all-features alone never isolates.
       - name: Check feature powerset
         run: cargo hack --feature-powerset --workspace clippy --all-targets
 
-      # The other member of the bucket lints every crate at once with every
-      # feature enabled, and cargo unifies dependency features differently than
-      # the per-package powerset runs above (serde with `alloc` and `rc`, nix,
-      # num-traits, either), so the powerset alone leaves units of that command
-      # out of the tree (#2774).
+      # The other member of the bucket lints every crate at once with every feature
+      # enabled, and cargo unifies dependency features differently than the per-package
+      # powerset (serde with `alloc` and `rc`, nix, num-traits, either), so the powerset
+      # alone leaves units of that command out of the tree (#2774).
       - name: Lint the workspace with every feature
         run: cargo clippy --workspace --all-targets --all-features
 
-  # Pull requests get the stable source-level `shear` job below. cargo-udeps
-  # needs the nightly toolchain and a full workspace build, so it runs only on
-  # push to main, the nightly sweep, and manual dispatch. It is the backstop for
-  # what cargo-shear cannot see: a dependency whose only reference sits in code
-  # compiled out for the host (e.g. `#[cfg(target_os = "macos")]` on Linux).
+  # Pull requests get the source-level `shear` job below; cargo-udeps needs the
+  # nightly toolchain and a full workspace build, so it runs on push to main, the
+  # nightly sweep and manual dispatch. It is the backstop for what cargo-shear
+  # cannot see: a dependency referenced only in code compiled out for the host
+  # (e.g. `#[cfg(target_os = "macos")]` on Linux).
   udeps:
     name: cargo-udeps (unused dependencies)
     needs: reuse
@@ -5327,9 +4775,8 @@ jobs:
   # transitively anyway, both of which cargo-udeps misses (issue #173). A false
   # positive is suppressed per crate with
   # `[package.metadata.cargo-shear] ignored = ["<crate>"]` plus a reason comment.
-  # Skipped on the docs-only path of a pull request (#1218): a narrowed
-  # selection whose every changed file has no Rust tests and no gate but
-  # `docs check`. Any other outcome of the selection runs it.
+  # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
+  # whose every changed file has no Rust tests and no gate but `docs check`.
   shear:
     name: cargo-shear (unused dependencies)
     needs: [test-selection, reuse]

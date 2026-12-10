@@ -416,7 +416,7 @@ class WorkflowWiringTests(unittest.TestCase):
             harness.workflow_env(producer)["OFFLINE_HOSTS"], harness.workflow_env(proof)["OFFLINE_HOSTS"]
         )
 
-    def test_the_producer_and_the_spike_gate_watch_every_build_input(self):
+    def test_the_producer_watches_every_build_input(self):
         producer = (WORKFLOWS / "libghostty-vt.yml").read_text()
         for path in (
             ".github/actions/libghostty-vt-macos/**",
@@ -424,22 +424,14 @@ class WorkflowWiringTests(unittest.TestCase):
             "scripts/libghostty-vt.pin.toml",
         ):
             self.assertEqual(producer.count(f"      - {path}\n"), 2, path)
+
+    def test_the_spike_runs_on_demand_only(self):
+        # A pull request never starts the spike (issue #2815): its runs and the
+        # lock-refresh failures belong to #2765, which retires the workflow.
         spike = (WORKFLOWS / "libghostty-spike.yml").read_text()
-        # The macOS action is a build input of the macOS jobs: a pull request
-        # that touches only it must start the workflow (issue #2578). The
-        # gate regex above checks the job bodies; this checks the trigger.
-        paths = re.search(r"(?ms)^  pull_request:\n    paths:\n((?:      (?:- \S+|#).*\n)+)", spike)
-        self.assertIsNotNone(paths, spike)
-        self.assertIn("- .github/actions/libghostty-vt-macos/**\n", paths.group(1))
-        gate = re.search(r"grep -Eq '(.*)'; then", spike).group(1)
-        for path in (
-            "scripts/libghostty-vt.pin.toml",
-            "scripts/build-libghostty-vt",
-            "scripts/libghostty-vt-abi-probe.c",
-            ".github/actions/libghostty-vt/action.yml",
-            ".github/actions/libghostty-vt-macos/action.yml",
-        ):
-            self.assertRegex(path, gate)
+        triggers = spike.split("\npermissions:", 1)[0].split("\non:\n", 1)[1]
+        self.assertEqual(triggers.strip(), "workflow_dispatch:")
+        self.assertNotIn("pull_request", spike.split("\njobs:\n", 1)[0])
 
     def check_offline_job(self, text, job, populate=False):
         steps = harness.job_steps(text, job)
