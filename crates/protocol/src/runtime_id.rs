@@ -570,7 +570,7 @@ pub struct PackageIdentity {
 ///
 /// The variants never share fields: a built-in runtime has a descriptor
 /// digest and no package digest, a package runtime has a package digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "BindingProvenance.ts"))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -601,7 +601,7 @@ pub enum BindingProvenance {
 /// It snapshots which runtime was selected and where its definition came
 /// from, so a later registry change cannot silently re-point a recorded
 /// session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "LaunchBinding.ts"))]
 #[serde(deny_unknown_fields)]

@@ -13,8 +13,8 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use protocol::{
-    LossGroup, ProtocolError, RecoveryCandidate, RecoveryOutcome, RecoveryRelaunch, RuntimeState,
-    SessionId, SessionInfo, SessionLossGroupsParams, SessionLossGroupsResult,
+    LaunchBinding, LossGroup, ProtocolError, RecoveryCandidate, RecoveryOutcome, RecoveryRelaunch,
+    RuntimeState, SessionId, SessionInfo, SessionLossGroupsParams, SessionLossGroupsResult,
     MAX_LOSS_GROUP_SESSIONS,
 };
 use time::format_description::well_known::Rfc3339;
@@ -38,11 +38,12 @@ use crate::store::{NativeIdentityOrdering, SessionRecord};
 /// Cause key of a member whose loss carries no recorded cause at all.
 const UNKNOWN_LOSS_CAUSE: &str = "unknown";
 
-/// What decides a launch validation: the runtime, the program resolved and the
-/// environment the version probe runs in.
+/// What decides a launch validation: the runtime binding (identity and
+/// provenance, so two package versions of one runtime differ), the program
+/// resolved and the environment the version probe runs in.
 #[derive(PartialEq, Eq, Hash)]
 struct ProbeKey {
-    runtime_id: String,
+    binding: LaunchBinding,
     program: String,
     launch_path: Option<OsString>,
     owner_locations: OwnerLocations,
@@ -69,7 +70,7 @@ impl ProbeMemo {
         environment: &ProbeEnvironment,
     ) -> Result<Option<ValidatedLaunchProgram>, ProtocolError> {
         let key = ProbeKey {
-            runtime_id: definition.runtime_id().as_str().to_owned(),
+            binding: definition.binding().clone(),
             program: program.to_owned(),
             launch_path: environment.launch_path.clone(),
             owner_locations: environment.owner_locations.clone(),
@@ -515,5 +516,80 @@ fn candidate(
         native_session_path: session.native_session_path.clone(),
         native_last_activity_at: session.native_last_activity_at.clone(),
         relaunch,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use protocol::{PackageDigest, PackageId, PackageIdentity, PackageVersion, RuntimeId};
+
+    use super::*;
+    use crate::agent::host::{DefinitionOrigin, DefinitionParts, InputReadiness, LaunchProgram};
+    use crate::agent::InputRules;
+    use crate::detect::generic_shell_manifest;
+
+    const DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    /// A package runtime `acme` served by package version `version`.
+    fn definition_at(version: &str) -> RuntimeDefinition {
+        RuntimeDefinition::new(DefinitionParts {
+            runtime_id: RuntimeId::parse("acme").expect("valid runtime id"),
+            origin: DefinitionOrigin::Package {
+                package: PackageIdentity {
+                    id: PackageId::parse("acme.runtime").expect("valid package id"),
+                    version: PackageVersion::parse(version).expect("valid version"),
+                },
+                digest: PackageDigest::parse(DIGEST).expect("valid digest"),
+            },
+            display_name: "Acme".to_owned(),
+            program: LaunchProgram::Fixed("/bin/sh".to_owned()),
+            default_args: Vec::new(),
+            input_rules: InputRules::unrestricted(false, Duration::ZERO),
+            input_readiness: InputReadiness::BracketedPaste,
+            submit_delay_configurable: false,
+            manifest: Arc::new(generic_shell_manifest().clone()),
+            native: None,
+            prompt_arg: false,
+            version_probe_parser: None,
+            version_probe_policy: None,
+            integration: None,
+        })
+        .expect("valid package definition")
+    }
+
+    fn probe_environment() -> ProbeEnvironment {
+        let base = crate::runtime::environment::base_environment(
+            pohunek_worker_protocol::DEFAULT_ENVIRONMENT_ALLOWLIST,
+            &crate::runtime::environment::EnvironmentSource::Process,
+        )
+        .expect("the default allowlist builds");
+        ProbeEnvironment::for_launch(&base, &[], crate::agent::process_search_path().as_deref())
+    }
+
+    fn cached(probes: &ProbeMemo) -> usize {
+        probes
+            .entries
+            .lock()
+            .expect("the memo is not poisoned")
+            .len()
+    }
+
+    /// Members pinned to different package versions of one runtime never
+    /// share a cached verdict; members of one version do.
+    #[test]
+    fn package_versions_of_one_runtime_do_not_share_a_verdict() {
+        let probes = ProbeMemo::default();
+        let environment = probe_environment();
+        let older = definition_at("1.0.0");
+        let newer = definition_at("1.0.1");
+
+        let _ = probes.validate(&older, "/bin/sh", &environment);
+        let _ = probes.validate(&older, "/bin/sh", &environment);
+        assert_eq!(cached(&probes), 1, "one version shares its verdict");
+
+        let _ = probes.validate(&newer, "/bin/sh", &environment);
+        assert_eq!(cached(&probes), 2, "another version is validated itself");
     }
 }

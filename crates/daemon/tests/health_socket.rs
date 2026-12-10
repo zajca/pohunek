@@ -7180,8 +7180,13 @@ async fn host_zero_submit_delay_passes_wait_framing_for_opted_in_claude() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
     }
-    let (response, captured) =
-        waited_input_with_host_submit_delay(RuntimeRef::claude(), Duration::ZERO, None, true).await;
+    let (response, captured) = Box::pin(waited_input_with_host_submit_delay(
+        RuntimeRef::claude(),
+        Duration::ZERO,
+        None,
+        true,
+    ))
+    .await;
     let error = response
         .into_result()
         .expect_err("the fake agent leaves the activity wait incomplete");
@@ -7199,8 +7204,13 @@ async fn host_zero_submit_delay_does_not_override_non_opted_in_codex() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
     }
-    let (response, captured) =
-        waited_input_with_host_submit_delay(RuntimeRef::codex(), Duration::ZERO, None, true).await;
+    let (response, captured) = Box::pin(waited_input_with_host_submit_delay(
+        RuntimeRef::codex(),
+        Duration::ZERO,
+        None,
+        true,
+    ))
+    .await;
     let error = response
         .into_result()
         .expect_err("the fake agent leaves the activity wait incomplete");
@@ -7220,12 +7230,12 @@ async fn per_runtime_submit_delay_override_wins_over_host_zero() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
     }
-    let (response, captured) = waited_input_with_host_submit_delay(
+    let (response, captured) = Box::pin(waited_input_with_host_submit_delay(
         RuntimeRef::claude(),
         Duration::ZERO,
         Some(Duration::from_millis(40)),
         true,
-    )
+    ))
     .await;
     let error = response
         .into_result()
