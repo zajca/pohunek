@@ -98,11 +98,10 @@ uses it) and through libghostty-vt?
   the method, the results, the adoption criteria and the recommendation; the
   generated `report.json`, `measurements.json` and `sessiond.json` it cites are
   in `spikes/libghostty-vt/report/`.
-- **CI.** `.github/workflows/libghostty-spike.yml` runs on dispatch and on pull
-  requests that touch the spike or the library build. The measurements and the
-  macOS job run on dispatch, or on a pull request that touches a build or
-  measurement input. It builds the library through the shared action below and
-  is not part of `ci.yml`.
+- **CI.** `.github/workflows/libghostty-spike.yml` runs on manual dispatch only
+  (`gh workflow run libghostty-spike.yml`); a pull request never starts it. It
+  builds the library through the shared action below and is not part of
+  `ci.yml`.
 
 ### libghostty-vt library
 
@@ -299,8 +298,9 @@ that path too.
   duplicates paragraph in the verification guide, which is why the tier
   producers `macOS tier packages (arm64)` and the runtime package jobs are
   among its `needs`). Its `needs` are `required jobs (paths filter)`,
-  `test selection`, `test selection check`, `build tests (nextest archive)`,
-  the one fast job (`tests (fast)`, which runs every selected shard),
+  `test selection`, `build tests (nextest archive)`,
+  the one fast job (`tests (fast)`, which runs every selected shard and, on a
+  narrowed selection, proves that the planned shards hold every selected test),
   the heavy parts (`tests (heavy 1/3, PTY + Hermes)`, `tests (heavy 2/3, PTY + Hermes)`,
   `tests (heavy 3/3, PTY + Hermes)`), `script regressions`,
   `fmt + clippy`, `docs check (schema + drift + source-map + runbooks + secrets +
@@ -347,6 +347,48 @@ that path too.
   rehearsal skips it; it builds a throwaway catalog and trust anchor, so it does
   not need the signed release catalog, and the tag-triggered Release keeps the
   same gate.
+
+### CI workflow layout
+
+`ci.yml` runs on every push to `main`, every pull request, a daily schedule
+(05:00 UTC) and a manual `main`/`nightly` dispatch. A pull request runs the
+whole tier unless its diff narrows the test selection; the docs-only path, the
+macOS lane gating and the paths filters are described below. Nothing uses
+`pull_request_target`, and the `pull_request` activity types are pinned to
+`opened`, `synchronize` and `reopened`, so a label edit never restarts a run.
+
+The jobs form one graph:
+
+- `required jobs (paths filter)` (`changes`) classifies the diff: the
+  `docs_only` output, the `release` and `release_rehearsal` filters and the
+  per-job path filters that every later job reads.
+- `test selection` picks the tests the diff can affect and `reuse` looks for
+  green legs of a same-tree run; both fail open, so a failed selection or reuse
+  runs everything.
+- `build tests (nextest archive)` compiles the workspace test binaries once
+  into a relocatable archive; `build bins (pohunekd + pohunek-sessiond +
+  pohunek)` builds the shipped binaries for the SDK e2e and `hermes-package`,
+  and `build xtask` builds the head's `xtask` once.
+- The Rust test jobs download that archive instead of compiling:
+  `tests (fast)` runs every selected fast shard in one job (and, on a narrowed
+  selection, first proves with `scripts/test-partitions check --selection` that
+  the planned shards hold every selected test), and the three
+  `tests (heavy N/3, PTY + Hermes)` jobs run one part each.
+- Every remaining test, lint, doc and package job runs beside them, and
+  `test selection verdict` aggregates the run.
+
+A narrowed pull request therefore starts two test-selection jobs (`test
+selection` and the verdict) and no separate coverage-check job: the check lives
+in `tests (fast)`, where the archive and the selection are already local. The
+nightly `test selection audit (G3)` job stays its own job on the nightly tier.
+
+Runner images are pinned (#1731), never `ubuntu-latest`. The archive producer
+and every job that consumes its archive run on `ubuntu-26.04`, together, so
+they share one glibc; jobs that build or run the shipped binaries stay on
+`ubuntu-24.04`, because the acceptance guests carry glibc 2.41 and
+`glibc-check` rejects binaries built against 26.04's glibc 2.43. Every other
+job stays on `ubuntu-24.04` until a run on 26.04 covers it (a `# not yet run on
+ubuntu-26.04` pin marks those jobs).
 
 ### When the macOS lanes run
 

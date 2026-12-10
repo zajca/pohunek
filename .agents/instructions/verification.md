@@ -257,9 +257,9 @@ rules do not know selects every test. `scripts/test-partitions plan
 --selection` turns the selection into the fast shards to start and whether
 the heavy job runs. The archive stays the whole workspace; each
 job runs its shard narrowed to the selection (`run <shard> --selection`, which
-is `-E '(<shard>) and (<filterset>)'`), and the `test selection check` job
-proves with `check --selection` that the planned shards hold every selected
-test.
+is `-E '(<shard>) and (<filterset>)'`), and the `tests (fast)` job proves
+with `check --selection` that the planned shards hold every selected
+test before it runs a shard.
 
 A selection narrows the run only when it is `narrowed`: the run is a pull
 request, its selection is `packages` or `none`, and the test pipeline equals
@@ -275,7 +275,7 @@ schema. A pull request that rewrites `ci.yml` can remove any check, as in any
 design; it changes the pipeline, so it runs every test, and the review of
 workflow changes protects it. A test job narrows or skips only on a narrowed
 selection, and the `test selection verdict` job fails a run whose test job or
-selection check failed, was cancelled, or was skipped without one. The script
+selection fails, was cancelled, or was skipped without one. The script
 regressions run in the `script-tests` job unless a narrowed selection needs none.
 
 A narrowed selection whose every changed file has no Rust tests and no gate

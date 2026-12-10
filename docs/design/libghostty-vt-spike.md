@@ -94,12 +94,11 @@ workflow run [45804222731](https://github.com/zajca/pohunek/actions/runs/4580422
 macos-15 Apple M1 with 3). Shared CI runners are slower and noisier, so every
 number is indicative.
 
-The spike workflow's gate (`.github/workflows/libghostty-spike.yml`) starts the
-macos-15 job not only on the library build inputs but also on `fixtures/` and
-the harness sources (`lib`, `expect`, `model`, `replay`). That is deliberate:
-the job also measures macOS throughput and build time (the macOS columns of
-the tables below), not just the link, so a fixture or harness change is a
-measurement input on that runner too.
+The spike workflow (`.github/workflows/libghostty-spike.yml`) runs on manual
+dispatch only (issue #2815), and a dispatch starts every job, the macos-15 one
+included. It measures the link plus macOS throughput and build time, so a
+measurement that a fixture or harness change would move is taken by running the
+workflow rather than by a pull request that touches those inputs.
 
 ## D2: assertions and differences
 
