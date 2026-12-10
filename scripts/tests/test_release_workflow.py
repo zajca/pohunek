@@ -1228,7 +1228,7 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertEqual(needs["prove"], ["plugin-lock", "attest", "attest-kit"])
         self.assertEqual(needs["assemble"], ["rows", "attest", "plugin-lock", "prove"])
         self.assertEqual(needs["assemble-rehearsal"], ["rows", "plugin-lock", "prove"])
-        self.assertEqual(needs["smoke"], ["plan", "rows", "assemble", "assemble-rehearsal", "libghostty-cross"])
+        self.assertEqual(needs["smoke"], ["plan", "rows", "assemble", "assemble-rehearsal"])
         # The scenarios read no artifact of the build, the bundle or the rows,
         # so they start as soon as the workflow does (issue #1259, D2).
         self.assertEqual(needs["smoke-scenarios"], [])
@@ -1391,7 +1391,8 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertIn("pattern: ${{ matrix.daemon_pattern }}", rows)
         self.assertIn("    timeout-minutes: ${{ matrix.timeout_minutes }}\n", rows)
         self.assertIn("ROW_LIMIT_SECONDS: ${{ matrix.row_limit_seconds }}", rows)
-        self.assertIn('XTASK="$PWD/target/debug/xtask" scripts/release-workflow/run-rows', rows)
+        self.assertIn("scripts/release-workflow/run-rows\n", rows)
+        self.assertNotIn("-p xtask", rows)
         for runtime in ("pi", "codex", "claude"):
             self.assertNotRegex(self.evidence + self.build, rf"\b{runtime}\b(?!-)", runtime)
         script = (SCRIPTS / "run-row").read_text()
@@ -1690,6 +1691,163 @@ class EvidenceWorkflowTests(ReleaseWorkflowFiles):
         self.assertEqual(row, smoke)
 
 
+class SharedXtaskTests(ReleaseWorkflowFiles):
+    """One prebuilt xtask per runner image, shared by every release job.
+
+    Issue #2786: `release-build.yml` compiles the library-free (`--no-default-
+    features`) xtask once per runner image and uploads it as
+    `xtask-bin-<runner>`; every other job of the two release workflows downloads
+    that artifact and runs `"$XTASK"` instead of compiling its own. The signing
+    `assemble` is the one exception: it restores no input, and no attestation
+    covers a shared binary.
+    """
+
+    RUNNERS = ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15")
+
+    # Every job that runs xtask, and the runner image (or the matrix expression
+    # that names it) the job runs on.
+    CONSUMERS = {
+        ("release-build.yml", "binaries"): "ubuntu-24.04",
+        ("release-build.yml", "binaries-arm"): "ubuntu-24.04-arm",
+        ("release-build.yml", "packages"): "ubuntu-24.04",
+        ("release-build.yml", "rehearsal-macos"): "macos-15",
+        # The rows run on the runner groups `plan` derives from the matrix, so
+        # the artifact name mirrors the `runs-on` expression itself.
+        ("release-evidence.yml", "rows"): "${{ matrix.runner }}",
+        ("release-evidence.yml", "plugin-lock"): "ubuntu-24.04",
+        ("release-evidence.yml", "assemble-rehearsal"): "ubuntu-24.04",
+        ("release-evidence.yml", "smoke"): "${{ matrix.os }}",
+    }
+
+    # The signing job builds its own instead of registering here.
+    EXEMPT = {("release-evidence.yml", "assemble")}
+
+    # A cargo command that compiles xtask or runs it through the `cargo xtask`
+    # alias (which is `cargo run -p xtask --`, and so builds the default
+    # features again).
+    COMPILES = re.compile(r"(?m)^\s+(?:run: )?(cargo (?:build|run|xtask)[^\n]*)$")
+
+    # A job that runs the shared binary, however it hands it to a script.
+    RUNS_XTASK = re.compile(
+        r'(?m)^\s+XTASK=|"\$XTASK"|scripts/release-workflow/'
+        r"(?:rehearsal-trust|build-packages|run-rows|run-smoke|assemble)\b"
+    )
+
+    def blocks(self):
+        blocks = {("release-build.yml", name): block for name, block in self.build_jobs.items()}
+        blocks.update({("release-evidence.yml", name): block for name, block in self.evidence_jobs.items()})
+        return blocks
+
+    @staticmethod
+    def code(block):
+        """The block without its comment lines: a comment compiles nothing."""
+        return "\n".join(
+            line for line in block.split("\n") if not line.lstrip().startswith("#")
+        )
+
+    def compiles(self):
+        found = {}
+        for key, block in self.blocks().items():
+            commands = [
+                match.group(1)
+                for match in self.COMPILES.finditer(self.code(block))
+                if "xtask" in match.group(1)
+            ]
+            if commands:
+                found[key] = commands
+        return found
+
+    def runs_on(self, block):
+        return re.search(r"(?m)^    runs-on: (.+)$", block).group(1)
+
+    def test_the_run_compiles_xtask_only_outside_the_signing_job(self):
+        compiles = self.compiles()
+        self.assertEqual(
+            sorted(compiles),
+            [("release-build.yml", "xtask"), ("release-evidence.yml", "assemble")],
+            "only the shared builder and the signing job compile xtask",
+        )
+        for key, commands in compiles.items():
+            with self.subTest(job=key):
+                # One command, so the two commands of a job share one binary.
+                self.assertEqual(len(commands), 1, commands)
+                # The library-free fallback, so nothing a job compiles depends
+                # on the leg's LIBGHOSTTY_VT_DIR (issues #2538 P3b, #2765).
+                self.assertIn("--locked -p xtask --no-default-features", commands[0])
+
+    def test_the_builder_writes_one_binary_per_runner_image(self):
+        job = self.build_jobs["xtask"]
+        matrix = re.search(r"(?m)^        runner: \[([^\]]+)\]$", job)
+        self.assertIsNotNone(matrix, "the builder is a matrix job")
+        self.assertEqual([item.strip() for item in matrix.group(1).split(",")], list(self.RUNNERS))
+        # A job runs the tool on its own runner, never on the one that built it.
+        self.assertEqual(self.runs_on(job), "${{ matrix.runner }}")
+        self.assertIn("          name: xtask-bin-${{ matrix.runner }}\n", job)
+        self.assertIn("          path: target/debug/xtask\n", job)
+        self.assertIn("          if-no-files-found: error\n", job)
+        self.assertIn("          overwrite: true\n", job)
+
+    def test_every_xtask_runner_is_a_registered_consumer(self):
+        registered = set(self.CONSUMERS) | self.EXEMPT
+        runners = {
+            key for key, block in self.blocks().items() if self.RUNS_XTASK.search(self.code(block))
+        }
+        self.assertEqual(sorted(runners), sorted(registered))
+        # The artifact name must not enter an attestation or a release pattern:
+        # the builder is not a release input.
+        for pattern in re.findall(r"(?m)^\s+pattern: (\S+)$", self.release + self.build + self.evidence):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(fnmatch.fnmatchcase("xtask-bin-ubuntu-24.04", pattern))
+
+    def test_one_runner_list_for_the_builder_the_rows_and_the_smoke(self):
+        # A row on an image the builder does not build would download an
+        # artifact the run never produced, and a smoke leg likewise.
+        builders = re.search(r"(?m)^        runner: \[([^\]]+)\]$", self.build_jobs["xtask"]).group(1)
+        self.assertEqual([item.strip() for item in builders.split(",")], list(self.RUNNERS))
+        row_matrix = (SCRIPTS / "row-matrix").read_text()
+        listed = re.search(r"\[\(([^)]*)\) as \$runner", row_matrix).group(1)
+        self.assertEqual(
+            [item.strip().strip('"') for item in listed.split(",")],
+            list(self.RUNNERS),
+            "row-matrix names the runner images the rows run on",
+        )
+        smoke = self.evidence_jobs["smoke"]
+        self.assertEqual(
+            sorted(set(re.findall(r"(?m)^          - os: (\S+)$", smoke))),
+            sorted(self.RUNNERS),
+            "the smoke legs run on the same images",
+        )
+
+    def test_every_consumer_downloads_the_binary_of_its_own_runner(self):
+        blocks = self.blocks()
+        for key, runner in self.CONSUMERS.items():
+            block = blocks[key]
+            with self.subTest(job="%s:%s" % key):
+                self.assertEqual(self.runs_on(block), runner)
+                self.assertIn(f"          name: xtask-bin-{runner}\n", block)
+                # The artifact keeps no file mode, so the consumer restores the
+                # executable bit before anything runs it.
+                chmod = block.index("Restore the executable bit of the prebuilt xtask")
+                self.assertIn('chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"', block)
+                self.assertIn('echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"', block)
+                for marker in (
+                    '"$XTASK"',
+                    "scripts/build-hermes-package",
+                    "scripts/release-workflow/build-packages",
+                    "scripts/release-workflow/rehearsal-trust",
+                    "scripts/release-workflow/run-rows",
+                    "scripts/release-workflow/run-smoke",
+                ):
+                    if marker in block:
+                        self.assertLess(chmod, block.index(marker), marker)
+
+    def test_the_signing_job_builds_its_own_and_downloads_none(self):
+        assemble = self.evidence_jobs["assemble"]
+        self.assertNotIn("xtask-bin-", assemble)
+        self.assertIn('XTASK="$PWD/target/debug/xtask" scripts/release-workflow/assemble', assemble)
+        self.assertEqual(self.runs_on(assemble), "ubuntu-24.04")
+
+
 class PinningTests(ReleaseWorkflowFiles):
     def assert_local_closure_is_pinned(self, action, seen):
         """Every non-local `uses:` reachable through local composites, at any depth, is pinned."""
@@ -1878,6 +2036,7 @@ class AssetNameTests(ReleaseWorkflowFiles):
             "build-": self.build,
             "package-archives": self.build,
             "sdk-release-assets": self.build,
+            "xtask-bin-": self.build,
             "macos-signed-": self.release,
             "attestation-": self.evidence,
             "release-consumer-": self.evidence,

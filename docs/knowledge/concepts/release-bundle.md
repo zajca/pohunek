@@ -145,7 +145,7 @@ by `scripts/tests/test_release_workflow.py`.
 | File | Role |
 | --- | --- |
 | `release.yml` | Tag trigger, the quality gate, the macOS jobs, two calls and the single `publish` job. |
-| `release-build.yml` | Reusable producers: Linux archives in one job per target, one job over `runtime-packages/*` that then packs the SDK tarballs, and in a rehearsal one macOS job for both components. |
+| `release-build.yml` | Reusable producers: Linux archives in one job per target, one job over `runtime-packages/*` that then packs the SDK tarballs, the shared `xtask` builder (issue #2786), and in a rehearsal one macOS job for both components. |
 | `release-evidence.yml` | Reusable evidence: rows, provenance, assembly and signing, bundle provenance, the archive smoke and the archive-scenario call, verdict. |
 | `release-smoke-scenarios.yml` | Reusable synthetic-archive scenario suite on macos-15: `ci.yml` calls it before the rehearsal build, `release-evidence.yml` calls it in a release. |
 
@@ -158,22 +158,25 @@ build and evidence workflows with `mode: release`; evidence calls the scenarios.
 
 Producers upload workflow artifacts only: `build-<component>-<target>`,
 `package-archives`, `sdk-release-assets` and the macOS `macos-signed-<component>`.
-The kit jobs additionally upload `build-kit-<target>`; the attest job attests
-those bundles with the other producer artifacts in a release, and the
-`attest-kit` job attests them on the nightly tier (schedule or a
-`tier=nightly` dispatch), but no release job downloads them, so they are
-never a release input or asset.
+The `xtask` job also uploads `xtask-bin-<runner>`, the one compiled executable
+every job that runs `xtask` downloads for its own runner image (issue #2786);
+it is a tool, never a release input or asset. The kit jobs additionally upload
+`build-kit-<target>`; the attest job attests those bundles with the other
+producer artifacts in a release, and the `attest-kit` job attests them on the
+nightly tier (schedule or a `tier=nightly` dispatch), but no release job
+downloads them, so they are never a release input or asset.
 The package job also uploads `package-evidence`, the builder evidence of every
 archive (`cargo xtask package build --evidence-dir`); no release job downloads
 it, so it is never a release input or asset.
 The evidence workflow plans the rows from `compat/matrix.json` with `jq` and
-groups them by runner: one `rows` job per runner builds the consumer suite
-once and runs its rows in sequence (`scripts/release-workflow/run-rows`), each
-in a fresh, owner-only root, with the guards described in that script between
-rows. Every row extracts the binaries from the daemon ARCHIVE of its target,
-stages the pinned upstream (with npm, or for a lock whose `upstream.kind` is
-`provisioner`, such as Hermes, with the repository script it names, for which
-the `rows` and `smoke` jobs install Python and uv) and runs the consumer suite,
+groups them by runner: one `rows` job per runner downloads the run's prebuilt
+`xtask`, builds the consumer suite once and runs its rows in sequence
+(`scripts/release-workflow/run-rows`), each in a fresh, owner-only root, with
+the guards described in that script between rows. Every row extracts the
+binaries from the daemon ARCHIVE of its target, stages the pinned upstream
+(with npm, or for a lock whose `upstream.kind` is `provisioner`, such as
+Hermes, with the repository script it names, for which the `rows` and `smoke`
+jobs install Python and uv) and runs the consumer suite,
 then `compat attest` writes `attestation-<runtime>-<target>.json`; the job
 uploads the attestations of its passing rows as one artifact,
 `attestation-<runner>`. The row also writes the wall clock and outcome of the

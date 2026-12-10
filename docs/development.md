@@ -185,14 +185,15 @@ tarball or runs a compiler:
   library, so the size probe is now only the producer workflow's standalone
   check: on Linux its growth (+1.90 MiB) is slightly above the one measured
   for `pohunek-sessiond` (+1.82 MiB, `report/sessiond.json`).
-- Release: `release-build.yml` runs the action in `binaries`, `kit-linux` and
-  `packages` and builds the macOS and Arm64 Linux libraries in
-  `libghostty-cross` for `kit-macos`, `rehearsal-macos` and the `binaries-arm`
-  job; `ci.yml` keeps the `libghostty-darwin` id (the reuse machinery pins it)
-  and `release.yml` does the same for `stage-macos`. `libghostty-cross` also
-  uploads `libghostty-vt-evidence`, the pin as JSON, which `release-evidence.yml`
-  attests with the archives: the supply-chain record of the C library, which
-  `cargo audit` does not see.
+- Release: `release-build.yml` runs the action in `binaries` and `kit-linux`
+  and builds the macOS and Arm64 Linux libraries in `libghostty-cross` for
+  `kit-macos`, `rehearsal-macos` and the `binaries-arm` job; `packages` builds
+  no Rust at all, because the shared `xtask` of issue #2786 is compiled
+  `--no-default-features` once per run. `ci.yml` keeps the `libghostty-darwin`
+  id (the reuse machinery pins it) and `release.yml` does the same for
+  `stage-macos`. `libghostty-cross` also uploads `libghostty-vt-evidence`, the
+  pin as JSON, which `release-evidence.yml` attests with the archives: the
+  supply-chain record of the C library, which `cargo audit` does not see.
 - `pinned-cache-offline.yml` has a `libghostty-vt` job with the same two
   steps, for `workflow_dispatch` (it is skipped on a pull request, where
   `libghostty-vt.yml` proves the same thing in its own run, after the job
@@ -1255,8 +1256,16 @@ main and nightly evidence of the release commit covers those.
    artifact), uploads them, and then packs the SDK tarballs. The macOS jobs
    build, ad-hoc sign and verify the Apple Silicon archives; a rehearsal builds
    both macOS components in one job. No macOS job uses secrets or a protected
-   environment. Two more jobs (`kit-linux`, `kit-macos`, issue #1613) build the
-   owner-side plugin kit bundles (`build-kit-<target>`,
+   environment. One matrix job per runner image (`xtask` on `ubuntu-24.04`,
+   `ubuntu-24.04-arm` and `macos-15`) compiles `xtask` once per run,
+   `--no-default-features`, and uploads `xtask-bin-<runner>`; every job that
+   runs `xtask` — `binaries`, `binaries-arm`, `packages` and `rehearsal-macos`
+   here, `rows`, `plugin-lock`, `assemble-rehearsal` and `smoke` in the evidence
+   workflow — runs the binary of its own runner image instead of compiling its
+   own (issue #2786). The signing job `assemble` is the exception: it builds its
+   own, because it restores no input and no attestation covers a shared binary.
+   Two more jobs (`kit-linux`, `kit-macos`, issue #1613) build the owner-side
+   plugin kit bundles (`build-kit-<target>`,
    `pohunek-plugin-kit-<version>-<target>.tar.zst` holding `pohunek`,
    `pohunekd`, `pohunek-sessiond` and `pohunek-plugin-kit`) on a tag release
    and on the nightly tier only (the schedule, or a `tier=nightly` dispatch
@@ -1267,8 +1276,9 @@ main and nightly evidence of the release commit covers those.
    in a release, and the `attest-kit` job attests them on the nightly tier,
    and they never enter the release bundle.
 2. **Evidence** (`release-evidence.yml`, reusable): one job per runner
-   (`Rows on ubuntu-24.04`, `Rows on ubuntu-24.04-arm`, `Rows on macos-15`) builds the release consumer
-   executable once, uploads it for the smoke, then runs the runner's
+   (`Rows on ubuntu-24.04`, `Rows on ubuntu-24.04-arm`, `Rows on macos-15`)
+   downloads the run's prebuilt `xtask` for its image, builds the release
+   consumer executable once, uploads it for the smoke, then runs the runner's
    (runtime x target) rows of `compat/matrix.json` in sequence through
    `scripts/release-workflow/run-rows`. Each row extracts the binaries from the
    daemon ARCHIVE, stages the pinned upstream (npm, or a provisioner script, for

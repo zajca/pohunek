@@ -57,7 +57,6 @@ WIRED_LANES = {
     "release-build.yml:binaries-arm",
     "release-build.yml:kit-linux",
     "release-build.yml:kit-macos",
-    "release-build.yml:packages",
     "release-build.yml:rehearsal-macos",
     "release.yml:stage-macos",
     "ci.yml:test",
@@ -89,7 +88,6 @@ WIRED_LANES = {
     # that checkout (`core/.github/actions/...`).
     "plugin-ci.yml:check",
     "release-evidence.yml:rows",
-    "release-evidence.yml:smoke",
     "release.yml:docs-gate",
     "release.yml:sdk-gate",
     "release.yml:verify-macos",
@@ -104,6 +102,14 @@ EXEMPT_LANES = {
     "release-evidence.yml:assemble",
     "release-evidence.yml:assemble-rehearsal",
     "release-evidence.yml:plugin-lock",
+    # These run the run's prebuilt, library-free `xtask-bin-<runner>` of
+    # release-build.yml's `xtask` job, which builds it without the default
+    # features (issue #2786): none of them links the library or restores its
+    # cache entry (`packages` packs the SDK tarballs with Bun, `smoke` only
+    # runs the archives).
+    "release-build.yml:packages",
+    "release-build.yml:xtask",
+    "release-evidence.yml:smoke",
     "plugin-release.yml:build",
     # These compile nothing: they run the prebuilt `xtask-bin` of
     # `build-xtask`, which links the library statically (issue #2756).
@@ -233,7 +239,6 @@ class LaneGuardTests(unittest.TestCase):
         expected = {
             "release-build.yml:binaries": "${{ matrix.target }}",
             "release-build.yml:kit-linux": "${{ env.TARGET }}",
-            "release-build.yml:packages": "x86_64-unknown-linux-gnu",
         }
         for job, target in expected.items():
             steps = [step for step in jobs[job] if step.get("uses") == LIBRARY_ACTION]
