@@ -2746,7 +2746,7 @@ not know as unknown (the tolerant decode).
 
 A manifest that fails to parse never reaches a detector: a package whose
 `detect_manifest` is invalid is refused at install and load with the kind of
-failure (and the line, for a TOML error), the doctor reports the same text for
+failure (and the line and column, for a TOML error), the doctor reports the same text for
 an invalid override or embedded manifest, and neither quotes manifest text.
 
 A manifest that declares `[program_status]` (see "Declaring program status" in

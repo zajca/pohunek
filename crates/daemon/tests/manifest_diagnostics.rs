@@ -42,6 +42,15 @@ const INVALID_STATE_MANIFEST: &str = "[[rules]]\nid = \"ID_CANARY_7F3A\"\nstate 
 /// A manifest that is not TOML: a second key on the rule's line.
 const TOML_BROKEN_MANIFEST: &str = "[[rules]]\nid = \"ID_CANARY_7F3A\" state = \"idle\"\n";
 
+/// A value and a key that must never leave the daemon: the parser's own
+/// message quotes a wrong-typed value and an unknown key.
+const VALUE_CANARY: &str = "VALUE_CANARY_91C2";
+const KEY_CANARY: &str = "KEY_CANARY_5B8D";
+/// A manifest whose `priority` is a string.
+const WRONG_TYPE_MANIFEST: &str = "[[rules]]\nid = \"r\"\nstate = \"idle\"\npriority = \"VALUE_CANARY_91C2\"\nregion = \"whole_recent\"\ncontains = \"x\"\n";
+/// A manifest whose rule carries an unknown key.
+const UNKNOWN_KEY_MANIFEST: &str = "[[rules]]\nid = \"r\"\nstate = \"idle\"\npriority = 1\nregion = \"whole_recent\"\ncontains = \"x\"\nKEY_CANARY_5B8D = 1\n";
+
 /// A runtime descriptor that loads a `detect.toml` next to it.
 const DESCRIPTOR: &str = r#"schema = 1
 id = "acme.runtime.fake"
@@ -116,6 +125,18 @@ fn a_package_with_a_toml_error_is_refused_with_its_line_and_no_manifest_text() {
     assert!(refused.contains("TOML error at line 2"), "{refused}");
     assert!(!refused.contains(ID_CANARY), "{refused}");
     assert!(!refused.contains("[[rules]]"), "{refused}");
+}
+
+#[test]
+fn a_refusal_quotes_neither_a_wrong_typed_value_nor_an_unknown_key() {
+    for (manifest, canary) in [
+        (WRONG_TYPE_MANIFEST, VALUE_CANARY),
+        (UNKNOWN_KEY_MANIFEST, KEY_CANARY),
+    ] {
+        let refused = refusal(manifest);
+        assert!(refused.contains("TOML error at line"), "{refused}");
+        assert!(!refused.contains(canary), "{refused}");
+    }
 }
 
 /// Connects a line-framed client to the control socket at `socket`.
@@ -196,6 +217,18 @@ fn write_broken_override_fixture(root: &Path) -> PathBuf {
         "base = \"shell\"\nmanifest = \"toml-broken\"\n",
     )
     .expect("write the profile with the TOML error");
+    for (name, manifest) in [
+        ("wrong-type", WRONG_TYPE_MANIFEST),
+        ("unknown-key", UNKNOWN_KEY_MANIFEST),
+    ] {
+        std::fs::write(
+            agents.join(format!("{name}-override.toml")),
+            format!("base = \"shell\"\nmanifest = \"{name}\"\n"),
+        )
+        .expect("write the profile");
+        std::fs::write(manifests.join(format!("{name}.toml")), manifest)
+            .expect("write the manifest");
+    }
     std::fs::write(manifests.join("invalid-state.toml"), INVALID_STATE_MANIFEST)
         .expect("write the invalid state manifest");
     std::fs::write(manifests.join("toml-broken.toml"), TOML_BROKEN_MANIFEST)
@@ -243,6 +276,8 @@ async fn doctor_names_each_manifest_failure_kind_without_the_manifest_text() {
             "agent_manifest_override_toml-broken",
             "TOML error at line 2",
         ),
+        ("agent_manifest_override_wrong-type", "TOML error at line"),
+        ("agent_manifest_override_unknown-key", "TOML error at line"),
     ] {
         let check = find(name);
         assert_eq!(check["status"], "fail", "{payload}");
@@ -252,7 +287,9 @@ async fn doctor_names_each_manifest_failure_kind_without_the_manifest_text() {
         assert!(!detail.contains("[[rules]]"), "{name}: {detail}");
     }
     let rendered = payload.to_string();
-    assert!(!rendered.contains(ID_CANARY), "{rendered}");
+    for canary in [ID_CANARY, VALUE_CANARY, KEY_CANARY] {
+        assert!(!rendered.contains(canary), "{rendered}");
+    }
 
     let _ = shutdown.send(());
     let _ = handle.await;

@@ -61,19 +61,21 @@ impl ManifestError {
     /// The variants' own `Display` quotes rule ids and patterns, and a TOML
     /// error quotes the offending source line, which can carry an owner secret
     /// such as an `[env]` entry. This names the kind of failure, its numbers
-    /// and, for a TOML error, the line and the parser's message. `source` is
+    /// and, for a TOML error, the line and column (the parser's message can quote a value or an unknown key). `source` is
     /// the text that failed to parse.
     #[must_use]
     pub(crate) fn diagnostic(&self, source: &str) -> String {
         match self {
             Self::Toml(error) => match error.span() {
                 Some(span) => {
-                    let line = source
-                        .get(..span.start)
-                        .map_or(1, |head| head.matches('\n').count() + 1);
-                    format!("TOML error at line {line}: {}", error.message())
+                    // The parser's own message can quote a value or an
+                    // unknown key, so only the position is reported.
+                    let head = source.get(..span.start).unwrap_or_default();
+                    let line = head.matches('\n').count() + 1;
+                    let column = head.rsplit('\n').next().map_or(0, |tail| tail.chars().count()) + 1;
+                    format!("TOML error at line {line}, column {column}")
                 }
-                None => format!("TOML error: {}", error.message()),
+                None => "TOML error at an unknown position".to_owned(),
             },
             Self::SourceTooLarge { .. }
             | Self::TooManyRules { .. }

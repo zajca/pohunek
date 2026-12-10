@@ -677,7 +677,7 @@ viewer overlay, `program_status_record` when a held record decided), the
 `needs_held_record`, `authority_open`). `no_rule_matched` means the byte
 fallback decides, which `status.state_source: process` shows. A manifest that
 does not parse never runs: the package install or the doctor names the kind of
-failure (and the line of a TOML error) without quoting the manifest. Empty text is meaningful: for example,
+failure (and the line and column of a TOML error) without quoting the manifest. Empty text is meaningful: for example,
 `last_non_empty_above_prompt_box` is empty without a complete prompt box. The
 preview waits for accepted agent/configuration changes before rendering.
 `session_detection_response_too_large` means the complete diagnostic would

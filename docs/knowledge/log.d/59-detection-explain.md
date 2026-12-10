@@ -18,7 +18,7 @@
   [session debugging runbook](runbooks/debug-session-runtime.md).
 - A manifest that does not parse is now diagnosable: the package install and
   load refusal and the `daemon.doctor` checks for an override or an embedded
-  manifest name the kind of failure, and the line of a TOML error. The text
+  manifest name the kind of failure, and the line and column of a TOML error (never the parser's message, which can quote a value or an unknown key). The text
   quotes no manifest content (no rule ids, patterns or source lines), because
   the doctor must never echo owner-authored manifest text; it is cut at 512
   bytes.
