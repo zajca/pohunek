@@ -1047,8 +1047,10 @@ impl OverlayRegistry {
     /// Both control planes can assign from one range, so the kernel may send a
     /// dial to the wrong interface. An overlay whose provider cannot be read
     /// has no route to conflict with and is skipped; so is an overlay in
-    /// `failed`, which already spent its deadline during this resolution. A
-    /// registry with one overlay does no extra provider read.
+    /// `failed` whose state could not be read during this resolution, which
+    /// would only spend its deadline again. An overlay that failed for another
+    /// reason, such as a disconnected peer, read its state and is still
+    /// checked. A registry with one overlay does no extra provider read.
     async fn refuse_shared_address(
         &self,
         host: &str,
@@ -1056,9 +1058,21 @@ impl OverlayRegistry {
         failed: &[OverlayFailure],
         address: IpAddr,
     ) -> Result<(), RegistryError> {
-        let others = self.entries().iter().filter(|entry| {
-            entry.id() != overlay && failed.iter().all(|failure| failure.overlay != *entry.id())
-        });
+        let unread = |entry: &ConfiguredTransport| {
+            failed.iter().any(|failure| {
+                failure.overlay == *entry.id()
+                    && matches!(
+                        failure.error,
+                        OverlayError::StateUnavailable { .. }
+                            | OverlayError::CliMissing { .. }
+                            | OverlayError::StateRestricted { .. }
+                    )
+            })
+        };
+        let others = self
+            .entries()
+            .iter()
+            .filter(|entry| entry.id() != overlay && !unread(entry));
         let reads = join_all(
             others
                 .map(|entry| async move { (entry.id().clone(), entry.discover_snapshot().await) }),

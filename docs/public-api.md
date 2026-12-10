@@ -6138,8 +6138,8 @@ it fails as `overlay_host_ambiguous` naming every peer that lists it, and
 `host list` and `host discover` keep those peers as `candidate` records without
 an address and with `reason = "address_ambiguous"`. An address that peers of
 two overlays (or a peer and this machine's own address on another overlay) both
-list is withheld the same way across overlays, and a `<overlay>:<selector>`
-that resolves to such an address fails as `overlay_host_ambiguous`. `providers`
+list is withheld the same way across overlays, and a bare name or
+`<overlay>:<selector>` that resolves to such an address fails as `overlay_host_ambiguous`. `providers`
 takes a non-empty list of known ids (`netbird`, `tailscale`), each at most once,
 so one host can run both; an empty list, an unknown id and a repeated id fail
 with `overlay_configuration_invalid`. The `[netbird]` table is accepted whenever

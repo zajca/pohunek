@@ -381,6 +381,39 @@ async fn a_failed_overlay_is_not_read_again_for_a_bare_name() {
     assert_eq!(listings.load(Ordering::SeqCst), 0);
 }
 
+/// An overlay whose resolution failed although its state was readable, such as
+/// a disconnected peer, still lists its addresses and is still cross-checked.
+#[tokio::test]
+async fn a_readable_overlay_that_failed_the_name_is_still_cross_checked() {
+    let listener = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let shared: IpAddr = "100.64.0.2".parse().expect("shared address");
+    let mut healthy = MemoryTransport::new("first", listener);
+    healthy.add_member(shared);
+    healthy.add_peer("build", Some("first-build"), Some(shared));
+    let mut stale = MemoryTransport::new("second", listener);
+    stale.add_member(shared);
+    stale.add_peer("other", Some("second-other"), Some(shared));
+    stale.resolutions.insert(
+        "build".to_owned(),
+        Err(OverlayError::PeerNotConnected {
+            host: "build".to_owned(),
+            overlay: stale.id.clone(),
+            state: "Disconnected".to_owned(),
+        }),
+    );
+    let registry = OverlayRegistry::new(vec![configured(healthy, 17001), configured(stale, 17002)])
+        .expect("registry");
+
+    assert!(matches!(
+        registry.resolve_host("build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+    assert!(matches!(
+        registry.resolve_target("build").await,
+        Err(RegistryError::AddressShared { .. })
+    ));
+}
+
 #[tokio::test]
 async fn canonical_identity_is_slash_safe_and_decoded_before_provider_resolution() {
     let listener = IpAddr::V4(Ipv4Addr::LOCALHOST);
