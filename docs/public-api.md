@@ -2721,6 +2721,10 @@ A rule may also require that no prompt box is on screen with
 `composer_absent = true` (runtime feature `detect-composer-absent-v1`, see
 "Dialog rules that fail closed" in the runtime packages guide); the screen-wide
 fact is not a region, so `session.detection` lists no preview for it.
+A rule may also mark a viewer overlay with `skip_state_update = true` (runtime
+feature `detect-skip-state-v1`, since 0.47.0, see the runtime packages guide):
+it wins by priority but the detector keeps the previous state while it wins;
+it cannot be combined with `visible_blocker` or `overrides_program_status`.
 Unknown region names remain a typed manifest parse failure, so older engines
 reject manifests that use regions they do not implement instead of silently
 over-matching another surface. A preview observes every accepted detector

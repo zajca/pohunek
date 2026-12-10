@@ -1514,6 +1514,8 @@ the screen rules stay the fallback.
   | `working`, `done`, `idle`, `error` | a rule with `overrides_program_status = true` | that screen result | `screen` |
   | `working` | anything else | `working` | `osc_progress` |
   | `done`, `idle`, `error` | anything else | `idle` | `osc_progress` |
+  | any held record | a rule with `skip_state_update = true` | the record's result above, as if no screen winner | as the record row |
+  | none | a rule with `skip_state_update = true` | no change: the previous state, pending candidate and evidence age stay; no byte fallback, no stale clock, no idle readiness | none |
 
   A visible dialog therefore always beats a non-blocked record, so a forged or
   stale record cannot hide a dialog the screen rules see. A held `working`

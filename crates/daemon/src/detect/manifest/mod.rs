@@ -39,6 +39,8 @@ pub struct Manifest {
     latches_working: bool,
     /// Whether any rule reads the screen-wide prompt-box fact.
     uses_composer_fact: bool,
+    /// Whether any rule sets `skip_state_update`.
+    uses_skip_state: bool,
 }
 
 /// A manifest compiles deterministically from its source, so two manifests
@@ -101,6 +103,7 @@ impl Manifest {
             .transpose()?;
 
         let uses_composer_fact = rules.iter().any(|rule| rule.gate.uses_composer_fact());
+        let uses_skip_state = rules.iter().any(|rule| rule.skip_state_update);
 
         Ok(Self {
             rules,
@@ -109,6 +112,7 @@ impl Manifest {
             source: Arc::from(source),
             latches_working: true,
             uses_composer_fact,
+            uses_skip_state,
         })
     }
 
@@ -128,6 +132,18 @@ impl Manifest {
 
     #[must_use]
     pub fn match_context(&self, context: &MatchContext) -> Option<ManifestMatch> {
+        self.winning_rule(context).map(Rule::to_match)
+    }
+
+    /// [`Self::match_context`] with whether the winner is a viewer overlay
+    /// (`skip_state_update`).
+    #[must_use]
+    pub(crate) fn match_with_skip(&self, context: &MatchContext) -> Option<(ManifestMatch, bool)> {
+        self.winning_rule(context)
+            .map(|rule| (rule.to_match(), rule.skip_state_update))
+    }
+
+    fn winning_rule(&self, context: &MatchContext) -> Option<&Rule> {
         let mut evaluation = MatchEvaluation::new(context);
         let mut best_match = None;
 
@@ -161,14 +177,7 @@ impl Manifest {
             }
         }
 
-        best_match.map(|rule| ManifestMatch {
-            rule_id: rule.id.clone(),
-            activity: rule.activity,
-            priority: rule.priority,
-            region: rule.region.clone(),
-            visible_blocker: rule.visible_blocker,
-            overrides_program_status: rule.overrides_program_status,
-        })
+        best_match
     }
 
     /// Whether a rule reads the screen-wide prompt-box fact (`composer_absent`),
@@ -176,6 +185,13 @@ impl Manifest {
     #[must_use]
     pub fn uses_composer_fact(&self) -> bool {
         self.uses_composer_fact
+    }
+
+    /// Whether a rule sets `skip_state_update`, which a package must declare
+    /// through the `detect-skip-state-v1` runtime feature.
+    #[must_use]
+    pub fn uses_skip_state(&self) -> bool {
+        self.uses_skip_state
     }
 
     #[must_use]
@@ -197,6 +213,7 @@ impl Manifest {
     pub fn has_screen_idle_rule(&self) -> bool {
         self.rules.iter().any(|rule| {
             rule.activity == AgentActivity::Idle
+                && !rule.skip_state_update
                 && !matches!(
                     rule.region,
                     ManifestRegion::OscTitle | ManifestRegion::OscProgress
@@ -212,6 +229,7 @@ impl Manifest {
     pub fn has_manifest_idle_rule(&self) -> bool {
         self.rules.iter().any(|rule| {
             rule.activity == AgentActivity::Idle
+                && !rule.skip_state_update
                 && matches!(
                     rule.region,
                     ManifestRegion::OscTitle

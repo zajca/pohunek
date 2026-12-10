@@ -26,3 +26,4 @@ assigned-reference-prefix-v1 0.46.0
 integration-pi-launch-hook-v1 0.46.0
 version-probe-prerelease-v1 0.46.0
 integration-codex-launch-hook-v1 0.46.0
+detect-skip-state-v1 0.47.0

@@ -39,6 +39,12 @@ pub(super) const COMPOSER_ABSENT_FEATURE: &str = "detect-composer-absent-v1";
 /// cannot see; [`manifest_covered`] enforces it.
 pub(super) const PROGRAM_STATUS_STALENESS_FEATURE: &str = "program-status-staleness-v1";
 
+/// The feature that owns the detection manifest rule key `skip_state_update`.
+///
+/// The key lives in the detection manifest, which the descriptor gate rows
+/// cannot see; [`manifest_covered`] enforces it.
+pub(super) const SKIP_STATE_FEATURE: &str = "detect-skip-state-v1";
+
 /// One runtime feature this core implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RuntimeFeature {
@@ -223,6 +229,10 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
     RuntimeFeature {
         id: "integration-codex-launch-hook-v1",
         since: "0.46.0",
+    },
+    RuntimeFeature {
+        id: "detect-skip-state-v1",
+        since: "0.47.0",
     },
 ];
 
@@ -471,7 +481,8 @@ pub(super) fn check_gates(
 /// [`DefinitionError::FeatureNotRequired`] naming `detect_manifest` when the
 /// manifest uses `composer_absent` and `requires` lacks its feature, or when
 /// the manifest declares `[program_status] stale_after_ms` and `requires`
-/// lacks the staleness feature.
+/// lacks the staleness feature, or when a rule sets `skip_state_update` and
+/// `requires` lacks the skip-state feature.
 pub(super) fn manifest_covered(
     descriptor: &Table,
     manifest: Arc<Manifest>,
@@ -491,6 +502,12 @@ pub(super) fn manifest_covered(
         return Err(DefinitionError::FeatureNotRequired {
             key: "detect_manifest",
             feature: PROGRAM_STATUS_STALENESS_FEATURE,
+        });
+    }
+    if manifest.uses_skip_state() && !requires.contains(&SKIP_STATE_FEATURE) {
+        return Err(DefinitionError::FeatureNotRequired {
+            key: "detect_manifest",
+            feature: SKIP_STATE_FEATURE,
         });
     }
     Ok(manifest)

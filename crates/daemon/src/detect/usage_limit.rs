@@ -8,6 +8,10 @@
 
 // Rust guideline compliant 2026-11-25
 
+use protocol::AgentActivity;
+
+use super::osc::UnmappedProgramStatus;
+
 /// Most usage-limit screens naming a generic phrase one detector journals.
 ///
 /// The sighting is diagnostics, and a transcript can quote a bare phrase at
@@ -87,4 +91,55 @@ pub(crate) fn marker(text: &str) -> Option<(&'static str, MarkerClass)> {
         .iter()
         .copied()
         .find(|(marker, _)| lowered.contains(marker))
+}
+
+/// What the session loop journals after a usage-limit screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitSighting {
+    /// A screen named a usage limit, with the OSC 7501 evidence held then.
+    Screen(LimitScreenSighting),
+    /// The detector spent the sighting budget of one marker class; this is the
+    /// one line per class saying later screens naming that class are not
+    /// journaled.
+    Suppressed {
+        /// The class whose budget is spent.
+        class: MarkerClass,
+        /// The cap that produced this line.
+        sightings: usize,
+    },
+}
+
+/// The sightings one marker class has spent.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct LimitBudget {
+    /// Screens journaled for the class.
+    pub(super) sightings: usize,
+    /// Whether the one suppression line after the cap was queued.
+    pub(super) capped: bool,
+}
+
+/// A usage-limit screen the detector saw, with the OSC 7501 evidence held at
+/// that moment.
+///
+/// The sighting is diagnostics only (#2101): the session loop journals it so
+/// the next real usage limit leaves evidence. It changes no activity, no
+/// attention and no input readiness, and it never carries screen or record
+/// text beyond the canonical record tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitScreenSighting {
+    /// The bounded phrase the screen named.
+    pub marker: &'static str,
+    /// The held root record in its canonical form, empty when none is held.
+    pub record: String,
+    /// How long the held record was held when the screen was seen; `None`
+    /// when none is held.
+    pub record_age: Option<std::time::Duration>,
+    /// Whether the held record was stale when the screen was seen.
+    pub stale: bool,
+    /// The latest 7501 payload the parser could not map; a later unmapped
+    /// payload replaces it. A mapped root record, a lag resync and a
+    /// reconfigure clear it; a child record or a root `clear` leaves it in place.
+    pub unmapped: Option<UnmappedProgramStatus>,
+    /// The published activity when the screen was seen.
+    pub activity: Option<AgentActivity>,
 }

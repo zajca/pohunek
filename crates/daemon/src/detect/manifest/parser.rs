@@ -41,6 +41,10 @@ const PROCESS_COMM_MATCHER_ID: &str = "process.comm";
 const PROCESS_CMDLINE_MATCHER_ID: &str = "process.cmdline";
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent manifest rule flags; a state machine would not model them better"
+)]
 pub(super) struct Rule {
     pub(super) id: String,
     pub(super) activity: AgentActivity,
@@ -49,10 +53,25 @@ pub(super) struct Rule {
     pub(super) visible_blocker: bool,
     pub(super) overrides_program_status: bool,
     pub(super) below_authority: bool,
+    /// A viewer overlay: while the rule wins, the detector keeps the previous
+    /// state instead of publishing the rule's own.
+    pub(super) skip_state_update: bool,
     pub(super) gate: Gate,
 }
 
 impl Rule {
+    /// The public view of this rule as a match result.
+    pub(super) fn to_match(&self) -> super::ManifestMatch {
+        super::ManifestMatch {
+            rule_id: self.id.clone(),
+            activity: self.activity,
+            priority: self.priority,
+            region: self.region.clone(),
+            visible_blocker: self.visible_blocker,
+            overrides_program_status: self.overrides_program_status,
+        }
+    }
+
     pub(super) fn try_from_raw(
         raw: RawRule,
         budget: &mut ComplexityBudget,
@@ -73,8 +92,26 @@ impl Rule {
             visible_blocker,
             overrides_program_status,
             below_authority,
+            skip_state_update,
         } = raw;
 
+        let skip_state_update = skip_state_update.unwrap_or(false);
+        if skip_state_update {
+            // A rule cannot both withhold state and assert it.
+            let conflicting = [
+                ("visible_blocker", visible_blocker),
+                ("overrides_program_status", overrides_program_status),
+            ]
+            .into_iter()
+            .find_map(|(flag, value)| value.unwrap_or(false).then_some(flag));
+            if let Some(other) = conflicting {
+                return Err(ManifestError::ConflictingRuleFlags {
+                    rule_id: id,
+                    flag: "skip_state_update",
+                    other,
+                });
+            }
+        }
         let activity = parse_activity(&id, state)?;
         let parsed_region =
             ManifestRegion::from_str(&region).map_err(|()| ManifestError::InvalidRegion {
@@ -100,6 +137,7 @@ impl Rule {
             visible_blocker: visible_blocker.unwrap_or(false),
             overrides_program_status: overrides_program_status.unwrap_or(false),
             below_authority: below_authority.unwrap_or(false),
+            skip_state_update,
             gate,
         })
     }
@@ -446,6 +484,7 @@ pub(super) struct RawRule {
     visible_blocker: Option<bool>,
     overrides_program_status: Option<bool>,
     below_authority: Option<bool>,
+    skip_state_update: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

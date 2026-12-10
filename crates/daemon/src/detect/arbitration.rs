@@ -1,7 +1,9 @@
 //! Arbitration of the manifest screen winner with the held program-status
 //! record, and the context pieces the winner is computed from.
 
-use pohunek_terminal::{BlockedKind as RecordKind, ProgramState, ProgramStatusRecord};
+use pohunek_terminal::{
+    lines, BlockedKind as RecordKind, ProgramState, ProgramStatusRecord, ScreenObservation,
+};
 use protocol::{AgentActivity, AgentErrorClass, AgentErrorCondition, BlockedKind, StateSource};
 
 use super::classify_provider_error;
@@ -43,7 +45,7 @@ pub(super) fn manifest_hit(
     let context = match_context_for(manifest, rows, latest_title, latest_progress, freshness)
         .with_program_status_held(gate.held)
         .with_authority_open(gate.authority_open);
-    let matched = manifest.match_context(&context)?;
+    let (matched, skip) = manifest.match_with_skip(&context)?;
     let source = manifest_source(&matched.region);
     if matched.activity == AgentActivity::Blocked
         && matched.visible_blocker
@@ -73,6 +75,7 @@ pub(super) fn manifest_hit(
         },
         visible_blocker: matched.visible_blocker,
         overrides_program_status: matched.overrides_program_status,
+        skip,
         arrival,
     })
 }
@@ -143,9 +146,13 @@ pub(super) fn overlay_program_status(
     applied_at_ms: Option<u64>,
     screen: Option<ManifestEvidenceHit>,
 ) -> Option<ManifestEvidenceHit> {
+    // Without a record a viewer winner passes through still flagged, so the
+    // caller keeps the previous state. A held record is the program's own
+    // state, not screen text, so beside it a viewer is no screen winner.
     let Some(record) = record else {
         return screen;
     };
+    let screen = screen.filter(|hit| !hit.skip);
     let blocked_kind = match record.state {
         ProgramState::Blocked(kind) => Some(kind.map_or(BlockedKind::Unspecified, blocked_kind_of)),
         _ => None,
@@ -164,6 +171,7 @@ pub(super) fn overlay_program_status(
         },
         visible_blocker,
         overrides_program_status: false,
+        skip: false,
         arrival: 0,
     };
     match record.state {
@@ -220,6 +228,9 @@ pub(super) struct ManifestEvidenceHit {
     pub(super) visible_blocker: bool,
     /// The winning rule beats a non-blocked program-status record.
     pub(super) overrides_program_status: bool,
+    /// The winning rule marks a viewer overlay (`skip_state_update`): it
+    /// publishes no state and is no evidence of any kind.
+    pub(super) skip: bool,
     /// Sequence point of the winning source's most recent real arrival: the
     /// title's receipt for `osc_title`, the last screen text change for the
     /// screen regions.
@@ -278,4 +289,61 @@ pub(super) fn is_visible_manifest_source(source: StateSource) -> bool {
         source,
         StateSource::OscTitle | StateSource::OscProgress | StateSource::Screen
     )
+}
+
+/// Observer behind one observed screen segment under strict `manifest_idle`
+/// readiness.
+///
+/// It stamps screen freshness into the detector's own sequence counters and
+/// re-arms the idle barrier when the full context at an observation names a
+/// visible blocker — the same barrier the whole-detector path keeps — using
+/// only disjoint borrows so the screen can be fed while it writes.
+pub(super) struct ReadinessObserver<'sight> {
+    pub(super) manifest: Option<&'sight Manifest>,
+    pub(super) latest_title: Option<&'sight str>,
+    pub(super) latest_progress: Option<&'sight str>,
+    pub(super) title_arrival: u64,
+    pub(super) strict_seq: &'sight mut u64,
+    pub(super) screen_seq: &'sight mut u64,
+    pub(super) idle_barrier: &'sight mut u64,
+    pub(super) baseline: String,
+}
+
+impl ReadinessObserver<'_> {
+    /// Observes the grid at one control-action boundary (or the segment
+    /// tail): freshness comes from the text the boundary sees or a redraw
+    /// since the previous observation, and the barrier re-arms on a visible
+    /// blocker.
+    pub(super) fn observe(&mut self, rows: ScreenRows<'_>, observed: ScreenObservation) {
+        let text = lines::recent_text(rows.get());
+        let changed = text != self.baseline || observed.drew_chars;
+        self.baseline = text;
+        // OSC changes are sighted by the outer pipeline. An unchanged grid
+        // cannot introduce a blocker between those ordered OSC arrivals.
+        if !changed {
+            return;
+        }
+        *self.strict_seq += 1;
+        *self.screen_seq = *self.strict_seq;
+
+        let hit = self.manifest.and_then(|manifest| {
+            manifest_hit(
+                manifest,
+                rows,
+                self.latest_title,
+                self.latest_progress,
+                Arrivals {
+                    title: self.title_arrival,
+                    screen: *self.screen_seq,
+                },
+                ContextFreshness::all(),
+                RecordGate::default(),
+            )
+        });
+        if hit.is_some_and(|hit| {
+            hit.evidence.activity == AgentActivity::Blocked && hit.visible_blocker
+        }) {
+            *self.idle_barrier = *self.strict_seq;
+        }
+    }
 }

@@ -47,6 +47,12 @@ pub enum ManifestError {
     BelowAuthorityWithoutGate { rule_id: String },
     #[error("rule {rule_id:?} sets overrides_program_status without a [program_status] table")]
     OverrideWithoutProgramStatus { rule_id: String },
+    #[error("rule {rule_id:?} sets {flag} together with {other}; a rule cannot both withhold and assert state")]
+    ConflictingRuleFlags {
+        rule_id: String,
+        flag: &'static str,
+        other: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

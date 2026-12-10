@@ -53,6 +53,8 @@ mod instance_lock;
 mod malloc_arena_bound;
 #[path = "manager_path.rs"]
 mod manager_path;
+#[path = "manifest_skip_state.rs"]
+mod manifest_skip_state;
 #[path = "notification_store_format3.rs"]
 mod notification_store_format3;
 #[path = "notifications_unavailable.rs"]
