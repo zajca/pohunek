@@ -374,6 +374,24 @@ async fn daemon_restart_and_sigkill_preserve_systemd_worker_runtime() {
         0,
         "the recovered generation runs as its own transient unit"
     );
+    // service.toml's [memory_bounds] reach the generation the daemon launched
+    // itself, and the daemon applied the slice's bounds when it started.
+    assert_memory_properties(
+        &recovered_unit,
+        [
+            ("MemoryHigh", 2 * MEMORY_BOUND_GIB),
+            ("MemoryMax", 4 * MEMORY_BOUND_GIB),
+            ("MemorySwapMax", MEMORY_BOUND_GIB),
+        ],
+    );
+    assert_memory_properties(
+        &fixture.namespace.sessions_slice(),
+        [
+            ("MemoryHigh", 6 * MEMORY_BOUND_GIB),
+            ("MemoryMax", 8 * MEMORY_BOUND_GIB),
+            ("MemorySwapMax", 2 * MEMORY_BOUND_GIB),
+        ],
+    );
 
     let repeated = client
         .call::<method::SessionResume>(SessionId(fixture.session_id.clone()).into())
@@ -442,6 +460,40 @@ async fn daemon_restart_and_sigkill_preserve_systemd_worker_runtime() {
          daemon_pids={daemon_pid},{restarted_daemon_pid},{killed_daemon_pid}",
         pty_device.display()
     );
+}
+
+/// One GiB, the unit of the fixture's memory bounds.
+const MEMORY_BOUND_GIB: u64 = 1024 * 1024 * 1024;
+
+/// The fixture's `[memory_bounds]`: generous enough for the fake agent, and
+/// distinct per key so a read-back cannot match by accident.
+fn configured_memory_bounds() -> pohunek_service_config::MemoryBounds {
+    use pohunek_service_config::MemoryBound::Bytes;
+    pohunek_service_config::MemoryBounds {
+        session_high: Some(Bytes(2 * MEMORY_BOUND_GIB)),
+        session_max: Some(Bytes(4 * MEMORY_BOUND_GIB)),
+        session_swap_max: Some(Bytes(MEMORY_BOUND_GIB)),
+        slice_high: Some(Bytes(6 * MEMORY_BOUND_GIB)),
+        slice_max: Some(Bytes(8 * MEMORY_BOUND_GIB)),
+        slice_swap_max: Some(Bytes(2 * MEMORY_BOUND_GIB)),
+    }
+}
+
+/// Asserts the manager applies each memory property of `unit`.
+fn assert_memory_properties(unit: &str, expected: [(&str, u64); 3]) {
+    let output = Fixture::systemctl_output([
+        "show",
+        unit,
+        "--property=MemoryHigh,MemoryMax,MemorySwapMax",
+    ]);
+    assert_success(&output);
+    let text = String::from_utf8(output.stdout).expect("UTF-8 properties");
+    for (name, bytes) in expected {
+        assert!(
+            text.lines().any(|line| line == format!("{name}={bytes}")),
+            "{unit} must have {name}={bytes}: {text}"
+        );
+    }
 }
 
 /// Starts one initialized worker with a persisted session record, then the
@@ -983,7 +1035,7 @@ impl Fixture {
             worker_journal_max_age: pohunek_service_config::DEFAULT_WORKER_JOURNAL_MAX_AGE,
             notifications: pohunek_service_config::DEFAULT_NOTIFICATION_SETTINGS,
             subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
-            memory_bounds: pohunek_service_config::MemoryBounds::default(),
+            memory_bounds: configured_memory_bounds(),
             memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
             open_files: OPEN_FILES,
         })

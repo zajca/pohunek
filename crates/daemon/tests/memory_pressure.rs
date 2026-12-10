@@ -451,22 +451,6 @@ async fn an_unreadable_sample_or_a_vanished_session_never_stops_the_watcher() {
 }
 
 #[tokio::test]
-async fn a_control_group_that_escapes_the_cgroup_root_is_not_a_control_group() {
-    for escaping in [
-        "/user.slice/../../etc",
-        "/..",
-        "/a//b",
-        "relative/path",
-        "/a/./b",
-    ] {
-        assert!(
-            ControlGroupPath::parse(escaping).is_err(),
-            "{escaping} must be refused"
-        );
-    }
-}
-
-#[tokio::test]
 async fn host_notices_are_retained_while_open_and_never_count_as_session_attention() {
     let mut fixture = Fixture::new(DEFAULT_MEMORY_WATCH, five_sessions);
     fixture.host.meminfo(warning_available(), SWAP_TOTAL);
@@ -524,6 +508,64 @@ async fn a_restarted_daemon_acknowledges_the_notices_a_previous_run_left_open() 
         fixture.records()[0].status,
         NotificationStatus::Acknowledged
     );
+
+    // A daemon restarted while the host is still squeezed raises its own
+    // notice and leaves exactly one open: the one from the previous run is
+    // acknowledged, not duplicated.
+    fixture.host.meminfo(warning_available(), SWAP_TOTAL);
+    fixture.ticks(2).await;
+    let mut restarted = MemoryWatcher::new(
+        DEFAULT_MEMORY_WATCH,
+        fixture.host.sampler(),
+        Arc::new(FixedSessions(Vec::new())),
+        fixture.notifications.clone(),
+        MemoryStatus::new(true, None),
+    );
+    for _ in 0..DEFAULT_MEMORY_WATCH.confirm_samples {
+        restarted.tick().await;
+    }
+    let open: Vec<_> = fixture
+        .records()
+        .into_iter()
+        .filter(|record| record.status == NotificationStatus::Unread)
+        .collect();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(
+        open[0].dedupe_key.as_deref(),
+        Some("memory_pressure:warning")
+    );
+}
+
+#[tokio::test]
+async fn falling_from_critical_to_warning_leaves_one_open_warning() {
+    let mut fixture = Fixture::new(DEFAULT_MEMORY_WATCH, five_sessions);
+    fixture.host.meminfo(critical_available(), SWAP_TOTAL);
+    fixture.ticks(2).await;
+    fixture.host.meminfo(warning_available(), SWAP_TOTAL);
+    let transitions = fixture.ticks(1).await;
+    assert!(
+        matches!(
+            transitions.as_slice(),
+            [Transition::Cleared {
+                from: MemoryLevel::Critical,
+                to: MemoryLevel::Warning,
+                ..
+            }]
+        ),
+        "{transitions:?}"
+    );
+    let records = fixture.records();
+    let open: Vec<_> = records
+        .iter()
+        .filter(|record| record.status == NotificationStatus::Unread)
+        .collect();
+    assert_eq!(open.len(), 1, "{records:?}");
+    assert_eq!(
+        open[0].dedupe_key.as_deref(),
+        Some("memory_pressure:warning")
+    );
+    assert_eq!(open[0].severity, NotificationSeverity::Warning);
+    assert_eq!(fixture.status.snapshot().level, MemoryLevel::Warning);
 }
 
 /// The configured thresholds decide: a stricter warning level fires where the

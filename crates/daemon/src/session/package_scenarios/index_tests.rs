@@ -2264,7 +2264,6 @@ async fn doctor_plugin_index(fixture: &Fixture) -> Vec<protocol::DoctorCheck> {
         &crate::capabilities::ProbeClock::default(),
         hostcheck::AGENT_RUNTIME_PROBE_BUDGET,
         Some(&package::registry::RetainedDigests::new()),
-        Vec::new(),
     )
     .await
     .expect("doctor report");

@@ -64,7 +64,7 @@ pub(super) async fn handle_daemon_doctor(
         Some(diagnostics) => diagnostics.checks().await,
         None => Vec::new(),
     };
-    match crate::doctor::report(
+    match crate::doctor::report_with_memory(
         &paths,
         governance,
         sessions.active_supervision(),

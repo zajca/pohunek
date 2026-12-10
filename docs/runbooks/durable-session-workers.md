@@ -50,7 +50,9 @@ cat /sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controlle
 
 The output must list `memory`. Keep `session_high` below `session_max` so the
 kernel throttles a worker before it kills it. Slice bounds take effect after a
-daemon restart. A worker keeps the bounds it started with, so a change reaches
+daemon restart, which also resets a slice whose bounds were removed from
+`service.toml`; they are runtime properties that last until logout or reboot.
+A worker keeps the bounds it started with, so a change reaches
 only new worker generations; `pohunek doctor` reports `memory_bounds` as `warn`
 while a live worker runs under older bounds. `memory_pressure` in
 `pohunek doctor` shows the watcher level, `MemAvailable`, free swap and PSI

@@ -285,9 +285,10 @@ impl SystemdSupervisor {
     ///
     /// All three memory properties are replaced together, an unset bound as
     /// `infinity`, so a bound removed from the configuration does not linger.
-    /// Runtime properties last as long as the user manager, which is the
-    /// lifetime of the slice's control group, and are not written to a unit
-    /// file. The call loads the slice when the manager has not yet.
+    /// Runtime properties are drop-ins below the user's runtime directory: they
+    /// survive a restart of the user manager and end with the user's login
+    /// session or a reboot, and no unit file is written. The call loads the
+    /// slice when the manager has not yet.
     ///
     /// # Errors
     ///
@@ -307,6 +308,37 @@ impl SystemdSupervisor {
             )
             .await
             .map_err(|source| bus_error(OPERATION, source))
+    }
+
+    /// Makes the sessions slice carry exactly `limits`, calling the manager only
+    /// when it does not already.
+    ///
+    /// A host without bounds therefore never gets a runtime property, while a
+    /// slice that still carries bounds an earlier configuration set is reset
+    /// to `infinity` when the configuration names none. Returns whether the
+    /// slice was changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the manager is unreachable or rejects the
+    /// properties.
+    pub async fn reconcile_slice_memory(&self, limits: MemoryLimits) -> Result<bool, Error> {
+        const OPERATION: &str = "reconcile_slice_memory";
+
+        let slice = self.namespace.sessions_slice();
+        let current = match self.bus.get_unit(&slice).await {
+            Ok(path) => {
+                let unit = self.bus.proxy(path, SLICE_INTERFACE, OPERATION).await?;
+                read_memory_limits(&unit, OPERATION).await?
+            }
+            Err(source) if classify(&source) == Fault::Missing => None,
+            Err(source) => return Err(bus_error(OPERATION, source)),
+        };
+        if current.unwrap_or(MemoryLimits::NONE) == limits {
+            return Ok(false);
+        }
+        self.apply_slice_memory(limits).await?;
+        Ok(true)
     }
 
     /// Reads the memory bounds the manager applies to the sessions slice and to

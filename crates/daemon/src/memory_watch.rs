@@ -151,6 +151,9 @@ pub enum Transition {
         from: MemoryLevel,
         /// The level now.
         to: MemoryLevel,
+        /// The signals still held at a warning or critical threshold or inside
+        /// its clear margin; empty when the level fell to normal.
+        crossed: Vec<Signal>,
     },
 }
 
@@ -212,11 +215,16 @@ impl LevelMachine {
             };
         }
         self.pending = None;
-        let (held, _) = classify(&self.settings, sample, self.settings.clear_margin_percent);
+        let (held, held_signals) =
+            classify(&self.settings, sample, self.settings.clear_margin_percent);
         if held < self.level {
             let from = self.level;
             self.level = held;
-            return Transition::Cleared { from, to: held };
+            return Transition::Cleared {
+                from,
+                to: held,
+                crossed: held_signals.into_iter().map(|(_, signal)| signal).collect(),
+            };
         }
         Transition::Unchanged
     }
@@ -439,6 +447,12 @@ impl MemoryWatcher {
             }
         };
         self.sample_failed = false;
+        if !self.startup_resolved {
+            // A notice a previous daemon left open is stale: this run raises its
+            // own when the pressure is still there.
+            self.resolve_all();
+            self.startup_resolved = true;
+        }
         let transition = self.machine.observe(&sample);
         self.status.update(|status| {
             status.level = self.machine.level();
@@ -455,14 +469,16 @@ impl MemoryWatcher {
                 let top = self.top_sessions().await;
                 self.publish_entered(*from, *to, crossed, &sample, &top);
             }
-            Transition::Cleared { from, to } => self.publish_cleared(*from, *to),
-            Transition::Unchanged => {
-                if !self.startup_resolved && self.machine.level() == MemoryLevel::Normal {
-                    self.resolve_all();
-                }
+            Transition::Cleared { from, to, crossed } => {
+                let top = if *to == MemoryLevel::Normal {
+                    Vec::new()
+                } else {
+                    self.top_sessions().await
+                };
+                self.publish_cleared(*from, *to, crossed, &sample, &top);
             }
+            Transition::Unchanged => {}
         }
-        self.startup_resolved |= self.machine.level() == MemoryLevel::Normal;
         transition
     }
 
@@ -518,7 +534,17 @@ impl MemoryWatcher {
         self.note_publish(result.map_err(|error| error.to_string()));
     }
 
-    fn publish_cleared(&mut self, from: MemoryLevel, to: MemoryLevel) {
+    /// Acknowledges the notice of the level left. A fall from critical to
+    /// warning raises a fresh warning notice, so the owner still has an open
+    /// one while the host is squeezed.
+    fn publish_cleared(
+        &mut self,
+        from: MemoryLevel,
+        to: MemoryLevel,
+        crossed: &[Signal],
+        sample: &HostSample,
+        top: &[SessionMemory],
+    ) {
         info!(
             memory.level = to.as_str(),
             memory.previous_level = from.as_str(),
@@ -531,6 +557,14 @@ impl MemoryWatcher {
                 .resolve_session_notifications(MEMORY_PRESSURE_CRITICAL_KEY, None)
                 .map(|_resolved| ())
                 .map_err(|error| error.to_string());
+        }
+        if to == MemoryLevel::Warning {
+            result = result.and(
+                self.notifications
+                    .create_host_notice(notice(to, crossed, sample, top))
+                    .map(|_created| ())
+                    .map_err(|error| error.to_string()),
+            );
         }
         if to == MemoryLevel::Normal {
             result = result.and(

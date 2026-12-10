@@ -192,7 +192,8 @@ worker generation's transient unit; `slice_high`, `slice_max` and
 Each key is optional and an unset key leaves that limit off. A value is a byte
 count with an optional `K`, `M`, `G` or `T` suffix (base 1024), or `N%` (`1..=100`)
 of physical RAM, resolved from `MemTotal` when the bound is applied. Every byte
-bound is at least 256 MiB, `high` must not exceed `max`, and `session_max` must
+bound but a swap bound (which may be `0` to forbid swap) is at least 256 MiB,
+`high` must not exceed `max`, and `session_max` must
 not exceed `slice_max` when both are set. The daemon applies the slice bounds at
 every start, so edit the file and restart the daemon. Worker bounds apply to new
 worker generations only; a live worker keeps the bounds it started with, and

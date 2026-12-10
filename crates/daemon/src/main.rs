@@ -1402,9 +1402,8 @@ async fn native_supervisor(
     .await?;
     // The bounds are runtime properties of the slice, set before any worker
     // generation starts, so editing service.toml and restarting the daemon is
-    // enough to change them.
-    if !slice_memory.is_none() {
-        supervisor.apply_slice_memory(slice_memory).await?;
+    // enough to change or remove them.
+    if supervisor.reconcile_slice_memory(slice_memory).await? {
         info!(
             memory.high = ?slice_memory.high,
             memory.max = ?slice_memory.max,

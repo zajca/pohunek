@@ -573,6 +573,31 @@ async fn memory_bounds_reach_the_worker_unit_and_the_slice() {
         .expect("read the cleared bounds");
     assert_eq!(effective.slice, Some(MemoryLimits::NONE));
 
+    // Reconciling touches the manager only when the slice differs: an
+    // unbounded slice with no bounds configured stays untouched, and bounds
+    // removed from the configuration are reset.
+    assert!(!supervisor
+        .reconcile_slice_memory(MemoryLimits::NONE)
+        .await
+        .expect("reconcile an unbounded slice"));
+    assert!(supervisor
+        .reconcile_slice_memory(slice_limits)
+        .await
+        .expect("reconcile bounds in"));
+    assert!(!supervisor
+        .reconcile_slice_memory(slice_limits)
+        .await
+        .expect("reconcile the same bounds again"));
+    assert!(supervisor
+        .reconcile_slice_memory(MemoryLimits::NONE)
+        .await
+        .expect("reconcile bounds out"));
+    let effective = supervisor
+        .effective_memory()
+        .await
+        .expect("read the reset bounds");
+    assert_eq!(effective.slice, Some(MemoryLimits::NONE));
+
     assert!(matches!(
         supervisor
             .apply_slice_memory(MemoryLimits {

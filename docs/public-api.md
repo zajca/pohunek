@@ -4270,9 +4270,12 @@ a level: `memory_pressure:warning` at severity `warning`, or
 source provider `pohunekd`, and a body that names the signals crossed, the Shmem
 held by tmpfs (killing processes does not free it), and the top sessions by id
 and agent kind with their current and swap bytes; it carries no prompt or
-terminal output. Escalation to critical acknowledges the warning record.
+terminal output. Escalation to critical acknowledges the warning record. A fall
+from critical back to warning acknowledges the critical record and raises a
+fresh warning record, so one record stays open while the host is squeezed.
 Recovery acknowledges the open `memory_pressure` records, and each change is a
-`notification_updated`. These records are not session attention. Only the
+`notification_updated`. A restarted daemon first acknowledges the records the
+previous run left open and raises its own when the pressure persists. These records are not session attention. Only the
 daemon creates them, and `notification.create` refuses the reserved
 `memory_pressure` dedupe prefix. macOS does not sample memory pressure.
 
