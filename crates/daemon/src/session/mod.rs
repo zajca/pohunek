@@ -148,6 +148,7 @@ mod conflict_stop;
 use conflict_stop::CommittedStop;
 mod create_request;
 mod detector;
+use detector::DetectionSnapshot;
 mod diff;
 mod forward;
 mod hooks;
@@ -1707,13 +1708,6 @@ struct DetectorConfigUpdate {
 struct DetectionPreviewRequest {
     minimum_config_generation: u64,
     reply: oneshot::Sender<Result<DetectionSnapshot, protocol::ProtocolError>>,
-}
-
-/// What the detector task answers a `session.detection` request with.
-#[derive(Debug)]
-struct DetectionSnapshot {
-    previews: Vec<protocol::DetectionRegionPreview>,
-    status: crate::detect::DetectorStatus,
 }
 
 struct DetectorInputs {
@@ -10816,18 +10810,16 @@ fn runtime_hook_schema(
 }
 
 fn detector_config_for_resolved_agent(resolved: &ResolvedAgent) -> DetectorConfig {
-    match resolved
-        .profile
-        .as_ref()
-        .and_then(|profile| profile.manifest.clone())
-    {
-        Some(manifest) => DetectorConfig {
-            manifest: Some(Arc::new(manifest)),
+    let origin = protocol::ManifestOrigin::ProfileOverride;
+    let manifest = resolved.profile.as_ref().and_then(|p| p.manifest.clone());
+    manifest.map_or_else(
+        || DetectorConfig::for_definition(&resolved.definition),
+        |manifest| DetectorConfig {
+            manifest: Some(Arc::new(manifest.with_origin(origin))),
             input_readiness: resolved.input_readiness(),
             ..DetectorConfig::default()
         },
-        None => DetectorConfig::for_definition(&resolved.definition),
-    }
+    )
 }
 
 impl SessionRegistry {

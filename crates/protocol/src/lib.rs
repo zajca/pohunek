@@ -29,6 +29,7 @@ mod command;
 pub mod compat;
 mod condition;
 mod decimal;
+mod detection;
 mod discovery;
 mod doctor;
 mod envelope;
@@ -77,6 +78,13 @@ pub use condition::{SessionCondition, SessionRecovery};
 pub use decimal::{
     ActivityRevision, BackgroundRevision, DecimalWireError, OutputOffset, ProcessStartIdentity,
     ReportSequence, RuntimeGeneration, SubagentRevision, TerminalWatermark,
+};
+#[doc(inline)]
+pub use detection::{
+    AuthorityGate, AuthorityGateReason, DetectionExplain, DetectionRegionKind,
+    DetectionRegionPreview, DetectionStatus, ExplainOutcome, ExplainPending, ExplainRule,
+    ExplainRuleResult, ExplainSuppression, ManifestIdentity, ManifestOrigin, ProgramStatusFallback,
+    RuleFlags, RuleOutcome, SessionDetectionParams, SessionDetectionResult, SuppressionReason,
 };
 #[doc(inline)]
 pub use discovery::{
@@ -197,14 +205,12 @@ pub use secret_env::{
 pub use session::{
     is_valid_client_request_id, AgentActivity, AgentErrorClass, AgentErrorCondition,
     AgentStateEvent, AttachEvent, AttachHeader, AttachOwnership, AttachResumePoint,
-    AttachStreamFormat, AuthorityGate, AuthorityGateReason, BackgroundItem, BackgroundKind,
-    BackgroundStateEvent, BackgroundStatus, BlockedKind, BranchSource, CwdSource,
-    DetectionRegionKind, DetectionRegionPreview, DetectionStatus, FetchRefRequest, FetchedRef,
-    ObservationParamsError, OnDiverged, ProgramStatusFallback, RuntimeExit, RuntimeInventoryEntry,
-    RuntimeInventoryEvent, RuntimeInventoryStatus, RuntimeState, ScreenLink, ScreenLinkSource,
-    ScreenModelId, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
-    SessionAttachResult, SessionBackground, SessionCapabilities, SessionCapabilityRefusals,
-    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
+    AttachStreamFormat, BackgroundItem, BackgroundKind, BackgroundStateEvent, BackgroundStatus,
+    BlockedKind, BranchSource, CwdSource, FetchRefRequest, FetchedRef, ObservationParamsError,
+    OnDiverged, RuntimeExit, RuntimeInventoryEntry, RuntimeInventoryEvent, RuntimeInventoryStatus,
+    RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId, SessionAdoptParams,
+    SessionAdoptResult, SessionAttachParams, SessionAttachResult, SessionBackground,
+    SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams, SessionDetachResult,
     SessionDiffParams, SessionDiffResult, SessionEvent, SessionId, SessionInfo,
     SessionInitialInput, SessionInitialInputDrop, SessionInitialInputState, SessionInputParams,
     SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,

@@ -103,7 +103,9 @@ impl ChunkLatch {
                 },
             ),
         );
-        if let Some(hit) = hit.filter(|hit| hit.evidence.activity == AgentActivity::Working) {
+        if let Some(hit) =
+            hit.filter(|hit| hit.evidence.activity == AgentActivity::Working && !hit.skip)
+        {
             self.sighted = Some(hit.evidence);
             self.open = false;
         }

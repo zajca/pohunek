@@ -134,6 +134,7 @@ The features this core implements:
 | `placement-owned-helper-v1` | 0.46.0 | `[placement] owned_helpers` |
 | `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
 | `version-probe-prerelease-v1` | 0.46.0 | `version_probe.parser = "semver-prerelease-line-v1"` |
+| `detect-skip-state-v1` | 0.47.0 | detection manifest rule key `skip_state_update` (no descriptor key; enforced against the manifest the descriptor names) |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -1622,6 +1623,21 @@ record held it is skipped, so the screen reads as it would without the rule
 so a package that ranks such a rule above a blocker also lists a 0.39.0 feature
 in `requires`, as the official Codex package does). The table and the flag are rejected when malformed, and a rule
 flag without the table is an error.
+
+A rule may set `skip_state_update = true` (since 0.47.0, feature
+`detect-skip-state-v1`, which a package that uses the key must list in
+`requires`) to mark a viewer overlay such as a transcript pager. It is chosen by
+priority like any rule and hides the lower-priority rules while it wins, but the
+detector then keeps the previous state: streaming output behind the viewer
+publishes no `working` from the byte fallback, a pending candidate survives
+unconfirmed and unreset, the evidence age is not refreshed, the staleness clock
+does not run, and the winner is no idle evidence for `manifest_idle` readiness.
+A held record still publishes its own state. `state` stays required; it names
+what the overlay shows, for diagnostics. The key cannot be combined with
+`visible_blocker` or `overrides_program_status` (a rule cannot both withhold and
+assert state), and an explicit `false` is the same as absent. "Authoritative
+visible working or idle" over a held record is `overrides_program_status` with
+the two-rule pattern (one plain rule, one copy with the flag), not a new key.
 
 A blocked rule that sets `visible_blocker = true` names a dialog the user must
 answer, drawn on the screen. It outranks a held record, and it holds `blocked`

@@ -14,6 +14,8 @@ import {
   type ProjectListParams,
   type ProtocolVersion,
   type ProtocolVersionRange,
+  type SessionDetectionParams,
+  type SessionDetectionResult,
   type SessionInfo,
   type SessionListParams,
   type SessionOutputParams,
@@ -315,6 +317,14 @@ export class Client {
 
   public async sessionScreen(params: SessionScreenParams): Promise<SessionScreenResult> {
     return this.call("session.screen", params);
+  }
+
+  /**
+   * The detector diagnostics of one session: the evidence header, the optional
+   * `explain` block (absent from daemons that predate it) and the region previews.
+   */
+  public async sessionDetection(params: SessionDetectionParams): Promise<SessionDetectionResult> {
+    return this.call("session.detection", params);
   }
 
   /**

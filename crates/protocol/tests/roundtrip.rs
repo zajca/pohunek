@@ -2317,11 +2317,10 @@ fn session_detection_status_has_exact_wire_shape_and_an_older_result_decodes() {
         supported_regions: Vec::new(),
         previews: Vec::new(),
         status: Some(status),
+        explain: None,
     };
     let expected = json!({
-        "session_id": "s-42",
-        "supported_regions": [],
-        "previews": [],
+        "session_id": "s-42", "supported_regions": [], "previews": [],
         "status": {
             "state_source": "osc_progress",
             "probe_answered": true,
@@ -2353,17 +2352,11 @@ fn session_detection_status_has_exact_wire_shape_and_an_older_result_decodes() {
     );
     // A status without `fallback` decodes as absent.
     let without = serde_json::json!({
-        "session_id": "s-42",
-        "supported_regions": [],
-        "previews": [],
+        "session_id": "s-42", "supported_regions": [], "previews": [],
         "status": {
             "probe_answered": false,
             "record_present": false,
-            "gate": {
-                "declared": false,
-                "open": false,
-                "reason": "not_declared"
-            }
+            "gate": { "declared": false, "open": false, "reason": "not_declared" }
         }
     });
     let decoded =
@@ -2438,6 +2431,7 @@ fn session_detection_contract_has_exact_wire_shape() {
             text: "Do you trust the contents of this directory?".to_owned(),
         }],
         status: None,
+        explain: None,
     };
     let expected = json!({
         "session_id": "s-42",

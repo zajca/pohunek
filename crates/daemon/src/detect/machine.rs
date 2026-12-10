@@ -207,6 +207,21 @@ impl StateMachine {
         self.pending.is_some()
     }
 
+    /// The candidate that is waiting for debounce confirmation, read without
+    /// disturbing it.
+    #[must_use]
+    pub(crate) fn pending_snapshot(&self, now: Instant) -> Option<PendingSnapshot> {
+        let pending = self.pending?;
+        let grace_end = self.started_at + self.config.startup_grace;
+        Some(PendingSnapshot {
+            evidence: pending.evidence,
+            confirmations: pending.confirmations,
+            required_confirmations: self.config.confirmations,
+            first_seen_age: now.saturating_duration_since(pending.first_seen_at),
+            startup_grace_remaining: grace_end.saturating_duration_since(now),
+        })
+    }
+
     /// Drops any candidate that is waiting for debounce confirmation.
     pub fn clear_pending(&mut self) {
         self.pending = None;
@@ -361,6 +376,16 @@ impl From<ActivityEvidence> for ActivityTransition {
 struct PublishedState {
     transition: ActivityTransition,
     emitted_at: Instant,
+}
+
+/// A pending candidate as the diagnostics read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingSnapshot {
+    pub(crate) evidence: ActivityEvidence,
+    pub(crate) confirmations: usize,
+    pub(crate) required_confirmations: usize,
+    pub(crate) first_seen_age: Duration,
+    pub(crate) startup_grace_remaining: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

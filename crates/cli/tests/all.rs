@@ -54,6 +54,8 @@ mod completion_dynamic;
 mod daemon_packaging;
 #[path = "daemon_start_service.rs"]
 mod daemon_start_service;
+#[path = "detection_explain.rs"]
+mod detection_explain;
 #[path = "doctor_worker_compat.rs"]
 mod doctor_worker_compat;
 #[path = "executable_trust_darwin.rs"]

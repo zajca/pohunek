@@ -8,30 +8,36 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use protocol::{
-    AgentActivity, AgentErrorClass, AgentErrorCondition, BlockedKind, DetectionRegionPreview,
-    ProtocolError, RuntimeRef, StateSource,
-};
+use protocol::{AgentActivity, DetectionRegionPreview, ProtocolError, RuntimeRef, StateSource};
 
 use crate::agent::host::{InputReadiness, RuntimeDefinition, RuntimeHost};
 use crate::procwatch::ProcessFact;
 
+mod arbitration;
 #[cfg(test)]
 mod cache_tests;
+mod explain;
 mod latch;
 mod machine;
 mod manifest;
 mod osc;
+mod process_activity;
 mod provider_error;
 mod screen_context;
 mod usage_limit;
 
+use arbitration::{
+    disagrees_with_record, error_class_of, manifest_hit, overlay_program_status, Arrivals,
+    ContextFreshness, ManifestEvidenceHit, ReadinessObserver, RecordGate, PROGRAM_STATUS_REGION,
+};
 use latch::{ChunkLatch, OscChanges};
 use osc::evaluated_title;
-use screen_context::{match_context_for, EvaluationCache, ScreenRows, VisibleLines};
+use process_activity::ProcessActivityScanner;
+use screen_context::{match_context_for, EvaluationCache, VisibleLines};
 
+pub use explain::MAX_EXPLAIN_RULE_ID_BYTES;
 pub use machine::{ActivityEvidence, ActivityTransition, DetectionConfig, StateMachine};
-pub(crate) use manifest::MAX_MANIFEST_SOURCE_BYTES;
+pub(crate) use manifest::{bounded_diagnostic, truncated, MAX_MANIFEST_SOURCE_BYTES};
 pub use manifest::{
     Manifest, ManifestError, ManifestMatch, ManifestRegion, MatchContext, MatcherKind,
     ProcessMatchers, ProgramStatusConfig,
@@ -41,17 +47,16 @@ pub use osc::{
     MAX_JOURNALED_UNMAPPED_TUPLES,
 };
 pub(crate) use provider_error::classify as classify_provider_error;
-pub use usage_limit::{MarkerClass, MAX_GENERIC_LIMIT_SIGHTINGS, MAX_SPECIFIC_LIMIT_SIGHTINGS};
+use usage_limit::LimitBudget;
+pub use usage_limit::{
+    LimitScreenSighting, LimitSighting, MarkerClass, MAX_GENERIC_LIMIT_SIGHTINGS,
+    MAX_SPECIFIC_LIMIT_SIGHTINGS,
+};
 // The VT screen model lives in `pohunek-terminal` so the daemon and CLI share
 // one implementation instead of drifting copies.
 use package::version_probe::ProbeVersion;
-use pohunek_terminal::{
-    lines, BlockedKind as RecordKind, ProgramState, ProgramStatusRecord, ProgramStatusReport,
-};
+use pohunek_terminal::{lines, ProgramState, ProgramStatusRecord, ProgramStatusReport};
 pub use pohunek_terminal::{ScreenObservation, ScreenRegion, ScreenTracker};
-
-const ESC: u8 = 0x1b;
-const BEL: u8 = 0x07;
 
 /// Generic shell activity manifest shipped with the daemon.
 ///
@@ -162,57 +167,6 @@ pub enum StalenessChange {
         /// Why the fallback ended.
         reason: StalenessEnd,
     },
-}
-
-/// What the session loop journals after a usage-limit screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LimitSighting {
-    /// A screen named a usage limit, with the OSC 7501 evidence held then.
-    Screen(LimitScreenSighting),
-    /// The detector spent the sighting budget of one marker class; this is the
-    /// one line per class saying later screens naming that class are not
-    /// journaled.
-    Suppressed {
-        /// The class whose budget is spent.
-        class: MarkerClass,
-        /// The cap that produced this line.
-        sightings: usize,
-    },
-}
-
-/// The sightings one marker class has spent.
-#[derive(Debug, Default, Clone, Copy)]
-struct LimitBudget {
-    /// Screens journaled for the class.
-    sightings: usize,
-    /// Whether the one suppression line after the cap was queued.
-    capped: bool,
-}
-
-/// A usage-limit screen the detector saw, with the OSC 7501 evidence held at
-/// that moment.
-///
-/// The sighting is diagnostics only (#2101): the session loop journals it so
-/// the next real usage limit leaves evidence. It changes no activity, no
-/// attention and no input readiness, and it never carries screen or record
-/// text beyond the canonical record tokens.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LimitScreenSighting {
-    /// The bounded phrase the screen named.
-    pub marker: &'static str,
-    /// The held root record in its canonical form, empty when none is held.
-    pub record: String,
-    /// How long the held record was held when the screen was seen; `None`
-    /// when none is held.
-    pub record_age: Option<std::time::Duration>,
-    /// Whether the held record was stale when the screen was seen.
-    pub stale: bool,
-    /// The latest 7501 payload the parser could not map; a later unmapped
-    /// payload replaces it. A mapped root record, a lag resync and a
-    /// reconfigure clear it; a child record or a root `clear` leaves it in place.
-    pub unmapped: Option<UnmappedProgramStatus>,
-    /// The published activity when the screen was seen.
-    pub activity: Option<AgentActivity>,
 }
 
 /// The evidence state of a detector, as `session.detection` reports it.
@@ -386,7 +340,9 @@ impl DetectorConfig {
                 detection: DetectionConfig::default(),
                 input_readiness: readiness_of(host.definition_for_pin(base, pin))
                     .for_manifest(&manifest),
-                manifest: Some(Arc::new(manifest)),
+                manifest: Some(Arc::new(
+                    manifest.with_origin(protocol::ManifestOrigin::ProfileOverride),
+                )),
                 launch_name: None,
                 runtime_version: None,
                 gate_waived: false,
@@ -410,7 +366,9 @@ impl DetectorConfig {
         match (override_manifest, definition) {
             (Some(manifest), definition) => Self {
                 detection: DetectionConfig::default(),
-                manifest: Some(Arc::new(manifest)),
+                manifest: Some(Arc::new(
+                    manifest.with_origin(protocol::ManifestOrigin::ProfileOverride),
+                )),
                 input_readiness: definition
                     .map_or_else(InputReadiness::default, RuntimeDefinition::input_readiness),
                 launch_name: None,
@@ -451,7 +409,9 @@ impl DetectorConfig {
             Some(manifest) => Self {
                 detection: DetectionConfig::default(),
                 input_readiness: readiness_of(host.resolve_ref(base)).for_manifest(&manifest),
-                manifest: Some(Arc::new(manifest)),
+                manifest: Some(Arc::new(
+                    manifest.with_origin(protocol::ManifestOrigin::ProfileOverride),
+                )),
                 launch_name: None,
                 runtime_version: None,
                 gate_waived: false,
@@ -488,6 +448,7 @@ pub(crate) fn shared_generic_shell_manifest() -> &'static Arc<Manifest> {
         Arc::new(
             Manifest::parse_str(GENERIC_SHELL_MANIFEST)
                 .expect("generic shell manifest must parse")
+                .with_origin(protocol::ManifestOrigin::Builtin)
                 .without_working_latch(),
         )
     })
@@ -762,6 +723,12 @@ impl Detector {
         };
         self.update_staleness(now, &visible);
         let hit = self.activity_evidence(&visible, freshness);
+        // A viewer overlay (`skip_state_update`) explains the chunk without
+        // being evidence: the previous state, its pending candidate and its
+        // evidence age stay as they are, and the bytes are not a process
+        // fallback.
+        let viewer_open = self.viewer_open(&visible, hit.as_ref(), has_process_activity);
+        let hit = hit.filter(|hit| !hit.skip);
         // Output that changes no screen text restates the visible screen: a
         // dialog that still wins it is no process evidence. Weak blockers and a
         // title blocker alone stay with the byte fallback, because loose text
@@ -770,15 +737,15 @@ impl Detector {
         // winner `tick` observes) only while the screen alone still names a
         // dialog.
         let hit = hit.or_else(|| {
-            (has_process_activity && !freshness.screen)
+            (has_process_activity && !freshness.screen && !viewer_open)
                 .then(|| self.restated_dialog_evidence(&visible))
                 .flatten()
         });
-        let has_structured_evidence = hit.is_some();
+        let has_structured_evidence = hit.is_some() || viewer_open;
         // Output that changes no region and applies no event restates the
         // held evidence, so it does not refresh its age.
         let region_changed = freshness.screen || freshness.osc_title || freshness.osc_progress;
-        if applied_osc_evidence || (has_structured_evidence && region_changed) {
+        if applied_osc_evidence || (hit.is_some() && region_changed) {
             self.last_evidence_at = Some(now);
         }
 
@@ -821,6 +788,29 @@ impl Detector {
             self.context_dirty = true;
         }
         transitions
+    }
+
+    /// Whether a viewer overlay covers the screen: `winner` is the chunk's
+    /// winner. Output that redraws the viewer's frame without changing its
+    /// text leaves the rule out of the fresh context, so with no winner the
+    /// whole context decides.
+    fn viewer_open(
+        &self,
+        visible: &VisibleLines,
+        winner: Option<&ManifestEvidenceHit>,
+        bytes_flowing: bool,
+    ) -> bool {
+        if let Some(hit) = winner {
+            return hit.skip;
+        }
+        bytes_flowing
+            && self
+                .manifest
+                .as_deref()
+                .is_some_and(Manifest::uses_skip_state)
+            && self
+                .activity_evidence(visible, ContextFreshness::all())
+                .is_some_and(|hit| hit.skip)
     }
 
     /// The blocker winner of the whole context while the screen alone still
@@ -1220,7 +1210,10 @@ impl Detector {
         let Some(held) = self.program_status.as_ref() else {
             return false;
         };
-        let screen_hit = self.manifest_evidence(visible, ContextFreshness::all(), false, false);
+        // A viewer overlay is no screen winner, so it never starts the clock.
+        let screen_hit = self
+            .manifest_evidence(visible, ContextFreshness::all(), false, false)
+            .filter(|hit| !hit.skip);
         let disagrees = disagrees_with_record(held, screen_hit.as_ref());
         if disagrees {
             let since = *self.disagreement_since.get_or_insert(now);
@@ -1312,11 +1305,15 @@ impl Detector {
             if let Some(hit) = &screen_hit {
                 self.sight_visible_blocker(hit);
             }
+            // A viewer overlay keeps the previous state; `state.tick` below
+            // still refreshes it.
             if let Some(mut hit) = overlay_program_status(
                 self.effective_record(),
                 self.program_status_at_ms,
                 screen_hit,
-            ) {
+            )
+            .filter(|hit| !hit.skip)
+            {
                 // A stale record arbitrates as absent, so a screen hit
                 // computed while the fallback lasts carries it.
                 if self.stale.is_some() {
@@ -1368,7 +1365,7 @@ impl Detector {
             let visible = self.cache.holder();
             let idle_hit = || {
                 self.manifest_evidence(&visible, ContextFreshness::all(), false, false)
-                    .filter(|hit| hit.evidence.activity == AgentActivity::Idle)
+                    .filter(|hit| hit.evidence.activity == AgentActivity::Idle && !hit.skip)
             };
             let screen_idle =
                 || idle_hit().is_some_and(|hit| hit.evidence.source == StateSource::Screen);
@@ -1648,13 +1645,6 @@ impl Detector {
     }
 }
 
-/// Sequence points of the latest arrival of the title and of the screen text.
-#[derive(Debug, Default, Clone, Copy)]
-struct Arrivals {
-    title: u64,
-    screen: u64,
-}
-
 /// The text an agent's approval notice starts with.
 const APPROVAL_NOTICE_PREFIX: &str = "approval requested";
 
@@ -1668,249 +1658,6 @@ fn is_approval_notice(text: &str) -> bool {
     })
 }
 
-/// What the program-status layer tells a manifest match.
-#[derive(Debug, Default, Clone, Copy)]
-struct RecordGate {
-    /// A record is held, which enables the rules that override it.
-    held: bool,
-    /// The release gate is open, which skips the `below_authority` rules.
-    authority_open: bool,
-}
-
-/// The winning manifest evidence over explicit context pieces: the pure,
-/// shared counterpart of [`Detector::manifest_evidence`], for the same
-/// borrow-split reason as [`match_context_for`]. `program_status_held`
-/// enables the rules that override a record; readiness passes `false`, so a
-/// record never releases a prompt. `authority_open` skips the `below_authority`
-/// rules; readiness passes `false`, so those rules still release a prompt.
-fn manifest_hit(
-    manifest: &Manifest,
-    rows: ScreenRows<'_>,
-    latest_title: Option<&str>,
-    latest_progress: Option<&str>,
-    arrivals: Arrivals,
-    freshness: ContextFreshness,
-    gate: RecordGate,
-) -> Option<ManifestEvidenceHit> {
-    let context = match_context_for(manifest, rows, latest_title, latest_progress, freshness)
-        .with_program_status_held(gate.held)
-        .with_authority_open(gate.authority_open);
-    let matched = manifest.match_context(&context)?;
-    let source = manifest_source(&matched.region);
-    if matched.activity == AgentActivity::Blocked
-        && matched.visible_blocker
-        && !is_visible_manifest_source(source)
-    {
-        return None;
-    }
-
-    // Arrival sequence for eligible idle sources; other sources cannot
-    // release strict initial input.
-    let arrival = match source {
-        StateSource::OscTitle => arrivals.title,
-        StateSource::Screen => arrivals.screen,
-        StateSource::OscProgress
-        | StateSource::Process
-        | StateSource::Report
-        | StateSource::Unknown => 0,
-    };
-
-    Some(ManifestEvidenceHit {
-        evidence: ActivityEvidence {
-            activity: matched.activity,
-            source,
-            blocked_kind: None,
-            error: None,
-            fallback: false,
-        },
-        visible_blocker: matched.visible_blocker,
-        overrides_program_status: matched.overrides_program_status,
-        arrival,
-    })
-}
-
-/// Observer behind one observed screen segment under strict `manifest_idle`
-/// readiness.
-///
-/// It stamps screen freshness into the detector's own sequence counters and
-/// re-arms the idle barrier when the full context at an observation names a
-/// visible blocker — the same barrier the whole-detector path keeps — using
-/// only disjoint borrows so the screen can be fed while it writes.
-struct ReadinessObserver<'sight> {
-    manifest: Option<&'sight Manifest>,
-    latest_title: Option<&'sight str>,
-    latest_progress: Option<&'sight str>,
-    title_arrival: u64,
-    strict_seq: &'sight mut u64,
-    screen_seq: &'sight mut u64,
-    idle_barrier: &'sight mut u64,
-    baseline: String,
-}
-
-impl ReadinessObserver<'_> {
-    /// Observes the grid at one control-action boundary (or the segment
-    /// tail): freshness comes from the text the boundary sees or a redraw
-    /// since the previous observation, and the barrier re-arms on a visible
-    /// blocker.
-    fn observe(&mut self, rows: ScreenRows<'_>, observed: ScreenObservation) {
-        let text = lines::recent_text(rows.get());
-        let changed = text != self.baseline || observed.drew_chars;
-        self.baseline = text;
-        // OSC changes are sighted by the outer pipeline. An unchanged grid
-        // cannot introduce a blocker between those ordered OSC arrivals.
-        if !changed {
-            return;
-        }
-        *self.strict_seq += 1;
-        *self.screen_seq = *self.strict_seq;
-
-        let hit = self.manifest.and_then(|manifest| {
-            manifest_hit(
-                manifest,
-                rows,
-                self.latest_title,
-                self.latest_progress,
-                Arrivals {
-                    title: self.title_arrival,
-                    screen: *self.screen_seq,
-                },
-                ContextFreshness::all(),
-                RecordGate::default(),
-            )
-        });
-        if hit.is_some_and(|hit| {
-            hit.evidence.activity == AgentActivity::Blocked && hit.visible_blocker
-        }) {
-            *self.idle_barrier = *self.strict_seq;
-        }
-    }
-}
-
-/// Region name of the program-status preview in `session.detection`.
-const PROGRAM_STATUS_REGION: &str = "program_status";
-
-/// Whether the held record disagrees with the screen winner evaluated
-/// without the record. The window governs only the no-dialog direction; a
-/// known dialog still wins at once through the arbitration itself. No screen
-/// winner means no fallback: the clock does not run.
-fn disagrees_with_record(
-    record: &ProgramStatusRecord,
-    screen: Option<&ManifestEvidenceHit>,
-) -> bool {
-    let Some(hit) = screen else {
-        return false;
-    };
-    let screen = hit.evidence.activity;
-    match record.state {
-        ProgramState::Blocked(_) => {
-            // An agreeing dialog or weak blocker keeps the record; the
-            // fallback covers the cases where the screen reads idle or
-            // working while nothing waits.
-            !matches!(screen, AgentActivity::Blocked)
-        }
-        ProgramState::Working => {
-            matches!(
-                screen,
-                AgentActivity::Blocked if !hit.visible_blocker
-            )
-        }
-        ProgramState::Done | ProgramState::Idle | ProgramState::Error => {
-            matches!(screen, AgentActivity::Working)
-        }
-    }
-}
-
-/// The closed class of the error `record` reports, when it reports one.
-fn error_class_of(record: &ProgramStatusRecord) -> Option<AgentErrorClass> {
-    (record.state == ProgramState::Error).then(|| {
-        record
-            .error_text
-            .as_ref()
-            .map_or(AgentErrorClass::Other, |text| {
-                classify_provider_error(text.as_str())
-            })
-    })
-}
-
-/// Arbitrates the screen winner with the held program-status record.
-///
-/// A visible blocker wins over every record. Over a `blocked` record only a
-/// screen dialog is the reported source; a title blocker or no blocker reports
-/// the record. Otherwise a
-/// winner whose rule overrides the record stays the screen result; any other
-/// screen result yields to the record: `working` reads working, and `done`,
-/// `idle` and `error` read idle (a failed turn leaves the program at its
-/// prompt). With no record the screen winner is returned as is. The record is
-/// included whatever the chunk's freshness: it is a state, not an event.
-///
-/// An `error` record yields the closed [`AgentErrorClass`] of its `msg` text
-/// and the wall-clock time the record was first applied with that class (a
-/// restated record keeps it, so `agent_error_age` does not reset); the text
-/// itself stays in the record and never reaches the evidence.
-fn overlay_program_status(
-    record: Option<&ProgramStatusRecord>,
-    applied_at_ms: Option<u64>,
-    screen: Option<ManifestEvidenceHit>,
-) -> Option<ManifestEvidenceHit> {
-    let Some(record) = record else {
-        return screen;
-    };
-    let blocked_kind = match record.state {
-        ProgramState::Blocked(kind) => Some(kind.map_or(BlockedKind::Unspecified, blocked_kind_of)),
-        _ => None,
-    };
-    let error = error_class_of(record).map(|class| AgentErrorCondition {
-        class,
-        at_ms: applied_at_ms.unwrap_or_default(),
-    });
-    let from_record = |activity, visible_blocker| ManifestEvidenceHit {
-        evidence: ActivityEvidence {
-            activity,
-            source: StateSource::OscProgress,
-            blocked_kind,
-            error,
-            fallback: false,
-        },
-        visible_blocker,
-        overrides_program_status: false,
-        arrival: 0,
-    };
-    match record.state {
-        // A dialog on the screen is the more specific evidence of the same
-        // state, so the screen is the reported source when both say blocked; a
-        // title blocker is not a dialog and the record stays the source.
-        ProgramState::Blocked(_) => {
-            let dialog = screen.filter(|hit| {
-                hit.evidence.activity == AgentActivity::Blocked
-                    && hit.visible_blocker
-                    && hit.evidence.source == StateSource::Screen
-            });
-            Some(match dialog {
-                Some(mut hit) => {
-                    hit.evidence.blocked_kind = blocked_kind;
-                    hit
-                }
-                None => from_record(AgentActivity::Blocked, true),
-            })
-        }
-        state => {
-            if let Some(hit) = screen.filter(|hit| {
-                (hit.evidence.activity == AgentActivity::Blocked && hit.visible_blocker)
-                    || hit.overrides_program_status
-            }) {
-                return Some(hit);
-            }
-            Some(match state {
-                ProgramState::Working => from_record(AgentActivity::Working, false),
-                // A failed turn leaves the program at its prompt: `idle` is the
-                // closest existing activity, and the closed `agent_error`
-                // carried in the evidence states that the turn failed.
-                _ => from_record(AgentActivity::Idle, false),
-            })
-        }
-    }
-}
-
 /// Nanoseconds in one millisecond, for the wire timestamp of an error record.
 const NANOS_PER_MILLI: i128 = 1_000_000;
 
@@ -1919,138 +1666,6 @@ const NANOS_PER_MILLI: i128 = 1_000_000;
 fn wall_clock_ms() -> u64 {
     let nanos = ::time::OffsetDateTime::now_utc().unix_timestamp_nanos();
     u64::try_from(nanos / NANOS_PER_MILLI).unwrap_or_default()
-}
-
-/// The protocol spelling of a record's blocked kind.
-fn blocked_kind_of(kind: RecordKind) -> BlockedKind {
-    match kind {
-        RecordKind::Permission => BlockedKind::Permission,
-        RecordKind::Question => BlockedKind::Question,
-        RecordKind::Auth => BlockedKind::Auth,
-    }
-}
-
-/// A manifest match with the strict-latch inputs `input_ready` and the feed
-/// path need: the winning evidence, whether it names a visible blocker, and
-/// the arrival sequence of the winning source.
-#[derive(Debug, Clone, Copy)]
-struct ManifestEvidenceHit {
-    evidence: ActivityEvidence,
-    visible_blocker: bool,
-    /// The winning rule beats a non-blocked program-status record.
-    overrides_program_status: bool,
-    /// Sequence point of the winning source's most recent real arrival: the
-    /// title's receipt for `osc_title`, the last screen text change for the
-    /// screen regions.
-    arrival: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ContextFreshness {
-    screen: bool,
-    osc_title: bool,
-    osc_progress: bool,
-}
-
-impl ContextFreshness {
-    fn all() -> Self {
-        Self {
-            screen: true,
-            osc_title: true,
-            osc_progress: true,
-        }
-    }
-
-    fn includes(self, region: &ManifestRegion) -> bool {
-        match region {
-            ManifestRegion::OscTitle => self.osc_title,
-            ManifestRegion::OscProgress => self.osc_progress,
-            ManifestRegion::WholeRecent
-            | ManifestRegion::BottomLines(_)
-            | ManifestRegion::BottomNonEmptyLines(_)
-            | ManifestRegion::TopNonEmptyLines(_)
-            | ManifestRegion::LastNonEmptyAbovePromptBox
-            | ManifestRegion::AfterLastPromptMarker
-            | ManifestRegion::PromptBoxBody
-            | ManifestRegion::AfterLastHorizontalRule => self.screen,
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct ProcessActivityScanner {
-    state: ProcessActivityState,
-}
-
-impl ProcessActivityScanner {
-    fn observe(&mut self, bytes: &[u8]) -> bool {
-        let mut has_activity = false;
-
-        for &byte in bytes {
-            match self.state {
-                ProcessActivityState::Ground => match byte {
-                    ESC => self.state = ProcessActivityState::Escape,
-                    _ => has_activity = true,
-                },
-                ProcessActivityState::Escape => match byte {
-                    b']' => self.state = ProcessActivityState::OscString,
-                    ESC => self.state = ProcessActivityState::Escape,
-                    _ => {
-                        self.state = ProcessActivityState::Ground;
-                        has_activity = true;
-                    }
-                },
-                ProcessActivityState::OscString => match byte {
-                    BEL => self.state = ProcessActivityState::Ground,
-                    ESC => self.state = ProcessActivityState::OscStringEscape,
-                    _ => {}
-                },
-                ProcessActivityState::OscStringEscape => match byte {
-                    b'\\' => self.state = ProcessActivityState::Ground,
-                    b']' => self.state = ProcessActivityState::OscString,
-                    ESC => self.state = ProcessActivityState::OscStringEscape,
-                    _ => self.state = ProcessActivityState::Ground,
-                },
-            }
-        }
-
-        has_activity
-    }
-
-    fn reset(&mut self) {
-        self.state = ProcessActivityState::Ground;
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum ProcessActivityState {
-    #[default]
-    Ground,
-    Escape,
-    OscString,
-    OscStringEscape,
-}
-
-fn manifest_source(region: &ManifestRegion) -> StateSource {
-    match region {
-        ManifestRegion::OscTitle => StateSource::OscTitle,
-        ManifestRegion::OscProgress => StateSource::OscProgress,
-        ManifestRegion::WholeRecent
-        | ManifestRegion::BottomLines(_)
-        | ManifestRegion::BottomNonEmptyLines(_)
-        | ManifestRegion::TopNonEmptyLines(_)
-        | ManifestRegion::LastNonEmptyAbovePromptBox
-        | ManifestRegion::AfterLastPromptMarker
-        | ManifestRegion::PromptBoxBody
-        | ManifestRegion::AfterLastHorizontalRule => StateSource::Screen,
-    }
-}
-
-fn is_visible_manifest_source(source: StateSource) -> bool {
-    matches!(
-        source,
-        StateSource::OscTitle | StateSource::OscProgress | StateSource::Screen
-    )
 }
 
 fn push_transition(

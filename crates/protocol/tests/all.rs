@@ -3,6 +3,8 @@
 //! and every test keeps the module path of the file it lives in, so a review
 //! finds a test where it always lived.
 
+#[path = "detection_explain.rs"]
+mod detection_explain;
 #[path = "field_policy.rs"]
 mod field_policy;
 #[path = "host_record_previous.rs"]
