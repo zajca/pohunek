@@ -27,6 +27,7 @@ mod screen_context;
 mod usage_limit;
 
 use latch::{ChunkLatch, OscChanges};
+use osc::evaluated_title;
 use screen_context::{match_context_for, EvaluationCache, ScreenRows, VisibleLines};
 
 pub use machine::{ActivityEvidence, ActivityTransition, DetectionConfig, StateMachine};
@@ -84,7 +85,7 @@ pub struct DetectorConfig {
     ///
     /// An agent that echoes this name as its whole OSC title reports no state
     /// through it: the title is owner text, so the title region is withheld
-    /// from manifest evaluation (see [`launch_name_echo`]).
+    /// from manifest evaluation (see [`osc::launch_name_echo`]).
     pub launch_name: Option<Arc<str>>,
     /// The release the launch of this runtime generation probed, for the
     /// session's own runtime; `None` when unprobed or not the own runtime.
@@ -1645,26 +1646,6 @@ impl Detector {
             )
         })
     }
-}
-
-/// Whether `title` echoes the launch name: the whole title is the name, or it
-/// starts with the name followed by `-` (an agent's rename of a colliding name, such as
-/// `alpha-iterative-muffin`).
-///
-/// The match is anchored at the start of the whole title. Screen regions are
-/// never filtered: a name equal to a real dialog footer would otherwise hide
-/// the real dialog.
-fn launch_name_echo(title: &str, launch_name: &str) -> bool {
-    title == launch_name
-        || title
-            .strip_prefix(launch_name)
-            .is_some_and(|rest| rest.starts_with('-'))
-}
-
-/// The OSC title the manifest evaluates: none when the agent only echoes the
-/// name the launch gave it. The raw title stays available to previews.
-fn evaluated_title<'a>(title: Option<&'a str>, launch_name: Option<&str>) -> Option<&'a str> {
-    title.filter(|title| launch_name.is_none_or(|name| !launch_name_echo(title, name)))
 }
 
 /// Sequence points of the latest arrival of the title and of the screen text.

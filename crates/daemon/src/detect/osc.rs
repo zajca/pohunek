@@ -11,6 +11,29 @@ const PERCENT_HEX_DIGITS: usize = 2;
 const HEX_HIGH_NIBBLE_SHIFT: u8 = 4;
 const HEX_ALPHA_OFFSET: u8 = 10;
 
+/// Whether `title` echoes the launch name: the whole title is the name, or it
+/// starts with the name followed by `-` (an agent's rename of a colliding name, such as
+/// `alpha-iterative-muffin`).
+///
+/// The match is anchored at the start of the whole title. Screen regions are
+/// never filtered: a name equal to a real dialog footer would otherwise hide
+/// the real dialog.
+pub(super) fn launch_name_echo(title: &str, launch_name: &str) -> bool {
+    title == launch_name
+        || title
+            .strip_prefix(launch_name)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// The OSC title the manifest evaluates: none when the agent only echoes the
+/// name the launch gave it. The raw title stays available to previews.
+pub(super) fn evaluated_title<'a>(
+    title: Option<&'a str>,
+    launch_name: Option<&str>,
+) -> Option<&'a str> {
+    title.filter(|title| launch_name.is_none_or(|name| !launch_name_echo(title, name)))
+}
+
 /// The info-journal target of a 7501 record the detector cannot map.
 const UNMAPPED_PROGRAM_STATUS_TARGET: &str = "session.program_status.unmapped";
 
