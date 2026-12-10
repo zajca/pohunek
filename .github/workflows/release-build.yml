@@ -218,13 +218,13 @@ jobs:
           persist-credentials: false
 
       - name: Install Python for Hermes release verification
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install uv for Hermes release verification
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
@@ -353,7 +353,7 @@ jobs:
           done
 
       - name: Provision locked Hermes runtime
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         id: hermes
         shell: bash
         run: |
@@ -361,6 +361,9 @@ jobs:
           hermes_bin="$(scripts/provision-hermes-compat "$RUNNER_TEMP/hermes-compat")"
           printf 'bin=%s\n' "$hermes_bin" >> "$GITHUB_OUTPUT"
 
+      # Both Hermes steps run on a tag release and on the nightly tier, never on
+      # an ordinary pull-request rehearsal (they provision Python, uv and the
+      # pinned Hermes source). The gate needs no signed catalog, see below.
       # The gate and the packaged smoke install the operator plugin from the
       # Hermes runtime package through the archive's own daemon. This archive
       # does not carry the signed release catalog yet (the evidence workflow
@@ -369,7 +372,7 @@ jobs:
       # anchor only the smoke's private prefix trusts; the archive's
       # production anchor is untouched.
       - name: Verify packaged daemon against pinned Hermes
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         shell: bash
         env:
           HERMES_BIN: ${{ steps.hermes.outputs.bin }}
@@ -467,13 +470,13 @@ jobs:
         run: test "$(uname -m)" = "aarch64"
 
       - name: Install Python for Hermes release verification
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install uv for Hermes release verification
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
@@ -586,7 +589,7 @@ jobs:
           done
 
       - name: Provision locked Hermes runtime
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         id: hermes
         shell: bash
         run: |
@@ -594,6 +597,9 @@ jobs:
           hermes_bin="$(scripts/provision-hermes-compat "$RUNNER_TEMP/hermes-compat")"
           printf 'bin=%s\n' "$hermes_bin" >> "$GITHUB_OUTPUT"
 
+      # Both Hermes steps run on a tag release and on the nightly tier, never on
+      # an ordinary pull-request rehearsal (they provision Python, uv and the
+      # pinned Hermes source). The gate needs no signed catalog, see below.
       # The gate and the packaged smoke install the operator plugin from the
       # Hermes runtime package through the archive's own daemon. This archive
       # does not carry the signed release catalog yet (the evidence workflow
@@ -602,7 +608,7 @@ jobs:
       # anchor only the smoke's private prefix trusts; the archive's
       # production anchor is untouched.
       - name: Verify packaged daemon against pinned Hermes
-        if: ${{ inputs.mode == 'release' && contains(matrix.components, 'daemon') }}
+        if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         shell: bash
         env:
           HERMES_BIN: ${{ steps.hermes.outputs.bin }}
