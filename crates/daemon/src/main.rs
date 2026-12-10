@@ -1143,7 +1143,10 @@ async fn build_session_registry(
             }
             apply_service_settings(&mut config, &service);
             config.session_tmp_root = Some(configured_store_tmp_root(&service, store_path)?);
+            #[cfg(target_os = "linux")]
             let memory = native_memory_bounds(&service)?;
+            #[cfg(target_os = "macos")]
+            let memory = native_memory_bounds(&service);
             let (supervisor, worker_logs, native_memory) =
                 native_supervisor(&service, paths, memory.slice).await?;
             let (runtime, memory_diagnostics) =
@@ -1403,14 +1406,7 @@ async fn native_supervisor(
     // The bounds are runtime properties of the slice, set before any worker
     // generation starts, so editing service.toml and restarting the daemon is
     // enough to change or remove them.
-    if supervisor.reconcile_slice_memory(slice_memory).await? {
-        info!(
-            memory.high = ?slice_memory.high,
-            memory.max = ?slice_memory.max,
-            memory.swap_max = ?slice_memory.swap_max,
-            "applied the sessions slice memory bounds"
-        );
-    }
+    pohunek_daemon::memory_live::reconcile_slice_memory(&supervisor, slice_memory).await?;
     let sampler = MemorySampler::host().map_err(std::io::Error::other)?;
     let backend = MemoryBackend::Systemd(Arc::new(SystemdEffectiveMemory::new(
         supervisor.clone(),
@@ -1458,14 +1454,14 @@ fn native_memory_bounds(
 #[cfg(target_os = "macos")]
 fn native_memory_bounds(
     service: &ServiceConfig,
-) -> Result<pohunek_daemon::memory_bounds::ResolvedMemoryBounds, DaemonError> {
+) -> pohunek_daemon::memory_bounds::ResolvedMemoryBounds {
     if !service.memory_bounds().is_empty() {
         warn!("service.toml [memory_bounds] is ignored: launchd enforces no per-job memory bound");
     }
-    Ok(pohunek_daemon::memory_bounds::ResolvedMemoryBounds {
+    pohunek_daemon::memory_bounds::ResolvedMemoryBounds {
         session: MemoryLimits::NONE,
         slice: MemoryLimits::NONE,
-    })
+    }
 }
 
 /// The service manager `PATH` the daemon follows, when its job inherits it.

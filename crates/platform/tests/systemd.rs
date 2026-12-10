@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use pohunek_platform::supervisor::systemd::{
     render_daemon_unit, render_sessions_slice, unit_environment, user_manager_environment,
-    SystemdDaemon, SystemdSupervisor,
+    SliceMemoryOutcome, SystemdDaemon, SystemdSupervisor,
 };
 use pohunek_platform::supervisor::{
     DaemonSupervisor, Error, ExitEvidence, JobDefinition, JobExit, JobSpec, MemoryLimits,
@@ -573,31 +573,6 @@ async fn memory_bounds_reach_the_worker_unit_and_the_slice() {
         .expect("read the cleared bounds");
     assert_eq!(effective.slice, Some(MemoryLimits::NONE));
 
-    // Reconciling touches the manager only when the slice differs: an
-    // unbounded slice with no bounds configured stays untouched, and bounds
-    // removed from the configuration are reset.
-    assert!(!supervisor
-        .reconcile_slice_memory(MemoryLimits::NONE)
-        .await
-        .expect("reconcile an unbounded slice"));
-    assert!(supervisor
-        .reconcile_slice_memory(slice_limits)
-        .await
-        .expect("reconcile bounds in"));
-    assert!(!supervisor
-        .reconcile_slice_memory(slice_limits)
-        .await
-        .expect("reconcile the same bounds again"));
-    assert!(supervisor
-        .reconcile_slice_memory(MemoryLimits::NONE)
-        .await
-        .expect("reconcile bounds out"));
-    let effective = supervisor
-        .effective_memory()
-        .await
-        .expect("read the reset bounds");
-    assert_eq!(effective.slice, Some(MemoryLimits::NONE));
-
     assert!(matches!(
         supervisor
             .apply_slice_memory(MemoryLimits {
@@ -608,6 +583,115 @@ async fn memory_bounds_reach_the_worker_unit_and_the_slice() {
             .await,
         Err(Error::InvalidDefinition { .. })
     ));
+    supervisor.retire(&id).await.expect("retire worker");
+}
+
+#[tokio::test]
+#[ignore = "requires POHUNEK_SYSTEMD_E2E=1 and a systemd user manager"]
+async fn slice_reconcile_holds_back_bounds_below_the_live_usage() {
+    const MIB: u64 = 1024 * 1024;
+    require_e2e();
+    let installation = Installation::new();
+    let supervisor = installation.supervisor().await;
+    let id = worker_id("abcd2347");
+    let definition = fixture(installation.root.path(), "ready");
+    supervisor
+        .start(&id, &definition)
+        .await
+        .expect("start a worker");
+    wait_for(&supervisor, &id, |observation| {
+        observation.state == ServiceState::Running
+    })
+    .await;
+    let slice = installation.namespace.sessions_slice();
+    let slice_limits = MemoryLimits {
+        high: Some(3072 * MIB),
+        max: Some(4096 * MIB),
+        swap_max: Some(1024 * MIB),
+    };
+
+    // Reconciling touches the manager only when the slice differs: an
+    // unbounded slice with no bounds configured stays untouched, and bounds
+    // removed from the configuration are reset.
+    let unchanged = SliceMemoryOutcome {
+        changed: false,
+        held_back: Vec::new(),
+    };
+    let changed = SliceMemoryOutcome {
+        changed: true,
+        held_back: Vec::new(),
+    };
+    assert_eq!(
+        supervisor
+            .reconcile_slice_memory(MemoryLimits::NONE)
+            .await
+            .expect("reconcile an unbounded slice"),
+        unchanged
+    );
+    assert_eq!(
+        supervisor
+            .reconcile_slice_memory(slice_limits)
+            .await
+            .expect("reconcile bounds in"),
+        changed
+    );
+    assert_eq!(
+        supervisor
+            .reconcile_slice_memory(slice_limits)
+            .await
+            .expect("reconcile the same bounds again"),
+        unchanged
+    );
+
+    // The worker sits in the slice, so a bound below what the slice holds is
+    // held back instead of reclaiming and OOM-killing the live session; the
+    // bounds that fit are still applied.
+    let accounted = show(&slice, &["MemoryCurrent"])
+        .get("MemoryCurrent")
+        .is_some_and(|value| value.parse::<u64>().is_ok());
+    if accounted {
+        let outcome = supervisor
+            .reconcile_slice_memory(MemoryLimits {
+                high: Some(1),
+                max: Some(1),
+                swap_max: Some(2048 * MIB),
+            })
+            .await
+            .expect("reconcile bounds below the usage");
+        assert_eq!(
+            outcome,
+            SliceMemoryOutcome {
+                changed: true,
+                held_back: vec!["MemoryHigh", "MemoryMax"],
+            }
+        );
+        let effective = supervisor
+            .effective_memory()
+            .await
+            .expect("read the guarded bounds");
+        assert_eq!(
+            effective.slice,
+            Some(MemoryLimits {
+                high: slice_limits.high,
+                max: slice_limits.max,
+                swap_max: Some(2048 * MIB),
+            })
+        );
+    }
+
+    assert!(
+        supervisor
+            .reconcile_slice_memory(MemoryLimits::NONE)
+            .await
+            .expect("reconcile bounds out")
+            .changed
+    );
+    let effective = supervisor
+        .effective_memory()
+        .await
+        .expect("read the reset bounds");
+    assert_eq!(effective.slice, Some(MemoryLimits::NONE));
+
     supervisor.retire(&id).await.expect("retire worker");
 }
 

@@ -217,6 +217,18 @@ fn memory_watch_keys_default_validate_and_round_trip() {
             "available_warn_percent = 98",
             "memory_watch.available_warn_percent",
         ),
+        (
+            "psi_full_avg60_critical_percent = 5",
+            "memory_watch.psi_full_avg60_critical_percent",
+        ),
+        (
+            "psi_some_avg60_warn_percent = 3",
+            "memory_watch.psi_some_avg60_warn_percent",
+        ),
+        (
+            "clear_margin_percent = 10",
+            "memory_watch.psi_full_avg60_critical_percent",
+        ),
     ] {
         match fixture.load(&with_table(&format!("[memory_watch]\n{line}"))) {
             Err(ConfigError::InconsistentMemorySettings { key: rejected, .. }) => {

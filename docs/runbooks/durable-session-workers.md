@@ -52,6 +52,10 @@ The output must list `memory`. Keep `session_high` below `session_max` so the
 kernel throttles a worker before it kills it. Slice bounds take effect after a
 daemon restart, which also resets a slice whose bounds were removed from
 `service.toml`; they are runtime properties that last until logout or reboot.
+A slice bound below the memory or swap the live sessions hold is not applied
+(the daemon logs a warning and `memory_bounds` stays `warn`): lowering a live
+`MemoryMax` under its usage would OOM-kill the sessions. Restart the daemon once
+they use less.
 A worker keeps the bounds it started with, so a change reaches
 only new worker generations; `pohunek doctor` reports `memory_bounds` as `warn`
 while a live worker runs under older bounds. `memory_pressure` in

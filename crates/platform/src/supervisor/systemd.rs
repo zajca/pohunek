@@ -315,30 +315,45 @@ impl SystemdSupervisor {
     ///
     /// A host without bounds therefore never gets a runtime property, while a
     /// slice that still carries bounds an earlier configuration set is reset
-    /// to `infinity` when the configuration names none. Returns whether the
-    /// slice was changed.
+    /// to `infinity` when the configuration names none.
+    ///
+    /// The live workers already sit in the slice, so a bound below the memory
+    /// or swap the slice holds now would reclaim and then OOM-kill them. Such a
+    /// bound is held back: the slice keeps its current value for that property
+    /// and the outcome names it, so a later call applies it once usage allows.
+    /// A slice whose usage the manager does not report is not guarded.
     ///
     /// # Errors
     ///
     /// Returns a typed error when the manager is unreachable or rejects the
     /// properties.
-    pub async fn reconcile_slice_memory(&self, limits: MemoryLimits) -> Result<bool, Error> {
+    pub async fn reconcile_slice_memory(
+        &self,
+        limits: MemoryLimits,
+    ) -> Result<SliceMemoryOutcome, Error> {
         const OPERATION: &str = "reconcile_slice_memory";
 
         let slice = self.namespace.sessions_slice();
-        let current = match self.bus.get_unit(&slice).await {
+        let (current, usage) = match self.bus.get_unit(&slice).await {
             Ok(path) => {
                 let unit = self.bus.proxy(path, SLICE_INTERFACE, OPERATION).await?;
-                read_memory_limits(&unit, OPERATION).await?
+                match read_memory_limits(&unit, OPERATION).await? {
+                    Some(current) => (Some(current), read_memory_usage(&unit, OPERATION).await?),
+                    None => (None, SliceUsage::default()),
+                }
             }
-            Err(source) if classify(&source) == Fault::Missing => None,
+            Err(source) if classify(&source) == Fault::Missing => (None, SliceUsage::default()),
             Err(source) => return Err(bus_error(OPERATION, source)),
         };
-        if current.unwrap_or(MemoryLimits::NONE) == limits {
-            return Ok(false);
+        let current = current.unwrap_or(MemoryLimits::NONE);
+        let (target, held_back) = guard_slice_limits(current, limits, usage);
+        if target != current {
+            self.apply_slice_memory(target).await?;
         }
-        self.apply_slice_memory(limits).await?;
-        Ok(true)
+        Ok(SliceMemoryOutcome {
+            changed: target != current,
+            held_back,
+        })
     }
 
     /// Reads the memory bounds the manager applies to the sessions slice and to
@@ -1382,6 +1397,85 @@ async fn read_memory_limits(
         }
     }
     Ok(Some(limits))
+}
+
+/// What the manager reports the sessions slice holds now; `None` when it does
+/// not account the figure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SliceUsage {
+    memory: Option<u64>,
+    swap: Option<u64>,
+}
+
+/// Reads `MemoryCurrent` and `MemorySwapCurrent` of a slice. systemd reports
+/// `infinity` for a figure it does not account, and an older manager has no
+/// swap figure at all.
+async fn read_memory_usage(
+    unit: &zbus::Proxy<'_>,
+    operation: &'static str,
+) -> Result<SliceUsage, Error> {
+    let mut usage = SliceUsage::default();
+    for (name, slot) in [
+        ("MemoryCurrent", &mut usage.memory),
+        ("MemorySwapCurrent", &mut usage.swap),
+    ] {
+        match unit.get_property::<u64>(name).await {
+            Ok(value) => *slot = (value != MEMORY_INFINITY).then_some(value),
+            Err(source) if name == "MemorySwapCurrent" && is_unknown_property(&source) => {}
+            Err(source) => return Err(bus_error(operation, source)),
+        }
+    }
+    Ok(usage)
+}
+
+/// Picks the limits to apply to a slice that holds `usage`: every wanted bound
+/// below the usage it limits keeps the slice's `current` value instead.
+/// Returns the limits to apply and the names of the properties held back.
+fn guard_slice_limits(
+    current: MemoryLimits,
+    wanted: MemoryLimits,
+    usage: SliceUsage,
+) -> (MemoryLimits, Vec<&'static str>) {
+    let mut target = wanted;
+    let mut held_back = Vec::new();
+    for (name, slot, kept, used) in [
+        ("MemoryHigh", &mut target.high, current.high, usage.memory),
+        ("MemoryMax", &mut target.max, current.max, usage.memory),
+        (
+            "MemorySwapMax",
+            &mut target.swap_max,
+            current.swap_max,
+            usage.swap,
+        ),
+    ] {
+        if let (Some(bound), Some(used)) = (*slot, used) {
+            if bound < used {
+                *slot = kept;
+                held_back.push(name);
+            }
+        }
+    }
+    if target.validate().is_err() {
+        // Keeping a current value can leave `MemoryHigh` above `MemoryMax`.
+        let mut all = vec!["MemoryHigh", "MemoryMax", "MemorySwapMax"];
+        all.retain(|name| match *name {
+            "MemoryHigh" => wanted.high != current.high,
+            "MemoryMax" => wanted.max != current.max,
+            _ => wanted.swap_max != current.swap_max,
+        });
+        return (current, all);
+    }
+    (target, held_back)
+}
+
+/// The result of reconciling the sessions slice with the configured bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceMemoryOutcome {
+    /// The slice's properties were rewritten.
+    pub changed: bool,
+    /// Properties whose wanted bound is below the slice's current usage and
+    /// were left at their current value.
+    pub held_back: Vec<&'static str>,
 }
 
 /// The memory bounds the user manager applies, as `doctor` compares them with

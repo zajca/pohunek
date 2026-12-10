@@ -198,7 +198,8 @@ fn bounds_verdict(configured: ResolvedMemoryBounds, effective: &EffectiveMemory)
     if slice != configured.slice {
         problems.push(format!(
             "the sessions slice runs under {} but the configuration asks for {}; restart the \
-             daemon to apply the configuration",
+             daemon to apply the configuration (a bound below the memory the live sessions \
+             hold is held back until they use less)",
             describe(slice),
             describe(configured.slice)
         ));

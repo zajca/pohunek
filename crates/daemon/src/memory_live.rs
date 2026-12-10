@@ -7,14 +7,44 @@
 
 use pohunek_platform::process::{LinuxInspector, ProcessInspector};
 use pohunek_platform::supervisor::systemd::SystemdSupervisor;
-use pohunek_platform::supervisor::WorkerKey;
+use pohunek_platform::supervisor::{MemoryLimits, WorkerKey};
 use protocol::SessionId;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::memory_watch::{LiveSession, LiveSessionSource, LiveSessionsFuture};
 use crate::session::SessionRegistry;
 
 // Rust guideline compliant 2026-12-10
+
+/// Makes the sessions slice carry `limits` and logs what was applied and what
+/// was held back because the live sessions use more than the bound allows.
+///
+/// # Errors
+///
+/// Returns the platform error when the manager is unreachable or rejects the
+/// properties.
+pub async fn reconcile_slice_memory(
+    supervisor: &SystemdSupervisor,
+    limits: MemoryLimits,
+) -> Result<(), pohunek_platform::supervisor::Error> {
+    let outcome = supervisor.reconcile_slice_memory(limits).await?;
+    if outcome.changed {
+        info!(
+            memory.high = ?limits.high,
+            memory.max = ?limits.max,
+            memory.swap_max = ?limits.swap_max,
+            "applied the sessions slice memory bounds"
+        );
+    }
+    if !outcome.held_back.is_empty() {
+        warn!(
+            held_back = ?outcome.held_back,
+            "sessions slice memory bounds below the live sessions' usage were not applied; \
+             restart the daemon once they use less"
+        );
+    }
+    Ok(())
+}
 
 /// Live sessions found through the systemd user manager and the registry.
 #[derive(Debug, Clone)]

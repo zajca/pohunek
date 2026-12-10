@@ -384,6 +384,13 @@ impl MemoryWatch {
                 limit: "memory_watch.swap_free_warn_percent",
             });
         }
+        self.validate_clearing()
+    }
+
+    /// Every level must be able to clear: an "available" or "free swap"
+    /// threshold plus the margin stays within 100%, and a pressure threshold
+    /// lies strictly above the margin.
+    fn validate_clearing(&self) -> Result<(), ConfigError> {
         let margin = u16::from(self.clear_margin_percent);
         let clear_limits = [
             (
@@ -397,6 +404,25 @@ impl MemoryWatch {
         ];
         for (key, clears_at) in clear_limits {
             if clears_at > u16::from(MAX_MEMORY_WATCH_PERCENT) {
+                return Err(ConfigError::InconsistentMemorySettings {
+                    key,
+                    limit: "memory_watch.clear_margin_percent",
+                });
+            }
+        }
+        // A pressure level clears below its threshold minus the margin, which
+        // only exists for a threshold strictly above the margin.
+        for (key, threshold) in [
+            (
+                "memory_watch.psi_some_avg60_warn_percent",
+                self.psi_some_avg60_warn_percent,
+            ),
+            (
+                "memory_watch.psi_full_avg60_critical_percent",
+                self.psi_full_avg60_critical_percent,
+            ),
+        ] {
+            if threshold <= self.clear_margin_percent {
                 return Err(ConfigError::InconsistentMemorySettings {
                     key,
                     limit: "memory_watch.clear_margin_percent",

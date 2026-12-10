@@ -195,7 +195,11 @@ of physical RAM, resolved from `MemTotal` when the bound is applied. Every byte
 bound but a swap bound (which may be `0` to forbid swap) is at least 256 MiB,
 `high` must not exceed `max`, and `session_max` must
 not exceed `slice_max` when both are set. The daemon applies the slice bounds at
-every start, so edit the file and restart the daemon. Worker bounds apply to new
+every start, so edit the file and restart the daemon. The live workers already sit
+in the slice, so a slice bound below the memory or swap the slice holds at that
+moment is held back: the daemon logs a warning, keeps the slice's current value
+for that property, and `pohunek doctor` reports `memory_bounds` as `warn` until a
+later restart finds the sessions below the bound. Worker bounds apply to new
 worker generations only; a live worker keeps the bounds it started with, and
 `pohunek doctor` reports the difference. Enforcement needs the memory controller
 delegated to `user@<uid>.service`: `cgroup.controllers` in its cgroup directory
@@ -212,7 +216,8 @@ the `MemAvailable` thresholds (critical must sit below warn), and
 `swap_free_warn_percent = 25` and `swap_free_critical_percent = 10` set the free
 swap thresholds, which are ignored on a host without swap.
 `psi_some_avg60_warn_percent = 20` and `psi_full_avg60_critical_percent = 10`
-set the PSI `avg60` thresholds, ignored without `/proc/pressure/memory`.
+set the PSI `avg60` thresholds, ignored without `/proc/pressure/memory`; each
+must lie strictly above `clear_margin_percent`.
 `clear_margin_percent = 5` is the hysteresis a signal must clear before its level
 ends, `confirm_samples = 2` (`1..=10`) is the number of consecutive samples that
 debounce a level change, and `top_sessions = 3` (`1..=10`) is how many sessions
