@@ -19,13 +19,13 @@ use futures::StreamExt as _;
 use protocol::Request;
 use protocol::{
     method, AgentActivity, CwdSource, OutputOffset, RuntimeGeneration, SessionAdoptParams,
-    SessionDetectionParams, SessionDetectionResult, SessionDiffParams, SessionId, SessionInfo,
-    SessionInputParams, SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
-    SessionNewParams, SessionOutputParams, SessionReadFormat, SessionReadParams, SessionReadResult,
-    SessionReadSource, SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult,
-    SessionRenameParams, SessionResizeParams, SessionResumeParams, SessionRetentionParams,
-    SessionRetentionResult, SessionRuntimeIdentity, SessionScreenParams, SessionSetMetadataParams,
-    SessionState, SessionStopResult, SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind,
+    SessionDiffParams, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
+    SessionInputWait, SessionListFilter, SessionListParams, SessionNewParams, SessionOutputParams,
+    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
+    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
+    SessionResizeParams, SessionResumeParams, SessionRetentionParams, SessionRetentionResult,
+    SessionRuntimeIdentity, SessionScreenParams, SessionSetMetadataParams, SessionState,
+    SessionStopResult, SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind,
     SessionTurnProgress, SessionWaitParams, SessionWaitTurnParams, SessionWaitTurnReason,
     SessionWaitTurnResult, SessionWarningKind, StateSource, SubagentLifecycle, TerminalWatermark,
     MAX_SESSION_INPUT_BYTES, MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES,
@@ -36,6 +36,7 @@ use serde::Serialize;
 
 use super::host_fanout;
 use super::plugin::sanitize;
+pub(crate) use super::session_detection::run_detection;
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
 use crate::commands::request_with_params;
@@ -1488,27 +1489,6 @@ pub(crate) async fn run_screen(
     Ok(())
 }
 
-pub(crate) async fn run_detection(
-    host: &PinnedHost,
-    paths: &Paths,
-    target: &Target,
-    json: bool,
-) -> Result<(), CliError> {
-    let client = Client::connect_pinned_read(host, paths).await?;
-    let result = client
-        .into_sdk()
-        .session_detection(SessionDetectionParams::new(SessionId(
-            target.session_id.clone(),
-        )))
-        .await?;
-    if json {
-        print!("{}", crate::commands::render_json(&result)?);
-    } else {
-        print!("{}", render_detection_human(&result));
-    }
-    Ok(())
-}
-
 /// Arguments for a bounded `session read`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReadArgs {
@@ -1577,74 +1557,6 @@ pub(crate) async fn run_read(
         print!("{}", render_read_text(&result));
     }
     Ok(())
-}
-
-fn render_detection_human(result: &SessionDetectionResult) -> String {
-    let mut rendered = String::new();
-    if let Some(status) = &result.status {
-        rendered.push_str(&render_detection_status(status));
-    }
-    for preview in &result.previews {
-        rendered.push_str("--- ");
-        rendered.push_str(&preview.region);
-        rendered.push_str(" ---\n");
-        if preview.text.is_empty() {
-            rendered.push_str("<empty>\n");
-        } else {
-            rendered.push_str(&preview.text);
-            rendered.push('\n');
-        }
-    }
-    rendered
-}
-
-/// The evidence header of `session detection`: the deciding source, the
-/// program-status record, the release gate and the evidence age.
-fn render_detection_status(status: &protocol::DetectionStatus) -> String {
-    let source = status.state_source.map_or("none", state_source_label);
-    let record = status
-        .record_state
-        .as_deref()
-        .map_or_else(|| "absent".to_owned(), |state| format!("present ({state})"));
-    let gate = &status.gate;
-    let mut details = vec![gate.reason.as_str().to_owned()];
-    if let Some(version) = &gate.runtime_version {
-        details.push(format!("runtime {version}"));
-    }
-    if let Some(from) = &gate.authority_from {
-        details.push(format!("authority_from {from}"));
-    }
-    let gate_line = format!(
-        "{} ({})",
-        if gate.open { "open" } else { "closed" },
-        details.join(", ")
-    );
-    let probe = match (status.probe_answered, gate.declared && !gate.open) {
-        (true, _) => "answered",
-        (false, true) if gate.reason == protocol::AuthorityGateReason::VersionUnknown => {
-            "not reported (release unknown), screen only"
-        }
-        (false, true) => "unanswered, screen only",
-        (false, false) => "unanswered",
-    };
-    let age = status
-        .last_evidence_age_ms
-        .map_or_else(|| "none".to_owned(), |ms| format!("{ms} ms ago"));
-    let fallback = status.fallback.as_ref().map_or_else(
-        || "none".to_owned(),
-        |fallback| {
-            format!(
-                "screen {} (rule {}; record {}, {} ms old)",
-                activity_label(fallback.screen_state),
-                terminal_text(&fallback.rule_id),
-                fallback.record_state,
-                fallback.record_age_ms
-            )
-        },
-    );
-    format!(
-        "state_source: {source}\nprogram status: {record}\ngate: {gate_line}\nprobe: {probe}\nlast evidence: {age}\nfallback: {fallback}\n"
-    )
 }
 
 fn render_read_text(result: &SessionReadResult) -> String {
@@ -3529,7 +3441,7 @@ fn now_ms() -> u64 {
 ///
 /// Labels and programs come from a daemon that may be older, newer or remote,
 /// so each unsafe code point is printed as its `\u{...}` escape.
-fn terminal_text(text: &str) -> String {
+pub(super) fn terminal_text(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     for character in text.chars() {
         if pohunek_worker_protocol::is_hidden_or_separator(character) {
@@ -3743,7 +3655,7 @@ fn initial_input_label(initial: protocol::SessionInitialInput) -> String {
     }
 }
 
-fn activity_label(activity: AgentActivity) -> &'static str {
+pub(super) fn activity_label(activity: AgentActivity) -> &'static str {
     match activity {
         AgentActivity::Working => "working",
         AgentActivity::Blocked => "blocked",
@@ -3752,7 +3664,7 @@ fn activity_label(activity: AgentActivity) -> &'static str {
     }
 }
 
-fn state_source_label(source: StateSource) -> &'static str {
+pub(super) fn state_source_label(source: StateSource) -> &'static str {
     match source {
         StateSource::OscTitle => "osc_title",
         StateSource::OscProgress => "osc_progress",
@@ -5154,32 +5066,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(resume_params(&target, true)).expect("serialize"),
             serde_json::json!({"session_id": "s-42", "accept_profile_change": true})
-        );
-    }
-
-    #[test]
-    fn renders_detection_previews_with_empty_regions_visible() {
-        let result = SessionDetectionResult {
-            session_id: SessionId("s-42".to_owned()),
-            supported_regions: protocol::DetectionRegionKind::ALL.to_vec(),
-            previews: vec![
-                protocol::DetectionRegionPreview {
-                    kind: protocol::DetectionRegionKind::TopNonEmptyLines,
-                    region: "top_non_empty_lines(8)".to_owned(),
-                    text: "trust this repository".to_owned(),
-                },
-                protocol::DetectionRegionPreview {
-                    kind: protocol::DetectionRegionKind::LastNonEmptyAbovePromptBox,
-                    region: "last_non_empty_above_prompt_box".to_owned(),
-                    text: String::new(),
-                },
-            ],
-            status: None,
-        };
-
-        assert_eq!(
-            render_detection_human(&result),
-            "--- top_non_empty_lines(8) ---\ntrust this repository\n--- last_non_empty_above_prompt_box ---\n<empty>\n"
         );
     }
 

@@ -31,6 +31,7 @@ pub(crate) mod project;
 pub(crate) mod prompt;
 pub(crate) mod service;
 pub(crate) mod session;
+pub(crate) mod session_detection;
 pub(crate) mod setup;
 pub(crate) mod setup_assistant;
 pub(crate) mod setup_hooks;
