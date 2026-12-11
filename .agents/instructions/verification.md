@@ -26,11 +26,11 @@ Start this command only when no earlier run of it is live (the slot locks and
 evidence. The rule and why are in `docs/development.md`, "Heavy runs".
 
 The `platform contracts (arm64)` CI job runs natively on Apple Silicon macOS
-with `MACOSX_DEPLOYMENT_TARGET=14.0`. It lints ten packages with one clippy
+with `MACOSX_DEPLOYMENT_TARGET=14.0`. It lints eleven packages with one clippy
 run: `pohunek-platform` (including the real-launchd suite `tests/launchd.rs`),
 `pohunek-worker-protocol`, `pohunek-session-worker`,
 `pohunek-service-config`, `pohunek-test-support`, `pohunek-daemon`,
-`pohunek-cli`, `pohunek-cli-daemon-tests`, `pohunek-hostcheck`, and `pohunek-host-state`. Their tests come from one nextest
+`pohunek-cli`, `pohunek-cli-daemon-tests`, `pohunek-hostcheck`, `pohunek-host-state`, and `pohunek-native-session`. Their tests come from one nextest
 archive built with `--profile macos`: `scripts/test-partitions --archive-file
 <archive> check-macos --scope lane` proves each test is selected exactly once,
 and `run-macos` runs them. The `macos` profile in `.config/nextest.toml` runs
@@ -1027,8 +1027,8 @@ python3 scripts/test-partitions check         # exhaustive, disjoint nextest inv
 python3 scripts/test-partitions check --parts 3  # plus the heavy part union, as heavy part 1 proves it in CI
 python3 scripts/test-partitions --archive-file nextest-archive.tar.zst run heavy --part 1/3  # CI mode: no compile, one leg
 python3 scripts/test-partitions --archive-file A check-macos   # 15-package macOS set: exact lane/tier/bucket partition
-python3 scripts/test-partitions --archive-file A check-macos --scope lane  # PR lane archive: its 10 packages only
-python3 scripts/test-partitions --archive-file A run-macos     # PR macOS lane: 10 packages, profile macos
+python3 scripts/test-partitions --archive-file A check-macos --scope lane  # PR lane archive: its 11 packages only
+python3 scripts/test-partitions --archive-file A run-macos     # PR macOS lane: 11 packages, profile macos
 python3 scripts/test-partitions --archive-file A run-macos-tier  # main/nightly macOS tier: client, netbird, overlay-tailscale, package, xtask
 python3 scripts/test-partitions --archive-file A audit-sparse --selector target/debug/xtask --report-dir R  # nightly G3: each package from its own sparse tree
 ```

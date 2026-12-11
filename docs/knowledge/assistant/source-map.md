@@ -646,8 +646,9 @@ Agent runtime and profile resolution:
 - `crates/worker-protocol/`
 - `crates/daemon/src/agent/mod.rs`
 - `crates/daemon/src/agent/launch_env.rs` — the redacting launch environment carrier.
-- `crates/daemon/src/agent/native_launch.rs`
-- `crates/daemon/src/agent/native_reference.rs`
+- `crates/native-session/src/native_launch.rs`
+- `crates/native-session/src/native_reference.rs`
+- `crates/native-session/src/session_ref.rs` — the validated native session reference (`SessionRef`/`SessionRefKind`).
 - `crates/daemon/src/agent/profile.rs`
 - `crates/daemon/src/agent/credential.rs` — the daemon's path to the credential-literal detector of `crates/package/src/credential.rs`.
 - `crates/daemon/src/agent/profile/compose.rs` — composes the text of a new profile.
@@ -696,7 +697,7 @@ Runtime package archive format:
 - `crates/daemon/src/agent/host/transcripts.rs` — the `[transcripts]` descriptor declaration: transcript tree below the config home or a root of its own (`root_env`/`root_home`), the walk depth and the compiled parser id.
 - `crates/daemon/src/external/muse.rs` — the `muse-session-v1` parser: dated session logs, framed or bare records.
 - `crates/daemon/src/external/cline.rs` — the `cline-session-v1` parser: `<id>/<id>.json` session manifests within the 64 KiB bound.
-- `crates/daemon/src/agent/native_reference/dir_name.rs` — the descriptor-only `dir_name` existence declaration of a hook runtime (not part of the persisted `ExistenceSpec`).
+- `crates/native-session/src/native_reference/dir_name.rs` — the descriptor-only `dir_name` existence declaration of a hook runtime (not part of the persisted `ExistenceSpec`).
 - `crates/daemon/src/agent/host/features.rs` — the append-only runtime feature table, the descriptor `requires` check and the feature-gated key rules.
 - `crates/daemon/src/api/handler/package.rs` — `package.*` handlers and the local-only gate.
 - `crates/daemon/src/agent/profile.rs` — profile `package`/`digest` pins and `pinned_digests`.

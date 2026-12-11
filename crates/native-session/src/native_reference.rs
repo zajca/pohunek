@@ -37,7 +37,8 @@ mod dir_name;
 
 pub use dir_name::{DirNameExistence, ExistenceDecl};
 
-use super::{NativeArgs, NativeLaunchError, SessionRef};
+use crate::native_launch::{NativeArgs, NativeLaunchError};
+use crate::session_ref::SessionRef;
 
 /// Placeholder that marks the reference inside an existence file name.
 const NAME_PLACEHOLDER: &str = "{reference}";
@@ -468,7 +469,7 @@ struct StoreEnv {
 /// Where one existence scan runs: a canonical directory, the declared
 /// directory below it, and how deep the scan descends below that.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StoreRoot {
+pub struct StoreRoot {
     root: PathBuf,
     dir: Option<String>,
     max_depth: u8,
@@ -700,7 +701,8 @@ fn validate_relocating_settings(settings: &[RelocatingSetting]) -> Result<(), Ex
 /// Why `name` cannot be a declared environment variable name: upper-case ASCII,
 /// digits and `_`, starting with a letter, and not in the namespace pohunek
 /// reserves.
-pub(crate) fn env_name_problem(name: &str) -> Option<&'static str> {
+#[must_use]
+pub fn env_name_problem(name: &str) -> Option<&'static str> {
     let mut bytes = name.bytes();
     let valid = name.len() <= MAX_EXISTENCE_TEXT_BYTES
         && bytes.next().is_some_and(|byte| byte.is_ascii_uppercase())
@@ -731,7 +733,8 @@ fn is_plain_component(component: &str) -> bool {
 /// Whether `path` is a relative `/`-separated path of plain components, so it
 /// cannot be absolute, climb out of its base, or carry a glob or shell
 /// metacharacter.
-pub(crate) fn is_plain_relative_path(path: &str) -> bool {
+#[must_use]
+pub fn is_plain_relative_path(path: &str) -> bool {
     let components: Vec<&str> = path.split('/').collect();
     path.len() <= MAX_EXISTENCE_TEXT_BYTES
         && components.len() <= MAX_EXISTENCE_PATH_COMPONENTS
@@ -948,7 +951,7 @@ impl ReferenceExistence {
     /// # Errors
     ///
     /// Returns the same store failure as a single reference lookup.
-    pub(crate) fn activity_store_root(
+    pub fn activity_store_root(
         &self,
         env: &dyn Fn(&str) -> Option<OsString>,
     ) -> Result<Option<StoreRoot>, ReferenceCheckFailure> {
@@ -963,7 +966,7 @@ impl ReferenceExistence {
     /// Callers group references by this check and its effective store root.
     /// An unavailable file or store leaves activity unknown; explicit recovery
     /// uses [`Self::verify`] and its typed failure instead.
-    pub(crate) fn modified_many_unix_nanos(
+    pub fn modified_many_unix_nanos(
         &self,
         store: &StoreRoot,
         references: &[SessionRef],
@@ -1549,7 +1552,7 @@ mod tests {
         let first = generate_assigned_reference(None).expect("reference");
         let second = generate_assigned_reference(None).expect("reference");
         assert_ne!(first.value(), second.value());
-        assert_eq!(first.kind(), super::super::SessionRefKind::Id);
+        assert_eq!(first.kind(), crate::session_ref::SessionRefKind::Id);
         let parsed = Uuid::parse_str(first.value()).expect("a UUID");
         assert_eq!(parsed.hyphenated().to_string(), first.value());
     }

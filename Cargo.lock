@@ -1578,6 +1578,7 @@ dependencies = [
  "pohunek-host-state",
  "pohunek-hostcheck",
  "pohunek-knowledge",
+ "pohunek-native-session",
  "pohunek-netbird",
  "pohunek-overlay",
  "pohunek-package",
@@ -1659,6 +1660,21 @@ dependencies = [
  "serde-saphyr",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "pohunek-native-session"
+version = "0.46.1"
+dependencies = [
+ "pohunek-protocol",
+ "pohunek-shape-guard",
+ "pohunek-test-support",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]

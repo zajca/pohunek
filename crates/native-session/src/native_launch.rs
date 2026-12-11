@@ -14,7 +14,8 @@
 use protocol::{ErrorClass, ProtocolError};
 use serde::{Deserialize, Serialize};
 
-use super::{AssignedReference, SessionRef, SessionRefKind};
+use crate::native_reference::AssignedReference;
+use crate::session_ref::{SessionRef, SessionRefKind};
 
 /// Whole-token sentinel that marks the reference slot in a profile template.
 pub const REFERENCE_PLACEHOLDER: &str = "{reference}";
@@ -304,6 +305,7 @@ impl NativeSessionLaunch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_reference::ReferenceExistence;
 
     fn literal(value: &str) -> NativeArg {
         NativeArg::Literal(value.to_owned())
@@ -398,7 +400,7 @@ mod tests {
     fn assignment() -> AssignedReference {
         AssignedReference::new(
             NativeArgs::from_template(&["--session-id", "{reference}"]).expect("template"),
-            crate::agent::ReferenceExistence::Unchecked,
+            ReferenceExistence::Unchecked,
         )
     }
 
