@@ -4,58 +4,72 @@
     {
       "repo": "pohunekd/plugin-antigravity",
       "repo_id": 1469938026,
-      "tag": "v0.1.0",
+      "tag": "v0.1.1",
       "package_id": "pohunek.runtime.agy",
       "runtime_id": "agy",
-      "version": "0.1.0",
-      "sha256": "sha256:9330c02eb6079586fb8c6717cb964d585e968e31ab68378f5feba63f3fb19d56",
+      "version": "0.1.1",
+      "sha256": "sha256:7fcb5da12bd3a17ecc20f938d9d1596dba8f4da431713aff0e6d378da99b3970",
       "platforms": [
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796739998
+      "index_sequence": 1796988460
     },
     {
       "repo": "pohunekd/plugin-cline",
       "repo_id": 1447506873,
-      "tag": "v0.2.0",
+      "tag": "v0.2.1",
       "package_id": "pohunek.runtime.cline",
       "runtime_id": "cline",
-      "version": "0.2.0",
-      "sha256": "sha256:8db92baf5c4e98b958dffee90a7b4fae2b45b60659b0c5b0ebfb47cd6981b9d2",
+      "version": "0.2.1",
+      "sha256": "sha256:3b45c5909cb90a3d099b0edc38c139fc1869f73654776421ac5b40cfdaefa668",
       "platforms": [
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796739998
+      "index_sequence": 1796988460
     },
     {
       "repo": "pohunekd/plugin-muse-code",
       "repo_id": 1434893836,
-      "tag": "v0.2.0",
+      "tag": "v0.2.1",
       "package_id": "pohunek.runtime.muse",
       "runtime_id": "muse",
-      "version": "0.2.0",
-      "sha256": "sha256:c768bb36aa230bb55cc0ad71a16fc604abcdb98858124893e8cc81c2bac8d09f",
+      "version": "0.2.1",
+      "sha256": "sha256:04c103b32633ce1774889dab71c1445e36deb858f49f16ffdcdaf43894acaedf",
       "platforms": [
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796739998
+      "index_sequence": 1796988460
+    },
+    {
+      "repo": "pohunekd/plugin-opencode",
+      "repo_id": 1479128468,
+      "tag": "v0.1.0",
+      "package_id": "pohunek.runtime.opencode",
+      "runtime_id": "opencode",
+      "version": "0.1.0",
+      "sha256": "sha256:5819024484dd04dd55faf274c081e7ac826ccd580e8dfaa31bad05bdeb931321",
+      "platforms": [
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "index_sequence": 1796988460
     },
     {
       "repo": "pohunekd/plugin-mistral-vibe",
       "repo_id": 1465187263,
-      "tag": "v0.1.0",
+      "tag": "v0.2.0",
       "package_id": "pohunek.runtime.vibe",
       "runtime_id": "vibe",
-      "version": "0.1.0",
-      "sha256": "sha256:22a60e3829819568560dfe718e0ac3730035408805fefd5de72cc34e766d5a61",
+      "version": "0.2.0",
+      "sha256": "sha256:e624d29436885a444db9f4a758d399fe2a08812e9b052fe9ce29f0e92c791bd6",
       "platforms": [
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu"
       ],
-      "index_sequence": 1796739998
+      "index_sequence": 1796988460
     }
   ]
 }

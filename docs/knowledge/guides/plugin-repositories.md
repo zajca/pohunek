@@ -329,6 +329,19 @@ A plugin that needs a core capability that does not exist gets it in a core pull
 request first, behind a runtime feature, and adopts it against the nightly kit.
 There is no paired core-and-plugin merge, and no plugin-specific patch to core.
 
+Two range rules follow from the declaration:
+
+- The supported upstream range (`version_probe.min`/`below`) runs to the
+  next major release of `min`, never to the next minor, and an official
+  package always declares `below`: a missing `below` would admit a new
+  upstream major without a package release reviewing it. See
+  [Declaring a version probe](runtime-packages.md#declaring-a-version-probe).
+- The index entry's `core` floor is the highest of the required features'
+  `since` versions, the first core accepting the descriptor's `runtime_api`,
+  and the first core whose descriptor schema parses the descriptor; never
+  `built_with`, which records only the admission rebuild tag. See
+  [Choosing the core floor of an index entry](runtime-packages.md#choosing-the-core-floor-of-an-index-entry).
+
 ## Admission through the index
 
 The plugin index `pohunekd/pohunek-plugin-index` is the list of plugins that
