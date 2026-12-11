@@ -3753,8 +3753,7 @@ pub enum RecoveryNoteState {
     /// The rendered note is unsafe to type — it carries a control byte the
     /// input rules refuse, or a multi-line *prefill* on a runtime without
     /// bracketed paste, where the first line break would submit it — so
-    /// nothing was written. A multi-line submit is written raw, so it is
-    /// entered line by line instead.
+    /// nothing was written. A multi-line submit is written raw instead.
     Refused,
     /// The note was turned off for this resume: by the host configuration,
     /// the session's profile, or the caller's opt-out.
