@@ -13,7 +13,8 @@
   every row is derived, the latest row's status matches the derived status,
   flips to `required` are forbidden and relaxations need a `Missing` gate,
   an origin needs a covering gate, a new required key needs a newly gated
-  optional parent table, and `FEATURE_REQUIRED_KEYS` paths stay `optional`
+  optional parent table (a new identity, not a re-stated landing row; an
+  array of tables is the parent of its item keys), and `FEATURE_REQUIRED_KEYS` paths stay `optional`
   at the serde level. The guard runs only under `#[cfg(test)]` and never
   refuses a published descriptor at load (#2835). See
   [Runtime packages](guides/runtime-packages.md) and

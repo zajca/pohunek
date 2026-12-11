@@ -20,7 +20,10 @@
 #
 # Append-only: existing rows never change identity, index, or origin;
 # a status relaxation appends a flip row justified by a `Missing` gate;
-# an optional-to-required change is always red. The opaque `commands`
+# an optional-to-required change is always red. A required key after the
+# marker needs a new optional parent row of the same feature: a landing
+# identity re-stated after the marker does not count, and an array row
+# is the parent of its item keys. The opaque `commands`
 # and `setup` entry tables are covered by their parent rows
 # (`package-commands-v1`, `package-setup-v1`); their entry keys are not
 # rows here.

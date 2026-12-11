@@ -886,13 +886,28 @@ fn item_status(identity: &Derived) -> bool {
 }
 
 /// The dotted prefixes of `path` from longest to shortest, each proper:
-/// `a.b.c` yields `a.b`, `a`.
+/// `a.b.c` yields `a.b`, `a`. A prefix that is an array item row also
+/// yields its `[]`-stripped form: `a[].b` yields `a[]`, `a`, so the array
+/// row `a` counts as an ancestor of its item keys (the C6 parent of
+/// `a[].b` is `a`, as with the `owned_helpers` pattern).
 fn ancestors(path: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut prefixes = Vec::new();
     let mut rest = path;
     while let Some(index) = rest.rfind('.') {
         rest = &rest[..index];
-        out.push(rest.to_owned());
+        prefixes.push(rest.to_owned());
+    }
+    let mut out = Vec::new();
+    for prefix in prefixes {
+        if !out.contains(&prefix) {
+            out.push(prefix.clone());
+        }
+        if let Some(stripped) = prefix.strip_suffix("[]") {
+            let stripped = stripped.to_owned();
+            if !out.contains(&stripped) {
+                out.push(stripped);
+            }
+        }
     }
     out
 }
@@ -1289,15 +1304,28 @@ fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
         }
     }
     // C6: a required row after the landing block needs an optional ancestor
-    // row after the block with the same feature (a newly gated table).
+    // row after the block with the same feature (a newly gated table). The
+    // parent identity must be new: a post-landing row that only re-states
+    // an identity already in the landing block (same status, so C4 skips
+    // it) is not a newly gated table and must not satisfy C6. An array
+    // parent counts through its item rows: `ancestors` yields `X` for
+    // `X[].k`, so a newly gated array of tables with a required item key
+    // is accepted.
+    let landing: BTreeSet<Derived> = rows
+        .iter()
+        .filter(|row| row.line <= landing_end)
+        .map(Row::identity)
+        .collect();
     let post_landing: Vec<&Row> = rows.iter().filter(|row| row.line > landing_end).collect();
     for row in &post_landing {
         if row.status != "required" {
             continue;
         }
         let has_new_parent = post_landing.iter().any(|candidate| {
-            candidate.origin == row.origin
+            candidate.kind == row.kind
+                && candidate.origin == row.origin
                 && candidate.status == "optional"
+                && !landing.contains(&candidate.identity())
                 && ancestors(&row.path).contains(&candidate.path)
         });
         if !has_new_parent {
@@ -1405,6 +1433,158 @@ mod tests {
         let violation =
             guard_violation(&derived, &required, &flipped_rows, landing_end).expect("C3");
         assert!(violation.starts_with("C3:"), "{violation}");
+    }
+
+    /// A synthetic snapshot for the C6 parent rules below: the landing
+    /// block of the fixture plus scenario rows appended after it, so
+    /// C1/C2/C3 stay quiet and only C5/C6 decide. `extra` pairs a derived
+    /// identity with its intended status; the required set is rebuilt
+    /// from the landing rows and the required extras. Every scenario row
+    /// names `placement-v1`, whose `Key("placement")` gate covers any
+    /// path at or below `placement`.
+    type C6Scenario = (BTreeSet<Derived>, BTreeSet<(Kind, String)>, Vec<Row>, usize);
+
+    fn c6_rows(extra: &[(Derived, &'static str)]) -> C6Scenario {
+        let text = include_str!("fixtures/descriptor-keys.txt");
+        let landing_end = landing_block_end(text);
+        let all_rows = parse_snapshot(text).expect("parse descriptor-keys.txt");
+        let mut rows: Vec<Row> = all_rows
+            .into_iter()
+            .filter(|row| row.line <= landing_end)
+            .collect();
+        let mut derived: BTreeSet<Derived> = rows.iter().map(Row::identity).collect();
+        let mut required: BTreeSet<(Kind, String)> = rows
+            .iter()
+            .filter(|row| row.status == "required")
+            .map(|row| (row.kind, row.path.clone()))
+            .collect();
+        for (identity, status) in extra {
+            derived.insert(identity.clone());
+            if *status == "required" {
+                required.insert((identity.kind, identity.path.clone()));
+            }
+        }
+        for (line, (identity, _)) in (landing_end + 1..).zip(extra.iter()) {
+            rows.push(Row {
+                kind: identity.kind,
+                path: identity.path.clone(),
+                shape: identity.shape.clone(),
+                status: derived_status(identity, &required),
+                origin: "placement-v1".to_owned(),
+                line,
+            });
+        }
+        (derived, required, rows, landing_end)
+    }
+
+    fn derived_row(kind: Kind, path: &str, shape: &str) -> Derived {
+        Derived {
+            kind,
+            path: path.to_owned(),
+            shape: shape.to_owned(),
+        }
+    }
+
+    #[test]
+    fn c6_new_array_parent_accepts_required_item_key() {
+        // A newly gated array of tables with a required item key (the
+        // `owned_helpers` pattern): `placement.pohunek_new` is the parent
+        // of `placement.pohunek_new[].x`, so C6 accepts the item key.
+        let extra = [
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new", "array"),
+                "optional",
+            ),
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new[]", "table"),
+                "optional",
+            ),
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new[].x", "string"),
+                "required",
+            ),
+        ];
+        let (derived, required, rows, landing_end) = c6_rows(&extra);
+        let find = |path: &str| {
+            rows.iter()
+                .find(|row| row.path == path)
+                .unwrap_or_else(|| panic!("row {path}"))
+        };
+        assert_eq!(find("placement.pohunek_new").status, "optional");
+        assert_eq!(find("placement.pohunek_new[].x").status, "required");
+        assert!(
+            ancestors("placement.pohunek_new[].x").contains(&"placement.pohunek_new".to_owned()),
+            "the array row is an ancestor of its item keys"
+        );
+        assert_eq!(
+            guard_violation(&derived, &required, &rows, landing_end),
+            None
+        );
+    }
+
+    #[test]
+    fn c6_required_item_key_under_ungated_array_stays_red() {
+        // The same required item key without a newly gated array parent:
+        // C6 must stay red.
+        let extra = [
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new[]", "table"),
+                "optional",
+            ),
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new[].x", "string"),
+                "required",
+            ),
+        ];
+        let (derived, required, rows, landing_end) = c6_rows(&extra);
+        let req = rows
+            .iter()
+            .find(|row| row.path == "placement.pohunek_new[].x")
+            .expect("required row");
+        assert_eq!(req.status, "required");
+        let violation = guard_violation(&derived, &required, &rows, landing_end)
+            .expect("C6 must refuse a required item key with no new array parent");
+        assert!(violation.starts_with("C6:"), "{violation}");
+    }
+
+    #[test]
+    fn c6_restated_landing_parent_does_not_satisfy() {
+        // A post-landing row that only re-states a landing identity with
+        // an unchanged status (`placement`, optional in the landing
+        // block) must not satisfy C6 for a new required key under it:
+        // the parent table already exists in published descriptors.
+        let extra = [(
+            derived_row(Kind::Runtime, "placement.pohunek_req", "string"),
+            "required",
+        )];
+        let (derived, required, mut rows, landing_end) = c6_rows(&extra);
+        let (placement_line, placement_shape) = {
+            let landing_placement = rows
+                .iter()
+                .find(|row| row.path == "placement")
+                .expect("landing placement row");
+            assert!(landing_placement.line <= landing_end);
+            assert_eq!(landing_placement.status, "optional");
+            (landing_placement.line, landing_placement.shape.clone())
+        };
+        assert!(placement_line <= landing_end);
+        let next_line = rows.iter().map(|row| row.line).max().unwrap_or(0) + 1;
+        rows.push(Row {
+            kind: Kind::Runtime,
+            path: "placement".to_owned(),
+            shape: placement_shape,
+            status: "optional",
+            origin: "placement-v1".to_owned(),
+            line: next_line,
+        });
+        let req = rows
+            .iter()
+            .find(|row| row.path == "placement.pohunek_req")
+            .expect("required row");
+        assert_eq!(req.status, "required");
+        let violation = guard_violation(&derived, &required, &rows, landing_end)
+            .expect("C6 must refuse a re-stated landing parent");
+        assert!(violation.starts_with("C6:"), "{violation}");
     }
 
     /// Every key path of the shipped descriptors is a derived row: an
