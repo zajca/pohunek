@@ -26,7 +26,7 @@ use super::features::{
     GateRule, FEATURE_GATES, FEATURE_REQUIRED_KEYS, MANIFEST_COVERED_KEYS, RUNTIME_FEATURES,
 };
 use super::setup::RawSetup;
-use crate::detect::RawManifest;
+use crate::detect::manifest::RawManifest;
 
 /// One document kind a descriptor or manifest can be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -796,6 +796,10 @@ impl Row {
 
 /// Parse the snapshot; a malformed row fails with its line number.
 fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
+    let landing_end = text
+        .lines()
+        .position(|line| line.trim() == "# landing block ends")
+        .map_or(0, |index| index + 1);
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line_no = index + 1;
@@ -838,6 +842,12 @@ fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
                 ));
             }
         };
+        if origin == "baseline" && landing_end > 0 && line_no > landing_end {
+            return Err(format!(
+                "descriptor-keys.txt line {line_no}: `baseline` after the landing marker; \
+                 append rows with the feature that owns them"
+            ));
+        }
         rows.push(Row {
             kind,
             path: path.to_owned(),
@@ -994,8 +1004,20 @@ where
         };
         match T::deserialize(recorder) {
             Ok(_) => {}
-            Err(DriveError::MissingField(_)) => {
-                required.insert((kind, field.clone()));
+            Err(DriveError::MissingField(missing)) => {
+                // Only a missing-field error naming the withheld field
+                // means `required`; a different name is a recorder bug
+                // and fails loudly.
+                let leaf = field.rsplit('.').next().unwrap_or(field.as_str());
+                if missing == leaf {
+                    required.insert((kind, field.clone()));
+                } else {
+                    return Err(format!(
+                        "withholder drive for `{field}` of kind `{}` reported missing field \
+                         `{missing}` instead of `{leaf}`",
+                        kind.name()
+                    ));
+                }
             }
             Err(DriveError::Other(message)) => {
                 return Err(format!(
@@ -1164,9 +1186,23 @@ fn guard_tail(
 
 fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
     // C5: a row names a feature that is not listed or has no covering gate.
+    // `baseline` rows are checked too: `origin_covered` accepts `baseline`
+    // unconditionally, but a `baseline` row after the landing block is an
+    // origin the guard cannot attribute, so it is refused here as well
+    // (parse_snapshot refuses it first; this keeps the check total).
     for row in rows {
-        if row.origin != "baseline" && !origin_covered(row.kind, &row.path, &row.shape, &row.origin)
-        {
+        if row.origin == "baseline" {
+            if row.line > landing_end && landing_end > 0 {
+                return Some(format!(
+                    "C5: line {} `{}` is `baseline` after the landing block; append the row \
+                     with the feature that owns it",
+                    row.line,
+                    row.render()
+                ));
+            }
+            continue;
+        }
+        if !origin_covered(row.kind, &row.path, &row.shape, &row.origin) {
             if below_item(&row.path) {
                 return Some(format!(
                     "C5: line {} `{}` names `{}` below a `[]`/`*` segment with no covering \
@@ -1190,7 +1226,7 @@ fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
     // row after the block with the same feature (a newly gated table).
     let post_landing: Vec<&Row> = rows.iter().filter(|row| row.line > landing_end).collect();
     for row in &post_landing {
-        if row.status != "required" || row.origin == "baseline" {
+        if row.status != "required" {
             continue;
         }
         let has_new_parent = post_landing.iter().any(|candidate| {

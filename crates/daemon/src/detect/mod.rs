@@ -19,7 +19,7 @@ mod cache_tests;
 mod explain;
 mod latch;
 mod machine;
-mod manifest;
+pub(crate) mod manifest;
 mod osc;
 mod process_activity;
 mod provider_error;
@@ -37,8 +37,6 @@ use screen_context::{match_context_for, EvaluationCache, VisibleLines};
 
 pub use explain::MAX_EXPLAIN_RULE_ID_BYTES;
 pub use machine::{ActivityEvidence, ActivityTransition, DetectionConfig, StateMachine};
-#[cfg(test)]
-pub(crate) use manifest::RawManifest;
 pub(crate) use manifest::{bounded_diagnostic, truncated, MAX_MANIFEST_SOURCE_BYTES};
 pub use manifest::{
     Manifest, ManifestError, ManifestMatch, ManifestRegion, MatchContext, MatcherKind,
