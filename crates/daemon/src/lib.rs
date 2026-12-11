@@ -20,7 +20,9 @@
 pub mod error;
 mod git;
 pub mod governance;
-pub mod host_state;
+/// Owner-private durable host-state primitives, extracted to `pohunek-host-state`
+/// and mounted at the historical module path so daemon call sites are unchanged.
+pub use pohunek_host_state as host_state;
 pub mod lock;
 pub mod logging;
 pub mod malloc;

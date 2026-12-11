@@ -15,6 +15,7 @@ workspace (rooted at the repository root, spanning `sdk/ts/*`) for the TypeScrip
 | `crates/package`| Canonical runtime package archive: deterministic `tar.zst` builder, strict reader, size limits, package digest, and the signed runtime catalog verifier. Also the one grammar of a runtime descriptor's `version_probe` (`version_probe.rs`), shared by the daemon's launch gate and the CLI's Hermes integration gate. |
 | `crates/client` | Rust SDK: typed errors, transports, attach helpers. |
 | `crates/daemon` | `pohunekd`: public control plane, logical session registry, reconciliation, detection, notifications. |
+| `crates/host-state` | `pohunek-host-state`: owner-private durable host-state filesystem primitives and the strict identity, approval-key and governance record codecs (internal, `publish = false`). |
 | `crates/worker-protocol` | Versioned owner-private daemon-to-worker protocol and framing. |
 | `crates/session-worker` | `pohunek-sessiond`: one durable PTY runtime owner per live session. |
 | `crates/cli` | `pohunek`: every command over the control protocol; its `prompt` module is the shared prompt rendering and `link.*` metadata schema. |

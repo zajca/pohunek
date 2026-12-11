@@ -23,7 +23,7 @@ default = ["libghostty"]
 #
 # It also makes a registry that observes the real process table take the
 # shared host lock of unreadable-holder tests (`pohunek_test_support::host_lock`).
-test-util = ["dep:pohunek-test-support"]
+test-util = ["dep:pohunek-test-support", "pohunek-host-state/test-util"]
 # The libghostty-vt screen model of the worker terminal snapshot (issue
 # #2538); forwarded so one feature switch controls the whole product.
 libghostty = ["pohunek-terminal/libghostty", "pohunek-session-worker/libghostty"]
@@ -34,6 +34,7 @@ ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 pohunek-knowledge = { workspace = true, features = ["protocol", "agent-skill"] }
 pohunek-hostcheck = { workspace = true }
+pohunek-host-state = { workspace = true }
 # Only with `test-util`; the release daemon does not link it.
 pohunek-test-support = { workspace = true, optional = true }
 pohunek-protocol = { workspace = true }

@@ -171,7 +171,7 @@ impl HostStateRepository {
     ///
     /// Returns a typed repository error when durable state is missing, unsafe,
     /// malformed, inconsistent, or no longer matches the retained snapshot.
-    pub(crate) fn diagnose(&self) -> Result<HostStateSnapshot, HostStateRepositoryError> {
+    pub fn diagnose(&self) -> Result<HostStateSnapshot, HostStateRepositoryError> {
         self.directory.validate_current_layout().map_err(|source| {
             HostStateRepositoryError::Persistence {
                 record: "host directory",
@@ -224,7 +224,7 @@ impl HostStateRepository {
     }
 
     /// Signs one B3-approved canonical payload without exposing the signing seed.
-    pub(crate) fn sign_approval(
+    pub fn sign_approval(
         &self,
         payload: &[u8],
     ) -> Result<HostApprovalSignature, HostStateRepositoryError> {
@@ -233,21 +233,18 @@ impl HostStateRepository {
 
     /// Strictly verifies one signature using the retained approval public key.
     #[must_use]
-    pub(crate) fn verify_approval(
-        &self,
-        payload: &[u8],
-        signature: &HostApprovalSignature,
-    ) -> bool {
+    pub fn verify_approval(&self, payload: &[u8], signature: &HostApprovalSignature) -> bool {
         self.approval_key.verify_strict(payload, signature)
     }
 
     /// Loads the full internal governance state while retaining the repository lock.
-    pub(crate) fn governance_state(&self) -> &GovernanceState {
+    #[must_use]
+    pub fn governance_state(&self) -> &GovernanceState {
         &self.governance
     }
 
     /// Replaces governance only if the supplied previous state remains current.
-    pub(crate) fn replace_governance(
+    pub fn replace_governance(
         &mut self,
         expected: &GovernanceState,
         replacement: GovernanceState,
@@ -267,13 +264,13 @@ impl HostStateRepository {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_governance_directory_sync(&self, kind: std::io::ErrorKind) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn inject_governance_directory_sync(&self, kind: std::io::ErrorKind) {
         self.directory.inject_directory_sync(kind);
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_governance_rename(&self, kind: std::io::ErrorKind) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn inject_governance_rename(&self, kind: std::io::ErrorKind) {
         self.directory.inject_rename(kind);
     }
 
@@ -515,7 +512,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::host_state::approval_key::fail_next_entropy;
+    use crate::approval_key::fail_next_entropy;
 
     fn state_dir() -> TempDir {
         pohunek_test_support::tempdir_with_prefix("pohunek-host-state-")

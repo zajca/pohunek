@@ -177,10 +177,10 @@ failure:
 
 `governance.json` and `identity.json` carry their own format versions
 (`GOVERNANCE_FORMAT_VERSION`, `IDENTITY_FORMAT_VERSION` in
-`crates/daemon/src/host_state/records.rs`), and each reader accepts exactly one.
-The sibling guard `crates/daemon/src/host_state/records/shape_guard.rs` pins the
+`crates/host-state/src/records.rs`), and each reader accepts exactly one.
+The sibling guard `crates/host-state/src/records/shape_guard.rs` pins the
 key and enum value sets of both records to
-`crates/daemon/src/host_state/fixtures/{governance,identity}-<N>.txt`. A failure
+`crates/host-state/src/fixtures/{governance,identity}-<N>.txt`. A failure
 means: bump the format constant, make the reader accept the previous format, and
 add the new snapshot.
 
@@ -196,8 +196,8 @@ The guards share one dev-only crate, `crates/shape-guard`
 (`pohunek-shape-guard`, library `persisted_shape`): key and string-leaf
 collection, the enum registry classification, the snapshot comparison, and the
 `unit_values!`/`data_values!` macros that derive an enum's listed values and an
-exhaustive `match` from one variant list. It is a dev-dependency of the daemon
-and the package crate only and must never become a normal dependency of a
+exhaustive `match` from one variant list. It is a dev-dependency of the daemon,
+the host-state crate, and the package crate only and must never become a normal dependency of a
 shipped binary (`cargo tree -e normal` for `pohunek`, `pohunekd`,
 and `pohunek-sessiond` does not list it). A `data_values!`
 entry names exactly one variant, `Type::Variant` with an optional `(..)` or

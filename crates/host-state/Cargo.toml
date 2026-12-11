@@ -1,0 +1,39 @@
+[package]
+name = "pohunek-host-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Owner-private durable host-state filesystem primitives and the strict identity, approval-key and governance record codecs."
+publish = false
+
+[features]
+# Test-only fault injection seams of the durable paths (M-TEST-UTIL); the
+# daemon enables them from its dev-dependencies, a release build never does.
+test-util = []
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+nix.workspace = true
+pohunek-platform.workspace = true
+pohunek-protocol.workspace = true
+# Descriptor-relative record and lock I/O; `fs` is all of it.
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Unique temporary record names beside the record they replace.
+ulid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+pohunek-test-support = { workspace = true }
+# Persisted-shape guard helpers; a dev-dependency only, never linked.
+pohunek-shape-guard = { workspace = true }
+# `tempfile::TempDir` names the guard type that pohunek-test-support returns.
+tempfile.workspace = true
+
+[lints]
+workspace = true
