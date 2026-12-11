@@ -34,8 +34,6 @@
 //! [`free_text`]; moving the path to the enum registry is a manual step. Types
 //! with private fields ([`NativeSessionLaunch`] and its components) cannot be
 //! destructured; their samples are populated through the full JSON form instead.
-//!
-//! [`NativeSessionLaunch`]
 
 use std::collections::BTreeSet;
 
@@ -1053,7 +1051,7 @@ fn check_shape(
             record: "store record",
             bump: "schema",
             constant: "STORE_SCHEMA_VERSION",
-            fixture: "crates/daemon/fixtures/shape/schema-<N>.txt",
+            fixture: "crates/daemon-store/src/fixtures/shape/schema-<N>.txt",
             follow_up: &follow_up,
         },
         version,
@@ -1090,6 +1088,13 @@ fn a_bumped_schema_without_a_snapshot_is_reported() {
     let message = check_shape(STORE_SCHEMA_VERSION + 1, &current_shape(), SHAPE_SNAPSHOTS)
         .expect_err("a new schema needs its own snapshot");
     assert!(message.contains("has no snapshot"), "{message}");
+    assert!(
+        message.contains(&format!(
+            "crates/daemon-store/src/fixtures/shape/schema-{}.txt",
+            STORE_SCHEMA_VERSION + 1
+        )),
+        "{message}"
+    );
 }
 
 #[test]

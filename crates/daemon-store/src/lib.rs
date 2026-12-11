@@ -53,6 +53,8 @@
 //! bindings from earlier pre-1.0 builds do not infer capabilities from current
 //! code.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
