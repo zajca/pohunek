@@ -238,6 +238,7 @@ impl HostStateRepository {
     }
 
     /// Loads the full internal governance state while retaining the repository lock.
+    #[must_use]
     pub fn governance_state(&self) -> &GovernanceState {
         &self.governance
     }
