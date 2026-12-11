@@ -236,11 +236,12 @@ if [ "$bump" != patch ] && [ "$bump" != minor ] && [ "$bump" != major ] && [ "$n
 fi
 
 # Persisted-state and wire-compatibility constants, as "NAME|git pathspec". A
-# change to any of them alters the upgrade contract
-# (.agents/instructions/project.md, "Upgrade window"), so the release notes
-# must carry a line naming each changed one.
+# constant that moved between crates lists every path it has lived at, oldest
+# last, so its value at an older tag is still found. A change to any of them
+# alters the upgrade contract (.agents/instructions/project.md, "Upgrade
+# window"), so the release notes must carry a line naming each changed one.
 compat_constants="
-STORE_SCHEMA_VERSION|crates/daemon/src/store
+STORE_SCHEMA_VERSION|crates/service-config/src,crates/daemon/src/store
 PROTOCOL_VERSION|crates/protocol/src/version.rs
 MIN_PROTOCOL_VERSION|crates/protocol/src/version.rs
 CURRENT_VERSION|crates/worker-protocol/src/version.rs
@@ -254,15 +255,32 @@ EXPECTED_INTEGRATION_VERSION|crates/protocol/src/integration.rs
 # (`= OTHER`, `= OTHER - 1`, `= OTHER + 1`, `= Wrapper(OTHER.0)`, `= Wrapper(OTHER.0 - 1)`, looked up in the same crate) is
 # resolved to its final value, so an alias changes when its target does. An
 # initializer it cannot evaluate is an error, never a silent "unchanged".
-# Arguments: ref name pathspec [depth].
+# Arguments: ref name pathspec[,pathspec...] [depth].
 pohunek_const_value() {
   pcv_depth=${4:-0}
   if [ "$pcv_depth" -gt 8 ]; then
     printf 'release: alias chain too deep while resolving %s\n' "$2" >&2
     return 1
   fi
-  pcv_rhs="$(git -C "$repo_root" grep -h -E "^[[:space:]]*(pub(\([a-z]+\))? )?const $2:" "$1" -- "$3" 2>/dev/null |
-    head -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/;[[:space:]]*$//')"
+  # The first path that holds the constant wins, so the current location leads
+  # and a location the constant has moved away from only answers for the older
+  # tags that still carry it.
+  pcv_rest=$3
+  pcv_rhs=""
+  pcv_hit=""
+  while :; do
+    pcv_path=${pcv_rest%%,*}
+    pcv_rhs="$(git -C "$repo_root" grep -h -E "^[[:space:]]*(pub(\([a-z]+\))? )?const $2:" "$1" -- "$pcv_path" 2>/dev/null |
+      head -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/;[[:space:]]*$//')"
+    if [ -n "$pcv_rhs" ]; then
+      pcv_hit=$pcv_path
+      break
+    fi
+    case "$pcv_rest" in
+      *,*) pcv_rest=${pcv_rest#*,} ;;
+      *) break ;;
+    esac
+  done
   [ -n "$pcv_rhs" ] || return 0
   # `Wrapper(OTHER.0 - N)`, how a newtype constant derives from another, is the
   # offset alias `OTHER - N` applied to the same wrapped value; `Wrapper(OTHER.0)`
@@ -273,7 +291,7 @@ pohunek_const_value() {
     printf '%s\n' "$pcv_rhs"
     return 0
   fi
-  pcv_crate="$(printf '%s' "$3" | cut -d/ -f1-2)"
+  pcv_crate="$(printf '%s' "$pcv_hit" | cut -d/ -f1-2)"
   if printf '%s' "$pcv_rhs" | grep -qE '^[A-Z][A-Z0-9_]+$'; then
     pcv_target="$(pohunek_const_value "$1" "$pcv_rhs" "$pcv_crate" $((pcv_depth + 1)))" || return 1
     [ -n "$pcv_target" ] || { printf 'release: cannot resolve %s = %s at %s\n' "$2" "$pcv_rhs" "$1" >&2; return 1; }

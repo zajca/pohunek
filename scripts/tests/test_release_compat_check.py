@@ -18,7 +18,8 @@ import hermetic_git  # noqa: F401  (isolates git from the developer's configurat
 SCRIPT = Path(__file__).resolve().parents[1] / "release"
 CHANGELOG_TOOL = Path(__file__).resolve().parents[1] / "changelog"
 
-STORE_FILE = "crates/daemon/src/store/schema.rs"
+STORE_FILE = "crates/service-config/src/lib.rs"
+LEGACY_STORE_FILE = "crates/daemon/src/store/schema.rs"
 PROTOCOL_FILE = "crates/protocol/src/version.rs"
 
 CARGO_TOML = '[workspace.package]\nversion = "0.1.0"\n'
@@ -240,6 +241,25 @@ class ReleaseCompatCheckTest(unittest.TestCase):
         result = self.release()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("absent -> 2", result.stdout)
+
+    def test_a_constant_that_moved_between_crates_is_not_reported_as_changed(self):
+        # The store schema version lived in the daemon at v0.1.0 and moves to
+        # service-config without changing its value; the entry holds both paths,
+        # so the value at the older tag is still found and the move alone is not
+        # an upgrade-contract change.
+        (self.repo / STORE_FILE).unlink()
+        write(self.repo, LEGACY_STORE_FILE,
+              "pub const STORE_SCHEMA_VERSION: u32 = 2;\n")
+        self.git("add", "-A")
+        self.commit("store schema version beside the store")
+        self.tag_release("0.1.1")
+        (self.repo / LEGACY_STORE_FILE).unlink()
+        write(self.repo, STORE_FILE, "pub const STORE_SCHEMA_VERSION: u32 = 2;\n")
+        self.git("add", "-A")
+        self.commit("move the store schema version to service-config")
+        result = self.release()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no schema or protocol constant changed", result.stdout)
 
     def test_notes_flag_requires_a_file(self):
         result = self.release("--notes")

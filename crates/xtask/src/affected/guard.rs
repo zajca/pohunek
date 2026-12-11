@@ -157,6 +157,12 @@ pub(crate) const LOOKUP_FUNCTIONS: &[LookupFunction] = &[
         why: "callers pass POHUNEK_DAEMON_BIN or POHUNEK_WORKER_BIN",
     },
     LookupFunction {
+        file: "crates/cli/src/service/layout.rs",
+        function: "write_daemon_fake",
+        binaries: &["pohunekd"],
+        why: "writes the staged daemon stub, which forwards every argument but --version to the workspace daemon",
+    },
+    LookupFunction {
         file: "crates/test-support/src/process_env.rs",
         function: "var",
         binaries: &[],

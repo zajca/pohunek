@@ -148,7 +148,8 @@ a release-notes line for each changed one (see the `release` skill).
 
 Every line of `metadata.jsonl` (session, resume, worktree and project records)
 carries `schema_version`; a line without it is schema 1. The current schema is
-`STORE_SCHEMA_VERSION` in `crates/daemon/src/store/schema.rs`. The daemon runs
+`STORE_SCHEMA_VERSION` in `crates/service-config/src/lib.rs` (the daemon store
+re-exports it). The daemon runs
 `store::migrate_at_startup` in `crates/daemon/src/main.rs` before the session
 registry exists, and copies the store to `<store>.pre-schema-<old>` before the
 first migrating write.

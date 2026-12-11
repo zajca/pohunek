@@ -1841,20 +1841,123 @@ pub fn is_scratch(name: &OsStr) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use pohunek_daemon::catalog_anchor::{load_from_directory, CatalogTrust, IndexTrust};
-
     use super::*;
     use crate::service::context::tests::temp_root;
 
+    /// What the daemon's loader would find in a version directory.
+    ///
+    /// The loader reads the anchor beside its executable with the
+    /// `pohunek-package` parsers and resolves the channel file against the
+    /// anchor's roots. It lives in the daemon, which this crate's library does
+    /// not depend on, so the tests read the same files with the same parsers.
+    /// They assert where an install *places* them, not how the daemon judges
+    /// a file it distrusts.
+    #[derive(Debug)]
+    #[expect(
+        clippy::large_enum_variant,
+        reason = "a test fixture mirrors one parsed file; boxing a test-only value buys nothing"
+    )]
+    pub(crate) enum InstalledTrust {
+        /// The version directory ships no anchor file, the absent state.
+        Absent,
+        /// The anchor parses; the channel beside it is as [`InstalledIndex`] says.
+        Loaded {
+            /// The parsed anchor.
+            anchor: package::AnchorFile,
+            /// The state of the channel file beside it.
+            index: InstalledIndex,
+        },
+    }
+
+    /// What the channel file beside an installed anchor says.
+    #[derive(Debug)]
+    #[expect(
+        clippy::large_enum_variant,
+        reason = "a test fixture mirrors one parsed file; boxing a test-only value buys nothing"
+    )]
+    pub(crate) enum InstalledIndex {
+        /// The version directory ships no channel file.
+        Absent,
+        /// The channel parses and names a root the anchor holds.
+        Loaded {
+            /// The anchor root that endorses plugin index keys.
+            endorser: package::RootKey,
+        },
+    }
+
+    /// Reads the trust files of the version directory `dir` the way the daemon
+    /// loads them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a file the install wrote does not parse or the channel names
+    /// a root the anchor lacks: an installed trust file the daemon would refuse
+    /// is a fixture fault.
+    pub(crate) fn read_installed_trust(dir: &Path) -> InstalledTrust {
+        let anchor_bytes = match std::fs::read(dir.join(ANCHOR_FILE_NAME)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return InstalledTrust::Absent,
+            Err(error) => panic!("read installed anchor: {error}"),
+        };
+        let anchor = package::parse_anchor(&anchor_bytes).expect("the installed anchor parses");
+        let index = match std::fs::read(dir.join(INDEX_CHANNEL_FILE_NAME)) {
+            Ok(bytes) => {
+                let channel =
+                    package::parse_index_channel(&bytes).expect("the installed channel parses");
+                let endorser = channel
+                    .endorser(&anchor)
+                    .expect("the channel names a root the anchor holds");
+                InstalledIndex::Loaded { endorser }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => InstalledIndex::Absent,
+            Err(error) => panic!("read installed channel: {error}"),
+        };
+        InstalledTrust::Loaded { anchor, index }
+    }
+
     /// Writes a fake staged binary answering `--version` like the real one.
+    ///
+    /// A staged `pohunekd` runs the workspace daemon for every other argument,
+    /// so a judgement through a staged or installed version directory is the
+    /// release daemon's own; see [`write_daemon_fake`].
     pub(crate) fn write_fake(dir: &Path, name: &str, version: &str) {
         std::fs::create_dir_all(dir).expect("create staged dir");
         let path = dir.join(name);
+        if name == DAEMON_EXECUTABLE_NAME {
+            write_daemon_fake(&path, version);
+            return;
+        }
         pohunek_test_support::fs::write_executable(
             &path,
             format!("#!/bin/sh\n[ \"$1\" = --version ] && echo '{name} {version}'\n"),
         )
         .expect("write fake binary");
+    }
+
+    /// Writes the staged daemon stub at `path`.
+    ///
+    /// It answers the version probe itself and runs the workspace daemon for
+    /// every other argument, so `pohunekd upgrade-preflight` through a staged
+    /// or installed version directory is the real judgement. The workspace
+    /// binary is resolved when the stub is written, so a test binary that runs
+    /// a judgement needs `pohunekd` built; `bin_exe` panics with the build
+    /// command when it is missing.
+    fn write_daemon_fake(path: &Path, version: &str) {
+        let daemon = pohunek_test_support::bin_exe(DAEMON_EXECUTABLE_NAME);
+        pohunek_test_support::fs::write_executable(
+            path,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{name} {version}'; exit 0; fi\nexec {daemon} \"$@\"\n",
+                name = DAEMON_EXECUTABLE_NAME,
+                daemon = shell_word(daemon.as_path())
+            ),
+        )
+        .expect("write fake daemon");
+    }
+
+    /// Quotes `word` as one single-quoted POSIX shell word.
+    fn shell_word(word: &Path) -> String {
+        format!("'{}'", word.display().to_string().replace('\'', "'\\''"))
     }
 
     /// The bytes of a valid trust anchor with one root derived from `seed`.
@@ -2175,7 +2278,7 @@ pub(crate) mod tests {
 
     /// Publishes `1.0.0` from a source holding `anchor`, if any, and returns
     /// what the daemon's loader makes of the installed version directory.
-    async fn installed_trust(root: &Path, anchor: Option<&[u8]>) -> (PathBuf, CatalogTrust) {
+    async fn installed_trust(root: &Path, anchor: Option<&[u8]>) -> (PathBuf, InstalledTrust) {
         let layout = InstallLayout::new(root.join("prefix")).expect("layout");
         let from = stage_dir(root, "1.0.0");
         if let Some(bytes) = anchor {
@@ -2186,7 +2289,7 @@ pub(crate) mod tests {
             .expect("stage");
         assert!(publish(&layout, &staged, "1.0.0").expect("publish"));
         let dir = layout.version_dir("1.0.0").expect("version dir");
-        let trust = load_from_directory(&dir);
+        let trust = read_installed_trust(&dir);
         (dir, trust)
     }
 
@@ -2197,7 +2300,11 @@ pub(crate) mod tests {
         let (_root, root) = temp_root();
         let bytes = anchor_bytes(1);
         let (dir, trust) = installed_trust(root.as_path(), Some(&bytes)).await;
-        assert!(matches!(trust, CatalogTrust::Loaded(_)), "{trust:?}");
+        let InstalledTrust::Loaded { anchor, index } = &trust else {
+            panic!("the installed anchor loads: {trust:?}");
+        };
+        assert_eq!(anchor.roots().len(), 1);
+        assert!(matches!(index, InstalledIndex::Absent), "{index:?}");
         let installed = dir.join(ANCHOR_FILE_NAME);
         let metadata = std::fs::symlink_metadata(&installed).expect("installed anchor");
         assert!(metadata.is_file());
@@ -2212,7 +2319,7 @@ pub(crate) mod tests {
     async fn a_build_without_an_anchor_installs_and_the_daemon_sees_none() {
         let (_root, root) = temp_root();
         let (dir, trust) = installed_trust(root.as_path(), None).await;
-        assert!(matches!(trust, CatalogTrust::Absent), "{trust:?}");
+        assert!(matches!(trust, InstalledTrust::Absent), "{trust:?}");
         assert!(!dir.join(ANCHOR_FILE_NAME).exists());
     }
 
@@ -2362,13 +2469,16 @@ pub(crate) mod tests {
         assert_eq!(metadata.nlink(), 1);
         assert_eq!(std::fs::read(&installed).expect("read"), bytes);
 
-        let CatalogTrust::Loaded(trust) = load_from_directory(&dir) else {
+        let InstalledTrust::Loaded { anchor, index } = read_installed_trust(&dir) else {
             panic!("the anchor loads");
         };
-        assert!(
-            matches!(trust.index(), IndexTrust::Loaded(_)),
-            "{:?}",
-            trust.index()
+        let InstalledIndex::Loaded { endorser } = index else {
+            panic!("the channel loads");
+        };
+        assert_eq!(
+            Some(endorser.id()),
+            anchor.roots().first().map(package::RootKey::id),
+            "the channel endorses the anchor's root"
         );
         verify_installed(&layout, &dir).expect("the installed directory verifies");
     }
@@ -2379,14 +2489,10 @@ pub(crate) mod tests {
         let (layout, _from) = publish_with_channel(root.as_path(), None).await;
         let dir = layout.version_dir("1.0.0").expect("version dir");
         assert!(!dir.join(INDEX_CHANNEL_FILE_NAME).exists());
-        let CatalogTrust::Loaded(trust) = load_from_directory(&dir) else {
+        let InstalledTrust::Loaded { index, .. } = read_installed_trust(&dir) else {
             panic!("the anchor loads");
         };
-        assert!(
-            matches!(trust.index(), IndexTrust::Absent),
-            "{:?}",
-            trust.index()
-        );
+        assert!(matches!(index, InstalledIndex::Absent), "{index:?}");
         verify_installed(&layout, &dir).expect("a directory without a channel verifies");
     }
 

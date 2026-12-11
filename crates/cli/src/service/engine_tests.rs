@@ -1,9 +1,10 @@
 //! Engine transaction tests against an in-memory service manager.
 //!
-//! The service-manager and daemon doubles exist only to inject failures and
-//! interruptions at every journaled step; every filesystem effect (version
-//! directories, `service.toml`, the record, the CLI copy, journals) is real
-//! and lives below a temporary root.
+//! The service-manager double exists only to inject failures and interruptions
+//! at every journaled step; every filesystem effect (version directories,
+//! `service.toml`, the record, the CLI copy, journals) is real and lives below a
+//! temporary root, and the adoption preflight runs the release's own daemon as
+//! a child process.
 
 use std::future::Future;
 use std::os::unix::fs::MetadataExt as _;
@@ -15,11 +16,6 @@ use std::time::SystemTime;
 
 use package::ANCHOR_FILE_NAME;
 use pohunek_client::ClientError;
-use pohunek_daemon::catalog_anchor::{load_from_directory, CatalogTrust};
-use pohunek_daemon::session::upgrade_preflight::PreflightInputs;
-use pohunek_daemon::store::{
-    DesiredState, ProjectRecord, RuntimeRecord, SessionRecord, Store as DaemonStore,
-};
 use pohunek_platform::paths::{self, BasePaths};
 use pohunek_platform::process::{
     Error as ProcessError, ExitWatch, OwnershipMarkers, ProcessFact, StartIdentity,
@@ -30,11 +26,12 @@ use pohunek_service_config::runtimes::{
     CatalogStatus, IntegrationAction, PackageAction, PackageStatus, ProfileAction, ProfileStatus,
     Refusal, UseReason, CODE_PACKAGE_UNAVAILABLE_FOR_PLATFORM, ENSURE_REPORT_VERSION,
 };
+use pohunek_service_config::STORE_SCHEMA_VERSION;
 use pohunek_session_worker::RuntimePhase;
 use pohunek_test_support::wait::wait_until;
 use protocol::{
-    DaemonHealthResult, ProjectSource, RuntimeGeneration, RuntimeRef, RuntimeState,
-    SessionCapabilities, SessionId, SessionRuntime, SessionState, StateSource,
+    DaemonHealthResult, RuntimeGeneration, RuntimeRef, RuntimeState, SessionCapabilities,
+    SessionId, SessionRuntime, SessionState, StateSource,
 };
 
 use super::*;
@@ -42,7 +39,9 @@ use crate::service::backend::{Call, Control, Health};
 use crate::service::context::tests::{context, temp_root};
 use crate::service::definition::initial_config;
 use crate::service::inherited::Token;
-use crate::service::layout::tests::{anchor_bytes, stage_dir, write_anchor};
+use crate::service::layout::tests::{
+    anchor_bytes, read_installed_trust, stage_dir, write_anchor, InstalledTrust,
+};
 use crate::service::layout::CLI_NAME;
 #[cfg(target_os = "macos")]
 use crate::service::manager_env::{ActiveJob, LaunchdJob};
@@ -189,49 +188,41 @@ impl ProcessInspector for OwnProcesses {
 #[cfg(target_os = "linux")]
 const ACCEPTING_VERIFIER: &str = "/bin/true";
 
-/// Judges adoption with the daemon's own rules, in this process, over the
-/// store and journals below the context's paths.
+/// Judges adoption with the release's own daemon, as production does.
 ///
-/// The staged `pohunekd` of these tests only prints its version, so the
-/// rules run through the daemon library instead of a child process; the
-/// process runner has its own tests against the real binary. Process facts
-/// come from [`OwnProcesses`].
+/// The staged `pohunekd` of these tests runs the workspace daemon, so the
+/// verdict is the daemon's own, end to end, over the store and journals below
+/// the context's paths. Only the judgement count stays here, for tests that
+/// script a later failure.
 #[derive(Debug, Default)]
-struct InProcessPreflight {
+struct ReleasePreflight {
     calls: Arc<AtomicUsize>,
 }
 
-impl AdoptionPreflight for InProcessPreflight {
+impl AdoptionPreflight for ReleasePreflight {
     fn judge<'a>(
         &'a self,
         context: &'a Context,
-        _dir: &'a VerifiedVersionDir,
-        _search_path: &'a str,
-        _variables: &'a BTreeMap<String, String>,
-        _probe_budget: Option<Duration>,
-        _plan: ReleasePlan,
+        dir: &'a VerifiedVersionDir,
+        search_path: &'a str,
+        variables: &'a BTreeMap<String, String>,
+        probe_budget: Option<Duration>,
+        plan: ReleasePlan,
     ) -> Judging<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let paths = context.paths();
-            let inputs = PreflightInputs {
-                store_path: paths.data_dir.join(paths::METADATA_STORE_NAME),
-                worker_state_root: paths.worker_state_root(),
-                plugins_dir: paths.plugins_dir(),
-            };
-            Ok(pohunek_daemon::session::upgrade_preflight::run(
-                &inputs,
-                &OwnProcesses::default(),
-            ))
+            DaemonPreflight
+                .judge(context, dir, search_path, variables, probe_budget, plan)
+                .await
         })
     }
 }
 
-/// Judges with [`InProcessPreflight`], then reports the runtime plan and the
+/// Judges with [`ReleasePreflight`], then reports the runtime plan and the
 /// stopped sessions it was given, the fields a release daemon reports.
 #[derive(Debug, Default)]
 struct ScriptedPreflight {
-    inner: InProcessPreflight,
+    inner: ReleasePreflight,
     runtimes: Option<EnsureReport>,
     stopped: Vec<SessionVerdict>,
     /// The `PATH` of every judgment, in call order.
@@ -476,7 +467,7 @@ fn engine_over<'a>(context: &'a Context, backend: &'a Backend) -> Engine<'a> {
     let mut engine = Engine::new(context, backend);
     engine.inspector = Box::new(OwnProcesses::default());
     let engine = engine
-        .with_adoption_preflight(Box::new(InProcessPreflight::default()))
+        .with_adoption_preflight(Box::new(ReleasePreflight::default()))
         .with_integration_step(Box::new(NoIntegrations));
     #[cfg(target_os = "linux")]
     let engine =
@@ -5025,7 +5016,7 @@ impl AdoptionPreflight for PostApplyPreflight {
             // rollback judges the previous release's daemon as it stands.
             let new_release = dir.path().components().any(|part| part.as_os_str() == V2);
             if !self.runtimes.applied() || !new_release || self.post == PostApply::Clean {
-                return InProcessPreflight::default()
+                return ReleasePreflight::default()
                     .judge(context, dir, search_path, variables, probe_budget, plan)
                     .await;
             }
@@ -5036,7 +5027,7 @@ impl AdoptionPreflight for PostApplyPreflight {
                     detail: "the scripted post-apply judgment produced no report".to_owned(),
                 });
             }
-            let mut report = InProcessPreflight::default()
+            let mut report = ReleasePreflight::default()
                 .judge(context, dir, search_path, variables, probe_budget, plan)
                 .await?;
             report.sessions.push(SessionVerdict {
@@ -6956,8 +6947,8 @@ async fn install_upgrade_and_uninstall_carry_the_anchor_with_the_version_directo
 
     harness.install(V1).await.expect("install");
     let installed = harness.layout().version_dir(V1).expect("version dir");
-    let trust = load_from_directory(&installed);
-    assert!(matches!(trust, CatalogTrust::Loaded(_)), "{trust:?}");
+    let trust = read_installed_trust(&installed);
+    assert!(matches!(trust, InstalledTrust::Loaded { .. }), "{trust:?}");
     assert_eq!(
         std::fs::read(installed.join(ANCHOR_FILE_NAME)).expect("anchor"),
         first
@@ -6966,8 +6957,8 @@ async fn install_upgrade_and_uninstall_carry_the_anchor_with_the_version_directo
     harness.upgrade(V2).await.expect("upgrade");
     harness.assert_installed(V2);
     let upgraded = harness.layout().version_dir(V2).expect("version dir");
-    let trust = load_from_directory(&upgraded);
-    assert!(matches!(trust, CatalogTrust::Loaded(_)), "{trust:?}");
+    let trust = read_installed_trust(&upgraded);
+    assert!(matches!(trust, InstalledTrust::Loaded { .. }), "{trust:?}");
     assert_eq!(
         std::fs::read(upgraded.join(ANCHOR_FILE_NAME)).expect("anchor"),
         second
@@ -7914,15 +7905,12 @@ const OTHER_SESSION: &str = "s-01KYAPVPFVHD56Z69B9CX3XWN3";
 const THIRD_SESSION: &str = "s-01KYAPVPFVHD56Z69B9CX3XWN4";
 
 fn store_path(harness: &Harness) -> PathBuf {
-    harness
-        .context
-        .paths()
-        .data_dir
-        .join(paths::METADATA_STORE_NAME)
+    store_path_of(harness.context.paths())
 }
 
-/// Writes a live session through the daemon's own store and the live journal
-/// of its worker, the way a running daemon of the installed version leaves them.
+/// Writes a live session through the daemon's own store format and the live
+/// journal of its worker, the way a running daemon of the installed version
+/// leaves them.
 fn seed_live_session(harness: &Harness, session_id: &str, worker: &str) {
     let executable = harness.layout().worker_executable(V1).expect("worker");
     seed_live_session_at(harness.context.paths(), &executable, session_id, worker);
@@ -7932,32 +7920,49 @@ fn seed_live_session(harness: &Harness, session_id: &str, worker: &str) {
 fn seed_live_session_at(paths: &BasePaths, executable: &Path, session_id: &str, worker: &str) {
     let mut info = session(session_id, None);
     info.runtime.as_mut().expect("runtime").worker_id = Some(worker.to_owned());
-    let record = SessionRecord {
-        create_request: None,
-        launch_rights: None,
-        worker_process: None,
-        schema_version: pohunek_daemon::store::STORE_SCHEMA_VERSION,
-        session_id: session_id.to_owned(),
-        desired_state: DesiredState::Running,
-        transaction: None,
-        info,
-        recovery: None,
-        active_agent_origin: None,
-        native_identity_ordering: None,
-        runtime: RuntimeRecord {
-            state: RuntimeState::Live,
-            worker_id: Some(worker.to_owned()),
-            worker_instance_id: None,
-            service_id: Some(worker_id(session_id).to_string()),
-            generation: Some(GENERATION.to_owned()),
-            executable: Some(executable.to_path_buf()),
-            reason: None,
+    let record = serde_json::json!({
+        "kind": "session",
+        "schema_version": STORE_SCHEMA_VERSION,
+        "session_id": session_id,
+        "desired_state": "running",
+        "info": info,
+        "runtime": {
+            "state": "live",
+            "worker_id": worker,
+            "service_id": worker_id(session_id).to_string(),
+            "generation": GENERATION,
+            "executable": executable,
         },
-    };
-    DaemonStore::new(paths.data_dir.join(paths::METADATA_STORE_NAME))
-        .record_session(&record)
-        .expect("record session");
+    });
+    append_store_line(&store_path_of(paths), &record);
     write_live_journal(paths, session_id, worker, executable);
+}
+
+/// The store path below `paths`.
+fn store_path_of(paths: &BasePaths) -> PathBuf {
+    paths.data_dir.join(paths::METADATA_STORE_NAME)
+}
+
+/// Appends one record to the JSON-lines store at `path`, creating the store
+/// with the owner-only modes the daemon requires.
+fn append_store_line(path: &Path, record: &serde_json::Value) {
+    let directory = path.parent().expect("store parent");
+    std::fs::create_dir_all(directory).expect("create data directory");
+    std::fs::set_permissions(
+        directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("private data directory");
+    let mut body = match std::fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("read store: {error}"),
+    };
+    body.push_str(&record.to_string());
+    body.push('\n');
+    std::fs::write(path, body).expect("write store");
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("private store file");
 }
 
 /// Rewrites the stored line of `session_id` as a schema-1 line `edit` changed.
@@ -8009,7 +8014,7 @@ fn version_dirs(harness: &Harness) -> Vec<String> {
 /// the runtime check, whose verdict depends on the `PATH` the upgrade carries.
 #[derive(Debug, Default)]
 struct RuntimeOnPathPreflight {
-    inner: InProcessPreflight,
+    inner: ReleasePreflight,
 }
 
 impl RuntimeOnPathPreflight {
@@ -8342,7 +8347,7 @@ async fn the_adoption_preflight_is_skipped_when_no_daemon_swap_starts() {
     let calls = Arc::new(AtomicUsize::new(0));
     let engine = harness
         .engine()
-        .with_adoption_preflight(Box::new(InProcessPreflight {
+        .with_adoption_preflight(Box::new(ReleasePreflight {
             calls: Arc::clone(&calls),
         }));
 
@@ -8371,7 +8376,7 @@ async fn a_check_without_a_bus_is_refused_before_it_judges() {
     let refused = crate::service::check_with_preflight(
         &harness.context,
         &daemon_dir,
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -8496,7 +8501,7 @@ async fn check_asks_the_preflight_of_an_upgrade_and_honours_the_flag() {
     edit_stored_line(&harness, SESSION, |line| {
         line.as_object_mut().expect("record").remove("runtime");
     });
-    let preflight = InProcessPreflight::default();
+    let preflight = ReleasePreflight::default();
     let daemon_dir = harness.staged(V2);
     // The checked version is the staged one, so `check` probes that daemon.
     let refused =
@@ -8580,7 +8585,7 @@ async fn a_resumed_upgrade_that_still_has_to_swap_the_daemon_is_judged_again() {
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(V2),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -8616,7 +8621,7 @@ async fn an_upgrade_interrupted_before_the_service_manager_call_is_judged_again_
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(V2),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -8634,11 +8639,11 @@ async fn an_upgrade_interrupted_before_the_service_manager_call_is_judged_again_
     );
 }
 
-/// Judges adoption in this process until its `fail_from`-th call, then fails
-/// as a daemon that gives no report does.
+/// Judges adoption in a child process until its `fail_from`-th call, then
+/// fails as a daemon that gives no report does.
 #[derive(Debug)]
 struct FailingFrom {
-    inner: InProcessPreflight,
+    inner: ReleasePreflight,
     fail_from: usize,
 }
 
@@ -8775,7 +8780,7 @@ async fn no_gate_refusal_before_the_swap_restarts_the_daemon() {
         let engine = harness
             .engine()
             .with_adoption_preflight(Box::new(FailingFrom {
-                inner: InProcessPreflight::default(),
+                inner: ReleasePreflight::default(),
                 fail_from,
             }));
         let error = engine
@@ -8897,26 +8902,17 @@ async fn cancellation_checks_the_previous_daemon_when_it_may_have_been_replaced(
 /// Records a store the previous schema-1 daemon must not load.
 fn write_new_store(path: &Path) {
     let directory = path.parent().expect("store parent");
-    std::fs::create_dir_all(directory).expect("create data directory");
-    std::fs::set_permissions(
-        directory,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .expect("private data directory");
-    let project = ProjectRecord {
-        git_common_dir: directory.join("repository/.git"),
-        repo_root: directory.join("repository"),
-        custom_name: None,
-        origin_url: None,
-        default_base_branch: None,
-        is_bare: false,
-        source: ProjectSource::Manual,
-        added_at: "2026-10-09T00:00:00Z".to_owned(),
-        last_used_at: "2026-10-09T00:00:00Z".to_owned(),
-    };
-    DaemonStore::new(path.to_path_buf())
-        .record_project(&project)
-        .expect("write current-schema project record");
+    let project = serde_json::json!({
+        "kind": "project",
+        "schema_version": STORE_SCHEMA_VERSION,
+        "git_common_dir": directory.join("repository/.git"),
+        "repo_root": directory.join("repository"),
+        "is_bare": false,
+        "source": "manual",
+        "added_at": "2026-10-09T00:00:00Z",
+        "last_used_at": "2026-10-09T00:00:00Z",
+    });
+    append_store_line(path, &project);
 }
 
 fn write_legacy_store_bytes(path: &Path, bytes: &[u8]) {
@@ -8955,7 +8951,7 @@ async fn cancellation_keeps_new_daemon_when_previous_reader_cannot_read_store() 
             let checked = crate::service::check_with_preflight(
                 &harness.context,
                 &harness.staged(previous),
-                &InProcessPreflight::default(),
+                &ReleasePreflight::default(),
                 previous,
                 accepted,
             )
@@ -9041,7 +9037,7 @@ async fn downgrade_refuses_malformed_or_unknown_store_records_before_any_effect(
             let checked = crate::service::check_with_preflight(
                 &harness.context,
                 &harness.staged(previous),
-                &InProcessPreflight::default(),
+                &ReleasePreflight::default(),
                 previous,
                 true,
             )
@@ -9228,7 +9224,7 @@ async fn a_downgrade_refuses_typed_malformed_records_of_every_kind() {
             let checked = crate::service::check_with_preflight(
                 &harness.context,
                 &harness.staged(previous),
-                &InProcessPreflight::default(),
+                &ReleasePreflight::default(),
                 previous,
                 true,
             )
@@ -9319,7 +9315,7 @@ async fn pending_store_line_refuses(
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(previous),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         previous,
         true,
     )

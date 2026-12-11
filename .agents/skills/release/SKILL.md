@@ -41,7 +41,8 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
 
 1. **Compare the compatibility constants.** The script diffs these constants
    between the previous tag and `HEAD`: `STORE_SCHEMA_VERSION`
-   (`crates/daemon/src/store/`), `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION`
+   (`crates/service-config/src/lib.rs`), `PROTOCOL_VERSION` and
+   `MIN_PROTOCOL_VERSION`
    (`crates/protocol/src/version.rs`), the worker protocol `CURRENT_VERSION` and
    `PREVIOUS_VERSION` (`crates/worker-protocol/src/version.rs`),
    `WORKER_JOURNAL_SCHEMA_VERSION` (`crates/daemon/src/runtime/lifecycle.rs`),

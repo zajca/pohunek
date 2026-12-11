@@ -23,7 +23,7 @@ const ONBOARDING_GUIDE: &str = "docs/knowledge/guides/onboarding.md";
 /// Sources of the constants the numeric facts are held to.
 const PROTOCOL_SOURCE: &str = "crates/protocol/src/version.rs";
 const WORKER_SOURCE: &str = "crates/worker-protocol/src/version.rs";
-const STORE_SOURCE: &str = "crates/daemon/src/store/schema.rs";
+const STORE_SOURCE: &str = "crates/service-config/src/lib.rs";
 
 /// The runtime package guide and the feature registry snapshot.
 const FEATURE_GUIDE: &str = "docs/knowledge/guides/runtime-packages.md";

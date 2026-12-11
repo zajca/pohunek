@@ -33,9 +33,11 @@ use super::{
 
 /// Schema version every line written by this daemon carries.
 ///
-/// Bump it, and add a [`MIGRATIONS`] step, whenever the serialized shape of a
-/// persisted record kind changes.
-pub const STORE_SCHEMA_VERSION: u32 = 23;
+/// Defined in `pohunek-service-config`, so a reader that judges the store
+/// without linking this crate shares the value, and re-exported here because
+/// this store is its only writer. Bump it there, and add a [`MIGRATIONS`] step
+/// here, whenever the serialized shape of a persisted record kind changes.
+pub use pohunek_service_config::STORE_SCHEMA_VERSION;
 
 /// Schema assumed for a line that has no `schema_version` field.
 pub(super) const UNVERSIONED_LINE_SCHEMA: u32 = 1;

@@ -316,6 +316,16 @@ use memory::{RawMemoryBounds, RawMemoryWatch};
 /// read only through [`ServiceConfig::load_upgrade_source`].
 pub const SCHEMA_VERSION: u32 = 8;
 
+/// Schema version of the daemon's durable metadata store (`metadata.jsonl`).
+///
+/// Every line of the store carries it, whatever its record kind. The daemon's
+/// store writer owns the value and bumps it with a migration step
+/// (`crates/daemon/src/store/schema.rs`); every other reader of the same file
+/// must agree on it. It lives here because the installing CLI, the daemon and
+/// the CLI's fixtures all read the store across the crate boundary that keeps
+/// them apart.
+pub const STORE_SCHEMA_VERSION: u32 = 23;
+
 /// Input timings written on fresh installs and assigned explicitly when
 /// upgrading a schema-2, schema-3 or schema-4 service file, which lack some
 /// input keys.
