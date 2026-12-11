@@ -985,10 +985,11 @@ async fn an_unreadable_profiles_directory_is_reported_in_the_preview() {
     let profiles = home.join("profiles");
     fs::create_dir_all(profiles.join("work")).expect("profile home");
     fs::set_permissions(&profiles, fs::Permissions::from_mode(0o000)).expect("unreadable");
-
+    // The guard restores the directory on every exit path, so a panic in the
+    // preview cannot leave it unreadable for the fixture cleanup.
+    let profiles_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&profiles);
     let outcome = plan(&installation.context, &release, &planner).await;
-    // Restore before any assertion, so the temporary root can be removed.
-    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o700)).expect("restore");
+    drop(profiles_mode);
     let host_plan = outcome.expect("plan the host");
     let failure = host_plan
         .preview

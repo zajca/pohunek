@@ -746,9 +746,12 @@ fn a_session_cannot_rewrite_the_profiles_its_rights_come_from() {
     let victim = scenario.spawn(AGENT_PROFILE, "victim", None);
     let path = scenario.profile_path("rights-manager");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("hide the profile");
+    // The guard restores the profile on every exit path, so a panic in the
+    // exchange below cannot leave it unreadable for the fixture cleanup.
+    let profile_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&path);
     let lost = scenario.inside(&manager, &format!("session stop {victim} --json"));
     assert_denied(&lost, "not_descendant");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore the mode");
+    drop(profile_mode);
     scenario.finish();
 }
 
