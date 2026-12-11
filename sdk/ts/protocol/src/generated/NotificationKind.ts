@@ -4,9 +4,4 @@
  * High-level notification category.
  */
 export type NotificationKind =
-  | "agent_blocked"
-  | "approval_required"
-  | "turn_completed"
-  | "session_finished"
-  | "error"
-  | "system";
+  "agent_blocked" | "approval_required" | "turn_completed" | "session_finished" | "error" | "system";

@@ -1643,6 +1643,12 @@ jobs:
               - 'crates/xtask/src/**'
               - 'sdk/ts/protocol/src/generated/**'
               - 'sdk/ts/protocol/fixtures/**'
+              # The formatter the generator runs over the bindings: its
+              # script, its configuration and its pinned dependency.
+              - 'sdk/ts/scripts/format-generated.ts'
+              - '.prettierrc.json'
+              - 'package.json'
+              - 'bun.lock'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
               - 'rust-toolchain.toml'
@@ -2673,6 +2679,35 @@ jobs:
           # the `ts`-feature binding test units, which is what this job needs.
           shared-key: linux-bins
           save-if: false
+
+      # `ts check` formats the bindings it compares, so the job needs the Bun
+      # workspace and its locked dependencies: Prettier decides the committed
+      # layout (`.prettierrc.json` and the root `package.json` pin) and the
+      # generator shells out to `sdk/ts/scripts/format-generated.ts`.
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.11
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-1.3.11-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-1.3.11-
+
+      - name: Install workspace dependencies
+        run: |
+          # Bun retries a failed request (tool default
+          # BUN_CONFIG_HTTP_RETRY_COUNT=5, https://bun.sh/docs/installation#configuring-bun;
+          # bun has no timeout knob) but gives up after one timeout: the
+          # helper retries the whole install instead.
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label bun-install-ts-drift \
+            --attempts "$CI_RETRY_ATTEMPTS" \
+            --attempt-timeout "$CI_RETRY_ATTEMPT_TIMEOUT_BUN_SECONDS" \
+            --backoff "$CI_RETRY_BACKOFF_SECONDS" -- \
+            bun install --frozen-lockfile
 
       - name: TS binding drift
         run: '"$XTASK" ts check'

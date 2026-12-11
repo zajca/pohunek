@@ -5,7 +5,5 @@ import type { ProjectSource } from "./ProjectSource";
 /**
  * A single exact-match `project list --filter key=value` predicate.
  */
-export type ProjectListFilter = { "key": "source"; "value": ProjectSource } | {
-  "key": "label";
-  "value": string;
-} | { "key": "id"; "value": string };
+export type ProjectListFilter =
+  { "key": "source"; "value": ProjectSource } | { "key": "label"; "value": string } | { "key": "id"; "value": string };

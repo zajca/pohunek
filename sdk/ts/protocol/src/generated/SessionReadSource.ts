@@ -3,8 +3,4 @@
 /**
  * Text source selected for `session.read`.
  */
-export type SessionReadSource =
-  | "visible"
-  | "recent"
-  | "recent_unwrapped"
-  | "detection";
+export type SessionReadSource = "visible" | "recent" | "recent_unwrapped" | "detection";

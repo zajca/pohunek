@@ -3,9 +3,4 @@
 /**
  * Lifecycle state of a session.
  */
-export type SessionState =
-  | "starting"
-  | "running"
-  | "stopped"
-  | "done"
-  | "failed";
+export type SessionState = "starting" | "running" | "stopped" | "done" | "failed";

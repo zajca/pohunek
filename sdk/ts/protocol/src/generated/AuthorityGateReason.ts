@@ -3,8 +3,4 @@
 /**
  * Why an [`AuthorityGate`] is open or closed.
  */
-export type AuthorityGateReason =
-  | "not_declared"
-  | "at_or_above"
-  | "below"
-  | "version_unknown";
+export type AuthorityGateReason = "not_declared" | "at_or_above" | "below" | "version_unknown";

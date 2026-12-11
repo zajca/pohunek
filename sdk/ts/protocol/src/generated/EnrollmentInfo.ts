@@ -7,8 +7,4 @@ import type { RelayId } from "./RelayId";
 /**
  * One known relay enrollment's safe public state.
  */
-export type EnrollmentInfo = {
-  relay_id: RelayId;
-  status: EnrollmentStatus;
-  revision: EnrollmentRevision;
-};
+export type EnrollmentInfo = { relay_id: RelayId; status: EnrollmentStatus; revision: EnrollmentRevision };

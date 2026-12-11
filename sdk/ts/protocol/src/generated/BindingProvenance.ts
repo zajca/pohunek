@@ -10,27 +10,29 @@ import type { PackageIdentity } from "./PackageIdentity";
  * The variants never share fields: a built-in runtime has a descriptor
  * digest and no package digest, a package runtime has a package digest.
  */
-export type BindingProvenance = {
-  "kind": "builtin";
-  /**
-   * Package identity the built-in descriptor stands for, when it has
-   * one. The shell has none. Id and version are both present or both
-   * absent.
-   */
-  package?: PackageIdentity;
-  /**
-   * Digest of the descriptor's structural launch fields; not a package
-   * digest.
-   */
-  descriptor_digest: DescriptorDigest;
-} | {
-  "kind": "package";
-  /**
-   * Package that exports the runtime.
-   */
-  package: PackageIdentity;
-  /**
-   * Digest of the installed package archive.
-   */
-  package_digest: PackageDigest;
-};
+export type BindingProvenance =
+  | {
+      "kind": "builtin";
+      /**
+       * Package identity the built-in descriptor stands for, when it has
+       * one. The shell has none. Id and version are both present or both
+       * absent.
+       */
+      package?: PackageIdentity;
+      /**
+       * Digest of the descriptor's structural launch fields; not a package
+       * digest.
+       */
+      descriptor_digest: DescriptorDigest;
+    }
+  | {
+      "kind": "package";
+      /**
+       * Package that exports the runtime.
+       */
+      package: PackageIdentity;
+      /**
+       * Digest of the installed package archive.
+       */
+      package_digest: PackageDigest;
+    };

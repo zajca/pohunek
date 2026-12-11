@@ -9,7 +9,4 @@
  * deliberately with `session rm`, which is unaffected by these rules.
  */
 export type SessionRetentionHold =
-  | "worktree_uncommitted"
-  | "worktree_untracked"
-  | "worktree_unpushed"
-  | "worktree_unknown";
+  "worktree_uncommitted" | "worktree_untracked" | "worktree_unpushed" | "worktree_unknown";

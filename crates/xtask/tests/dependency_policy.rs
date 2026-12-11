@@ -1,5 +1,5 @@
 //! Dependency-graph policy of the workspace: the unmaintained zbus family stays out of the
-//! lockfile, zbus keeps its runtime, and the optional `ts` chain stays out of default builds.
+//! lockfile, zbus keeps its runtime, and the `ts` chain keeps smartstring out of every build.
 
 use pohunek_test_support::env::TestEnv;
 
@@ -86,12 +86,12 @@ fn zbus_keeps_its_default_runtime() {
     }
 }
 
-/// `smartstring` (RUSTSEC-2026-0249, ignored in `.cargo/audit.toml`) is locked
-/// only through the optional `ts` feature chain; no default-feature build may
-/// link it.
+/// `smartstring` (RUSTSEC-2026-0249) reached the `ts` feature chain through the
+/// `ts-rs` `format` feature (dprint-plugin-typescript, swc); the bindings are
+/// formatted with Prettier now, so no feature combination may lock it.
 #[test]
-fn smartstring_is_absent_from_the_default_feature_graph() {
-    let metadata = workspace_metadata(false);
+fn smartstring_is_absent_from_every_feature_graph() {
+    let metadata = workspace_metadata(true);
     let names: std::collections::BTreeMap<&str, &str> = metadata["packages"]
         .as_array()
         .expect("packages")
@@ -111,8 +111,8 @@ fn smartstring_is_absent_from_the_default_feature_graph() {
         .collect();
     assert!(
         !linked.contains(&"smartstring"),
-        "a default-feature dependency now reaches smartstring; the RUSTSEC-2026-0249 ignore \
-         in .cargo/audit.toml is only valid for the optional `ts` feature chain"
+        "a dependency now reaches smartstring; the bindings are formatted with Prettier, so \
+         no feature of the workspace may lock it (RUSTSEC-2026-0249)"
     );
 }
 

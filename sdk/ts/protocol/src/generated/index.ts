@@ -329,10 +329,4 @@ export type { WorktreeRemoveParams } from "./WorktreeRemoveParams";
 export type { WorktreeRemoveResult } from "./WorktreeRemoveResult";
 export type { WorktreeSource } from "./WorktreeSource";
 
-export type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };

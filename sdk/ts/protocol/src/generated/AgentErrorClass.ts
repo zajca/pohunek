@@ -8,8 +8,4 @@
  * newer daemon sends decodes as [`Self::Unknown`] through the tolerant client
  * path; the daemon never holds one.
  */
-export type AgentErrorClass =
-  | "credential"
-  | "rate_limit"
-  | "overloaded"
-  | "other";
+export type AgentErrorClass = "credential" | "rate_limit" | "overloaded" | "other";

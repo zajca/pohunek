@@ -3,8 +3,4 @@
 /**
  * Why one target session contributed no hits to a `session.search` result.
  */
-export type SessionSearchSkipReason =
-  | "search_unsupported"
-  | "runtime_changed"
-  | "scan_failed"
-  | "deadline_truncated";
+export type SessionSearchSkipReason = "search_unsupported" | "runtime_changed" | "scan_failed" | "deadline_truncated";

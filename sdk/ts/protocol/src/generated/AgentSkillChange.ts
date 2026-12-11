@@ -3,8 +3,4 @@
 /**
  * What an install did with the agent skill.
  */
-export type AgentSkillChange =
-  | "created"
-  | "unchanged"
-  | "refreshed"
-  | "refused";
+export type AgentSkillChange = "created" | "unchanged" | "refreshed" | "refused";
