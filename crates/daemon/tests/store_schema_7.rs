@@ -12,7 +12,7 @@ use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
 
 /// A schema-6 resume binding of a Pi package 1.0.1 session: its frozen check
 /// knows only the default session store.
-const SCHEMA_6: &str = include_str!("../src/store/fixtures/schema-6/metadata.jsonl");
+const SCHEMA_6: &str = include_str!("../../daemon-store/src/fixtures/schema-6/metadata.jsonl");
 
 /// The reference the fixture binding holds.
 const REFERENCE: &str = "0197aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";

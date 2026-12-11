@@ -4576,9 +4576,9 @@ async fn legacy_record_without_capabilities_stays_fail_closed_after_restart() {
 }
 
 /// Store written by the v0.33.1 daemon for a session whose native launch
-/// spec was lost (see `store/fixtures/v0.33.1-damaged`).
+/// spec was lost (see `crates/daemon-store/src/fixtures/v0.33.1-damaged`).
 const V0_33_1_DAMAGED_STORE: &str =
-    include_str!("../../store/fixtures/v0.33.1-damaged/metadata.jsonl");
+    include_str!("../../../../daemon-store/src/fixtures/v0.33.1-damaged/metadata.jsonl");
 
 /// Migrates `store` content for agent `agent`, then rehydrates it into a
 /// registry whose agent profiles come from `profiles` (name, TOML body).
@@ -17427,10 +17427,10 @@ mod running_loss {
     }
 }
 
-/// Store written by the v0.33.0 daemon, with flat resume fields (see
-/// `store/fixtures/v0.33.0`).
+/// Store written by the v0.33.0 daemon, with flat resume fields.
 #[cfg(target_os = "linux")]
-const V0_33_0_STORE: &str = include_str!("../../store/fixtures/v0.33.0/metadata.jsonl");
+const V0_33_0_STORE: &str =
+    include_str!("../../../../daemon-store/src/fixtures/v0.33.0/metadata.jsonl");
 
 /// Live workers started by the previous release and adopted by this one.
 ///
@@ -18756,7 +18756,7 @@ async fn the_upgrade_preflight_is_never_more_optimistic_than_reconciliation() {
                 let claude = installed_runtimes(&plugins_dir)
                     .resolve_id(&protocol::RuntimeId::claude())
                     .expect("the official Claude package is served");
-                crate::agent::host::LaunchPin::of(&claude)
+                claude.launch_pin()
             };
             record
                 .recovery

@@ -137,7 +137,7 @@ before any effect. It judges the dry-run store migration and every live session
 (`adoptable`, `would_lose_recovery`, `would_not_be_adopted`) from the store,
 worker journals and process table only (`crates/service-config/src/preflight.rs`,
 `crates/daemon/src/session/reconcile/upgrade_preflight.rs`,
-`crates/daemon/src/store/dry_run.rs`); it never connects to a worker socket and
+`crates/daemon-store/src/dry_run.rs`); it never connects to a worker socket and
 never writes. Sessions at risk refuse the upgrade unless `--accept-runtime-loss`,
 the single loss-accepting flag, is given; a refused store never is overridable.
 
@@ -154,11 +154,11 @@ re-exports it). The daemon runs
 registry exists, and copies the store to `<store>.pre-schema-<old>` before the
 first migrating write.
 
-The guard test in `crates/daemon/src/store/shape_guard.rs` compares the
+The guard test in `crates/daemon-store/src/shape_guard.rs` compares the
 serialized field set and the serialized value set of every persisted enum of
 every persisted record kind, including the nested `SessionInfo` protocol type,
 with the snapshot
-`crates/daemon/src/store/fixtures/shape/schema-<STORE_SCHEMA_VERSION>.txt`
+`crates/daemon-store/src/fixtures/shape/schema-<STORE_SCHEMA_VERSION>.txt`
 (`kind.path` key lines and `kind.path=value` enum lines). It fails when a field
 is added, removed or renamed, when an enum value is added, removed or renamed,
 and when a string-valued field is neither a registered enum path nor listed free
@@ -174,7 +174,7 @@ failure:
 3. add `fixtures/shape/schema-<new>.txt` (the failure prints the key and value
    set) and register it in `SHAPE_SNAPSHOTS`;
 4. freeze a store written by the previous release as a fixture under
-   `crates/daemon/src/store/fixtures/` and test that it migrates.
+   `crates/daemon-store/src/fixtures/` and test that it migrates.
 
 `governance.json` and `identity.json` carry their own format versions
 (`GOVERNANCE_FORMAT_VERSION`, `IDENTITY_FORMAT_VERSION` in
@@ -198,7 +198,7 @@ The guards share one dev-only crate, `crates/shape-guard`
 collection, the enum registry classification, the snapshot comparison, and the
 `unit_values!`/`data_values!` macros that derive an enum's listed values and an
 exhaustive `match` from one variant list. It is a dev-dependency of the daemon,
-the host-state crate, and the package crate only and must never become a normal dependency of a
+the host-state crate, the daemon-store crate, and the package crate only and must never become a normal dependency of a
 shipped binary (`cargo tree -e normal` for `pohunek`, `pohunekd`,
 and `pohunek-sessiond` does not list it). A `data_values!`
 entry names exactly one variant, `Type::Variant` with an optional `(..)` or

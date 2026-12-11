@@ -8,7 +8,7 @@ use pohunek_daemon::store::{SchemaMigration, Store};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_8: &str = include_str!("../src/store/fixtures/schema-8/metadata.jsonl");
+const SCHEMA_8: &str = include_str!("../../daemon-store/src/fixtures/schema-8/metadata.jsonl");
 
 #[test]
 fn a_stored_session_with_an_unknown_activity_is_rejected_and_kept_on_disk() {

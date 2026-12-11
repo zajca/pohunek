@@ -1540,7 +1540,7 @@ async fn an_adopted_built_in_session_stays_unattributed_after_another_package_se
 /// Store written by the v0.33.1 daemon for a session whose native launch
 /// spec was lost; the migration marks a profile session's spec unresolved.
 const V0_33_1_DAMAGED_STORE: &str =
-    include_str!("../../store/fixtures/v0.33.1-damaged/metadata.jsonl");
+    include_str!("../../../../daemon-store/src/fixtures/v0.33.1-damaged/metadata.jsonl");
 
 /// Profile the damaged session of [`V0_33_1_DAMAGED_STORE`] is rebound to.
 const DAMAGED_PROFILE: &str = "work";
@@ -5543,7 +5543,7 @@ async fn a_frozen_revision_keyed_by_another_host_is_not_accepted_for_an_adopted_
 /// Its binding needs the runtime registry to complete, so the migration leaves
 /// the resume and fork flags false.
 fn write_damaged_profile_store(store_path: &std::path::Path) {
-    let damaged = include_str!("../../store/fixtures/v0.33.1-damaged/metadata.jsonl");
+    let damaged = V0_33_1_DAMAGED_STORE;
     let mut body = String::new();
     for line in damaged.lines() {
         let mut value: serde_json::Value = serde_json::from_str(line).expect("the fixture line");

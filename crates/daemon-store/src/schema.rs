@@ -24,8 +24,6 @@ use pohunek_platform::filesystem::{MoveOutcome, StageOutcome, TrustedDir};
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
-use crate::error::DaemonError;
-
 use super::{
     fs_error_to_io, legacy_binding, parent_directory, Store, OWNER_PRIVATE_DIRECTORY_MODE,
     OWNER_PRIVATE_FILE_MODE, TEMP_SEQUENCE,
@@ -746,19 +744,38 @@ impl Store {
     }
 }
 
+/// Why the startup migration of the store failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StartupMigrationError {
+    /// The store has a schema this daemon cannot use.
+    #[error("{0}")]
+    Schema(#[from] StoreSchemaError),
+    /// The store could not be read, backed up, or migrated at startup.
+    #[error("failed to migrate metadata store {path}: {source}")]
+    Migration {
+        /// The store path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+}
+
 /// Migrates the store at `path` as part of daemon startup.
 ///
 /// # Errors
 ///
-/// Returns [`DaemonError::StoreSchema`] when the store is newer than this daemon
-/// or has no kept migration path, and [`DaemonError::StoreMigration`] when it
+/// Returns [`StartupMigrationError::Schema`] when the store is newer than this daemon
+/// or has no kept migration path, and [`StartupMigrationError::Migration`] when it
 /// cannot be read, backed up or rewritten.
-pub fn migrate_at_startup(path: &std::path::Path) -> Result<SchemaMigration, DaemonError> {
+pub fn migrate_at_startup(
+    path: &std::path::Path,
+) -> Result<SchemaMigration, StartupMigrationError> {
     Store::new(path.to_path_buf())
         .migrate_to_current()
         .map_err(|source| match StoreSchemaError::from_io(&source) {
-            Some(schema) => DaemonError::StoreSchema(schema.clone()),
-            None => DaemonError::StoreMigration {
+            Some(schema) => StartupMigrationError::Schema(schema.clone()),
+            None => StartupMigrationError::Migration {
                 path: path.to_path_buf(),
                 source,
             },
@@ -777,8 +794,7 @@ mod tests {
         apply_steps, migrate_at_startup, path_exists, Migration, SchemaMigration, Store,
         StoreSchemaError, MIGRATIONS, STORE_SCHEMA_VERSION,
     };
-    use crate::error::DaemonError;
-    use crate::store::{ResumeBinding, WorktreeStatus};
+    use crate::{ResumeBinding, WorktreeStatus};
 
     /// A store written by the v0.33.0 daemon (schema 1) through its own code: one
     /// line per record kind, with the legacy resume fields (`resume_mode`,
@@ -786,7 +802,7 @@ mod tests {
     const V0_33_0_STORE: &str = include_str!("fixtures/v0.33.0/metadata.jsonl");
 
     fn store_dir(tag: &str) -> PathBuf {
-        crate::test_support::thread_scoped_dir(&format!("pohunek-schema-{tag}-"))
+        pohunek_test_support::thread_scoped_tempdir(&format!("pohunek-schema-{tag}-"))
     }
 
     fn write_private(path: &Path, bytes: &str) {
@@ -900,9 +916,9 @@ mod tests {
 
     fn raw_resume_binding() -> ResumeBinding {
         let line = V0_33_0_STORE.lines().next().expect("resume line");
-        serde_json::from_str::<super::super::Record>(line)
+        serde_json::from_str::<crate::Record>(line)
             .map(|record| match record {
-                super::super::Record::Resume(binding) => *binding,
+                crate::Record::Resume(binding) => *binding,
                 _ => unreachable!("the first fixture line is the resume binding"),
             })
             .expect("parse the fixture resume line")
@@ -1324,7 +1340,7 @@ mod tests {
         );
 
         match migrate_at_startup(&path) {
-            Err(DaemonError::StoreSchema(StoreSchemaError::NewerThanBinary {
+            Err(crate::StartupMigrationError::Schema(StoreSchemaError::NewerThanBinary {
                 found,
                 supported,
                 ..

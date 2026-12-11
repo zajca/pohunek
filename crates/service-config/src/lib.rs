@@ -337,7 +337,7 @@ pub const SCHEMA_VERSION: u32 = 8;
 ///
 /// Every line of the store carries it, whatever its record kind. The daemon's
 /// store writer owns the value and bumps it with a migration step
-/// (`crates/daemon/src/store/schema.rs`); every other reader of the same file
+/// (`crates/daemon-store/src/schema.rs`); every other reader of the same file
 /// must agree on it. It lives here because the installing CLI, the daemon and
 /// the CLI's fixtures all read the store across the crate boundary that keeps
 /// them apart.

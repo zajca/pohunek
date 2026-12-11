@@ -863,6 +863,12 @@ impl RuntimeDefinition {
         &self.binding
     }
 
+    /// The pin a session launched from this definition records.
+    #[must_use]
+    pub(crate) fn launch_pin(&self) -> pohunek_daemon_store::LaunchPin {
+        pohunek_daemon_store::LaunchPin::Pinned(Box::new(self.binding().clone()))
+    }
+
     /// Display name.
     #[must_use]
     pub fn display_name(&self) -> &str {

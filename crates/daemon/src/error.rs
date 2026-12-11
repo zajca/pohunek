@@ -170,3 +170,16 @@ pub enum DaemonError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
+
+impl From<pohunek_daemon_store::StartupMigrationError> for DaemonError {
+    fn from(error: pohunek_daemon_store::StartupMigrationError) -> Self {
+        match error {
+            pohunek_daemon_store::StartupMigrationError::Schema(schema) => {
+                Self::StoreSchema(schema)
+            }
+            pohunek_daemon_store::StartupMigrationError::Migration { path, source } => {
+                Self::StoreMigration { path, source }
+            }
+        }
+    }
+}

@@ -43,7 +43,6 @@ crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3468
 crates/daemon/src/session/reconcile/tests.rs 19249
 crates/daemon/src/session/tests.rs 34469
-crates/daemon/src/store/mod.rs 3959
 crates/daemon/src/worktree/tests.rs 3342
 crates/daemon/tests/ensure_runtimes.rs 7636
 crates/daemon/tests/health_socket.rs 11058

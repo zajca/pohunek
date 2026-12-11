@@ -24,7 +24,8 @@ use crate::session::{test_supervision, SessionRegistry, SessionRegistryConfig};
 use crate::store::{migrate_at_startup, DesiredState, Store, TransactionKind};
 
 /// Store serialized by the v0.33.0 daemon before it had `native_launch`.
-const PREVIOUS_STORE: &str = include_str!("../../store/fixtures/v0.33.0/metadata.jsonl");
+const PREVIOUS_STORE: &str =
+    include_str!("../../../../daemon-store/src/fixtures/v0.33.0/metadata.jsonl");
 const SESSION: &str = "s-512";
 const WORKER: &str = "w-fixture";
 const GENERATION: &str = "abcd2345";

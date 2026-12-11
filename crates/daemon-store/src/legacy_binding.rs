@@ -22,7 +22,7 @@
 use protocol::SessionCapabilities;
 use serde_json::{Map, Value};
 
-use crate::agent::{NativeSessionLaunch, SessionRefKind, REFERENCE_PLACEHOLDER};
+use pohunek_native_session::{NativeSessionLaunch, SessionRefKind, REFERENCE_PLACEHOLDER};
 
 /// Key of the marker on a binding whose runtime must supply its launch spec.
 pub(super) const UNRESOLVED_KEY: &str = "native_launch_unresolved";
@@ -107,7 +107,7 @@ enum Outcome {
 /// What the migration does to the native recovery of one record, as far as the
 /// stored bytes can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RecoveryOutcome {
+pub enum RecoveryOutcome {
     /// The recovery has a launch spec or never had native recovery.
     Preserved,
     /// The launch spec is completed from the runtime registry when the

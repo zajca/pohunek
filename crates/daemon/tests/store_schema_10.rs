@@ -11,7 +11,7 @@ use protocol::SessionState;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_9: &str = include_str!("../src/store/fixtures/schema-9/metadata.jsonl");
+const SCHEMA_9: &str = include_str!("../../daemon-store/src/fixtures/schema-9/metadata.jsonl");
 
 /// Session recorded in the fixture.
 const FIXTURE_SESSION: &str = "s-01M4TRMBMMYEJYVJWER5365RPV";

@@ -9,10 +9,10 @@ use std::os::unix::fs::OpenOptionsExt as _;
 
 /// A schema-5 resume binding of a Pi package session: its frozen spec assigns
 /// the launch reference.
-const SCHEMA_5: &str = include_str!("../src/store/fixtures/schema-5/metadata.jsonl");
+const SCHEMA_5: &str = include_str!("../../daemon-store/src/fixtures/schema-5/metadata.jsonl");
 
 /// A schema-6 resume binding whose assigned reference also covers forks.
-const SCHEMA_6: &str = include_str!("../src/store/fixtures/schema-6/metadata.jsonl");
+const SCHEMA_6: &str = include_str!("../../daemon-store/src/fixtures/schema-6/metadata.jsonl");
 
 /// A schema-16 session line whose recovery snapshot and capabilities still
 /// carry fork data.

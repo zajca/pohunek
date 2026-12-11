@@ -774,11 +774,10 @@ fn a_built_in_pinned_session_is_neither_launched_nor_observed_through_the_packag
     let plugins = Plugins::new();
     // The built-in Hermes of release v0.34.2, the last release that compiled
     // it in; this daemon serves `hermes` only from a package.
-    let builtin_pin = LaunchPin::of(
-        &super::fixture::compiled_in_host()
-            .resolve_id(&runtime("hermes"))
-            .expect("built-in hermes"),
-    );
+    let builtin_pin = super::fixture::compiled_in_host()
+        .resolve_id(&runtime("hermes"))
+        .expect("built-in hermes")
+        .launch_pin();
     let built = build(
         &descriptor("pohunek.runtime.official", "1.0.0", "hermes"),
         "official",
@@ -1076,7 +1075,7 @@ fn a_recovered_safe_text_runtime_keeps_its_input_safety_when_its_package_fails_v
         true,
         std::time::Duration::from_millis(5),
     ));
-    assert!(!open.to_standalone_rules().is_restricted());
+    assert!(!crate::agent::InputRules::from_stored(open).is_restricted());
 }
 
 #[test]

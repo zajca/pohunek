@@ -29,7 +29,7 @@ mod support;
 #[path = "../src/procwatch/readable_host.rs"]
 mod readable_host;
 
-const SCHEMA_10: &str = include_str!("../src/store/fixtures/schema-10/metadata.jsonl");
+const SCHEMA_10: &str = include_str!("../../daemon-store/src/fixtures/schema-10/metadata.jsonl");
 
 /// Session recorded in the fixture.
 const FIXTURE_SESSION: &str = "s-01M4TRMBMMYEJYVJWER5365RPV";

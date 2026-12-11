@@ -559,7 +559,7 @@ pub(crate) fn official_launch_pin(runtime: &str) -> super::LaunchPin {
         ),
         "{runtime} is an official fixture package"
     );
-    super::LaunchPin::of(&definition)
+    definition.launch_pin()
 }
 
 /// A built-in Codex, Claude or Hermes runtime release v0.34.2 compiled in,

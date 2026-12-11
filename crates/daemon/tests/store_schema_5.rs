@@ -6,7 +6,7 @@ use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_4: &str = include_str!("../src/store/fixtures/schema-4/metadata.jsonl");
+const SCHEMA_4: &str = include_str!("../../daemon-store/src/fixtures/schema-4/metadata.jsonl");
 
 #[test]
 fn schema_4_session_migrates_without_inventing_native_activity() {

@@ -10,7 +10,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 
 use pohunek_daemon::store::STORE_SCHEMA_VERSION;
 
-const SCHEMA_10: &str = include_str!("../../src/store/fixtures/schema-10/metadata.jsonl");
+const SCHEMA_10: &str = include_str!("../../../daemon-store/src/fixtures/schema-10/metadata.jsonl");
 
 /// The stores the daemon built before the snapshot (main `4c7d2e9b8`) wrote after
 /// each request of [`api_golden_steps`], with only the schema 12, 13, 14 and 19

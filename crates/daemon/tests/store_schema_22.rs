@@ -13,8 +13,9 @@ use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_21: &str = include_str!("../src/store/fixtures/schema-21/metadata.jsonl");
-const CURRENT_SCHEMA: &str = include_str!("../src/store/fixtures/schema-23/metadata.jsonl");
+const SCHEMA_21: &str = include_str!("../../daemon-store/src/fixtures/schema-21/metadata.jsonl");
+const CURRENT_SCHEMA: &str =
+    include_str!("../../daemon-store/src/fixtures/schema-23/metadata.jsonl");
 
 fn fixture_store(root: &std::path::Path, contents: &str) -> Store {
     let path = root.join("metadata.jsonl");

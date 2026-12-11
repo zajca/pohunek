@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 
 use pohunek_daemon::store::{SchemaMigration, Store};
 
-const SCHEMA_10: &str = include_str!("../src/store/fixtures/schema-10/metadata.jsonl");
+const SCHEMA_10: &str = include_str!("../../daemon-store/src/fixtures/schema-10/metadata.jsonl");
 
 #[test]
 fn a_stored_session_with_an_unknown_runtime_state_is_rejected_and_kept_on_disk() {

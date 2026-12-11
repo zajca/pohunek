@@ -513,13 +513,13 @@ Daemon, sessions, integrations, and project state:
   schemas that worker and daemon validation read.
 - `crates/platform/fixtures/runtime-paths.json`
 - `crates/host-state/src/` — `pohunek-host-state`: owner-private host-state persistence and record codecs.
-- `crates/daemon/src/store/mod.rs`
-- `crates/daemon/src/store/schema.rs` — the `MIGRATIONS` table, the
+- `crates/daemon-store/src/lib.rs`
+- `crates/daemon-store/src/schema.rs` — the `MIGRATIONS` table, the
   `.pre-schema-<old>` backup, and `StoreSchemaError` (the schema version itself
   is `pohunek-service-config`'s).
-- `crates/daemon/src/store/dry_run.rs` — read-only in-memory run of the startup
+- `crates/daemon-store/src/dry_run.rs` — read-only in-memory run of the startup
   migration used by the upgrade preflight.
-- `crates/daemon/src/store/shape_guard.rs` — persisted-shape guard test (keys and
+- `crates/daemon-store/src/shape_guard.rs` — persisted-shape guard test (keys and
   enum values) and its `fixtures/shape/schema-<N>.txt` snapshots.
 - `crates/host-state/src/records/shape_guard.rs` — governance and identity
   record guard and its `crates/host-state/src/fixtures/` snapshots `governance-2.txt` and `identity-2.txt`.
@@ -532,7 +532,7 @@ Daemon, sessions, integrations, and project state:
 - `crates/protocol/src/version.rs`
 - `crates/worker-protocol/src/version.rs`
 - `scripts/release` — compatibility-constant check against the previous tag.
-- `crates/daemon/src/store/legacy_binding.rs`
+- `crates/daemon-store/src/legacy_binding.rs`
 - `crates/session-worker/src/journal.rs`
 - `crates/cli/src/hermes_integration/lifecycle.rs`
 - `sdk/ts/sdk/test/runtime-path-contract.test.ts`
@@ -611,7 +611,7 @@ Daemon, sessions, integrations, and project state:
   that turn them off, the `--no-textconv` of its session diff, the
   `GIT_CONFIG_COUNT` pairs of the agent and the host hook scripts with their
   own configured-hook listing, `git_hooks_env_conflict`).
-- `crates/daemon/src/store/mod.rs`
+- `crates/daemon-store/src/lib.rs`
 - `crates/daemon/src/capabilities.rs`
 - `crates/daemon/src/capabilities/dispatch.rs`
 - `crates/daemon/src/integration/mod.rs`

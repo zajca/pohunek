@@ -1553,14 +1553,14 @@ class MacosLaneTests(ScriptScenario):
     def test_a_covering_macos_partition_is_reported_bucket_by_bucket(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lane: 11 tests", result.stdout)
+        self.assertIn("lane: 12 tests", result.stdout)
         self.assertIn("tier: 5 tests", result.stdout)
         self.assertIn("root: 1 tests", result.stdout)
         self.assertIn("fixture: 2 tests", result.stdout)
         self.assertIn("owned-elsewhere: 1 tests", result.stdout)
         self.assertIn("manual: 2 tests", result.stdout)
         self.assertIn(
-            "macOS coverage OK: 22 tests selected exactly once (including ignored tests)",
+            "macOS coverage OK: 23 tests selected exactly once (including ignored tests)",
             result.stdout,
         )
 
@@ -1623,13 +1623,13 @@ class MacosLaneTests(ScriptScenario):
         self.set_macos_inventory(self.lane_only())
         result = self.check("--scope", "lane")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lane: 11 tests", result.stdout)
+        self.assertIn("lane: 12 tests", result.stdout)
         self.assertIn("root: 1 tests", result.stdout)
         self.assertIn("fixture: 2 tests", result.stdout)
         self.assertIn("owned-elsewhere: 1 tests", result.stdout)
         self.assertIn("manual: 1 tests", result.stdout)
         self.assertNotIn("tier:", result.stdout)
-        self.assertIn("macOS coverage OK: 16 tests", result.stdout)
+        self.assertIn("macOS coverage OK: 17 tests", result.stdout)
 
     def test_lane_scope_lists_only_the_lane_set_and_its_buckets(self):
         self.set_macos_inventory(self.lane_only())

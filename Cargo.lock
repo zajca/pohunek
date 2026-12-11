@@ -1575,6 +1575,7 @@ dependencies = [
  "notify",
  "pohunek-client",
  "pohunek-daemon",
+ "pohunek-daemon-store",
  "pohunek-host-state",
  "pohunek-hostcheck",
  "pohunek-knowledge",
@@ -1611,6 +1612,24 @@ dependencies = [
  "uuid",
  "wait-timeout",
  "zeroize",
+]
+
+[[package]]
+name = "pohunek-daemon-store"
+version = "0.46.1"
+dependencies = [
+ "libc",
+ "pohunek-native-session",
+ "pohunek-platform",
+ "pohunek-protocol",
+ "pohunek-service-config",
+ "pohunek-shape-guard",
+ "pohunek-test-support",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]

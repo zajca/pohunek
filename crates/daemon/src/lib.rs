@@ -58,7 +58,8 @@ pub mod package_setup;
 pub mod packages;
 pub mod procwatch;
 pub mod project;
-pub mod store;
+/// The JSON-lines metadata store, extracted to `pohunek-daemon-store` and mounted at the historical module path so daemon call sites are unchanged.
+pub use pohunek_daemon_store as store;
 pub(crate) mod time;
 pub mod worktree;
 

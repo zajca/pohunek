@@ -382,6 +382,11 @@ const RULES: &[Rule] = &[
         Effect::Packages(&["pohunek-client"]),
         "runtime path contract that pohunek-client's local_socket_path test embeds",
     ),
+    rule(
+        Pattern::Dir("crates/daemon-store/src/fixtures"),
+        Effect::Packages(&["pohunek-daemon"]),
+        "previous-release store recordings embedded by the daemon's store schema and preflight tests and by its in-crate session and upgrade scenarios",
+    ),
     reminding(
         Pattern::Dir("crates/protocol/tests/fixtures/compat"),
         Effect::Packages(&["pohunek-protocol", "pohunek-client", "pohunek-cli"]),

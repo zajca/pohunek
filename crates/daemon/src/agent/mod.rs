@@ -265,6 +265,31 @@ impl InputRules {
         }
     }
 
+    /// Rebuilds the rules from a persisted snapshot when the runtime definition
+    /// cannot be resolved: the persisted framing plus the safety contract
+    /// recorded at launch, so a runtime that was restricted never becomes
+    /// unrestricted.
+    #[must_use]
+    pub(crate) fn from_stored(stored: crate::store::StoredInputRules) -> Self {
+        let delay = Duration::from_millis(stored.submit_delay_ms);
+        if stored.restricted {
+            Self::restricted(stored.bracketed_paste, delay)
+        } else {
+            Self::unrestricted(stored.bracketed_paste, delay)
+                .refusing_while_blocked(stored.refuse_while_blocked)
+        }
+    }
+
+    /// Rebuilds the rules from a persisted snapshot, keeping the safety
+    /// contract of the runtime definition these rules came from.
+    #[must_use]
+    pub(crate) const fn with_stored_framing(self, stored: crate::store::StoredInputRules) -> Self {
+        self.with_framing(
+            stored.bracketed_paste,
+            Duration::from_millis(stored.submit_delay_ms),
+        )
+    }
+
     /// Validates text before any bytes are framed or written to the PTY.
     pub(crate) fn validate_text(self, text: &str) -> Result<(), ProtocolError> {
         if self.text_policy == InputTextPolicy::HermesSafeText
@@ -291,6 +316,19 @@ impl InputRules {
     }
 }
 
+impl From<InputRules> for crate::store::StoredInputRules {
+    fn from(rules: InputRules) -> Self {
+        Self {
+            bracketed_paste: rules.bracketed_paste,
+            // Submit delays are small (≤ a few hundred ms); saturate defensively
+            // rather than truncate, so a pathological value can never wrap.
+            submit_delay_ms: u64::try_from(rules.submit_delay.as_millis()).unwrap_or(u64::MAX),
+            restricted: rules.is_restricted(),
+            refuse_while_blocked: rules.refuses_while_blocked(),
+        }
+    }
+}
+
 /// The native-session launch spec of a runtime the official fixture host
 /// serves, `None` for a kind without native recovery or without an installed
 /// definition.
@@ -313,8 +351,8 @@ pub(crate) fn recovered_input_rules(
     stored: crate::store::StoredInputRules,
 ) -> InputRules {
     host.definition_for_pin(agent, pin).map_or_else(
-        |_unresolved| stored.to_standalone_rules(),
-        |definition| stored.to_input_rules(definition.input_rules()),
+        |_unresolved| InputRules::from_stored(stored),
+        |definition| definition.input_rules().with_stored_framing(stored),
     )
 }
 
@@ -937,5 +975,37 @@ mod tests {
             assert!(err.msg.contains("codex"));
             assert!(err.recover.is_some());
         });
+    }
+
+    #[test]
+    fn stored_hermes_framing_reapplies_compiled_input_safety() {
+        let stored = crate::store::StoredInputRules {
+            bracketed_paste: false,
+            submit_delay_ms: 25,
+            restricted: false,
+            refuse_while_blocked: false,
+        };
+        let rules = crate::agent::host::fixture::official_host()
+            .resolve_ref(&protocol::RuntimeRef::hermes())
+            .expect("Hermes resolves")
+            .input_rules()
+            .with_stored_framing(stored);
+
+        assert!(!rules.bracketed_paste);
+        assert_eq!(rules.submit_delay, std::time::Duration::from_millis(25));
+        assert_eq!(
+            rules
+                .validate_text("unsafe\u{1b}[201~")
+                .expect_err("restored Hermes safety rejects terminal controls")
+                .code,
+            "session_input_rejected"
+        );
+        assert_eq!(
+            rules
+                .validate_activity(Some(protocol::AgentActivity::Blocked))
+                .expect_err("restored Hermes safety rejects approval input")
+                .code,
+            "session_input_blocked"
+        );
     }
 }

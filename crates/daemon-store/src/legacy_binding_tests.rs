@@ -13,7 +13,7 @@ use protocol::SessionCapabilities;
 use serde_json::{json, Value};
 
 use super::{ResumeBinding, Store};
-use crate::agent::SessionRef;
+use pohunek_native_session::SessionRef;
 
 /// Store written by the v0.33.0 daemon: legacy `resume_mode`/`fork_*` fields.
 const V0_33_0_STORE: &str = include_str!("fixtures/v0.33.0/metadata.jsonl");
@@ -36,7 +36,8 @@ const LEGACY_KEYS: [&str; 7] = [
 ];
 
 fn store_with(tag: &str, content: &str) -> (Store, PathBuf) {
-    let dir = crate::test_support::thread_scoped_dir(&format!("pohunek-legacy-binding-{tag}-"));
+    let dir =
+        pohunek_test_support::thread_scoped_tempdir(&format!("pohunek-legacy-binding-{tag}-"));
     let path = dir.join("metadata.jsonl");
     fs::write(&path, content).expect("write store");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private store");
@@ -250,7 +251,7 @@ fn a_legacy_path_reference_binding_keeps_its_reference_kind() {
     let binding = &store.load_resume().expect("load")[0];
     assert_eq!(
         binding.reference_kind(),
-        Some(crate::agent::SessionRefKind::Path)
+        Some(pohunek_native_session::SessionRefKind::Path)
     );
 }
 
