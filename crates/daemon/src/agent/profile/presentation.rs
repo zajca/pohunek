@@ -225,8 +225,11 @@ impl<'de> Deserialize<'de> for ProfileAudience {
 /// span before the logic below runs, so adding the table to a profile that had
 /// none — the obvious edit right after a crash, before recovering — leaves the
 /// revision byte for byte unchanged exactly like adding a label line does: the
-/// blank and comment lines around the table stay, and CRLF endings and a missing
-/// final newline survive (a lossy re-render would rewrite all three).
+/// whitespace-only lines directly above the header (the separator an operator
+/// puts between the root keys and the table, or above the table inserted over
+/// the first existing one) leave with the table, while comment lines stay, and
+/// CRLF endings and a missing final newline survive (a lossy re-render would
+/// rewrite all three).
 pub(crate) fn revision_text<'a>(
     original: &'a str,
     selected: &SelectedChoices,
@@ -300,13 +303,14 @@ const LABEL_KEYS: [&str; 2] = ["display_name", "audience"];
 /// The cheap pre-check (the key name appears nowhere) returns the text
 /// borrowed. Otherwise the parse finds the table's span — the `[` of its
 /// header through the end of its last value — and the cut removes exactly
-/// that span, extended over the rest of the header line above it and the
-/// line ending below it (see [`recovery_note_span`]): blank and comment
-/// lines around the table stay, a trailing `#` comment on the header or on
-/// the last value's line leaves with the table, and CRLF endings and a
-/// missing final newline survive untouched. The dotted and inline spellings
-/// (`recovery_note.mode = …`, `recovery_note = { … }`) have no table span to
-/// cut, so each of their lines leaves whole, the way a label line does.
+/// that span, extended over the rest of the header line above it, the
+/// line ending below it, and the whitespace-only lines directly above the
+/// header (see [`recovery_note_span`]): a trailing `#` comment on the header
+/// or on the last value's line leaves with the table, comment lines stay,
+/// and CRLF endings and a missing final newline survive untouched. The
+/// dotted and inline spellings (`recovery_note.mode = …`,
+/// `recovery_note = { … }`) have no table span to cut, so each of their
+/// lines leaves whole, the way a label line does.
 fn without_recovery_note(original: &str) -> Result<Cow<'_, str>, String> {
     if !original.contains(RECOVERY_NOTE_KEY) {
         return Ok(Cow::Borrowed(original));
@@ -331,7 +335,13 @@ fn without_recovery_note(original: &str) -> Result<Cow<'_, str>, String> {
 /// and ends after the line ending that closes the table's last line, so
 /// removing it leaves no blank line behind; a table that ends the file
 /// without a final newline takes the preceding line ending with it, mirrors
-/// [`label_line_span`].
+/// [`label_line_span`]. For a standard table the range also covers the
+/// whitespace-only lines directly above the header — the separator an
+/// operator adds when appending the table at the end of the file or inserting
+/// it above the first existing table — so those lines leave with the table
+/// instead of moving the revision; the walk stops at the first line that is
+/// not whitespace-only (a comment or any other content), whose bytes stay in
+/// the digest exactly as they were before the table existed.
 fn recovery_note_span<S: AsRef<str>>(
     document: &ImDocument<S>,
     text: &str,
@@ -343,9 +353,14 @@ fn recovery_note_span<S: AsRef<str>>(
     if let Some(span) = item.span() {
         if item.is_table() {
             // A standard table: the span runs from its `[` through the end
-            // of its last value. The decor before the `[` (blank and
-            // comment lines) is not part of the span and stays.
-            return own_line_span(text, span.start, span.end);
+            // of its last value. The decor before the `[` is not part of the
+            // span, but the whitespace-only lines directly above the header
+            // are the separator an operator adds with the table, so the cut
+            // covers them too (see `blank_lines_above`); a comment line or
+            // any content line stops the walk and stays.
+            let header_line = own_line_span(text, span.start, span.end)?;
+            let start = blank_lines_above(text, header_line.start);
+            return Some(start..header_line.end);
         }
         // An inline table (`recovery_note = { … }`): the span is the value
         // alone, so the cut covers its own line like a label line.
@@ -355,11 +370,24 @@ fn recovery_note_span<S: AsRef<str>>(
     // A dotted table (`recovery_note.mode = …`) is implicit: it has no span
     // of its own, only its entries' lines, which may scatter through the
     // root table. Each entry line leaves whole, so the spans compose.
+    // The entry key's span starts at the leaf key (`mode`), not at the
+    // root key, so the line's start is found from the line itself: walk
+    // back to the start of the leaf key's line and require the line, after
+    // optional leading whitespace, to start with the root key — the line
+    // is then the entry's own line from its first byte.
     let table = item.as_table()?;
     let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(table.len());
     for key in table.iter().map(|(key, _)| key.to_owned()) {
         let (entry_key, entry) = table.get_key_value(&key)?;
-        let entry_span = own_line_span(text, entry_key.span()?.start, entry.span()?.end)?;
+        let leaf_start = entry_key.span()?.start;
+        let line_start = text[..leaf_start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        let line_head = text[line_start..leaf_start].trim_ascii_start();
+        if !line_head.starts_with(RECOVERY_NOTE_KEY) {
+            return None;
+        }
+        let entry_span = own_line_span(text, line_start, entry.span()?.end)?;
         spans.push(entry_span);
     }
     if spans.is_empty() {
@@ -379,6 +407,38 @@ fn recovery_note_span<S: AsRef<str>>(
         return None;
     }
     Some(joined)
+}
+
+/// The start of the run of whitespace-only lines ending just before
+/// `start` (the first byte of a line in `text`): walks upward line by line
+/// while a line holds only spaces, tabs and its line ending (LF or CRLF),
+/// and stops at the first line with any other content — a comment or any
+/// key line — or at the start of the text. The whitespace-only lines are
+/// the separator an operator adds with an appended or inserted
+/// `[recovery_note]` header, so they leave with the table; everything above
+/// them was already in the file before the table existed and stays.
+fn blank_lines_above(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut line_end = start;
+    loop {
+        if line_end == 0 || bytes[line_end - 1] != b'\n' {
+            return line_end;
+        }
+        let prev_end = line_end - 1;
+        let content_end = if prev_end > 0 && bytes[prev_end - 1] == b'\r' {
+            prev_end - 1
+        } else {
+            prev_end
+        };
+        let mut line_start = content_end;
+        while line_start > 0 && bytes[line_start - 1] != b'\n' {
+            if bytes[line_start - 1] != b' ' && bytes[line_start - 1] != b'\t' {
+                return line_end;
+            }
+            line_start -= 1;
+        }
+        line_end = line_start;
+    }
 }
 
 /// The own-line range of a span `[start, end)` in `text`: from the first
