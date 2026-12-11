@@ -35,6 +35,12 @@ export interface RecoverSessionsOptions {
    * Defaults to `false`, so a profile change refuses the resume.
    */
   readonly acceptProfileChange?: boolean;
+  /**
+   * Whether a relaunched agent gets the crash-recovery note. Absent lets the
+   * host's `[recovery_note]` and the session's agent profile decide; `false`
+   * opts out for every member.
+   */
+  readonly recoveryNote?: boolean;
   /** Called with each member as soon as its outcome is known. */
   readonly onEach?: (member: MemberRecovery) => void;
 }
@@ -55,7 +61,12 @@ export async function runRecovery(
   const acceptProfileChange = options.acceptProfileChange ?? false;
   const members: MemberRecovery[] = [];
   for (const sessionId of ids) {
-    const member = await recoverOne(sessionId, resume, acceptProfileChange);
+    const member = await recoverOne(
+      sessionId,
+      resume,
+      acceptProfileChange,
+      options.recoveryNote,
+    );
     members.push(member);
     options.onEach?.(member);
   }
@@ -66,9 +77,14 @@ async function recoverOne(
   sessionId: SessionId,
   resume: ResumeCall,
   acceptProfileChange: boolean,
+  recoveryNote: boolean | undefined,
 ): Promise<MemberRecovery> {
   try {
-    const result = await resume({ session_id: sessionId, accept_profile_change: acceptProfileChange });
+    const result = await resume({
+      session_id: sessionId,
+      accept_profile_change: acceptProfileChange,
+      ...(recoveryNote === undefined ? {} : { recovery_note: recoveryNote }),
+    });
     return { sessionId, outcome: "recovered", session: result.session };
   } catch (error: unknown) {
     if (!(error instanceof ClientError)) {

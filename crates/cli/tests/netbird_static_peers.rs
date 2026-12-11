@@ -267,6 +267,7 @@ fn serve_session_and_track(
                                 spawned_by: None,
                                 attention_isolated_by: None,
                                 initial_input: None,
+                                recovery_note: None,
                                 created_at: "2026-01-01T00:00:00Z".to_owned(),
                                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
                                 ended_at: None,

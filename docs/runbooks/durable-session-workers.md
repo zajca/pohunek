@@ -347,6 +347,19 @@ host refuses it, as `session resume` does.
 Recovery is sequential on purpose. Memory budgeting for a large recovery is
 tracked separately (#425).
 
+Each recovered member also receives the crash-recovery note: one line written
+into its prompt, so an agent that continues the conversation it already had
+learns that its runtime was lost and that the background shells, subagents and
+monitors of that runtime ended with it. The note is on by default and is
+submitted, waits for the editable prompt (`ready_grace_ms`, default 5000 ms),
+and never types into an approval dialog. The command pauses until a member's note
+has settled (at most 60 s) before it resumes the next one, so notes never stack
+in a batch. To leave the agents untouched, pass `--no-recovery-note`;
+`pohunek session resume` accepts the same flag for a single session. The note's
+mode and text come from `[recovery_note]` in `service.toml` and, overriding it,
+from the session's profile; see the
+[public API](../public-api.md#the-crash-recovery-note).
+
 ## Worker journal retention
 
 `<state>/workers/<session>/` holds the journals of every worker a session ever

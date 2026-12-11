@@ -5577,7 +5577,14 @@ async fn a_damaged_profile_session_the_head_cannot_repair_is_reported_as_a_loss_
 /// session once its startup repairs the binding. The head cannot repair it,
 /// so the preflight must report the loss on the store as it stands before the
 /// upgrade, not only on the store after the previous release touched it.
+///
+/// Boxed: the rig holds the session registry, whose future exceeds the
+/// `large_futures` limit.
 async fn damaged_profile_session_loss(installed: bool) {
+    Box::pin(damaged_profile_relaunch(installed)).await;
+}
+
+async fn damaged_profile_relaunch(installed: bool) {
     let key = signing_key("root");
     let tag = format!("damaged-profile-loss-{installed}");
     let store_path = temp_store_path(&tag);

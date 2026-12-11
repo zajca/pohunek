@@ -212,7 +212,7 @@ pub(super) async fn handle_session_resume(request: &Request, state: &DaemonState
     };
     match state
         .sessions
-        .resume_with(params.session_id(), change)
+        .resume_configured(params.session_id(), change, params.recovery_note())
         .await
     {
         Ok(session) => ok_value(request, &SessionResumeResult { session }),

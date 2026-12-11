@@ -297,6 +297,7 @@ fn session_info() -> SessionInfo {
         spawned_by: None,
         attention_isolated_by: None,
         initial_input: None,
+        recovery_note: None,
         name: None,
         id: SessionId(SESSION.to_owned()),
         external: Some(false),

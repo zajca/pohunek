@@ -189,7 +189,7 @@ impl ClaudeRig {
     ///
     /// Boxed: the rig holds the session registry, whose future grew past the
     /// `large_futures` limit.
-    async fn lose_and_restart(self) -> Self {
+    pub(super) async fn lose_and_restart(self) -> Self {
         self.lose_and_restart_editing(|_| {}).await
     }
 
@@ -243,7 +243,7 @@ impl ClaudeRig {
     }
 
     /// Kills whatever still runs and stops the daemon.
-    async fn abandon(mut self) {
+    pub(super) async fn abandon(mut self) {
         for target in self.live_workers().await {
             kill_worker(&target);
         }
@@ -258,7 +258,7 @@ impl ClaudeRig {
 
     /// Kills the worker of `id` while the daemon runs, and
     /// waits until the daemon classifies the runtime as lost.
-    async fn kill_live_and_wait_lost(&mut self, id: &SessionId) {
+    pub(super) async fn kill_live_and_wait_lost(&mut self, id: &SessionId) {
         for target in self.worker_targets_of(id) {
             kill_worker(&target);
         }
@@ -517,7 +517,7 @@ async fn recovering_a_group_resumes_in_place_and_reports_every_other_member() {
         .expect("connect the Rust client");
     let mut seen = Vec::new();
     let recovered = client
-        .recover_sessions(&attempt, false, |member| {
+        .recover_sessions(&attempt, false, None, |member| {
             seen.push(member.session_id.clone());
         })
         .await;
@@ -590,7 +590,7 @@ async fn a_recover_loop_skips_a_recovered_member_and_continues_after_a_refusal()
         incident.missing_transcript.clone(),
         incident.resumable_two.clone(),
     ];
-    let outcomes = client.recover_sessions(&order, false, |_| {}).await;
+    let outcomes = client.recover_sessions(&order, false, None, |_| {}).await;
     let [skipped, refused, recovered] = outcomes.as_slice() else {
         panic!("three members were attempted: {outcomes:?}");
     };

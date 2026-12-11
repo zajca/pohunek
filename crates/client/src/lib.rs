@@ -39,8 +39,8 @@ pub use overlay_config::{
 pub use pohunek_platform::paths::{PathEnv, PathError, Platform, UnsafeEndpointReason};
 pub use protocol;
 pub use recover::{
-    MemberOutcome, MemberRecovery, SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
-    SESSION_RUNTIME_NOT_RECOVERABLE_CODE,
+    MemberOutcome, MemberRecovery, RECOVERY_NOTE_POLL_INTERVAL_MS, RECOVERY_NOTE_SETTLE_BUDGET_MS,
+    SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS, SESSION_RUNTIME_NOT_RECOVERABLE_CODE,
 };
 pub use resolution_notes::collect_resolution_notes;
 pub use ssh::{

@@ -341,6 +341,109 @@ async fn editing_only_labels_keeps_the_stored_revision() {
     }
 }
 
+/// Appending a `[recovery_note]` table to a profile that had none keeps the
+/// stored revision: the table leaves by its byte span before the label cut
+/// runs, so each laid-out base — a blank line above `display_name`, CRLF
+/// endings, no final newline, the usual blank-line separator above an
+/// appended table, a table inserted above the first existing one, or the
+/// dotted spelling — digests to itself with the table added exactly as it
+/// did without it, and removing the table moves nothing back. Editing the
+/// table's own values keeps the revision too, and editing real launch input
+/// after the table exists still moves it.
+#[tokio::test]
+async fn appending_a_recovery_note_table_keeps_the_stored_revision() {
+    // Each case is `(tag, base, table lines to append)`: the rig launches
+    // once from the base, then again with only the table appended (and once
+    // more with the table's values edited), then again with the table
+    // removed.
+    let layouts: [(&str, &str, &str); 6] = [
+        // The base carries a blank line above `display_name`: the blank
+        // line is real content and stays in the digest.
+        (
+            "profile-note-blank",
+            "base = \"shell\"\n\ndisplay_name = \"Night Shift\"\nargs = [\"-c\", \"exec sleep 30\"]\n",
+            "[recovery_note]\nmode = \"off\"\n",
+        ),
+        // The base uses CRLF; the appended table keeps CRLF.
+        (
+            "profile-note-crlf",
+            "base = \"shell\"\r\ndisplay_name = \"Night Shift\"\r\nargs = [\"-c\", \"exec sleep 30\"]\r\n",
+            "[recovery_note]\r\nmode = \"off\"\r\n",
+        ),
+        // The base has no final newline; appending the table terminates its
+        // last line, and the cut takes that newline back with the table.
+        (
+            "profile-note-noeol",
+            "base = \"shell\"\ndisplay_name = \"Night Shift\"\nargs = [\"-c\", \"exec sleep 30\"]",
+            "\n[recovery_note]\nmode = \"off\"",
+        ),
+        // The usual way to append a table: a blank-line separator above the
+        // header. The separator is part of adding the table, so it leaves
+        // with it and the base digests to itself.
+        (
+            "profile-note-blanksep",
+            "base = \"shell\"\nargs = [\"-c\", \"exec sleep 30\"]\n",
+            "\n[recovery_note]\nmode = \"off\"\n",
+        ),
+        // Inserted above the first existing table: the separator above the
+        // inserted header leaves with the table, and the blank line that
+        // already separated the root keys from `[env]` stays. The base is
+        // the file before insertion; the `table` text is spliced in above
+        // `[env]` instead of appended (the `@@` marker), so this case
+        // appends nothing at the end.
+        (
+            "profile-note-insert",
+            "base = \"shell\"\nargs = [\"-c\", \"exec sleep 30\"]\n\n[env]\nX = \"1\"\n",
+            "@@[recovery_note]\nmode = \"off\"\n\n",
+        ),
+        // The dotted spelling: each `recovery_note.…` line leaves whole.
+        (
+            "profile-note-dotted",
+            "base = \"shell\"\nargs = [\"-c\", \"exec sleep 30\"]\n",
+            "recovery_note.mode = \"off\"\n",
+        ),
+    ];
+    for (tag, base, table) in layouts {
+        let mut rig = LabelRig::start(tag).await;
+        rig.write_night(base);
+        let before = rig.new_night_session().await;
+        let frozen = stored_revision_hex(&rig.store_path, &before.id);
+        let mut with_note = base.to_owned();
+        if let Some(spliced) = table.strip_prefix("@@") {
+            // Insert above `[env]`, keeping the blank line that already
+            // separated it from the root keys below the inserted table.
+            with_note = with_note.replace("[env]", &format!("{spliced}[env]"));
+        } else {
+            with_note.push_str(table);
+        }
+        rig.write_night(&with_note);
+        let after = rig.new_night_session().await;
+        assert_eq!(
+            stored_revision_hex(&rig.store_path, &after.id),
+            frozen,
+            "appending [recovery_note] keeps the stored revision ({tag})"
+        );
+        // Editing the table's values keeps the revision as well.
+        let edited = with_note.replace("mode = \"off\"", "mode = \"prefill\"");
+        rig.write_night(&edited);
+        let edited_session = rig.new_night_session().await;
+        assert_eq!(
+            stored_revision_hex(&rig.store_path, &edited_session.id),
+            frozen,
+            "editing [recovery_note] values keeps the stored revision ({tag})"
+        );
+        // Removing the table again moves nothing back.
+        rig.write_night(base);
+        let removed = rig.new_night_session().await;
+        assert_eq!(
+            stored_revision_hex(&rig.store_path, &removed.id),
+            frozen,
+            "removing [recovery_note] keeps the stored revision ({tag})"
+        );
+        rig.finish().await;
+    }
+}
+
 /// Editing `args` still changes the revision: the exclusion covers only the
 /// two label keys, so launch inputs keep their guard.
 #[tokio::test]

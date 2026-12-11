@@ -495,6 +495,7 @@ fn assert_every_field_is_reviewed(
         activity_epoch: _,
         activity_revision: _,
         initial_input: _,
+        recovery_note: _,
         subagents,
         background,
         active_agent: _,

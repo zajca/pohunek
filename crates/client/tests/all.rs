@@ -31,6 +31,8 @@ mod raw_stream;
 mod read_deadline;
 #[path = "reconnect.rs"]
 mod reconnect;
+#[path = "recovery_note_settles.rs"]
+mod recovery_note_settles;
 #[path = "remove_tree_gates.rs"]
 mod remove_tree_gates;
 #[path = "request_response.rs"]

@@ -1287,6 +1287,21 @@ lost` lists the groups, and `pohunek session recover` resumes a group's members
 one at a time through the same explicit `session resume`; see
 [debug a session runtime](../runbooks/debug-session-runtime.md).
 
+A resume of a lost runtime writes one note into the relaunched agent's prompt,
+so an agent relaunched into the conversation it already had learns that its
+runtime was lost and that the background shells, subagents and monitors of that
+runtime ended with it. The note is on by default and submitted. `[recovery_note]`
+in `service.toml` sets the host's mode (`off`, `prefill`, `submit`) and template,
+a profile's `[recovery_note]` overrides either key, and `session resume
+--no-recovery-note` turns the note off for one call. It is rendered from the
+record of the lost runtime and waits for the agent's editable prompt within
+`ready_grace_ms`; it is never typed into an approval dialog and never carries a
+byte that could end its own input framing. The resume does not wait for it: the
+answer carries `SessionInfo.recovery_note`, which settles (`prefilled`,
+`submitted`, `blocked`, `not_ready`, `refused`, `disabled`, `template_invalid` or
+`failed`) after the resume answered. See the "Crash-recovery note" section of the
+public API reference.
+
 Reconciliation joins the service manager's jobs with worker sockets and
 journals for each worker generation. It reports `runtime_lost` when a worker's
 job ended while its journal still said live, after sweeping that generation's

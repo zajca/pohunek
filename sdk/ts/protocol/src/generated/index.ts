@@ -198,6 +198,7 @@ export type { ProtocolVersionRange } from "./ProtocolVersionRange";
 export type { ProviderKind } from "./ProviderKind";
 export type { QuarantineReason } from "./QuarantineReason";
 export type { RecoveryCandidate } from "./RecoveryCandidate";
+export type { RecoveryNoteState } from "./RecoveryNoteState";
 export type { RecoveryOutcome } from "./RecoveryOutcome";
 export type { RecoveryRelaunch } from "./RecoveryRelaunch";
 export type { RelayId } from "./RelayId";

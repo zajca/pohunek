@@ -120,6 +120,7 @@ pub(crate) fn config_with_search_path(
         memory_bounds: pohunek_service_config::MemoryBounds::default(),
         memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
         loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
+        recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
         open_files: settings::OPEN_FILES,
     })?)
 }

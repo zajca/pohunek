@@ -91,6 +91,7 @@ pub(crate) fn write_service_file_at(
         memory_bounds: pohunek_service_config::MemoryBounds::default(),
         memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
         loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
+        recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
         open_files: OPEN_FILES,
     })
     .expect("valid service configuration");

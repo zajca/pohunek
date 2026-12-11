@@ -17,8 +17,8 @@ use super::{
     broadcast, debug, event_concerns_other_session, not_running_refusal, runtime_loss_reason,
     session_not_found, unavailable_runtime_error, warn, worker_error_to_protocol, ActivityEvidence,
     AgentActivity, Duration, ErrorClass, InputRules, LaunchCommand, LaunchCommandPlan,
-    ProtocolError, ResolvedAgent, RuntimeHandle, RuntimeRef, SessionEntry, SessionId,
-    SessionInputParams, SessionInputResult, SessionInputWait, SessionRegistry,
+    ProtocolError, ResolvedAgent, RuntimeHandle, RuntimeRef, RuntimeWatchIdentity, SessionEntry,
+    SessionId, SessionInputParams, SessionInputResult, SessionInputWait, SessionRegistry,
     SessionRegistryConfig, SessionState, StateSource, Worker,
 };
 use super::{live_runtime_identity, PromptAcceptance};
@@ -285,10 +285,64 @@ impl SessionRegistry {
         }
     }
 
+    /// Writes `text` into the session's PTY and submits it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed refusals of [`Self::write_input`].
     pub(super) async fn write_input_to_session(
         &self,
         session_id: &SessionId,
         text: &str,
+    ) -> Result<(), ProtocolError> {
+        self.write_input(session_id, text, SubmitInput::Yes, None)
+            .await
+    }
+
+    /// Writes `text` into the session's PTY and submits it, refusing the write
+    /// when the live runtime is no longer `expected`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed refusals of [`Self::write_input`].
+    pub(super) async fn write_input_to_session_of_runtime(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        expected: &RuntimeWatchIdentity,
+    ) -> Result<(), ProtocolError> {
+        self.write_input(session_id, text, SubmitInput::Yes, Some(expected))
+            .await
+    }
+
+    /// Prefills `text` without submitting it, refusing the write when the live
+    /// runtime is no longer `expected`.
+    ///
+    /// This is the only prefill path: text left in an agent's prompt is only
+    /// ever the crash-recovery note, and it must reach the runtime it was
+    /// rendered for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed refusals of [`Self::write_input`].
+    pub(super) async fn prefill_input_in_session_of_runtime(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        expected: &RuntimeWatchIdentity,
+    ) -> Result<(), ProtocolError> {
+        self.write_input(session_id, text, SubmitInput::No, Some(expected))
+            .await
+    }
+
+    /// The one input writer: frames `text` with the session's input rules and
+    /// writes the body, with the submit framing the caller asks for.
+    async fn write_input(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        submit: SubmitInput,
+        expected: Option<&RuntimeWatchIdentity>,
     ) -> Result<(), ProtocolError> {
         let input_gate = self.input_gate(session_id).await?;
         let input_guard = input_gate.lock_owned().await;
@@ -298,6 +352,12 @@ impl SessionRegistry {
                 .get(session_id)
                 .ok_or_else(|| session_not_found(&session_id.0))?;
             input_runtime_identity(entry, session_id)?;
+            // A caller that bound its write to one runtime must not type into
+            // the runtime that replaced it: the wait between the decision and
+            // the write may have spanned a relaunch.
+            if expected.is_some_and(|expected| !expected.matches(entry)) {
+                return Err(ProtocolError::session_runtime_changed());
+            }
             entry.input_rules.validate_activity(entry.info.activity)?;
             // A runtime whose native reference uses the hook
             // handshake (claude) cannot consume programmatic input before
@@ -312,12 +372,20 @@ impl SessionRegistry {
 
         let writes = build_input_writes(text, rules)?;
         match runtime {
-            RuntimeHandle::Worker(worker) if writes.submit_delay.is_zero() => {
+            // A text-only write needs no second write, so it takes the single
+            // reservation even on a runtime with a submit delay.
+            RuntimeHandle::Worker(worker)
+                if writes.submit_delay.is_zero() || submit == SubmitInput::No =>
+            {
                 worker
-                    .reserve_write(worker_input_fragments(writes, Duration::ZERO))
+                    .reserve_write(input_fragments(writes, submit, Duration::ZERO))
                     .await
                     .map_err(worker_error_to_protocol)?
-                    .commit(|| self.inner.turns.note_input(session_id))
+                    .commit(|| {
+                        if submit == SubmitInput::Yes {
+                            self.inner.turns.note_input(session_id);
+                        }
+                    })
                     .await
                     .map_err(worker_error_to_protocol)?;
             }
@@ -1777,4 +1845,30 @@ pub(super) fn worker_input_fragments(
             delay_after_ms: duration_millis(acknowledgement_delay),
         },
     ]
+}
+
+/// Whether an input write ends with the agent's submit framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubmitInput {
+    /// Write the text and the Enter that submits it, as `session.input` does.
+    Yes,
+    /// Write the text only: it stays in the agent's prompt, unsubmitted. Used
+    /// by a `prefill` recovery note.
+    No,
+}
+
+/// The fragments of one input write: the framed body and, when `submit` asks
+/// for it, the Enter that follows after the agent's submit delay.
+fn input_fragments(
+    writes: InputWritePlan,
+    submit: SubmitInput,
+    acknowledgement_delay: Duration,
+) -> Vec<WorkerInputFragment> {
+    match submit {
+        SubmitInput::Yes => worker_input_fragments(writes, acknowledgement_delay),
+        SubmitInput::No => vec![WorkerInputFragment {
+            bytes: SecretBytes::new(writes.body),
+            delay_after_ms: 0,
+        }],
+    }
 }

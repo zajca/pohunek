@@ -22092,7 +22092,7 @@ async fn resume_after_profile_edit_and_resize_uses_original_snapshot() {
     );
 
     let resumed = restarted
-        .resume_binding_with(binding, super::ProfileChange::Accept)
+        .resume_binding_with(binding, super::ProfileChange::Accept, None)
         .await
         .expect("resume from frozen binding once the owner accepted the edit");
 
@@ -29122,8 +29122,16 @@ fn migrated_agent_registry(
 
 /// Migrates one generation's store line for `case`, then resumes the binding
 /// and checks the exact argv the agent is launched with.
+///
+/// Boxed: the rig holds the session registry, whose future exceeds the
+/// `large_futures` limit.
 #[cfg(unix)]
 async fn assert_migrated_binding_argv(generation: &str, case: &MigratedAgentCase) {
+    Box::pin(migrated_binding_argv(generation, case)).await;
+}
+
+#[cfg(unix)]
+async fn migrated_binding_argv(generation: &str, case: &MigratedAgentCase) {
     let tag = format!("migrated-{generation}-{}", case.agent);
     let dir = temp_dir(&tag);
     let marker = dir.join("argv.txt");

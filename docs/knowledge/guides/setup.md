@@ -183,6 +183,28 @@ omits the table while the key equals its default, so a previous release still
 reads the file unless the operator set it. Lowering the window splits one
 incident into several groups; raising it can merge unrelated losses. The daemon
 reads edits when it starts.
+The optional `[recovery_note]` table configures the note that a recovery of a
+lost runtime writes into the relaunched agent's prompt (see
+[agent profiles](../concepts/agent-profiles.md#crash-recovery-note)). A session
+resumed after a clean exit gets no note.
+`mode = "submit"` is the default: `off` writes no note, `prefill` types it
+without submitting it, and `submit` types and submits it. The optional
+`template` (at most 4096 bytes) is the note text, rendered with the closed
+variable set the public API reference documents (its "Crash-recovery note"
+section); without it the core default one-line note is used. The optional
+`ready_grace_ms = 5000` (`1..=600000`) is how long the note waits for the resumed
+agent to show an editable prompt before it is dropped; the resume itself never
+waits, so a long grace delays only the note. An unknown `mode` value, a
+`template` that is not a string or is above the bound, or a `ready_grace_ms`
+outside its range makes the daemon refuse startup with the named configuration
+error; a template naming an unknown variable is accepted, writes nothing
+(`template_invalid`), and is reported by `pohunek doctor`, because a recovery
+must never be blocked by its note. The doctor check reads both this table and
+the `[recovery_note]` table of every installed agent profile, since a profile
+template overrides the host one for its sessions. A session's profile overrides
+`mode` and
+`template` key by key. The installer omits the table while every value equals
+its default, so a previous release still reads the file.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how
 long the journal directory `<state>/workers/<session>/` of a session that no
 longer exists must be untouched before the daemon's startup collection may

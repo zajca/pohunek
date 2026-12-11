@@ -1005,6 +1005,7 @@ mod tests {
             spawned_by: None,
             attention_isolated_by: None,
             initial_input: None,
+            recovery_note: None,
             id: SessionId(id.to_owned()),
             external: Some(false),
             name: None,

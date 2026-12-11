@@ -42,6 +42,7 @@ mod notification;
 mod package;
 mod project;
 mod recovery;
+mod recovery_note;
 mod runtime_id;
 mod secret_env;
 mod session;
@@ -49,6 +50,7 @@ mod session_tree;
 mod setup;
 mod store;
 mod subscription;
+pub mod template;
 pub mod tolerant;
 mod turn_wait;
 mod version;
@@ -197,6 +199,11 @@ pub use recovery::{
     SessionLossGroupsResult, LOSS_GROUP_ID_PREFIX, MAX_LOSS_GROUP_SESSIONS,
 };
 #[doc(inline)]
+pub use recovery_note::{
+    render_recovery_note, unknown_recovery_note_variables, DEFAULT_RECOVERY_NOTE_TEMPLATE,
+    RECOVERY_NOTE_VARIABLES, UNKNOWN_RECOVERY_NOTE_VALUE,
+};
+#[doc(inline)]
 pub use runtime_id::{
     BindingFieldError, BindingProvenance, CommandName, CommandNameError, DescriptorDigest,
     HistoricalRuntime, LaunchBinding, PackageDigest, PackageId, PackageIdentity, PackageVersion,
@@ -214,13 +221,13 @@ pub use session::{
     AgentStateEvent, AttachEvent, AttachHeader, AttachOwnership, AttachResumePoint,
     AttachStreamFormat, BackgroundItem, BackgroundKind, BackgroundStateEvent, BackgroundStatus,
     BlockedKind, BranchSource, CwdSource, FetchRefRequest, FetchedRef, ObservationParamsError,
-    OnDiverged, RuntimeExit, RuntimeInventoryEntry, RuntimeInventoryEvent, RuntimeInventoryStatus,
-    RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId, SessionAdoptParams,
-    SessionAdoptResult, SessionAttachParams, SessionAttachResult, SessionBackground,
-    SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams, SessionDetachResult,
-    SessionDiffParams, SessionDiffResult, SessionEvent, SessionId, SessionInfo,
-    SessionInitialInput, SessionInitialInputDrop, SessionInitialInputState, SessionInputParams,
-    SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
+    OnDiverged, RecoveryNoteState, RuntimeExit, RuntimeInventoryEntry, RuntimeInventoryEvent,
+    RuntimeInventoryStatus, RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId,
+    SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
+    SessionBackground, SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams,
+    SessionDetachResult, SessionDiffParams, SessionDiffResult, SessionEvent, SessionId,
+    SessionInfo, SessionInitialInput, SessionInitialInputDrop, SessionInitialInputState,
+    SessionInputParams, SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
     SessionNativeRecoveredEvent, SessionNewParams, SessionNewResult, SessionOutputGap,
     SessionOutputParams, SessionOutputResult, SessionPlacement, SessionPlacementProcess,
     SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,

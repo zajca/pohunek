@@ -487,7 +487,7 @@ struct PresetHead {
 }
 
 /// Root keys a preset file may hold.
-const PRESET_ROOT_KEYS: [&str; 3] = ["preset", "display_name", "audience"];
+const PRESET_ROOT_KEYS: [&str; 4] = ["preset", "display_name", "audience", "recovery_note"];
 
 /// Read a preset's parent and presentation labels, or `None` when the text
 /// is no preset (its root holds no `preset` key).
@@ -505,7 +505,9 @@ fn parse_preset_head(text: &str) -> Result<Option<PresetHead>, String> {
         .iter()
         .any(|(key, _)| !PRESET_ROOT_KEYS.contains(&key))
     {
-        return Err("a preset holds only [preset], display_name and audience".to_owned());
+        return Err(
+            "a preset holds only [preset], display_name, audience and recovery_note".to_owned(),
+        );
     }
     let parent = preset
         .as_table_like()

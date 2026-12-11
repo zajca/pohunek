@@ -79,6 +79,14 @@
 //! [memory_watch]                                   # optional table; every key optional
 //! available_warn_percent = 15                      # see `MemoryWatch` for every key
 //!
+//! [recovery]                                       # optional table; every key optional
+//! loss_group_window_ms = 120000                    # 1..=600000
+//!
+//! [recovery_note]                                  # optional table; every key optional
+//! mode = "submit"                                  # off | prefill | submit
+//! template = "..."                                 # optional; the shipped template when absent
+//! ready_grace_ms = 5000                            # 1..=600000
+//!
 //! [limits]
 //! open_files = 8192                                # 256..=1048576
 //! ```
@@ -157,6 +165,13 @@
 //! `loss_group_window_ms` key are optional, a file that lacks them means the
 //! default, and the writer omits the table while the key equals the default, so
 //! a previous release still reads the file unless the operator set it.
+//!
+//! `[recovery_note]` decides what a session resumed after a runtime loss is
+//! told about that loss: nothing, a pre-filled prompt, or a submitted one; see
+//! [`RecoveryNoteSettings`] and [`DEFAULT_RECOVERY_NOTE_MODE`]. The table and
+//! every key are optional and a value equal to its default is not written. A
+//! session's agent profile may carry its own `[recovery_note]` and overrides
+//! this one either way.
 //!
 //! # Compatibility
 //!
@@ -271,7 +286,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -495,6 +512,116 @@ pub const DEFAULT_LOSS_GROUP_WINDOW: Duration = Duration::from_secs(120);
 /// Smallest accepted `recovery.loss_group_window_ms`; the largest is
 /// [`MAX_DEADLINE`].
 pub const MIN_LOSS_GROUP_WINDOW_MS: u64 = 1;
+
+/// Recovery note a fresh install and a lost session's own profile-less resume
+/// use when `[recovery_note]` names no mode.
+///
+/// The owner's decision (issue #424, D1) is that a recovered agent is told what
+/// happened to it without the operator asking: a session that comes back
+/// silent about the background shells, subagents and monitors that ended reads
+/// as if they were still running. Automatic submission is one keystroke more
+/// than a pre-fill and is what makes the note impossible to miss; a profile or
+/// `[recovery_note] mode = "off"` still turns it off.
+pub const DEFAULT_RECOVERY_NOTE_MODE: RecoveryNoteMode = RecoveryNoteMode::Submit;
+
+/// Recovery-note settings of a fresh install and of a previous-schema upgrade.
+///
+pub const DEFAULT_RECOVERY_NOTE: RecoveryNoteSettings = RecoveryNoteSettings {
+    mode: DEFAULT_RECOVERY_NOTE_MODE,
+    template: None,
+    ready_grace: DEFAULT_RECOVERY_NOTE_READY_GRACE,
+};
+
+/// Longest accepted `recovery_note.template` in bytes.
+///
+/// A note is typed into the agent's prompt, so a template larger than this is a
+/// mistake: the bound keeps a corrupted or hostile file from being held in the
+/// session entry. The shipped template is well under a kilobyte.
+pub const MAX_RECOVERY_NOTE_TEMPLATE_BYTES: usize = 4096;
+
+/// What the daemon does with the crash-recovery note of a resumed session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryNoteMode {
+    /// Never render or write the note.
+    Off,
+    /// Type the note into the agent's prompt without submitting it.
+    Prefill,
+    /// Type the note into the agent's prompt and submit it.
+    #[default]
+    Submit,
+}
+
+impl RecoveryNoteMode {
+    /// Returns the stable configuration string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Prefill => "prefill",
+            Self::Submit => "submit",
+        }
+    }
+}
+
+impl Display for RecoveryNoteMode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RecoveryNoteMode {
+    type Err = UnknownRecoveryNoteMode;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "off" => Ok(Self::Off),
+            "prefill" => Ok(Self::Prefill),
+            "submit" => Ok(Self::Submit),
+            other => Err(UnknownRecoveryNoteMode {
+                found: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// A `[recovery_note] mode` value outside the documented set.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown recovery-note mode `{found}`; expected one of off, prefill, submit")]
+pub struct UnknownRecoveryNoteMode {
+    /// The value as written.
+    pub found: String,
+}
+
+/// The crash-recovery note: whether it is written, what it says and how long
+/// the daemon waits for the resumed agent to show a prompt.
+///
+/// The host configuration sets the default for every session and a session's
+/// agent profile may override it in either direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryNoteSettings {
+    /// What the daemon does with the rendered note.
+    pub mode: RecoveryNoteMode,
+    /// Template the note is rendered from; `None` uses the protocol's default
+    /// template.
+    pub template: Option<String>,
+    /// How long the daemon waits for the resumed agent to show an editable
+    /// prompt before it drops the note; a whole number of milliseconds within
+    /// [`MIN_RECOVERY_NOTE_READY_GRACE_MS`]`..=`[`MAX_DEADLINE`].
+    pub ready_grace: Duration,
+}
+
+/// How long a resumed session waits for an editable prompt when
+/// `[recovery_note]` names no `ready_grace_ms`.
+///
+/// Equal to the default `[input] initial_startup_grace`: a fresh agent and a
+/// recovered one paint their prompt in the same time. The two stay separate
+/// knobs because the recovery may cover dozens of sessions at once.
+pub const DEFAULT_RECOVERY_NOTE_READY_GRACE: Duration = DEFAULT_INPUT_TIMING.initial_startup_grace;
+
+/// Smallest accepted `recovery_note.ready_grace_ms`; the largest is
+/// [`MAX_DEADLINE`].
+pub const MIN_RECOVERY_NOTE_READY_GRACE_MS: u64 = 1;
 
 /// Seconds in one day, the unit of `events.max_age_days`.
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -1353,6 +1480,9 @@ pub struct ConfigSpec {
     /// group; a whole number of milliseconds within
     /// [`MIN_LOSS_GROUP_WINDOW_MS`]`..=`[`MAX_DEADLINE`].
     pub loss_group_window: Duration,
+    /// Crash-recovery note written into a session that `session.resume`
+    /// relaunched after a runtime loss.
+    pub recovery_note: RecoveryNoteSettings,
     /// Open-file limit applied to supervised jobs.
     pub open_files: u64,
 }
@@ -1388,6 +1518,7 @@ pub struct ServiceConfig {
     memory_bounds: MemoryBounds,
     memory_watch: MemoryWatch,
     loss_group_window: Duration,
+    recovery_note: RecoveryNoteSettings,
     open_files: u64,
     unknown: UnknownKeys,
 }
@@ -1510,6 +1641,7 @@ impl ServiceConfig {
             memory_bounds: spec.memory_bounds,
             memory_watch: spec.memory_watch,
             loss_group_window: spec.loss_group_window,
+            recovery_note: spec.recovery_note,
             open_files: spec.open_files,
             unknown: UnknownKeys::default(),
         })
@@ -1767,6 +1899,7 @@ impl ServiceConfig {
             memory_bounds: RawMemoryBounds::from(self.memory_bounds),
             memory_watch: RawMemoryWatch::from(self.memory_watch),
             recovery: RawRecovery::from(self.loss_group_window),
+            recovery_note: RawRecoveryNote::from(&self.recovery_note),
             limits: RawLimits {
                 open_files: self.open_files,
             },
@@ -1810,6 +1943,7 @@ impl ServiceConfig {
             memory_bounds: self.memory_bounds,
             memory_watch: self.memory_watch,
             loss_group_window: self.loss_group_window,
+            recovery_note: self.recovery_note.clone(),
             open_files: self.open_files,
         }
     }
@@ -2030,6 +2164,12 @@ impl ServiceConfig {
         self.loss_group_window
     }
 
+    /// Crash-recovery note of a session resumed after a runtime loss.
+    #[must_use]
+    pub fn recovery_note(&self) -> &RecoveryNoteSettings {
+        &self.recovery_note
+    }
+
     /// Returns the open-file limit for supervised jobs.
     #[must_use]
     pub fn open_files(&self) -> u64 {
@@ -2113,6 +2253,8 @@ struct RawConfig {
     memory_watch: RawMemoryWatch,
     #[serde(default, skip_serializing_if = "RawRecovery::is_default")]
     recovery: RawRecovery,
+    #[serde(default, skip_serializing_if = "RawRecoveryNote::is_default")]
+    recovery_note: RawRecoveryNote,
     limits: RawLimits,
 }
 
@@ -2612,6 +2754,81 @@ fn is_default_loss_group_window_ms(value: &u64) -> bool {
     *value == default_loss_group_window_ms()
 }
 
+/// The optional `[recovery_note]` table: every key is optional and omitted
+/// while it equals its default.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RawRecoveryNote {
+    #[serde(
+        default = "default_recovery_note_mode",
+        skip_serializing_if = "is_default_recovery_note_mode"
+    )]
+    mode: RecoveryNoteMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template: Option<String>,
+    #[serde(
+        default = "default_recovery_note_ready_grace_ms",
+        skip_serializing_if = "is_default_recovery_note_ready_grace_ms"
+    )]
+    ready_grace_ms: u64,
+}
+
+impl RawRecoveryNote {
+    /// Whether every key equals its default, so the whole table is omitted.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A value of every key that is not its default, used only to derive the
+    /// set of known keys.
+    fn known_keys_sample() -> Self {
+        Self {
+            mode: RecoveryNoteMode::Prefill,
+            template: Some(String::new()),
+            ready_grace_ms: default_recovery_note_ready_grace_ms() + 1,
+        }
+    }
+}
+
+impl Default for RawRecoveryNote {
+    fn default() -> Self {
+        Self::from(&DEFAULT_RECOVERY_NOTE)
+    }
+}
+
+impl From<&RecoveryNoteSettings> for RawRecoveryNote {
+    fn from(settings: &RecoveryNoteSettings) -> Self {
+        Self {
+            mode: settings.mode,
+            template: settings.template.clone(),
+            ready_grace_ms: millis(settings.ready_grace),
+        }
+    }
+}
+
+fn default_recovery_note_mode() -> RecoveryNoteMode {
+    DEFAULT_RECOVERY_NOTE.mode
+}
+
+fn default_recovery_note_ready_grace_ms() -> u64 {
+    millis(DEFAULT_RECOVERY_NOTE.ready_grace)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_recovery_note_mode(value: &RecoveryNoteMode) -> bool {
+    *value == default_recovery_note_mode()
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_recovery_note_ready_grace_ms(value: &u64) -> bool {
+    *value == default_recovery_note_ready_grace_ms()
+}
+
 /// The optional `[notifications]` table: each key is optional and omitted while
 /// it equals its default.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3016,6 +3233,7 @@ fn parse_upgrade_source_with(
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
                 recovery: RawRecovery::default(),
+                recovery_note: RawRecoveryNote::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 7);
@@ -3048,6 +3266,7 @@ fn parse_upgrade_source_with(
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
                 recovery: RawRecovery::default(),
+                recovery_note: RawRecoveryNote::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 2);
@@ -3080,6 +3299,7 @@ fn parse_upgrade_source_with(
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
                 recovery: RawRecovery::default(),
+                recovery_note: RawRecoveryNote::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 4);
@@ -3108,6 +3328,7 @@ fn parse_upgrade_source_with(
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
                 recovery: RawRecovery::default(),
+                recovery_note: RawRecoveryNote::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 5);
@@ -3136,6 +3357,7 @@ fn parse_upgrade_source_with(
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
                 recovery: RawRecovery::default(),
+                recovery_note: RawRecoveryNote::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 6);
@@ -3168,6 +3390,7 @@ fn parse_upgrade_source_with(
                 memory_bounds: RawMemoryBounds::default(),
                 memory_watch: RawMemoryWatch::default(),
                 recovery: RawRecovery::default(),
+                recovery_note: RawRecoveryNote::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 3);
@@ -3257,6 +3480,7 @@ impl RawConfig {
             memory_bounds: RawMemoryBounds::known_keys_sample(),
             memory_watch: RawMemoryWatch::known_keys_sample(),
             recovery: RawRecovery::known_keys_sample(),
+            recovery_note: RawRecoveryNote::known_keys_sample(),
             limits: RawLimits { open_files: 0 },
         }
     }
@@ -3551,6 +3775,27 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
             max: millis(MAX_DEADLINE),
         });
     }
+    let recovery_note_ready_grace_ms = raw.recovery_note.ready_grace_ms;
+    if !(MIN_RECOVERY_NOTE_READY_GRACE_MS..=millis(MAX_DEADLINE))
+        .contains(&recovery_note_ready_grace_ms)
+    {
+        return Err(ConfigError::OutOfRange {
+            key: "recovery_note.ready_grace_ms",
+            value: recovery_note_ready_grace_ms,
+            min: MIN_RECOVERY_NOTE_READY_GRACE_MS,
+            max: millis(MAX_DEADLINE),
+        });
+    }
+    if let Some(template) = raw.recovery_note.template.as_deref() {
+        if template.len() > MAX_RECOVERY_NOTE_TEMPLATE_BYTES {
+            return Err(ConfigError::OutOfRange {
+                key: "recovery_note.template",
+                value: template.len() as u64,
+                min: 0,
+                max: MAX_RECOVERY_NOTE_TEMPLATE_BYTES as u64,
+            });
+        }
+    }
     ServiceConfig::new(ConfigSpec {
         prefix: PathBuf::from(raw.prefix),
         active_version: raw.active_version,
@@ -3621,6 +3866,11 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
         memory_bounds: raw.memory_bounds.typed()?,
         memory_watch: raw.memory_watch.typed()?,
         loss_group_window: Duration::from_millis(loss_group_window_ms),
+        recovery_note: RecoveryNoteSettings {
+            mode: raw.recovery_note.mode,
+            template: raw.recovery_note.template,
+            ready_grace: Duration::from_millis(recovery_note_ready_grace_ms),
+        },
         open_files: raw.limits.open_files,
     })
 }

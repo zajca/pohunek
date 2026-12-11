@@ -82,6 +82,10 @@ pub(crate) enum RecoveryAction {
         /// current profile. Honored by the local daemon only.
         #[arg(long)]
         accept_profile_change: bool,
+        /// Do not give a relaunched agent the crash-recovery note, even when
+        /// the host configuration or the session's profile asks for one.
+        #[arg(long)]
+        no_recovery_note: bool,
         /// Emit machine-readable JSON instead of human text.
         #[arg(long)]
         json: bool,
@@ -153,6 +157,7 @@ impl RecoveryAction {
                 target,
                 dry_run,
                 accept_profile_change,
+                no_recovery_note,
                 json,
             } => {
                 let host =
@@ -175,6 +180,7 @@ impl RecoveryAction {
                     selector,
                     dry_run,
                     accept_profile_change,
+                    no_recovery_note,
                 };
                 run_recover(&host, paths, args, json).await
             }
@@ -201,6 +207,8 @@ pub(crate) struct RecoverArgs {
     pub(crate) selector: RecoverSelector,
     pub(crate) dry_run: bool,
     pub(crate) accept_profile_change: bool,
+    /// Do not give a relaunched agent the crash-recovery note.
+    pub(crate) no_recovery_note: bool,
 }
 
 /// Run `session lost` against `host`.
@@ -264,11 +272,16 @@ pub(crate) async fn run_recover(
             .map(|member| member.session_id.clone())
             .collect();
         let recovered = sdk
-            .recover_sessions(&attempt, args.accept_profile_change, |member| {
-                if !json {
-                    println!("{}", render_progress_line(member));
-                }
-            })
+            .recover_sessions(
+                &attempt,
+                args.accept_profile_change,
+                args.no_recovery_note.then_some(false),
+                |member| {
+                    if !json {
+                        println!("{}", render_progress_line(member));
+                    }
+                },
+            )
             .await;
         for recovery in recovered {
             succeeded &= !recovery.outcome.is_failure();

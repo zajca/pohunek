@@ -6,6 +6,8 @@ use super::*;
 
 #[path = "loss_groups.rs"]
 mod loss_groups;
+#[path = "recovery_note.rs"]
+mod recovery_note;
 
 const LAUNCH: &str = "fixture-claude-launch";
 const CLEAR: &str = "fixture-claude-clear";
