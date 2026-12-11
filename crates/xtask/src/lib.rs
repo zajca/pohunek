@@ -829,6 +829,7 @@ enum CatalogAction {
 enum CheckStageArg {
     Schema,
     CoreRange,
+    CoreFloor,
 }
 
 #[derive(Debug, Subcommand)]
@@ -959,7 +960,9 @@ enum IndexAction {
     /// `--entries` holds exactly the added entry and `--existing` the admitted
     /// `official/` tree. Stage `schema` is step 1 of the admission and prints
     /// the validated entry fields as `key=value` lines; stage `core-range` is
-    /// step 7. A refused entry exits 1 and names `predicate=<name>`.
+    /// step 7; stage `core-floor` takes `--archive` and refuses an entry whose
+    /// core range admits a core below the floor its descriptor computes to.
+    /// A refused entry exits 1 and names `predicate=<name>`.
     CheckEntry {
         /// Entries tree holding only the added entry.
         #[arg(long, value_name = "DIR")]
@@ -973,6 +976,10 @@ enum IndexAction {
         /// Predicate group to run.
         #[arg(long, value_enum)]
         stage: CheckStageArg,
+        /// The entry's archive; required by stage `core-floor` and refused
+        /// with every other stage.
+        #[arg(long, value_name = "FILE")]
+        archive: Option<PathBuf>,
     },
     /// Write the message an index signature covers.
     ///
@@ -1506,6 +1513,7 @@ fn run_index_check_entry(action: IndexAction) -> Result<(), XtaskError> {
         existing,
         core_version,
         stage,
+        archive,
     } = action
     else {
         return Ok(());
@@ -1513,6 +1521,7 @@ fn run_index_check_entry(action: IndexAction) -> Result<(), XtaskError> {
     let stage = match stage {
         CheckStageArg::Schema => plugin_index::CheckStage::Schema,
         CheckStageArg::CoreRange => plugin_index::CheckStage::CoreRange,
+        CheckStageArg::CoreFloor => plugin_index::CheckStage::CoreFloor,
     };
     print!(
         "{}",
@@ -1521,6 +1530,7 @@ fn run_index_check_entry(action: IndexAction) -> Result<(), XtaskError> {
             existing,
             core_version,
             stage,
+            archive,
         })?
     );
     Ok(())

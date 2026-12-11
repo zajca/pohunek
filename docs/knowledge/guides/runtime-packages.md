@@ -165,9 +165,22 @@ was rebuilt and attested with at admission; it records provenance, not
 support, and copying it as the floor excludes older cores that load the
 package fine, so those hosts silently resolve the older entry. Name the
 floor from the three facts above and keep `built_with` only as the
-admission rebuild tag. Admission checks the range only from above today
-(`core-lower-bound` in `crates/xtask/src/plugin_index/admit.rs`); proving
-the floor against the lowest admitted core is #2829.
+admission rebuild tag.
+
+Admission proves the floor from the archive: the `core-floor` stage of
+`index check-entry` (in `crates/xtask/src/plugin_index/admit.rs`) verifies
+the archive against the entry's digest, reads the descriptor and its
+detection manifest as raw TOML, and computes the floor as the highest of
+the first index core, the `since` of every feature in `requires`, the
+first core accepting the descriptor's `runtime_api`, and every row of
+`crates/daemon/src/agent/host/fixtures/floor-rules.txt` whose condition the
+descriptor or manifest meets. An entry whose range admits a core below
+that computed floor is refused with `predicate=core-floor`; a floor above
+the computed one passes and prints both bounds, so the gap is visible
+instead of silent. The check is the necessary conditions recorded as data,
+not the floor core's loader: semantic validation changes between cores
+(template bounds, value ranges, cross-field rules) are not emulated, and
+the pinned core's prove step stays the only real loader that runs.
 
 ### Compatibility report
 
