@@ -33,6 +33,12 @@ launchd-gui = { max-threads = 1 }
 # in-process `PTY_SCENARIOS` mutex, which a process per test cannot share.
 # Used by profile.macos only; see its overrides below.
 hermes-pty = { max-threads = 1 }
+# The assistant-package case-table shards (issue #2833) spawn a real daemon
+# and pay many fsync-heavy package installs/removals per row; on the macOS
+# hosted runner several shards at once pushed the slowest shard past the
+# 180 s slow-timeout termination. At most two run beside each other.
+# Used by profile.macos only; see its overrides below.
+assistant-case-table = { max-threads = 2 }
 
 [[profile.default.overrides]]
 filter = '''
@@ -216,3 +222,12 @@ test-group = 'launchd-gui'
 [[profile.macos.overrides]]
 filter = 'package(=xtask) and test(/^hermes::tests::/)'
 test-group = 'hermes-pty'
+
+# The case-table shards of the assistant package upgrade, whose faulted rows
+# rebuild the rig and repair a damaged package root (issue #2833): at most
+# two beside each other on the 3-vCPU macOS runner, so their fsync-heavy
+# installs do not push a shard into the 180 s termination. The per-wait
+# hang guard stays 120 s (crates/test-support/src/wait.rs), below it.
+[[profile.macos.overrides]]
+filter = 'package(=pohunek-cli) and binary(=all) and test(/^assistant_package_upgrade::case_table_/)'
+test-group = 'assistant-case-table'

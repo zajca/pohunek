@@ -28,6 +28,7 @@ use pohunek_test_support::catalog::{
 };
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::process_env::ProcessEnv;
+use pohunek_test_support::wait::{guard, HANG_GUARD};
 use serde_json::Value;
 
 use super::plugin_catalog_install::{entry_for, Anchor, Channel, Install};
@@ -2198,6 +2199,45 @@ fn all_case_rows() -> Vec<CaseRow> {
 /// Drives the rows of one shard: the upgrade leg runs first on a rig; it
 /// mutates the daemon state when it installs or repairs a faulted root, and
 /// only then does the setup leg need its own rig with the initial state.
+async fn step<F>(what: String, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    guard(&what, Box::pin(future)).await
+}
+
+async fn check_undo(row: &CaseRow, built: &Built) {
+    let packages = built.rig.install.packages().await;
+    let selected = packages
+        .iter()
+        .find(|info| {
+            info["package"]["id"].as_str() == Some(ASSISTANT_PACKAGE)
+                && info["selected"].as_bool().expect("selected")
+        })
+        .expect("a version is selected after the undo");
+    assert_eq!(
+        selected["digest"].as_str().expect("digest"),
+        undo_target(
+            row.undo,
+            built.sel_digest.as_deref(),
+            built.listed_digest.as_deref(),
+            built.newest_healthy.as_deref(),
+        ),
+        "{}: the undo ends on the expected digest: {packages:?}",
+        row.name
+    );
+    assert!(
+        selected["enabled"].as_bool().expect("enabled"),
+        "{}: the undo ends enabled: {packages:?}",
+        row.name
+    );
+    assert!(
+        selected["fault"].is_null() && !selected["revoked"].as_bool().unwrap_or(false),
+        "{}: the undo ends on a healthy digest: {packages:?}",
+        row.name
+    );
+}
+
 async fn drive_case_rows(rows: Vec<CaseRow>) {
     for row in &rows {
         let mutates = row.upgrade == UpgradeAction::Installed
@@ -2211,7 +2251,14 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
                     Sel::Enabled(Health::Faulted) | Sel::Disabled(Health::Faulted)
                 ));
         let listed_version = listed_version_of(row.combo.order);
-        let built = build_case(row.combo).await;
+        let built = step(
+            format!(
+                "{}: build_case to finish (hang guard {HANG_GUARD:?})",
+                row.name
+            ),
+            build_case(row.combo),
+        )
+        .await;
         let undo = undo_command(
             row.undo,
             built.sel_digest.as_deref(),
@@ -2219,10 +2266,24 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
             built.newest_healthy.as_deref(),
             listed_version,
         );
-        check_upgrade(row, &built, undo.as_deref()).await;
+        step(
+            format!(
+                "{}: check_upgrade to finish (hang guard {HANG_GUARD:?})",
+                row.name
+            ),
+            check_upgrade(row, &built, undo.as_deref()),
+        )
+        .await;
 
         let built = if mutates {
-            build_case(row.combo).await
+            step(
+                format!(
+                    "{}: build_case (setup leg) to finish (hang guard {HANG_GUARD:?})",
+                    row.name
+                ),
+                build_case(row.combo),
+            )
+            .await
         } else {
             built
         };
@@ -2233,38 +2294,28 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
             built.newest_healthy.as_deref(),
             listed_version,
         );
-        check_setup(row, &built, undo.as_deref()).await;
+        step(
+            format!(
+                "{}: check_setup to finish (hang guard {HANG_GUARD:?})",
+                row.name
+            ),
+            check_setup(row, &built, undo.as_deref()),
+        )
+        .await;
         if let Some(command) = &undo {
-            built.rig.run_command(command).await;
-            let packages = built.rig.install.packages().await;
-            let selected = packages
-                .iter()
-                .find(|info| {
-                    info["package"]["id"].as_str() == Some(ASSISTANT_PACKAGE)
-                        && info["selected"].as_bool().expect("selected")
-                })
-                .expect("a version is selected after the undo");
-            assert_eq!(
-                selected["digest"].as_str().expect("digest"),
-                undo_target(
-                    row.undo,
-                    built.sel_digest.as_deref(),
-                    built.listed_digest.as_deref(),
-                    built.newest_healthy.as_deref(),
+            step(
+                format!(
+                    "{}: the undo command {command:?} to finish (hang guard {HANG_GUARD:?})",
+                    row.name
                 ),
-                "{}: the undo ends on the expected digest: {packages:?}",
-                row.name
-            );
-            assert!(
-                selected["enabled"].as_bool().expect("enabled"),
-                "{}: the undo ends enabled: {packages:?}",
-                row.name
-            );
-            assert!(
-                selected["fault"].is_null() && !selected["revoked"].as_bool().unwrap_or(false),
-                "{}: the undo ends on a healthy digest: {packages:?}",
-                row.name
-            );
+                built.rig.run_command(command),
+            )
+            .await;
+            step(
+                format!("{}: verify the undo (hang guard {HANG_GUARD:?})", row.name),
+                check_undo(row, &built),
+            )
+            .await;
         }
     }
 }
