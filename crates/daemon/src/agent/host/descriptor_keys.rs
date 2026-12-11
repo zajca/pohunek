@@ -1305,16 +1305,23 @@ fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
     }
     // C6: a required row after the landing block needs an optional ancestor
     // row after the block with the same feature (a newly gated table). The
-    // parent identity must be new: a post-landing row that only re-states
-    // an identity already in the landing block (same status, so C4 skips
-    // it) is not a newly gated table and must not satisfy C6. An array
-    // parent counts through its item rows: `ancestors` yields `X` for
-    // `X[].k`, so a newly gated array of tables with a required item key
-    // is accepted.
-    let landing: BTreeSet<Derived> = rows
+    // only post-landing row that can satisfy C6 for a new required key is
+    // an earlier, first-at-its-`(kind, path)` row of the same kind and
+    // feature with `optional` status at an ancestor path: any earlier row
+    // at that path — a landing row re-stated after the block (same status,
+    // so C4 skips it), a new shape identity on a landing path (dropping
+    // `deny_unknown_fields` adds `open-table` next to `table`), or an
+    // earlier post-landing row — means the table already exists in a
+    // published descriptor. An array parent counts through its item rows:
+    // `ancestors` yields `X` for `X[].k`, so a newly gated array of tables
+    // with a required item key is accepted.
+    let mut seen: BTreeSet<(Kind, String)> = BTreeSet::new();
+    let first_at_path: BTreeSet<usize> = rows
         .iter()
-        .filter(|row| row.line <= landing_end)
-        .map(Row::identity)
+        .filter_map(|row| {
+            seen.insert((row.kind, row.path.clone()))
+                .then_some(row.line)
+        })
         .collect();
     let post_landing: Vec<&Row> = rows.iter().filter(|row| row.line > landing_end).collect();
     for row in &post_landing {
@@ -1325,7 +1332,8 @@ fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
             candidate.kind == row.kind
                 && candidate.origin == row.origin
                 && candidate.status == "optional"
-                && !landing.contains(&candidate.identity())
+                && candidate.line < row.line
+                && first_at_path.contains(&candidate.line)
                 && ancestors(&row.path).contains(&candidate.path)
         });
         if !has_new_parent {
@@ -1445,6 +1453,10 @@ mod tests {
     type C6Scenario = (BTreeSet<Derived>, BTreeSet<(Kind, String)>, Vec<Row>, usize);
 
     fn c6_rows(extra: &[(Derived, &'static str)]) -> C6Scenario {
+        c6_rows_origin(extra, "placement-v1")
+    }
+
+    fn c6_rows_origin(extra: &[(Derived, &'static str)], origin: &str) -> C6Scenario {
         let text = include_str!("fixtures/descriptor-keys.txt");
         let landing_end = landing_block_end(text);
         let all_rows = parse_snapshot(text).expect("parse descriptor-keys.txt");
@@ -1470,7 +1482,7 @@ mod tests {
                 path: identity.path.clone(),
                 shape: identity.shape.clone(),
                 status: derived_status(identity, &required),
-                origin: "placement-v1".to_owned(),
+                origin: origin.to_owned(),
                 line,
             });
         }
@@ -1585,6 +1597,191 @@ mod tests {
         let violation = guard_violation(&derived, &required, &rows, landing_end)
             .expect("C6 must refuse a re-stated landing parent");
         assert!(violation.starts_with("C6:"), "{violation}");
+    }
+
+    #[test]
+    fn c6_new_shape_on_landing_path_does_not_satisfy() {
+        // A new shape identity on a landing path (`open-table` next to
+        // `table` on `placement`, after dropping `deny_unknown_fields`)
+        // is not a newly gated table: `placement` already has a landing
+        // row, so the new required key under it must stay red.
+        let extra = [
+            (
+                derived_row(Kind::Runtime, "placement", "open-table"),
+                "optional",
+            ),
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_req", "string"),
+                "required",
+            ),
+        ];
+        let (derived, required, rows, landing_end) = c6_rows(&extra);
+        let candidate = rows
+            .iter()
+            .find(|row| row.path == "placement" && row.shape == "open-table")
+            .expect("open-table row");
+        assert_eq!(candidate.status, "optional");
+        assert!(candidate.line > landing_end);
+        let req = rows
+            .iter()
+            .find(|row| row.path == "placement.pohunek_req")
+            .expect("required row");
+        assert_eq!(req.status, "required");
+        let violation = guard_violation(&derived, &required, &rows, landing_end)
+            .expect("C6 must refuse a new shape identity on a landing path");
+        assert!(violation.starts_with("C6:"), "{violation}");
+    }
+
+    #[test]
+    fn c6_candidate_routes_stay_red() {
+        // Every other way a post-landing row could pose as the newly
+        // gated parent of a new required key must stay red: only an
+        // earlier, first-at-path, optional, same-kind, same-feature
+        // ancestor row satisfies C6. Each scenario breaks exactly one
+        // condition and asserts C6 (not an earlier check) fires.
+        c6_runtime_routes_stay_red();
+        c6_kind_route_stays_red();
+        c6_origin_route_stays_red();
+    }
+
+    fn c6_runtime_routes_stay_red() {
+        // variant / dash-status / sibling / after: the candidate is a
+        // post-landing runtime row; the variant candidate sits on
+        // `transcripts.parser` naming its `Value`-gate feature (the only
+        // non-baseline origin a variant row may carry), the others name
+        // `placement-v1` under its gate.
+        let runtime_scenarios: [(&str, &str, &str, &'static str, &str, bool); 4] = [
+            (
+                "variant",
+                "transcripts.parser",
+                "variant:x",
+                "-",
+                "transcripts-cline-session-v1",
+                false,
+            ),
+            (
+                "dash-status",
+                "placement.pohunek_parent[]",
+                "table",
+                "-",
+                "placement-v1",
+                false,
+            ),
+            (
+                "sibling",
+                "placement.sibling",
+                "table",
+                "optional",
+                "placement-v1",
+                false,
+            ),
+            (
+                "after",
+                "placement.pohunek_parent",
+                "table",
+                "optional",
+                "placement-v1",
+                true,
+            ),
+        ];
+        for (name, path, shape, status, origin, after) in runtime_scenarios {
+            let extra = [(
+                derived_row(Kind::Runtime, "placement.pohunek_req", "string"),
+                "required",
+            )];
+            let (mut derived, required, mut rows, landing_end) = c6_rows(&extra);
+            let next_line = rows.iter().map(|row| row.line).max().unwrap_or(0) + 1;
+            let candidate = Row {
+                kind: Kind::Runtime,
+                path: path.to_owned(),
+                shape: shape.to_owned(),
+                status: match status {
+                    "optional" => "optional",
+                    "-" => "-",
+                    _ => unreachable!("scenario status"),
+                },
+                origin: origin.to_owned(),
+                line: if after { next_line + 1 } else { next_line },
+            };
+            derived.insert(candidate.identity());
+            rows.push(candidate);
+            let req = rows
+                .iter()
+                .find(|row| row.path == "placement.pohunek_req")
+                .expect("required row");
+            assert_eq!(req.status, "required", "{name}");
+            let violation = guard_violation(&derived, &required, &rows, landing_end)
+                .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
+            assert!(violation.starts_with("C6:"), "{name}: {violation}");
+        }
+    }
+
+    fn c6_kind_route_stays_red() {
+        // kind: a manifest candidate cannot parent a runtime key. The
+        // candidate is the mirror-covered `rules[].skip_state_update`
+        // row, so C5 passes and only C6 can refuse it.
+        {
+            let name = "kind";
+            let extra = [(
+                derived_row(Kind::Runtime, "placement.pohunek_req", "string"),
+                "required",
+            )];
+            let (mut derived, required, mut rows, landing_end) = c6_rows(&extra);
+            let next_line = rows.iter().map(|row| row.line).max().unwrap_or(0) + 1;
+            let candidate = Row {
+                kind: Kind::Manifest,
+                path: "rules[].skip_state_update".to_owned(),
+                shape: "bool".to_owned(),
+                status: "optional",
+                origin: "detect-skip-state-v1".to_owned(),
+                line: next_line,
+            };
+            derived.insert(candidate.identity());
+            rows.push(candidate);
+            // The required runtime row keeps its `placement-v1` origin;
+            // the manifest candidate names its own covering feature, so
+            // C5 does not fire for either row and C6 decides.
+            let req = rows
+                .iter()
+                .find(|row| row.path == "placement.pohunek_req" && row.kind == Kind::Runtime)
+                .expect("required row");
+            assert_eq!(req.status, "required", "{name}");
+            let violation = guard_violation(&derived, &required, &rows, landing_end)
+                .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
+            assert!(violation.starts_with("C6:"), "{name}: {violation}");
+        }
+    }
+
+    fn c6_origin_route_stays_red() {
+        // origin: a covering gate of another feature cannot parent. The
+        // candidate sits below the same `placement` gate but names
+        // `placement-owned-helper-v1`; the required row names
+        // `placement-v1`, so C6 refuses on the origin mismatch.
+        {
+            let name = "origin";
+            let extra = [
+                (
+                    derived_row(Kind::Runtime, "placement.owned_helpers", "array"),
+                    "optional",
+                ),
+                (
+                    derived_row(Kind::Runtime, "placement.pohunek_req", "string"),
+                    "required",
+                ),
+            ];
+            let (derived, required, mut rows, landing_end) =
+                c6_rows_origin(&extra, "placement-owned-helper-v1");
+            // The required row names `placement-v1`; only its parent
+            // names the other feature, so C6 decides on the origin.
+            for row in &mut rows {
+                if row.path == "placement.pohunek_req" {
+                    row.origin = "placement-v1".to_owned();
+                }
+            }
+            let violation = guard_violation(&derived, &required, &rows, landing_end)
+                .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
+            assert!(violation.starts_with("C6:"), "{name}: {violation}");
+        }
     }
 
     /// Every key path of the shipped descriptors is a derived row: an

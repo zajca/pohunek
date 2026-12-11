@@ -153,9 +153,10 @@ once, no row is removed, a status relaxation appends a justified flip
 row, and an optional key made required at the serde level is always
 red, because `FEATURE_REQUIRED_KEYS` never changes a key's serde status.
 A brand-new required key needs a newly gated optional parent table: the
-parent row must be new (an identity already in the landing block does
-not count, even re-stated after it), and an array of tables counts as
-the parent of its item keys. The
+parent row must be the first row at its path (any earlier row — a landing
+row re-stated after the block, a new shape identity on a landing path,
+or an earlier post-landing row — means the table already exists), and an
+array of tables counts as the parent of its item keys. The
 guard is a compile-time/test-time schema snapshot in the style of the
 feature table; it never refuses a published descriptor at load.
 
