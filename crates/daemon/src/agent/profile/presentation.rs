@@ -221,11 +221,36 @@ impl<'de> Deserialize<'de> for ProfileAudience {
 /// presentation-like in the same sense: it changes what a *future* recovery
 /// writes, never how the running session was launched, so it must not move the
 /// revision. Editing it after a launch therefore keeps the session running
-/// instead of raising `agent_profile_changed`. A table cannot be cut line by
-/// line without orphaning its keys, so a profile whose root holds
-/// `recovery_note` takes the lossy re-render as well; no revision was frozen
-/// before the key existed.
+/// instead of raising `agent_profile_changed`. The table is cut by its byte
+/// span before the logic below runs, so adding the table to a profile that had
+/// none — the obvious edit right after a crash, before recovering — leaves the
+/// revision byte for byte unchanged exactly like adding a label line does: the
+/// blank and comment lines around the table stay, and CRLF endings and a missing
+/// final newline survive (a lossy re-render would rewrite all three).
 pub(crate) fn revision_text<'a>(
+    original: &'a str,
+    selected: &SelectedChoices,
+) -> Result<Cow<'a, str>, String> {
+    // The recovery-note cut runs first and alone: what remains is the
+    // pre-note logic (the options re-render or the byte-preserving label
+    // cut) applied unchanged to the text without the table, so a profile
+    // that never held the table digests exactly as it did before the key
+    // existed.
+    let without_note = without_recovery_note(original)?;
+    // When the cut owned its text the result stays owned; when nothing was
+    // cut the slice still borrows `original` and the result may borrow it.
+    match without_note {
+        Cow::Borrowed(bare) => revision_text_without_note(bare, selected),
+        Cow::Owned(cut) => {
+            revision_text_without_note(&cut, selected).map(|text| Cow::Owned(text.into_owned()))
+        }
+    }
+}
+
+/// [`revision_text`] applied to text that holds no `recovery_note` table:
+/// the options re-render when the text declares `options`, else the
+/// byte-preserving label cut.
+fn revision_text_without_note<'a>(
     original: &'a str,
     selected: &SelectedChoices,
 ) -> Result<Cow<'a, str>, String> {
@@ -237,10 +262,8 @@ pub(crate) fn revision_text<'a>(
         let mut document: DocumentMut = original
             .parse()
             .map_err(|error: toml_edit::TomlError| unparsable(original, &error, trigger))?;
-        let table = document.as_table();
-        let declared_options = table.contains_key(OPTIONS_KEY);
-        let declared_note = table.contains_key(RECOVERY_NOTE_KEY);
-        if declared_options || declared_note {
+        let declared_options = document.as_table().contains_key(OPTIONS_KEY);
+        if declared_options {
             for key in LOSSY_KEYS {
                 document.remove(key);
             }
@@ -248,9 +271,7 @@ pub(crate) fn revision_text<'a>(
                 document.remove(key);
             }
             let mut text = document.to_string();
-            if declared_options {
-                text.push_str(&selected.revision_suffix()?);
-            }
+            text.push_str(&selected.revision_suffix()?);
             return Ok(Cow::Owned(text));
         }
     }
@@ -263,13 +284,158 @@ const OPTIONS_KEY: &str = "options";
 /// Root key of the profile's crash-recovery note table.
 const RECOVERY_NOTE_KEY: &str = "recovery_note";
 
-/// Root keys `revision_text` removes through a [`toml_edit`] re-render: a
-/// table that a byte-preserving cut cannot remove whole, and the options table
-/// whose selected choices replace it.
-const LOSSY_KEYS: [&str; 2] = [OPTIONS_KEY, RECOVERY_NOTE_KEY];
+/// Root keys `revision_text` removes through a [`toml_edit`] re-render: the
+/// options table, whose selected choices replace it. The crash-recovery
+/// note is not one of them: it leaves by byte span (see
+/// [`without_recovery_note`]) so its presence never costs a profile its
+/// byte-preserving revision.
+const LOSSY_KEYS: [&str; 1] = [OPTIONS_KEY];
 
 /// Root keys `revision_text` removes: every key that never reaches a launch.
 const LABEL_KEYS: [&str; 2] = ["display_name", "audience"];
+
+/// `original` with the `[recovery_note]` table cut out by its byte span,
+/// byte for byte otherwise; see [`revision_text`].
+///
+/// The cheap pre-check (the key name appears nowhere) returns the text
+/// borrowed. Otherwise the parse finds the table's span — the `[` of its
+/// header through the end of its last value — and the cut removes exactly
+/// that span, extended over the rest of the header line above it and the
+/// line ending below it (see [`recovery_note_span`]): blank and comment
+/// lines around the table stay, a trailing `#` comment on the header or on
+/// the last value's line leaves with the table, and CRLF endings and a
+/// missing final newline survive untouched. The dotted and inline spellings
+/// (`recovery_note.mode = …`, `recovery_note = { … }`) have no table span to
+/// cut, so each of their lines leaves whole, the way a label line does.
+fn without_recovery_note(original: &str) -> Result<Cow<'_, str>, String> {
+    if !original.contains(RECOVERY_NOTE_KEY) {
+        return Ok(Cow::Borrowed(original));
+    }
+    let document = ImDocument::parse(original)
+        .map_err(|error| unparsable(original, &error, RECOVERY_NOTE_KEY))?;
+    let Some(span) = recovery_note_span(&document, original) else {
+        // The name appears only inside a value, a comment or a longer key:
+        // there is no root table to cut.
+        return Ok(Cow::Borrowed(original));
+    };
+    let mut cut = String::with_capacity(original.len() - span.len());
+    cut.push_str(&original[..span.start]);
+    cut.push_str(&original[span.end..]);
+    Ok(Cow::Owned(cut))
+}
+
+/// The byte range `without_recovery_note` cuts for the root `recovery_note`
+/// table of `text`, or `None` when the root table holds no such key with a
+/// span (a dotted key has no own span; see the dotted arm). The range starts
+/// at the line's first byte (only whitespace may precede the `[` or the key)
+/// and ends after the line ending that closes the table's last line, so
+/// removing it leaves no blank line behind; a table that ends the file
+/// without a final newline takes the preceding line ending with it, mirrors
+/// [`label_line_span`].
+fn recovery_note_span<S: AsRef<str>>(
+    document: &ImDocument<S>,
+    text: &str,
+) -> Option<std::ops::Range<usize>> {
+    let (found, item) = document.as_table().get_key_value(RECOVERY_NOTE_KEY)?;
+    if found.get() != RECOVERY_NOTE_KEY {
+        return None;
+    }
+    if let Some(span) = item.span() {
+        if item.is_table() {
+            // A standard table: the span runs from its `[` through the end
+            // of its last value. The decor before the `[` (blank and
+            // comment lines) is not part of the span and stays.
+            return own_line_span(text, span.start, span.end);
+        }
+        // An inline table (`recovery_note = { … }`): the span is the value
+        // alone, so the cut covers its own line like a label line.
+        let key_start = found.span()?.start;
+        return own_line_span(text, key_start, span.end);
+    }
+    // A dotted table (`recovery_note.mode = …`) is implicit: it has no span
+    // of its own, only its entries' lines, which may scatter through the
+    // root table. Each entry line leaves whole, so the spans compose.
+    let table = item.as_table()?;
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(table.len());
+    for key in table.iter().map(|(key, _)| key.to_owned()) {
+        let (entry_key, entry) = table.get_key_value(&key)?;
+        let entry_span = own_line_span(text, entry_key.span()?.start, entry.span()?.end)?;
+        spans.push(entry_span);
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    // Entries on consecutive lines form one contiguous block; entries
+    // scattered among other keys cut one line at a time. Either way the
+    // caller cuts a single range, so join adjacent spans and refuse the
+    // rest: leaving a scattered dotted table in the revision text would
+    // move the revision when it is edited, and joining across other keys
+    // would cut launch content.
+    spans.sort_by_key(|span| span.start);
+    let joined = spans.first()?.start..spans.last()?.end;
+    // Adjacent in the sorted order with no gap means one block whose lines
+    // touch; a gap holds other content the cut must not take.
+    if spans.windows(2).any(|pair| pair[0].end != pair[1].start) {
+        return None;
+    }
+    Some(joined)
+}
+
+/// The own-line range of a span `[start, end)` in `text`: from the first
+/// byte of the span's line (only spaces or tabs may precede it, or the span
+/// does not start a line of its own) through the rest of its last line and
+/// its line ending (LF, CRLF or, at end of text, none — which takes the
+/// preceding line ending with it, so no blank line stays). A trailing `#`
+/// comment on the span's last line leaves with the span; any other
+/// non-whitespace after the span on that line means the span shares its
+/// line with content the cut must not take, and the range is refused.
+fn own_line_span(text: &str, start: usize, end: usize) -> Option<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut line_start = start;
+    while line_start > 0 && bytes[line_start - 1] != b'\n' {
+        if bytes[line_start - 1] != b' ' && bytes[line_start - 1] != b'\t' {
+            return None;
+        }
+        line_start -= 1;
+    }
+    let mut line_end = end;
+    let comment_marker = text[line_end..].find('#').map(|offset| line_end + offset);
+    let newline = text[line_end..]
+        .find('\n')
+        .map_or(text.len(), |offset| line_end + offset);
+    // A `#` comment may sit between the span end and its CRLF ending, so
+    // the line's content ends at the newline either way; the `\r` of a CRLF
+    // ending is part of that ending, never content.
+    let content_end = if newline > line_end && bytes[newline - 1] == b'\r' {
+        newline - 1
+    } else {
+        newline
+    };
+    if comment_marker.is_some_and(|marker| marker < content_end) {
+        line_end = content_end;
+    } else {
+        while line_end < content_end && (bytes[line_end] == b' ' || bytes[line_end] == b'\t') {
+            line_end += 1;
+        }
+        if line_end != content_end {
+            return None;
+        }
+    }
+    if bytes.get(newline) == Some(&b'\n') {
+        line_end = newline + 1;
+    } else if line_end == bytes.len() && newline == bytes.len() {
+        // No final newline: take the preceding one, so no blank line stays.
+        if line_start > 0 && bytes[line_start - 1] == b'\n' {
+            line_start -= 1;
+            if line_start > 0 && bytes[line_start - 1] == b'\r' {
+                line_start -= 1;
+            }
+        }
+    } else {
+        return None;
+    }
+    Some(line_start..line_end)
+}
 
 /// `original` with the `display_name` and `audience` label lines cut out,
 /// byte for byte otherwise; see [`revision_text`].

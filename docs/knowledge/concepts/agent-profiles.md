@@ -636,7 +636,7 @@ effort = "med"
 ```
 
 A file whose root holds a `[preset]` table is a preset. It may hold only
-`[preset]`, `display_name` and `audience`; any launch key (`base`, `args`,
+`[preset]`, `display_name`, `audience` and `recovery_note`; any launch key (`base`, `args`,
 `env`, `program`, `secret_env`, `options`, `package`, `digest`, `manifest`,
 `resume`, `input_rules`) is `invalid_profile`. `parent` must name a full host
 profile file: a bare runtime, a missing file or another preset is refused,

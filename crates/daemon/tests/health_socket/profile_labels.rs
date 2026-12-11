@@ -341,6 +341,76 @@ async fn editing_only_labels_keeps_the_stored_revision() {
     }
 }
 
+/// Appending a `[recovery_note]` table to a profile that had none keeps the
+/// stored revision: the table leaves by its byte span before the label cut
+/// runs, so each laid-out base — a blank line above `display_name`, CRLF
+/// endings, or no final newline — digests to itself with the table added
+/// exactly as it did without it, and removing the table moves nothing back.
+/// Editing the table's own values keeps the revision too, and editing real
+/// launch input after the table exists still moves it.
+#[tokio::test]
+async fn appending_a_recovery_note_table_keeps_the_stored_revision() {
+    // Each case is `(tag, base, table lines to append)`: the rig launches
+    // once from the base, then again with only the table appended (and once
+    // more with the table's values edited), then again with the table
+    // removed.
+    let layouts: [(&str, &str, &str); 3] = [
+        // The base carries a blank line above `display_name`: the blank
+        // line is real content and stays in the digest.
+        (
+            "profile-note-blank",
+            "base = \"shell\"\n\ndisplay_name = \"Night Shift\"\nargs = [\"-c\", \"exec sleep 30\"]\n",
+            "[recovery_note]\nmode = \"off\"\n",
+        ),
+        // The base uses CRLF; the appended table keeps CRLF.
+        (
+            "profile-note-crlf",
+            "base = \"shell\"\r\ndisplay_name = \"Night Shift\"\r\nargs = [\"-c\", \"exec sleep 30\"]\r\n",
+            "[recovery_note]\r\nmode = \"off\"\r\n",
+        ),
+        // The base has no final newline; appending the table terminates its
+        // last line, and the cut takes that newline back with the table.
+        (
+            "profile-note-noeol",
+            "base = \"shell\"\ndisplay_name = \"Night Shift\"\nargs = [\"-c\", \"exec sleep 30\"]",
+            "\n[recovery_note]\nmode = \"off\"",
+        ),
+    ];
+    for (tag, base, table) in layouts {
+        let mut rig = LabelRig::start(tag).await;
+        rig.write_night(base);
+        let before = rig.new_night_session().await;
+        let frozen = stored_revision_hex(&rig.store_path, &before.id);
+        let mut with_note = base.to_owned();
+        with_note.push_str(table);
+        rig.write_night(&with_note);
+        let after = rig.new_night_session().await;
+        assert_eq!(
+            stored_revision_hex(&rig.store_path, &after.id),
+            frozen,
+            "appending [recovery_note] keeps the stored revision ({tag})"
+        );
+        // Editing the table's values keeps the revision as well.
+        let edited = with_note.replace("mode = \"off\"", "mode = \"prefill\"");
+        rig.write_night(&edited);
+        let edited_session = rig.new_night_session().await;
+        assert_eq!(
+            stored_revision_hex(&rig.store_path, &edited_session.id),
+            frozen,
+            "editing [recovery_note] values keeps the stored revision ({tag})"
+        );
+        // Removing the table again moves nothing back.
+        rig.write_night(base);
+        let removed = rig.new_night_session().await;
+        assert_eq!(
+            stored_revision_hex(&rig.store_path, &removed.id),
+            frozen,
+            "removing [recovery_note] keeps the stored revision ({tag})"
+        );
+        rig.finish().await;
+    }
+}
+
 /// Editing `args` still changes the revision: the exclusion covers only the
 /// two label keys, so launch inputs keep their guard.
 #[tokio::test]
