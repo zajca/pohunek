@@ -671,9 +671,10 @@ the cli, the daemon and the session worker, `protocol` and `agent-skill` of the
 knowledge crate, `libghostty` and `fault-injection` of the ghostty bindings,
 `catalog` of the test support), because a narrowed `-p` run would otherwise be
 green with its feature-gated tests not compiled. The flag added
-`pohunek-protocol/ts`, whose export tests write and reformat the committed
-TypeScript bindings on every run; the bindings belong to `cargo xtask ts
-generate`, and CI keeps building every feature.
+`pohunek-protocol/ts`, whose export tests write unformatted copies of the
+TypeScript bindings into the git-ignored `crates/protocol/bindings` on every
+run; the committed bindings belong to `cargo xtask ts generate`, which formats
+them through Bun, and CI keeps building every feature.
 
 On Linux the link needs no repository configuration: rustc's default linker for
 `x86_64-unknown-linux-gnu` is already its bundled `rust-lld`. CI passes
@@ -867,12 +868,24 @@ Only entries shaped like Cargo target dirs are deleted. `target/debug`,
 transcripts, `doc`/`package` output, and cross-compile triples are kept, and
 a `--target-dir` that is not a Cargo target dir refuses to run.
 
-A protocol change is not done until the generated TypeScript types match:
+A protocol change is not done until the generated TypeScript types match. The
+generator formats what it emits, so generation needs the Bun workspace
+installed (`bun install --frozen-lockfile` once in the repository root, as for
+every SDK command):
 
 ```bash
 cargo xtask ts generate   # regenerate sdk/ts/protocol/src/generated/**
 cargo xtask ts check      # CI gate
 ```
+
+`cargo xtask ts generate` runs `ts-rs` over the protocol types, writes the SDK
+scaffolding (method map, event union, constants) itself, and then formats the
+directory through `sdk/ts/scripts/format-generated.ts`, which applies
+`.prettierrc.json` with the `prettier` pin of the root `package.json`. That step
+is the only source of the committed layout, so the Rust emitter's own spacing
+is not authoritative and the generated files are never hand-edited. `cargo xtask
+ts check` formats its scratch copy the same way, so a changed Prettier pin or
+configuration fails the gate like a stale binding does.
 
 ## Release consumer suite
 

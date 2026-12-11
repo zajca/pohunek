@@ -3,9 +3,4 @@
 /**
  * A turn event kind a `session.wait_turn` request can wait for.
  */
-export type SessionTurnEventKind =
-  | "turn_completed"
-  | "agent_blocked"
-  | "approval_required"
-  | "turn_error"
-  | "exited";
+export type SessionTurnEventKind = "turn_completed" | "agent_blocked" | "approval_required" | "turn_error" | "exited";

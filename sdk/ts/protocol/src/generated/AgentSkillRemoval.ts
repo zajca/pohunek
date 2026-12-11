@@ -3,8 +3,4 @@
 /**
  * What an uninstall did with the agent skill.
  */
-export type AgentSkillRemoval =
-  | "removed"
-  | "not_installed"
-  | "left_foreign"
-  | "kept_shared";
+export type AgentSkillRemoval = "removed" | "not_installed" | "left_foreign" | "kept_shared";

@@ -3,8 +3,4 @@
 /**
  * Reason a bounded `session.wait_turn` request completed.
  */
-export type SessionWaitTurnReason =
-  | "event"
-  | "timeout"
-  | "cursor_reset"
-  | "targets_ended";
+export type SessionWaitTurnReason = "event" | "timeout" | "cursor_reset" | "targets_ended";

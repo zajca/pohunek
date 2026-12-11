@@ -6,9 +6,4 @@
  * Serialized in lowercase snake form on the wire (e.g. `"daemon"`). Mirrors the
  * distinctions in `docs/architecture.md` "Error Handling".
  */
-export type ErrorClass =
-  | "configuration"
-  | "daemon"
-  | "transport"
-  | "runtime"
-  | "discovery";
+export type ErrorClass = "configuration" | "daemon" | "transport" | "runtime" | "discovery";

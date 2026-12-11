@@ -3,11 +3,4 @@
 /**
  * Availability of the PTY runtime backing a logical session.
  */
-export type RuntimeState =
-  | "starting"
-  | "live"
-  | "reconnecting"
-  | "terminal"
-  | "lost"
-  | "conflict"
-  | "incompatible";
+export type RuntimeState = "starting" | "live" | "reconnecting" | "terminal" | "lost" | "conflict" | "incompatible";

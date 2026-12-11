@@ -35,5 +35,4 @@ export type ProtocolEvent =
   | ({ v: ProtocolVersion; event: "session_stopped"; id?: string } & SessionEvent)
   | ({ v: ProtocolVersion; event: "session_updated"; id?: string } & SessionEvent)
   | ({ v: ProtocolVersion; event: "subagent_state"; id?: string } & SubagentStateEvent)
-  | ({ v: ProtocolVersion; event: "subscription_lagged"; id?: string } & SubscriptionLaggedEvent)
-;
+  | ({ v: ProtocolVersion; event: "subscription_lagged"; id?: string } & SubscriptionLaggedEvent);

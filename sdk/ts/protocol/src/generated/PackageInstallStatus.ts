@@ -3,8 +3,4 @@
 /**
  * What an install did to the registry.
  */
-export type PackageInstallStatus =
-  | "preview"
-  | "installed"
-  | "already_installed"
-  | "root_restored";
+export type PackageInstallStatus = "preview" | "installed" | "already_installed" | "root_restored";

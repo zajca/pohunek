@@ -3,7 +3,4 @@
 /**
  * Deprecation metadata exposed for concepts that describe retired behavior.
  */
-export type ConceptDeprecation = string | {
-  version: string;
-  successor?: string;
-};
+export type ConceptDeprecation = string | { version: string; successor?: string };

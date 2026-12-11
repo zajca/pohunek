@@ -5,11 +5,13 @@ import type { PackageDigest } from "./PackageDigest";
 /**
  * The pin a profile bind expects to replace.
  */
-export type ExpectedPin = "unpinned" | {
-  "pinned": {
-    /**
-     * The digest of the pinned package.
-     */
-    digest: PackageDigest;
-  };
-};
+export type ExpectedPin =
+  | "unpinned"
+  | {
+      "pinned": {
+        /**
+         * The digest of the pinned package.
+         */
+        digest: PackageDigest;
+      };
+    };

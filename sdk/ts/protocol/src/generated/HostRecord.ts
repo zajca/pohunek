@@ -9,53 +9,51 @@
  * cap is omitted and reported through [`HostRecord::reason`], never echoed
  * verbatim, so one hostile peer cannot inflate the reply.
  */
-export type HostRecord =
-  & {
-    /**
-     * Short host name (first DNS label of the fqdn), when derivable. At most
-     * [`MAX_HOST_NAME_BYTES`] bytes when present.
-     */
-    name: string | null;
-    /**
-     * The peer's provider-qualified DNS name. At most [`MAX_HOST_FQDN_BYTES`]
-     * bytes when present.
-     */
-    fqdn: string | null;
-    /**
-     * The peer's dialable IP address without a port.
-     */
-    address: string | null;
-    /**
-     * Effective daemon port configured for this overlay route.
-     */
-    port: number;
-    /**
-     * Which overlay transport discovered this peer (e.g. `"netbird"`).
-     */
-    overlay: string;
-    /**
-     * The overlay's stable provider peer identity (e.g. a `NetBird` public key or
-     * a Tailscale node ID). At most [`MAX_HOST_PEER_ID_BYTES`] bytes when present.
-     */
-    peer_id: string | null;
-    /**
-     * Whether this record is the machine that enumerated the hosts rather than
-     * a peer. Omitted when `false`, so a peer record is unchanged on the wire
-     * and an older reader decodes the field as absent.
-     */
-    local?: boolean;
-    /**
-     * Why this record is not usable as probed or echoed: one of the
-     * `REASON_*` codes, at most [`MAX_HOST_REASON_BYTES`] bytes. Set on the
-     * local record when its own daemon did not answer, on a peer record whose
-     * probe failed in a way the classifier can name, or whose identity
-     * strings were over cap. Omitted otherwise, so a peer record is unchanged
-     * on the wire.
-     */
-    reason?: string;
-  }
-  & (
-    | {
+export type HostRecord = {
+  /**
+   * Short host name (first DNS label of the fqdn), when derivable. At most
+   * [`MAX_HOST_NAME_BYTES`] bytes when present.
+   */
+  name: string | null;
+  /**
+   * The peer's provider-qualified DNS name. At most [`MAX_HOST_FQDN_BYTES`]
+   * bytes when present.
+   */
+  fqdn: string | null;
+  /**
+   * The peer's dialable IP address without a port.
+   */
+  address: string | null;
+  /**
+   * Effective daemon port configured for this overlay route.
+   */
+  port: number;
+  /**
+   * Which overlay transport discovered this peer (e.g. `"netbird"`).
+   */
+  overlay: string;
+  /**
+   * The overlay's stable provider peer identity (e.g. a `NetBird` public key or
+   * a Tailscale node ID). At most [`MAX_HOST_PEER_ID_BYTES`] bytes when present.
+   */
+  peer_id: string | null;
+  /**
+   * Whether this record is the machine that enumerated the hosts rather than
+   * a peer. Omitted when `false`, so a peer record is unchanged on the wire
+   * and an older reader decodes the field as absent.
+   */
+  local?: boolean;
+  /**
+   * Why this record is not usable as probed or echoed: one of the
+   * `REASON_*` codes, at most [`MAX_HOST_REASON_BYTES`] bytes. Set on the
+   * local record when its own daemon did not answer, on a peer record whose
+   * probe failed in a way the classifier can name, or whose identity
+   * strings were over cap. Omitted otherwise, so a peer record is unchanged
+   * on the wire.
+   */
+  reason?: string;
+} & (
+  | {
       "classification": "reachable_daemon";
       /**
        * The daemon version the peer reported. At most
@@ -63,13 +61,13 @@ export type HostRecord =
        */
       daemon_version: string;
     }
-    | {
+  | {
       "classification": "version_mismatch";
       /**
        * The protocol version the peer's daemon reported.
        */
       daemon_protocol_version: number;
     }
-    | { "classification": "unreachable" }
-    | { "classification": "candidate" }
-  );
+  | { "classification": "unreachable" }
+  | { "classification": "candidate" }
+);

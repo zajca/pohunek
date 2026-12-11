@@ -6,7 +6,4 @@ import type { TeamId } from "./TeamId";
 /**
  * Exact registered host owner.
  */
-export type HostOwner = { "kind": "principal"; "id": PrincipalId } | {
-  "kind": "team";
-  "id": TeamId;
-};
+export type HostOwner = { "kind": "principal"; "id": PrincipalId } | { "kind": "team"; "id": TeamId };

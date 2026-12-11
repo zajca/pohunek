@@ -3,7 +3,4 @@
 /**
  * Safe reason why relay governance is quarantined.
  */
-export type QuarantineReason =
-  | "host_identity_clone"
-  | "projection_conflict"
-  | "enrollment_conflict";
+export type QuarantineReason = "host_identity_clone" | "projection_conflict" | "enrollment_conflict";

@@ -13,49 +13,55 @@ import type { SessionRuntimeIdentity } from "./SessionRuntimeIdentity";
  * [`AttachStreamFrameKind::Unknown`]; a client ignores such a frame and
  * resyncs from the next `snapshot` or `runtime` frame.
  */
-export type AttachStreamFrameKind = {
-  "kind": "runtime";
-  /**
-   * Worker instance and logical-session generation the stream emits.
-   */
-  runtime: SessionRuntimeIdentity;
-} | {
-  "kind": "replay";
-  /**
-   * Offset of the first payload byte.
-   */
-  offset: OutputOffset;
-} | {
-  "kind": "output";
-  /**
-   * Offset of the first payload byte.
-   */
-  offset: OutputOffset;
-} | {
-  "kind": "snapshot";
-  /**
-   * Complete terminal state beside the fragment.
-   */
-  snapshot: AttachSnapshot;
-  /**
-   * Position of this frame's payload inside the complete repaint.
-   *
-   * Absent when the payload is the whole repaint (an older daemon);
-   * additive within the public window, so older clients ignore it.
-   */
-  fragment?: AttachRepaintFragment;
-} | {
-  "kind": "gap";
-  /**
-   * First missing byte offset.
-   */
-  missing_start: OutputOffset;
-  /**
-   * Offset immediately after the missing range.
-   */
-  missing_end: OutputOffset;
-  /**
-   * Snapshot and live-output resume watermark.
-   */
-  watermark: OutputOffset;
-} | { "kind": "exit" };
+export type AttachStreamFrameKind =
+  | {
+      "kind": "runtime";
+      /**
+       * Worker instance and logical-session generation the stream emits.
+       */
+      runtime: SessionRuntimeIdentity;
+    }
+  | {
+      "kind": "replay";
+      /**
+       * Offset of the first payload byte.
+       */
+      offset: OutputOffset;
+    }
+  | {
+      "kind": "output";
+      /**
+       * Offset of the first payload byte.
+       */
+      offset: OutputOffset;
+    }
+  | {
+      "kind": "snapshot";
+      /**
+       * Complete terminal state beside the fragment.
+       */
+      snapshot: AttachSnapshot;
+      /**
+       * Position of this frame's payload inside the complete repaint.
+       *
+       * Absent when the payload is the whole repaint (an older daemon);
+       * additive within the public window, so older clients ignore it.
+       */
+      fragment?: AttachRepaintFragment;
+    }
+  | {
+      "kind": "gap";
+      /**
+       * First missing byte offset.
+       */
+      missing_start: OutputOffset;
+      /**
+       * Offset immediately after the missing range.
+       */
+      missing_end: OutputOffset;
+      /**
+       * Snapshot and live-output resume watermark.
+       */
+      watermark: OutputOffset;
+    }
+  | { "kind": "exit" };
