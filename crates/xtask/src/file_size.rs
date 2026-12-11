@@ -170,11 +170,16 @@ pub fn evaluate(
                          `{RAISE_KEYWORD} {path} {count} #<issue> <reason>` in the baseline."
                     ));
                 }
-                None if count > MAX_LINES => failures.push(format!(
-                    "{path}: {count} lines crosses the {MAX_LINES}-line limit, and the merge base \
-                     does not allow an entry for it.\n  Split the file by concern; the ratchet does \
-                     not accept a new large file."
-                )),
+                None if count > MAX_LINES => {
+                    if declared_raise(committed, path, count) {
+                        continue;
+                    }
+                    failures.push(format!(
+                        "{path}: {count} lines crosses the {MAX_LINES}-line limit, and the merge base \
+                         does not allow an entry for it.\n  Split the file by concern; the ratchet does \
+                         not accept a new large file."
+                    ));
+                }
                 Some(_) | None => {}
             }
         }
@@ -411,6 +416,17 @@ mod tests {
             "{RAISE_KEYWORD} {DEMO} 3100 #2555 no split yet\n{DEMO} 3100\n"
         ));
         assert!(evaluate(&counts(3_100), &committed, Some(&baseline(3_000))).is_empty());
+    }
+
+    #[test]
+    fn a_declared_raise_passes_for_a_file_the_merge_base_does_not_carry() {
+        // A file moved to a new path without growing: the merge base carried
+        // it under its old path only, so the new path has no entry there; the
+        // declared raise in the committed baseline covers the move.
+        let committed = Baseline::parse(&format!(
+            "{RAISE_KEYWORD} {DEMO} 3100 #2555 moved unchanged\n{DEMO} 3100\n"
+        ));
+        assert!(evaluate(&counts(3_100), &committed, Some(&Baseline::default())).is_empty());
     }
 
     #[test]

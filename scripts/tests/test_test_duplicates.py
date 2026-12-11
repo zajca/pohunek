@@ -181,14 +181,16 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
 
     #1228 builds the integration tests of `pohunek-cli` as one binary, so a
     consolidated report names the binary id `pohunek-cli::all` and qualifies
-    the module in every test name. The setUp config is unused: the scenarios
+    the module in every test name. The daemon-coupled runtime package suites
+    live in `pohunek-cli-daemon-tests` (#2762), so their reports name
+    `pohunek-cli-daemon-tests::all`. The setUp config is unused: the scenarios
     run the script with the repository's `scripts/test-duplicates.json`.
     """
 
-    BINARY = "pohunek-cli::all"
+    BINARY = "pohunek-cli-daemon-tests::all"
 
     # One always-running test of each runtime package module of `all`
-    # (crates/cli/tests/<module>.rs): its shard and its package job both
+    # (crates/cli-daemon-tests/tests/<module>.rs): its shard and its package job both
     # execute it, once in-process and once under the real runtime. Its
     # ignored real-runtime test beside them runs in the package job alone,
     # so the shard reports it, skipped.
@@ -280,7 +282,7 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(
-            "1 test(s) of pohunek-cli::all ran on linux in nextest-junit-fast/cli and nextest-junit-heavy-1",
+            "1 test(s) of pohunek-cli-daemon-tests::all ran on linux in nextest-junit-fast/cli and nextest-junit-heavy-1",
             result.stderr,
         )
 
@@ -293,7 +295,7 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(
-            "1 test(s) of pohunek-cli::all ran on linux in package-junit-claude and package-junit-pi",
+            "1 test(s) of pohunek-cli-daemon-tests::all ran on linux in package-junit-claude and package-junit-pi",
             result.stderr,
         )
 
@@ -306,7 +308,7 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(
-            "1 test(s) of pohunek-cli::all ran on macos in hermes-macos-junit/package and macos-lane-junit",
+            "1 test(s) of pohunek-cli-daemon-tests::all ran on macos in hermes-macos-junit/package and macos-lane-junit",
             result.stderr,
         )
 

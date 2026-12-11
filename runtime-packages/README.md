@@ -36,7 +36,7 @@ SHA-256 before it installs the plugin.
   required to equal the v0.34.2 built-in golden in
   `compat/hermes/builtin-v0.34/` byte for byte), and with an opt-in test
   that drives the real agent through the installed package (see
-  `crates/cli/tests/pi_package.rs` and the `pi-package` CI job).
+  `crates/cli-daemon-tests/tests/pi_package.rs` and the `pi-package` CI job).
 - A package never carries the hook reporter scripts of an agent integration: the
   integration handler it names is compiled core code that owns them. An
   operator plugin payload is not a reporter; the Hermes reporter is core-owned

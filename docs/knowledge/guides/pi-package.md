@@ -339,7 +339,7 @@ minimum) and 1.4.0 (the lock; its tarball integrity equals
 
 ## How the package is kept honest
 
-- `crates/cli/tests/pi_package.rs` always runs: it builds the package directory
+- `crates/cli-daemon-tests/tests/pi_package.rs` always runs: it builds the package directory
   twice and requires identical bytes, parses it with the daemon's install
   parser, requires the descriptor's supported range to equal
   `compat/pi/compatibility-lock.json`, runs the manifest on real Pi screens
@@ -356,7 +356,7 @@ minimum) and 1.4.0 (the lock; its tarball integrity equals
   in `PI_CODING_AGENT_SESSION_DIR` resumes, and a `sessionDir` setting or the
   `--session-dir` flag refuses the launch. A loopback chat-completions stub
   stands in for the model, so no provider, credential or network is involved.
-  Run them with `POHUNEK_PI_E2E=1 cargo test -p pohunek-cli --test all --
+  Run them with `POHUNEK_PI_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all --
   --ignored pi_package::`; the variable and a `pi` on `PATH` are required, otherwise the run
   fails by name instead of skipping.
 - The `pi-package` CI job installs exactly the locked release from npm, builds

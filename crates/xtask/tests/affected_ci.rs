@@ -77,6 +77,12 @@ const MEMBERS: &[(&str, &str, &[&str], &[&str])] = &[
     ),
     ("crates/session-worker", "pohunek-session-worker", &[], &[]),
     ("crates/cli", "pohunek-cli", &["pohunek-daemon"], &[]),
+    (
+        "crates/cli-daemon-tests",
+        "pohunek-cli-daemon-tests",
+        &[],
+        &["pohunek-cli", "pohunek-daemon"],
+    ),
     ("crates/plugin-kit", "pohunek-plugin-kit", &[], &[]),
     ("crates/xtask", "xtask", &["pohunek-knowledge"], &[]),
     ("crates/relay", "pohunek-relay", &[], &["pohunek-netbird"]),
@@ -443,6 +449,7 @@ fn a_library_change_selects_its_reverse_dependencies_transitively() {
         "pohunek-knowledge",
         "pohunek-daemon",
         "pohunek-cli",
+        "pohunek-cli-daemon-tests",
         "xtask",
     ]);
     // Rebuilding `pohunek` also selects the kit test that runs the CLI
@@ -479,7 +486,12 @@ fn a_dependency_only_lockfile_change_selects_the_members_resolving_the_crate() {
     repo.downgrade("leftpad");
     let selection = repo.select();
     assert_eq!(selection["mode"], "packages", "{selection:#}");
-    let mut expected = whole(&["pohunek-client", "pohunek-daemon", "pohunek-cli"]);
+    let mut expected = whole(&[
+        "pohunek-client",
+        "pohunek-daemon",
+        "pohunek-cli",
+        "pohunek-cli-daemon-tests",
+    ]);
     expected.push((
         "xtask".to_owned(),
         "test(/^dependency_policy::/)".to_owned(),
@@ -499,7 +511,7 @@ fn a_lockfile_change_rebuilding_the_cli_selects_the_daemon_test_that_runs_it() {
     repo.downgrade("rightpad");
     let selection = repo.select();
     assert_eq!(selection["mode"], "packages", "{selection:#}");
-    let mut expected = whole(&["pohunek-cli"]);
+    let mut expected = whole(&["pohunek-cli", "pohunek-cli-daemon-tests"]);
     expected.push((
         "pohunek-daemon".to_owned(),
         "test(/^supervised_lifecycle::/)".to_owned(),
@@ -673,7 +685,12 @@ fn a_mapped_runtime_edge_selects_only_the_tests_it_names() {
 
     let repo = Repo::new();
     repo.change(&["compat/codex/subagent-hooks.json"]);
-    let mut expected = whole(&["pohunek-daemon", "pohunek-cli", "xtask"]);
+    let mut expected = whole(&[
+        "pohunek-daemon",
+        "pohunek-cli",
+        "pohunek-cli-daemon-tests",
+        "xtask",
+    ]);
     // Rebuilding `pohunek` also selects the kit test that runs the CLI
     // binary (the BINARY_USES edge).
     expected.push(("pohunek-plugin-kit".to_owned(), "test(/^kit::/)".to_owned()));
@@ -1068,7 +1085,7 @@ fn a_gate_receipt_change_selects_the_receipt_guard_the_cli_package_and_the_scrip
     repo.change(&["scripts/gate-receipt"]);
     let selection = repo.select();
     assert_eq!(selection["mode"], "packages", "{selection:#}");
-    let mut expected = whole(&["pohunek-cli"]);
+    let mut expected = whole(&["pohunek-cli", "pohunek-cli-daemon-tests"]);
     // Selecting pohunek-cli also selects the daemon test that runs the CLI
     // binary and the kit test that runs it (the BINARY_USES edges); the
     // scanners live in `all_packages`, which the assertion below compares

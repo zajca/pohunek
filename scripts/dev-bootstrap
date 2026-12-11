@@ -291,8 +291,8 @@ SYSTEMD_SUITE_FILES = (
     ("pohunek-platform", "crates/platform/tests/systemd.rs"),
     ("pohunek-daemon", "crates/daemon/tests/systemd_durable_worker.rs"),
     ("pohunek-cli", "crates/cli/tests/service_systemd.rs"),
-    ("pohunek-cli", "crates/cli/tests/setup_host_native.rs"),
-    ("pohunek-cli", "crates/cli/tests/setup_host.rs"),
+    ("pohunek-cli-daemon-tests", "crates/cli-daemon-tests/tests/setup_host_native.rs"),
+    ("pohunek-cli-daemon-tests", "crates/cli-daemon-tests/tests/setup_host.rs"),
     ("pohunek-daemon", "crates/daemon/tests/supervised_lifecycle.rs"),
     ("pohunek-cli", "crates/cli/tests/service_upgrade.rs"),
 )
@@ -318,8 +318,8 @@ LAUNCHD_SUITE_FILES = (
     ("pohunek-platform", ("crates/platform/tests/launchd.rs",)),
     ("pohunek-daemon", ("crates/daemon/tests/supervised_lifecycle.rs",)),
     ("pohunek-cli", ("crates/cli/tests/service_launchd.rs",
-                     "crates/cli/tests/service_upgrade.rs",
-                     "crates/cli/tests/setup_host_native.rs")),
+                     "crates/cli/tests/service_upgrade.rs")),
+    ("pohunek-cli-daemon-tests", ("crates/cli-daemon-tests/tests/setup_host_native.rs",)),
 )
 LAUNCHD_SUITES = word_list(
     file for _, files in LAUNCHD_SUITE_FILES for file in files

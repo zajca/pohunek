@@ -72,18 +72,8 @@ name = "all"
 path = "tests/all.rs"
 
 [[test]]
-name = "release_consumer"
-path = "tests/release_consumer.rs"
-
-[[test]]
 name = "release_upgrade"
 path = "tests/release_upgrade.rs"
-
-# The owner-death scenarios kill a child of this binary, so the binary must
-# stay small: it is not a module of `all`.
-[[test]]
-name = "session_owner_death"
-path = "tests/session_owner_death.rs"
 
 [dev-dependencies]
 # Enables `test-util` for this package's own integration tests.
@@ -94,8 +84,8 @@ rustix = { workspace = true, features = ["fs", "pipe"] }
 portable-pty = { workspace = true }
 overlay = { workspace = true }
 pohunek-test-support = { workspace = true, features = ["catalog"] }
-# `plugin_daemon.rs` serves the real package lifecycle from an in-process daemon.
-pohunek-daemon = { path = "../daemon" }
+# Daemon-coupled suites live in `pohunek-cli-daemon-tests` (issue #2762), so
+# this crate carries no dev-dependency on `pohunek-daemon`.
 # `plugin_catalog_install.rs` signs catalogs with a key generated in the test.
 ed25519-dalek = { workspace = true }
 # `release_upgrade.rs` reads the previous release's archive, whose frame the

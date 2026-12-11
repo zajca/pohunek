@@ -93,8 +93,8 @@ a budget needs a reason in its entry.
 The real-systemd suites (`crates/platform/tests/systemd.rs`,
 `crates/daemon/tests/systemd_durable_worker.rs`,
 `crates/cli/tests/service_systemd.rs`,
-`crates/cli/tests/setup_host_native.rs`,
-`crates/cli/tests/setup_host.rs`,
+`crates/cli-daemon-tests/tests/setup_host_native.rs`,
+`crates/cli-daemon-tests/tests/setup_host.rs`,
 `crates/daemon/tests/supervised_lifecycle.rs`,
 `crates/cli/tests/service_upgrade.rs`) have their real-systemd scenarios
 `#[ignore]`d on Linux, and those need
@@ -658,7 +658,7 @@ POHUNEK_E2E=1 POHUNEK_DAEMON_BIN=/absolute/path/to/target/debug/pohunekd \
 The throwaway catalog expires a day after `throwaway-catalog` writes it.
 
 The official Pi runtime package (`runtime-packages/pi`, lock in `compat/pi/`) has
-always-running tests in `crates/cli/tests/pi_package.rs` (descriptor, supported
+always-running tests in `crates/cli-daemon-tests/tests/pi_package.rs` (descriptor, supported
 range against the lock, manifest on real screens, existence check on Pi's real
 file layout) and `#[ignore]`d tests that drive a real `pi` through the
 installed package against a loopback model stub. The `pi-package` CI job
@@ -667,7 +667,7 @@ installs the locked release from npm and runs them; locally:
 ```bash
 cargo xtask package build runtime-packages/pi --output ABS/pi.tar.zst
 POHUNEK_PI_E2E=1 POHUNEK_PI_PACKAGE_ARCHIVE=ABS/pi.tar.zst \
-  cargo test -p pohunek-cli --test all -- --include-ignored --test-threads 1 pi_package::
+  cargo test -p pohunek-cli-daemon-tests --test all -- --include-ignored --test-threads 1 pi_package::
 ```
 
 Moving the supported Pi range means changing the descriptor's `min`/`below`
@@ -675,7 +675,7 @@ and the lock together; the pure test fails when they differ.
 
 The Codex runtime package source (`runtime-packages/codex`, lock and captured
 screens in `compat/codex/`) has the same shape in
-`crates/cli/tests/codex_package.rs`: always-running descriptor and manifest
+`crates/cli-daemon-tests/tests/codex_package.rs`: always-running descriptor and manifest
 parity with the frozen v0.34.2 goldens in `compat/codex/builtin-v0.34/`, the
 supported range against the lock, and the manifest on real screens, plus
 `#[ignore]`d tests that drive a real `codex`
@@ -684,7 +684,7 @@ tests install the built archive through a signed catalog with a throwaway key
 and trust anchor, so the real-Codex tests launch through the installed package
 and its version probe; the fixture kills every process it started, also when a
 test fails. Run them with
-`POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli --test all --
+`POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all --
 --include-ignored --test-threads 1 codex_package::`; the `codex-package` CI job installs the
 locked release from npm and also runs `crates/cli/tests/codex_subagent_sequences.rs`
 (`... codex_subagent_sequences::`), the capture of the subagent hook sequences against
@@ -860,7 +860,7 @@ file included with `#[path = "<file>.rs"]` keeps its own directory for `mod`
 lookups, so a plain `mod support;` in it still finds `tests/support/mod.rs`. A fixture that re-runs the test binary for its
 holding image declares `pohunek_test_support::hold_image!()` once, at the
 aggregator's crate root, because `hold::ARGUMENTS` selects the crate-root name
-`hold_image::hold`. `crates/cli/tests/release_consumer.rs`,
+`hold_image::hold`. `crates/cli-daemon-tests/tests/release_consumer.rs`,
 `release_upgrade.rs` and `session_owner_death.rs` stay test targets of their
 own, because other workflows build and run those binaries directly and the
 owner-death child must stay small. A test that re-runs its own binary builds

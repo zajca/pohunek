@@ -71,7 +71,7 @@ Current CLI and command surface:
 - `crates/cli/tests/prompt_link.rs`
 - `crates/cli/tests/standalone_discovery.rs`
 - `crates/cli/tests/session_process_api.rs`
-- `crates/cli/tests/session_wait_turn.rs` — `session wait` turn mode against a real daemon.
+- `crates/cli-daemon-tests/tests/session_wait_turn.rs` — `session wait` turn mode against a real daemon.
 
 Assistant launch and prompt rendering:
 
@@ -720,13 +720,13 @@ Runtime package archive format:
 - `compat/pi/compatibility-lock.json` — pinned Pi release, supported range and Node requirement.
 - `compat/pi/screens/` — screens captured from a real Pi that the manifest test classifies; `overlays/` holds the dialog, login and selector screens.
 - `scripts/pi-detect-regex` — generates the Pi frame, dialog and overlay regexes and checks their line classes.
-- `crates/cli/tests/pi_package.rs` — pure package tests and the opt-in real-Pi tests.
+- `crates/cli-daemon-tests/tests/pi_package.rs` — pure package tests and the opt-in real-Pi tests.
 - `runtime-packages/codex/runtime.toml` — Codex runtime descriptor (hook native reference, `semver-line-v1` version probe).
 - `runtime-packages/codex/detect.toml` — Codex detection manifest, equal to the v0.34.2 built-in one; the daemon compiles no Codex in, so this package is the only source of `codex`.
 - `compat/codex/compatibility-lock.json` — pinned Codex release and supported range.
 - `compat/codex/screens/` — screens and terminal titles captured from a real Codex that the manifest test classifies.
 - `compat/codex/builtin-v0.34/` — golden copies of the built-in Codex descriptor and detection manifest of release 0.34.2.
-- `crates/cli/tests/codex_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `codex`, its integration and an unpinned `base = "codex"` profile refused with the install hint until the package is installed), and the opt-in real-Codex tests.
+- `crates/cli-daemon-tests/tests/codex_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `codex`, its integration and an unpinned `base = "codex"` profile refused with the install hint until the package is installed), and the opt-in real-Codex tests.
 - `crates/cli/tests/support/responses_stub.rs` — loopback Responses-API stub used instead of a model provider.
 - `runtime-packages/claude/runtime.toml` — Claude Code runtime descriptor (hook native reference, resume argv, `semver-line-v1` version probe).
 - `runtime-packages/claude/bin/claude-accounts` — the Claude account tool (`add`, `list`, `check-logs`, `version`), run by `pohunek plugin run pohunek.runtime.claude accounts`.
@@ -736,18 +736,18 @@ Runtime package archive format:
 - `compat/claude/compatibility-lock.json` — pinned Claude Code release, native binary SHA-256 and supported range.
 - `compat/claude/screens/` — screens and terminal titles captured from a real Claude Code that the manifest test classifies.
 - `compat/claude/builtin-v0.34/` — golden copies of the built-in Claude descriptor and detection manifest of release 0.34.2.
-- `crates/cli/tests/claude_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens up to the enumerated #613 rule changes), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `claude`, its integration and an unpinned `base = "claude"` profile refused with the install hint until the package is installed; Claude hooks removable without the package), the reporter-script golden check, the opt-in real-Claude tests and the screen capture.
-- `crates/cli/tests/support/messages_stub.rs` — loopback Messages-API stub used instead of a model provider.
+- `crates/cli-daemon-tests/tests/claude_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens up to the enumerated #613 rule changes), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `claude`, its integration and an unpinned `base = "claude"` profile refused with the install hint until the package is installed; Claude hooks removable without the package), the reporter-script golden check, the opt-in real-Claude tests and the screen capture.
+- `crates/cli-daemon-tests/tests/support/messages_stub.rs` — loopback Messages-API stub used instead of a model provider.
 - `runtime-packages/hermes/runtime.toml` — Hermes runtime descriptor (the v0.34.2 built-in Hermes descriptor with a `semver-line-v1` version probe and the package's own detection manifest).
 - `runtime-packages/hermes/detect.toml` — Hermes detection manifest, equal to the v0.34.2 built-in one; the daemon compiles no Hermes in, so this package is the only source of `hermes`.
 - `compat/hermes/builtin-v0.34/` — golden copies of the built-in Hermes descriptor and detection manifest of release 0.34.2.
 - `runtime-packages/hermes/operator.toml` — closed sidecar of the Hermes operator plugin payload in `runtime-packages/hermes/operator/`.
-- `crates/cli/tests/hermes_package.rs` — catalog-installed Hermes package tests (descriptor and manifest parity with the v0.34.2 built-in goldens, the version probe, the clean-host scenario (bare `hermes` refused with the install hint and the assistant without a capable agent until the package is installed), operator installs from the selected package, the package-backed operator lifecycle, the source errors including a missing package, and installs with an `embedded` marker) and the opt-in real-Hermes session test.
+- `crates/cli-daemon-tests/tests/hermes_package.rs` — catalog-installed Hermes package tests (descriptor and manifest parity with the v0.34.2 built-in goldens, the version probe, the clean-host scenario (bare `hermes` refused with the install hint and the assistant without a capable agent until the package is installed), operator installs from the selected package, the package-backed operator lifecycle, the source errors including a missing package, and installs with an `embedded` marker) and the opt-in real-Hermes session test.
 - `crates/cli/tests/support/process_guard.rs` — process cleanup shared by the real-agent package tests.
-- `crates/cli/tests/support/plugin_harness.rs` — real-daemon harness shared by the package tests.
+- `crates/cli-daemon-tests/tests/support/plugin_harness.rs` — real-daemon harness shared by the package tests.
 - `crates/test-support/src/catalog.rs` — throwaway signing key, trust anchor and signed catalog helpers (feature `catalog`) shared by the catalog install tests of the CLI and the daemon.
 - `crates/daemon/tests/support/official_runtimes.rs` — installs the official Codex and Claude packages through a throwaway catalog for the daemon integration tests, and the `--version` answer their fake agents give.
-- `crates/cli/tests/support/model_stub.rs` — loopback chat-completions stub used instead of a model provider.
+- `crates/cli-daemon-tests/tests/support/model_stub.rs` — loopback chat-completions stub used instead of a model provider.
 - `crates/package/src/registry.rs` — owner-private registry record, transactions, retention and uninstall.
 - `crates/package/tests/archive.rs`
 - `crates/package/tests/install.rs`
@@ -802,7 +802,7 @@ Signed runtime catalog:
 - `scripts/release-workflow/` — the helper scripts the release workflows call.
 - `crates/xtask/src/upstream_stage.rs` — `cargo xtask compat stage-upstream|verify-stage`: npm or provisioner staging of the pinned upstream runtimes, selected by the lock's `upstream.kind`, and the stage verifier.
 - `compat/pi/npm/package-lock.json` — the pinned npm dependency tree of the Pi upstream (with the codex and claude counterparts under `compat/`).
-- `crates/cli/tests/release_consumer.rs` — out-of-process consumer suite on the exact release binaries (inputs, layout, report); the per-runtime drivers (pi, codex, claude, hermes) are in `crates/cli/tests/support/release_drivers.rs`.
+- `crates/cli-daemon-tests/tests/release_consumer.rs` — out-of-process consumer suite on the exact release binaries (inputs, layout, report); the per-runtime drivers (pi, codex, claude, hermes) are in `crates/cli-daemon-tests/tests/support/release_drivers.rs`.
 - `crates/xtask/src/attestation.rs` — `cargo xtask compat attest|verify|matrix-check`, the binary-set digest and the compatibility attestation.
 - `compat/matrix.json` — the required runtime x target rows and the suite version of the release compatibility matrix.
 
@@ -815,7 +815,7 @@ Hermes compatibility evidence:
 - `crates/xtask/src/hermes_mock.rs`
 - `crates/xtask/src/eval.rs`
 - `crates/xtask/src/hermes_skill.rs`
-- `crates/cli/tests/support/hermes_provider.rs` — the loopback Hermes model provider and private Hermes home of the Hermes package tests and the release consumer's Hermes driver.
+- `crates/cli-daemon-tests/tests/support/hermes_provider.rs` — the loopback Hermes model provider and private Hermes home of the Hermes package tests and the release consumer's Hermes driver.
 
 Bundled agent skill:
 

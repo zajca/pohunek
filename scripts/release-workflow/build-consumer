@@ -21,7 +21,7 @@ fail() {
 output=$1
 mkdir -p "$output"
 
-executable=$(cargo test --locked --no-run -p pohunek-cli --test release_consumer --message-format=json \
+executable=$(cargo test --locked --no-run -p pohunek-cli-daemon-tests --test release_consumer --message-format=json \
     | jq -r 'select(.reason == "compiler-artifact" and .target.name == "release_consumer" and .executable != null) | .executable')
 case $executable in
     '' | *'

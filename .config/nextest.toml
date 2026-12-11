@@ -43,8 +43,8 @@ or (package(=pohunek-daemon) and test(/^procwatch::lock_gated_host::tests::/))
 or (package(=pohunek-platform) and test(/^process::sweep::tests::host::a_sweep_waits_for_the_holders_/))
 or (package(=pohunek-session-worker) and test(=server::tests::escaped_pty_holder_ends_with_the_exit_and_the_exact_final_output_offset))
 or (package(=pohunek-session-worker) and test(=server::tests::natural_exit_bounds_a_descendant_that_never_closes_the_pty))
-or (package(=pohunek-cli) and binary(=all) and test(=claude_package::a_session_removal_ignores_an_unreadable_process_of_the_test_host))
-or (package(=pohunek-cli) and binary(=all) and test(=claude_package::the_child_guard_terminates_a_non_dumpable_helper_when_the_test_unwinds))
+or (package(=pohunek-cli-daemon-tests) and binary(=all) and test(=claude_package::a_session_removal_ignores_an_unreadable_process_of_the_test_host))
+or (package(=pohunek-cli-daemon-tests) and binary(=all) and test(=claude_package::the_child_guard_terminates_a_non_dumpable_helper_when_the_test_unwinds))
 '''
 test-group = 'unreadable-holders'
 
@@ -95,7 +95,9 @@ not (
     (kind(test) or test(/^(api::handler::tests::|session::|runtime::client::|governance::owner_path_tests::|capabilities::|external::)/)))
   or (package(=pohunek-session-worker) and (kind(test) or test(/^(pty|server)::/)))
   or (package(=pohunek-cli) and
-    (test(/^hermes_integration::/) or (binary(=all) and test(/^hermes_/)) or (binary(=all) and test(/^session_process_api::/)) or (binary(=all) and test(/^plugin_catalog_install::/)) or (binary(=all) and test(/^doctor_worker_compat::/)) or (binary(=all) and test(/^session_background::/)) or (binary(=all) and test(/^session_background_work::/)) or (binary(=all) and test(/^overlay_tailscale_daemon::/))))
+    (test(/^hermes_integration::/) or (binary(=all) and test(/^session_process_api::/)) or (binary(=all) and test(/^plugin_catalog_install::/)) or (binary(=all) and test(/^overlay_tailscale_daemon::/))))
+  or (package(=pohunek-cli-daemon-tests) and
+    (binary(=all) and (test(/^hermes_/) or test(/^doctor_worker_compat::/) or test(/^session_background::/) or test(/^session_background_work::/))))
   or (package(=pohunek-client) and test(/^netbird_cancellation::/))
   or (package(=pohunek-platform) and
     test(/^(shell_env::test_support::tests::|filesystem::tests::a_dropped_lock_is_free_while_|test_spawn::)/))
@@ -155,7 +157,7 @@ path = "junit.xml"
 # --nocapture and kept in the JUnit report, which stores no success output
 # unless asked to.
 [[profile.package.overrides]]
-filter = 'package(=pohunek-cli) and binary(=all) and test(/^claude_package::(a_killed_real_claude_background_shell_is_recorded_for_the_hold_limit|the_locked_real_claude_monitor_tool_is_recorded)$/)'
+filter = 'package(=pohunek-cli-daemon-tests) and binary(=all) and test(/^claude_package::(a_killed_real_claude_background_shell_is_recorded_for_the_hold_limit|the_locked_real_claude_monitor_tool_is_recorded)$/)'
 success-output = "immediate"
 junit.store-success-output = true
 
@@ -204,7 +206,8 @@ filter = '''
 (package(=pohunek-platform) and test(/^launchd::/))
 or (package(=pohunek-daemon) and test(/^supervised_lifecycle::/))
 or (package(=pohunek-cli) and (
-  (binary(=all) and test(/^service_launchd::/)) or (binary(=all) and test(/^service_upgrade::/)) or (binary(=all) and test(/^setup_host_native::/))))
+  (binary(=all) and test(/^service_launchd::/)) or (binary(=all) and test(/^service_upgrade::/))))
+or (package(=pohunek-cli-daemon-tests) and (binary(=all) and test(/^setup_host_native::/)))
 '''
 test-group = 'launchd-gui'
 

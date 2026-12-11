@@ -80,6 +80,7 @@ pub(crate) const LANE_PACKAGES: &[&str] = &[
     "pohunek-test-support",
     "pohunek-daemon",
     "pohunek-cli",
+    "pohunek-cli-daemon-tests",
     "pohunek-hostcheck",
     "pohunek-host-state",
 ];
@@ -121,7 +122,7 @@ pub(crate) struct LookupFunction {
 /// has such a lookup, is a violation.
 pub(crate) const LOOKUP_FUNCTIONS: &[LookupFunction] = &[
     LookupFunction {
-        file: "crates/cli/tests/release_consumer.rs",
+        file: "crates/cli-daemon-tests/tests/release_consumer.rs",
         function: "the_release_binaries_serve_the_runtime_out_of_process",
         binaries: &["pohunek", "pohunekd", "pohunek-sessiond"],
         why: "reads the POHUNEK_CONSUMER_* inputs, whose bin directory holds the release binaries",
@@ -145,7 +146,13 @@ pub(crate) const LOOKUP_FUNCTIONS: &[LookupFunction] = &[
         why: "callers pass POHUNEK_DAEMON_BIN or POHUNEK_WORKER_BIN with the binary beside the CLI",
     },
     LookupFunction {
-        file: "crates/cli/tests/support/setup_release.rs",
+        file: "crates/cli-daemon-tests/tests/support/native.rs",
+        function: "binary",
+        binaries: &["pohunekd", "pohunek-sessiond"],
+        why: "callers pass POHUNEK_DAEMON_BIN or POHUNEK_WORKER_BIN with the binary beside the CLI",
+    },
+    LookupFunction {
+        file: "crates/cli-daemon-tests/tests/support/setup_release.rs",
         function: "stage_binaries",
         binaries: &["pohunekd", "pohunek-sessiond"],
         why: "stages pohunekd and pohunek-sessiond from POHUNEK_DAEMON_BIN and POHUNEK_WORKER_BIN",
@@ -220,7 +227,7 @@ pub(crate) const TEST_SCANS: &[(&str, &str, &[&str], &str)] = &[
 /// is a violation, as is an entry whose tracked file no longer uses it.
 pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
     (
-        "crates/cli/tests/claude_package.rs",
+        "crates/cli-daemon-tests/tests/claude_package.rs",
         &["runtime-packages/claude", "compat/claude"],
         "goldens and TOML files of the Claude package, read through helpers that take the path",
     ),
@@ -262,12 +269,12 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         "shipped manifests, captured screens and record sequences of the Claude and Codex packages, read through helpers that take the path",
     ),
     (
-        "crates/cli/tests/codex_package.rs",
+        "crates/cli-daemon-tests/tests/codex_package.rs",
         &["runtime-packages/codex", "compat/codex"],
         "goldens and TOML files of the Codex package, read through helpers that take the path",
     ),
     (
-        "crates/cli/tests/hermes_package.rs",
+        "crates/cli-daemon-tests/tests/hermes_package.rs",
         &["runtime-packages/hermes", "compat/hermes"],
         "goldens and TOML files of the Hermes package, read through helpers that take the path",
     ),

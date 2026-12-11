@@ -198,7 +198,7 @@ digest.
 
 ## How the package is kept honest
 
-- `crates/cli/tests/hermes_package.rs` always runs. It builds the directory
+- `crates/cli-daemon-tests/tests/hermes_package.rs` always runs. It builds the directory
   into an archive and installs it through the CLI and a real daemon with a
   throwaway signed catalog (`crates/test-support/src/catalog.rs`, feature
   `catalog`); the packaged skill gets one extra line, so the installed bytes
@@ -249,7 +249,7 @@ digest.
   it after `session stop`. Run it with the provisioned stage's executable:
   `POHUNEK_HERMES_E2E=1 POHUNEK_HERMES_BIN=<abs>/venv/bin/hermes
   POHUNEK_PYTHON_BIN=<abs>/venv/bin/python cargo nextest run --profile package
-  -p pohunek-cli --test all -E 'test(/^hermes_package::/)' --run-ignored all
+  -p pohunek-cli-daemon-tests --test all -E 'test(/^hermes_package::/)' --run-ignored all
   --test-threads 1`.
   Without the variables it fails by name instead of skipping.
 - `cargo xtask hermes compatibility --bin-dir ABS --package ARCHIVE` is the

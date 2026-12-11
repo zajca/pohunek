@@ -32,7 +32,7 @@ The official Hermes runtime package lives in `runtime-packages/hermes/`
 `semver-line-v1` probe for the locked banner and limits support to
 `[0.20.0, 1.0.0)`, the lock's `supported` range (the verified release up to
 the next major)
-(`crates/cli/tests/hermes_package.rs` keeps the two equal). The lock remains
+(`crates/cli-daemon-tests/tests/hermes_package.rs` keeps the two equal). The lock remains
 authoritative for the upstream release and source digest.
 `builtin-v0.34/` holds golden copies of the built-in Hermes descriptor and
 detection manifest of release 0.34.2 (`runtime.toml`, `detect.toml`); the
@@ -123,7 +123,7 @@ only runs the provisioner's helper programs. It uses the reviewed frozen
 upstream resolution, and its network-free fail-closed test is
 `scripts/tests/provision-hermes-compat.sh`. Both pinned Hermes CI jobs also
 drive a real Hermes session through the package
-(`crates/cli/tests/hermes_package.rs` with `POHUNEK_HERMES_E2E=1`). The Linux
+(`crates/cli-daemon-tests/tests/hermes_package.rs` with `POHUNEK_HERMES_E2E=1`). The Linux
 job then runs the release consumer suite's Hermes driver in row mode on a fresh
 restore of the stage (`docs/development.md`, "Release consumer suite").
 

@@ -30,6 +30,7 @@ members = [
     "crates/assistant",
     "crates/daemon",
     "crates/cli",
+    "crates/cli-daemon-tests",
     "crates/plugin-kit",
 ]
 
@@ -53,6 +54,9 @@ knowledge = { package = "pohunek-knowledge", path = "crates/knowledge" }
 pohunek-assistant = { path = "crates/assistant" }
 pohunek-cli = { path = "crates/cli" }
 pohunek-client = { path = "crates/client" }
+# Dev-dependency of the daemon-coupled CLI suites (`pohunek-cli-daemon-tests`)
+# and of `pohunek-plugin-kit`; never a normal dependency of the CLI itself.
+pohunek-daemon = { path = "crates/daemon" }
 pohunek-hostcheck = { path = "crates/hostcheck" }
 pohunek-host-state = { path = "crates/host-state" }
 pohunek-knowledge = { path = "crates/knowledge" }
