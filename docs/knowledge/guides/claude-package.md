@@ -1088,8 +1088,7 @@ owner checks need real subscription tokens and are not verified yet:
   --profile …` runs too and must leave the profile's `CLAUDE_CONFIG_DIR`
   byte-identical, so the real home is never touched. A test that needs an
   event without pohunek's hook launches Claude through a wrapper that drops it
-  from a copy of the injected document. Run them with `POHUNEK_CLAUDE_E2E=1 cargo test -p pohunek-cli --test
-  claude_package -- --include-ignored --test-threads 1`; without the variable and
+  from a copy of the injected document. Run them with `cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util` first, then `POHUNEK_CLAUDE_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all -- --include-ignored --test-threads 1 claude_package::`; without the variable and
   a `claude` on `PATH` they fail by name instead of skipping. Never point a
   manual run at `~/.claude`, and do not run it from inside a Claude Code session
   without removing every `ANTHROPIC_*` and `CLAUDE*` variable: the fixture gives

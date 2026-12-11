@@ -89,6 +89,8 @@ REHEARSAL_INPUTS = {
     "runtime-packages/**",
     "crates/cli-daemon-tests/tests/release_consumer.rs",
     "crates/cli-daemon-tests/tests/support/**",
+    "crates/cli/tests/support/process_guard.rs",
+    "crates/cli/tests/support/responses_stub.rs",
     "sdk/ts/scripts/**",
     "Cargo.toml",
     "Cargo.lock",

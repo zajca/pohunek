@@ -349,7 +349,7 @@ jobs:
       - name: Lint macOS lane packages
         run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state --all-targets -- -D warnings
 
-      # One archive holds the nine lane packages' test binaries and the binaries they
+      # One archive holds the ten lane packages' test binaries and the binaries they
       # spawn; the `macos` nextest profile sets thread count, retries and the test group.
       - name: Build macOS lane archive
         if: ${{ !cancelled() }}
@@ -545,7 +545,7 @@ jobs:
       - name: Build macOS tier archive
         run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
 
-      # Covers all 14 macOS packages: the lane's nine and the tier's five.
+      # Covers all 15 macOS packages: the lane's ten and the tier's five.
       - name: Check macOS partition
         run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-all.tar.zst" check-macos --scope all
 
@@ -1732,6 +1732,8 @@ jobs:
               - 'runtime-packages/**'
               - 'crates/cli-daemon-tests/tests/release_consumer.rs'
               - 'crates/cli-daemon-tests/tests/support/**'
+              - 'crates/cli/tests/support/process_guard.rs'
+              - 'crates/cli/tests/support/responses_stub.rs'
               - 'scripts/provision-hermes-compat'
               - 'scripts/smoke-hermes-plugin-release'
               - 'scripts/tests/test_smoke_archive.py'
