@@ -666,8 +666,8 @@ fn ignores_files_outside_the_scanned_sources() {
 
 #[test]
 fn scans_the_extracted_store_and_native_session_crates() {
-    // B1/B2 moved production code out of the daemon; the guard follows it, so a
-    // new special case there fails instead of leaving the scan silently.
+    // The store and native-session crates hold daemon-side production code, so a
+    // special case there must fail the scan instead of leaving it silently.
     assert_eq!(
         scan_one("crates/daemon-store/src/x.rs", "let a = \"codex\";\n"),
         ["let a = \"codex\";"]
