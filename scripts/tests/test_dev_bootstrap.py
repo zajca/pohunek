@@ -1342,7 +1342,7 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
         self.assertIn(
             "ci-only  launchd-suite: the launchd suites (crates/platform/tests/launchd.rs, "
             "crates/daemon/tests/supervised_lifecycle.rs, crates/cli/tests/service_launchd.rs, "
-            "crates/cli/tests/service_upgrade.rs and crates/cli/tests/setup_host_native.rs) "
+            "crates/cli/tests/service_upgrade.rs and crates/cli-daemon-tests/tests/setup_host_native.rs) "
             "run only on macOS (ci-only)",
             output,
         )
@@ -1441,6 +1441,8 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
             for suite in ("-p pohunek-platform --test all -- systemd::",
                           "-p pohunek-daemon --test all -- systemd_durable_worker::",
                           "-p pohunek-cli --test all -- service_systemd::",
+                          "-p pohunek-cli-daemon-tests --test all -- setup_host_native::",
+                          "-p pohunek-cli-daemon-tests --test all -- setup_host::",
                           "-p pohunek-daemon --test all -- supervised_lifecycle::",
                           "-p pohunek-cli --test all -- service_upgrade::"):
                 self.assertIn(f"`{suite}`", focused[1]["note"])
@@ -1453,12 +1455,15 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
             self.assertEqual(
                 [check["command"] for check in focused],
                 [build, "cargo test --locked -p pohunek-platform",
-                 "cargo test --locked -p pohunek-daemon", "cargo test --locked -p pohunek-cli"],
+                 "cargo test --locked -p pohunek-daemon", "cargo test --locked -p pohunek-cli",
+                 "cargo test --locked -p pohunek-cli-daemon-tests"],
             )
             self.assertIn("crates/platform/tests/launchd.rs", focused[1]["note"])
             self.assertIn("crates/daemon/tests/supervised_lifecycle.rs", focused[2]["note"])
             self.assertIn("crates/cli/tests/service_launchd.rs", focused[3]["note"])
             self.assertIn("crates/cli/tests/service_upgrade.rs", focused[3]["note"])
+            self.assertIn(
+                "crates/cli-daemon-tests/tests/setup_host_native.rs", focused[4]["note"])
         else:
             self.assertEqual(focused, [])
 

@@ -23,9 +23,9 @@
     dead_code,
     reason = "the module is shared with scenarios that use more of its helpers"
 )]
-#[path = "support/assistant_index.rs"]
+#[path = "../../cli/tests/support/assistant_index.rs"]
 mod assistant_index;
-#[path = "support/native.rs"]
+#[path = "../../cli/tests/support/native.rs"]
 mod native;
 #[path = "support/setup_release.rs"]
 mod setup_release;

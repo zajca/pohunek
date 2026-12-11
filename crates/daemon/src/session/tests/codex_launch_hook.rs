@@ -7,7 +7,7 @@
 //!
 //! That Codex merges the injected hooks with the user's own and runs them as
 //! trusted happens inside Codex; the real-Codex rows live in the
-//! `codex-package` job (`crates/cli/tests/codex_package.rs`).
+//! `codex-package` job (`crates/cli-daemon-tests/tests/codex_package.rs`).
 
 // Rust guideline compliant 2026-10-27
 

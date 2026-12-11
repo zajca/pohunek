@@ -29,7 +29,7 @@ use serde_json::json;
 mod plugin_harness;
 
 #[cfg(target_os = "linux")]
-#[path = "support/connect_redirect.rs"]
+#[path = "../../cli/tests/support/connect_redirect.rs"]
 mod connect_redirect;
 
 use plugin_harness::Harness;

@@ -28,7 +28,7 @@
 
 set -eu
 
-# The single out-of-process test of crates/cli/tests/release_consumer.rs; the
+# The single out-of-process test of crates/cli-daemon-tests/tests/release_consumer.rs; the
 # archive smoke (packaging/smoke-archive) selects the same one.
 consumer_test=the_release_binaries_serve_the_runtime_out_of_process
 

@@ -14,34 +14,34 @@
   },
   "allowed": [
     {
-      "binaries": ["pohunek-cli::all"],
+      "binaries": ["pohunek-cli-daemon-tests::all"],
       "sources": ["nextest-junit-fast/cli", "package-junit-pi"],
-      "reason": "the package job exports POHUNEK_PI_PACKAGE_ARCHIVE, which switches the pi_package module of all from the in-process archive to the supplied one; the fast-tests job's cli shard report keeps the in-process path until the per-test audit of #1226 settles it"
+      "reason": "the package job exports POHUNEK_PI_PACKAGE_ARCHIVE, which switches the pi_package module of pohunek-cli-daemon-tests::all from the in-process archive to the supplied one; the fast-tests job's cli shard report keeps the in-process path until the per-test audit of #1226 settles it"
     },
     {
-      "binaries": ["pohunek-cli::all"],
+      "binaries": ["pohunek-cli-daemon-tests::all"],
       "sources": ["nextest-junit-fast/cli", "package-junit-claude"],
-      "reason": "the package job runs the claude_package module of all under its real-runtime environment; the fast-tests job's cli shard report keeps its run of the module's non-ignored tests until the per-test audit of #1226 settles it"
+      "reason": "the package job runs the claude_package module of pohunek-cli-daemon-tests::all under its real-runtime environment; the fast-tests job's cli shard report keeps its run of the module's non-ignored tests until the per-test audit of #1226 settles it"
     },
     {
-      "binaries": ["pohunek-cli::all"],
+      "binaries": ["pohunek-cli::all", "pohunek-cli-daemon-tests::all"],
       "sources": ["nextest-junit-fast/cli", "package-junit-codex"],
-      "reason": "the package job runs the codex_package and codex_subagent_sequences modules of all under its real-runtime environment; the fast-tests job's cli shard report keeps its run of the modules' non-ignored tests until the per-test audit of #1226 settles it"
+      "reason": "the package job runs the codex_package module of pohunek-cli-daemon-tests::all and the codex_subagent_sequences module of pohunek-cli::all under its real-runtime environment; the fast-tests job's cli shard report keeps its run of the modules' non-ignored tests until the per-test audit of #1226 settles it"
     },
     {
-      "binaries": ["pohunek-cli::all"],
+      "binaries": ["pohunek-cli-daemon-tests::all"],
       "sources": ["nextest-junit-heavy-1", "package-junit-hermes"],
-      "reason": "the package job runs the hermes_package module of all under its real-runtime environment; the heavy shard's run of the module's non-ignored tests stays until the per-test audit of #1226 settles it"
+      "reason": "the package job runs the hermes_package module of pohunek-cli-daemon-tests::all under its real-runtime environment; the heavy shard's run of the module's non-ignored tests stays until the per-test audit of #1226 settles it"
     },
     {
-      "binaries": ["pohunek-cli::all"],
+      "binaries": ["pohunek-cli-daemon-tests::all"],
       "sources": ["nextest-junit-heavy-2", "package-junit-hermes"],
-      "reason": "the package job runs the hermes_package module of all under its real-runtime environment; the heavy shard's run of the module's non-ignored tests stays until the per-test audit of #1226 settles it"
+      "reason": "the package job runs the hermes_package module of pohunek-cli-daemon-tests::all under its real-runtime environment; the heavy shard's run of the module's non-ignored tests stays until the per-test audit of #1226 settles it"
     },
     {
-      "binaries": ["pohunek-cli::all"],
+      "binaries": ["pohunek-cli-daemon-tests::all"],
       "sources": ["nextest-junit-heavy-3", "package-junit-hermes"],
-      "reason": "the package job runs the hermes_package module of all under its real-runtime environment; the heavy shard's run of the module's non-ignored tests stays until the per-test audit of #1226 settles it"
+      "reason": "the package job runs the hermes_package module of pohunek-cli-daemon-tests::all under its real-runtime environment; the heavy shard's run of the module's non-ignored tests stays until the per-test audit of #1226 settles it"
     }
   ]
 }

@@ -347,13 +347,13 @@ jobs:
       # lane lints it natively; scripts/darwin-check does not replace the lint because it
       # runs --all-features. pohunek-worker-protocol must stay free of platform code (#98).
       - name: Lint macOS lane packages
-        run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck -p pohunek-host-state --all-targets -- -D warnings
+        run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state --all-targets -- -D warnings
 
-      # One archive holds the nine lane packages' test binaries and the binaries they
+      # One archive holds the ten lane packages' test binaries and the binaries they
       # spawn; the `macos` nextest profile sets thread count, retries and the test group.
       - name: Build macOS lane archive
         if: ${{ !cancelled() }}
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck -p pohunek-host-state --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
+        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
 
       # Designated `macos-dev` saver (#2774): that bucket's members archive and run a
       # wider package set, so this step widens the dev tree they restore.
@@ -402,7 +402,7 @@ jobs:
       # natively, where their Darwin code paths are compiled.
       - name: Run macOS lane doctests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --doc -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck -p pohunek-host-state
+        run: cargo test --locked --doc -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state
 
       - name: Test the root-only trust rejections
         if: ${{ !cancelled() }}
@@ -543,9 +543,9 @@ jobs:
         run: /bin/launchctl print "gui/$(id -u)" >/dev/null
 
       - name: Build macOS tier archive
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-hostcheck -p pohunek-host-state -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
+        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
 
-      # Covers all 14 macOS packages: the lane's nine and the tier's five.
+      # Covers all 15 macOS packages: the lane's ten and the tier's five.
       - name: Check macOS partition
         run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-all.tar.zst" check-macos --scope all
 
@@ -1537,6 +1537,7 @@ jobs:
               - 'crates/shape-guard/**'
               - 'crates/daemon/**'
               - 'crates/cli/**'
+              - 'crates/cli-daemon-tests/**'
               - 'crates/protocol/**'
               - 'crates/client/**'
               - 'crates/knowledge/**'
@@ -1576,6 +1577,7 @@ jobs:
               - 'crates/shape-guard/tests/**'
               - 'crates/daemon/tests/**'
               - 'crates/cli/tests/**'
+              - 'crates/cli-daemon-tests/tests/**'
               - 'crates/protocol/tests/**'
               - 'crates/client/tests/**'
               - 'crates/knowledge/tests/**'
@@ -1617,7 +1619,7 @@ jobs:
               - 'compat/hermes/**'
               - 'runtime-packages/hermes/**'
               - 'crates/cli/src/hermes_integration/**'
-              - 'crates/cli/tests/support/hermes_provider.rs'
+              - 'crates/cli-daemon-tests/tests/support/hermes_provider.rs'
               - 'crates/worker-protocol/src/hook_schema.rs'
               - 'crates/xtask/src/hermes*.rs'
               - 'crates/xtask/src/hermes/**'
@@ -1728,8 +1730,10 @@ jobs:
               - 'crates/package/**'
               - 'compat/**'
               - 'runtime-packages/**'
-              - 'crates/cli/tests/release_consumer.rs'
-              - 'crates/cli/tests/support/**'
+              - 'crates/cli-daemon-tests/tests/release_consumer.rs'
+              - 'crates/cli-daemon-tests/tests/support/**'
+              - 'crates/cli/tests/support/process_guard.rs'
+              - 'crates/cli/tests/support/responses_stub.rs'
               - 'scripts/provision-hermes-compat'
               - 'scripts/smoke-hermes-plugin-release'
               - 'scripts/tests/test_smoke_archive.py'
@@ -1781,6 +1785,7 @@ jobs:
               - 'crates/session-worker/**'
               - 'crates/worker-protocol/**'
               - 'crates/cli/**'
+              - 'crates/cli-daemon-tests/**'
               - 'crates/client/**'
               - 'crates/platform/**'
               - 'crates/service-config/**'
@@ -2144,13 +2149,13 @@ jobs:
       # a signed release (#1013).
       - name: pohunek setup on a host
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p pohunek-cli --test all -- --ignored --test-threads 1 'setup_host_native::'
+        run: cargo test --locked -p pohunek-cli-daemon-tests --test all -- --ignored --test-threads 1 'setup_host_native::'
 
       # A fresh host runs `pohunek setup` with the PATH the systemd user manager
       # gives the daemon job.
       - name: pohunek setup binary on a fresh host
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p pohunek-cli --test all -- --ignored --test-threads 1 'setup_host::'
+        run: cargo test --locked -p pohunek-cli-daemon-tests --test all -- --ignored --test-threads 1 'setup_host::'
 
       # The configuration-migration checks run the real CLI, which on Linux needs the
       # user manager, so this lane gives it the real bus; the hermetic lanes assert the
@@ -2908,7 +2913,7 @@ jobs:
 
       # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
       - name: Build the session worker and the daemon
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The gate wrote into the stage it used; the session runs on a fresh restore.
       - name: Restore the pristine Hermes stage
@@ -2932,7 +2937,7 @@ jobs:
           POHUNEK_PYTHON_BIN: ${{ steps.hermes.outputs.python }}
         run: |
           rm -f target/nextest/package/junit.xml
-          cargo nextest run --locked --profile package -p pohunek-cli --test all -E 'test(/^hermes_package::/)' --run-ignored all --test-threads 1
+          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests --test all -E 'test(/^hermes_package::/)' --run-ignored all --test-threads 1
 
       # The session test wrote into the stage it used; the release consumer runs on
       # another fresh restore of the untouched copy.
@@ -3418,14 +3423,14 @@ jobs:
           echo "The rebuilt pi archive is the released baseline $actual."
 
       - name: Build the session worker
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The `package` profile runs the binary serially with a per-test timeout and
       # writes JUnit only at the end; a restored report is removed first.
       - name: Drive the real Pi through the installed package
         run: |
           rm -f target/nextest/package/junit.xml
-          cargo nextest run --locked --profile package -p pohunek-cli --test all -E 'test(/^pi_package::/)' --run-ignored all --test-threads 1
+          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests --test all -E 'test(/^pi_package::/)' --run-ignored all --test-threads 1
 
       - name: Summarize flaky tests
         if: always()
@@ -3564,14 +3569,14 @@ jobs:
           echo "The rebuilt codex archive is the released baseline $actual."
 
       - name: Build the session worker
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The `package` profile runs the binary serially with a per-test timeout and
       # writes JUnit only at the end; a restored report is removed first.
       - name: Drive the real Codex
         run: |
           rm -f target/nextest/package/junit.xml
-          cargo nextest run --locked --profile package -p pohunek-cli --test all -E 'test(/^codex_(package|subagent_sequences)::/)' --run-ignored all --test-threads 1
+          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests -p pohunek-cli --test all -E 'test(/^codex_(package|subagent_sequences)::/)' --run-ignored all --test-threads 1
 
       - name: Summarize flaky tests
         if: always()
@@ -3724,14 +3729,14 @@ jobs:
           echo "The rebuilt claude archive is the released baseline $actual."
 
       - name: Build the session worker
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The `package` profile runs the binary serially with a per-test timeout and
       # writes JUnit only at the end; a restored report is removed first.
       - name: Drive the real Claude Code
         run: |
           rm -f target/nextest/package/junit.xml
-          cargo nextest run --locked --profile package -p pohunek-cli --test all -E 'test(/^claude_package::/)' --run-ignored all --test-threads 1
+          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests --test all -E 'test(/^claude_package::/)' --run-ignored all --test-threads 1
 
       - name: Summarize flaky tests
         if: always()
@@ -4027,7 +4032,7 @@ jobs:
 
       # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
       - name: Build the session worker and the daemon
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The previous step wrote into the stage it used; the next runs on a fresh restore.
       - name: Restore the pristine Hermes stage
@@ -4054,7 +4059,7 @@ jobs:
           set -uo pipefail
           mkdir -p "$RUNNER_TEMP/hermes-junit"
           rm -f target/nextest/macos/junit.xml || exit 1
-          cargo nextest run --locked --profile macos -p pohunek-cli --test all -E 'test(/^hermes_package::/)' --run-ignored all --test-threads 1
+          cargo nextest run --locked --profile macos -p pohunek-cli-daemon-tests --test all -E 'test(/^hermes_package::/)' --run-ignored all --test-threads 1
           status=$?
           cp target/nextest/macos/junit.xml "$RUNNER_TEMP/hermes-junit/package.xml" || status=1
           exit "$status"

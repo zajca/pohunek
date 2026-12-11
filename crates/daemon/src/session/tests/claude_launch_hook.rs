@@ -7,7 +7,7 @@
 //!
 //! The merge of the injected hooks with the user's own happens inside Claude;
 //! the real-Claude rows live in the `claude-package` job
-//! (`crates/cli/tests/claude_package.rs`).
+//! (`crates/cli-daemon-tests/tests/claude_package.rs`).
 
 // Rust guideline compliant 2026-10-27
 

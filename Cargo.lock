@@ -1476,7 +1476,6 @@ dependencies = [
  "pohunek-assistant",
  "pohunek-cli",
  "pohunek-client",
- "pohunek-daemon",
  "pohunek-hostcheck",
  "pohunek-knowledge",
  "pohunek-overlay",
@@ -1507,6 +1506,37 @@ dependencies = [
  "toml_edit",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "pohunek-cli-daemon-tests"
+version = "0.46.1"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "futures",
+ "libc",
+ "nix 0.29.0",
+ "pohunek-cli",
+ "pohunek-client",
+ "pohunek-daemon",
+ "pohunek-overlay",
+ "pohunek-package",
+ "pohunek-platform",
+ "pohunek-protocol",
+ "pohunek-service-config",
+ "pohunek-session-worker",
+ "pohunek-terminal",
+ "pohunek-test-support",
+ "pohunek-worker-protocol",
+ "portable-pty",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "toml",
 ]
 
 [[package]]

@@ -656,10 +656,10 @@ The screens in `compat/claude/screens/` (named screens at 100 columns, widths 20
 to 200 in `widths/`, each with the OSC title Claude had set in a `.title` file)
 were captured from a real interactive Claude Code in a PTY driven by a real
 daemon (`capture_the_real_claude_first_run_screens` and
-`capture_the_real_claude_screens` in `crates/cli/tests/claude_package.rs`) with a
+`capture_the_real_claude_screens` in `crates/cli-daemon-tests/tests/claude_package.rs`) with a
 throwaway `HOME` and `CLAUDE_CONFIG_DIR`, a dummy API key
 (`pohunek-stub-key-…`), a loopback Messages-API stub as the model
-(`crates/cli/tests/support/messages_stub.rs`) and no real credential. The first-run
+(`crates/cli-daemon-tests/tests/support/messages_stub.rs`) and no real credential. The first-run
 capture needs egress for the preflight above; the seeded captures ran in a
 network namespace with only loopback. They cover the theme picker, the API-key
 approval, the login method list, the folder trust dialog, the idle screen, a turn
@@ -667,7 +667,7 @@ held before its first output, a streaming reply, the screen after a turn, a Bash
 tool approval and a multiple-choice question. The binary was the linux-x64
 native executable of 2.1.309 from the distribution package, byte-identical
 (SHA-256 in the lock) to the one the npm package installs; the real-Claude tests
-also ran against the npm install. The darwin-arm64 executable of the same release is pinned by its own SHA-256 and runs in the aarch64-apple-darwin release-evidence row; the screen captures were not repeated on macOS. `crates/cli/tests/claude_package.rs` classifies every
+also ran against the npm install. The darwin-arm64 executable of the same release is pinned by its own SHA-256 and runs in the aarch64-apple-darwin release-evidence row; the screen captures were not repeated on macOS. `crates/cli-daemon-tests/tests/claude_package.rs` classifies every
 captured screen through the package manifest.
 
 - The working and idle states are read from the program-status records; the
@@ -1007,7 +1007,7 @@ owner checks need real subscription tokens and are not verified yet:
 
 ## How the package is kept honest
 
-- `crates/cli/tests/claude_package.rs` always runs: it builds the directory
+- `crates/cli-daemon-tests/tests/claude_package.rs` always runs: it builds the directory
   twice and requires identical bytes, parses it with the daemon's install
   parser, compares every descriptor fact and the whole manifest with the
   v0.34.2 built-in Claude goldens in `compat/claude/builtin-v0.34/` (as parsed
@@ -1088,8 +1088,7 @@ owner checks need real subscription tokens and are not verified yet:
   --profile …` runs too and must leave the profile's `CLAUDE_CONFIG_DIR`
   byte-identical, so the real home is never touched. A test that needs an
   event without pohunek's hook launches Claude through a wrapper that drops it
-  from a copy of the injected document. Run them with `POHUNEK_CLAUDE_E2E=1 cargo test -p pohunek-cli --test
-  claude_package -- --include-ignored --test-threads 1`; without the variable and
+  from a copy of the injected document. Run them with `cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util` first, then `POHUNEK_CLAUDE_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all -- --include-ignored --test-threads 1 claude_package::`; without the variable and
   a `claude` on `PATH` they fail by name instead of skipping. Never point a
   manual run at `~/.claude`, and do not run it from inside a Claude Code session
   without removing every `ANTHROPIC_*` and `CLAUDE*` variable: the fixture gives
@@ -1102,7 +1101,7 @@ owner checks need real subscription tokens and are not verified yet:
   `claude` binary first on `PATH`; the pid namespace keeps host processes out of
   the daemon's runtime-release scan.
 - Refreshing the screens: `POHUNEK_CLAUDE_E2E=1 POHUNEK_CLAUDE_CAPTURE_DIR=<abs
-  dir> cargo test -p pohunek-cli --test all -- --ignored
+  dir> cargo test -p pohunek-cli-daemon-tests --test all -- --ignored
   claude_package::capture_the_real_claude` records the first-run screens (needs egress) and the
   seeded screens (run it without egress); without the directory variable the
   capture tests do nothing.

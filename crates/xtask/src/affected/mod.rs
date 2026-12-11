@@ -205,6 +205,23 @@ pub(crate) const BINARY_USES: &[BinaryUse] = &[
         sources: &["crates/plugin-kit/tests/kit.rs"],
         why: "the kit smoke and prove scenarios drive the `pohunek` CLI on an isolated daemon",
     },
+    BinaryUse {
+        binary: "pohunekd",
+        readers: readers("pohunek-cli", "kind(test)"),
+        sources: &[
+            "crates/cli/tests/release_upgrade.rs",
+            "crates/cli/tests/ssh_transport.rs",
+            "crates/cli/tests/plugin_compat.rs",
+            "crates/cli/tests/support/native.rs",
+        ],
+        why: "the release upgrade scenarios run the previous release's daemon by path, and the ssh_transport, plugin_compat and discovery suites spawn the real daemon beside the CLI through the shared native harness",
+    },
+    BinaryUse {
+        binary: "pohunekd",
+        readers: readers("pohunek-cli", "kind(lib)"),
+        sources: &["crates/cli/src/service/layout.rs"],
+        why: "the staged-version judgement tests resolve the real daemon beside the CLI",
+    },
     // No entries for `pohunekd` and `pohunek-sessiond`: the kit depends on
     // `pohunek-daemon`, which depends on `pohunek-session-worker`, so the
     // Cargo reverse-dependency closure already selects the kit suite on a
@@ -351,8 +368,8 @@ const RULES: &[Rule] = &[
     ),
     rule(
         Pattern::Dir("compat/hermes"),
-        Effect::Packages(&["pohunek-daemon", "pohunek-cli", "xtask"]),
-        "Hermes compatibility lock whose pinned release the fake agents of the daemon's integration tests report to the package version probe, read by pohunek-cli's hermes_package test; lock and goldens read by xtask",
+        Effect::Packages(&["pohunek-daemon", "pohunek-cli-daemon-tests", "xtask"]),
+        "Hermes compatibility lock whose pinned release the fake agents of the daemon's integration tests report to the package version probe, read by the hermes_package test of pohunek-cli-daemon-tests; lock and goldens read by xtask",
     ),
     reminding(
         Pattern::File("sdk/ts/sdk/test/fixtures/lifecycle-budgets.json"),
@@ -373,13 +390,13 @@ const RULES: &[Rule] = &[
     ),
     rule(
         Pattern::Dir("compat/codex"),
-        Effect::Packages(&["pohunek-daemon", "pohunek-cli", "xtask"]),
-        "Codex subagent hook contract embedded by the daemon; compatibility lock read by the daemon's integration tests, whose fake agents report its pinned release to the package version probe; compatibility lock and captured screens read by pohunek-cli's codex_package test; lock and npm project read by xtask's upstream staging scenarios",
+        Effect::Packages(&["pohunek-daemon", "pohunek-cli", "pohunek-cli-daemon-tests", "xtask"]),
+        "Codex subagent hook contract embedded by the daemon; compatibility lock read by the daemon's integration tests, whose fake agents report its pinned release to the package version probe; compatibility lock and captured screens read by pohunek-cli-daemon-tests's codex_package test and by pohunek-cli's codex_subagent_sequences test; lock and npm project read by xtask's upstream staging scenarios",
     ),
     rule(
         Pattern::Dir("compat/claude"),
-        Effect::Packages(&["pohunek-daemon", "pohunek-cli", "xtask"]),
-        "Claude Code subagent hook sequences embedded by the daemon's worker hook scenarios; compatibility lock and captured screens read by pohunek-cli's claude_package test; lock and npm project read by xtask's upstream staging scenarios",
+        Effect::Packages(&["pohunek-daemon", "pohunek-cli-daemon-tests", "xtask"]),
+        "Claude Code subagent hook sequences embedded by the daemon's worker hook scenarios; compatibility lock and captured screens read by pohunek-cli-daemon-tests's claude_package test; lock and npm project read by xtask's upstream staging scenarios",
     ),
     rule(
         Pattern::File("compat/claude/compatibility-lock.json"),
@@ -398,13 +415,13 @@ const RULES: &[Rule] = &[
     ),
     rule(
         Pattern::Dir("compat/hermes/builtin-v0.34"),
-        Effect::Packages(&["pohunek-daemon", "pohunek-cli"]),
-        "v0.34.2 built-in Hermes goldens embedded by the daemon's in-crate compiled-in runtime fixture and compared with the package by pohunek-cli's hermes_package test",
+        Effect::Packages(&["pohunek-daemon", "pohunek-cli-daemon-tests"]),
+        "v0.34.2 built-in Hermes goldens embedded by the daemon's in-crate compiled-in runtime fixture and compared with the package by pohunek-cli-daemon-tests's hermes_package test",
     ),
     rule(
         Pattern::Dir("compat/pi"),
-        Effect::Packages(&["pohunek-cli", "pohunek-daemon", "xtask"]),
-        "Pi compatibility lock and captured screens read by pohunek-cli's pi_package and pi_frame_properties tests and replayed by the daemon's program_status_detector scenarios; lock and npm project read by xtask's upstream staging scenarios",
+        Effect::Packages(&["pohunek-cli-daemon-tests", "pohunek-daemon", "xtask"]),
+        "Pi compatibility lock and captured screens read by pohunek-cli-daemon-tests's pi_package and pi_frame_properties tests and replayed by the daemon's program_status_detector scenarios; lock and npm project read by xtask's upstream staging scenarios",
     ),
     rule(
         Pattern::Dir("crates"),
@@ -436,8 +453,11 @@ const RULES: &[Rule] = &[
     ),
     rule(
         Pattern::Dir("crates/daemon/src/agent/host/fixtures"),
-        Effect::Tests(&[readers("xtask", "test(/^plugin_features_check::/)")]),
-        "registry snapshots the feature-removal check reads as its registry",
+        Effect::Tests(&[
+            readers("xtask", "test(/^plugin_features_check::/)"),
+            readers("pohunek-cli", "test(/^plugin_compat::/)"),
+        ]),
+        "registry snapshots the feature-removal check reads as its registry; the committed snapshot whose ids pohunek-cli's plugin_compat tests compare with the shipped packages' requires",
     ),
     rule(
         Pattern::File("scripts/provision-hermes-compat"),
@@ -496,8 +516,8 @@ const RULES: &[Rule] = &[
     ),
     rule(
         Pattern::Dir("runtime-packages"),
-        Effect::Packages(&["pohunek-cli", "pohunek-daemon"]),
-        "official runtime package sources built and parsed by pohunek-cli's pi_package, pi_frame_properties, codex_package, claude_package and hermes_package tests, and read by its Hermes plugin suites and the package fixture bundle of its hermes_integration module tests; each package directory is built into the archives the daemon's official runtime fixtures install",
+        Effect::Packages(&["pohunek-cli", "pohunek-cli-daemon-tests", "pohunek-daemon"]),
+        "official runtime package sources built and parsed by pohunek-cli-daemon-tests's pi_package, pi_frame_properties, codex_package, claude_package and hermes_package tests, and read by pohunek-cli's Hermes plugin suites and the package fixture bundle of its hermes_integration module tests; each package directory is built into the archives the daemon's official runtime fixtures install",
     ),
     rule(
         Pattern::Dir("runtime-packages/hermes"),
@@ -521,9 +541,9 @@ const RULES: &[Rule] = &[
     ),
     reminding(
         Pattern::Dir("scripts"),
-        Effect::Packages(&["pohunek-cli"]),
+        Effect::Packages(&["pohunek-cli", "pohunek-cli-daemon-tests"]),
         &[Reminder::ScriptTests],
-        "scripts executed by pohunek-cli tests (the Hermes plugin release smoke suite)",
+        "scripts executed by pohunek-cli and pohunek-cli-daemon-tests tests (the Hermes plugin release smoke suite)",
     ),
     rule(
         Pattern::File("scripts/gate-receipt"),
@@ -552,8 +572,8 @@ const RULES: &[Rule] = &[
     ),
     rule(
         Pattern::File("compat/matrix.json"),
-        Effect::Packages(&["xtask", "pohunek-cli"]),
-        "release compatibility matrix read by xtask's attestation scenarios and embedded in pohunek-cli's consumer suite",
+        Effect::Packages(&["xtask", "pohunek-cli-daemon-tests"]),
+        "release compatibility matrix read by xtask's attestation scenarios and embedded in pohunek-cli-daemon-tests's consumer suite",
     ),
     rule(
         Pattern::File(".github/workflows/release.yml"),
@@ -720,6 +740,10 @@ pub(crate) const LANE_NEUTRAL: &[LaneNeutral] = &[LaneNeutral {
         (
             "pohunek-cli",
             "its launch fixtures point at the bundle through pohunek-assistant",
+        ),
+        (
+            "pohunek-cli-daemon-tests",
+            "its pytest fixtures point at the bundle through the daemon and CLI test supports",
         ),
         (
             "pohunek-plugin-kit",
@@ -1571,10 +1595,20 @@ mod tests {
             package("pohunek-relay", "crates/relay"),
             package("pohunek-relay-client", "crates/relay-client"),
             package("pohunek-knowledge", "crates/knowledge"),
-            package("pohunek-daemon", "crates/daemon"),
+            Package {
+                bins: BTreeSet::from(["pohunekd".to_owned()]),
+                ..package("pohunek-daemon", "crates/daemon")
+            },
             package("pohunek-session-worker", "crates/session-worker"),
             package("pohunek-protocol", "crates/protocol"),
             package("pohunek-client", "crates/client"),
+            Package {
+                deps: BTreeSet::from([
+                    ("pohunek-daemon".to_owned(), Kind::Dev),
+                    ("pohunek-cli".to_owned(), Kind::Dev),
+                ]),
+                ..package("pohunek-cli-daemon-tests", "crates/cli-daemon-tests")
+            },
             Package {
                 bins: BTreeSet::from(["pohunek".to_owned()]),
                 ..package("pohunek-cli", "crates/cli")
@@ -1706,6 +1740,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the case table is the fixture; one row per embedded path"
+    )]
     fn embedded_paths_map_to_their_embedding_packages() {
         let cases: [(&str, &[&str]); 22] = [
             (
@@ -1714,71 +1752,96 @@ mod tests {
             ),
             (
                 "compat/hermes/compatibility-lock.json",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &["pohunek-cli-daemon-tests", "pohunek-daemon", "xtask"],
             ),
             (
                 "compat/hermes/builtin-v0.34/runtime.toml",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &["pohunek-cli-daemon-tests", "pohunek-daemon", "xtask"],
             ),
             (
                 "compat/codex/subagent-hooks.json",
-                &["pohunek-daemon", "pohunek-cli", "xtask"],
+                &[
+                    "pohunek-daemon",
+                    "pohunek-cli",
+                    "pohunek-cli-daemon-tests",
+                    "xtask",
+                ],
             ),
             (
                 "compat/codex/screens/idle.txt",
-                &["pohunek-daemon", "pohunek-cli", "xtask"],
+                &[
+                    "pohunek-daemon",
+                    "pohunek-cli",
+                    "pohunek-cli-daemon-tests",
+                    "xtask",
+                ],
             ),
             (
                 "compat/pi/screens/widths/idle_w20.txt",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &["pohunek-cli-daemon-tests", "pohunek-daemon", "xtask"],
             ),
             (
                 "compat/pi/npm/package-lock.json",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &["pohunek-cli-daemon-tests", "pohunek-daemon", "xtask"],
             ),
             (
                 "compat/claude/screens/idle.txt",
-                &["pohunek-daemon", "pohunek-cli", "xtask"],
+                &["pohunek-daemon", "pohunek-cli-daemon-tests", "xtask"],
             ),
             (
                 "compat/claude/compatibility-lock.json",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &["pohunek-cli-daemon-tests", "pohunek-daemon", "xtask"],
             ),
             (
                 "compat/codex/builtin-v0.34/runtime.toml",
-                &["pohunek-daemon", "pohunek-cli", "xtask"],
+                &[
+                    "pohunek-daemon",
+                    "pohunek-cli",
+                    "pohunek-cli-daemon-tests",
+                    "xtask",
+                ],
             ),
             (
                 "compat/claude/builtin-v0.34/detect.toml",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &["pohunek-cli-daemon-tests", "pohunek-daemon", "xtask"],
             ),
             (
                 "runtime-packages/codex/detect.toml",
-                &["pohunek-cli", "pohunek-daemon"],
+                &["pohunek-cli", "pohunek-cli-daemon-tests", "pohunek-daemon"],
             ),
             (
                 "runtime-packages/claude/runtime.toml",
-                &["pohunek-cli", "pohunek-daemon"],
+                &["pohunek-cli", "pohunek-cli-daemon-tests", "pohunek-daemon"],
             ),
             (
                 "runtime-packages/pi/runtime.toml",
-                &["pohunek-cli", "pohunek-daemon"],
+                &["pohunek-cli", "pohunek-cli-daemon-tests", "pohunek-daemon"],
             ),
             (
                 "runtime-packages/hermes/runtime.toml",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &[
+                    "pohunek-cli",
+                    "pohunek-cli-daemon-tests",
+                    "pohunek-daemon",
+                    "xtask",
+                ],
             ),
             (
                 "runtime-packages/hermes/operator/cli.py",
-                &["pohunek-cli", "pohunek-daemon", "xtask"],
+                &[
+                    "pohunek-cli",
+                    "pohunek-cli-daemon-tests",
+                    "pohunek-daemon",
+                    "xtask",
+                ],
             ),
             (
                 "runtime-packages/README.md",
-                &["pohunek-cli", "pohunek-daemon"],
+                &["pohunek-cli", "pohunek-cli-daemon-tests", "pohunek-daemon"],
             ),
             (
                 "scripts/tests/smoke-hermes-plugin-release.sh",
-                &["pohunek-cli"],
+                &["pohunek-cli", "pohunek-cli-daemon-tests"],
             ),
             ("packaging/install-daemon.sh", &["pohunek-cli", "xtask"]),
             ("packaging/stage-archive", &["pohunek-cli", "xtask"]),
@@ -1920,8 +1983,7 @@ mod tests {
         let lines: Vec<&str> = report.lines().collect();
         assert_eq!(lines[0], "base: origin/main", "{report}");
         assert!(
-            lines[1]
-                .starts_with("crates/cli/src/lib.rs -> pohunek-cli (package directory); xtask ["),
+            lines[1].starts_with("crates/cli/src/lib.rs -> pohunek-cli (package directory); "),
             "{report}"
         );
         assert_eq!(
@@ -1931,8 +1993,7 @@ mod tests {
         );
         assert_eq!(
             lines[3],
-            "selection: pohunek-cli, pohunek-daemon (named tests), pohunek-plugin-kit \
-             (named tests), xtask (named tests)"
+            "selection: pohunek-cli, pohunek-cli-daemon-tests, pohunek-daemon (named tests), pohunek-plugin-kit (named tests), xtask (named tests)"
         );
         assert_eq!(
             lines[4],
@@ -1940,19 +2001,24 @@ mod tests {
         );
         assert_eq!(
             lines[5],
+            "  pohunek-cli-daemon-tests: dev-depends on pohunek-cli"
+        );
+        assert_eq!(
+            lines[6],
             "reminder: SDK workspace changed: also run the Bun gates from the repository \
              root (.agents/instructions/verification.md \"SDK workspace gates\") and \
              `cargo xtask ts check`"
         );
         assert!(
-            lines[6].starts_with(
-                "cargo t -E 'package(=pohunek-cli) | (package(=pohunek-daemon) and \
-                 ((test(/^supervised_lifecycle::/)))) | (package(=pohunek-plugin-kit) and \
-                 ((test(/^kit::/)))) | (package(=xtask) and ((test(/^hermetic_scan::/)"
+            lines[7].starts_with(
+                "cargo t -E 'package(=pohunek-cli) | package(=pohunek-cli-daemon-tests) | \
+                 (package(=pohunek-daemon) and ((test(/^supervised_lifecycle::/)))) | \
+                 (package(=pohunek-plugin-kit) and ((test(/^kit::/)))) | \
+                 (package(=xtask) and ((test(/^hermetic_scan::/)"
             ),
             "{report}"
         );
-        assert_eq!(lines.len(), 7, "{report}");
+        assert_eq!(lines.len(), 8, "{report}");
     }
 
     #[test]

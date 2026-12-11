@@ -273,7 +273,7 @@ pub(crate) fn driver_for(runtime: &str) -> Result<&'static Driver, String> {
             let known: Vec<&str> = DRIVERS.iter().map(|driver| driver.runtime).collect();
             format!(
                 "no consumer driver exists for runtime {runtime:?}; add an entry to DRIVERS in \
-                 crates/cli/tests/support/release_drivers.rs (known drivers: {known:?})"
+                 crates/cli-daemon-tests/tests/support/release_drivers.rs (known drivers: {known:?})"
             )
         })
 }

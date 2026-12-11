@@ -175,7 +175,7 @@ class RowMatrixTests(unittest.TestCase):
 
 
 
-# The out-of-process test of crates/cli/tests/release_consumer.rs that a row
+# The out-of-process test of crates/cli-daemon-tests/tests/release_consumer.rs that a row
 # runs, as packaging/smoke-archive also names it.
 CONSUMER_TEST = "the_release_binaries_serve_the_runtime_out_of_process"
 

@@ -256,7 +256,7 @@ attaches to the managed daemon and draws it, which is
 `startup-dialogs/settings-80.json` and `settings-160.json`. So the
 `startup_incompatible_settings_prompt` rule stays: a Codex started without the
 flag, such as one launched by a core release before 0.46.0 or started outside
-pohunek, still shows that dialog. `crates/cli/tests/codex_package.rs`
+pohunek, still shows that dialog. `crates/cli-daemon-tests/tests/codex_package.rs`
 classifies every one of these captures, of both releases, through the package
 manifest. After a turn Codex 0.164.0 shows no selection popup with the hermetic
 configuration, and the next input reaches the composer.
@@ -544,7 +544,7 @@ absence of egress).
 
 ## How the package is kept honest
 
-- `crates/cli/tests/codex_package.rs` always runs: it builds the directory
+- `crates/cli-daemon-tests/tests/codex_package.rs` always runs: it builds the directory
   twice and requires identical bytes, parses it with the daemon's install
   parser, compares every descriptor fact and the manifest with the v0.34.2
   built-in Codex goldens in `compat/codex/builtin-v0.34/` (as parsed
@@ -606,7 +606,7 @@ absence of egress).
   the package manifest as well), the approval prompt, and the hook delivery.
   The hooks and their trust come from the launch's own `-c hooks=...` override,
   so the real home is never touched. Run them with
-  `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli --test all --
+  `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all --
   --include-ignored --test-threads 1 codex_package::`; without the variable and a `codex` on
   `PATH` they fail by name instead of skipping.
 - The `codex-package` CI job installs exactly the locked release from npm
@@ -624,7 +624,7 @@ cargo build -p pohunek-session-worker --bin pohunek-sessiond
 PATH=<npm prefix>/bin:$PATH POHUNEK_CODEX_E2E=1 \
   POHUNEK_CODEX_CAPTURE_DIR=$PWD/compat/codex/screens \
   POHUNEK_WORKER_BIN=$PWD/target/debug/pohunek-sessiond \
-  cargo test -p pohunek-cli --test all -- --include-ignored --test-threads 1 \
+  cargo test -p pohunek-cli-daemon-tests --test all -- --include-ignored --test-threads 1 \
   codex_package::captures::capture_the_real
 ```
 
@@ -634,7 +634,7 @@ one under a Cargo profile `deps` directory, so the test support cannot derive
 the worker beside it.
 
 That runs the six capture tests, all in
-`crates/cli/tests/codex_package/captures.rs`:
+`crates/cli-daemon-tests/tests/codex_package/captures.rs`:
 `capture_the_real_codex_screens` (idle, a held
 turn, a streaming reply, the screen after a turn, a tool approval, each at every
 width, with the program-status sequences and `alternate-screen.fact`),

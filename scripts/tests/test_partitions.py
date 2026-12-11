@@ -62,10 +62,11 @@ def shard_expressions(fast):
     """
     daemon = ("package(=pohunek-daemon) or package(=pohunek-session-worker) "
               "or package(=pohunek-client)")
+    cli = "package(=pohunek-cli) or package(=pohunek-cli-daemon-tests)"
     return {
         "daemon": f"({fast}) and ({daemon})",
-        "cli": f"({fast}) and (package(=pohunek-cli))",
-        "core": f"({fast}) and (not (({daemon}) or (package(=pohunek-cli))))",
+        "cli": f"({fast}) and ({cli})",
+        "core": f"({fast}) and (not (({daemon}) or ({cli})))",
         "heavy": f"not ({fast})",
     }
 
@@ -1552,14 +1553,14 @@ class MacosLaneTests(ScriptScenario):
     def test_a_covering_macos_partition_is_reported_bucket_by_bucket(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lane: 9 tests", result.stdout)
+        self.assertIn("lane: 10 tests", result.stdout)
         self.assertIn("tier: 5 tests", result.stdout)
         self.assertIn("root: 1 tests", result.stdout)
         self.assertIn("fixture: 2 tests", result.stdout)
         self.assertIn("owned-elsewhere: 1 tests", result.stdout)
         self.assertIn("manual: 2 tests", result.stdout)
         self.assertIn(
-            "macOS coverage OK: 20 tests selected exactly once (including ignored tests)",
+            "macOS coverage OK: 21 tests selected exactly once (including ignored tests)",
             result.stdout,
         )
 
@@ -1622,13 +1623,13 @@ class MacosLaneTests(ScriptScenario):
         self.set_macos_inventory(self.lane_only())
         result = self.check("--scope", "lane")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lane: 9 tests", result.stdout)
+        self.assertIn("lane: 10 tests", result.stdout)
         self.assertIn("root: 1 tests", result.stdout)
         self.assertIn("fixture: 2 tests", result.stdout)
         self.assertIn("owned-elsewhere: 1 tests", result.stdout)
         self.assertIn("manual: 1 tests", result.stdout)
         self.assertNotIn("tier:", result.stdout)
-        self.assertIn("macOS coverage OK: 14 tests", result.stdout)
+        self.assertIn("macOS coverage OK: 15 tests", result.stdout)
 
     def test_lane_scope_lists_only_the_lane_set_and_its_buckets(self):
         self.set_macos_inventory(self.lane_only())
@@ -2058,6 +2059,7 @@ class LinuxOnlySelectorTests(unittest.TestCase):
     """
 
     TESTS = REPO_ROOT / "crates" / "cli" / "tests"
+    DAEMON_TESTS = REPO_ROOT / "crates" / "cli-daemon-tests" / "tests"
     CRATES = REPO_ROOT / "crates"
 
     def whole_module_selectors(self):
@@ -2087,7 +2089,7 @@ class LinuxOnlySelectorTests(unittest.TestCase):
     def named_tests(self):
         """The exact test names of CLI_ALL_LINUX_IGNORED, keyed by the module they name."""
         named = {}
-        for entry in partitions.CLI_ALL_LINUX_IGNORED:
+        for entry in list(partitions.CLI_ALL_LINUX_IGNORED) + list(partitions.CLI_DAEMON_ALL_LINUX_IGNORED):
             module, _separator, name = entry.partition("::")
             self.assertTrue(name, f"{entry} is not a module-qualified test name")
             named.setdefault(module, set()).add(name)
@@ -2109,7 +2111,7 @@ class LinuxOnlySelectorTests(unittest.TestCase):
         self.assertTrue(named, "CLI_ALL_LINUX_IGNORED names no test")
         for module, names in sorted(named.items()):
             with self.subTest(module=module):
-                ignored = linux_ignored_tests(self.TESTS / f"{module}.rs")
+                ignored = linux_ignored_tests(self.module_file(module))
                 linux_only = {
                     name for name, attributes in ignored.items()
                     if 'target_os = "linux"' in attributes

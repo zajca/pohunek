@@ -9,7 +9,7 @@
 
 // Rust guideline compliant 2026-06-26
 
-#[path = "support/native.rs"]
+#[path = "../../cli/tests/support/native.rs"]
 mod native;
 #[path = "../../daemon/tests/support/official_runtimes.rs"]
 mod official_runtimes;

@@ -5,7 +5,7 @@
 //!
 //! The coexistence of the injected extension with the user's own extensions
 //! happens inside Pi; the real-Pi row lives in the `pi-package` job
-//! (`crates/cli/tests/pi_package.rs`).
+//! (`crates/cli-daemon-tests/tests/pi_package.rs`).
 
 // Rust guideline compliant 2026-11-01
 

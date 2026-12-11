@@ -26,7 +26,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
 
-#[path = "support/process_guard.rs"]
+#[path = "../../cli/tests/support/process_guard.rs"]
 mod process_guard;
 
 use plugin_harness::Harness;

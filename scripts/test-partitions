@@ -54,7 +54,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Package ownership partitions the fast set. The complement catches new crates
 # and targets automatically; fixture ownership is in profile.fast's filter.
 DAEMON = "package(=pohunek-daemon) or package(=pohunek-session-worker) or package(=pohunek-client)"
-CLI = "package(=pohunek-cli)"
+CLI = "package(=pohunek-cli) or package(=pohunek-cli-daemon-tests)"
 SHARDS = ("core", "daemon", "cli", "heavy")
 # The macOS lane runs on every pull request whose platform inputs change and
 # holds the packages that gate it natively. The tier packages have macOS-only
@@ -64,7 +64,8 @@ SHARDS = ("core", "daemon", "cli", "heavy")
 LANE_PACKAGES = (
     "pohunek-platform", "pohunek-worker-protocol",
     "pohunek-session-worker", "pohunek-service-config", "pohunek-test-support",
-    "pohunek-daemon", "pohunek-cli", "pohunek-hostcheck", "pohunek-host-state",
+    "pohunek-daemon", "pohunek-cli", "pohunek-cli-daemon-tests",
+    "pohunek-hostcheck", "pohunek-host-state",
 )
 TIER_PACKAGES = (
     "pohunek-client", "pohunek-netbird", "pohunek-overlay-tailscale", "pohunek-package",
@@ -117,7 +118,7 @@ MACOS_BUCKETS = {
             "(package(=pohunek-platform) and test(=process_placement::image))",
             "(package(=pohunek-test-support) and test(/(^|::)(umask_probe_test_env|umask_probe_tempdir|hold|write_probe|arm_home_scenario|park_failure_probe|owner_child_scenario)$/))",
             "(package(=pohunek-session-worker) and test(/(^|::)(environment_listing_child|hold)$/))",
-            "(package(=pohunek-cli) and binary(=session_owner_death) and test(=scenario_child_serving_workers))",
+            "(package(=pohunek-cli-daemon-tests) and binary(=session_owner_death) and test(=scenario_child_serving_workers))",
             "(package(=pohunek-daemon) and test(=session_owner_death::scenario_child_serving_daemon))",
             "(binary_id(=pohunek-daemon) and test(/(^|::)daemon_(git_under_|git_subprocesses_under_|fetch_under_)/))",
             "(package(=xtask) and test(/(^|::)changed_files_scenario_under_ambient_git_variables$/))",
@@ -134,7 +135,7 @@ MACOS_BUCKETS = {
         " or ".join((
             "(package(=xtask) and test(/(^|::)(survey|regenerate)_[a-z0-9_]+$/))",
             "(package(=pohunek-daemon) and test(/(^|::)regenerate_[a-z0-9_]+$/))",
-            "(package(=pohunek-cli) and binary(=all) and test(/^claude_package::capture_the_real_claude_/))",
+            "(package(=pohunek-cli-daemon-tests) and binary(=all) and test(/^claude_package::capture_the_real_claude_/))",
             "(package(=pohunek-session-worker) and test(/^output_path_cost::/))",
             "(package(=pohunek-daemon) and test(/^remote_echo_latency::/))",
         )),
@@ -143,10 +144,12 @@ MACOS_BUCKETS = {
     # hook capture. The Linux package jobs run them under `--profile package`;
     # the Hermes macOS job also runs `hermes_package` with `--include-ignored`.
     "owned-elsewhere": Bucket(
-        ("pohunek-cli",),
-        "package(=pohunek-cli) and binary(=all) and "
-        "test(/^((claude|codex|pi|hermes)_package|codex_subagent_sequences)::/) "
-        "and not test(/^claude_package::capture_the_real_claude_/)",
+        ("pohunek-cli", "pohunek-cli-daemon-tests"),
+        "((package(=pohunek-cli-daemon-tests) and binary(=all) and "
+        "test(/^((claude|codex|pi|hermes)_package)::/) "
+        "and not test(/^claude_package::capture_the_real_claude_/)) "
+        "or (package(=pohunek-cli) and binary(=all) and "
+        "test(/^codex_subagent_sequences::/)))",
     ),
 }
 # Ignored tests of the macOS packages that exist only in the Linux build (they
@@ -191,7 +194,8 @@ SUPERVISED_LIFECYCLE_LINUX_IGNORED = (
     "two_workers_survive_graceful_restart_and_sigkill",
     "unavailable_manager_kills_nothing_until_it_answers_again",
 )
-# The ignored tests of the `pohunek-cli::all` modules that also build on macOS.
+# The ignored tests of the `pohunek-cli::all` and `pohunek-cli-daemon-tests::all`
+# modules that also build on macOS.
 # Each one is `cfg_attr(target_os = "linux", ignore)` (or `cfg(target_os =
 # "linux")` with `#[ignore]`), so it exists only in the Linux build. They are
 # named one by one instead of by module, so a later ignored test in the same
@@ -217,6 +221,8 @@ CLI_ALL_LINUX_IGNORED = (
     "service_upgrade::rollback_refuses_unreadable_store_after_a_stopped_job_with_either_loss_choice",
     "service_upgrade::rollback_refuses_unreadable_store_before_a_journaled_stop_with_either_loss_choice",
     "service_upgrade::rollback_refuses_unreadable_store_before_stopping_a_new_daemon",
+)
+CLI_DAEMON_ALL_LINUX_IGNORED = (
     # setup_host: a plan judged and applied against the session bus.
     "setup_host::a_refused_plan_stops_setup_before_any_write",
     "setup_host::the_preview_names_the_selected_version_a_kept_package_keeps",
@@ -269,6 +275,7 @@ LINUX_ONLY_IGNORED = " or ".join((
     "binary_id(=pohunek-cli::release_upgrade)",
     "(binary_id(=pohunek-cli::all) and test(/^service_systemd::/))",
     f"(binary_id(=pohunek-cli::all) and test(/^({'|'.join(CLI_ALL_LINUX_IGNORED)})$/))",
+    f"(binary_id(=pohunek-cli-daemon-tests::all) and test(/^({'|'.join(CLI_DAEMON_ALL_LINUX_IGNORED)})$/))",
     "(package(=pohunek-session-worker) and test(/(^|::)held_root_(child|tracer)$/))",
 ))
 # Tests another macOS job runs in the same workflow run, by job, as the exact
@@ -276,12 +283,12 @@ LINUX_ONLY_IGNORED = " or ".join((
 # them out with `--skip-owned-by`, so no test runs twice on macOS in one run.
 # `hermes-macos` is `pinned Hermes compatibility (macOS arm64, model-free)`:
 # its harness step runs `-p xtask --lib -E 'test(hermes)'` and its package step
-# `-p pohunek-cli --test all -E 'test(/^hermes_package::/)' --run-ignored all`,
-# a superset of the lane's run of that module.
+# `-p pohunek-cli-daemon-tests --test all -E 'test(/^hermes_package::/)'
+# --run-ignored all`, a superset of the lane's run of that module.
 OWNED_ELSEWHERE = {
     "hermes-macos": (
         "(package(=xtask) and kind(lib) and test(hermes)) or "
-        "(package(=pohunek-cli) and binary(=all) and test(/^hermes_package::/))"
+        "(package(=pohunek-cli-daemon-tests) and binary(=all) and test(/^hermes_package::/))"
     ),
 }
 # The scope of a check: its packages and the nextest selection of them.

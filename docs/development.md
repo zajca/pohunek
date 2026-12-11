@@ -19,6 +19,7 @@ workspace (rooted at the repository root, spanning `sdk/ts/*`) for the TypeScrip
 | `crates/worker-protocol` | Versioned owner-private daemon-to-worker protocol and framing. |
 | `crates/session-worker` | `pohunek-sessiond`: one durable PTY runtime owner per live session. |
 | `crates/cli` | `pohunek`: every command over the control protocol; its `prompt` module is the shared prompt rendering and `link.*` metadata schema. |
+| `crates/cli-daemon-tests` | the daemon-coupled integration suites of `pohunek-cli` (test-only, `publish = false`): they drive the real daemon and the real CLI, so `pohunek-cli` carries no dev-dependency on `pohunek-daemon`; see issue #2762. |
 | `crates/knowledge` | Knowledge-bundle primitives for the assistant and offline docs. |
 | `crates/terminal` | VT screen tracking and attach compositing. |
 | `crates/terminal-ghostty-sys` | Safe Rust bindings to the pinned libghostty-vt static library (issue #2538); the only crate allowed `unsafe`, linked by `crates/terminal`'s `libghostty` feature. |
@@ -250,7 +251,7 @@ this table and prints a note per check):
 | `sdk` | `bun install --frozen-lockfile`, `bun run typecheck`, `bun run lint`, `bun test`, `bun test sdk/ts/scripts` | `SDK workspace (macOS arm64)`, off macOS |
 | `scripts` | `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` (one file: `-p test_<name>.py`); `test_claude_accounts.py` runs the Linux-only shell scenario `scripts/tests/claude-accounts-scenario.sh` against the Claude package's `claude-accounts` and its wrapper | — |
 | `macos-lint` | `scripts/darwin-check` | `platform contracts (arm64)` |
-| `native` | `cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli --bins -p pohunek-test-support --bin pohunek-test-reaper`, then on Linux `POHUNEK_SYSTEMD_E2E=1 cargo test <suite> --ignored --test-threads 1 --skip privileged_` for each `<suite>` of `-p pohunek-platform --test all -- systemd::`, `-p pohunek-daemon --test all -- systemd_durable_worker::`, `-p pohunek-cli --test all -- service_systemd::`, `-p pohunek-cli --test all -- setup_host_native::`, `-p pohunek-cli --test all -- setup_host::`, `-p pohunek-daemon --test all -- supervised_lifecycle::`, `-p pohunek-cli --test all -- service_upgrade::`, then `POHUNEK_SYSTEMD_E2E=1 cargo test -p pohunek-cli --test all -- --test-threads 1 service_config_migration::` (no `--ignored`: its tests run in every lane, and here they get the real bus); on macOS `cargo test --locked -p` each of `pohunek-platform`, `pohunek-daemon`, `pohunek-cli` | the other OS's suites, as a `ci-only` row: `platform contracts (arm64)` or `real systemd supervision` |
+| `native` | `cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli --bins -p pohunek-test-support --bin pohunek-test-reaper`, then on Linux `POHUNEK_SYSTEMD_E2E=1 cargo test <suite> --ignored --test-threads 1 --skip privileged_` for each `<suite>` of `-p pohunek-platform --test all -- systemd::`, `-p pohunek-daemon --test all -- systemd_durable_worker::`, `-p pohunek-cli --test all -- service_systemd::`, `-p pohunek-cli-daemon-tests --test all -- setup_host_native::`, `-p pohunek-cli-daemon-tests --test all -- setup_host::`, `-p pohunek-daemon --test all -- supervised_lifecycle::`, `-p pohunek-cli --test all -- service_upgrade::`, then `POHUNEK_SYSTEMD_E2E=1 cargo test -p pohunek-cli --test all -- --test-threads 1 service_config_migration::` (no `--ignored`: its tests run in every lane, and here they get the real bus); on macOS `cargo test --locked -p` each of `pohunek-platform`, `pohunek-daemon`, `pohunek-cli` | the other OS's suites, as a `ci-only` row: `platform contracts (arm64)` or `real systemd supervision` |
 
 Final gates: run the applicable set once, on the final revision, before
 calling the change done: the "Core gate set" of the
@@ -277,7 +278,7 @@ lane does not, on main and nightly only; `scripts/test-partitions` documents
 the selections. The `worker + platform contracts (aarch64-linux)` job
 (`worker-contracts-arm`) runs clippy and the nextest suites of
 `pohunek-platform`, `pohunek-worker-protocol` and
-`pohunek-session-worker`, plus `-p pohunek-cli --test all daemon_packaging`,
+`pohunek-session-worker`, plus `-p pohunek-cli --test all daemon_packaging` (the daemon-coupled package suites, `hermes_package`, `pi_package`, `codex_package`, `claude_package`, live in `pohunek-cli-daemon-tests`),
 natively on an `ubuntu-24.04-arm` runner; the `test selection verdict` gates it
 and it skips only on the docs-only path.
 
@@ -890,12 +891,12 @@ configuration fails the gate like a stale binding does.
 
 ## Release consumer suite
 
-`crates/cli/tests/release_consumer.rs` drives ONE runtime per invocation,
+`crates/cli-daemon-tests/tests/release_consumer.rs` drives ONE runtime per invocation,
 entirely out of process, through the exact released binaries. It is what a
 release row and the archive smoke run, and it produces the consumer report that
 `cargo xtask compat attest` consumes. It never links the daemon and never looks
 at `target/` or the source tree, so it runs as a prebuilt executable
-(`cargo test -p pohunek-cli --test release_consumer --no-run`).
+(`cargo test -p pohunek-cli-daemon-tests --test release_consumer --no-run`).
 
 Four inputs are mandatory and absolute, with no fallback to `CARGO_BIN_EXE_*`;
 the smoke inputs are required only in smoke mode. A missing, empty, relative or
@@ -967,10 +968,11 @@ The report (`schema`, `runtime`, `package_digest`, `upstream_version`,
 the suite version of the `compat/matrix.json` this executable was built with
 and the SHA-256 of the three executed images, not strings from the lock.
 
-Prerequisite of the guard scenarios: this build's `pohunekd`, `pohunek-sessiond`
-and `pohunek-test-reaper` must exist beside the test profile, as for the other
+Prerequisite of the guard scenarios: this build's `pohunekd`, `pohunek-sessiond`,
+`pohunek` and `pohunek-test-reaper` must exist beside the test profile, as for the other
 daemon-backed tests (`cargo build -p pohunek-daemon --bin pohunekd`, `cargo
-build -p pohunek-session-worker --bin pohunek-sessiond` and `cargo build -p
+build -p pohunek-session-worker --bin pohunek-sessiond`, `cargo build -p
+pohunek-cli --bin pohunek --features pohunek-cli/test-util` and `cargo build -p
 pohunek-test-support --bin pohunek-test-reaper`; CI builds every binary first,
 and the failure message names these commands). They fail rather than skip when
 a binary is missing.
@@ -985,7 +987,7 @@ selects the suite by name (`the_release_binaries_serve_the_runtime_out_of_proces
 
 Adding a driver (for one of the four official runtimes; a new plugin lives
 outside this repository): a `runtime-packages/<runtime>/` directory without an
-entry in `DRIVERS` (`crates/cli/tests/support/release_drivers.rs`) makes the
+entry in `DRIVERS` (`crates/cli-daemon-tests/tests/support/release_drivers.rs`) makes the
 suite fail with a message saying so. An entry names the runtime id, how its
 screen shows readiness, the marker that makes the model stub hold a reply (none
 when the stub holds every reply until the gate opens), which integration reports
@@ -995,11 +997,14 @@ resumed process reports itself again, a `prepare` function that writes the
 upstream's hermetic configuration (throwaway home or config directory, the
 loopback stub as its only model endpoint, every update, telemetry and
 marketplace switch off) and returns the profile `[env]`, and the text of the
-reply as it appears on screen. Reuse a stub from `crates/cli/tests/support/` or
-add one beside them. Drivers exist for `pi`, `codex`, `claude` and `hermes`.
+reply as it appears on screen. Reuse a stub from
+`crates/cli-daemon-tests/tests/support/` (the per-runtime drivers and their
+model stubs) or `crates/cli/tests/support/` (the supports shared with the CLI
+suites, cross-included from there), or add one beside them. Drivers exist for
+`pi`, `codex`, `claude` and `hermes`.
 
 The Hermes driver writes a private Hermes home whose only model provider is
-the loopback endpoint of `crates/cli/tests/support/hermes_provider.rs` (the
+the loopback endpoint of `crates/cli-daemon-tests/tests/support/hermes_provider.rs` (the
 one the Hermes package tests use), with every other request going to that
 endpoint as a fail-closed proxy, and sets `PYTHONDONTWRITEBYTECODE=1` and
 `HERMES_DISABLE_LAZY_INSTALLS=1` in the profile. The endpoint accepts at most two
