@@ -17,6 +17,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use package::{build_archive, read_archive, ArchiveEntry, IndexChannel, Limits, PackageDigest};
 use pohunek_cli::service::report::{AcceptanceGroups, AssistantPackageStatus, UpgradeReport};
@@ -28,7 +29,7 @@ use pohunek_test_support::catalog::{
 };
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::process_env::ProcessEnv;
-use pohunek_test_support::wait::{guard, HANG_GUARD};
+use pohunek_test_support::wait::{guard_within, HANG_GUARD};
 use serde_json::Value;
 
 use super::plugin_catalog_install::{entry_for, Anchor, Channel, Install};
@@ -2196,16 +2197,75 @@ fn all_case_rows() -> Vec<CaseRow> {
     rows
 }
 
-/// Drives the rows of one shard: the upgrade leg runs first on a rig; it
-/// mutates the daemon state when it installs or repairs a faulted root, and
-/// only then does the setup leg need its own rig with the initial state.
-async fn step<F>(what: String, future: F) -> F::Output
+/// Whole-shard wall budget before a leg must name itself (#2833).
+///
+/// nextest terminates a test after 180 s (`slow-timeout`, `.config/nextest.toml`:
+/// 3 periods of 60 s for `ci` and the inheriting `macos` profile). The faulted
+/// shards finish healthy in 96-168 s, so a hang in a leg that starts after
+/// t=60 s never reaches the per-leg 120 s `HANG_GUARD` ceiling and the test is
+/// terminated unnamed. 150 s leaves 30 s of margin below the termination: a leg
+/// that starts at most 150 s into the shard is bounded by the time left of this
+/// budget (see `ShardClock`), so its panic names the leg before nextest kills
+/// the test, and the marker printed at its start is in the captured output.
+const SHARD_BUDGET: Duration = Duration::from_secs(150);
+
+/// Wall clock of one case-table shard, shared by its rows.
+///
+/// `started` is taken when the shard test starts; a leg's bound is the smaller
+/// of `HANG_GUARD` and the budget time left (`SHARD_BUDGET` minus elapsed), so
+/// every leg — a whole rig build or a whole check — fails fast with a named
+/// cause while the test is still alive to print it. The bound is an incidental
+/// hang guard (see `verification.md`, "Timing in tests"), never a duration a
+/// test asserts: a healthy leg finishes well inside it, and reaching it means
+/// the leg hung. Named constants only, so the timing ratchet does not read an
+/// `.elapsed()` against a literal here.
+struct ShardClock {
+    started: std::time::Instant,
+}
+
+impl ShardClock {
+    /// A clock whose elapsed time is zero: the shard starts now.
+    fn now() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// The `HANG_GUARD`-bounded ceiling of a leg starting now: the guard, or
+    /// the shard budget time left when that is smaller.
+    ///
+    /// A leg that starts at or after `SHARD_BUDGET` gets a zero ceiling, so it
+    /// panics naming itself as soon as it is polled past the guard check (or
+    /// immediately, when already over budget) instead of running into the
+    /// nextest termination.
+    fn leg_ceiling(&self) -> Duration {
+        HANG_GUARD.min(SHARD_BUDGET.saturating_sub(self.started.elapsed()))
+    }
+
+    /// Seconds since the shard started, for the step marker.
+    fn elapsed_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+}
+
+/// Runs one shard leg under the hang guard and names it before it starts.
+///
+/// The marker goes to stderr when the leg starts, so a leg that hangs past
+/// every in-test bound is still named in the captured output nextest prints
+/// for a terminated test (`failure-output` is `final` in the `macos` profile;
+/// the `default` profile prints captured output of a failed or terminated
+/// test). It carries the row, the step and the shard-elapsed seconds.
+async fn step<F>(clock: &ShardClock, what: String, future: F) -> F::Output
 where
     F: std::future::Future,
 {
-    guard(&what, Box::pin(future)).await
+    eprintln!("case-table step [{:>3}s]: {what}", clock.elapsed_secs());
+    let ceiling = clock.leg_ceiling();
+    guard_within(ceiling, &what, Box::pin(future)).await
 }
 
+/// Verifies the undo leg of a row: the selected digest, its enabled state and
+/// its health after the undo command.
 async fn check_undo(row: &CaseRow, built: &Built) {
     let packages = built.rig.install.packages().await;
     let selected = packages
@@ -2238,7 +2298,11 @@ async fn check_undo(row: &CaseRow, built: &Built) {
     );
 }
 
+/// Drives the rows of one shard: the upgrade leg runs first on a rig; it
+/// mutates the daemon state when it installs or repairs a faulted root, and
+/// only then does the setup leg need its own rig with the initial state.
 async fn drive_case_rows(rows: Vec<CaseRow>) {
+    let clock = ShardClock::now();
     for row in &rows {
         let mutates = row.upgrade == UpgradeAction::Installed
             || matches!(
@@ -2252,6 +2316,7 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
                 ));
         let listed_version = listed_version_of(row.combo.order);
         let built = step(
+            &clock,
             format!(
                 "{}: build_case to finish (hang guard {HANG_GUARD:?})",
                 row.name
@@ -2267,6 +2332,7 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
             listed_version,
         );
         step(
+            &clock,
             format!(
                 "{}: check_upgrade to finish (hang guard {HANG_GUARD:?})",
                 row.name
@@ -2277,6 +2343,7 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
 
         let built = if mutates {
             step(
+                &clock,
                 format!(
                     "{}: build_case (setup leg) to finish (hang guard {HANG_GUARD:?})",
                     row.name
@@ -2295,6 +2362,7 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
             listed_version,
         );
         step(
+            &clock,
             format!(
                 "{}: check_setup to finish (hang guard {HANG_GUARD:?})",
                 row.name
@@ -2304,6 +2372,7 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
         .await;
         if let Some(command) = &undo {
             step(
+                &clock,
                 format!(
                     "{}: the undo command {command:?} to finish (hang guard {HANG_GUARD:?})",
                     row.name
@@ -2312,6 +2381,7 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
             )
             .await;
             step(
+                &clock,
                 format!("{}: verify the undo (hang guard {HANG_GUARD:?})", row.name),
                 check_undo(row, &built),
             )

@@ -191,12 +191,48 @@ pub async fn guard<F: Future>(what: &str, future: F) -> F::Output {
     guard_within(HANG_GUARD, what, future).await
 }
 
-/// [`guard`] with an explicit ceiling.
+/// Bounds `future` by the caller-provided `ceiling` and returns its output.
 ///
-/// `tokio::time::timeout` polls the future before it checks the timer, so a
-/// poll that blocks past the ceiling and then completes would be accepted; the
-/// elapsed time is therefore checked again after completion.
-async fn guard_within<F: Future>(ceiling: Duration, what: &str, future: F) -> F::Output {
+/// The same guard as [`guard`], for a leg of a multi-leg test whose remaining
+/// whole-test budget is smaller than [`HANG_GUARD`]: a per-leg `HANG_GUARD`
+/// starting late in a test would fire only after nextest terminates the test,
+/// so the leg is bounded by the time left of the test instead. Callers pass a
+/// ceiling derived from named constants (for example a shard budget minus the
+/// elapsed time), never a duration a test asserts against real time. The
+/// ceiling must stay below the smallest nextest termination of
+/// `.config/nextest.toml`; `HANG_GUARD` remains the single-incidental-wait
+/// ceiling.
+///
+/// # Panics
+///
+/// Panics, naming `what` and the elapsed time, when `ceiling` has elapsed
+/// before `future` completes, including when a single poll blocks past the
+/// ceiling and then completes. A zero ceiling panics as soon as the future is
+/// polled past the guard check: `tokio::time::timeout` with a zero duration
+/// still polls the future once, so a future that completes on its first poll
+/// within the (zero) ceiling is rejected by the elapsed check below.
+///
+/// # Examples
+///
+/// ```no_run
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let (tx, rx) = tokio::sync::oneshot::channel();
+/// tx.send(7).unwrap();
+/// let value = pohunek_test_support::wait::guard_within(
+///     std::time::Duration::from_secs(5),
+///     "the reply",
+///     rx,
+/// )
+/// .await
+/// .unwrap();
+/// assert_eq!(value, 7);
+/// # }
+/// ```
+pub async fn guard_within<F: Future>(ceiling: Duration, what: &str, future: F) -> F::Output {
+    // `tokio::time::timeout` polls the future before it checks the timer, so a
+    // poll that blocks past the ceiling and then completes would be accepted; the
+    // elapsed time is therefore checked again after completion.
     let start = tokio::time::Instant::now();
     let outcome = tokio::time::timeout(ceiling, future).await;
     let elapsed = start.elapsed();
