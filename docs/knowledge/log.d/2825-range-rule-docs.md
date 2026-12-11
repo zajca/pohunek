@@ -18,3 +18,9 @@
   and copying it excludes older cores that load the package. See
   [Choosing the core floor of an index entry](guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry);
   proving the floor at admission is #2829.
+- `packaging/official-plugins.lock.json` is synced to the signed official
+  index release `index-1796988460`: the lock now admits vibe 0.2.0
+  (sha256:e624d29436885a444db9f4a758d399fe2a08812e9b052fe9ce29f0e92c791bd6),
+  agy 0.1.1, cline 0.2.1, muse 0.2.1 and opencode 0.1.0, so `plugin
+  lock-check` is clean and a fresh install resolves the current revision
+  of every official plugin.
