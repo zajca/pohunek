@@ -27,10 +27,16 @@
   settles afterwards as `prefilled`, `submitted`, `blocked` (the agent showed a
   dialog such as a trust prompt), `not_ready` (no editable prompt within the
   grace), `template_invalid` (an unknown variable; nothing is written and
-  `pohunek doctor` reports the name), `refused` (the render holds a control
-  byte, or a multi-line note on a runtime without bracketed paste), or
-  `failed`. The state is live-only: it is never stored, and a daemon restart
-  ends it.
+  `pohunek doctor` reports the name for the host table and for every installed
+  profile template), `refused` (the render holds a control byte, or a
+  multi-line note on a runtime without bracketed paste), or `failed`. A
+  template that can never render says `template_invalid` in the answer itself,
+  because no delivery is started for it. The state is live-only: it is never
+  stored, and a daemon restart ends it.
+- A delivery belongs to the runtime generation it started for. A resumed
+  runtime that is lost again and replaced neither receives the older note nor
+  loses the state its own delivery settled, so two generations never fight over
+  one session's note.
 - The note is delivered only when the runtime being replaced was `lost`. A
   session resumed after a clean exit gets none, and `recovery_note` stays
   absent.

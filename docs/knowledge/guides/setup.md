@@ -199,7 +199,10 @@ waits, so a long grace delays only the note. An unknown `mode` value, a
 outside its range makes the daemon refuse startup with the named configuration
 error; a template naming an unknown variable is accepted, writes nothing
 (`template_invalid`), and is reported by `pohunek doctor`, because a recovery
-must never be blocked by its note. A session's profile overrides `mode` and
+must never be blocked by its note. The doctor check reads both this table and
+the `[recovery_note]` table of every installed agent profile, since a profile
+template overrides the host one for its sessions. A session's profile overrides
+`mode` and
 `template` key by key. The installer omits the table while every value equals
 its default, so a previous release still reads the file.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how

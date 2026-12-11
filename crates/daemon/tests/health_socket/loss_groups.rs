@@ -258,7 +258,7 @@ impl ClaudeRig {
 
     /// Kills the worker of `id` while the daemon runs, and
     /// waits until the daemon classifies the runtime as lost.
-    async fn kill_live_and_wait_lost(&mut self, id: &SessionId) {
+    pub(super) async fn kill_live_and_wait_lost(&mut self, id: &SessionId) {
         for target in self.worker_targets_of(id) {
             kill_worker(&target);
         }

@@ -392,30 +392,52 @@ fn shutdown_budget_check(config_dir: &Path) -> Option<DoctorCheck> {
 /// Reports a `[recovery_note]` template that names a variable which does not
 /// exist.
 ///
+/// Both layers that can set a template are checked: the host `[recovery_note]`
+/// of `service.toml`, and the `[recovery_note]` of every installed agent
+/// profile, because a profile template overrides the host one for its sessions.
 /// The check is `warn` and names the unknown variable paths, never the rendered
 /// note. A resumed session with such a template writes nothing and settles as
 /// `template_invalid`, so recovery is never blocked, but the agent gets no
-/// note. Nothing is reported without an installed file, when it cannot be
-/// loaded (`pohunek service status` reports that) or when no template is set.
+/// note. Nothing is reported when no template is set in either layer; an
+/// installed `service.toml` that cannot be loaded is reported by
+/// `pohunek service status` instead.
 fn recovery_note_template_check(config_dir: &Path) -> Option<DoctorCheck> {
-    let config = pohunek_service_config::ServiceConfig::load(
+    let mut sources: Vec<(String, String)> = Vec::new();
+    if let Ok(config) = pohunek_service_config::ServiceConfig::load(
         &config_dir.join(pohunek_service_config::FILE_NAME),
-    )
-    .ok()?;
-    let template = config.recovery_note().template.as_deref()?;
-    let unknown = protocol::unknown_recovery_note_variables(template);
-    Some(if unknown.is_empty() {
+    ) {
+        if let Some(template) = config.recovery_note().template.as_deref() {
+            sources.push((
+                "the [recovery_note] template of service.toml".to_owned(),
+                template.to_owned(),
+            ));
+        }
+    }
+    sources.extend(profile_recovery_note_templates(config_dir));
+    if sources.is_empty() {
+        return None;
+    }
+    let unusable = sources
+        .iter()
+        .filter_map(|(source, template)| {
+            let unknown = protocol::unknown_recovery_note_variables(template);
+            (!unknown.is_empty()).then(|| {
+                let named = unknown
+                    .iter()
+                    .map(|name| format!("${{{name}}}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{source} names {named}")
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(if unusable.is_empty() {
         DoctorCheck::new(
             RECOVERY_NOTE_TEMPLATE_CHECK,
             Status::Ok,
-            "the [recovery_note] template of service.toml uses known variables",
+            "the [recovery_note] templates use known variables",
         )
     } else {
-        let named = unknown
-            .iter()
-            .map(|name| format!("${{{name}}}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let known = protocol::RECOVERY_NOTE_VARIABLES
             .iter()
             .map(|name| format!("${{{name}}}"))
@@ -425,12 +447,46 @@ fn recovery_note_template_check(config_dir: &Path) -> Option<DoctorCheck> {
             RECOVERY_NOTE_TEMPLATE_CHECK,
             Status::Warn,
             format!(
-                "the [recovery_note] template of service.toml names {named}, which no variable \
-                 provides, so a resumed session gets no note (state template_invalid); use only \
-                 {known}"
+                "{}, which no variable provides, so a resumed session gets no note \
+                 (state template_invalid); use only {known}",
+                unusable.join("; "),
             ),
         )
     })
+}
+
+/// The `[recovery_note]` templates the installed agent profiles set, with the
+/// source each one came from.
+///
+/// A profile file that cannot be read safely, does not parse, or carries no
+/// `[recovery_note] template` is skipped: `pohunek plugin profile list` and the
+/// daemon's own profile checks report those.
+fn profile_recovery_note_templates(config_dir: &Path) -> Vec<(String, String)> {
+    let path = config_dir.join(crate::commands::plugin_profile::AGENTS_DIR);
+    let Ok(Some(dir)) = crate::commands::plugin_profile::open_agents_dir(&path) else {
+        return Vec::new();
+    };
+    let mut templates = Vec::new();
+    for name in crate::commands::plugin_profile::profile_names(&path) {
+        let Ok(loaded) = crate::commands::plugin_profile::load_profile(&dir, &name) else {
+            continue;
+        };
+        let Ok(document) = loaded.text.parse::<toml::Value>() else {
+            continue;
+        };
+        let Some(template) = document
+            .get("recovery_note")
+            .and_then(|note| note.get("template"))
+            .and_then(toml::Value::as_str)
+        else {
+            continue;
+        };
+        templates.push((
+            format!("the [recovery_note] template of the profile {name}"),
+            template.to_owned(),
+        ));
+    }
+    templates
 }
 
 /// The supervision mode this process can infer for the daemon.

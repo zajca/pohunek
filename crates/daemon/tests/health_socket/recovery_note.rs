@@ -1,5 +1,5 @@
 //! The crash-recovery note of a session that `session.resume` relaunched after
-//! a loss (`#424` rows N1 to N11).
+//! a loss (`#424` rows N1 to N14).
 //!
 //! A whole Claude session is lost the way an out-of-memory kill loses it — the
 //! daemon stops, the worker is killed and the restarted daemon classifies the
@@ -27,6 +27,9 @@ const NOTE_SETTLE_SLACK: Duration = Duration::from_millis(750);
 /// The `ready_grace` of the held scenario: long enough that the test opens the
 /// gate well inside it.
 const HELD_READY_GRACE: Duration = Duration::from_secs(10);
+/// The `[recovery_note]` state of a relaunch whose own delivery outlives the
+/// runtime it was bound to.
+const STALE_READY_GRACE: Duration = Duration::from_secs(4);
 
 /// A note that names every value the renderer supplies.
 const FULL_TEMPLATE: &str = "note ${session_name} lost=${lost_at} detected=${loss_detected_at} \
@@ -628,14 +631,103 @@ async fn an_unknown_template_variable_is_reported_and_writes_nothing() {
     let id = rig.session();
 
     let resumed = rig.resume(&id, None).await;
-    assert_eq!(resumed.recovery_note, Some(RecoveryNoteState::Pending));
-    let settled = rig.settled(&id, RecoveryNoteState::TemplateInvalid).await;
     assert_eq!(
-        settled.runtime.as_ref().map(|runtime| &runtime.state),
+        resumed.recovery_note,
+        Some(RecoveryNoteState::TemplateInvalid),
+        "a template that can never render settles with the resume answer",
+    );
+    assert_eq!(
+        resumed.runtime.as_ref().map(|runtime| &runtime.state),
         Some(&protocol::RuntimeState::Live)
     );
     rig.wait_launches(2).await;
     assert!(rig.captured_after_the_grace().await.is_empty());
+    assert_eq!(
+        rig.inspect(&id).await.recovery_note,
+        Some(RecoveryNoteState::TemplateInvalid),
+    );
+    rig.rig.abandon().await;
+}
+
+/// An unusable template of the session's profile settles at once and opens no
+/// readiness wait — row N5 for the layer that overrides the host.
+#[tokio::test]
+async fn an_unknown_profile_template_settles_without_waiting_for_readiness() {
+    let mut rig = NoteRig::start(
+        "note-invalid-profile",
+        Fixture::new(settings(RecoveryNoteMode::Submit, None))
+            // An agent that never shows a prompt: a note that waited for one
+            // could only answer `pending` and then `not_ready`.
+            .variant(Variant::Silent)
+            .profile("[recovery_note]\ntemplate = \"lost ${not_a_variable}\"\n"),
+    )
+    .await;
+    let id = rig.session();
+
+    let resumed = rig.resume(&id, None).await;
+    assert_eq!(
+        resumed.recovery_note,
+        Some(RecoveryNoteState::TemplateInvalid),
+        "the profile template overrides the host and settles with the answer",
+    );
+    rig.wait_launches(2).await;
+    assert!(rig.captured_after_the_grace().await.is_empty());
+    assert_eq!(
+        rig.inspect(&id).await.recovery_note,
+        Some(RecoveryNoteState::TemplateInvalid),
+        "the state never moves to a readiness verdict",
+    );
+    rig.rig.abandon().await;
+}
+
+/// A delivery is bound to the runtime it started for: when the resumed runtime
+/// is lost again and a later relaunch replaces it, the stale delivery neither
+/// writes into the replacement nor overwrites its settled note.
+#[tokio::test]
+async fn a_stale_delivery_never_settles_the_runtime_that_replaced_it() {
+    let mut rig = NoteRig::start(
+        "note-stale-delivery",
+        Fixture::new(settings_with_grace(
+            RecoveryNoteMode::Prefill,
+            Some("note ${session_id}"),
+            STALE_READY_GRACE,
+        ))
+        .variant(Variant::Held),
+    )
+    .await;
+    let id = rig.session();
+
+    // The first relaunch shows no prompt, so its note waits out the grace.
+    let first = rig.resume(&id, None).await;
+    assert_eq!(first.recovery_note, Some(RecoveryNoteState::Pending));
+    rig.wait_launches(2).await;
+    // Its runtime is lost again while the note still waits, and the next
+    // relaunch registers a new one under the same session id.
+    rig.rig.kill_live_and_wait_lost(&id).await;
+    let second = rig.resume(&id, None).await;
+    assert_eq!(second.recovery_note, Some(RecoveryNoteState::Pending));
+    rig.wait_launches(3).await;
+
+    // Only the relaunch that is live now reaches its prompt.
+    rig.open_gate();
+    rig.settled(&id, RecoveryNoteState::Prefilled).await;
+
+    // The first delivery's deadline passes here; the runtime it was bound to is
+    // long gone, so the state of the live one must not move.
+    // timing-allowed: #424 the deadline of the stale delivery is real elapsed time.
+    tokio::time::sleep(STALE_READY_GRACE).await;
+    assert_eq!(
+        rig.inspect(&id).await.recovery_note,
+        Some(RecoveryNoteState::Prefilled),
+        "a replaced runtime keeps the note its own delivery settled",
+    );
+    let bytes = rig.captured();
+    let captured = std::str::from_utf8(&bytes).expect("the note is UTF-8");
+    assert_eq!(
+        captured.matches("note ").count(),
+        1,
+        "exactly one delivery reached the agent: {captured:?}",
+    );
     rig.rig.abandon().await;
 }
 

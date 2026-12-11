@@ -2072,8 +2072,9 @@ Important fields:
   agent's prompt, `blocked` that an approval dialog outranked it, `not_ready`
   that no editable prompt appeared within the grace, `refused` that the note was
   unsafe to type, `disabled` that the note is off, `template_invalid` that the
-  configured template names an unknown variable and `failed` that the write
-  failed. A value a newer daemon defines reads as `unknown` on the Rust client.
+  configured template names an unknown variable (the answer of the resume
+  carries it at once, because no delivery is started for such a template) and
+  `failed` that the write failed. A value a newer daemon defines reads as `unknown` on the Rust client.
   The state is never stored: a session record on disk has no `recovery_note`,
   and after a daemon restart the field is empty until the next resume settles
   one. See [Host-wide loss recovery](#host-wide-loss-recovery).
@@ -4195,8 +4196,11 @@ recovering a crash and gets no note.
   conversation) and `recovered_at`. A detail the record does not carry reads
   `unknown`, and no transcript content and no environment value ever enters a
   note. A template naming another variable writes nothing and reports
-  `template_invalid`; the resume itself still succeeds, and `pohunek doctor`
-  reports the same list of unknown variables.
+  `template_invalid`; the resume itself still succeeds, the answer already says
+  so, and `pohunek doctor` reports the same list of unknown variables for the
+  host template and for every installed profile template. A delivery belongs to
+  the runtime generation it started for, so a runtime lost again and replaced
+  neither receives the older note nor loses its own state to it.
 - The daemon waits for the resumed agent to show an editable prompt, at most
   `ready_grace_ms` (default 5000 ms). No prompt by then drops the note
   (`not_ready`), and an agent waiting at an approval dialog reports `blocked`, so

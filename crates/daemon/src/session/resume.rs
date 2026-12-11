@@ -1148,8 +1148,9 @@ impl SessionRegistry {
         let relaunch_pin = host::relaunch_pin(&binding.launch_binding, &relaunch.definition);
         // The note is layered here, before the spec is built: its mode decides
         // whether the registration keeps the detector's startup observation
-        // open for the note's readiness wait. A session resumed after a clean
-        // exit is not recovering a crash, so it gets no note at all.
+        // open for the note's readiness wait, and a template that could never
+        // render keeps it closed instead. A session resumed after a clean exit
+        // is not recovering a crash, so it gets no note at all.
         let note_plan = note.lost.clone().map(|lost| {
             (
                 super::recovery_note::RecoveryNotePlan::resolve_with(
@@ -1162,7 +1163,7 @@ impl SessionRegistry {
         });
         let note_pending = note_plan
             .as_ref()
-            .is_some_and(|(plan, _)| super::recovery_note::RecoveryNotePlan::is_enabled(plan));
+            .is_some_and(|(plan, _)| plan.is_enabled() && !plan.is_unusable());
         let RelaunchPlan {
             launch,
             session_ref,

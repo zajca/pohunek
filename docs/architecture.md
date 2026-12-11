@@ -2529,16 +2529,22 @@ is written only into an agent that shows an editable prompt within
 `ready_grace_ms`, never into an approval dialog, and never carries a byte that
 could end its own terminal framing: any ESC or other C0 control byte except LF
 and TAB, or a multi-line prefill on a runtime without bracketed paste, refuses
-the note instead of writing it. The resume itself never waits: it answers with
+the note instead of writing it. A delivery is bound to the runtime generation it
+started for: a resumed runtime that is lost again and replaced leaves the
+delivery of the first one writing nothing into, and settling nothing on, its
+replacement. The resume itself never waits: it answers with
 `SessionInfo.recovery_note: "pending"` and a cooperative daemon task settles
 `prefilled`, `submitted`, `blocked`, `not_ready`, `refused`, `disabled`,
-`template_invalid` or `failed` afterwards. That state is live-only, and the
+`template_invalid` or `failed` afterwards. A template that no render can use
+settles `template_invalid` in the answer itself, because no delivery is started
+for it. That state is live-only, and the
 `[recovery_note]` table of `service.toml` and of a profile is excluded from the
 profile revision, so editing it never forces `--accept-profile-change`.
 
 The template variable set is closed and the render validates against it: an
 unknown variable writes nothing and is reported as `template_invalid` (and by
-`pohunek doctor`), because a recovery must never be blocked by the note. The
+`pohunek doctor`, for the host template and for every installed profile
+template), because a recovery must never be blocked by the note. The
 note is on by default, submitted, and one line; the host's `[recovery_note]`
 selects `off`, `prefill` or `submit` with an optional template, a profile
 overrides either key, and `session resume --no-recovery-note` opts out per call.

@@ -24,7 +24,10 @@ use protocol::{
 
 use crate::agent::profile::RecoveryNoteOverride;
 
-use super::{event, info, warn, InitialInputWait, SessionRegistry, SessionRegistryConfig};
+use super::{
+    event, info, warn, InitialInputWait, RuntimeWatchIdentity, SessionRegistry,
+    SessionRegistryConfig,
+};
 
 /// What one relaunch does with its crash-recovery note.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +85,15 @@ impl RecoveryNotePlan {
         self.mode != RecoveryNoteMode::Off
     }
 
+    /// Whether the template names a variable this daemon does not know, so
+    /// every note it renders would settle `template_invalid`.
+    ///
+    /// The registration reads this to keep the detector's startup observation
+    /// closed: nothing will ever be written, so nothing waits for readiness.
+    pub(super) fn is_unusable(&self) -> bool {
+        !unknown_recovery_note_variables(&self.template).is_empty()
+    }
+
     /// The state the resume response reports.
     ///
     /// An off note is settled at once, because nothing will ever change it; an
@@ -112,11 +124,23 @@ enum NoteReadiness {
     NotReady,
 }
 
+/// Whether an approval dialog still stands between the note and the prompt.
+enum NoteClear {
+    /// No dialog stands in the way.
+    Clear,
+    /// The dialog is still up, so nothing may be typed.
+    Blocked,
+    /// The daemon shut down.
+    ShutDown,
+}
+
 impl SessionRegistry {
     /// Records the note this relaunch will carry and starts its delivery.
     ///
-    /// Returns the state the resume response carries. A [`RecoveryNoteMode::Off`]
-    /// note never starts a task: its state is already final.
+    /// Returns the state the resume answer carries. A note that is off, and one
+    /// whose template names a variable this daemon does not know, is settled
+    /// here and starts no task: the registration keeps the detector's startup
+    /// observation closed for it instead.
     pub(super) async fn begin_recovery_note(
         &self,
         id: &SessionId,
@@ -124,20 +148,62 @@ impl SessionRegistry {
         lost: &protocol::SessionInfo,
     ) -> RecoveryNoteState {
         let state = plan.initial_state();
-        if let Some(entry) = self.inner.sessions.write().await.get_mut(id) {
-            entry.recovery_note = Some(state);
-        }
         if state != RecoveryNoteState::Pending {
-            return state;
+            return self.record_recovery_note(id, state).await;
         }
+        if plan.is_unusable() {
+            // The template is operator configuration, so naming the variables
+            // it got wrong never discloses transcript content or an environment
+            // value. `pohunek doctor` reports the same list.
+            warn!(
+                session_id = %id.0,
+                variables = %unknown_recovery_note_variables(&plan.template).join(", "),
+                "recovery note template names variables this daemon does not know; nothing will be written",
+            );
+            return self
+                .record_recovery_note(id, RecoveryNoteState::TemplateInvalid)
+                .await;
+        }
+        // The delivery reaches one runtime, so it is bound to the one this
+        // relaunch registered: a later relaunch that replaces that runtime owns
+        // the note state then, and this task must neither write into the
+        // replacement nor settle it.
+        let runtime = {
+            let mut sessions = self.inner.sessions.write().await;
+            let Some(entry) = sessions.get_mut(id) else {
+                return state;
+            };
+            entry.recovery_note = Some(state);
+            RuntimeWatchIdentity::from_info(&entry.info)
+        };
+        let Some(runtime) = runtime else {
+            // A registration without a live runtime identity has no prompt a
+            // note could ever reach, so its state is settled rather than left
+            // pending forever.
+            return self
+                .record_recovery_note(id, RecoveryNoteState::Failed)
+                .await;
+        };
         let registry = self.clone();
         let session_id = id.clone();
         let lost = lost.clone();
         self.spawn_cooperative("recovery_note", async move {
             registry
-                .deliver_recovery_note(&session_id, plan, &lost)
+                .deliver_recovery_note(&session_id, plan, &lost, runtime)
                 .await;
         });
+        state
+    }
+
+    /// Records `state` as the note state of `id`, without a delivery.
+    async fn record_recovery_note(
+        &self,
+        id: &SessionId,
+        state: RecoveryNoteState,
+    ) -> RecoveryNoteState {
+        if let Some(entry) = self.inner.sessions.write().await.get_mut(id) {
+            entry.recovery_note = Some(state);
+        }
         state
     }
 
@@ -150,28 +216,44 @@ impl SessionRegistry {
         id: &SessionId,
         plan: RecoveryNotePlan,
         lost: &protocol::SessionInfo,
+        runtime: RuntimeWatchIdentity,
     ) {
-        let Some(state) = self.recovery_note_outcome(id, &plan, lost).await else {
+        let Some(state) = self.recovery_note_outcome(id, &plan, lost, &runtime).await else {
             return;
         };
-        self.settle_recovery_note(id, state).await;
+        self.settle_recovery_note(id, state, &runtime).await;
     }
 
     /// The [`RecoveryNoteState`] the delivery of `plan` reached, or `None` when
-    /// the session ended before anything was decided.
+    /// the session ended or another relaunch took the note over before anything
+    /// was decided.
     async fn recovery_note_outcome(
         &self,
         id: &SessionId,
         plan: &RecoveryNotePlan,
         lost: &protocol::SessionInfo,
+        runtime: &RuntimeWatchIdentity,
     ) -> Option<RecoveryNoteState> {
         // The resumed session only proves the note still has somewhere to go:
         // every value of the note comes from the record of the runtime that was
         // lost, never from the session that replaced it.
-        if let Err(error) = self.inspect(id).await {
-            warn!(session_id = %id.0, error = %error, "recovery note has no session to reach");
-            return None;
-        }
+        let (input_ready, observation, rules) = {
+            let sessions = self.inner.sessions.read().await;
+            let entry = sessions.get(id)?;
+            if !runtime.matches(entry) {
+                return None;
+            }
+            (
+                entry.input_ready.clone(),
+                entry.initial_input_done.clone(),
+                entry.input_rules,
+            )
+        };
+        // Nothing this task decides may keep the detector's ordered startup
+        // observation armed: unlike a deferred initial prompt the note is
+        // delivered now or never, so the guard closes the observation on every
+        // path out, the early returns included.
+        let _finish_observation = observation.clone().drop_guard();
         let Ok(note) = render_recovery_note(&plan.template, lost, &super::timestamp_now()) else {
             // The template is operator configuration, so naming the variables
             // it got wrong never discloses transcript content or an environment
@@ -182,15 +264,6 @@ impl SessionRegistry {
                 "recovery note template names variables this daemon does not know; nothing was written",
             );
             return Some(RecoveryNoteState::TemplateInvalid);
-        };
-        let (input_ready, observation, rules) = {
-            let sessions = self.inner.sessions.read().await;
-            let entry = sessions.get(id)?;
-            (
-                entry.input_ready.clone(),
-                entry.initial_input_done.clone(),
-                entry.input_rules,
-            )
         };
         // The note is operator configuration, so its template may hold
         // anything; what it must never do is end its own terminal framing. An
@@ -203,7 +276,6 @@ impl SessionRegistry {
                 && !rules.bracketed_paste
                 && note.contains('\n'))
         {
-            observation.cancel();
             info!(
                 session_id = %id.0,
                 outcome = RecoveryNoteState::Refused.as_str(),
@@ -212,35 +284,38 @@ impl SessionRegistry {
             );
             return Some(RecoveryNoteState::Refused);
         }
-        match self.note_readiness(input_ready, plan.ready_grace, id).await {
+        match self.note_readiness(id, input_ready, plan.ready_grace).await {
             NoteReadiness::Ready => {}
-            NoteReadiness::Blocked => {
-                observation.cancel();
-                return Some(RecoveryNoteState::Blocked);
-            }
-            NoteReadiness::NotReady => {
-                observation.cancel();
-                return Some(RecoveryNoteState::NotReady);
-            }
+            NoteReadiness::Blocked => return Some(RecoveryNoteState::Blocked),
+            NoteReadiness::NotReady => return Some(RecoveryNoteState::NotReady),
         }
-        // The note never keeps the startup observation open: unlike a deferred
-        // initial prompt it is delivered now or never.
-        observation.cancel();
         let written = match plan.mode {
             RecoveryNoteMode::Prefill => self
-                .prefill_input_in_session(id, &note)
+                .prefill_input_in_session_of_runtime(id, &note, runtime)
                 .await
                 .map(|()| RecoveryNoteState::Prefilled),
             RecoveryNoteMode::Submit | RecoveryNoteMode::Off => self
-                .write_input_to_session(id, &note)
+                .write_input_to_session_of_runtime(id, &note, runtime)
                 .await
                 .map(|()| RecoveryNoteState::Submitted),
         };
         let state = match written {
             Ok(state) => state,
             Err(error) => {
-                warn!(session_id = %id.0, error = %error, "recovery note could not be written");
-                RecoveryNoteState::Failed
+                // A dialog that rose while the note was being written leaves
+                // the text unsubmitted, which is the blocked outcome the caller
+                // reads, not a delivery failure.
+                if self.current_activity(id).await == Some(AgentActivity::Blocked) {
+                    warn!(
+                        session_id = %id.0,
+                        error = %error,
+                        "recovery note was refused by a dialog",
+                    );
+                    RecoveryNoteState::Blocked
+                } else {
+                    warn!(session_id = %id.0, error = %error, "recovery note could not be written");
+                    RecoveryNoteState::Failed
+                }
             }
         };
         info!(
@@ -252,23 +327,62 @@ impl SessionRegistry {
         Some(state)
     }
 
-    /// Whether the agent of `id` shows an editable prompt within `budget`.
+    /// Whether the agent of `id` shows an editable prompt that stays editable
+    /// until the note is written, within `budget`.
     async fn note_readiness(
         &self,
+        id: &SessionId,
         input_ready: tokio::sync::watch::Receiver<bool>,
         budget: Duration,
-        id: &SessionId,
     ) -> NoteReadiness {
+        let deadline = tokio::time::Instant::now() + budget;
         match self.wait_for_input_readiness(input_ready, budget).await {
-            InitialInputWait::Ready => NoteReadiness::Ready,
-            InitialInputWait::ShutDown => NoteReadiness::NotReady,
+            InitialInputWait::Ready => {}
+            InitialInputWait::ShutDown => return NoteReadiness::NotReady,
             InitialInputWait::TimedOut => {
                 // Only a dialog blocks the note: a runtime that is merely slow
                 // has no editable prompt, which is the not-ready verdict.
-                if self.current_activity(id).await == Some(AgentActivity::Blocked) {
+                return if self.current_activity(id).await == Some(AgentActivity::Blocked) {
                     NoteReadiness::Blocked
                 } else {
                     NoteReadiness::NotReady
+                };
+            }
+        }
+        match self.await_note_clear(id, deadline).await {
+            NoteClear::Clear => NoteReadiness::Ready,
+            NoteClear::Blocked => NoteReadiness::Blocked,
+            NoteClear::ShutDown => NoteReadiness::NotReady,
+        }
+    }
+
+    /// Waits until the activity of `id` no longer reads `blocked`, the daemon
+    /// shuts down, or `deadline` passes.
+    ///
+    /// The detector publishes `input_ready` before it records the activity that
+    /// made it ready, so a note that just read readiness may still be looking
+    /// at an approval dialog; [`Self::await_deferred_readiness`] waits on the
+    /// same events for the same reason.
+    async fn await_note_clear(&self, id: &SessionId, deadline: tokio::time::Instant) -> NoteClear {
+        if self.current_activity(id).await != Some(AgentActivity::Blocked) {
+            return NoteClear::Clear;
+        }
+        let mut events = self.subscribe();
+        let shutdown = self.inner.daemon_shutdown.clone();
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return NoteClear::ShutDown,
+                () = tokio::time::sleep_until(deadline) => return NoteClear::Blocked,
+                received = events.recv() => {
+                    if matches!(
+                        received,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed)
+                    ) {
+                        return NoteClear::Blocked;
+                    }
+                    if self.current_activity(id).await != Some(AgentActivity::Blocked) {
+                        return NoteClear::Clear;
+                    }
                 }
             }
         }
@@ -278,14 +392,20 @@ impl SessionRegistry {
     ///
     /// The state is live-only, like the deferred prompt, so a settled note
     /// reaches clients through the update event and the next listing rather
-    /// than through the session's record.
-    async fn settle_recovery_note(&self, id: &SessionId, state: RecoveryNoteState) {
+    /// than through the session's record. The runtime the delivery was bound to
+    /// decides: once it is gone, the relaunch that replaced it owns the state.
+    async fn settle_recovery_note(
+        &self,
+        id: &SessionId,
+        state: RecoveryNoteState,
+        runtime: &RuntimeWatchIdentity,
+    ) {
         let updated = {
             let mut sessions = self.inner.sessions.write().await;
             let Some(entry) = sessions.get_mut(id) else {
                 return;
             };
-            if entry.recovery_note == Some(state) {
+            if !runtime.matches(entry) || entry.recovery_note == Some(state) {
                 return;
             }
             entry.recovery_note = Some(state);

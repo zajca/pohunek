@@ -3743,7 +3743,9 @@ pub enum RecoveryNoteState {
     Prefilled,
     /// The rendered note was typed into the agent's prompt and submitted.
     Submitted,
-    /// The agent showed an approval dialog, so nothing was written.
+    /// The agent showed an approval dialog, so the note was not submitted:
+    /// either nothing was written, or the text was typed and its submit byte
+    /// was withheld.
     Blocked,
     /// The agent showed no editable prompt within the configured grace, so
     /// nothing was written.

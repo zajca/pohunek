@@ -17,8 +17,8 @@ use super::{
     broadcast, debug, event_concerns_other_session, not_running_refusal, runtime_loss_reason,
     session_not_found, unavailable_runtime_error, warn, worker_error_to_protocol, ActivityEvidence,
     AgentActivity, Duration, ErrorClass, InputRules, LaunchCommand, LaunchCommandPlan,
-    ProtocolError, ResolvedAgent, RuntimeHandle, RuntimeRef, SessionEntry, SessionId,
-    SessionInputParams, SessionInputResult, SessionInputWait, SessionRegistry,
+    ProtocolError, ResolvedAgent, RuntimeHandle, RuntimeRef, RuntimeWatchIdentity, SessionEntry,
+    SessionId, SessionInputParams, SessionInputResult, SessionInputWait, SessionRegistry,
     SessionRegistryConfig, SessionState, StateSource, Worker,
 };
 use super::{live_runtime_identity, PromptAcceptance};
@@ -295,21 +295,44 @@ impl SessionRegistry {
         session_id: &SessionId,
         text: &str,
     ) -> Result<(), ProtocolError> {
-        self.write_input(session_id, text, SubmitInput::Yes).await
+        self.write_input(session_id, text, SubmitInput::Yes, None)
+            .await
     }
 
-    /// Writes `text` into the session's PTY without submitting it, leaving the
-    /// text in the agent's prompt for the operator.
+    /// Writes `text` into the session's PTY and submits it, refusing the write
+    /// when the live runtime is no longer `expected`.
     ///
     /// # Errors
     ///
     /// Returns the typed refusals of [`Self::write_input`].
-    pub(super) async fn prefill_input_in_session(
+    pub(super) async fn write_input_to_session_of_runtime(
         &self,
         session_id: &SessionId,
         text: &str,
+        expected: &RuntimeWatchIdentity,
     ) -> Result<(), ProtocolError> {
-        self.write_input(session_id, text, SubmitInput::No).await
+        self.write_input(session_id, text, SubmitInput::Yes, Some(expected))
+            .await
+    }
+
+    /// Prefills `text` without submitting it, refusing the write when the live
+    /// runtime is no longer `expected`.
+    ///
+    /// This is the only prefill path: text left in an agent's prompt is only
+    /// ever the crash-recovery note, and it must reach the runtime it was
+    /// rendered for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed refusals of [`Self::write_input`].
+    pub(super) async fn prefill_input_in_session_of_runtime(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        expected: &RuntimeWatchIdentity,
+    ) -> Result<(), ProtocolError> {
+        self.write_input(session_id, text, SubmitInput::No, Some(expected))
+            .await
     }
 
     /// The one input writer: frames `text` with the session's input rules and
@@ -319,6 +342,7 @@ impl SessionRegistry {
         session_id: &SessionId,
         text: &str,
         submit: SubmitInput,
+        expected: Option<&RuntimeWatchIdentity>,
     ) -> Result<(), ProtocolError> {
         let input_gate = self.input_gate(session_id).await?;
         let input_guard = input_gate.lock_owned().await;
@@ -328,6 +352,12 @@ impl SessionRegistry {
                 .get(session_id)
                 .ok_or_else(|| session_not_found(&session_id.0))?;
             input_runtime_identity(entry, session_id)?;
+            // A caller that bound its write to one runtime must not type into
+            // the runtime that replaced it: the wait between the decision and
+            // the write may have spanned a relaunch.
+            if expected.is_some_and(|expected| !expected.matches(entry)) {
+                return Err(ProtocolError::session_runtime_changed());
+            }
             entry.input_rules.validate_activity(entry.info.activity)?;
             // A runtime whose native reference uses the hook
             // handshake (claude) cannot consume programmatic input before

@@ -26,6 +26,8 @@ mod claude_package;
 mod codex_package;
 #[path = "codex_version_probe.rs"]
 mod codex_version_probe;
+#[path = "doctor_recovery_note.rs"]
+mod doctor_recovery_note;
 #[path = "doctor_worker_compat.rs"]
 mod doctor_worker_compat;
 #[path = "hermes_package.rs"]

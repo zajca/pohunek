@@ -2922,6 +2922,10 @@ impl SessionRegistry {
                 agent_error: None,
                 attention_isolated_by: None,
                 initial_input: None,
+                // The note state is live-only, like the deferred prompt: it
+                // describes the runtime this daemon is delivering into, never
+                // the record of a session that is restored elsewhere.
+                recovery_note: None,
                 ..entry.info.clone()
             },
             // A deferred prompt lives in daemon memory only; the durable
