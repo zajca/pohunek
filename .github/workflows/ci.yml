@@ -1777,6 +1777,7 @@ jobs:
               - '.cargo/**'
               - 'crates/protocol/**'
               - 'crates/daemon/**'
+              - 'crates/host-state/**'
               - 'crates/session-worker/**'
               - 'crates/worker-protocol/**'
               - 'crates/cli/**'

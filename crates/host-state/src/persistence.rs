@@ -564,12 +564,12 @@ impl HostStateDir {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    pub fn inject_rename(&self, kind: io::ErrorKind) {
+    pub(crate) fn inject_rename(&self, kind: io::ErrorKind) {
         self.faults.set_rename(kind);
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    pub fn inject_directory_sync(&self, kind: io::ErrorKind) {
+    pub(crate) fn inject_directory_sync(&self, kind: io::ErrorKind) {
         self.faults.set_dir_sync(kind);
     }
 

@@ -230,7 +230,7 @@ impl RetiredEnrollment {
 }
 
 impl GovernanceState {
-    pub fn initial(
+    pub(crate) fn initial(
         host_id: HostId,
         approval_key_reference: ApprovalKeyReference,
     ) -> Result<Self, HostStateRepositoryError> {
@@ -337,7 +337,7 @@ impl GovernanceState {
         self.retired_enrollment.as_ref()
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, HostStateRepositoryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, HostStateRepositoryError> {
         let bytes = serde_json::to_vec(&GovernanceWire {
             format_version: GOVERNANCE_FORMAT_VERSION,
             host_id: self.status.host_id(),
@@ -362,7 +362,7 @@ impl GovernanceState {
         Ok(bytes)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, HostStateRepositoryError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HostStateRepositoryError> {
         if bytes.len() > MAX_GOVERNANCE_RECORD_BYTES {
             return Err(HostStateRepositoryError::RecordTooLarge {
                 record: "governance.json",
