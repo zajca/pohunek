@@ -2,7 +2,8 @@
 //!
 //! The new release's `pohunekd upgrade-preflight` judges, from the installed
 //! state on disk, whether it would adopt every live session of the running
-//! daemon (see `pohunek_daemon::session::upgrade_preflight` for its evidence).
+//! daemon (see the daemon's `session::reconcile::upgrade_preflight` for its
+//! evidence).
 //! This module runs it, reads the report, and decides: a store the new daemon
 //! cannot start with is always refused, and sessions at risk are refused unless
 //! the operator passed `--accept-runtime-loss` or an earlier upgrade accepted

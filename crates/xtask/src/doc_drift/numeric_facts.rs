@@ -32,7 +32,7 @@ const PROTOCOL_SOURCE: &str = "crates/protocol/src/version.rs";
 const WORKER_SOURCE: &str = "crates/worker-protocol/src/version.rs";
 
 /// Source of `STORE_SCHEMA_VERSION`.
-const STORE_SOURCE: &str = "crates/daemon/src/store/schema.rs";
+const STORE_SOURCE: &str = "crates/service-config/src/lib.rs";
 
 /// `pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(<int>);`
 const PROTOCOL_DECLARATION: &str =

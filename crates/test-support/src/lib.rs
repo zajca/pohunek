@@ -17,7 +17,9 @@
 //! [`workspace_root`], [`bin_exe`] and [`worker_binary`] read the test
 //! process's environment or its own executable location when called, never
 //! a path baked in at compile time. A nextest archive extracted at a different
-//! absolute path therefore finds its binaries and source files.
+//! absolute path therefore finds its binaries and source files; [`bin_exe`]
+//! falls back to the binary beside the test profile and to the workspace build
+//! directory, so a test may run a binary of another crate.
 //!
 //! The [`mod@env`] module holds [`env::TestEnv`], the per-test fixture that owns a
 //! private root, working directory, `HOME` and XDG directories, and builds a
@@ -145,6 +147,12 @@ const WORKER_OVERRIDE_VAR: &str = "POHUNEK_WORKER_BIN";
 /// `/private/tmp/(ph-|pohunek-)` regex.
 const TEMP_ROOT_OVERRIDE_VAR: &str = "POHUNEK_TEST_TEMP_ROOT";
 
+/// File name of the CLI binary inside the Cargo profile directory.
+const CLI_FILE_NAME: &str = "pohunek";
+
+/// File name of the daemon binary inside the Cargo profile directory.
+const DAEMON_FILE_NAME: &str = "pohunekd";
+
 /// File name of the session worker inside the Cargo profile directory.
 const WORKER_FILE_NAME: &str = "pohunek-sessiond";
 
@@ -162,6 +170,24 @@ const REAPER_FILE_NAME: &str = "pohunek-test-reaper";
 
 /// Command that builds the test-owner reaper, quoted in the missing-reaper error.
 const REAPER_BUILD_HINT: &str = "cargo build -p pohunek-test-support --bin pohunek-test-reaper";
+
+/// Variables through which the environment names a workspace binary, keyed by
+/// the binary's file name.
+///
+/// These are the repository-wide overrides: CI exports them and the daemon and
+/// CLI integration tests read them directly. The affected guard keeps the first
+/// three as its `BINARY_VARIABLES` (`crates/xtask/src/affected/guard.rs`), so a
+/// renamed variable must change both tables. A binary without an entry derives
+/// its variable from the file name instead.
+const BINARY_OVERRIDE_VARS: &[(&str, &str)] = &[
+    (CLI_FILE_NAME, "POHUNEK_CLI_BIN"),
+    (DAEMON_FILE_NAME, "POHUNEK_DAEMON_BIN"),
+    (WORKER_FILE_NAME, WORKER_OVERRIDE_VAR),
+    (REAPER_FILE_NAME, REAPER_OVERRIDE_VAR),
+];
+
+/// Command that builds every workspace binary, quoted in the missing-binary panic.
+const BIN_BUILD_HINT: &str = "cargo build --workspace --bins";
 
 /// Mode of every fixture directory.
 ///
@@ -380,22 +406,109 @@ pub fn workspace_root() -> PathBuf {
     root
 }
 
-/// Returns the path of a binary of the running test's own package.
+/// Returns the path of a workspace binary a test runs.
 ///
-/// Reads `CARGO_BIN_EXE_<name>` when called; Cargo sets it for integration
-/// tests, with `name` spelled as in the `[[bin]]` target (hyphens included).
+/// Every step is read when called, so an extracted nextest archive or a
+/// relocated checkout follows. `name` is the file name of the binary, as it
+/// is built and installed (`pohunek`, `pohunekd`, `pohunek-sessiond`).
+///
+/// 1. `POHUNEK_<NAME>_BIN`, the override, is returned unchanged. The
+///    repository's names are `POHUNEK_CLI_BIN` (`pohunek`),
+///    `POHUNEK_DAEMON_BIN` (`pohunekd`), `POHUNEK_WORKER_BIN`
+///    (`pohunek-sessiond`) and `POHUNEK_REAPER_BIN` (`pohunek-test-reaper`); a
+///    binary without one derives `POHUNEK_<NAME>_BIN`, with the file name in
+///    upper case and every other character replaced by `_`.
+/// 2. `CARGO_BIN_EXE_<name>`, which Cargo sets for a test of the binary's own
+///    package, with `name` spelled as in the `[[bin]]` target.
+/// 3. The binary beside the Cargo profile directory of the running test
+///    executable, where `cargo build`, `scripts/affected` and a nextest archive
+///    place it.
+/// 4. The binary in the workspace build directory, which covers a test
+///    executable outside a profile `deps` directory, such as a doctest.
 ///
 /// # Panics
 ///
-/// Panics naming the variable when it is not set, for example in a unit test
-/// inside `src/` or for a binary of another package.
+/// Panics naming the override variable, every path tried and the build command
+/// when no step locates the binary.
 #[must_use]
 pub fn bin_exe(name: &str) -> PathBuf {
-    let var = format!("{BIN_EXE_PREFIX}{name}");
-    match require_var(&var, std::env::var_os(&var)) {
-        Ok(path) => PathBuf::from(path),
+    match resolve_bin_exe(
+        name,
+        std::env::var_os(bin_override_var(name)),
+        std::env::var_os(format!("{BIN_EXE_PREFIX}{name}")),
+        std::env::current_exe().ok().as_deref(),
+        workspace_build_dir_holding(name),
+    ) {
+        Ok(path) => path,
         Err(message) => panic!("{message}"),
     }
+}
+
+/// Returns the override variable of the binary `name`.
+///
+/// A binary named in [`BINARY_OVERRIDE_VARS`] reads the variable registered
+/// there. Any other name is upper-cased with every other character replaced by
+/// `_`, so a new binary has an override without a table entry.
+fn bin_override_var(name: &str) -> String {
+    if let Some((_, variable)) = BINARY_OVERRIDE_VARS
+        .iter()
+        .find(|(file_name, _)| *file_name == name)
+    {
+        return (*variable).to_owned();
+    }
+    let upper: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("POHUNEK_{upper}_BIN")
+}
+
+/// Resolves a workspace binary from values a caller read, so tests can drive
+/// every step without touching the process environment.
+///
+/// `build_dir` is the workspace build directory [`bin_exe`] derived for the
+/// same `name`.
+fn resolve_bin_exe(
+    name: &str,
+    override_path: Option<OsString>,
+    cargo_path: Option<OsString>,
+    exe: Option<&Path>,
+    build_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = override_path {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(path) = cargo_path {
+        return Ok(PathBuf::from(path));
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(beside) = exe.and_then(|exe| profile_dir_of(exe).ok()) {
+        candidates.push(beside.join(name));
+    }
+    if let Some(build) = build_dir {
+        let path = build.join(name);
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    if let Some(found) = candidates.iter().find(|path| path.is_file()) {
+        return Ok(found.clone());
+    }
+    let tried = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "binary {name} does not exist; set {} to it or build it with `{BIN_BUILD_HINT}` (tried {tried})",
+        bin_override_var(name)
+    ))
 }
 
 /// Returns the libtest arguments that select exactly one test of this binary.
@@ -520,6 +633,16 @@ pub(crate) fn try_reaper_binary() -> std::io::Result<PathBuf> {
 /// Returns the build directory of the workspace that holds the reaper binary,
 /// for a caller whose executable is not a Cargo target, such as a doctest.
 fn workspace_build_dir() -> Option<PathBuf> {
+    workspace_build_dir_holding(REAPER_FILE_NAME)
+}
+
+/// Returns the build directory of the workspace that holds `file_name`.
+///
+/// A doctest executable is not under a profile `deps` directory, so a binary it
+/// runs is resolved in the workspace build directory instead. `debug` comes
+/// before `release`; when neither holds the file, `debug` is returned so the
+/// caller names the path it expected.
+fn workspace_build_dir_holding(file_name: &str) -> Option<PathBuf> {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -528,7 +651,7 @@ fn workspace_build_dir() -> Option<PathBuf> {
         })?;
     for profile in ["debug", "release"] {
         let dir = target.join(profile);
-        if dir.join(REAPER_FILE_NAME).is_file() {
+        if dir.join(file_name).is_file() {
             return Some(dir);
         }
     }
@@ -544,7 +667,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
 
-    use super::{profile_dir_of, resolve_root, resolve_worker, temp_root, tempdir};
+    use super::{
+        profile_dir_of, resolve_bin_exe, resolve_root, resolve_worker, temp_root, tempdir,
+    };
 
     #[test]
     fn override_is_returned_unchanged_without_a_file_check() {
@@ -579,6 +704,95 @@ mod tests {
         let error = profile_dir_of(Path::new("/x/target/debug/cli")).unwrap_err();
         assert!(error.contains("POHUNEK_WORKER_BIN"), "{error}");
         resolve_worker(None, Path::new("/x/target/debug/cli")).unwrap_err();
+    }
+
+    #[test]
+    fn bin_override_variable_is_the_registered_one_or_derived_from_the_name() {
+        assert_eq!(super::bin_override_var("pohunek"), "POHUNEK_CLI_BIN");
+        assert_eq!(super::bin_override_var("pohunekd"), "POHUNEK_DAEMON_BIN");
+        assert_eq!(
+            super::bin_override_var("pohunek-sessiond"),
+            "POHUNEK_WORKER_BIN"
+        );
+        assert_eq!(
+            super::bin_override_var("pohunek-test-reaper"),
+            "POHUNEK_REAPER_BIN"
+        );
+        assert_eq!(
+            super::bin_override_var("some-future-binary"),
+            "POHUNEK_SOME_FUTURE_BINARY_BIN"
+        );
+    }
+
+    #[test]
+    fn bin_override_is_returned_unchanged_without_a_file_check() {
+        let resolved = resolve_bin_exe(
+            "pohunekd",
+            Some(OsString::from("/nonexistent/relative/../pohunekd")),
+            Some(OsString::from("/ignored/cargo/pohunekd")),
+            None,
+            None,
+        );
+        assert_eq!(
+            resolved,
+            Ok(PathBuf::from("/nonexistent/relative/../pohunekd"))
+        );
+    }
+
+    #[test]
+    fn bin_of_the_test_package_wins_over_every_file_beside_it() {
+        let fixture = tempdir().expect("create fixture");
+        let profile = fixture.path().join("debug");
+        std::fs::create_dir_all(profile.join("deps")).expect("create deps");
+        let exe = profile.join("deps/cli-0123abcd");
+        std::fs::write(profile.join("pohunekd"), "beside").expect("write beside");
+        let resolved = resolve_bin_exe(
+            "pohunekd",
+            None,
+            Some(OsString::from("/cargo/pohunekd")),
+            Some(&exe),
+            Some(fixture.path().join("build")),
+        );
+        assert_eq!(resolved, Ok(PathBuf::from("/cargo/pohunekd")));
+    }
+
+    #[test]
+    fn bin_resolves_beside_the_profile_directory_of_a_foreign_test() {
+        let fixture = tempdir().expect("create fixture");
+        let profile = fixture.path().join("debug");
+        std::fs::create_dir_all(profile.join("deps")).expect("create deps");
+        let exe = profile.join("deps/cli-0123abcd");
+        let expected = profile.join("pohunekd");
+        std::fs::write(&expected, "binary").expect("write binary");
+        let resolved = resolve_bin_exe(
+            "pohunekd",
+            None,
+            None,
+            Some(&exe),
+            Some(fixture.path().join("build")),
+        );
+        assert_eq!(resolved, Ok(expected));
+    }
+
+    #[test]
+    fn bin_resolves_in_the_workspace_build_directory_for_a_doctest() {
+        let fixture = tempdir().expect("create fixture");
+        let exe = fixture.path().join("doctest-0123abcd");
+        std::fs::write(&exe, "test executable").expect("write executable");
+        let build = fixture.path().join("target/debug");
+        std::fs::create_dir_all(&build).expect("create build directory");
+        let expected = build.join("pohunekd");
+        std::fs::write(&expected, "binary").expect("write binary");
+        let resolved = resolve_bin_exe("pohunekd", None, None, Some(&exe), Some(build));
+        assert_eq!(resolved, Ok(expected));
+    }
+
+    #[test]
+    fn a_missing_binary_names_the_override_the_attempts_and_the_build_command() {
+        let error = resolve_bin_exe("pohunekd", None, None, None, None).unwrap_err();
+        assert!(error.contains("POHUNEK_DAEMON_BIN"), "{error}");
+        assert!(error.contains("cargo build --workspace --bins"), "{error}");
+        assert!(error.contains("pohunekd"), "{error}");
     }
 
     #[test]

@@ -502,7 +502,8 @@ Daemon, sessions, integrations, and project state:
   skip of a worker child (`POHUNEK_WORKER_ID`) of the session without a
   worker-instance marker.
 - `crates/service-config/src/lib.rs` — `service.toml` schema, trust, and
-  validation.
+  validation, and `STORE_SCHEMA_VERSION`, the `metadata.jsonl` schema the
+  installing CLI judges without linking the daemon.
 - `crates/service-config/src/preflight.rs` — the upgrade preflight report
   (`PreflightReport`, verdicts, store state) and its reason-code constants,
   shared by `pohunek service` and `pohunekd upgrade-preflight`.
@@ -513,8 +514,9 @@ Daemon, sessions, integrations, and project state:
 - `crates/platform/fixtures/runtime-paths.json`
 - `crates/host-state/src/` — `pohunek-host-state`: owner-private host-state persistence and record codecs.
 - `crates/daemon/src/store/mod.rs`
-- `crates/daemon/src/store/schema.rs` — `STORE_SCHEMA_VERSION`, the `MIGRATIONS`
-  table, the `.pre-schema-<old>` backup, and `StoreSchemaError`.
+- `crates/daemon/src/store/schema.rs` — the `MIGRATIONS` table, the
+  `.pre-schema-<old>` backup, and `StoreSchemaError` (the schema version itself
+  is `pohunek-service-config`'s).
 - `crates/daemon/src/store/dry_run.rs` — read-only in-memory run of the startup
   migration used by the upgrade preflight.
 - `crates/daemon/src/store/shape_guard.rs` — persisted-shape guard test (keys and

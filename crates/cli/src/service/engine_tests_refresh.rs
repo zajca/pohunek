@@ -1008,7 +1008,7 @@ async fn status_and_check_name_a_pending_refresh_and_what_the_next_command_does(
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(V2),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -1030,7 +1030,7 @@ async fn a_check_of_an_upgrade_is_refused_like_the_upgrade_while_a_refresh_is_re
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(V2),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -1062,7 +1062,7 @@ async fn a_check_of_an_upgrade_refuses_a_previous_schema_file_under_a_pending_re
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(V2),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -1092,7 +1092,7 @@ async fn a_check_of_an_upgrade_refuses_a_previous_schema_file_under_a_pending_re
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(V2),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -1123,7 +1123,7 @@ async fn a_check_of_an_upgrade_refuses_an_edited_file_under_a_pending_refresh_li
     let checked = crate::service::check_with_preflight(
         &harness.context,
         &harness.staged(V2),
-        &InProcessPreflight::default(),
+        &ReleasePreflight::default(),
         V2,
         false,
     )
@@ -1403,7 +1403,7 @@ async fn a_rollback_over_a_hand_formatted_original_is_finished_by_a_rerun_after_
 /// Judges a stopped session at risk only when the daemon job's `PATH` holds `dir`.
 #[derive(Debug)]
 struct RiskUnder {
-    inner: InProcessPreflight,
+    inner: ReleasePreflight,
     dir: String,
 }
 
@@ -1432,7 +1432,7 @@ impl AdoptionPreflight for RiskUnder {
 
 fn risk_under(dir: &Path) -> RiskUnder {
     RiskUnder {
-        inner: InProcessPreflight::default(),
+        inner: ReleasePreflight::default(),
         dir: canonical(dir).display().to_string(),
     }
 }
@@ -1769,7 +1769,7 @@ async fn a_refresh_refused_for_the_store_or_the_preflight_words_the_refusal_as_a
         harness
             .engine()
             .with_adoption_preflight(Box::new(FailingFrom {
-                inner: InProcessPreflight::default(),
+                inner: ReleasePreflight::default(),
                 fail_from: 0,
             })),
         false,
