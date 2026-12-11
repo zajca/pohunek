@@ -104,6 +104,12 @@ impl ModeRestoreOnDrop {
         Self { path }
     }
 
+    /// Retargets the guard at `path` after `path` was renamed aside — the
+    /// drop then restores the set-aside tree instead of the missing original.
+    pub fn follow(&mut self, path: impl AsRef<Path>) {
+        self.path = path.as_ref().to_path_buf();
+    }
+
     /// Chmods the guarded `path` and, for a directory, every directory
     /// below it to [`RESTORED_MODE`], parent first, and ignores the first
     /// error met: during unwinding a failure here must never mask the panic

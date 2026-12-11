@@ -4340,9 +4340,7 @@ async fn a_possibly_pending_persisted_path_refuses_the_forward_gate() {
     harness.assert_installed(V1);
 }
 
-/// The pending upgrade of [`interrupted_upgrade_journal`], whose journal holds no
-/// launchd default, rolled back on a host whose launchd does not have the job
-/// loaded; `persisted` is dated by `dated`, and `host` shapes the fake host.
+/// The pending upgrade of [`interrupted_upgrade_journal`], whose journal holds no launchd default, rolled back on a host without the job loaded; `persisted` is dated by `dated`, and `host` shapes the fake host.
 #[cfg(target_os = "macos")]
 async fn rollback_without_a_journaled_default(
     harness: &mut Harness,
@@ -4558,7 +4556,7 @@ async fn a_rollback_to_another_version_without_a_journaled_default_refuses_befor
     );
 }
 
-/// A rollback goes on with launchd's standard `PATH` when the persisted configuration cannot be read; a forward gate refuses.
+/// A rollback goes on with the standard `PATH` when the persisted config cannot be read; a forward gate refuses.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn an_unreadable_persisted_configuration_does_not_strand_a_rollback() {
@@ -4566,12 +4564,15 @@ async fn an_unreadable_persisted_configuration_does_not_strand_a_rollback() {
 
     let unreadable = |domain: &std::path::Path| {
         date(domain, Modified::BeforeBoot).expect("date");
-        let _domain_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(domain);
         std::fs::set_permissions(domain, std::fs::Permissions::from_mode(0o000))
             .expect("permissions");
     };
 
     let mut harness = Harness::new();
+    // The file exists before the call, so the guard can arm here and outlive the closure.
+    let domain = harness.root.join("user.plist");
+    std::fs::write(&domain, launchd_domain_xml(PERSISTED_PATH)).expect("domain configuration");
+    let _domain_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&domain);
     let (result, judged) =
         rollback_without_a_journaled_default(&mut harness, unreadable, |_| {}).await;
     let report = result.expect("the pending upgrade is rolled back");
@@ -4588,6 +4589,7 @@ async fn an_unreadable_persisted_configuration_does_not_strand_a_rollback() {
 
     let mut harness = Harness::new();
     let domain = unrecorded_install_with_domain_config(&mut harness).await;
+    let _domain_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&domain);
     let (result, judged) = upgrade_of_an_unloaded_job(
         &mut harness,
         &domain,
@@ -4602,9 +4604,7 @@ async fn an_unreadable_persisted_configuration_does_not_strand_a_rollback() {
     harness.assert_installed(V1);
 }
 
-/// A boot time that cannot be read, or a configuration changed within the margin
-/// of the boot, may hide a pending change: a forward gate refuses, and a
-/// rollback goes on with the persisted value and says so.
+/// An unreadable boot or file time may hide a pending change: a forward gate refuses, and a rollback goes on with the persisted value and says so.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn an_unreadable_boot_or_file_time_is_treated_as_pending() {
