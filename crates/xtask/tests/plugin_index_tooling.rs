@@ -32,7 +32,9 @@ use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer as _, SigningKey};
-use package::{index_signing_message, IndexEnvelope};
+use package::{
+    archive_digest, build_archive, index_signing_message, ArchiveEntry, IndexEnvelope, Limits,
+};
 use pohunek_test_support::env::TestEnv;
 
 const DAY: u64 = 24 * 60 * 60;
@@ -1390,6 +1392,49 @@ fn admission_entry(runtime: &str, package: &str, version: &str, digit: char, cor
 }
 
 impl Tooling {
+    /// Runs `index check-entry --stage core-floor` for `text` with the archive
+    /// at `archive` and returns the exit code with stdout and stderr.
+    fn check_floor(
+        &self,
+        text: &str,
+        archive: &Path,
+        core_version: &str,
+    ) -> (Option<i32>, String, String) {
+        let id = text
+            .lines()
+            .find_map(|line| line.strip_prefix("package_id = \""))
+            .and_then(|rest| rest.strip_suffix('"'))
+            .expect("package_id line");
+        let version = text
+            .lines()
+            .find_map(|line| line.strip_prefix("version = \""))
+            .and_then(|rest| rest.strip_suffix('"'))
+            .expect("version line");
+        let tree = self.path(&format!("floor-{id}-{version}"));
+        let file = tree.join(format!("official/{id}/{version}.toml"));
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, text).expect("entry");
+        let result = self.xtask(&[
+            "index",
+            "check-entry",
+            "--entries",
+            s(&tree),
+            "--existing",
+            s(&fixtures()),
+            "--core-version",
+            core_version,
+            "--stage",
+            "core-floor",
+            "--archive",
+            s(archive),
+        ]);
+        (
+            result.status.code(),
+            String::from_utf8_lossy(&result.stdout).into_owned(),
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        )
+    }
+
     /// Runs `index check-entry` for a tree that holds `text` as the only entry
     /// and returns the exit code with stdout and stderr.
     fn check_entry(
@@ -1752,6 +1797,391 @@ fn check_entry_orders_versions_as_semver_and_refuses_a_foreign_runtime_owner() {
     let (code, _, stderr) = tooling.check_entry(&aurora_for_muse, "schema", "0.40.0");
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("predicate=package-id-binding"), "{stderr}");
+}
+
+/// A runtime descriptor of the `vibe` shape (#2829): no `[fork]` table and
+/// no `requires`, so the only floor fact is the shape the 0.40.x core
+/// required. `fork` adds the 0.40-shaped table; `requires` replaces the
+/// requires line; `manifest` adds a detection manifest with the given body
+/// and the descriptor names it. `assign_fork` sets the raw value of
+/// `native_reference.assign_fork`; `None` omits the key. `fork_extra` is
+/// the raw `[fork]` body the 0.40.x `deny_unknown_fields` refuses; empty
+/// keeps the plain 0.40 shape.
+const FLOOR_RUNTIME: &str = "fixture";
+
+fn floor_descriptor(
+    fork: bool,
+    requires: Option<&str>,
+    manifest: bool,
+    assign_fork: Option<&str>,
+    fork_extra: &str,
+) -> String {
+    let mut text =
+        "schema = 1\nid = \"pohunek.runtime.fixture\"\nversion = \"0.1.0\"\nruntime_api = 1\n"
+            .to_owned();
+    if let Some(requires) = requires {
+        let _write = writeln!(text, "requires = [{requires}]");
+    }
+    let _write = write!(
+        text,
+        "\n[runtime]\nid = \"{FLOOR_RUNTIME}\"\nname = \"Fixture\"\nprogram = \"fixture\"\nargs = []\n"
+    );
+    if manifest {
+        text.push_str("detect_manifest = \"detect.toml\"\n");
+    }
+    text.push_str(
+        "\n[input]\nbracketed_paste = true\nsubmit_delay_ms = 0\ntext_policy = \"unrestricted\"\n\n\
+         [resume]\nsupported = false\nreference_kind = \"id\"\nargs = []\n\n\
+         [native_reference]\nstrategy = \"assigned\"\nlaunch_args = [\"{reference}\"]\n",
+    );
+    if let Some(assign_fork) = assign_fork {
+        let _write = writeln!(text, "assign_fork = {assign_fork}");
+    }
+    if fork {
+        text.push_str("\n[fork]\nsupported = true\n");
+        text.push_str(fork_extra);
+    }
+    text
+}
+
+/// Builds the canonical archive of the fixture descriptor (and `detect.toml`
+/// when `manifest` is given), writes it under `dir`, and returns its path and
+/// digest. The digest is the archive's own, so an entry built from it passes
+/// the stage's digest check unless the case corrupts it on purpose.
+fn floor_archive(
+    tooling: &Tooling,
+    name: &str,
+    fork: bool,
+    requires: Option<&str>,
+    manifest: Option<&str>,
+) -> (PathBuf, String) {
+    floor_archive_assign(tooling, name, fork, requires, manifest, None, "")
+}
+
+/// [`floor_archive`] plus the raw `native_reference.assign_fork` value: a
+/// bool is the shape cores before 0.41.0 accepted, anything else raises the
+/// floor to 0.41.0. `fork_extra` appends lines to the `[fork]` table.
+fn floor_archive_assign(
+    tooling: &Tooling,
+    name: &str,
+    fork: bool,
+    requires: Option<&str>,
+    manifest: Option<&str>,
+    assign_fork: Option<&str>,
+    fork_extra: &str,
+) -> (PathBuf, String) {
+    let mut entries = vec![ArchiveEntry {
+        path: "runtime.toml".to_owned(),
+        contents: floor_descriptor(fork, requires, manifest.is_some(), assign_fork, fork_extra)
+            .into_bytes(),
+        executable: false,
+    }];
+    if let Some(body) = manifest {
+        entries.push(ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            contents: body.as_bytes().to_vec(),
+            executable: false,
+        });
+    }
+    let bytes = build_archive(&entries, &Limits::DEFAULT).expect("canonical archive");
+    let digest = archive_digest(&bytes).expect("digest").to_string();
+    let path = tooling.path(name);
+    std::fs::write(&path, &bytes).expect("archive");
+    (path, digest)
+}
+
+/// An entry file for `check-entry --stage core-floor` whose digest is the
+/// archive's own.
+fn floor_entry(digest: &str, core: &str) -> String {
+    format!(
+        "package_id = \"pohunek.runtime.fixture\"\nruntime_id = \"fixture\"\nversion = \"0.1.0\"\n\
+         digest = \"{digest}\"\nurl = \"https://example.invalid/fixture.tar.zst\"\nplatforms = [\"x86_64-unknown-linux-gnu\"]\ncore = \"{core}\"\n\n\
+         [source]\nrepo = \"pohunekd/plugin-fixture\"\nrepo_id = 7\ntag = \"v0.1.0\"\n\
+         commit = \"cccccccccccccccccccccccccccccccccccccccc\"\nbuilt_with = \"v0.46.1\"\n"
+    )
+}
+
+#[test]
+fn check_floor_refuses_the_vibe_shape_below_0_41() {
+    let tooling = Tooling::new();
+    let (archive, digest) = floor_archive(&tooling, "vibe-shape.tar.zst", false, None, None);
+    // The red case of #2829: at `>=0.40.0` the 0.40.x loader requires a
+    // `[fork]` table this descriptor omits, so the floor stage refuses what
+    // `core-range` accepted when vibe 0.2.0 was first submitted at
+    // `>=0.40.0` (floor rule R1 raises the computed floor to 0.41.0).
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+
+    // From 0.41.0 the `[fork]` table is optional, so the same descriptor
+    // passes.
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+
+    // A 0.40-shaped `[fork]` table passes at 0.40.0: no fact raises the
+    // floor above the first index core.
+    let (archive, digest) = floor_archive(&tooling, "with-fork.tar.zst", true, None, None);
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.40.0 computed_floor=0.40.0\n"
+    );
+}
+
+#[test]
+fn check_floor_takes_the_floor_from_required_features() {
+    let tooling = Tooling::new();
+    // `prompt-arg-word-paste-v1` has `since` 0.44.0 in the feature registry.
+    let (archive, digest) = floor_archive(
+        &tooling,
+        "feature-floor.tar.zst",
+        true,
+        Some("\"prompt-arg-word-paste-v1\""),
+        None,
+    );
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.44.0"), "{stderr}");
+
+    let text = floor_entry(&digest, ">=0.44.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.44.0 computed_floor=0.44.0\n"
+    );
+}
+
+#[test]
+fn check_floor_reports_a_declared_floor_above_the_computed_one() {
+    let tooling = Tooling::new();
+    // The opencode/agy shape of #2829: the declared floor copies `built_with`
+    // (0.46.1) while the descriptor's facts compute to 0.44.0. The stage
+    // accepts and prints both bounds; the workflow warns on the gap.
+    let (archive, digest) = floor_archive(
+        &tooling,
+        "too-high.tar.zst",
+        true,
+        Some("\"prompt-arg-word-paste-v1\""),
+        None,
+    );
+    let text = floor_entry(&digest, ">=0.46.1");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.46.1 computed_floor=0.44.0\n"
+    );
+}
+
+#[test]
+fn check_floor_refuses_manifest_keys_no_gate_enforces() {
+    let tooling = Tooling::new();
+    // `authority_from` belongs to `program-status-gate-v1` on paper, but the
+    // loader does not enforce that ownership (ruling R3), and the 0.40.x
+    // manifest structs are `deny_unknown_fields`. A `[fork]` table is present
+    // so only the manifest key raises the floor.
+    let manifest = "[program_status]\napp = \"fixture\"\nauthority_from = \"0.41.0\"\n";
+    let (archive, digest) =
+        floor_archive(&tooling, "manifest-r3.tar.zst", true, None, Some(manifest));
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+}
+
+#[test]
+fn check_floor_refuses_a_non_bool_assign_fork_below_0_41() {
+    let tooling = Tooling::new();
+    // `native_reference.assign_fork` was a bool until 0.41.0 widened it to
+    // any value; a `[fork]` table is present so only the value type raises
+    // the floor (floor rule R2).
+    let (archive, digest) = floor_archive_assign(
+        &tooling,
+        "assign-fork.tar.zst",
+        true,
+        None,
+        None,
+        Some("\"fork\""),
+        "",
+    );
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+    assert!(
+        stderr.contains("value-type native_reference.assign_fork"),
+        "{stderr}"
+    );
+
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+
+    // A bool is the shape the 0.40.x cores accepted, so it does not raise
+    // the floor.
+    let (archive, digest) = floor_archive_assign(
+        &tooling,
+        "assign-fork-bool.tar.zst",
+        true,
+        None,
+        None,
+        Some("true"),
+        "",
+    );
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.40.0 computed_floor=0.40.0\n"
+    );
+}
+
+#[test]
+fn check_floor_refuses_a_below_authority_rule_below_0_41() {
+    let tooling = Tooling::new();
+    // A rule carrying `below_authority` needs cores from 0.41.0, whose
+    // manifest structs carry the key (floor rule R3b); a `[fork]` table is
+    // present so only the manifest key raises the floor.
+    let manifest = "[[rules]]\ninterpret = \"prompt\"\nbelow_authority = \"0.41.0\"\n";
+    let (archive, digest) =
+        floor_archive(&tooling, "manifest-r3b.tar.zst", true, None, Some(manifest));
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+    assert!(
+        stderr.contains("manifest-key rules.below_authority"),
+        "{stderr}"
+    );
+
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+}
+
+#[test]
+fn check_floor_refuses_a_fork_table_with_an_unknown_key_below_0_41() {
+    let tooling = Tooling::new();
+    // The 0.40.x `RawFork` is `#[serde(deny_unknown_fields)]`: a `[fork]`
+    // table with any key outside `supported`/`args` does not load there,
+    // so only the extra key raises the floor (floor rule R1).
+    let (archive, digest) = floor_archive_assign(
+        &tooling,
+        "fork-extra.tar.zst",
+        true,
+        None,
+        None,
+        None,
+        "note = \"x\"\n",
+    );
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+    assert!(stderr.contains("table-shape fork"), "{stderr}");
+
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+}
+
+#[test]
+fn floor_rules_snapshot_stays_append_only() {
+    // The snapshot's row order and text are the append-only contract (like
+    // `features.txt`): editing an existing row fails here, only appending a
+    // new row at the end is allowed.
+    let recorded: Vec<&str> = include_str!("../../daemon/src/agent/host/fixtures/floor-rules.txt")
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .collect();
+    let baseline = [
+        "0.41.0 table-shape fork",
+        "0.41.0 value-type native_reference.assign_fork",
+        "0.41.0 manifest-key program_status.authority_from",
+        "0.41.0 manifest-key rules.below_authority",
+    ];
+    assert!(
+        recorded.len() >= baseline.len(),
+        "floor-rules.txt lost a row: {recorded:?}"
+    );
+    for (index, expected) in baseline.iter().enumerate() {
+        assert_eq!(
+            recorded[index], *expected,
+            "floor-rules.txt row {index} changed; append a new row instead of editing"
+        );
+    }
+}
+
+#[test]
+fn check_floor_refuses_an_archive_that_differs_from_the_entry_digest() {
+    let tooling = Tooling::new();
+    let (archive, _) = floor_archive(&tooling, "digest.tar.zst", true, None, None);
+    // The entry names a different digest than the archive carries: the stage
+    // refuses before it parses anything.
+    let text = floor_entry(&format!("sha256:{}", "d".repeat(64)), ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(
+        stderr.contains("differs from the entry's digest"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn check_floor_prints_the_context_floor_without_descriptor_rules() {
+    let tooling = Tooling::new();
+    let text = context_entry_text("floor", '5');
+    // A context entry has no runtime descriptor: the stage opens no archive,
+    // so a path that does not exist is fine.
+    let missing = tooling.path("no-archive.tar.zst");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.42.0 computed_floor=0.42.0 (no descriptor rules)\n"
+    );
 }
 
 #[test]

@@ -1,0 +1,29 @@
+# Floor rules: descriptor schema changes no feature gate expresses.
+#
+# One row per line: `<since> <kind> <dotted path>`. A row records a schema
+# change that an older core cannot parse, but that the feature mechanism
+# cannot express: the change is a relaxation (a key that became optional) or
+# a widening (a value that stopped being a bool), or a manifest key whose
+# feature ownership the loader does not enforce. `xtask index check-entry
+# --stage core-floor` raises the computed floor of an entry whose descriptor
+# (or its detection manifest) meets a row's condition to the row's `since`.
+#
+# `kind` is a closed set evaluated by xtask code:
+# - `table-shape <path>`: the table at `path` is absent, or is not shaped
+#   like the form the `since` version releases. The only known case is the
+#   required `[fork]` table of cores 0.40.x, which became optional in 0.41.0.
+# - `value-type <path>`: the value at `path` is present and not of the type
+#   older cores required. The only known case is
+#   `native_reference.assign_fork`, a bool until 0.41.0 widened it to any.
+# - `manifest-key <path>`: the detection manifest holds the key at `path`.
+#   The manifest structs are `deny_unknown_fields`, so a core without the
+#   key refuses the manifest outright.
+#
+# Rows are append-only, like `features.txt`. New rows are expected only
+# until the descriptor key-set guard (#2829 PR 2) lands: from then on every
+# schema change goes through a feature gate, and the floor follows from
+# `requires` alone.
+0.41.0 table-shape fork
+0.41.0 value-type native_reference.assign_fork
+0.41.0 manifest-key program_status.authority_from
+0.41.0 manifest-key rules.below_authority

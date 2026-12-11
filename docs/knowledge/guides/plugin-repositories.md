@@ -396,7 +396,16 @@ install by id.
     decide integrity.
 - The pure predicates of an added entry are `cargo xtask index check-entry
   --entries <tree of the entry> --existing <admitted tree> --core-version
-  <X.Y.Z> --stage schema|core-range`, built at the pinned core tag. Stage
+  <X.Y.Z> --stage schema|core-range|core-floor`, built at the pinned core
+  tag. Stage `core-floor` additionally takes `--archive <FILE>` (accepted
+  only with that stage): it verifies the archive against the entry's digest
+  before parsing, computes the floor from the descriptor's `requires`, its
+  `runtime_api` and `fixtures/floor-rules.txt`, and refuses with
+  `predicate=core-floor` when the range admits a core below that floor. On
+  success it prints `lower_bound=` and `computed_floor=`; a declared floor
+  above the computed one passes, and the admission workflow warns on the
+  gap. A context entry prints `computed_floor=0.42.0` and the note `no
+  descriptor rules`. Stage
   `schema` enforces the identity binding (`check_identity_binding` in
   `crates/xtask/src/plugin_index/admit.rs`): a runtime entry's package id is
   `pohunek.runtime.` plus the runtime id, a context entry's is
@@ -409,7 +418,7 @@ install by id.
   read -r`, never for `eval`. Stage `core-range`
   refuses a range that does not parse, names a pre-release, does not admit the
   pinned core or admits a core below `0.40.0`. A refusal exits 1 and prints
-  `predicate=<name>: <detail>`, where `<name>` is one of `schema`, `existing-tree`, `package-id-binding`, `refused-runtime-id`, `url-charset`, `identity-conflict`, `duplicate-digest`, `version-not-semver`, `version-not-release`, `duplicate-version`, `version-not-greater`, `core-range-unparsed`, `core-prerelease`, `core-excludes-core-tag`, `core-lower-bound` (the `Predicate` enum in
+  `predicate=<name>: <detail>`, where `<name>` is one of `schema`, `existing-tree`, `package-id-binding`, `refused-runtime-id`, `url-charset`, `identity-conflict`, `duplicate-digest`, `version-not-semver`, `version-not-release`, `duplicate-version`, `version-not-greater`, `core-range-unparsed`, `core-prerelease`, `core-excludes-core-tag`, `core-lower-bound`, `core-floor` (the `Predicate` enum in
   `crates/xtask/src/plugin_index/admit.rs`).
 - Without admission, an owner can still install a published archive by its
   digest (community tier); such an install is refused a runtime id the daemon
