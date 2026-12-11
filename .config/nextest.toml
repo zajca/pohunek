@@ -56,6 +56,7 @@ test-group = 'unreadable-holders'
 include = [
   { path = "debug/pohunek-sessiond", relative-to = "target", depth = 0, on-missing = "error" },
   { path = "debug/pohunek-test-reaper", relative-to = "target", depth = 0, on-missing = "error" },
+  { path = "debug/pohunekd", relative-to = "target", depth = 0, on-missing = "error" },
 ]
 
 [profile.ci]
