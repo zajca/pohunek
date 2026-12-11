@@ -548,22 +548,6 @@ on rather than skipped: running a job that was not required is safe, skipping
 one that was required is not. A pull request, the schedule and a dispatch never
 take this path.
 
-If an allowlisted job body, the called `upgrade.yml` or the workflow text
-before `jobs:` changes, the reuse guard fails (`job <id> changed: re-check
-its reuse eligibility, then update its pin`, or `workflow preamble ...
-changed` for the text before `jobs:`). In the same commit, re-check that
-every event/input line of the job still reads the same on all reuse paths
-(full-selection pull request, tier=main dispatch and main push — three paths),
-update the body's
-sha256 in `scripts/tests/reuse_pins.py` (`PINNED_BODY_HASHES`, `PINNED_CALLEE`
-for `upgrade.yml`, `PINNED_PREAMBLE` for the text before `jobs:`), and extend
-`EVALUATION_TABLE` for every new token-reading line of a job body;
-`failure()` reads false there: a reused leg was green. The pins and the table
-are checked-in data, never regenerated from the workflow under test. A
-token-reading line whose values on the two paths differ fails the guard: the
-job leaves `scripts/ci-reuse.json`. An entry no pinned body holds fails the
-guard too: delete the entry.
-
 **Step bounds.** Every step that waits on a network or a local archive has an
 upper bound that fails the job with an error. The mold install is always the
 `.github/actions/setup-mold` composite (never an inline `apt-get`): curl has

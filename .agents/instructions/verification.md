@@ -1062,7 +1062,7 @@ is the loop that shares its build with the gates.
 The script may select more than the reviewed rules, never less: the xtask unit
 test `the_script_selects_a_superset_of_the_reviewed_rules` compares both over
 every tracked path, so a new rule the script does not know fails there instead
-of silently dropping tests from the loop. Its own unit tests are
+of silently dropping tests from the loop. Its own end-to-end scenarios are
 `scripts/tests/test_affected.py`.
 `cargo xtask affected guard` checks that every repository path the test code
 reads through `pohunek_test_support::workspace_root()` or `manifest_dir()`
