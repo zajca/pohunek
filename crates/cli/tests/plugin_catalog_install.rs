@@ -26,7 +26,7 @@ use package::{
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::fs::{write_executable, write_file};
 use pohunek_test_support::spawned_daemon::use_test_host_view_tokio;
-use pohunek_test_support::wait::wait_until;
+use pohunek_test_support::wait::{guard, wait_until, HANG_GUARD};
 use pohunek_test_support::{bin_exe, worker_binary};
 use protocol::{PackageId, PackageVersion, RuntimeId};
 use serde_json::{json, Value};
@@ -302,22 +302,26 @@ impl Install {
             .env
             .tokio_command(pohunek_test_support::bin_exe("pohunek"));
         command.args(arguments).envs(extra.iter().copied());
-        tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
-            .await
-            .expect("timeout")
-            .expect("run pohunek")
+        guard(
+            &format!("the pohunek child for {arguments:?} to exit (hang guard {HANG_GUARD:?})"),
+            command.output(),
+        )
+        .await
+        .expect("run pohunek")
     }
 
     pub(crate) async fn json(&self, arguments: &[&str]) -> (i32, Value) {
         let mut all = arguments.to_vec();
         all.push("--json");
-        let output = self
-            .env
-            .tokio_command(bin_exe("pohunek"))
-            .args(&all)
-            .output()
-            .await
-            .expect("run the pohunek binary");
+        let output = guard(
+            &format!("the pohunek child for {all:?} to exit (hang guard {HANG_GUARD:?})"),
+            self.env
+                .tokio_command(bin_exe("pohunek"))
+                .args(&all)
+                .output(),
+        )
+        .await
+        .expect("run the pohunek binary");
         let document = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
             panic!(
                 "stdout of {all:?} is one JSON document ({error}): {} / {}",

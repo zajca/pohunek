@@ -24,6 +24,9 @@ use package::{
     SignedRevocations, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
 };
 use pohunek_test_support::catalog::{host_platform, key_id, ANY_CORE};
+use std::time::Duration;
+
+use pohunek_test_support::wait::{wait_for_child_within, HANG_GUARD};
 use protocol::{PackageId, PackageVersion};
 
 /// Package id of the assistant context package.
@@ -323,6 +326,12 @@ fn serve(stream: TcpStream, state: &ServerState) {
         .and_then(|()| stream.flush());
 }
 
+fn drain_pipe<R: std::io::Read>(mut pipe: R) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    bytes
+}
+
 /// Runs `pohunek assistant` with `arguments` against the index at `url` and
 /// returns the exit code, the JSON document on stdout and the text on stderr.
 ///
@@ -331,6 +340,20 @@ fn serve(stream: TcpStream, state: &ServerState) {
 /// session, so the agent needs no binary, and the run still plans the
 /// assistant package through the official index path (`index_url: None`).
 pub(crate) fn run_assistant(
+    env: &pohunek_test_support::env::TestEnv,
+    url: &str,
+    arguments: &[&str],
+) -> (i32, serde_json::Value, String) {
+    run_assistant_within(HANG_GUARD, env, url, arguments)
+}
+
+/// [`run_assistant`] with the child wait bounded by `ceiling` instead of
+/// [`HANG_GUARD`], for a leg of a multi-leg test whose remaining
+/// whole-test budget is smaller than `HANG_GUARD` (see
+/// `wait_for_child_within`). The ceiling bounds only the blocking child
+/// wait; the whole leg is additionally bounded by the caller's guard.
+pub(crate) fn run_assistant_within(
+    ceiling: Duration,
     env: &pohunek_test_support::env::TestEnv,
     url: &str,
     arguments: &[&str],
@@ -345,12 +368,46 @@ pub(crate) fn run_assistant(
     ];
     full.extend(arguments.iter().copied());
     full.push("--json");
-    let output = env
+    let mut child = env
         .command(pohunek_test_support::bin_exe("pohunek"))
         .args(&full)
         .env("POHUNEK_TEST_OFFICIAL_INDEX_URL_V2", url)
-        .output()
-        .expect("run pohunek assistant");
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn the pohunek child for {full:?}: {error}"));
+    // Drain both pipes on threads so a child filling a pipe cannot wedge
+    // while this thread polls for its exit; the poll names the invocation
+    // if the child never exits.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = stdout_pipe
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_pipe(pipe)));
+    let stderr_thread = stderr_pipe
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_pipe(pipe)));
+    let status = wait_for_child_within(
+        ceiling,
+        &format!("the pohunek child for {full:?} to exit (hang guard {ceiling:?})"),
+        &mut child,
+    )
+    .unwrap_or_else(|error| panic!("wait for the pohunek child for {full:?}: {error}"));
+    let stdout = stdout_thread.map_or_else(Vec::new, |thread| {
+        thread
+            .join()
+            .unwrap_or_else(|_| panic!("join the stdout reader for {full:?}"))
+    });
+    let stderr = stderr_thread.map_or_else(Vec::new, |thread| {
+        thread
+            .join()
+            .unwrap_or_else(|_| panic!("join the stderr reader for {full:?}"))
+    });
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
     let document: serde_json::Value =
         serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
             panic!(
