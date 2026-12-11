@@ -2811,8 +2811,8 @@ fn assert_unreadable_drop_in_directory_is_an_error(own: &std::path::Path, unit: 
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(own, std::fs::Permissions::from_mode(0o000)).expect("lock");
+    let _own_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(own);
     let unreadable = async_io::block_on(unit_environment(unit, CALL_TIMEOUT));
-    std::fs::set_permissions(own, std::fs::Permissions::from_mode(0o755)).expect("unlock");
     assert!(
         matches!(unreadable, Err(Error::Operation { .. })),
         "{unreadable:?}"

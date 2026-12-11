@@ -23427,12 +23427,12 @@ async fn retention_sweep_counts_a_removal_it_could_not_complete() {
     // it cannot write makes the real removal fail.
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o500))
         .expect("make the data directory read-only");
+    let data_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&data_dir);
     let result = registry
         .sweep_retention(&protocol::SessionRetentionParams::default())
         .await
         .expect("sweep");
-    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))
-        .expect("restore the data directory");
+    drop(data_mode);
 
     assert_eq!(result.eligible, 1, "{result:?}");
     assert_eq!(result.removed, 0, "{result:?}");
@@ -24311,9 +24311,9 @@ async fn a_failed_record_delete_keeps_the_journals_until_the_replay_completes() 
     let (directory, _root) = journal_directory_of(&registry, &session.id);
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o500))
         .expect("make the store directory read-only");
+    let data_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&data_dir);
     let failed = registry.remove(&session.id).await;
-    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))
-        .expect("restore the store directory");
+    drop(data_mode);
     let failed = failed.expect_err("the record cannot be deleted");
     assert_eq!(failed.code, "session_store_failed", "{failed:?}");
     assert!(directory.is_dir(), "the journals outlive a failed delete");
@@ -24469,12 +24469,12 @@ async fn retention_sweep_reports_a_worktree_it_could_not_delete() {
     // read the checkout.
     fs::set_permissions(&worktree_root, fs::Permissions::from_mode(0o500))
         .expect("make the worktree root read-only");
+    let root_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&worktree_root);
     let result = registry
         .sweep_retention(&protocol::SessionRetentionParams::default())
         .await
         .expect("sweep");
-    fs::set_permissions(&worktree_root, fs::Permissions::from_mode(0o700))
-        .expect("restore the worktree root");
+    drop(root_mode);
 
     assert_eq!(result.removed, 1, "{result:?}");
     assert_eq!(
@@ -27231,6 +27231,7 @@ async fn failed_commit_stop_and_retire_keep_the_session_reconnecting() {
     // The final commit of the registration must fail...
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o500))
         .expect("read-only store directory");
+    let data_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&data_dir);
     // ... the best-effort stop must hit a dying worker, and the retire must
     // be answered by an unavailable manager.
     supervisor.script_retire_unavailable(service_id.clone());
@@ -27290,8 +27291,7 @@ async fn failed_commit_stop_and_retire_keep_the_session_reconnecting() {
     );
     // The store refuses non-private directories, so the fixture restores the
     // mode before reading back the record the branch kept.
-    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))
-        .expect("restore store directory");
+    drop(data_mode);
     assert_eq!(
         stored_record(&store_path, &session_id).runtime.generation,
         record.runtime.generation,

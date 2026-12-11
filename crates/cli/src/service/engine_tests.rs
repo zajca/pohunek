@@ -4558,8 +4558,7 @@ async fn a_rollback_to_another_version_without_a_journaled_default_refuses_befor
     );
 }
 
-/// A rollback goes on with launchd's standard `PATH` as a stand-in when the
-/// persisted configuration cannot be read; a forward gate refuses.
+/// A rollback goes on with launchd's standard `PATH` when the persisted configuration cannot be read; a forward gate refuses.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn an_unreadable_persisted_configuration_does_not_strand_a_rollback() {
@@ -4567,6 +4566,7 @@ async fn an_unreadable_persisted_configuration_does_not_strand_a_rollback() {
 
     let unreadable = |domain: &std::path::Path| {
         date(domain, Modified::BeforeBoot).expect("date");
+        let _domain_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(domain);
         std::fs::set_permissions(domain, std::fs::Permissions::from_mode(0o000))
             .expect("permissions");
     };
