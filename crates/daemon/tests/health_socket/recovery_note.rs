@@ -139,7 +139,9 @@ impl NoteRig {
     /// very byte a submitted note ends with. The `report` handshake reads
     /// the same bytes back: a lone carriage return (or newline) ends the
     /// line, since a cooked `read` would wait past it, and the bracketed
-    /// paste framing is stripped before the hook sees the command.
+    /// paste framing is stripped before the hook sees the command. A failed
+    /// `stty` ends the launch with a named error on its terminal instead of
+    /// leaving the cooked mode to swallow the submit byte until the guard.
     const STUB: &'static str = r#"#!/bin/bash
 FIXTURE=$CRASH_NOTE_FIXTURE
 CAPTURE=$FIXTURE/stdin.bin
@@ -147,7 +149,10 @@ LAUNCHES=$FIXTURE/launches.log
 GATE=$FIXTURE/gate
 ACK=$CRASH_NOTE_ACK
 HOOK=$CLAUDE_CONFIG_DIR/hooks/pohunek-agent-state.sh
-stty raw -echo 2>/dev/null
+if ! stty raw -echo; then
+  printf 'fake note agent: stty raw -echo failed\n' >&2
+  exit 1
+fi
 FIRST=1
 [ -s "$LAUNCHES" ] && FIRST=0
 printf 'launch\n' >> "$LAUNCHES"
@@ -168,6 +173,10 @@ while dd bs=1 count=1 2>/dev/null | tee -a "$CAPTURE" > "$FIXTURE/byte.tmp" && [
         reference=$(printf '%s' "$reference" | tr -d '\r\n')
         printf '{"session_id":"%s","source":"%s"}' "$reference" "$source" | /bin/sh "$HOOK" session 2>/dev/null
         printf '%s\n' "$reference" >> "$ACK" ;;
+      *'drained '*)
+        drained=${text##*drained }
+        drained=${drained# }
+        printf '%s\n' "$drained" >> "$ACK" ;;
     esac
   else LINEBUF=$LINEBUF$chunk; fi
 done
@@ -203,7 +212,8 @@ done
         // long-lived fixture agent is. The copy goes through `copy_shell_image`
         // like that image: a raw copy of a platform binary such as
         // `/usr/bin/python3` is killed on launch by macOS, while the probe in
-        // `copy_shell_image` re-signs the copy ad hoc until it runs.
+        // `copy_shell_image` re-signs the copy ad hoc once, when the kernel
+        // kills the copy, and never on a copy that runs as copied.
         let image_dir = setup.join("image");
         std::fs::create_dir(&image_dir).expect("create the fake agent image directory");
         let image = image_dir.join("claude");
@@ -212,16 +222,16 @@ done
         let program = setup.join("claude");
         write_executable(
             &program,
-            &official_runtimes::python_agent_launcher("claude", &script)
-                .replace("/usr/bin/python3", &image.display().to_string()),
+            &official_runtimes::shell_agent_launcher("claude", &image),
         );
         let profile = rig.agents.join(format!("{NOTE_PROFILE}.toml"));
         std::fs::write(
             &profile,
             format!(
-                "base = \"claude\"\n{}program = {}\n[env]\nCLAUDE_CONFIG_DIR = {}\nCRASH_NOTE_FIXTURE = {}\nCRASH_NOTE_ACK = {}\n{}",
+                "base = \"claude\"\n{}program = {}\nargs = [{}]\n[env]\nCLAUDE_CONFIG_DIR = {}\nCRASH_NOTE_FIXTURE = {}\nCRASH_NOTE_ACK = {}\n{}",
                 official_runtimes::profile_pin("claude"),
                 toml::Value::String(program.display().to_string()),
+                toml::Value::String(script.display().to_string()),
                 toml::Value::String(rig.config_home.display().to_string()),
                 toml::Value::String(setup.display().to_string()),
                 toml::Value::String(rig.ack_log.display().to_string()),
@@ -400,17 +410,50 @@ fn after<'a>(text: &'a str, marker: &str) -> &'a str {
         .trim_end_matches('\r')
 }
 
-/// The text the fake agent read, without the submit byte of a submitted note.
+/// The raw capture as text, for the scenarios that read a submitted note.
 ///
-/// The fixture's runtime takes no bracketed paste, so the note reaches it as
-/// plain text and one carriage return submits it.
+/// The fixture's runtime takes no bracketed paste, so a submitted note
+/// reaches it as plain text and one carriage return submits it; the caller
+/// asserts that byte explicitly on the raw capture.
 fn note_body(captured: &[u8]) -> String {
     let text = std::str::from_utf8(captured).expect("the note is UTF-8");
     assert!(
         !text.contains('\u{1b}'),
         "the note carries no terminal framing: {text:?}"
     );
-    text.trim_end_matches('\r').to_owned()
+    text.to_owned()
+}
+
+/// The token a scenario writes after the prefilled note to prove the agent
+/// drained its input: the fake agent appends it to the ack log line by line,
+/// so once the token is acked every byte before it has been read.
+const DRAINED_TOKEN: &str = "drained-note";
+
+/// Waits until the fake agent has read every byte ahead of a `drained`
+/// sentinel the scenario typed after the note, then returns the raw
+/// capture.
+///
+/// PTY writes from one session are ordered, and the agent reads them in
+/// order, so the acked token proves the note ahead of it was drained —
+/// the capture is complete, and a stray carriage return on the prefill
+/// would still be in it. The daemon's waiting input path (`session.input`
+/// held until the agent is input-ready) is what orders the scenario's
+/// sentinel behind the note delivery, so no real-time wait is involved.
+/// The sentinel arrives on the prefill's own line — the prefill submits
+/// nothing — so the stub acks it off the accumulated line, and the raw
+/// capture shows the two texts back to back with no byte between them.
+async fn drained_capture(rig: &mut NoteRig, id: &SessionId) -> String {
+    let sentinel = format!("drained {DRAINED_TOKEN}");
+    let submitted = input_session(&mut rig.rig.control, id, &sentinel).await;
+    assert!(submitted.accepted, "the drain sentinel is accepted");
+    read_file_until(&rig.rig.ack_log, DRAINED_TOKEN.as_bytes()).await;
+    let captured = rig.captured();
+    let text = std::str::from_utf8(&captured).expect("the capture is UTF-8");
+    assert!(
+        !text.contains('\u{1b}'),
+        "the note carries no terminal framing: {text:?}"
+    );
+    text.to_owned()
 }
 
 /// The default note is submitted, and it names the values of the record it
@@ -439,7 +482,12 @@ async fn the_default_note_is_submitted_with_the_values_of_the_lost_runtime() {
     );
 
     let captured = rig.captured_until(b"\r").await;
-    let body = note_body(&captured);
+    let raw_body = note_body(&captured);
+    assert!(
+        raw_body.ends_with('\r') && !raw_body[..raw_body.len() - 1].contains('\r'),
+        "the submitted note ends with its one submit byte: {raw_body:?}"
+    );
+    let body = raw_body.trim_end_matches('\r');
     let detected = runtime
         .loss_detected_at
         .clone()
@@ -464,15 +512,15 @@ async fn the_default_note_is_submitted_with_the_values_of_the_lost_runtime() {
         assert!(body.contains(needle.as_str()), "{needle:?} in {body:?}");
     }
     assert_eq!(
-        between(&body, "cause=", " code="),
+        between(body, "cause=", " code="),
         runtime.loss_message(),
         "the cause is the readable verdict of the loss",
     );
     assert!(
-        !between(&body, "code=", " activity=").is_empty(),
+        !between(body, "code=", " activity=").is_empty(),
         "the loss carries a machine code: {body:?}",
     );
-    OffsetDateTime::parse(after(&body, "recovered="), &Rfc3339)
+    OffsetDateTime::parse(after(body, "recovered="), &Rfc3339)
         .expect("the recovered at instant is RFC 3339");
     rig.rig.abandon().await;
 }
@@ -495,11 +543,14 @@ async fn a_prefilled_note_is_typed_without_a_submit() {
     assert_eq!(resumed.recovery_note, Some(RecoveryNoteState::Pending));
     rig.settled(&id, RecoveryNoteState::Prefilled).await;
 
-    let note = format!("note {}", id.0);
-    let captured = rig.captured_until(note.as_bytes()).await;
+    rig.captured_until(format!("note {}", id.0).as_bytes())
+        .await;
+    // The sentinel drains the input, so the raw capture is complete: a
+    // stray carriage return on the prefill would still be in it.
+    let raw = drained_capture(&mut rig, &id).await;
     assert_eq!(
-        note_body(&captured),
-        note,
+        raw,
+        format!("note {}drained {DRAINED_TOKEN}\r", id.0),
         "the prefill carries no submit byte",
     );
     rig.rig.abandon().await;
@@ -538,9 +589,16 @@ async fn a_note_reaches_the_agent_only_after_it_shows_readiness() {
 
     rig.open_gate();
     rig.settled(&id, RecoveryNoteState::Prefilled).await;
-    let note = format!("held {}", id.0);
-    let captured = rig.captured_until(note.as_bytes()).await;
-    assert_eq!(note_body(&captured), note, "the note follows the prompt");
+    rig.captured_until(format!("held {}", id.0).as_bytes())
+        .await;
+    // The sentinel drains the input, so the raw capture is complete: a
+    // stray carriage return on the prefill would still be in it.
+    let raw = drained_capture(&mut rig, &id).await;
+    assert_eq!(
+        raw,
+        format!("held {}drained {DRAINED_TOKEN}\r", id.0),
+        "the note follows the prompt without a submit byte",
+    );
     rig.rig.abandon().await;
 }
 
@@ -826,7 +884,7 @@ async fn an_edited_profile_note_neither_changes_the_profile_nor_blocks_resume() 
     let note = format!("edited note {}", id.0);
     let captured = rig.captured_until(note.as_bytes()).await;
     assert_eq!(
-        note_body(&captured),
+        note_body(&captured).trim_end_matches('\r'),
         note,
         "the resume renders the note the profile names now",
     );

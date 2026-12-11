@@ -153,12 +153,14 @@ pub fn write_executable(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> Re
 /// probed by running it with no arguments, and only a copy the kernel killed
 /// is re-signed ad hoc, the signature every non-platform executable on macOS
 /// carries; a copy that runs as copied is never modified, and no other host
-/// re-signs anything. The probe checks only whether the copy starts: a shell
-/// waits for input on its terminal, which the probe gives it none of, so it
-/// exits at once, and an interpreter exits at once too, though not
-/// necessarily with success — Python without a script and stdin names the
-/// missing input and exits non-zero — so the probe reports only a start
-/// the kernel took by signal, and an ordinary exit is never a kill.
+/// re-signs anything. The probe checks only whether the copy starts: it
+/// runs with no arguments and stdin on `/dev/null` (not closed, and with no
+/// terminal), so a shell reads end-of-file at once and exits, and an
+/// interpreter exits at once too, though not necessarily with success —
+/// Python without a script names the missing input and exits non-zero — so
+/// the probe reports only a start the kernel took by signal, and any exit
+/// without a signal, whatever its code, counts as a start and is never a
+/// kill.
 ///
 /// # Errors
 ///
@@ -220,10 +222,10 @@ fn run_tool(command: &mut Command, what: &str) -> Result<()> {
 }
 
 /// Whether the kernel kills the image at `path` when it starts: runs it with
-/// no arguments and stdin closed, and reports a termination by signal. Only
-/// the signal matters: an image that starts and exits however it exits — a
-/// shell on the closed stdin, Python naming its missing script — was not
-/// killed.
+/// no arguments and stdin on `/dev/null`, and reports a termination by
+/// signal. Only the signal matters: any exit without a signal counts as a
+/// start, whatever its code — a shell on the end-of-file stdin, Python
+/// naming its missing script — and was not killed.
 ///
 /// # Errors
 ///

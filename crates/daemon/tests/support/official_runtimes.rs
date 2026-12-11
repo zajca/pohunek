@@ -427,6 +427,22 @@ pub(crate) fn python_agent_launcher(runtime: &str, script: &Path) -> String {
     )
 }
 
+/// A POSIX shell launcher for a fake `runtime` agent whose image is the
+/// shell `image`: it answers the version probe of the official package with
+/// [`supported_banner`] and otherwise execs `image` in place, so the
+/// session child keeps its pid.
+///
+/// The image is the interpreter the agent script itself names (its own
+/// shebang), so the launcher takes no script argument: the caller passes
+/// the script as the agent's `args`.
+pub(crate) fn shell_agent_launcher(runtime: &str, image: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{}exec '{}' \"$@\"\n",
+        sh_version_answer(runtime),
+        image.display()
+    )
+}
+
 /// The profile keys that pin a host profile over `runtime` to the official
 /// package [`OfficialCatalog::install`] installs for it.
 pub(crate) fn profile_pin(runtime: &str) -> String {

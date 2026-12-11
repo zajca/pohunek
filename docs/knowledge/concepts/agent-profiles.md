@@ -390,7 +390,13 @@ The caller's opt-out (`recovery_note: false` on `session.resume`,
 `[recovery_note]` is deliberately not part of the profile revision: editing it,
 or adding it to a profile that had none, takes effect on the next resume of an
 already launched session without `--accept-profile-change`. The revision covers
-the launch shape, and the note only changes what a relaunch is told. A preset
+the launch shape, and the note only changes what a relaunch is told. The
+exclusion is a byte cut, so it holds only for the layouts the cut claims: a
+standard `[recovery_note]` table (with the blank-line separator directly above
+its header), an inline table, or dotted `recovery_note.…` lines on consecutive
+lines leave no trace in the revision. A dotted table scattered among other
+keys, and any other edit to the file around the table (a comment or blank line
+added as its own line, a moved table), still moves the revision. A preset
 may carry the table too and merges it key by key over its parent's.
 
 ## Creating a profile
