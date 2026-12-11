@@ -16,6 +16,7 @@ workspace (rooted at the repository root, spanning `sdk/ts/*`) for the TypeScrip
 | `crates/client` | Rust SDK: typed errors, transports, attach helpers. |
 | `crates/daemon` | `pohunekd`: public control plane, logical session registry, reconciliation, detection, notifications. |
 | `crates/host-state` | `pohunek-host-state`: owner-private durable host-state filesystem primitives and the strict identity, approval-key and governance record codecs (internal, `publish = false`). |
+| `crates/native-session` | `pohunek-native-session`: native session references, launch templates, and reference strategies and existence checks (internal, `publish = false`). |
 | `crates/worker-protocol` | Versioned owner-private daemon-to-worker protocol and framing. |
 | `crates/session-worker` | `pohunek-sessiond`: one durable PTY runtime owner per live session. |
 | `crates/cli` | `pohunek`: every command over the control protocol; its `prompt` module is the shared prompt rendering and `link.*` metadata schema. |
