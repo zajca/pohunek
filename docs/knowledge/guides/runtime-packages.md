@@ -155,8 +155,16 @@ red, because `FEATURE_REQUIRED_KEYS` never changes a key's serde status.
 A brand-new required key needs a newly gated optional parent table: the
 parent row must be the first row at its path (any earlier row — a landing
 row re-stated after the block, a new shape identity on a landing path,
-or an earlier post-landing row — means the table already exists), and an
-array of tables counts as the parent of its item keys. The
+or an earlier post-landing row — means the table already exists), an
+array of tables counts as the parent of its item keys, and the parent's
+feature must not yet be released (its `since` is greater than the core
+version), so a table an earlier released change appended cannot pose as
+the new parent. The three snapshots (`features.txt`, `floor-rules.txt`,
+`descriptor-keys.txt`) are also append-only against the merge base:
+`cargo xtask snapshot-append-only` in the `docs` CI job requires every
+data row at the merge base to be a prefix of the head file, so editing a
+row together with its source, moving a landing row, or inserting above
+one fails even though the in-tree guards compare the edited tree. The
 guard is a compile-time/test-time schema snapshot in the style of the
 feature table; it never refuses a published descriptor at load.
 

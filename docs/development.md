@@ -308,7 +308,8 @@ that path too.
   the heavy parts (`tests (heavy 1/3, PTY + Hermes)`, `tests (heavy 2/3, PTY + Hermes)`,
   `tests (heavy 3/3, PTY + Hermes)`), `script regressions`,
   `fmt + clippy`, `docs check (schema + drift + source-map + runbooks + secrets +
-  release)` (which also runs the file-size ratchet),
+  release)` (which also runs the file-size ratchet and the snapshot
+  append-only check against the merge base),
   `macOS lint from Linux (aarch64-apple-darwin clippy)`,
   `doctests`, `build bins (pohunekd + pohunek-sessiond + pohunek)`,
   `SDK workspace checks (typecheck, lint, unit tests, pack contract)`,
@@ -525,8 +526,9 @@ and names all of them in its report. `scripts/ci-evidence` re-verifies age again
 the evidence run (per source leg) and requires each reused job to be `success`
 in its own source run. A nightly or schedule run never reuses;
 `cargo-audit` is never allowlisted, because the advisory database changes
-independently of the tree. The `docs` job carries the file-size ratchet,
-whose baseline is the base commit's and not the tree's, so it is not
+independently of the tree. The `docs` job carries the file-size ratchet
+and the snapshot append-only check, whose bases are the base commit's and
+not the tree's, so it is not
 allowlisted either: a push compares against a different base than the reused
 pull request did. For the `fast-tests` job the allowlist names the one job
 (`tests (fast)`) that runs every shard of a full selection, planned into
