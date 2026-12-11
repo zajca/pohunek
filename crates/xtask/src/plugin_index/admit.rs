@@ -640,14 +640,19 @@ fn manifest_has(document: &toml::Table, path: &str) -> bool {
 }
 
 /// Whether `table` has the shape cores before a `table-shape` rule's release
-/// required: the 0.40 `[fork]` table, `supported` a bool and `args` an array
-/// of strings when present. Any other shape — an absent table, a non-table,
-/// a missing or mistyped `supported`, a mistyped `args` — is the shape only
-/// the newer core accepts, so the rule fires.
+/// required: the 0.40 `[fork]` table — `supported` a bool, `args` an array
+/// of strings when present, and no other key, because the 0.40.x `RawFork`
+/// was `#[serde(deny_unknown_fields)]`. Any other shape — an absent table,
+/// a non-table, a missing or mistyped `supported`, a mistyped `args`, or an
+/// unknown key — is the shape only the newer core accepts, so the rule
+/// fires.
 fn fork_needs_newer_core(document: &toml::Table) -> bool {
     let Some(fork) = document.get("fork").and_then(toml::Value::as_table) else {
         return true;
     };
+    if fork.keys().any(|key| key != "supported" && key != "args") {
+        return true;
+    }
     if !fork.get("supported").is_some_and(toml::Value::is_bool) {
         return true;
     }

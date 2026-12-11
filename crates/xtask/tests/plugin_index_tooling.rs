@@ -1804,7 +1804,9 @@ fn check_entry_orders_versions_as_semver_and_refuses_a_foreign_runtime_owner() {
 /// required. `fork` adds the 0.40-shaped table; `requires` replaces the
 /// requires line; `manifest` adds a detection manifest with the given body
 /// and the descriptor names it. `assign_fork` sets the raw value of
-/// `native_reference.assign_fork`; `None` omits the key.
+/// `native_reference.assign_fork`; `None` omits the key. `fork_extra` is
+/// the raw `[fork]` body the 0.40.x `deny_unknown_fields` refuses; empty
+/// keeps the plain 0.40 shape.
 const FLOOR_RUNTIME: &str = "fixture";
 
 fn floor_descriptor(
@@ -1812,6 +1814,7 @@ fn floor_descriptor(
     requires: Option<&str>,
     manifest: bool,
     assign_fork: Option<&str>,
+    fork_extra: &str,
 ) -> String {
     let mut text =
         "schema = 1\nid = \"pohunek.runtime.fixture\"\nversion = \"0.1.0\"\nruntime_api = 1\n"
@@ -1836,6 +1839,7 @@ fn floor_descriptor(
     }
     if fork {
         text.push_str("\n[fork]\nsupported = true\n");
+        text.push_str(fork_extra);
     }
     text
 }
@@ -1851,12 +1855,12 @@ fn floor_archive(
     requires: Option<&str>,
     manifest: Option<&str>,
 ) -> (PathBuf, String) {
-    floor_archive_assign(tooling, name, fork, requires, manifest, None)
+    floor_archive_assign(tooling, name, fork, requires, manifest, None, "")
 }
 
 /// [`floor_archive`] plus the raw `native_reference.assign_fork` value: a
 /// bool is the shape cores before 0.41.0 accepted, anything else raises the
-/// floor to 0.41.0.
+/// floor to 0.41.0. `fork_extra` appends lines to the `[fork]` table.
 fn floor_archive_assign(
     tooling: &Tooling,
     name: &str,
@@ -1864,10 +1868,12 @@ fn floor_archive_assign(
     requires: Option<&str>,
     manifest: Option<&str>,
     assign_fork: Option<&str>,
+    fork_extra: &str,
 ) -> (PathBuf, String) {
     let mut entries = vec![ArchiveEntry {
         path: "runtime.toml".to_owned(),
-        contents: floor_descriptor(fork, requires, manifest.is_some(), assign_fork).into_bytes(),
+        contents: floor_descriptor(fork, requires, manifest.is_some(), assign_fork, fork_extra)
+            .into_bytes(),
         executable: false,
     }];
     if let Some(body) = manifest {
@@ -2018,6 +2024,7 @@ fn check_floor_refuses_a_non_bool_assign_fork_below_0_41() {
         None,
         None,
         Some("\"fork\""),
+        "",
     );
     let text = floor_entry(&digest, ">=0.40.0");
     let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
@@ -2046,6 +2053,7 @@ fn check_floor_refuses_a_non_bool_assign_fork_below_0_41() {
         None,
         None,
         Some("true"),
+        "",
     );
     let text = floor_entry(&digest, ">=0.40.0");
     let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
@@ -2082,6 +2090,67 @@ fn check_floor_refuses_a_below_authority_rule_below_0_41() {
         stdout,
         "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
     );
+}
+
+#[test]
+fn check_floor_refuses_a_fork_table_with_an_unknown_key_below_0_41() {
+    let tooling = Tooling::new();
+    // The 0.40.x `RawFork` is `#[serde(deny_unknown_fields)]`: a `[fork]`
+    // table with any key outside `supported`/`args` does not load there,
+    // so only the extra key raises the floor (floor rule R1).
+    let (archive, digest) = floor_archive_assign(
+        &tooling,
+        "fork-extra.tar.zst",
+        true,
+        None,
+        None,
+        None,
+        "note = \"x\"\n",
+    );
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+    assert!(stderr.contains("table-shape fork"), "{stderr}");
+
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+}
+
+#[test]
+fn floor_rules_snapshot_stays_append_only() {
+    // The snapshot's row order and text are the append-only contract (like
+    // `features.txt`): editing an existing row fails here, only appending a
+    // new row at the end is allowed.
+    let recorded: Vec<&str> = include_str!("../../daemon/src/agent/host/fixtures/floor-rules.txt")
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .collect();
+    let baseline = [
+        "0.41.0 table-shape fork",
+        "0.41.0 value-type native_reference.assign_fork",
+        "0.41.0 manifest-key program_status.authority_from",
+        "0.41.0 manifest-key rules.below_authority",
+    ];
+    assert!(
+        recorded.len() >= baseline.len(),
+        "floor-rules.txt lost a row: {recorded:?}"
+    );
+    for (index, expected) in baseline.iter().enumerate() {
+        assert_eq!(
+            recorded[index], *expected,
+            "floor-rules.txt row {index} changed; append a new row instead of editing"
+        );
+    }
 }
 
 #[test]
