@@ -841,6 +841,7 @@ fn session(id: &str, name: Option<&str>) -> SessionInfo {
         spawned_by: None,
         attention_isolated_by: None,
         initial_input: None,
+        recovery_note: None,
         name: name.map(str::to_owned),
         id: SessionId(id.to_owned()),
         external: Some(false),

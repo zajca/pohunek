@@ -2116,11 +2116,16 @@ pub(crate) async fn run_resume(
     paths: &Paths,
     target: &Target,
     accept_profile_change: bool,
+    no_recovery_note: bool,
     json: bool,
 ) -> Result<(), CliError> {
     let mut sdk = Client::connect_pinned(host, paths).await?.into_sdk();
     let result = with_wait_notice(
-        sdk.session_resume_with(resume_params(target, accept_profile_change)),
+        sdk.session_resume_with(resume_params(
+            target,
+            accept_profile_change,
+            no_recovery_note,
+        )),
         json,
         || {
             format!(
@@ -2612,8 +2617,16 @@ fn missing_consent_method_hint(error: CliError) -> CliError {
     }
 }
 
-fn resume_params(target: &Target, accept_profile_change: bool) -> SessionResumeParams {
-    SessionResumeParams::new(SessionId(target.session_id.clone()), accept_profile_change)
+fn resume_params(
+    target: &Target,
+    accept_profile_change: bool,
+    no_recovery_note: bool,
+) -> SessionResumeParams {
+    SessionResumeParams::new_with_recovery_note(
+        SessionId(target.session_id.clone()),
+        accept_profile_change,
+        no_recovery_note.then_some(false),
+    )
 }
 
 fn input_params(
@@ -3732,6 +3745,7 @@ mod tests {
             spawned_by: None,
             attention_isolated_by: None,
             initial_input: None,
+            recovery_note: None,
             name: None,
             id: protocol::SessionId(id.to_owned()),
             external: Some(false),
@@ -5059,13 +5073,22 @@ mod tests {
         let target: Target = "s-42".parse().expect("target");
 
         assert_eq!(
-            serde_json::to_value(resume_params(&target, false)).expect("serialize"),
+            serde_json::to_value(resume_params(&target, false, false)).expect("serialize"),
             serde_json::json!("s-42"),
             "an older daemon only understands the bare id"
         );
         assert_eq!(
-            serde_json::to_value(resume_params(&target, true)).expect("serialize"),
+            serde_json::to_value(resume_params(&target, true, false)).expect("serialize"),
             serde_json::json!({"session_id": "s-42", "accept_profile_change": true})
+        );
+        assert_eq!(
+            serde_json::to_value(resume_params(&target, false, true)).expect("serialize"),
+            serde_json::json!({
+                "session_id": "s-42",
+                "accept_profile_change": false,
+                "recovery_note": false
+            }),
+            "--no-recovery-note opts out without accepting a profile change"
         );
     }
 

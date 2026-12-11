@@ -1491,11 +1491,18 @@ async fn held_reference(rig: &Rig) -> (Option<String>, Option<String>, bool) {
 /// that the session holds the latest accepted conversation, that no write of
 /// its own left a record the next startup rejects, and that resume launches
 /// the latest conversation.
+///
+/// Boxed: the rig holds the session registry, whose future exceeds the
+/// `large_futures` limit.
+async fn run_history(seed: u64, history: &[Step]) {
+    Box::pin(run_history_steps(seed, history)).await;
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one match drives every step kind so the invariants read in one place"
 )]
-async fn run_history(seed: u64, history: &[Step]) {
+async fn run_history_steps(seed: u64, history: &[Step]) {
     let mut rig = Rig::new(
         &format!("supersede-property-{seed}"),
         crate::agent::host::fixture::PI_SHAPED_NO_CHECK,

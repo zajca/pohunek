@@ -7069,7 +7069,25 @@ with open({received:?}, "wb") as capture:
 ///
 /// With `delivered`, the capture is read once the fake agent has read the whole
 /// input, which it may still be doing when the wait times out.
+///
+/// Boxed: the rig holds the session registry, whose future exceeds the
+/// `large_futures` limit.
 async fn waited_input_with_host_submit_delay(
+    runtime: RuntimeRef,
+    host_delay: Duration,
+    override_delay: Option<Duration>,
+    delivered: bool,
+) -> (Response, Option<Vec<u8>>) {
+    Box::pin(waited_input_session(
+        runtime,
+        host_delay,
+        override_delay,
+        delivered,
+    ))
+    .await
+}
+
+async fn waited_input_session(
     runtime: RuntimeRef,
     host_delay: Duration,
     override_delay: Option<Duration>,

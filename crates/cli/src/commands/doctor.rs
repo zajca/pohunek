@@ -53,6 +53,10 @@ const LOGIN_PATH_AGENTS_CHECK: &str = "service_search_path_agents";
 /// Name of the check that reports shutdown bounds that do not fit the exit timeout.
 const SHUTDOWN_BUDGET_CHECK: &str = "service_config_shutdown_budget";
 
+/// Name of the check that reports a `[recovery_note]` template whose variables
+/// do not exist.
+const RECOVERY_NOTE_TEMPLATE_CHECK: &str = "recovery_note_template";
+
 /// Name of the check that reports `overlays.toml` and compares it with the daemon.
 const OVERLAY_CONFIG_CHECK: &str = "overlay_config";
 
@@ -123,6 +127,7 @@ pub(crate) async fn diagnose(paths: &Paths) -> Result<Report, CliError> {
     checks.extend(working_directory_check(platform, &working_dir));
     checks.extend(service_config_unknown_keys_check(&paths.config_dir));
     checks.extend(shutdown_budget_check(&paths.config_dir));
+    checks.extend(recovery_note_template_check(&paths.config_dir));
     if platform == Platform::MacOs {
         checks.extend(login_path_agents_check().await);
     }
@@ -381,6 +386,50 @@ fn shutdown_budget_check(config_dir: &Path) -> Option<DoctorCheck> {
             Status::Ok,
             "the daemon shutdown phases fit inside daemon_exit_timeout_ms",
         ),
+    })
+}
+
+/// Reports a `[recovery_note]` template that names a variable which does not
+/// exist.
+///
+/// The check is `warn` and names the unknown variable paths, never the rendered
+/// note. A resumed session with such a template writes nothing and settles as
+/// `template_invalid`, so recovery is never blocked, but the agent gets no
+/// note. Nothing is reported without an installed file, when it cannot be
+/// loaded (`pohunek service status` reports that) or when no template is set.
+fn recovery_note_template_check(config_dir: &Path) -> Option<DoctorCheck> {
+    let config = pohunek_service_config::ServiceConfig::load(
+        &config_dir.join(pohunek_service_config::FILE_NAME),
+    )
+    .ok()?;
+    let template = config.recovery_note().template.as_deref()?;
+    let unknown = protocol::unknown_recovery_note_variables(template);
+    Some(if unknown.is_empty() {
+        DoctorCheck::new(
+            RECOVERY_NOTE_TEMPLATE_CHECK,
+            Status::Ok,
+            "the [recovery_note] template of service.toml uses known variables",
+        )
+    } else {
+        let named = unknown
+            .iter()
+            .map(|name| format!("${{{name}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let known = protocol::RECOVERY_NOTE_VARIABLES
+            .iter()
+            .map(|name| format!("${{{name}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        DoctorCheck::new(
+            RECOVERY_NOTE_TEMPLATE_CHECK,
+            Status::Warn,
+            format!(
+                "the [recovery_note] template of service.toml names {named}, which no variable \
+                 provides, so a resumed session gets no note (state template_invalid); use only \
+                 {known}"
+            ),
+        )
     })
 }
 

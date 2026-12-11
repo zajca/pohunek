@@ -801,6 +801,9 @@ impl SessionRegistry {
             initial_input_owner: initial_input_owner(&record),
             deferred_initial_input: adopted_deferred_drop
                 .or_else(|| deferred_drop_from_record(&record)),
+            // A note of a relaunch is live-only state of this daemon run, so an
+            // entry restored from a record never carries one.
+            recovery_note: None,
             create_request: record.create_request.clone(),
             root_process: Some(crate::procwatch::ProcessIdentity {
                 pid: child.pid,
@@ -1203,6 +1206,7 @@ impl SessionRegistry {
             reference_launch: None,
             initial_input_owner: initial_input_owner(&record),
             deferred_initial_input,
+            recovery_note: None,
             create_request: record.create_request.clone(),
             root_process: None,
             worker_root: match recorded {

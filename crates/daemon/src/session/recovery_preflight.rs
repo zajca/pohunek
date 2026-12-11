@@ -135,6 +135,13 @@ pub(super) struct PreparedRecovery {
     pub(super) binding: ResumeBinding,
     pub(super) seed: RecoverySeed,
     pub(super) relaunch: RelaunchPlan,
+    /// The record of the runtime this recovery replaces when it was lost.
+    ///
+    /// Only a lost runtime is a crash: a session resumed after a clean exit is
+    /// not recovering anything, so it gets no crash-recovery note. The record
+    /// is the snapshot the note renders, because the resumed session no longer
+    /// carries the loss it recovered from.
+    pub(super) previous_loss: Option<SessionInfo>,
 }
 
 /// What one session read under the registry lock tells a recovery.
@@ -143,6 +150,7 @@ struct RecoverySnapshot {
     definition: Arc<RuntimeDefinition>,
     seed: RecoverySeed,
     record: SessionRecord,
+    previous_loss: Option<SessionInfo>,
 }
 
 impl SessionRegistry {
@@ -169,6 +177,7 @@ impl SessionRegistry {
             definition,
             seed,
             record,
+            previous_loss,
         } = self.recovery_snapshot(id).await?;
         let launch = binding_native_launch(&binding, &definition)
             .ok_or_else(|| agent_not_resumable(&binding.agent))?;
@@ -182,6 +191,7 @@ impl SessionRegistry {
             binding,
             seed,
             relaunch,
+            previous_loss,
         })
     }
 
@@ -238,6 +248,7 @@ impl SessionRegistry {
             definition,
             seed,
             record,
+            previous_loss: (runtime_state == Some(RuntimeState::Lost)).then(|| entry.info.clone()),
         })
     }
 

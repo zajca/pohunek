@@ -216,20 +216,41 @@ impl<'de> Deserialize<'de> for ProfileAudience {
 /// `options` key, even one that mentions the word elsewhere, takes the
 /// byte-preserving label cut and keeps every revision frozen before options
 /// existed. `selected` is ignored for such a profile.
+///
+/// The crash-recovery note (`[recovery_note]`, issue #424 row N6) is
+/// presentation-like in the same sense: it changes what a *future* recovery
+/// writes, never how the running session was launched, so it must not move the
+/// revision. Editing it after a launch therefore keeps the session running
+/// instead of raising `agent_profile_changed`. A table cannot be cut line by
+/// line without orphaning its keys, so a profile whose root holds
+/// `recovery_note` takes the lossy re-render as well; no revision was frozen
+/// before the key existed.
 pub(crate) fn revision_text<'a>(
     original: &'a str,
     selected: &SelectedChoices,
 ) -> Result<Cow<'a, str>, String> {
-    if original.contains(OPTIONS_KEY) {
+    if let Some(trigger) = LOSSY_KEYS
+        .iter()
+        .copied()
+        .find(|key| original.contains(key))
+    {
         let mut document: DocumentMut = original
             .parse()
-            .map_err(|error: toml_edit::TomlError| unparsable(original, &error, OPTIONS_KEY))?;
-        if document.as_table().contains_key(OPTIONS_KEY) {
-            for key in ["display_name", "audience", OPTIONS_KEY] {
+            .map_err(|error: toml_edit::TomlError| unparsable(original, &error, trigger))?;
+        let table = document.as_table();
+        let declared_options = table.contains_key(OPTIONS_KEY);
+        let declared_note = table.contains_key(RECOVERY_NOTE_KEY);
+        if declared_options || declared_note {
+            for key in LOSSY_KEYS {
+                document.remove(key);
+            }
+            for key in LABEL_KEYS {
                 document.remove(key);
             }
             let mut text = document.to_string();
-            text.push_str(&selected.revision_suffix()?);
+            if declared_options {
+                text.push_str(&selected.revision_suffix()?);
+            }
             return Ok(Cow::Owned(text));
         }
     }
@@ -239,10 +260,21 @@ pub(crate) fn revision_text<'a>(
 /// Root key of the profile options table.
 const OPTIONS_KEY: &str = "options";
 
+/// Root key of the profile's crash-recovery note table.
+const RECOVERY_NOTE_KEY: &str = "recovery_note";
+
+/// Root keys `revision_text` removes through a [`toml_edit`] re-render: a
+/// table that a byte-preserving cut cannot remove whole, and the options table
+/// whose selected choices replace it.
+const LOSSY_KEYS: [&str; 2] = [OPTIONS_KEY, RECOVERY_NOTE_KEY];
+
+/// Root keys `revision_text` removes: every key that never reaches a launch.
+const LABEL_KEYS: [&str; 2] = ["display_name", "audience"];
+
 /// `original` with the `display_name` and `audience` label lines cut out,
 /// byte for byte otherwise; see [`revision_text`].
 fn without_labels(original: &str) -> Result<Cow<'_, str>, String> {
-    if !original.contains("display_name") && !original.contains("audience") {
+    if !LABEL_KEYS.iter().any(|key| original.contains(key)) {
         return Ok(Cow::Borrowed(original));
     }
     // Each pass parses the current text once and cuts from that same
@@ -253,7 +285,7 @@ fn without_labels(original: &str) -> Result<Cow<'_, str>, String> {
     // re-parses its own cut result. An unparsable text fails with the key
     // name only, never a value.
     let mut text = Cow::Borrowed(original);
-    for key in ["display_name", "audience"] {
+    for key in LABEL_KEYS {
         let parsed = text.clone().into_owned();
         let document =
             ImDocument::parse(parsed.as_str()).map_err(|error| unparsable(&parsed, &error, key))?;

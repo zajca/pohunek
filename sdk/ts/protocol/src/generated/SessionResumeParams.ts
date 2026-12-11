@@ -24,4 +24,11 @@ export type SessionResumeParams =
        * freezes the current revision.
        */
       accept_profile_change: boolean;
+      /**
+       * Whether the crash-recovery note may be written into the resumed
+       * session. `Some(false)` is the caller's opt-out and resolves to the
+       * `disabled` note state; `Some(true)` and an absent field keep the
+       * mode the host configuration and the session's profile resolve.
+       */
+      recovery_note?: boolean;
     };

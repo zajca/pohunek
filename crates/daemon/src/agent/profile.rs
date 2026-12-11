@@ -90,6 +90,35 @@ struct RawProfile {
     /// Rights of the sessions launched from the profile (see [`rights`]).
     #[serde(default)]
     rights: Option<rights::RawRights>,
+    /// Crash-recovery note override; absent keys inherit the host
+    /// configuration's `[recovery_note]`.
+    #[serde(default)]
+    recovery_note: Option<RawRecoveryNote>,
+}
+
+/// The `[recovery_note]` table of a profile.
+///
+/// Each key overrides the host configuration's `[recovery_note]` value in
+/// either direction, so a profile can turn the note off on a host that writes
+/// it and on, while leaving the host's template in place.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecoveryNote {
+    /// `off` | `prefill` | `submit`; absent ⇒ the host configuration's mode.
+    #[serde(default)]
+    mode: Option<String>,
+    /// Note template with `${…}` variables; absent ⇒ the host's template.
+    #[serde(default)]
+    template: Option<String>,
+}
+
+/// A profile's crash-recovery note override, resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RecoveryNoteOverride {
+    /// Mode the profile sets; `None` ⇒ the host configuration's mode.
+    pub mode: Option<pohunek_service_config::RecoveryNoteMode>,
+    /// Template the profile sets; `None` ⇒ the host's template.
+    pub template: Option<String>,
 }
 
 /// A profile env value. Deserializing a non-string fails with a fixed message
@@ -218,6 +247,9 @@ pub(crate) struct ResolvedProfile {
     pub display_name: Option<String>,
     /// Picker audience from the profile's `audience` key; absent means owner.
     pub audience: Option<protocol::ProfileAudience>,
+    /// Crash-recovery note override; every key it does not set inherits the
+    /// host configuration.
+    pub recovery_note: RecoveryNoteOverride,
     /// The options the profile declares, in id order.
     pub options: Vec<options::DeclaredOption>,
     /// Every declared option with the choice this resolution took, defaults
@@ -1588,6 +1620,7 @@ fn resolve_raw(
         .as_ref()
         .map(|label| label.as_str().to_owned());
     let audience = raw.audience.map(presentation::ProfileAudience::get);
+    let recovery_note = resolve_recovery_note(name, raw.recovery_note.as_ref())?;
     if let Some(rights) = raw.rights.as_ref() {
         rights
             .validate()
@@ -1683,6 +1716,7 @@ fn resolve_raw(
             manifest_name: raw.manifest,
             display_name,
             audience,
+            recovery_note,
             options: declared_options,
             selected: selection.ids(),
             inputs,
@@ -1961,6 +1995,53 @@ fn toml_diagnostic(content: &str, error: &toml::de::Error) -> String {
         }
         None => error.message().to_owned(),
     }
+}
+
+/// Resolves a profile's optional `[recovery_note]` override.
+///
+/// The mode is validated against the closed set, and the template against the
+/// host configuration's byte bound; both errors name the key, never a value.
+/// An invalid template *body* is not an error here: it is reported as
+/// `template_invalid` when the note is rendered, because a bad template must
+/// never block a recovery.
+///
+/// # Errors
+///
+/// `invalid_profile` for a mode outside `off`/`prefill`/`submit`, or a template
+/// longer than the host configuration accepts.
+fn resolve_recovery_note(
+    name: &str,
+    raw: Option<&RawRecoveryNote>,
+) -> Result<RecoveryNoteOverride, ProtocolError> {
+    use std::str::FromStr as _;
+
+    let Some(raw) = raw else {
+        return Ok(RecoveryNoteOverride::default());
+    };
+    let mode = raw
+        .mode
+        .as_deref()
+        .map(|mode| {
+            pohunek_service_config::RecoveryNoteMode::from_str(mode).map_err(|_error| {
+                invalid_profile(
+                    name,
+                    "recovery_note.mode must be one of off, prefill, submit",
+                )
+            })
+        })
+        .transpose()?;
+    if raw.template.as_ref().is_some_and(|template| {
+        template.len() > pohunek_service_config::MAX_RECOVERY_NOTE_TEMPLATE_BYTES
+    }) {
+        return Err(invalid_profile(
+            name,
+            "recovery_note.template is longer than the host configuration allows",
+        ));
+    }
+    Ok(RecoveryNoteOverride {
+        mode,
+        template: raw.template.clone(),
+    })
 }
 
 /// Resolve a profile's optional detection-manifest override (C.3) from

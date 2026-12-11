@@ -1588,6 +1588,10 @@ enum SessionAction {
         /// local daemon only.
         #[arg(long)]
         accept_profile_change: bool,
+        /// Do not give the relaunched agent the crash-recovery note, even when
+        /// the host configuration or the session's profile asks for one.
+        #[arg(long)]
+        no_recovery_note: bool,
         #[arg(long)]
         json: bool,
     },
@@ -2362,6 +2366,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 SessionAction::Resume {
                     target,
                     accept_profile_change,
+                    no_recovery_note,
                     json,
                 } => {
                     let host = effective_host(&global_host, Some(&target));
@@ -2373,6 +2378,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         &paths,
                         &target,
                         accept_profile_change,
+                        no_recovery_note,
                         json,
                     )
                     .await?;

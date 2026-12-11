@@ -23,14 +23,14 @@ use serde::{Deserialize, Serialize};
 
 use super::options::{self, OptionRequest};
 use super::presentation::{ProfileAudience, ProfileDisplayName};
-use super::{invalid_profile, toml_diagnostic, ProfileRegistry, RawProfile};
+use super::{invalid_profile, toml_diagnostic, ProfileRegistry, RawProfile, RawRecoveryNote};
 use crate::project::config::validate_name;
 
 /// Root key whose table makes a profile file a preset.
 const PRESET_KEY: &str = "preset";
 
 /// The root keys a preset file may hold.
-const PRESET_ROOT_KEYS: [&str; 3] = [PRESET_KEY, "display_name", "audience"];
+const PRESET_ROOT_KEYS: [&str; 4] = [PRESET_KEY, "display_name", "audience", "recovery_note"];
 
 /// Line that separates the parent's revision text from the preset's part.
 /// A `#` line cannot be part of a TOML value, so no profile text above it
@@ -49,6 +49,10 @@ pub(super) struct RawPreset {
     /// Picker audience of the preset; absent ⇒ `owner`.
     #[serde(default)]
     audience: Option<ProfileAudience>,
+    /// Crash-recovery note of the preset; each key it sets wins over the
+    /// parent's, and a key it omits stays as the parent resolved it.
+    #[serde(default)]
+    recovery_note: Option<RawRecoveryNote>,
 }
 
 /// The `[preset]` table of a preset file.
@@ -132,7 +136,7 @@ pub(super) fn parse(name: &str, content: &str) -> Result<RawFile, ProtocolError>
     {
         return Err(invalid_profile(
             name,
-            "a preset holds only [preset], display_name and audience",
+            "a preset holds only [preset], display_name, audience and recovery_note",
         ));
     }
     if !preset.is_table() {
@@ -340,7 +344,21 @@ pub(super) fn resolve(
         Some(&of),
     )?;
     name.clone_into(&mut agent.name);
+    // The preset's note layers over its parent's, key by key, so a preset can
+    // turn the note off for one agent on a host that writes it.
+    let own_note = match preset.recovery_note.as_ref() {
+        Some(note) => Some(super::resolve_recovery_note(name, Some(note))?),
+        None => None,
+    };
     if let Some(profile) = agent.profile.as_mut() {
+        if let Some(own) = own_note {
+            if own.mode.is_some() {
+                profile.recovery_note.mode = own.mode;
+            }
+            if own.template.is_some() {
+                profile.recovery_note.template = own.template;
+            }
+        }
         profile.display_name = preset
             .display_name
             .as_ref()

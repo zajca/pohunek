@@ -8,9 +8,11 @@
 
 pub(crate) mod link;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
+
+use protocol::template;
 
 #[derive(Debug, Clone, Copy)]
 struct Field {
@@ -195,76 +197,11 @@ fn validate_variables(
     template: &str,
     context: &BTreeMap<&'static str, String>,
 ) -> Result<(), Error> {
-    let unknown: Vec<String> = placeholders(template)
-        .into_iter()
-        .filter(|name| !context.contains_key(name.as_str()))
-        .collect();
-
-    if unknown.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::UnknownVariables(unknown))
-    }
-}
-
-fn placeholders(template: &str) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    let mut rest = template;
-
-    while let Some(start) = rest.find("${") {
-        let after_start = &rest[start + 2..];
-        let Some(end) = after_start.find('}') else {
-            break;
-        };
-        let name = &after_start[..end];
-        if is_variable_name(name) {
-            names.insert(name.to_owned());
-        }
-        rest = &after_start[end + 1..];
-    }
-
-    names.into_iter().collect()
+    template::render(template, context)
+        .map(|_rendered| ())
+        .map_err(|error| Error::UnknownVariables(error.unknown().to_vec()))
 }
 
 fn substitute(template: &str, context: &BTreeMap<&'static str, String>) -> String {
-    let mut rendered = String::with_capacity(template.len());
-    let mut rest = template;
-
-    while let Some(start) = rest.find("${") {
-        rendered.push_str(&rest[..start]);
-        let after_start = &rest[start + 2..];
-        let Some(end) = after_start.find('}') else {
-            rendered.push_str(&rest[start..]);
-            return rendered;
-        };
-        let name = &after_start[..end];
-        if is_variable_name(name) {
-            if let Some(value) = context.get(name) {
-                rendered.push_str(value);
-            } else {
-                rendered.push_str("${");
-                rendered.push_str(name);
-                rendered.push('}');
-            }
-        } else {
-            rendered.push_str("${");
-            rendered.push_str(name);
-            rendered.push('}');
-        }
-        rest = &after_start[end + 1..];
-    }
-
-    rendered.push_str(rest);
-    rendered
-}
-
-fn is_variable_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    template::substitute(template, context)
 }

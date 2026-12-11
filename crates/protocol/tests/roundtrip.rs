@@ -23,14 +23,14 @@ use protocol::{
     PackageInstallStatus, PackageOrigin, PackageSelectionBlockReason, PackageTrust, PrincipalId,
     ProcessStartIdentity, ProfileAudience, ProjectSource, ProposalExpiry, ProposalId,
     ProposalNonce, ProtocolError, ProtocolVersion, ProtocolVersionRange, ProviderKind,
-    QuarantineReason, RelayId, ReportSequence, Request, Response, RuntimeGeneration, RuntimeId,
-    RuntimeInventoryEntry, RuntimeInventoryStatus, RuntimeRef, RuntimeState, ScreenModelId,
-    SessionAttachResult, SessionBackground, SessionCapabilities, SessionDetachParams,
-    SessionDetachResult, SessionDetectionParams, SessionDetectionResult, SessionId, SessionInfo,
-    SessionInputParams, SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
-    SessionNewParams, SessionOutputGap, SessionOutputParams, SessionOutputResult,
-    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
-    SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
+    QuarantineReason, RecoveryNoteState, RelayId, ReportSequence, Request, Response,
+    RuntimeGeneration, RuntimeId, RuntimeInventoryEntry, RuntimeInventoryStatus, RuntimeRef,
+    RuntimeState, ScreenModelId, SessionAttachResult, SessionBackground, SessionCapabilities,
+    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
+    SessionId, SessionInfo, SessionInputParams, SessionInputResult, SessionInputWait,
+    SessionListFilter, SessionListParams, SessionNewParams, SessionOutputGap, SessionOutputParams,
+    SessionOutputResult, SessionReadFormat, SessionReadParams, SessionReadResult,
+    SessionReadSource, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
     SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
     SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
     SessionRetentionCandidate, SessionRetentionHold, SessionRetentionReason, SessionRuntime,
@@ -156,6 +156,7 @@ fn running_shell_session(exit_code: Option<i32>) -> SessionInfo {
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         initial_input: None,
+        recovery_note: None,
     }
 }
 
@@ -966,6 +967,115 @@ fn session_resume_params_accept_the_bare_id_and_the_object_form() {
     assert_eq!(
         SessionResumeParams::new(SessionId("s-42".to_owned()), true),
         accepted
+    );
+}
+
+#[test]
+fn session_resume_params_carry_the_recovery_note_opt_out() {
+    let opted_out: SessionResumeParams = serde_json::from_value(json!({
+        "session_id": "s-42",
+        "recovery_note": false
+    }))
+    .expect("object with the opt-out");
+    assert_eq!(opted_out.recovery_note(), Some(false));
+    assert!(!opted_out.accept_profile_change());
+    assert_eq!(line_roundtrip(&opted_out), opted_out);
+
+    let opted_in: SessionResumeParams = serde_json::from_value(json!({
+        "session_id": "s-42",
+        "recovery_note": true
+    }))
+    .expect("object with the opt-in");
+    assert_eq!(opted_in.recovery_note(), Some(true));
+
+    let absent: SessionResumeParams =
+        serde_json::from_value(json!({"session_id": "s-42"})).expect("object without a decision");
+    assert_eq!(absent.recovery_note(), None);
+
+    assert_eq!(
+        serde_json::to_value(SessionResumeParams::new_with_recovery_note(
+            SessionId("s-42".to_owned()),
+            false,
+            None
+        ))
+        .expect("serialize"),
+        json!("s-42"),
+        "no decision keeps the bare id shape"
+    );
+    assert_eq!(
+        SessionResumeParams::new_with_recovery_note(
+            SessionId("s-42".to_owned()),
+            false,
+            Some(false)
+        ),
+        opted_out
+    );
+    assert_eq!(
+        SessionResumeParams::new(SessionId("s-42".to_owned()), true).recovery_note(),
+        None,
+        "accepting a profile change decides nothing about the note"
+    );
+}
+
+#[test]
+fn recovery_note_state_speaks_the_wire_words() {
+    for state in [
+        RecoveryNoteState::Pending,
+        RecoveryNoteState::Prefilled,
+        RecoveryNoteState::Submitted,
+        RecoveryNoteState::Blocked,
+        RecoveryNoteState::NotReady,
+        RecoveryNoteState::Disabled,
+        RecoveryNoteState::TemplateInvalid,
+        RecoveryNoteState::Refused,
+        RecoveryNoteState::Failed,
+    ] {
+        let wire = json!(state.as_str());
+        assert_eq!(serde_json::to_value(state).expect("serialize"), wire);
+        assert_eq!(
+            serde_json::from_value::<RecoveryNoteState>(wire.clone()).expect("decode"),
+            state,
+            "{wire} must decode back to the same state"
+        );
+    }
+
+    assert_eq!(
+        RecoveryNoteState::Unknown.as_str(),
+        "unknown",
+        "the fallback serializes under its own word"
+    );
+    assert!(
+        serde_json::from_value::<RecoveryNoteState>(json!("a_state_from_a_newer_daemon")).is_err(),
+        "a plain decode (the daemon's) rejects a state it does not know"
+    );
+    assert_eq!(
+        protocol::tolerant::from_value::<RecoveryNoteState>(json!("a_state_from_a_newer_daemon"))
+            .expect("a client tolerates a state it does not know"),
+        RecoveryNoteState::Unknown
+    );
+}
+
+#[test]
+fn session_info_carries_the_recovery_note_state_only_when_present() {
+    let mut info = running_shell_session(None);
+    let absent = serde_json::to_value(&info).expect("serialize without a note");
+    assert!(
+        absent.get("recovery_note").is_none(),
+        "a session that did not recover from a loss carries no note: {absent}"
+    );
+
+    info.recovery_note = Some(RecoveryNoteState::Pending);
+    let pending = serde_json::to_value(&info).expect("serialize with a note");
+    assert_eq!(pending["recovery_note"], json!("pending"));
+    assert_eq!(
+        serde_json::from_value::<SessionInfo>(pending).expect("decode"),
+        info
+    );
+
+    info.recovery_note = Some(RecoveryNoteState::Submitted);
+    assert_eq!(
+        serde_json::to_value(&info).expect("serialize")["recovery_note"],
+        json!("submitted")
     );
 }
 

@@ -2518,6 +2518,32 @@ Recovery safety rules:
 - Preserve the logical session id and metadata while visibly changing the
   runtime generation.
 
+A recovery of a lost runtime also tells the agent what happened to it. The
+relaunched agent continues the conversation it already had, so nothing in it
+shows that the process behind it died: the daemon writes one note into the
+prompt it reaches after the relaunch, naming the session, the loss and the
+recovery. The note is rendered from the record of the lost runtime, never from
+the session that replaced it, so every value it carries is one the daemon
+committed at the loss (a detail the record does not carry reads `unknown`). It
+is written only into an agent that shows an editable prompt within
+`ready_grace_ms`, never into an approval dialog, and never carries a byte that
+could end its own terminal framing: any ESC or other C0 control byte except LF
+and TAB, or a multi-line prefill on a runtime without bracketed paste, refuses
+the note instead of writing it. The resume itself never waits: it answers with
+`SessionInfo.recovery_note: "pending"` and a cooperative daemon task settles
+`prefilled`, `submitted`, `blocked`, `not_ready`, `refused`, `disabled`,
+`template_invalid` or `failed` afterwards. That state is live-only, and the
+`[recovery_note]` table of `service.toml` and of a profile is excluded from the
+profile revision, so editing it never forces `--accept-profile-change`.
+
+The template variable set is closed and the render validates against it: an
+unknown variable writes nothing and is reported as `template_invalid` (and by
+`pohunek doctor`), because a recovery must never be blocked by the note. The
+note is on by default, submitted, and one line; the host's `[recovery_note]`
+selects `off`, `prefill` or `submit` with an optional template, a profile
+overrides either key, and `session resume --no-recovery-note` opts out per call.
+A session resumed after a clean exit recovers no crash and gets no note.
+
 ## Configuration, State, and Log Storage
 
 Configuration under the user config directory:

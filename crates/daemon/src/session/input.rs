@@ -285,10 +285,40 @@ impl SessionRegistry {
         }
     }
 
+    /// Writes `text` into the session's PTY and submits it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed refusals of [`Self::write_input`].
     pub(super) async fn write_input_to_session(
         &self,
         session_id: &SessionId,
         text: &str,
+    ) -> Result<(), ProtocolError> {
+        self.write_input(session_id, text, SubmitInput::Yes).await
+    }
+
+    /// Writes `text` into the session's PTY without submitting it, leaving the
+    /// text in the agent's prompt for the operator.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed refusals of [`Self::write_input`].
+    pub(super) async fn prefill_input_in_session(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+    ) -> Result<(), ProtocolError> {
+        self.write_input(session_id, text, SubmitInput::No).await
+    }
+
+    /// The one input writer: frames `text` with the session's input rules and
+    /// writes the body, with the submit framing the caller asks for.
+    async fn write_input(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        submit: SubmitInput,
     ) -> Result<(), ProtocolError> {
         let input_gate = self.input_gate(session_id).await?;
         let input_guard = input_gate.lock_owned().await;
@@ -312,12 +342,20 @@ impl SessionRegistry {
 
         let writes = build_input_writes(text, rules)?;
         match runtime {
-            RuntimeHandle::Worker(worker) if writes.submit_delay.is_zero() => {
+            // A text-only write needs no second write, so it takes the single
+            // reservation even on a runtime with a submit delay.
+            RuntimeHandle::Worker(worker)
+                if writes.submit_delay.is_zero() || submit == SubmitInput::No =>
+            {
                 worker
-                    .reserve_write(worker_input_fragments(writes, Duration::ZERO))
+                    .reserve_write(input_fragments(writes, submit, Duration::ZERO))
                     .await
                     .map_err(worker_error_to_protocol)?
-                    .commit(|| self.inner.turns.note_input(session_id))
+                    .commit(|| {
+                        if submit == SubmitInput::Yes {
+                            self.inner.turns.note_input(session_id);
+                        }
+                    })
                     .await
                     .map_err(worker_error_to_protocol)?;
             }
@@ -1777,4 +1815,30 @@ pub(super) fn worker_input_fragments(
             delay_after_ms: duration_millis(acknowledgement_delay),
         },
     ]
+}
+
+/// Whether an input write ends with the agent's submit framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubmitInput {
+    /// Write the text and the Enter that submits it, as `session.input` does.
+    Yes,
+    /// Write the text only: it stays in the agent's prompt, unsubmitted. Used
+    /// by a `prefill` recovery note.
+    No,
+}
+
+/// The fragments of one input write: the framed body and, when `submit` asks
+/// for it, the Enter that follows after the agent's submit delay.
+fn input_fragments(
+    writes: InputWritePlan,
+    submit: SubmitInput,
+    acknowledgement_delay: Duration,
+) -> Vec<WorkerInputFragment> {
+    match submit {
+        SubmitInput::Yes => worker_input_fragments(writes, acknowledgement_delay),
+        SubmitInput::No => vec![WorkerInputFragment {
+            bytes: SecretBytes::new(writes.body),
+            delay_after_ms: 0,
+        }],
+    }
 }

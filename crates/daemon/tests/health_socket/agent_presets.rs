@@ -142,7 +142,7 @@ async fn a_malformed_preset_is_refused_on_load() {
         (
             "launching",
             "args = [\"--extra\"]\n[preset]\nparent = \"opts\"\n",
-            "a preset holds only [preset], display_name and audience",
+            "a preset holds only [preset], display_name, audience and recovery_note",
         ),
         (
             "unknown-option",

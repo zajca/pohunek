@@ -362,6 +362,37 @@ honored only on the local control socket; a remote caller gets
 `package.bind_profile` rewrite the profile text, so existing sessions of that
 profile need the flag once. Profile values never appear in these errors.
 
+## Crash-recovery note
+
+A resume of a lost runtime writes one note into the relaunched agent's prompt, so
+an agent that was relaunched into the conversation it already had learns that its
+runtime died there and that the background shells, subagents and monitors of that
+runtime ended with it. A resume after a clean exit recovers no crash and gets no
+note. The host default lives in the `[recovery_note]` table of `service.toml`
+(see [setup](../guides/setup.md)); a profile may override it with its own
+optional table:
+
+```toml
+[recovery_note]
+mode = "prefill"
+template = "Pohunek recovered this session after its runtime was lost at ${loss_detected_at}. Background shells and subagents of that runtime are gone."
+```
+
+`mode` is `off`, `prefill` (typed at the prompt, not submitted) or `submit`
+(typed and submitted). `template` holds the text; the variable set is closed and
+is documented in the "Crash-recovery note" section of the public API reference.
+Each key the table names overrides the host's value in either direction, so a
+profile can turn off a note the host writes, while a key it omits keeps the
+host's value.
+The caller's opt-out (`recovery_note: false` on `session.resume`,
+`--no-recovery-note` on the CLI) turns the note off whatever these tables say.
+
+`[recovery_note]` is deliberately not part of the profile revision: editing it,
+or adding it to a profile that had none, takes effect on the next resume of an
+already launched session without `--accept-profile-change`. The revision covers
+the launch shape, and the note only changes what a relaunch is told. A preset
+may carry the table too and merges it key by key over its parent's.
+
 ## Creating a profile
 
 `pohunek plugin profile create <name> --base <runtime>` (the wire method

@@ -1038,6 +1038,7 @@ impl Fixture {
             memory_bounds: configured_memory_bounds(),
             memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
             loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
+            recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
             open_files: OPEN_FILES,
         })
         .expect("valid fixture service configuration");
@@ -1282,6 +1283,7 @@ impl Fixture {
             spawned_by: None,
             attention_isolated_by: None,
             initial_input: None,
+            recovery_note: None,
             id: SessionId(session_id.to_owned()),
             external: Some(false),
             capabilities: SessionCapabilities {

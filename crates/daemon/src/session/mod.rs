@@ -175,6 +175,7 @@ mod profile_secret_env_tests;
 mod profile_use;
 mod read;
 mod reconcile;
+mod recovery_note;
 mod recovery_preflight;
 mod search;
 #[cfg(all(test, target_os = "linux"))]
@@ -652,6 +653,11 @@ pub struct SessionRegistryConfig {
     /// group (`[recovery] loss_group_window_ms` of `service.toml`). Defaults to
     /// [`pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW`].
     pub loss_group_window: std::time::Duration,
+    /// The host default of the crash-recovery note a session resumed after a
+    /// runtime loss receives (`[recovery_note]` of `service.toml`); a session's
+    /// agent profile overrides it and a `session.resume` caller may opt out.
+    /// Defaults to [`pohunek_service_config::DEFAULT_RECOVERY_NOTE`].
+    pub recovery_note: pohunek_service_config::RecoveryNoteSettings,
     /// Debounce, dedupe window and record lifetime of the notification inbox
     /// (`[notifications]` of `service.toml`). Defaults to
     /// [`pohunek_service_config::DEFAULT_NOTIFICATION_SETTINGS`].
@@ -883,6 +889,7 @@ impl Default for SessionRegistryConfig {
             doctor_probe_budget: hostcheck::AGENT_RUNTIME_PROBE_BUDGET,
             worker_journal_max_age: pohunek_service_config::DEFAULT_WORKER_JOURNAL_MAX_AGE,
             loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
+            recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
             notification_settings: pohunek_service_config::DEFAULT_NOTIFICATION_SETTINGS,
             subscriptions: pohunek_service_config::DEFAULT_SUBSCRIPTION_SETTINGS,
             retention_policy_path: None,
@@ -1367,6 +1374,12 @@ struct SessionEntry {
     /// drops it with a recorded reason, a stop or exit discards it with a
     /// recorded reason.
     deferred_initial_input: Option<DeferredInitialInput>,
+    /// Crash-recovery note of a session relaunched by `session.resume`: the
+    /// state its delivery reached. `None` for a session that no resume
+    /// relaunched and for one whose note was never planned. Held in memory
+    /// only, like `deferred_initial_input`: the note text is never stored, and
+    /// a daemon restart simply ends the note of the session.
+    recovery_note: Option<protocol::RecoveryNoteState>,
     /// The idempotency key and fingerprint of the creating `session.new`,
     /// written to every record of the session and never reported to clients.
     create_request: Option<Box<CreateRequest>>,
@@ -1554,6 +1567,9 @@ impl SessionEntry {
                 },
             }
         });
+        // The note state is in-memory like the deferred prompt above: the
+        // record never carries it, so it is reported from the entry.
+        info.recovery_note = self.recovery_note;
         info
     }
 
@@ -5715,7 +5731,14 @@ impl SessionRegistry {
             create_request,
             warnings,
             reference_launch,
-            initial_input_pending: plan.pending_initial_input.is_some(),
+            // A create carries the `--input` prompt when one was requested and
+            // never a crash-recovery note: only a resume of a lost runtime
+            // recovers a crash.
+            follow_up: if plan.pending_initial_input.is_some() {
+                target::FollowUpInput::Initial
+            } else {
+                target::FollowUpInput::None
+            },
             prompt_in_argv: plan.prompt_in_argv,
             package_authority: None,
             search_path: search_path.clone(),
@@ -9804,6 +9827,7 @@ fn external_session_info(
         activity_epoch: None,
         activity_revision: None,
         initial_input: None,
+        recovery_note: None,
         id: external_session_id(fact.pid),
         external: Some(true),
         capabilities: protocol::SessionCapabilities::default(),
@@ -10052,6 +10076,7 @@ fn create_intent_record(
         agent_error: None,
         attention_isolated_by: None,
         initial_input: None,
+        recovery_note: None,
         activity_epoch: None,
         activity_revision: None,
         id: id.clone(),

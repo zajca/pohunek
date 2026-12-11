@@ -1029,6 +1029,32 @@ fn profile_list_reports_states_in_a_table_and_in_json() {
 }
 
 #[test]
+fn profile_list_accepts_a_preset_that_carries_a_recovery_note() {
+    // The daemon reads `[recovery_note]` from a preset, so the CLI's shape rule
+    // must accept the same root key instead of calling the preset unreadable.
+    let fixture = Fixture::new();
+    fixture.profile("fresh", &profile_text(), 0o600);
+    fixture.profile(
+        "noted",
+        "[preset]\nparent = \"fresh\"\n\n[recovery_note]\nmode = \"off\"\n",
+        0o600,
+    );
+    let daemon = fixture.serve(daemon_serving_pi);
+
+    let output = fixture.run(&["plugin", "profile", "list", "--json"]);
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let document = stdout_json(&output);
+    let profiles = document["ok"]["profiles"].as_array().expect("profiles");
+    let noted = profiles
+        .iter()
+        .find(|entry| entry["name"] == "noted")
+        .expect("the preset is listed");
+    assert_eq!(noted["state"], "preset", "{document}");
+    assert_eq!(noted["preset_of"], "fresh", "{document}");
+    drop(daemon.finish());
+}
+
+#[test]
 fn profile_list_without_an_agents_directory_is_empty() {
     let fixture = Fixture::new();
     let daemon = fixture.serve(daemon_serving_pi);

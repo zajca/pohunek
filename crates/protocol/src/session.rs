@@ -692,6 +692,13 @@ pub enum SessionResumeParams {
         /// freezes the current revision.
         #[serde(default)]
         accept_profile_change: bool,
+        /// Whether the crash-recovery note may be written into the resumed
+        /// session. `Some(false)` is the caller's opt-out and resolves to the
+        /// `disabled` note state; `Some(true)` and an absent field keep the
+        /// mode the host configuration and the session's profile resolve.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        recovery_note: Option<bool>,
     },
 }
 
@@ -700,10 +707,23 @@ impl SessionResumeParams {
     /// carries `accept_profile_change`.
     #[must_use]
     pub fn new(session_id: SessionId, accept_profile_change: bool) -> Self {
-        if accept_profile_change {
+        Self::new_with_recovery_note(session_id, accept_profile_change, None)
+    }
+
+    /// [`Self::new`] with the caller's decision on the recovery note: `None`
+    /// keeps the resolved mode, `Some(false)` suppresses the note for this
+    /// resume only.
+    #[must_use]
+    pub fn new_with_recovery_note(
+        session_id: SessionId,
+        accept_profile_change: bool,
+        recovery_note: Option<bool>,
+    ) -> Self {
+        if accept_profile_change || recovery_note.is_some() {
             Self::Options {
                 session_id,
                 accept_profile_change,
+                recovery_note,
             }
         } else {
             Self::Id(session_id)
@@ -728,6 +748,16 @@ impl SessionResumeParams {
                 ..
             }
         )
+    }
+
+    /// The caller's decision on the recovery note; `None` keeps the resolved
+    /// mode.
+    #[must_use]
+    pub fn recovery_note(&self) -> Option<bool> {
+        match self {
+            Self::Id(_) => None,
+            Self::Options { recovery_note, .. } => *recovery_note,
+        }
     }
 }
 
@@ -3694,6 +3724,72 @@ pub enum SessionInitialInputDrop {
 
 crate::tolerant_enum!(SessionInitialInputDrop);
 
+/// Lifecycle of the crash-recovery note of a resumed session.
+///
+/// Set on `session.resume` responses and, until it settles, on `session.list`,
+/// `session.inspect` and session events of a session that `session.resume`
+/// relaunched from a lost runtime. The note tells the agent that the runtime
+/// it ran in was lost, when, why, and that the background processes it had
+/// started ended with it. Absent for a session resumed from a clean exit or
+/// never resumed, and on stored records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "RecoveryNoteState.ts"))]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum RecoveryNoteState {
+    /// The resume answered and the note delivery is still running.
+    Pending,
+    /// The rendered note was typed into the agent's prompt, not submitted.
+    Prefilled,
+    /// The rendered note was typed into the agent's prompt and submitted.
+    Submitted,
+    /// The agent showed an approval dialog, so nothing was written.
+    Blocked,
+    /// The agent showed no editable prompt within the configured grace, so
+    /// nothing was written.
+    NotReady,
+    /// The rendered note is unsafe to type — it carries a control byte the
+    /// input rules refuse, or a multi-line note on a runtime without
+    /// bracketed paste, where the first line break would submit it — so
+    /// nothing was written.
+    Refused,
+    /// The note was turned off for this resume: by the host configuration,
+    /// the session's profile, or the caller's opt-out.
+    Disabled,
+    /// The configured template names a variable this daemon does not know, so
+    /// nothing was written.
+    TemplateInvalid,
+    /// Writing the note failed while the session ran; `session.inspect`
+    /// reports the note as failed and the session itself is unaffected.
+    Failed,
+    /// A value a newer daemon sent that this build does not know.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(RecoveryNoteState);
+
+impl RecoveryNoteState {
+    /// The state as the wire spelling (`snake_case`) names it.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Prefilled => "prefilled",
+            Self::Submitted => "submitted",
+            Self::Blocked => "blocked",
+            Self::NotReady => "not_ready",
+            Self::Disabled => "disabled",
+            Self::TemplateInvalid => "template_invalid",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// The latest placement escape check of a live session.
 ///
 /// A runtime that declares `[placement]` is checked by its worker: a process
@@ -4025,6 +4121,12 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub initial_input: Option<SessionInitialInput>,
+    /// Crash-recovery note of a session relaunched from a lost runtime (see
+    /// [`RecoveryNoteState`]). Absent for a session that did not recover from
+    /// a loss, and on stored records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub recovery_note: Option<RecoveryNoteState>,
     /// Creation timestamp in the daemon's wire timestamp format.
     pub created_at: String,
     /// Last update timestamp in the daemon's wire timestamp format.
@@ -4978,6 +5080,7 @@ mod tests {
             spawned_by: None,
             attention_isolated_by: None,
             initial_input: None,
+            recovery_note: None,
             id: SessionId(id.to_owned()),
             external: Some(false),
             capabilities: SessionCapabilities::default(),

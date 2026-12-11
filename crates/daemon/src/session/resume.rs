@@ -151,6 +151,23 @@ pub(super) struct RecoveryProfile {
     /// Recorded as the relaunched session's choices, so the next resume
     /// resolves the same selection; empty for a session without a profile.
     pub(super) selected: BTreeMap<String, String>,
+    /// The crash-recovery note override of the profile the relaunch resolved,
+    /// or the inheriting default for a session without a profile (the host
+    /// configuration then decides).
+    pub(super) recovery_note: crate::agent::profile::RecoveryNoteOverride,
+}
+
+/// What a resume knows about the crash-recovery note before the runtime exists.
+///
+/// The caller's decision and the loss the note reports travel together, because
+/// both are decided before the relaunch and neither depends on the new runtime:
+/// the note renders the record of the runtime that was lost.
+pub(super) struct RecoveryNoteRequest {
+    /// The caller's per-request opt-out; `None` leaves the decision to the host
+    /// configuration and the session's profile.
+    pub(super) caller: Option<bool>,
+    /// The record of the lost runtime, `None` when the resume recovers no crash.
+    pub(super) lost: Option<SessionInfo>,
 }
 
 impl RecoveryProfile {
@@ -161,6 +178,7 @@ impl RecoveryProfile {
             manifest: None,
             revision: None,
             selected: BTreeMap::new(),
+            recovery_note: crate::agent::profile::RecoveryNoteOverride::default(),
         }
     }
 }
@@ -538,6 +556,27 @@ impl SessionRegistry {
         id: &SessionId,
         change: ProfileChange,
     ) -> Result<SessionInfo, ProtocolError> {
+        self.resume_configured(id, change, None).await
+    }
+
+    /// [`Self::resume_with`] with the caller's decision on the crash-recovery
+    /// note.
+    ///
+    /// `recovery_note: Some(false)` suppresses the note whatever the host
+    /// configuration and the session's profile ask for; `None` and `Some(true)`
+    /// leave the note to the configuration. The resume never waits for the
+    /// note: the answer carries the state of the delivery, and a pending one
+    /// settles afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::resume`] errors.
+    pub async fn resume_configured(
+        &self,
+        id: &SessionId,
+        change: ProfileChange,
+        recovery_note: Option<bool>,
+    ) -> Result<SessionInfo, ProtocolError> {
         self.ensure_not_external(id).await?;
         // The resume resolves and launches on the `PATH` the manager holds now,
         // and every step of it runs on this one snapshot.
@@ -552,9 +591,21 @@ impl SessionRegistry {
             binding,
             seed,
             relaunch,
+            mut previous_loss,
         } = self
             .recovery_preflight(id, change, &search_path, None)
             .await?;
+        // The crash-recovery note states when the conversation it recovers was
+        // last active. A store record never carries that instant (transcript
+        // activity changes outside the daemon), so the recovery resolves it here,
+        // while the registry still holds the lost entry whose reference it reads.
+        if let Some(lost) = previous_loss
+            .as_mut()
+            .filter(|_| recovery_note != Some(false))
+        {
+            self.enrich_native_activity(std::slice::from_mut(lost))
+                .await;
+        }
         let registration = seed.into_registration(format!(
             "recover-{}",
             self.inner.next_write_id.fetch_add(1, Ordering::Relaxed)
@@ -567,6 +618,10 @@ impl SessionRegistry {
                 relaunch,
                 guard,
                 Some(package_authority),
+                RecoveryNoteRequest {
+                    caller: recovery_note,
+                    lost: previous_loss,
+                },
             )
             .await
         {
@@ -978,16 +1033,18 @@ impl SessionRegistry {
         &self,
         binding: ResumeBinding,
     ) -> Result<SessionInfo, ProtocolError> {
-        self.resume_binding_with(binding, ProfileChange::Refuse)
+        self.resume_binding_with(binding, ProfileChange::Refuse, None)
             .await
     }
 
-    /// [`Self::resume_binding`] with the owner's decision on a changed profile.
+    /// [`Self::resume_binding`] with the owner's decision on a changed profile
+    /// and the caller's decision on the crash-recovery note.
     #[cfg(test)]
     pub(super) async fn resume_binding_with(
         &self,
         binding: ResumeBinding,
         change: ProfileChange,
+        recovery_note: Option<bool>,
     ) -> Result<SessionInfo, ProtocolError> {
         let definition = self.binding_definition(&binding)?;
         let launch = binding_native_launch(&binding, &definition)
@@ -1002,7 +1059,19 @@ impl SessionRegistry {
         )?;
         let id = SessionId(binding.session_id.clone());
         let guard = self.lock_lifecycle(&id).await;
-        let registration = match self.load_durable_session_record(&id).await? {
+        let record = self.load_durable_session_record(&id).await?;
+        // Only a lost runtime is a crash, so only it earns a recovery note, and
+        // the note renders the record of that loss: the resumed session no
+        // longer carries it.
+        let previous_loss = record.as_ref().and_then(|record| {
+            record
+                .info
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.state == protocol::RuntimeState::Lost)
+                .then(|| record.info.clone())
+        });
+        let registration = match record {
             Some(record) => super::target::PtyRegistration::Recover {
                 transaction_id: format!(
                     "recover-{}",
@@ -1029,8 +1098,18 @@ impl SessionRegistry {
             },
             None => super::target::PtyRegistration::Create,
         };
-        self.resume_binding_with_registration(binding, registration, relaunch, guard, None)
-            .await
+        self.resume_binding_with_registration(
+            binding,
+            registration,
+            relaunch,
+            guard,
+            None,
+            RecoveryNoteRequest {
+                caller: recovery_note,
+                lost: previous_loss,
+            },
+        )
+        .await
     }
 
     /// Relaunch one session under the supplied durable lifecycle operation.
@@ -1045,6 +1124,7 @@ impl SessionRegistry {
         relaunch: RelaunchPlan,
         guard: super::LifecycleGuard,
         package_authority: Option<crate::packages::OwnedLaunchGuard>,
+        note: RecoveryNoteRequest,
     ) -> Result<SessionInfo, ProtocolError> {
         // The resume mechanics come from the frozen structural snapshot (C.4). A
         // binding without a snapshot program falls back to the base kind's
@@ -1066,6 +1146,23 @@ impl SessionRegistry {
         #[cfg(test)]
         self.hold_recovery(&id).await;
         let relaunch_pin = host::relaunch_pin(&binding.launch_binding, &relaunch.definition);
+        // The note is layered here, before the spec is built: its mode decides
+        // whether the registration keeps the detector's startup observation
+        // open for the note's readiness wait. A session resumed after a clean
+        // exit is not recovering a crash, so it gets no note at all.
+        let note_plan = note.lost.clone().map(|lost| {
+            (
+                super::recovery_note::RecoveryNotePlan::resolve_with(
+                    &self.inner.config,
+                    &relaunch.profile.recovery_note,
+                    note.caller,
+                ),
+                lost,
+            )
+        });
+        let note_pending = note_plan
+            .as_ref()
+            .is_some_and(|(plan, _)| super::recovery_note::RecoveryNotePlan::is_enabled(plan));
         let RelaunchPlan {
             launch,
             session_ref,
@@ -1144,43 +1241,56 @@ impl SessionRegistry {
         // without project context until its next persist.
         let project_id = binding.project_id.clone();
         let is_linked_worktree = binding.is_linked_worktree;
-        self.register_pty_session(
-            PtySessionSpec {
-                id,
-                registration,
-                name: binding.name,
-                agent: binding.agent,
-                agent_base: binding.agent_base.clone(),
-                input_rules,
-                snapshot,
-                manifest_override: profile.manifest,
-                cwd: binding.cwd,
-                cols: binding.cols,
-                rows: binding.rows,
-                command,
-                native_session_id: binding.native_session_id,
-                native_session_path: binding.native_session_path,
-                project_id,
-                is_linked_worktree,
-                repo,
-                branch,
-                worktree_path,
-                metadata: binding.metadata,
-                spawned_by: binding.spawned_by,
-                skip_repo_hooks: binding.skip_repo_hooks,
-                create_request: None,
-                warnings: outdated_hooks,
-                // The live entry's launch marker is carried when the resumed entry
-                // is installed.
-                reference_launch: None,
-                initial_input_pending: false,
-                prompt_in_argv: false,
-                package_authority,
-                search_path,
-            },
-            guard,
-        )
-        .await
+        let mut info = self
+            .register_pty_session(
+                PtySessionSpec {
+                    id,
+                    registration,
+                    name: binding.name,
+                    agent: binding.agent,
+                    agent_base: binding.agent_base.clone(),
+                    input_rules,
+                    snapshot,
+                    manifest_override: profile.manifest,
+                    cwd: binding.cwd,
+                    cols: binding.cols,
+                    rows: binding.rows,
+                    command,
+                    native_session_id: binding.native_session_id,
+                    native_session_path: binding.native_session_path,
+                    project_id,
+                    is_linked_worktree,
+                    repo,
+                    branch,
+                    worktree_path,
+                    metadata: binding.metadata,
+                    spawned_by: binding.spawned_by,
+                    skip_repo_hooks: binding.skip_repo_hooks,
+                    create_request: None,
+                    warnings: outdated_hooks,
+                    // The live entry's launch marker is carried when the resumed entry
+                    // is installed.
+                    reference_launch: None,
+                    // A resume carries no `--input` prompt; only a lost runtime
+                    // gets a follow-up, and it is the crash-recovery note.
+                    follow_up: if note_pending {
+                        super::target::FollowUpInput::RecoveryNote
+                    } else {
+                        super::target::FollowUpInput::None
+                    },
+                    prompt_in_argv: false,
+                    package_authority,
+                    search_path,
+                },
+                guard,
+            )
+            .await?;
+        // The note never fails a resume: the registration has answered, and the
+        // state of its delivery travels back with the answer.
+        if let Some((plan, lost)) = note_plan {
+            info.recovery_note = Some(self.begin_recovery_note(&info.id, plan, &lost).await);
+        }
+        Ok(info)
     }
 
     /// Look up a resumed session's worktree binding in the unified store and
@@ -1638,6 +1748,7 @@ pub(super) fn recovery_profile_memo(
         manifest: profile.manifest,
         revision: Some(current),
         selected: profile.selected,
+        recovery_note: profile.recovery_note,
     })
 }
 

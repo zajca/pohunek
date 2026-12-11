@@ -41,6 +41,36 @@ pub(crate) struct ActiveSupervision {
     pub(crate) native: bool,
 }
 
+/// Input that follows a PTY registration and is delivered only once the agent
+/// shows an editable prompt.
+///
+/// The variant decides what the committed state records: an `--input` prompt is
+/// the live `initial_input` marker a client can read, while a crash-recovery
+/// note is live-only state ([`super::recovery_note`]) that never reaches the
+/// record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FollowUpInput {
+    /// The launch carries everything the agent needs.
+    None,
+    /// The `--input` prompt of a `session new`.
+    Initial,
+    /// The crash-recovery note of a resumed lost runtime.
+    RecoveryNote,
+}
+
+impl FollowUpInput {
+    /// Whether the detector must keep publishing `input_ready` until the write
+    /// is attempted, so a pending follow-up never waits for a stale readiness.
+    pub(super) const fn waits_for_input_ready(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether the committed record carries the `initial_input` marker.
+    pub(super) const fn records_initial_input(self) -> bool {
+        matches!(self, Self::Initial)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PtySessionSpec {
     pub(super) id: SessionId,
@@ -100,7 +130,7 @@ pub(super) struct PtySessionSpec {
     pub(super) reference_launch: Option<Box<CwdAssociation>>,
     /// Whether an initial input follows the commit; the committed record
     /// then carries the `initial_input` marker until it is delivered.
-    pub(super) initial_input_pending: bool,
+    pub(super) follow_up: FollowUpInput,
     /// Whether the launch command line carries the first prompt, which the
     /// agent answers without any later input.
     pub(super) prompt_in_argv: bool,
@@ -807,7 +837,7 @@ impl SessionRegistry {
             create_request,
             warnings,
             reference_launch,
-            initial_input_pending,
+            follow_up,
             prompt_in_argv,
             package_authority: _package_authority,
             search_path,
@@ -922,6 +952,7 @@ impl SessionRegistry {
             agent_error: None,
             attention_isolated_by: None,
             initial_input: None,
+            recovery_note: None,
             activity_epoch: None,
             activity_revision: None,
             id: id.clone(),
@@ -1137,7 +1168,7 @@ impl SessionRegistry {
         let (detector_preview, detector_preview_rx) = mpsc::channel(1);
         let (input_ready_tx, input_ready) = watch::channel(false);
         let initial_input_done = CancellationToken::new();
-        if !initial_input_pending {
+        if !follow_up.waits_for_input_ready() {
             initial_input_done.cancel();
         }
         let root_pid = started.root_process.pid;
@@ -1148,6 +1179,7 @@ impl SessionRegistry {
             agent_error: None,
             attention_isolated_by: None,
             initial_input: None,
+            recovery_note: None,
             activity_epoch: None,
             activity_revision: None,
             id: id.clone(),
@@ -1250,9 +1282,11 @@ impl SessionRegistry {
             bound_reporter: None,
             cwd_observed_at: crate::time::now(),
             reference_launch,
-            initial_input_owner: initial_input_pending
+            initial_input_owner: follow_up
+                .records_initial_input()
                 .then(|| self.daemon_instance_id().to_owned()),
             deferred_initial_input: None,
+            recovery_note: None,
             create_request,
             root_process: Some(started.root_process),
             worker_root: Some(started.worker_root),

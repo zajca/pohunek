@@ -6,6 +6,7 @@ import type { AgentErrorCondition } from "./AgentErrorCondition";
 import type { BlockedKind } from "./BlockedKind";
 import type { CwdSource } from "./CwdSource";
 import type { FetchedRef } from "./FetchedRef";
+import type { RecoveryNoteState } from "./RecoveryNoteState";
 import type { RuntimeRef } from "./RuntimeRef";
 import type { SessionAttachOwnership } from "./SessionAttachOwnership";
 import type { SessionBackground } from "./SessionBackground";
@@ -362,6 +363,12 @@ export type SessionNewResult = {
    * responses and by session events; stored records never carry it.
    */
   initial_input?: SessionInitialInput;
+  /**
+   * Crash-recovery note of a session relaunched from a lost runtime (see
+   * [`RecoveryNoteState`]). Absent for a session that did not recover from
+   * a loss, and on stored records.
+   */
+  recovery_note?: RecoveryNoteState;
   /**
    * Creation timestamp in the daemon's wire timestamp format.
    */
