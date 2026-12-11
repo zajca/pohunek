@@ -516,8 +516,8 @@ async fn the_default_note_is_submitted_with_the_values_of_the_lost_runtime() {
     let captured = rig.captured_until(b"\r").await;
     let raw_body = note_body(&captured);
     assert!(
-        raw_body.ends_with('\r'),
-        "the submitted note ends with its submit byte: {raw_body:?}"
+        raw_body.ends_with('\r') && !raw_body[..raw_body.len() - 1].contains('\r'),
+        "the submitted note ends with exactly one submit byte: {raw_body:?}"
     );
     let body = raw_body.trim_end_matches('\r');
     let detected = runtime
