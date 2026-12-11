@@ -1455,12 +1455,15 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
             self.assertEqual(
                 [check["command"] for check in focused],
                 [build, "cargo test --locked -p pohunek-platform",
-                 "cargo test --locked -p pohunek-daemon", "cargo test --locked -p pohunek-cli"],
+                 "cargo test --locked -p pohunek-daemon", "cargo test --locked -p pohunek-cli",
+                 "cargo test --locked -p pohunek-cli-daemon-tests"],
             )
             self.assertIn("crates/platform/tests/launchd.rs", focused[1]["note"])
             self.assertIn("crates/daemon/tests/supervised_lifecycle.rs", focused[2]["note"])
             self.assertIn("crates/cli/tests/service_launchd.rs", focused[3]["note"])
             self.assertIn("crates/cli/tests/service_upgrade.rs", focused[3]["note"])
+            self.assertIn(
+                "crates/cli-daemon-tests/tests/setup_host_native.rs", focused[4]["note"])
         else:
             self.assertEqual(focused, [])
 
