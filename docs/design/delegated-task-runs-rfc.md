@@ -2403,7 +2403,7 @@ section 19).
   directory** under the daemon state directory (owner-only): one file per
   task record, turn record, result revision, review verdict and delivery
   record, each written with the per-record atomic persistence of
-  `crates/daemon/src/host_state/persistence.rs` (temp file, fsync, rename,
+  `crates/host-state/src/persistence.rs` (temp file, fsync, rename,
   bounded record size, `tasks.record_max_bytes`). The unified store holds no
   task data; the task index (by id, `run_id`, request key, worktree)
   is rebuilt at startup by a bounded directory scan and kept in memory. The

@@ -196,8 +196,8 @@ The guards share one dev-only crate, `crates/shape-guard`
 (`pohunek-shape-guard`, library `persisted_shape`): key and string-leaf
 collection, the enum registry classification, the snapshot comparison, and the
 `unit_values!`/`data_values!` macros that derive an enum's listed values and an
-exhaustive `match` from one variant list. It is a dev-dependency of the daemon
-and the package crate only and must never become a normal dependency of a
+exhaustive `match` from one variant list. It is a dev-dependency of the daemon,
+the host-state crate, and the package crate only and must never become a normal dependency of a
 shipped binary (`cargo tree -e normal` for `pohunek`, `pohunekd`,
 and `pohunek-sessiond` does not list it). A `data_values!`
 entry names exactly one variant, `Type::Variant` with an optional `(..)` or
