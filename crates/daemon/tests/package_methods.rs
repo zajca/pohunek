@@ -5537,6 +5537,10 @@ async fn an_evaluation_stalled_in_a_file_system_call_is_abandoned_at_its_deadlin
     // file unreadable, so its late outcome is a failure that would be logged
     // if the launch had not abandoned it.
     let rules = dir.join(".agents/rules.md");
+    // The hook below chmods the rules file to deny access; this guard,
+    // created before the hook is registered, restores it on drop however
+    // the test ends.
+    let _rules_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&rules);
     let reached = Arc::new(tokio::sync::Notify::new());
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (signal, unreadable) = (Arc::clone(&reached), rules.clone());

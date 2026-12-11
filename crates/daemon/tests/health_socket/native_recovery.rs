@@ -978,13 +978,11 @@ async fn list_with_unreadable_pi_transcript(
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o000),
     )
     .expect("make first transcript unreadable");
+    // The guard restores the transcript's mode on every exit path, so a
+    // panic in the exchange below cannot leave it unreadable for the fixture.
+    let _transcript_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&inaccessible);
     let listed = listed_sessions(control).await;
     let inspected = inspect_session(control, &sessions[1].id).await;
-    std::fs::set_permissions(
-        &inaccessible,
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
-    )
-    .expect("restore first transcript permissions");
     (listed, inspected)
 }
 
@@ -1012,12 +1010,10 @@ async fn list_with_unreadable_pi_directory(
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o000),
     )
     .expect("make sibling directory unreadable");
+    // The guard restores the sibling directory on every exit path, so a
+    // panic in the exchange below cannot leave it undeletable.
+    let _blocked_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&blocked);
     let listed = listed_sessions(control).await;
-    std::fs::set_permissions(
-        &blocked,
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
-    )
-    .expect("restore sibling directory permissions");
     (listed, transcript)
 }
 

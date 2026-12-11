@@ -45,9 +45,12 @@
 //! [`time::TIMER_TICK`], which let a test on tokio's paused clock await real
 //! I/O without the clock racing ahead of it.
 //!
-//! The [`mod@fs`] module holds [`fs::write_executable`] and [`fs::write_file`],
-//! which write fixture files through a child process so that no write
-//! descriptor in this process can make a later `exec` fail with `ETXTBSY`.
+//! The [`mod@fs`] module holds [`fs::write_executable`], [`fs::write_file`] and
+//! [`fs::ModeRestoreOnDrop`]: the writers write fixture files through a child
+//! process so that no write descriptor in this process can make a later `exec`
+//! fail with `ETXTBSY`, and the guard restores a fixture tree's mode on drop,
+//! so a test that chmodded it to deny access leaves it deletable on every
+//! exit path, a panic included.
 //!
 //! The [`bind_redirect`] module (Linux), holds the `LD_PRELOAD` shim that moves a
 //! daemon's overlay-range listener to loopback and records the original target.

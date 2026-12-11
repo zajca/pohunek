@@ -710,13 +710,14 @@ async fn a_store_that_cannot_be_written_leaves_the_selection_unchanged() {
         .join("pohunek")
         .join("plugins")
         .join("packages");
-    let mode = fs::metadata(&packages)
-        .expect("the package store")
-        .permissions()
-        .mode();
     fs::set_permissions(&packages, fs::Permissions::from_mode(0o500)).expect("lock the store");
+    // The guard restores the store on every exit path, so a panic in the
+    // exchange below cannot leave it read-only for the fixture.
+    let packages_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&packages);
     let document = document_of_upgrade(&rig).await;
-    fs::set_permissions(&packages, fs::Permissions::from_mode(mode)).expect("unlock the store");
+    // The locked window ends here for the success path; on an earlier panic
+    // the guard still restores the store while unwinding.
+    drop(packages_mode);
     assert_failed(&document, "package_registry_failed");
     assert_eq!(rig.listed().await, before);
     let leftovers: Vec<_> = fs::read_dir(&packages)
