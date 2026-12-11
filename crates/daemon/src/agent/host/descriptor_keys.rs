@@ -860,19 +860,29 @@ fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
-/// Status of a derived identity: `required`/`optional` for keys, `-` for
-/// variant rows and for `[]`/`*` items.
+/// Status of a derived identity: `required`/`optional` for keys at every
+/// level, including keys below `[]`/`.*` segments (`rules[].id`). Only
+/// the item rows themselves (a path ending in `[]` or `.*`), variant rows
+/// and the `recursive` cut row get `-`: they have no requiredness of
+/// their own, so C3/C4/C6 never fire for them.
 fn derived_status(identity: &Derived, required: &BTreeSet<(Kind, String)>) -> &'static str {
-    if identity.shape.starts_with("variant:")
-        || identity.path.contains("[]")
-        || identity.path.contains(".*")
-    {
+    if item_status(identity) {
         "-"
     } else if required.contains(&(identity.kind, identity.path.clone())) {
         "required"
     } else {
         "optional"
     }
+}
+
+/// Whether this identity carries no required/optional status: a variant
+/// row, the `recursive` cut row, or an item row whose path ends in `[]`
+/// or `.*`.
+fn item_status(identity: &Derived) -> bool {
+    identity.shape.starts_with("variant:")
+        || identity.shape == "recursive"
+        || identity.path.ends_with("[]")
+        || identity.path.ends_with(".*")
 }
 
 /// The dotted prefixes of `path` from longest to shortest, each proper:
@@ -897,6 +907,18 @@ fn candidates(path: &str) -> Vec<String> {
 /// Whether `path` sits below a `[]`/`*` segment.
 fn below_item(path: &str) -> bool {
     path.contains("[]") || path.contains(".*")
+}
+
+/// The last segment of `path` after the final `.`, with any `[]` suffix
+/// stripped: `rules[].id` yields `id`, `rules[]` yields `rules`. This is
+/// the `missing_field` name serde reports for a withheld key at this
+/// path.
+fn leaf_name(path: &str) -> &str {
+    path.rsplit('.')
+        .next()
+        .unwrap_or(path)
+        .strip_suffix("[]")
+        .unwrap_or_else(|| path.rsplit('.').next().unwrap_or(path))
 }
 
 /// The path up to the first `[]`/`*` segment: gates address tables only,
@@ -1008,7 +1030,7 @@ where
                 // Only a missing-field error naming the withheld field
                 // means `required`; a different name is a recorder bug
                 // and fails loudly.
-                let leaf = field.rsplit('.').next().unwrap_or(field.as_str());
+                let leaf = leaf_name(field);
                 if missing == leaf {
                     required.insert((kind, field.clone()));
                 } else {
@@ -1030,8 +1052,10 @@ where
     Ok(required)
 }
 
-/// The derived set and its required key paths, per kind. Only key paths
-/// (no variant, no `[]`/`*`) are ever withheld.
+/// The derived set and its required key paths, per kind. Key paths at
+/// every level are withheld, including item keys below `[]`/`.*`: only
+/// variant rows and the `[]`/`.*` item rows themselves are never withheld
+/// (they carry no requiredness).
 type DerivedSet = (BTreeSet<Derived>, BTreeSet<(Kind, String)>);
 
 fn derive_all() -> Result<DerivedSet, String> {
@@ -1042,11 +1066,7 @@ fn derive_all() -> Result<DerivedSet, String> {
             let identities = drive::<$ty>($kind, None)?;
             let key_paths: BTreeSet<String> = identities
                 .iter()
-                .filter(|identity| {
-                    identity.kind == $kind
-                        && !identity.shape.starts_with("variant:")
-                        && !below_item(&identity.path)
-                })
+                .filter(|identity| identity.kind == $kind && !item_status(identity))
                 .map(|identity| identity.path.clone())
                 .collect();
             required.extend(required_paths::<$ty>($kind, &key_paths)?);
@@ -1075,6 +1095,20 @@ fn guard_violation(
         latest.insert(row.identity(), row);
     }
 
+    // C2: a row's identity is not derived. Checked before C1: a shape or
+    // key change surfaces as a removed identity plus a new one, and the
+    // removed identity (a published descriptor now refused) is the
+    // primary signal; C1 alone would ask for a row for the narrowing.
+    for row in rows {
+        if !derived.contains(&row.identity()) {
+            return Some(format!(
+                "C2: line {} `{}` is not derived from the structs; a key, variant or shape was \
+                 removed or changed: this refuses published descriptors (#2835)",
+                row.line,
+                row.render()
+            ));
+        }
+    }
     // C1: a derived identity has no row.
     for identity in derived {
         if !latest.contains_key(identity) {
@@ -1084,17 +1118,6 @@ fn guard_violation(
                 identity.kind.name(),
                 identity.path,
                 identity.shape
-            ));
-        }
-    }
-    // C2: a row's identity is not derived.
-    for row in rows {
-        if !derived.contains(&row.identity()) {
-            return Some(format!(
-                "C2: line {} `{}` is not derived from the structs; a key, variant or shape was \
-                 removed or changed: this refuses published descriptors (#2835)",
-                row.line,
-                row.render()
             ));
         }
     }
@@ -1184,6 +1207,25 @@ fn guard_tail(
     None
 }
 
+/// The feature of the nearest `Key` gate at or above `path` for the
+/// runtime/commands/context kinds, or `None` when no gate covers it.
+/// Gates address tables only, so the search stops at the first `[]`/`*`
+/// segment (the same stop as C5 coverage).
+fn nearest_key_gate_feature(kind: Kind, path: &str) -> Option<&'static str> {
+    if !matches!(kind, Kind::Runtime | Kind::Commands | Kind::Context) {
+        return None;
+    }
+    for candidate in candidates(table_path(path)) {
+        if let Some(gate) = FEATURE_GATES
+            .iter()
+            .find(|gate| matches!(gate.rule, GateRule::Key(gated) if gated == candidate))
+        {
+            return Some(gate.feature);
+        }
+    }
+    None
+}
+
 fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
     // C5: a row names a feature that is not listed or has no covering gate.
     // `baseline` rows are checked too: `origin_covered` accepts `baseline`
@@ -1220,6 +1262,30 @@ fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
                 row.render(),
                 row.origin
             ));
+        }
+    }
+    // C5 landing discipline: a landing row names the feature of the
+    // nearest covering `Key` gate (or `baseline` when none covers it).
+    // `origin_covered` alone accepts any covering ancestor, so a landing
+    // row naming a farther gate would let deleting the nearest gate stay
+    // green (the `placement.owned_helpers` case).
+    for row in rows.iter().filter(|row| row.line <= landing_end) {
+        // Variant rows are exempt: their origin is the `Value` gate's
+        // feature, or `baseline` when no `Value` gate targets the enum
+        // (the ruling's landing rule for variants).
+        if !row.shape.starts_with("variant:")
+            && matches!(row.kind, Kind::Runtime | Kind::Commands | Kind::Context)
+        {
+            let expected = nearest_key_gate_feature(row.kind, &row.path).unwrap_or("baseline");
+            if row.origin != expected {
+                return Some(format!(
+                    "C5: line {} `{}` names `{}`; the nearest covering Key gate is `{expected}`; \
+                     a landing row names the nearest gate's feature",
+                    row.line,
+                    row.render(),
+                    row.origin
+                ));
+            }
         }
     }
     // C6: a required row after the landing block needs an optional ancestor
@@ -1342,7 +1408,9 @@ mod tests {
     }
 
     /// Every key path of the shipped descriptors is a derived row: an
-    /// independent fixture that catches a recorder missing a path.
+    /// independent fixture that catches a recorder missing a path. A
+    /// shipped key the derivation does not know fails here; only paths
+    /// below a `recursive` row (the struct-name cut) are skipped.
     fn shipped_descriptors_covered(derived: &BTreeSet<Derived>) {
         let root = pohunek_test_support::workspace_root();
         let has = |kind: Kind, path: &str| {
@@ -1359,14 +1427,30 @@ mod tests {
             .expect("read shipped runtime descriptor");
             let document: toml::Table =
                 toml::from_str(&text).expect("parse shipped runtime descriptor");
-            walk(&document, "", Kind::Runtime, &has, name, "runtime.toml");
+            walk(
+                &document,
+                "",
+                Kind::Runtime,
+                derived,
+                &has,
+                name,
+                "runtime.toml",
+            );
             let text = std::fs::read_to_string(
                 root.join("runtime-packages").join(name).join("detect.toml"),
             )
             .expect("read shipped detect manifest");
             let document: toml::Table =
                 toml::from_str(&text).expect("parse shipped detect manifest");
-            walk(&document, "", Kind::Manifest, &has, name, "detect.toml");
+            walk(
+                &document,
+                "",
+                Kind::Manifest,
+                derived,
+                &has,
+                name,
+                "detect.toml",
+            );
         }
     }
 
@@ -1374,32 +1458,36 @@ mod tests {
         table: &toml::Table,
         prefix: &str,
         kind: Kind,
+        derived: &BTreeSet<Derived>,
         has: &dyn Fn(Kind, &str) -> bool,
         pkg: &str,
         file: &str,
     ) {
+        // True when `path` sits below (or is) a `recursive` row: the
+        // recorder cuts struct recursion by name, so nothing below that
+        // row is derived and the shipped walk does not assert there.
+        let below_recursive = |path: &str| {
+            derived.iter().any(|identity| {
+                identity.kind == kind
+                    && identity.shape == "recursive"
+                    && (path == identity.path
+                        || path
+                            .strip_prefix(&identity.path)
+                            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('[')))
+            })
+        };
         for (key, value) in table {
             let path = if prefix.is_empty() {
                 key.clone()
             } else {
                 format!("{prefix}.{key}")
             };
-            // The opaque exports are rows of their own kinds.
-            let (check_kind, check_path) = if kind == Kind::Runtime && path == "commands" {
-                (Kind::Command, "*".to_owned())
-            } else if kind == Kind::Runtime && path == "setup" {
-                (Kind::Setup, "*".to_owned())
-            } else if kind == Kind::Runtime && prefix == "commands" {
-                (Kind::Command, "*".to_owned())
-            } else if kind == Kind::Runtime && prefix == "setup" {
-                (Kind::Setup, "*".to_owned())
-            } else {
-                (kind, path.clone())
-            };
-            let _ = check_path;
+            // The opaque exports are rows of their own kinds: the parent
+            // path is a runtime row, each entry's keys are rows of the
+            // command/setup kind.
             if kind == Kind::Runtime && (path == "commands" || path == "setup") {
                 assert!(
-                    has(Kind::Runtime, &path) || has(check_kind, &path),
+                    has(Kind::Runtime, &path),
                     "{pkg}/{file}: `{path}` is not a derived row"
                 );
                 if let Some(entries) = value.as_table() {
@@ -1418,18 +1506,16 @@ mod tests {
                 }
                 continue;
             }
-            if !has(kind, &path) && !has(kind, &format!("{path}[]")) {
-                // The recorder cuts struct recursion by name, so nothing
-                // below a recursive node is derived; stop the walk here
-                // instead of asserting on its subtree.
-                continue;
-            }
+            assert!(
+                has(kind, &path) || has(kind, &format!("{path}[]")) || below_recursive(&path),
+                "{pkg}/{file}: `{path}` is not a derived {kind:?} row"
+            );
             match value {
-                toml::Value::Table(inner) => walk(inner, &path, kind, has, pkg, file),
+                toml::Value::Table(inner) => walk(inner, &path, kind, derived, has, pkg, file),
                 toml::Value::Array(items) => {
                     for item in items {
                         if let Some(inner) = item.as_table() {
-                            walk(inner, &format!("{path}[]"), kind, has, pkg, file);
+                            walk(inner, &format!("{path}[]"), kind, derived, has, pkg, file);
                         }
                     }
                 }
