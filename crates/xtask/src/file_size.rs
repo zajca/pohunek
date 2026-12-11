@@ -29,6 +29,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use sha2::{Digest as _, Sha256};
+
 use crate::affected::{command_output, merge_base, resolve_base, GIT};
 use crate::ratchet::{format_baseline, is_valid_marker, parse_baseline};
 use crate::test_code::read_sources;
@@ -149,11 +151,18 @@ pub fn over_threshold(counts: &BTreeMap<String, usize>) -> BTreeMap<String, usiz
 ///
 /// `base` is `None` when the merge base holds no baseline: the change that
 /// introduces it. Every later change has one.
+///
+/// `moved_from` maps a path the merge base does not carry to the path it was
+/// verified to move from: the file the merge base held at that old path has
+/// byte-identical content, so the diff is a pure move. Only such a verified
+/// move may use a declared raise for a path the merge base does not carry;
+/// a brand-new large file always fails.
 #[must_use]
 pub fn evaluate(
     counts: &BTreeMap<String, usize>,
     committed: &Baseline,
     base: Option<&Baseline>,
+    moved_from: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let mut failures = Vec::new();
     if let Some(base) = base {
@@ -171,7 +180,7 @@ pub fn evaluate(
                     ));
                 }
                 None if count > MAX_LINES => {
-                    if declared_raise(committed, path, count) {
+                    if declared_raise(committed, path, count) && moved_from.contains_key(path) {
                         continue;
                     }
                     failures.push(format!(
@@ -361,7 +370,8 @@ pub fn run(root: &Path, options: &Options) -> Result<(), XtaskError> {
             committed.entries.len()
         ),
     }
-    let failures = evaluate(&counts, &committed, base.as_ref());
+    let moved_from = verified_moves(root, &revision, &counts, &committed, base.as_ref());
+    let failures = evaluate(&counts, &committed, base.as_ref(), &moved_from);
     if failures.is_empty() {
         println!(
             "file-size ok: {} files, {} above the {MAX_LINES}-line limit",
@@ -374,6 +384,69 @@ pub fn run(root: &Path, options: &Options) -> Result<(), XtaskError> {
         eprintln!("{failure}");
     }
     Err(XtaskError::ExitCode(GATE_FAILED_EXIT_CODE))
+}
+
+/// Verified pure moves among the over-limit files the merge base does not carry:
+/// a file whose declared raise could excuse it is a move only when the merge
+/// base held a file at a removed path -- one absent from `counts` -- with the
+/// same line count and byte-identical content. The map is new path -> old
+/// path, and holds an entry only on exactly one such candidate; zero or
+/// several candidates leave the file a brand-new large file, which the
+/// ratchet rejects. A merge base without a baseline, or a base blob that
+/// cannot be read, verifies nothing.
+fn verified_moves(
+    root: &Path,
+    revision: &str,
+    counts: &BTreeMap<String, usize>,
+    committed: &Baseline,
+    base: Option<&Baseline>,
+) -> BTreeMap<String, String> {
+    let Some(base) = base else {
+        return BTreeMap::new();
+    };
+    let Ok(commit) = merge_base(root, revision) else {
+        return BTreeMap::new();
+    };
+    if commit.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut moves = BTreeMap::new();
+    for (path, &count) in counts {
+        if count <= MAX_LINES
+            || base.entries.contains_key(path)
+            || !declared_raise(committed, path, count)
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        let digest = Sha256::digest(text.as_bytes());
+        let mut candidate = None;
+        for (old_path, &old_count) in &base.entries {
+            if old_count != count || counts.contains_key(old_path) {
+                continue;
+            }
+            let Ok(blob) = command_output(
+                root,
+                GIT,
+                &["show", "--end-of-options", &format!("{commit}:{old_path}")],
+            ) else {
+                continue;
+            };
+            if Sha256::digest(&blob) == digest {
+                if candidate.is_some() {
+                    candidate = None;
+                    break;
+                }
+                candidate = Some(old_path);
+            }
+        }
+        if let Some(old_path) = candidate {
+            moves.insert(path.clone(), old_path.clone());
+        }
+    }
+    moves
 }
 
 /// Process exit code of a rejected change, so a workflow tells a failed gate
@@ -399,9 +472,19 @@ mod tests {
         BTreeMap::from([(DEMO.to_owned(), lines)])
     }
 
+    /// No verified moves: every path is judged on its own baseline entries.
+    fn no_moves() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     #[test]
     fn a_raised_entry_fails_against_the_merge_base_baseline() {
-        let failures = evaluate(&counts(3_100), &baseline(3_100), Some(&baseline(3_000)));
+        let failures = evaluate(
+            &counts(3_100),
+            &baseline(3_100),
+            Some(&baseline(3_000)),
+            &no_moves(),
+        );
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             failures[0].contains("the merge base's baseline allows 3000"),
@@ -415,18 +498,52 @@ mod tests {
         let committed = Baseline::parse(&format!(
             "{RAISE_KEYWORD} {DEMO} 3100 #2555 no split yet\n{DEMO} 3100\n"
         ));
-        assert!(evaluate(&counts(3_100), &committed, Some(&baseline(3_000))).is_empty());
+        assert!(evaluate(
+            &counts(3_100),
+            &committed,
+            Some(&baseline(3_000)),
+            &no_moves()
+        )
+        .is_empty());
     }
 
     #[test]
-    fn a_declared_raise_passes_for_a_file_the_merge_base_does_not_carry() {
-        // A file moved to a new path without growing: the merge base carried
+    fn a_declared_raise_without_a_verified_move_still_fails_for_a_new_large_file() {
+        // A brand-new large file is not excused by a declared raise: the merge
+        // base carries no file it moved from, so no verified move covers it.
+        let committed = Baseline::parse(&format!(
+            "{RAISE_KEYWORD} {DEMO} 3100 #2555 brand new\n{DEMO} 3100\n"
+        ));
+        let failures = evaluate(
+            &counts(3_100),
+            &committed,
+            Some(&Baseline::default()),
+            &no_moves(),
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains("does not allow an entry"),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn a_declared_raise_passes_for_a_verified_move_the_merge_base_does_not_carry() {
+        // A file moved to a new path without changing: the merge base carried
         // it under its old path only, so the new path has no entry there; the
-        // declared raise in the committed baseline covers the move.
+        // verified move and the declared raise in the committed baseline
+        // cover the move.
         let committed = Baseline::parse(&format!(
             "{RAISE_KEYWORD} {DEMO} 3100 #2555 moved unchanged\n{DEMO} 3100\n"
         ));
-        assert!(evaluate(&counts(3_100), &committed, Some(&Baseline::default())).is_empty());
+        let moved_from = BTreeMap::from([(DEMO.to_owned(), "crates/old/src/lib.rs".to_owned())]);
+        assert!(evaluate(
+            &counts(3_100),
+            &committed,
+            Some(&Baseline::default()),
+            &moved_from,
+        )
+        .is_empty());
     }
 
     #[test]
@@ -434,7 +551,12 @@ mod tests {
         let committed = Baseline::parse(&format!(
             "{RAISE_KEYWORD} {DEMO} 3100 #2555 no split yet\n{DEMO} 3200\n"
         ));
-        let failures = evaluate(&counts(3_200), &committed, Some(&baseline(3_000)));
+        let failures = evaluate(
+            &counts(3_200),
+            &committed,
+            Some(&baseline(3_000)),
+            &no_moves(),
+        );
         assert_eq!(failures.len(), 2, "{failures:?}");
         assert!(
             failures
@@ -454,7 +576,7 @@ mod tests {
     fn a_declaration_without_an_entry_fails() {
         let committed =
             Baseline::parse(&format!("{RAISE_KEYWORD} {DEMO} 3100 #2555 no split yet\n"));
-        let failures = evaluate(&counts(3_100), &committed, None);
+        let failures = evaluate(&counts(3_100), &committed, None, &no_moves());
         assert!(
             failures
                 .iter()
@@ -471,7 +593,7 @@ mod tests {
 
     #[test]
     fn a_grown_file_with_a_lowered_entry_fails_against_the_committed_baseline() {
-        let failures = evaluate(&counts(3_100), &baseline(3_000), None);
+        let failures = evaluate(&counts(3_100), &baseline(3_000), None, &no_moves());
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].contains("baseline allows 3000"), "{failures:?}");
     }
@@ -482,6 +604,7 @@ mod tests {
             &counts(MAX_LINES + 1),
             &Baseline::default(),
             Some(&Baseline::default()),
+            &no_moves(),
         );
         assert_eq!(failures.len(), 2, "{failures:?}");
         assert!(
@@ -494,7 +617,7 @@ mod tests {
 
     #[test]
     fn an_entry_that_dropped_to_the_limit_is_removed_rather_than_lowered() {
-        let failures = evaluate(&counts(MAX_LINES), &baseline(3_100), None);
+        let failures = evaluate(&counts(MAX_LINES), &baseline(3_100), None, &no_moves());
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].contains("remove the entry"), "{failures:?}");
         assert!(
@@ -505,7 +628,7 @@ mod tests {
 
     #[test]
     fn a_lowered_entry_above_the_limit_is_lowered_to_the_count() {
-        let failures = evaluate(&counts(3_050), &baseline(3_100), None);
+        let failures = evaluate(&counts(3_050), &baseline(3_100), None, &no_moves());
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             failures[0].contains("lower the baseline to 3050"),
@@ -515,7 +638,12 @@ mod tests {
 
     #[test]
     fn a_change_that_splits_a_file_passes_both_comparisons() {
-        let failures = evaluate(&counts(2_900), &Baseline::default(), Some(&baseline(3_100)));
+        let failures = evaluate(
+            &counts(2_900),
+            &Baseline::default(),
+            Some(&baseline(3_100)),
+            &no_moves(),
+        );
         assert!(failures.is_empty(), "{failures:?}");
     }
 

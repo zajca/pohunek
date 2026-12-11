@@ -55,7 +55,7 @@
 set -eu
 
 # Name of the consumer test selected from the prebuilt executable; it is the
-# one real out-of-process test of crates/cli/tests/release_consumer.rs.
+# one real out-of-process test of crates/cli-daemon-tests/tests/release_consumer.rs.
 consumer_test=the_release_binaries_serve_the_runtime_out_of_process
 # The executables a daemon archive ships and the consumer report hashes.
 binaries="pohunek pohunekd pohunek-sessiond"

@@ -23,6 +23,7 @@
 
 // Rust guideline compliant 2026-10-01
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,7 +49,7 @@ fn baseline_text() -> String {
 fn rust_sources_stay_within_the_file_size_baseline() {
     let counts = current_counts(&root()).unwrap_or_else(|e| panic!("read sources: {e}"));
     let committed = Baseline::parse(&baseline_text());
-    let failures = evaluate(&counts, &committed, None);
+    let failures = evaluate(&counts, &committed, None, &BTreeMap::new());
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
@@ -105,7 +106,17 @@ fn the_baseline_lists_only_files_over_the_limit_and_is_sorted() {
 
 /// The source and the baseline a scenario writes, both over the limit.
 fn write_fixture(root: &Path, lines: usize, declaration: Option<(&str, usize)>) {
-    let source = root.join("crates/demo/src/lib.rs");
+    write_fixture_at(root, "crates/demo/src/lib.rs", lines, declaration);
+}
+
+/// [`write_fixture`] at an explicit path, for move scenarios.
+fn write_fixture_at(
+    root: &Path,
+    source_path: &str,
+    lines: usize,
+    declaration: Option<(&str, usize)>,
+) {
+    let source = root.join(source_path);
     fs::create_dir_all(source.parent().expect("source directory")).expect("create the directory");
     fs::write(&source, "// one line\n".repeat(lines)).expect("write the source");
     let path = root.join(BASELINE_PATH);
@@ -113,10 +124,10 @@ fn write_fixture(root: &Path, lines: usize, declaration: Option<(&str, usize)>) 
         .expect("create the baseline directory");
     let mut text = BASELINE_HEADER.to_owned();
     if let Some((marker, declared)) = declaration {
-        writeln!(text, "# raised: crates/demo/src/lib.rs {declared} {marker}")
+        writeln!(text, "# raised: {source_path} {declared} {marker}")
             .expect("writing to a String cannot fail");
     }
-    writeln!(text, "crates/demo/src/lib.rs {lines}").expect("writing to a String cannot fail");
+    writeln!(text, "{source_path} {lines}").expect("writing to a String cannot fail");
     fs::write(&path, text).expect("write the baseline");
 }
 
@@ -178,4 +189,77 @@ fn a_raised_entry_fails_against_the_merge_base_of_the_previous_commit() {
         },
     );
     assert!(declared.is_ok(), "a declared raise passes: {declared:?}");
+}
+
+/// A brand-new over-limit file under a declared raise fails against the merge
+/// base: no file the base held moved into it, so the raise cannot excuse it.
+/// The same content then moved from a base path -- the old file removed in the
+/// same commit -- passes under its declared raise.
+#[test]
+fn a_new_large_file_fails_but_a_pure_move_passes_against_the_merge_base() {
+    let env = TestEnv::new().expect("hermetic test environment");
+    let root = env.cwd().to_path_buf();
+    let git = |args: &[&str]| {
+        let output = env.git_command().args(args).output().expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    // The base commit carries a small file and an empty baseline header.
+    let base_source = root.join("crates/demo/src/lib.rs");
+    fs::create_dir_all(base_source.parent().expect("source directory"))
+        .expect("create the directory");
+    fs::write(&base_source, "// small\n").expect("write the source");
+    let baseline_path = root.join(BASELINE_PATH);
+    fs::create_dir_all(baseline_path.parent().expect("baseline directory"))
+        .expect("create the baseline directory");
+    fs::write(&baseline_path, BASELINE_HEADER).expect("write the baseline");
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "-m", "base"]);
+
+    // A new over-limit file with a declared raise, but nothing moved into it.
+    write_fixture_at(
+        &root,
+        "crates/new/src/lib.rs",
+        MAX_LINES + 1,
+        Some(("#2762 moved unchanged", MAX_LINES + 1)),
+    );
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "-m", "new large file"]);
+    let refused = run(
+        &root,
+        &Options {
+            base: Some("HEAD~1".to_owned()),
+        },
+    );
+    assert!(
+        matches!(refused, Err(XtaskError::ExitCode(1))),
+        "a new large file fails despite its declared raise: {refused:?}"
+    );
+
+    // The over-limit content now stands at a path the base held under another
+    // name: the old path is removed in the same commit, a pure move.
+    let old_source = root.join("crates/demo/src/lib.rs");
+    fs::write(&old_source, "// one line\n".repeat(MAX_LINES + 1)).expect("write the source");
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "-m", "grow the old path"]);
+    write_fixture_at(
+        &root,
+        "crates/new/src/lib.rs",
+        MAX_LINES + 1,
+        Some(("#2762 moved unchanged", MAX_LINES + 1)),
+    );
+    fs::remove_file(&old_source).expect("remove the old path");
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "-m", "move the file"]);
+    let moved = run(
+        &root,
+        &Options {
+            base: Some("HEAD~2".to_owned()),
+        },
+    );
+    assert!(moved.is_ok(), "a verified pure move passes: {moved:?}");
 }

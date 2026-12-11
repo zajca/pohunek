@@ -659,7 +659,7 @@ daemon (`capture_the_real_claude_first_run_screens` and
 `capture_the_real_claude_screens` in `crates/cli-daemon-tests/tests/claude_package.rs`) with a
 throwaway `HOME` and `CLAUDE_CONFIG_DIR`, a dummy API key
 (`pohunek-stub-key-…`), a loopback Messages-API stub as the model
-(`crates/cli/tests/support/messages_stub.rs`) and no real credential. The first-run
+(`crates/cli-daemon-tests/tests/support/messages_stub.rs`) and no real credential. The first-run
 capture needs egress for the preflight above; the seeded captures ran in a
 network namespace with only loopback. They cover the theme picker, the API-key
 approval, the login method list, the folder trust dialog, the idle screen, a turn

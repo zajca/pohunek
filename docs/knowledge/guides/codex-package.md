@@ -512,7 +512,7 @@ run.
   flows again from the real `codex` through the loopback Responses stub and
   compares them with the file; it refuses a `codex` that is not the locked
   release, and the `codex-package` CI job runs it. Run it alone with
-  `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all -- --include-ignored
+  `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli --test all -- --include-ignored
   --test-threads 1 --nocapture codex_subagent_sequences::`; after a deliberate
   change of the release or the flows, merge the observed recording it prints
   into the file (its `format`, `tools` and `description` fields are

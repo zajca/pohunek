@@ -243,7 +243,7 @@ digest.
   `#[ignore]`d. It installs the package, installs the operator plugin from it
   into an isolated `HERMES_HOME`, launches a real pinned Hermes with `pohunek
   session new` against a loopback model provider
-  (`crates/cli/tests/support/hermes_provider.rs`), submits one prompt with
+  (`crates/cli-daemon-tests/tests/support/hermes_provider.rs`), submits one prompt with
   `session input`, reads the reply from `session screen`, requires the
   reported native reference to be the conversation Hermes stored, and resumes
   it after `session stop`. Run it with the provisioned stage's executable:
