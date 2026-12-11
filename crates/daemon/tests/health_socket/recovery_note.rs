@@ -132,67 +132,45 @@ struct NoteRig {
 
 impl NoteRig {
     /// The fake agent: it records what it reads, answers the state hook and
-    /// paints the screen `variant` names.
-    const STUB: &'static str = r#"import json
-import os
-import subprocess
-import termios
-import time
-import tty
-
-FIXTURE = os.environ["CRASH_NOTE_FIXTURE"]
-CAPTURE = os.path.join(FIXTURE, "stdin.bin")
-LAUNCHES = os.path.join(FIXTURE, "launches.log")
-GATE = os.path.join(FIXTURE, "gate")
-ACK = os.environ["CRASH_NOTE_ACK"]
-HOOK = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "hooks", "pohunek-agent-state.sh")
-
-
-def read(path, mode="r"):
-    with open(path, mode) as handle:
-        return handle.read()
-
-
-tty.setraw(0, termios.TCSANOW)
-first_launch = not os.path.exists(LAUNCHES)
-with open(LAUNCHES, "ab", buffering=0) as launches:
-    launches.write(b"launch\n")
-# Every launch starts a fresh record: the commands of the previous launch
-# belong to the runtime that was lost.
-capture = open(CAPTURE, "wb", buffering=0)
-variant = "box" if first_launch else (read(os.path.join(FIXTURE, "variant")).strip() or "box")
-os.write(1, b"\x1b[?2004h")
-if variant == "hold":
-    while not os.path.exists(GATE):
-        time.sleep(0.02)
-if variant == "dialog":
-    os.write(1, read(os.path.join(FIXTURE, "dialog"), "rb"))
-elif variant != "silent":
-    os.write(1, read(os.path.join(FIXTURE, "box"), "rb"))
-buffer = b""
-while True:
-    chunk = os.read(0, 4096)
-    if not chunk:
-        break
-    capture.write(chunk)
-    buffer += chunk.replace(b"\r", b"\n")
-    while b"\n" in buffer:
-        line, _, buffer = buffer.partition(b"\n")
-        text = line.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"")
-        if text.startswith(b"report "):
-            _, source, reference = text.split(b" ", 2)
-            subprocess.run(
-                ["/bin/sh", HOOK, "session"],
-                input=json.dumps(
-                    {
-                        "session_id": reference.decode(),
-                        "source": source.decode(),
-                    }
-                ).encode(),
-                stderr=subprocess.DEVNULL,
-            )
-            with open(ACK, "ab") as ack:
-                ack.write(reference + b"\n")
+    /// paints the screen `variant` names. It is a shell script like the
+    /// `native_recovery` fixture agent: every byte goes through `dd` and
+    /// `tee` into the capture, because a shell variable cannot carry the
+    /// carriage return that submits a note — the record would lose the
+    /// very byte a submitted note ends with. The `report` handshake reads
+    /// the same bytes back: a lone carriage return (or newline) ends the
+    /// line, since a cooked `read` would wait past it, and the bracketed
+    /// paste framing is stripped before the hook sees the command.
+    const STUB: &'static str = r#"#!/bin/bash
+FIXTURE=$CRASH_NOTE_FIXTURE
+CAPTURE=$FIXTURE/stdin.bin
+LAUNCHES=$FIXTURE/launches.log
+GATE=$FIXTURE/gate
+ACK=$CRASH_NOTE_ACK
+HOOK=$CLAUDE_CONFIG_DIR/hooks/pohunek-agent-state.sh
+stty raw -echo 2>/dev/null
+FIRST=1
+[ -s "$LAUNCHES" ] && FIRST=0
+printf 'launch\n' >> "$LAUNCHES"
+: > "$CAPTURE"
+if [ "$FIRST" = 1 ]; then VARIANT=box; else VARIANT=$(cat "$FIXTURE/variant" 2>/dev/null | tr -d ' \n\r'); [ -z "$VARIANT" ] && VARIANT=box; fi
+printf '\033[?2004h'
+if [ "$VARIANT" = hold ]; then while [ ! -e "$GATE" ]; do sleep 0.02 2>/dev/null || sleep 1; done; fi
+if [ "$VARIANT" = dialog ]; then cat "$FIXTURE/dialog"; elif [ "$VARIANT" != silent ]; then cat "$FIXTURE/box"; fi
+LINEBUF=
+while dd bs=1 count=1 2>/dev/null | tee -a "$CAPTURE" > "$FIXTURE/byte.tmp" && [ -s "$FIXTURE/byte.tmp" ]; do
+  chunk=$(cat "$FIXTURE/byte.tmp")
+  if [ "$chunk" = "$(printf '\r')" ] || [ -z "$chunk" ]; then
+    text=$LINEBUF; LINEBUF=
+    text=${text//$'\033[200~'/}; text=${text//$'\033[201~'/}
+    case $text in
+      'report '*)
+        rest=${text#report }; source=${rest%% *}; reference=${rest#* }
+        reference=$(printf '%s' "$reference" | tr -d '\r\n')
+        printf '{"session_id":"%s","source":"%s"}' "$reference" "$source" | /bin/sh "$HOOK" session 2>/dev/null
+        printf '%s\n' "$reference" >> "$ACK" ;;
+    esac
+  else LINEBUF=$LINEBUF$chunk; fi
+done
 "#;
 
     /// Starts a Claude session of the fake agent, loses the whole host the way
@@ -217,16 +195,20 @@ while True:
             .expect("write the prompt box screen");
         std::fs::write(setup.join("dialog"), trust_dialog_screen())
             .expect("write the trust dialog screen");
-        let script = setup.join("agent.py");
+        let script = setup.join("agent.sh");
         std::fs::write(&script, Self::STUB).expect("write the fake note agent");
         // The worker verifies a launch identity claim against the provider name
-        // of the executable, so the interpreter of the fake agent is a copy
+        // of the executable, so the image of the fake agent is a copy
         // named `claude` reached by `exec`, exactly as the Bash image of the
-        // long-lived fixture agent is.
+        // long-lived fixture agent is. The copy goes through `copy_shell_image`
+        // like that image: a raw copy of a platform binary such as
+        // `/usr/bin/python3` is killed on launch by macOS, while the probe in
+        // `copy_shell_image` re-signs the copy ad hoc until it runs.
         let image_dir = setup.join("image");
         std::fs::create_dir(&image_dir).expect("create the fake agent image directory");
         let image = image_dir.join("claude");
-        std::fs::copy(interpreter(), &image).expect("copy the fixture interpreter");
+        pohunek_test_support::fs::copy_shell_image("/bin/bash", &image)
+            .expect("copy the fixture interpreter");
         let program = setup.join("claude");
         write_executable(
             &program,
@@ -369,12 +351,6 @@ while True:
         tokio::time::sleep(NOTE_READY_GRACE + NOTE_SETTLE_SLACK).await;
         self.captured()
     }
-}
-
-/// The interpreter the fake agent runs as, resolved through its symlink so the
-/// copy the fixture makes is a real executable.
-fn interpreter() -> PathBuf {
-    std::fs::canonicalize("/usr/bin/python3").expect("resolve the fixture interpreter")
 }
 
 /// Waits until the daemon's startup pass classifies `id` as lost.

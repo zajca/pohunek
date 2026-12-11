@@ -144,21 +144,26 @@ pub fn write_executable(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> Re
     )
 }
 
-/// Copies the shell image `source` to `destination`, so the copy starts on
-/// every host.
+/// Copies the image of an interpreter or shell `source` to `destination`, so
+/// the copy starts on every host.
 ///
 /// The copy is made by a child `cp`, for the same reason [`write_file`] writes
 /// through a child. macOS 27 kills a copy of a platform binary such as
-/// `/bin/sh` or `/bin/bash` when it starts. The copy is probed by running
-/// `destination -c true`, and only a copy the kernel killed is re-signed ad
-/// hoc, the signature every non-platform executable on macOS carries; a copy
-/// that runs as copied is never modified, and no other host re-signs anything.
+/// `/bin/sh`, `/bin/bash` or `/usr/bin/python3` when it starts. The copy is
+/// probed by running it with no arguments, and only a copy the kernel killed
+/// is re-signed ad hoc, the signature every non-platform executable on macOS
+/// carries; a copy that runs as copied is never modified, and no other host
+/// re-signs anything. The probe checks only whether the copy starts: a shell
+/// waits for input on its terminal, which the probe gives it none of, so it
+/// exits at once, and an interpreter exits at once too, though not
+/// necessarily with success — Python without a script and stdin names the
+/// missing input and exits non-zero — so the probe reports only a start
+/// the kernel took by signal, and an ordinary exit is never a kill.
 ///
 /// # Errors
 ///
-/// Returns an error naming the path when the copy, the probe or the signing
-/// fails, when the copy exits non-zero without a signal (it is not a usable
-/// shell), or when it is still killed after signing.
+/// Returns an error naming the path when the copy or the signing fails, when
+/// the copy cannot be spawned, or when it is still killed after signing.
 ///
 /// # Examples
 ///
@@ -214,19 +219,21 @@ fn run_tool(command: &mut Command, what: &str) -> Result<()> {
     )))
 }
 
-/// Whether the kernel kills the shell at `path` when it starts: runs it with
-/// `-c true` and reports a termination by signal.
+/// Whether the kernel kills the image at `path` when it starts: runs it with
+/// no arguments and stdin closed, and reports a termination by signal. Only
+/// the signal matters: an image that starts and exits however it exits — a
+/// shell on the closed stdin, Python naming its missing script — was not
+/// killed.
 ///
 /// # Errors
 ///
-/// Returns an error when the image cannot be spawned, or exits non-zero
-/// without a signal.
+/// Returns an error when the image cannot be spawned.
 #[cfg(target_os = "macos")]
 fn killed_on_launch(path: &Path) -> Result<bool> {
     use std::os::unix::process::ExitStatusExt as _;
 
     let probe = crate::process_env::command(&path.to_string_lossy())
-        .args(["-c", "true"])
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| {
             Error::new(
@@ -234,17 +241,7 @@ fn killed_on_launch(path: &Path) -> Result<bool> {
                 format!("starting {}: {error}", path.display()),
             )
         })?;
-    if probe.status.signal().is_some() {
-        return Ok(true);
-    }
-    if probe.status.success() {
-        return Ok(false);
-    }
-    Err(Error::other(format!(
-        "{} fails `-c true`: {}",
-        path.display(),
-        String::from_utf8_lossy(&probe.stderr).trim()
-    )))
+    Ok(probe.status.signal().is_some())
 }
 
 #[cfg(test)]
