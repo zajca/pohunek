@@ -268,7 +268,7 @@ fn descriptor_digest_tracks_structural_launch_fields_only() {
         assert_eq!(digest(&first, name), digest(&second, name), "{name}");
     }
     assert_ne!(digest(&first, "shell"), digest(&first, "hermes"));
-    // The digest persisted sessions record (`store/fixtures/schema-8/
+    // The digest persisted sessions record (`crates/daemon-store/src/fixtures/schema-8/
     // metadata.jsonl`): a runtime without `[launch_env]` hashes to it.
     let BindingProvenance::Builtin {
         descriptor_digest, ..
@@ -999,7 +999,7 @@ fn a_launch_pin_round_trips_and_a_missing_pin_is_unpinned() {
     assert_eq!(serde_json::to_string(&unpinned).expect("serialize"), "{}");
 
     let pinned = Holder {
-        pin: LaunchPin::of(&builtin_definition("hermes")),
+        pin: builtin_definition("hermes").launch_pin(),
     };
     let json = serde_json::to_string(&pinned).expect("serialize");
     let back: Holder = serde_json::from_str(&json).expect("round trip");
@@ -1024,7 +1024,7 @@ fn an_unpinned_snapshot_resumes_only_through_a_builtin_definition() {
 fn a_pin_needs_the_same_runtime_from_the_same_origin() {
     let hermes = builtin_definition("hermes");
     let shell = builtin_definition("shell");
-    let pin = LaunchPin::of(&hermes);
+    let pin = hermes.launch_pin();
     check_pin(&pin, &hermes).expect("the frozen definition serves its pin");
     assert_eq!(
         check_pin(&pin, &shell).expect_err("another runtime").code,
@@ -1044,7 +1044,7 @@ fn a_pin_needs_the_same_runtime_from_the_same_origin() {
     );
 
     let package = package_definition("acme");
-    let package_pin = LaunchPin::of(&package);
+    let package_pin = package.launch_pin();
     check_pin(&package_pin, &package).expect("same package serves");
     assert_eq!(
         check_pin(&package_pin, &builtin_definition("hermes"))
@@ -1786,4 +1786,14 @@ fn requires_of_the_wrong_type_is_malformed() {
         parse(&gated_document("requires = [1]", "")),
         Err(DefinitionError::Malformed { .. })
     ));
+}
+
+#[test]
+fn legacy_base_runtime_ids_are_reserved() {
+    for id in pohunek_daemon_store::LEGACY_BASE_RUNTIME_IDS {
+        assert!(
+            RESERVED_RUNTIME_IDS.contains(&id),
+            "{id} must name its own base only while it is a reserved runtime id"
+        );
+    }
 }

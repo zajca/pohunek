@@ -455,7 +455,8 @@ fn a_release_catalog_without_the_runtime_for_this_platform_refuses_and_changes_n
 
 /// A metadata store written by an earlier release (schema 7) whose only
 /// session is a Claude conversation the daemon recorded.
-const CLAUDE_SESSION_STORE: &str = include_str!("../src/store/fixtures/schema-7/metadata.jsonl");
+const CLAUDE_SESSION_STORE: &str =
+    include_str!("../../daemon-store/src/fixtures/schema-7/metadata.jsonl");
 
 /// Catalog sequence of the first release a test publishes.
 const FIRST_SEQUENCE: u64 = 1;

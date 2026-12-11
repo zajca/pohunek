@@ -66,6 +66,7 @@ LANE_PACKAGES = (
     "pohunek-session-worker", "pohunek-service-config", "pohunek-test-support",
     "pohunek-daemon", "pohunek-cli", "pohunek-cli-daemon-tests",
     "pohunek-hostcheck", "pohunek-host-state", "pohunek-native-session",
+    "pohunek-daemon-store",
 )
 TIER_PACKAGES = (
     "pohunek-client", "pohunek-netbird", "pohunek-overlay-tailscale", "pohunek-package",

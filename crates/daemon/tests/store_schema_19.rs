@@ -12,9 +12,12 @@ use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_18_FINISHED: &str = include_str!("../src/store/fixtures/schema-18/finished.jsonl");
-const SCHEMA_18_LOST: &str = include_str!("../src/store/fixtures/schema-18/metadata.jsonl");
-const CURRENT_SCHEMA: &str = include_str!("../src/store/fixtures/schema-23/metadata.jsonl");
+const SCHEMA_18_FINISHED: &str =
+    include_str!("../../daemon-store/src/fixtures/schema-18/finished.jsonl");
+const SCHEMA_18_LOST: &str =
+    include_str!("../../daemon-store/src/fixtures/schema-18/metadata.jsonl");
+const CURRENT_SCHEMA: &str =
+    include_str!("../../daemon-store/src/fixtures/schema-23/metadata.jsonl");
 
 /// The last update of the schema-18 finished fixture.
 const FINISHED_UPDATED_AT: &str = "2026-10-13T13:53:30.947477438Z";

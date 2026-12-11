@@ -14,7 +14,7 @@ use pohunek_daemon::store::{
     ProjectRecord, SchemaMigration, SessionRecord, Store, STORE_SCHEMA_VERSION,
 };
 
-const SCHEMA_10: &str = include_str!("../src/store/fixtures/schema-10/metadata.jsonl");
+const SCHEMA_10: &str = include_str!("../../daemon-store/src/fixtures/schema-10/metadata.jsonl");
 
 /// The bytes the daemon built before the store snapshot (main `4c7d2e9b8`) wrote
 /// after the first step of [`golden_steps`], with only the schema 12, 13, 14 and 19

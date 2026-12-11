@@ -24,9 +24,10 @@ use tracing::{debug, warn};
 use super::builtin::BuiltinSource;
 use super::claim::{is_reserved, ServedBy};
 use super::definition::{DefinitionError, LaunchProgram, RuntimeDefinition};
-use super::launch::{adopts, adopts_newer, check_pin, LaunchPin};
+use super::launch::{adopts, adopts_newer, check_pin};
 use super::package::{PackageRejection, PackageSource, PackageStore, RejectedPackage};
 use super::registry::{RegistryError, RuntimeRegistry, RuntimeSource, SourceTrust};
+use super::LaunchPin;
 
 /// Cheap-to-clone handle over the daemon's runtime registry.
 ///

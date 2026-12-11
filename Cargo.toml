@@ -15,6 +15,7 @@ members = [
     "crates/hostcheck",
     "crates/host-state",
     "crates/native-session",
+    "crates/daemon-store",
     "crates/platform",
     "crates/service-config",
     "crates/test-support",
@@ -62,6 +63,7 @@ pohunek-daemon = { path = "crates/daemon" }
 pohunek-hostcheck = { path = "crates/hostcheck" }
 pohunek-host-state = { path = "crates/host-state" }
 pohunek-native-session = { path = "crates/native-session" }
+pohunek-daemon-store = { path = "crates/daemon-store" }
 pohunek-knowledge = { path = "crates/knowledge" }
 pohunek-netbird = { path = "crates/netbird" }
 netbird = { package = "pohunek-netbird", path = "crates/netbird" }

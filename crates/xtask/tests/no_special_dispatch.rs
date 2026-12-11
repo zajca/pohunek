@@ -418,7 +418,7 @@ const ALLOW_LIST: &[Entry] = &[
         "#1065 upgrade-source rule: frozen v0.34.2 built-in descriptors; a reported reference adopted from a schema-5 (v0.34.x) store is already_not_resumable only when the adopting package declares the same native reference check; never used to launch",
     ),
     (
-        "crates/daemon/src/store/legacy_binding.rs",
+        "crates/daemon-store/src/legacy_binding.rs",
         Approved::Lines(&[
     "id: \"claude\",",
     "id: \"codex\",",

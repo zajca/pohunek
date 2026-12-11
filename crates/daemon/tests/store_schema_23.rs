@@ -13,7 +13,8 @@ use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const LOST_SCHEMA_22: &str = include_str!("../src/store/fixtures/schema-22/lost-session.jsonl");
+const LOST_SCHEMA_22: &str =
+    include_str!("../../daemon-store/src/fixtures/schema-22/lost-session.jsonl");
 const STAMPED_LOSS: &str = "2026-12-10T11:16:00Z";
 const STAMPED_GROUP: &str = "lg-01JFIXTUREFIXTUREFIXTURE00";
 

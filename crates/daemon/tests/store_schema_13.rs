@@ -12,7 +12,7 @@ use protocol::SpawnedBy;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_12: &str = include_str!("../src/store/fixtures/schema-12/metadata.jsonl");
+const SCHEMA_12: &str = include_str!("../../daemon-store/src/fixtures/schema-12/metadata.jsonl");
 
 fn fixture_store(root: &std::path::Path) -> Store {
     let path = root.join("metadata.jsonl");

@@ -11,7 +11,7 @@ use protocol::{RuntimeState, SessionState};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_8: &str = include_str!("../src/store/fixtures/schema-8/metadata.jsonl");
+const SCHEMA_8: &str = include_str!("../../daemon-store/src/fixtures/schema-8/metadata.jsonl");
 
 /// Session the schema-8 daemon recorded in the fixture.
 const FIXTURE_SESSION: &str = "s-01M4TRMBMMYEJYVJWER5365RPV";

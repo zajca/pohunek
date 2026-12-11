@@ -293,6 +293,30 @@ pub fn tempdir_with_prefix(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     private_tempdir(tempfile::Builder::new().prefix(prefix))
 }
 
+std::thread_local! {
+    /// Directories of the current test thread, removed when it ends.
+    static THREAD_TEMP_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Creates a private directory that lives until the calling thread ends.
+///
+/// For fixture helpers that return a bare path and are called from many tests.
+/// The test harness runs every test on a thread of its own, so the end of that
+/// thread is the end of the test.
+///
+/// # Panics
+///
+/// Panics when [`tempdir_with_prefix`] cannot create the directory, since a
+/// fixture that cannot be created cannot be recovered from.
+#[must_use]
+pub fn thread_scoped_tempdir(prefix: &str) -> PathBuf {
+    let guard = tempdir_with_prefix(prefix).expect("create the thread-scoped temporary directory");
+    let path = guard.path().to_path_buf();
+    THREAD_TEMP_DIRS.with(|dirs| dirs.borrow_mut().push(guard));
+    path
+}
+
 /// Creates a private fixture directory under [`temp_root`] whose name is
 /// `random_bytes` random characters and nothing else.
 ///

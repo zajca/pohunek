@@ -962,7 +962,7 @@ The operator-facing gate of the window is the upgrade preflight. `pohunek
 service check` and `pohunek service upgrade` of an existing service run
 `pohunekd upgrade-preflight` of the new archive before any effect; it prints a
 `PreflightReport` (`crates/service-config/src/preflight.rs`) with the dry-run
-store migration (`crates/daemon/src/store/dry_run.rs`) and one verdict per live
+store migration (`crates/daemon-store/src/dry_run.rs`) and one verdict per live
 session (`adoptable`, `would_lose_recovery`, `would_not_be_adopted`, each with a
 stable reason code; `crates/daemon/src/session/reconcile/upgrade_preflight.rs`).
 It decides with the same store loader, journal reader, resume-binding merge and
@@ -1032,7 +1032,7 @@ Startup order in `crates/daemon/src/main.rs`:
    adoption only ever see a store at the current schema. Every other store
    access refuses a store that is not at the current schema.
 
-`Store::dry_run_migration` (`crates/daemon/src/store/dry_run.rs`) performs the
+`Store::dry_run_migration` (`crates/daemon-store/src/dry_run.rs`) performs the
 same classification and migration in memory only, with no lock, backup or
 write, for the upgrade preflight (see "Upgrade window").
 
@@ -1045,9 +1045,9 @@ version. A refused rollback keeps the transaction; restore the
 `.pre-schema-<old>` backup taken by the migration or keep the newer release
 installed. There is no automatic reverse schema migration.
 
-The guard test `crates/daemon/src/store/shape_guard.rs` fails when the
+The guard test `crates/daemon-store/src/shape_guard.rs` fails when the
 serialized field set of a record kind or the serialized value set of a persisted
-enum differs from `crates/daemon/src/store/fixtures/shape/schema-<N>.txt` without
+enum differs from `crates/daemon-store/src/fixtures/shape/schema-<N>.txt` without
 a schema bump, and when an older schema has no migration step. The sibling guard
 `crates/host-state/src/records/shape_guard.rs` does the same for
 `governance.json` and `identity.json` against their format versions, and

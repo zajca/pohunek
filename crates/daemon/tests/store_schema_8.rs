@@ -6,7 +6,7 @@ use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_7: &str = include_str!("../src/store/fixtures/schema-7/metadata.jsonl");
+const SCHEMA_7: &str = include_str!("../../daemon-store/src/fixtures/schema-7/metadata.jsonl");
 
 #[test]
 fn schema_7_session_migrates_without_inventing_a_background_snapshot() {

@@ -5636,7 +5636,7 @@ impl SessionRegistry {
             program: resolved.program().to_owned(),
             args: resolved.snapshot_args(),
             native,
-            launch_binding: host::LaunchPin::of(&resolved.definition),
+            launch_binding: resolved.definition.launch_pin(),
             reference_provenance: if assigned.is_some() {
                 NativeReferenceProvenance::Assigned
             } else {

@@ -46,7 +46,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-const SCHEMA_10: &str = include_str!("../src/store/fixtures/schema-10/metadata.jsonl");
+const SCHEMA_10: &str = include_str!("../../daemon-store/src/fixtures/schema-10/metadata.jsonl");
 
 /// Session writes timed by the allocation scenario.
 const MEASURED_WRITES: u64 = 10;

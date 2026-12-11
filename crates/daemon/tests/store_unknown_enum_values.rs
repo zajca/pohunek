@@ -20,7 +20,7 @@ use protocol::{
 };
 use serde_json::{json, Value};
 
-const SCHEMA_10: &str = include_str!("../src/store/fixtures/schema-10/metadata.jsonl");
+const SCHEMA_10: &str = include_str!("../../daemon-store/src/fixtures/schema-10/metadata.jsonl");
 
 const NEWER_VALUE: &str = "a_value_from_a_newer_daemon";
 

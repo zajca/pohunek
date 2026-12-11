@@ -12,7 +12,7 @@ use pohunek_daemon::store::{CreateRequest, SchemaMigration, Store, STORE_SCHEMA_
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_13: &str = include_str!("../src/store/fixtures/schema-13/metadata.jsonl");
+const SCHEMA_13: &str = include_str!("../../daemon-store/src/fixtures/schema-13/metadata.jsonl");
 const CURRENT_REQUEST: &str = include_str!("fixtures/session-request/metadata.jsonl");
 
 fn fixture_store(root: &std::path::Path, contents: &str) -> Store {

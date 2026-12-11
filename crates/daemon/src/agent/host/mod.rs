@@ -51,7 +51,6 @@ pub(crate) use features::runtime_feature_ids;
 pub use handle::{PackageReport, ReloadError, RuntimeHost};
 #[cfg(test)]
 pub(crate) use launch::check_pin;
-pub use launch::LaunchPin;
 pub(crate) use launch::{
     adopts, adopts_newer, honors_frozen_launch, launch_command, relaunch_pin,
     validate_launch_runtime, validate_launch_runtime_with_timeout_detailed, version_order,
@@ -68,11 +67,13 @@ pub use package::{
     PackageRejection, PackageSource, PackageStore, RejectedPackage, RUNTIME_DESCRIPTOR_PATH,
 };
 pub use placement::{Placement, MAX_KEEP_LOCAL_TOKENS};
+pub use pohunek_daemon_store::LaunchPin;
+pub use pohunek_daemon_store::ProfileRevision;
 pub use registry::{
     InventoryEntry, RegistryError, RuntimeRegistry, RuntimeSource, SourceTrust,
     RESERVED_RUNTIME_IDS,
 };
-pub use source::{LaunchSource, ProfileRevision};
+pub use source::LaunchSource;
 pub(crate) use source::{ProfileInputs, RevisionKeys};
 pub use transcripts::{
     HeadKeyPath, HeadPaths, TranscriptParser, Transcripts, CLINE_SESSION_PARSER_ID,

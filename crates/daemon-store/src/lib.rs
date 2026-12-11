@@ -17,7 +17,7 @@
 //! a project record on auto-registration or `project add`) and they have
 //! independent lifetimes — a stopped session's resume binding is removed, but its
 //! worktree binding is intentionally kept (the on-disk worktree holds the user's
-//! work; see [`crate::worktree`]), and a project record outlives every session.
+//! work; see its worktree binding documentation), and a project record outlives every session.
 //!
 //! Each line is a tagged [`Record`] (`{"kind":"resume", ...}` /
 //! `{"kind":"worktree", ...}` / `{"kind":"project", ...}`). Every access reads the
@@ -61,19 +61,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use pohunek_platform::filesystem::{AtomicReplaceError, FsError, TrustedDir};
 use protocol::{ProjectSource, RuntimeRef, RuntimeState, SessionInfo};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::agent::host::{LaunchPin, ProfileRevision, RESERVED_RUNTIME_IDS};
-use crate::agent::{InputRules, NativeReferenceProvenance, NativeSessionLaunch, SessionRefKind};
-use crate::project::detect::project_id;
+use pohunek_native_session::{NativeReferenceProvenance, NativeSessionLaunch, SessionRefKind};
 
 mod dry_run;
+mod launch_pin;
 mod legacy_binding;
+mod profile_revision;
+mod project_id;
 mod rejected;
 mod schema;
 #[cfg(test)]
@@ -82,9 +82,15 @@ mod shape_guard;
 #[cfg(test)]
 mod legacy_binding_tests;
 
-pub(crate) use dry_run::{DryRun, DryRunState};
-pub(crate) use legacy_binding::RecoveryOutcome;
-pub use schema::{migrate_at_startup, SchemaMigration, StoreSchemaError, STORE_SCHEMA_VERSION};
+pub use dry_run::{DryRun, DryRunState};
+pub use launch_pin::LaunchPin;
+pub use legacy_binding::RecoveryOutcome;
+pub use profile_revision::{ProfileRevision, PROFILE_REVISION_BYTES};
+pub use project_id::project_id;
+pub use schema::{
+    migrate_at_startup, SchemaMigration, StartupMigrationError, StoreSchemaError,
+    STORE_SCHEMA_VERSION,
+};
 
 #[cfg(unix)]
 const OWNER_PRIVATE_FILE_MODE: u32 = 0o600;
@@ -340,10 +346,13 @@ impl<'de> Deserialize<'de> for ResumeBinding {
     }
 }
 
+/// Runtime ids that name their own base on a line written without `agent_base`.
+pub const LEGACY_BASE_RUNTIME_IDS: [&str; 4] = ["shell", "codex", "claude", "hermes"];
+
 /// Infers the base of a line written without `agent_base` from its agent
 /// name; only a built-in runtime id names its own base.
 fn legacy_agent_base_from_agent(agent: &str) -> Option<RuntimeRef> {
-    RESERVED_RUNTIME_IDS
+    LEGACY_BASE_RUNTIME_IDS
         .contains(&agent)
         .then(|| RuntimeRef::from_wire(agent))
 }
@@ -354,7 +363,7 @@ fn kind_is_persistable(kind: &RuntimeRef) -> bool {
     matches!(kind, RuntimeRef::Id(_))
 }
 
-/// Serializable mirror of [`crate::agent::InputRules`] for the resume snapshot
+/// Serializable mirror of the daemon's input rules for the resume snapshot
 /// (C.4). A `Duration` serializes as a `{secs, nanos}` object; this stores the
 /// submit delay flat as whole milliseconds instead, matching the profile TOML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -376,45 +385,6 @@ pub struct StoredInputRules {
     /// written before the field existed reads `false`.
     #[serde(default)]
     pub refuse_while_blocked: bool,
-}
-
-impl From<InputRules> for StoredInputRules {
-    fn from(rules: InputRules) -> Self {
-        Self {
-            bracketed_paste: rules.bracketed_paste,
-            // Submit delays are small (≤ a few hundred ms); saturate defensively
-            // rather than truncate, so a pathological value can never wrap.
-            submit_delay_ms: u64::try_from(rules.submit_delay.as_millis()).unwrap_or(u64::MAX),
-            restricted: rules.is_restricted(),
-            refuse_while_blocked: rules.refuses_while_blocked(),
-        }
-    }
-}
-
-impl StoredInputRules {
-    /// Rebuilds the rules when the runtime definition cannot be resolved: the
-    /// persisted framing plus the safety contract recorded at launch, so a
-    /// runtime that was restricted never becomes unrestricted.
-    #[must_use]
-    pub fn to_standalone_rules(self) -> InputRules {
-        let delay = Duration::from_millis(self.submit_delay_ms);
-        if self.restricted {
-            InputRules::restricted(self.bracketed_paste, delay)
-        } else {
-            InputRules::unrestricted(self.bracketed_paste, delay)
-                .refusing_while_blocked(self.refuse_while_blocked)
-        }
-    }
-
-    /// Rebuild the in-memory [`InputRules`] from the persisted snapshot,
-    /// keeping the safety contract of the runtime's `base` rules.
-    #[must_use]
-    pub fn to_input_rules(self, base: InputRules) -> InputRules {
-        base.with_framing(
-            self.bracketed_paste,
-            Duration::from_millis(self.submit_delay_ms),
-        )
-    }
 }
 
 /// Lifecycle status of a worktree binding.
@@ -1064,13 +1034,13 @@ pub struct Store {
     /// Rejected lines already warned about, so a line that stays in the store
     /// warns once per process rather than on every read.
     warned_rejected: Mutex<std::collections::HashSet<String>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fail_parent_sync_after_rename: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fail_before_rename_countdown: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fail_terminal_session_writes: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fail_binding_removal: std::sync::atomic::AtomicBool,
 }
 
@@ -1083,37 +1053,37 @@ impl Store {
             write_lock: Mutex::new(()),
             memo: Mutex::new(None),
             warned_rejected: Mutex::new(std::collections::HashSet::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             fail_parent_sync_after_rename: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             fail_before_rename_countdown: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             fail_terminal_session_writes: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             fail_binding_removal: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Makes the next [`Self::remove_worktree_binding`] fail before it writes.
-    #[cfg(test)]
-    pub(crate) fn fail_next_binding_removal(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_next_binding_removal(&self) {
         self.fail_binding_removal
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    #[cfg(test)]
-    pub(crate) fn fail_next_parent_sync_after_rename(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_next_parent_sync_after_rename(&self) {
         self.fail_parent_sync_after_rename
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    #[cfg(test)]
-    pub(crate) fn fail_next_write_before_rename(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_next_write_before_rename(&self) {
         self.fail_write_before_rename_after(1);
     }
 
-    #[cfg(test)]
-    pub(crate) fn fail_write_before_rename_after(&self, writes: usize) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_write_before_rename_after(&self, writes: usize) {
         self.fail_before_rename_countdown
             .store(writes, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1121,13 +1091,13 @@ impl Store {
     /// Makes every conditional write of a terminal session record fail before
     /// it renames while `failing`, so a retry loop meets the same storage
     /// outage on each attempt. Other writes, such as a stop intent, succeed.
-    #[cfg(test)]
-    pub(crate) fn fail_terminal_session_writes(&self, failing: bool) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_terminal_session_writes(&self, failing: bool) {
         self.fail_terminal_session_writes
             .store(failing, std::sync::atomic::Ordering::SeqCst);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fn should_fail_write_before_rename(&self) -> bool {
         let mut remaining = self
             .fail_before_rename_countdown
@@ -1209,7 +1179,7 @@ impl Store {
 
     /// The lines the loaders skip because no record kind accepts them. A
     /// missing file yields an empty list.
-    pub(crate) fn load_rejected(&self) -> io::Result<Vec<RejectedLine>> {
+    pub fn load_rejected(&self) -> io::Result<Vec<RejectedLine>> {
         let Some(content) = self.read_content()? else {
             return Ok(Vec::new());
         };
@@ -1265,7 +1235,7 @@ impl Store {
         expected: &SessionRecord,
         record: &SessionRecord,
     ) -> io::Result<SessionWriteOutcome> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if record.info.state.is_terminal()
             && self
                 .fail_terminal_session_writes
@@ -1630,7 +1600,7 @@ impl Store {
         &self,
         binding: &WorktreeBinding,
     ) -> io::Result<StoreMutation<bool>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if self
             .fail_binding_removal
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -2073,9 +2043,9 @@ impl Store {
         check_body_size(body)?;
 
         let tmp = self.temp_path();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let should_fail = self.should_fail_write_before_rename();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if should_fail {
             return Err(io::Error::other("injected pre-rename write failure"));
         }
@@ -2111,7 +2081,7 @@ impl Store {
             }
             Err(error) => return Err(io::Error::other(error)),
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if self
             .fail_parent_sync_after_rename
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -2190,10 +2160,7 @@ fn keep_initial_input_settled(existing: &SessionRecord, replacement: &mut Sessio
     }
 }
 
-pub(crate) fn preserve_newer_native_identity(
-    existing: &SessionRecord,
-    replacement: &mut SessionRecord,
-) {
+pub fn preserve_newer_native_identity(existing: &SessionRecord, replacement: &mut SessionRecord) {
     let Some(ordering) = existing.native_identity_ordering.as_ref() else {
         return;
     };
@@ -2346,14 +2313,15 @@ fn stale_runtime_snapshot(existing: &SessionRecord, replacement: &SessionRecord)
 /// A store body larger than the durable read limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("metadata store exceeds the {MAX_METADATA_STORE_BYTES}-byte durable read limit")]
-pub(crate) struct StoreBodyTooLarge {
+pub struct StoreBodyTooLarge {
     /// Size of the refused body.
-    pub(crate) size: usize,
+    pub size: usize,
 }
 
 impl StoreBodyTooLarge {
     /// The size error carried by `error`, when it came from [`check_body_size`].
-    pub(crate) fn from_io(error: &io::Error) -> Option<&Self> {
+    #[must_use]
+    pub fn from_io(error: &io::Error) -> Option<&Self> {
         error.get_ref()?.downcast_ref::<Self>()
     }
 }
@@ -2384,35 +2352,36 @@ pub struct PinnedDigests {
 
 /// A store line that is not part of any loaded record list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RejectedLine {
+pub struct RejectedLine {
     /// The record kind the line names, when it is a JSON object that does.
-    pub(crate) kind: Option<String>,
+    pub kind: Option<String>,
     /// The session the line names, when it does.
-    pub(crate) session_id: Option<String>,
+    pub session_id: Option<String>,
     /// Whether the session the line holds may own a live runtime. A line whose
     /// state cannot be read counts as live.
-    pub(crate) may_own_runtime: bool,
+    pub may_own_runtime: bool,
     /// Whether the line names a removal intent (`desired_state` `removed`).
     /// Reconciliation finishes such a removal, so the session keeps no
     /// recovery an upgrade must preserve.
-    pub(crate) removal_intent: bool,
+    pub removal_intent: bool,
     /// Why the line was rejected.
-    pub(crate) reason: String,
+    pub reason: String,
     /// The line as stored, without its terminator.
-    pub(crate) text: String,
+    pub text: String,
     /// The package digests a line that still decodes as a record pins. Such a
     /// line is rejected only because its agent kind is not a runtime id, so
     /// its pins are as readable as those of a loaded record.
-    pub(crate) decoded_pins: Vec<protocol::PackageDigest>,
+    pub decoded_pins: Vec<protocol::PackageDigest>,
     /// Whether the line decodes as a record at all.
-    pub(crate) decodable: bool,
+    pub decodable: bool,
 }
 
 impl RejectedLine {
     /// Whether the line may pin a runtime package and the pin cannot be read:
     /// its kind may pin (see [`kind_may_pin`]) and it does not decode. This is
     /// the line count [`Store::pinned_package_digests`] reports as unreadable.
-    pub(crate) fn pin_unreadable(&self) -> bool {
+    #[must_use]
+    pub fn pin_unreadable(&self) -> bool {
         kind_may_pin(self.kind.as_deref()) && !self.decodable
     }
 }
@@ -2517,14 +2486,16 @@ const NON_SESSION_KINDS: [&str; 3] = ["resume", "worktree", "project"];
 
 /// Whether a rejected line with this `kind` may hold a session record: one
 /// whose discriminator is missing or unreadable still may.
-pub(crate) fn may_hold_session(kind: Option<&str>) -> bool {
+#[must_use]
+pub fn may_hold_session(kind: Option<&str>) -> bool {
     kind.is_none_or(|kind| !NON_SESSION_KINDS.contains(&kind))
 }
 
 /// Whether a line with this `kind` may pin a runtime package. Only a
 /// `worktree` or `project` record carries no pin; a `resume` record pins, and a
 /// missing or unreadable discriminator may.
-pub(crate) fn kind_may_pin(kind: Option<&str>) -> bool {
+#[must_use]
+pub fn kind_may_pin(kind: Option<&str>) -> bool {
     !matches!(kind, Some("worktree" | "project"))
 }
 
@@ -2763,17 +2734,18 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use protocol::{AgentActivity, ProjectSource, RuntimeRef, RuntimeState};
+    use protocol::{ProjectSource, RuntimeRef, RuntimeState};
 
-    use crate::agent::NativeReferenceProvenance;
+    use pohunek_native_session::NativeReferenceProvenance;
+
+    use crate::LaunchPin;
 
     use super::{
         NativeIdentityOrdering, ProjectRecord, ProjectResolution, ResumeBinding, RuntimeRecord,
         SessionRefKind, SessionTransaction, Store, StoreMutation, StoredInputRules,
         WorktreeBinding, WorktreeStatus,
     };
-    use crate::agent::host::LaunchPin;
-    use crate::agent::{NativeArgs, NativeSessionLaunch};
+    use pohunek_native_session::{NativeArgs, NativeSessionLaunch};
 
     /// Persisted runtime records keep the `runtime_id` key for the worker
     /// instance, so records written by an earlier daemon build still load.
@@ -2948,7 +2920,7 @@ mod tests {
 
     fn temp_store_path(tag: &str) -> PathBuf {
         // The directory lives until the test's thread ends.
-        crate::test_support::thread_scoped_dir(&format!("pohunek-store-{tag}-"))
+        pohunek_test_support::thread_scoped_tempdir(&format!("pohunek-store-{tag}-"))
             .join("metadata.jsonl")
     }
 
@@ -2986,7 +2958,7 @@ mod tests {
             },
             native_launch: Some(launch(SessionRefKind::Id, &["--resume", "{reference}"])),
             launch_binding: LaunchPin::Unpinned,
-            native_reference_provenance: crate::agent::NativeReferenceProvenance::default(),
+            native_reference_provenance: NativeReferenceProvenance::default(),
             profile_revision: None,
             native_launch_unresolved: false,
             launch_checkout: None,
@@ -3119,7 +3091,7 @@ mod tests {
         let launch = loaded[0].native_launch.as_ref().expect("native launch");
         assert_eq!(
             launch
-                .resume_argv(&crate::agent::SessionRef::id("n").expect("id"))
+                .resume_argv(&pohunek_native_session::SessionRef::id("n").expect("id"))
                 .expect("resume argv"),
             ["--resume", "n"]
         );
@@ -3179,7 +3151,7 @@ mod tests {
 
         let mut frozen = resume("s-frozen", "frozen-ref");
         frozen.profile_revision =
-            Some(crate::agent::host::ProfileRevision::parse(REVISION_HEX).expect("revision"));
+            Some(crate::ProfileRevision::parse(REVISION_HEX).expect("revision"));
         store.record_resume(&frozen).expect("record");
         let stored = store
             .load_resume()
@@ -3215,39 +3187,6 @@ mod tests {
                 "{malformed} must not load as a binding"
             );
         }
-    }
-
-    #[test]
-    fn stored_hermes_framing_reapplies_compiled_input_safety() {
-        let stored = StoredInputRules {
-            bracketed_paste: false,
-            submit_delay_ms: 25,
-            restricted: false,
-            refuse_while_blocked: false,
-        };
-        let rules = stored.to_input_rules(
-            crate::agent::host::fixture::official_host()
-                .resolve_ref(&RuntimeRef::hermes())
-                .expect("Hermes resolves")
-                .input_rules(),
-        );
-
-        assert!(!rules.bracketed_paste);
-        assert_eq!(rules.submit_delay, std::time::Duration::from_millis(25));
-        assert_eq!(
-            rules
-                .validate_text("unsafe\u{1b}[201~")
-                .expect_err("restored Hermes safety rejects terminal controls")
-                .code,
-            "session_input_rejected"
-        );
-        assert_eq!(
-            rules
-                .validate_activity(Some(AgentActivity::Blocked))
-                .expect_err("restored Hermes safety rejects approval input")
-                .code,
-            "session_input_blocked"
-        );
     }
 
     #[test]

@@ -1,0 +1,33 @@
+[package]
+name = "pohunek-daemon-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The JSON-lines metadata store: resume, worktree, and project records with startup schema migration."
+publish = false
+
+[features]
+# Test-only fault injection seams of the store (M-TEST-UTIL); consumers enable
+# them from their dev-dependencies, a release build never does.
+test-util = []
+
+[dependencies]
+pohunek-native-session.workspace = true
+pohunek-platform.workspace = true
+pohunek-protocol.workspace = true
+pohunek-service-config.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pohunek-test-support = { workspace = true }
+# Persisted-shape guard helpers; a dev-dependency only, never linked.
+pohunek-shape-guard = { workspace = true }
+
+[lints]
+workspace = true

@@ -52,7 +52,7 @@ use pohunek_worker_protocol::SUPPORTED_RANGE;
 use serde_json::{json, Value};
 
 /// Store written by the v0.33.0 daemon (schema 1).
-const V0_33_0_STORE: &str = include_str!("../src/store/fixtures/v0.33.0/metadata.jsonl");
+const V0_33_0_STORE: &str = include_str!("../../daemon-store/src/fixtures/v0.33.0/metadata.jsonl");
 
 /// Worker executable the journals and records name.
 const WORKER_EXECUTABLE: &str = "/opt/pohunek/libexec/pohunek/1.0.0/pohunek-sessiond";
@@ -930,7 +930,7 @@ async fn the_binary_prints_the_report_without_creating_or_changing_anything() {
 /// An owner intent can remain on disk after the runtime has already gone.
 fn pending_intent_line(session: &str, worker: &str, desired: &str) -> Value {
     let mut line: Value = serde_json::from_str(
-        include_str!("../src/store/fixtures/schema-9/metadata.jsonl")
+        include_str!("../../daemon-store/src/fixtures/schema-9/metadata.jsonl")
             .lines()
             .next()
             .expect("session fixture"),

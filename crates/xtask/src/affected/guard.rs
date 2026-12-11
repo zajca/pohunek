@@ -84,6 +84,7 @@ pub(crate) const LANE_PACKAGES: &[&str] = &[
     "pohunek-hostcheck",
     "pohunek-host-state",
     "pohunek-native-session",
+    "pohunek-daemon-store",
 ];
 
 /// Test-support functions that return a repository directory, and what they return.

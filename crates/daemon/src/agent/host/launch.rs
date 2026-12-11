@@ -3,71 +3,15 @@
 
 use std::cmp::Ordering;
 
-use protocol::{BindingProvenance, LaunchBinding, PackageVersion, ProtocolError};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use protocol::{BindingProvenance, PackageVersion, ProtocolError};
+
+use super::LaunchPin;
 
 use super::claim::is_reserved;
 use super::definition::RuntimeDefinition;
 use super::handle::RuntimeHost;
 use crate::agent::NativeSessionLaunch;
 use crate::agent::{build_pty_command, LaunchCommand, LaunchOpts, ValidatedLaunchProgram};
-
-/// The runtime identity a persisted launch snapshot was frozen with.
-///
-/// A snapshot written without a pin is [`LaunchPin::Unpinned`]: nothing proves
-/// which definition it was launched from, so it may only resume while its
-/// runtime still resolves to a built-in.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum LaunchPin {
-    /// No recorded launch binding.
-    #[default]
-    Unpinned,
-    /// The binding of the definition the session was launched from. Boxed so
-    /// the launch snapshot stays small in the futures that carry it.
-    Pinned(Box<LaunchBinding>),
-}
-
-impl LaunchPin {
-    /// Pins the binding `definition` records for a session launched from it.
-    #[must_use]
-    pub fn of(definition: &RuntimeDefinition) -> Self {
-        Self::Pinned(Box::new(definition.binding().clone()))
-    }
-
-    /// Whether no binding was recorded.
-    #[must_use]
-    pub fn is_unpinned(&self) -> bool {
-        matches!(self, Self::Unpinned)
-    }
-
-    /// The recorded binding, if any.
-    #[must_use]
-    pub fn binding(&self) -> Option<&LaunchBinding> {
-        match self {
-            Self::Unpinned => None,
-            Self::Pinned(binding) => Some(binding.as_ref()),
-        }
-    }
-}
-
-impl Serialize for LaunchPin {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.binding().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for LaunchPin {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(Option::<LaunchBinding>::deserialize(deserializer)?
-            .map_or(Self::Unpinned, |binding| Self::Pinned(Box::new(binding))))
-    }
-}
 
 /// Builds the PTY command a bare runtime launches with: its program and
 /// launch arguments, resolved on `PATH` unless `opts` carries a validated
@@ -254,7 +198,7 @@ pub(crate) fn honors_frozen_launch(
 /// that exact digest; every other session keeps its pin.
 pub(crate) fn relaunch_pin(frozen: &LaunchPin, definition: &RuntimeDefinition) -> LaunchPin {
     if adopted(frozen, definition) {
-        LaunchPin::of(definition)
+        definition.launch_pin()
     } else {
         frozen.clone()
     }

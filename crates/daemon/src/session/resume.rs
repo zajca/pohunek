@@ -931,7 +931,9 @@ impl SessionRegistry {
         if binding.program.is_empty() {
             input_rules_for_definition(definition, &self.inner.config)
         } else {
-            binding.input_rules.to_input_rules(definition.input_rules())
+            definition
+                .input_rules()
+                .with_stored_framing(binding.input_rules)
         }
     }
 

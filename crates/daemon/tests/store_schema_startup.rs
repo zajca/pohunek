@@ -12,7 +12,7 @@ use pohunek_test_support::{bin_exe, worker_binary};
 use tokio::net::UnixStream;
 
 /// Store written by the v0.33.0 daemon (schema 1).
-const V0_33_0_STORE: &str = include_str!("../src/store/fixtures/v0.33.0/metadata.jsonl");
+const V0_33_0_STORE: &str = include_str!("../../daemon-store/src/fixtures/v0.33.0/metadata.jsonl");
 
 /// Directory name the daemon uses below `XDG_DATA_HOME`.
 const DATA_APP_DIR: &str = "pohunek";

@@ -16,6 +16,7 @@
 
 // Rust guideline compliant 2026-10-05
 
+use pohunek_daemon_store::ProfileRevision;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -234,7 +235,7 @@ impl RevisionKeys {
         inputs: &ProfileInputs,
     ) -> Result<ProfileRevision, ProtocolError> {
         let tag = self.key()?.mac(inputs)?.finalize().into_bytes();
-        Ok(ProfileRevision(tag.into()))
+        Ok(ProfileRevision::from_bytes(tag.into()))
     }
 
     /// The opaque identifier of the config home at `home`: a keyed MAC of the
@@ -265,59 +266,11 @@ impl RevisionKeys {
         inputs: &ProfileInputs,
         revision: &ProfileRevision,
     ) -> Result<bool, ProtocolError> {
-        Ok(self.key()?.mac(inputs)?.verify_slice(&revision.0).is_ok())
-    }
-}
-
-/// The revision of one resolved host profile: a keyed MAC over its
-/// [`ProfileInputs`], bound to this host's revision key.
-///
-/// Any edit to the inputs yields a different revision. Without the host key a
-/// revision reveals nothing about `[env]` values, so it may be stored and
-/// serialized as its 64-digit lowercase hex form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProfileRevision([u8; REVISION_BYTES]);
-
-impl serde::Serialize for ProfileRevision {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for ProfileRevision {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Self::parse(&text).map_err(|error| serde::de::Error::custom(error.msg))
-    }
-}
-
-impl ProfileRevision {
-    /// Parses the textual form of a revision.
-    ///
-    /// # Errors
-    ///
-    /// Returns `agent_profile_revision_invalid` unless `value` is exactly 64
-    /// lowercase hex digits.
-    pub fn parse(value: &str) -> Result<Self, ProtocolError> {
-        let invalid = || {
-            ProtocolError::new(
-                ErrorClass::Runtime,
-                "agent_profile_revision_invalid",
-                "a profile revision is 64 lowercase hex digits",
-                None,
-            )
-        };
-        let digits = value.as_bytes();
-        if digits.len() != REVISION_BYTES * 2 {
-            return Err(invalid());
-        }
-        let mut bytes = [0_u8; REVISION_BYTES];
-        for (index, slot) in bytes.iter_mut().enumerate() {
-            let high = hex_digit(digits[index * 2]).ok_or_else(invalid)?;
-            let low = hex_digit(digits[index * 2 + 1]).ok_or_else(invalid)?;
-            *slot = (high << 4) | low;
-        }
-        Ok(Self(bytes))
+        Ok(self
+            .key()?
+            .mac(inputs)?
+            .verify_slice(revision.as_bytes())
+            .is_ok())
     }
 }
 
@@ -328,20 +281,6 @@ fn lower_hex(bytes: &[u8]) -> String {
         let _ = write!(text, "{byte:02x}");
         text
     })
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-impl fmt::Display for ProfileRevision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
 }
 
 /// How a launch request identifies the agent it wants.
@@ -590,7 +529,7 @@ mod tests {
     }
 
     fn hex_of(bytes: &[u8; REVISION_BYTES]) -> String {
-        ProfileRevision(*bytes).to_string()
+        ProfileRevision::from_bytes(*bytes).to_string()
     }
 
     #[test]
@@ -749,26 +688,6 @@ mod tests {
             digest("p", None, b"b", "sh", &["a", "b"]),
             digest("p", None, b"b", "sh", &["ab"])
         );
-    }
-
-    #[test]
-    fn revision_text_roundtrips_and_rejects_malformed_text() {
-        let revision = ProfileRevision([0xab; REVISION_BYTES]);
-        let text = revision.to_string();
-        assert_eq!(text.len(), REVISION_BYTES * 2);
-        assert_eq!(ProfileRevision::parse(&text).expect("roundtrip"), revision);
-        let upper = text.to_ascii_uppercase();
-        for bad in [
-            "",
-            "abc",
-            upper.as_str(),
-            &text[1..],
-            &format!("{text}0"),
-            "zz",
-        ] {
-            let error = ProfileRevision::parse(bad).expect_err("malformed revision");
-            assert_eq!(error.code, "agent_profile_revision_invalid", "{bad}");
-        }
     }
 
     /// A host-state directory the key record can live in.

@@ -347,13 +347,13 @@ jobs:
       # lane lints it natively; scripts/darwin-check does not replace the lint because it
       # runs --all-features. pohunek-worker-protocol must stay free of platform code (#98).
       - name: Lint macOS lane packages
-        run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session --all-targets -- -D warnings
+        run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store --all-targets -- -D warnings
 
       # One archive holds the ten lane packages' test binaries and the binaries they
       # spawn; the `macos` nextest profile sets thread count, retries and the test group.
       - name: Build macOS lane archive
         if: ${{ !cancelled() }}
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
+        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
 
       # Designated `macos-dev` saver (#2774): that bucket's members archive and run a
       # wider package set, so this step widens the dev tree they restore.
@@ -402,7 +402,7 @@ jobs:
       # natively, where their Darwin code paths are compiled.
       - name: Run macOS lane doctests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --doc -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session
+        run: cargo test --locked --doc -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store
 
       - name: Test the root-only trust rejections
         if: ${{ !cancelled() }}
@@ -543,9 +543,9 @@ jobs:
         run: /bin/launchctl print "gui/$(id -u)" >/dev/null
 
       - name: Build macOS tier archive
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
+        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
 
-      # Covers all 15 macOS packages: the lane's ten and the tier's five.
+      # Covers all 17 macOS packages: the lane's twelve and the tier's five.
       - name: Check macOS partition
         run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-all.tar.zst" check-macos --scope all
 
@@ -1544,6 +1544,7 @@ jobs:
               - 'crates/hostcheck/**'
               - 'crates/host-state/**'
               - 'crates/native-session/**'
+              - 'crates/daemon-store/**'
               - 'crates/netbird/**'
               - 'crates/overlay/**'
               - 'crates/overlay-tailscale/**'
@@ -1585,6 +1586,7 @@ jobs:
               - 'crates/hostcheck/tests/**'
               - 'crates/host-state/tests/**'
               - 'crates/native-session/tests/**'
+              - 'crates/daemon-store/tests/**'
               - 'crates/netbird/tests/**'
               - 'crates/overlay/tests/**'
               - 'crates/overlay-tailscale/tests/**'
@@ -1785,6 +1787,7 @@ jobs:
               - 'crates/daemon/**'
               - 'crates/host-state/**'
               - 'crates/native-session/**'
+              - 'crates/daemon-store/**'
               - 'crates/session-worker/**'
               - 'crates/worker-protocol/**'
               - 'crates/cli/**'

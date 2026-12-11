@@ -23,7 +23,7 @@ use super::{
 
 /// What the startup migration would do to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DryRunState {
+pub enum DryRunState {
     /// There is no store file.
     Missing,
     /// Every record has the current schema.
@@ -35,20 +35,20 @@ pub(crate) enum DryRunState {
 
 /// The store as the daemon would load it after its startup migration.
 #[derive(Debug)]
-pub(crate) struct DryRun {
+pub struct DryRun {
     /// What the startup migration does.
-    pub(crate) state: DryRunState,
+    pub state: DryRunState,
     /// Records the migration carries over.
-    pub(crate) records: usize,
+    pub records: usize,
     /// Every logical session record that loads.
-    pub(crate) sessions: Vec<SessionRecord>,
+    pub sessions: Vec<SessionRecord>,
     /// Every resume binding that loads.
-    pub(crate) resume: Vec<ResumeBinding>,
+    pub resume: Vec<ResumeBinding>,
     /// Every line the load skips.
-    pub(crate) rejected: Vec<RejectedLine>,
+    pub rejected: Vec<RejectedLine>,
     /// What the migration does to the native recovery of each session, keyed
     /// by session id; a session without an entry keeps its recovery.
-    pub(crate) recovery: HashMap<String, RecoveryOutcome>,
+    pub recovery: HashMap<String, RecoveryOutcome>,
 }
 
 impl Store {
@@ -60,7 +60,7 @@ impl Store {
     /// first write: an [`io::Error`] wrapping a [`super::StoreSchemaError`]
     /// when the store is newer than this daemon or has no kept migration
     /// path, and an I/O error when it cannot be read.
-    pub(crate) fn dry_run_migration(&self) -> io::Result<DryRun> {
+    pub fn dry_run_migration(&self) -> io::Result<DryRun> {
         let Some(content) = self.read_content()? else {
             return Ok(DryRun {
                 state: DryRunState::Missing,

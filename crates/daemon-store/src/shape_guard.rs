@@ -35,7 +35,7 @@
 //! with private fields ([`NativeSessionLaunch`] and its components) cannot be
 //! destructured; their samples are populated through the full JSON form instead.
 //!
-//! [`NativeSessionLaunch`]: crate::agent::NativeSessionLaunch
+//! [`NativeSessionLaunch`]
 
 use std::collections::BTreeSet;
 
@@ -56,7 +56,7 @@ use super::{
     ProjectRecord, Record, ResumeBinding, RuntimeRecord, SessionRecord, SessionTransaction,
     StoredInputRules, TransactionKind, WorkerProcess, WorktreeBinding, WorktreeStatus,
 };
-use crate::agent::{
+use pohunek_native_session::{
     ExistenceCheckKind, NameMatch, NativeArg, NativeReferenceProvenance, SessionRefKind,
     SettingsBase,
 };
@@ -1053,7 +1053,7 @@ fn check_shape(
             record: "store record",
             bump: "schema",
             constant: "STORE_SCHEMA_VERSION",
-            fixture: "crates/daemon/src/store/fixtures/shape/schema-<N>.txt",
+            fixture: "crates/daemon/fixtures/shape/schema-<N>.txt",
             follow_up: &follow_up,
         },
         version,
