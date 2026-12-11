@@ -49,6 +49,8 @@ mod plugin_index_tooling;
 mod plugin_lock;
 #[path = "plugin_release.rs"]
 mod plugin_release;
+#[path = "snapshot_append_only.rs"]
+mod snapshot_append_only;
 #[path = "test_artifact_lookup_guard.rs"]
 mod test_artifact_lookup_guard;
 #[path = "timing_ratchet.rs"]
