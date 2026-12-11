@@ -1803,10 +1803,16 @@ fn check_entry_orders_versions_as_semver_and_refuses_a_foreign_runtime_owner() {
 /// no `requires`, so the only floor fact is the shape the 0.40.x core
 /// required. `fork` adds the 0.40-shaped table; `requires` replaces the
 /// requires line; `manifest` adds a detection manifest with the given body
-/// and the descriptor names it.
+/// and the descriptor names it. `assign_fork` sets the raw value of
+/// `native_reference.assign_fork`; `None` omits the key.
 const FLOOR_RUNTIME: &str = "fixture";
 
-fn floor_descriptor(fork: bool, requires: Option<&str>, manifest: bool) -> String {
+fn floor_descriptor(
+    fork: bool,
+    requires: Option<&str>,
+    manifest: bool,
+    assign_fork: Option<&str>,
+) -> String {
     let mut text =
         "schema = 1\nid = \"pohunek.runtime.fixture\"\nversion = \"0.1.0\"\nruntime_api = 1\n"
             .to_owned();
@@ -1825,6 +1831,9 @@ fn floor_descriptor(fork: bool, requires: Option<&str>, manifest: bool) -> Strin
          [resume]\nsupported = false\nreference_kind = \"id\"\nargs = []\n\n\
          [native_reference]\nstrategy = \"assigned\"\nlaunch_args = [\"{reference}\"]\n",
     );
+    if let Some(assign_fork) = assign_fork {
+        let _write = writeln!(text, "assign_fork = {assign_fork}");
+    }
     if fork {
         text.push_str("\n[fork]\nsupported = true\n");
     }
@@ -1842,9 +1851,23 @@ fn floor_archive(
     requires: Option<&str>,
     manifest: Option<&str>,
 ) -> (PathBuf, String) {
+    floor_archive_assign(tooling, name, fork, requires, manifest, None)
+}
+
+/// [`floor_archive`] plus the raw `native_reference.assign_fork` value: a
+/// bool is the shape cores before 0.41.0 accepted, anything else raises the
+/// floor to 0.41.0.
+fn floor_archive_assign(
+    tooling: &Tooling,
+    name: &str,
+    fork: bool,
+    requires: Option<&str>,
+    manifest: Option<&str>,
+    assign_fork: Option<&str>,
+) -> (PathBuf, String) {
     let mut entries = vec![ArchiveEntry {
         path: "runtime.toml".to_owned(),
-        contents: floor_descriptor(fork, requires, manifest.is_some()).into_bytes(),
+        contents: floor_descriptor(fork, requires, manifest.is_some(), assign_fork).into_bytes(),
         executable: false,
     }];
     if let Some(body) = manifest {
@@ -1972,6 +1995,85 @@ fn check_floor_refuses_manifest_keys_no_gate_enforces() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("predicate=core-floor"), "{stderr}");
     assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+}
+
+#[test]
+fn check_floor_refuses_a_non_bool_assign_fork_below_0_41() {
+    let tooling = Tooling::new();
+    // `native_reference.assign_fork` was a bool until 0.41.0 widened it to
+    // any value; a `[fork]` table is present so only the value type raises
+    // the floor (floor rule R2).
+    let (archive, digest) = floor_archive_assign(
+        &tooling,
+        "assign-fork.tar.zst",
+        true,
+        None,
+        None,
+        Some("\"fork\""),
+    );
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+    assert!(
+        stderr.contains("value-type native_reference.assign_fork"),
+        "{stderr}"
+    );
+
+    let text = floor_entry(&digest, ">=0.41.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.41.0 computed_floor=0.41.0\n"
+    );
+
+    // A bool is the shape the 0.40.x cores accepted, so it does not raise
+    // the floor.
+    let (archive, digest) = floor_archive_assign(
+        &tooling,
+        "assign-fork-bool.tar.zst",
+        true,
+        None,
+        None,
+        Some("true"),
+    );
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.40.0 computed_floor=0.40.0\n"
+    );
+}
+
+#[test]
+fn check_floor_refuses_a_below_authority_rule_below_0_41() {
+    let tooling = Tooling::new();
+    // A rule carrying `below_authority` needs cores from 0.41.0, whose
+    // manifest structs carry the key (floor rule R3b); a `[fork]` table is
+    // present so only the manifest key raises the floor.
+    let manifest = "[[rules]]\ninterpret = \"prompt\"\nbelow_authority = \"0.41.0\"\n";
+    let (archive, digest) =
+        floor_archive(&tooling, "manifest-r3b.tar.zst", true, None, Some(manifest));
+    let text = floor_entry(&digest, ">=0.40.0");
+    let (code, _, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("computed floor 0.41.0"), "{stderr}");
+    assert!(
+        stderr.contains("manifest-key rules.below_authority"),
+        "{stderr}"
+    );
 
     let text = floor_entry(&digest, ">=0.41.0");
     let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
