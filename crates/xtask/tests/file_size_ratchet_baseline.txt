@@ -19,7 +19,7 @@
 # raised: crates/daemon/tests/health_socket.rs 11058 #424 the note scenario reuses the claude fixture helpers of this file
 # raised: crates/protocol/src/session.rs 5425 #423 SessionRuntime, the wire type that records a loss, gains the two loss stamp fields; #424 SessionInfo gains the note state and the resume params gain the opt-out, and the state documents the answer of an unusable template
 # raised: crates/protocol/tests/roundtrip.rs 7146 #424 the resume params and the note state add their roundtrip scenarios
-# raised: crates/service-config/src/lib.rs 4472 #423 one optional table in the pattern of its sibling tables; #424 the new table adds its defaults, bounds, raw table and validation
+# raised: crates/service-config/src/lib.rs 4472 #423 one optional table in the pattern of its sibling tables; #2762 the durable store schema version moves beside the service schema version, so the CLI judges a store without linking the daemon; #424 the new table adds its defaults, bounds, raw table and validation
 # raised: crates/service-config/tests/service_config.rs 3686 #424 the existing default, round trip and bounds scenarios cover the new table
 crates/cli-daemon-tests/tests/claude_package.rs 6302
 crates/cli-daemon-tests/tests/codex_package.rs 5528
