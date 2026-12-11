@@ -4261,8 +4261,7 @@ async fn upgrade_of_an_unloaded_job(
     (result, judged)
 }
 
-/// Dates the configuration directory before the boot, as a file of an old
-/// configuration, or the directory an absent one would have been removed from.
+/// Dates the config directory before the boot, as a file of an old configuration, or the directory an absent one would have been removed from.
 #[cfg(target_os = "macos")]
 fn dated_before_boot(domain: &std::path::Path) {
     let target = if domain.exists() {
@@ -4589,6 +4588,7 @@ async fn an_unreadable_persisted_configuration_does_not_strand_a_rollback() {
 
     let mut harness = Harness::new();
     let domain = unrecorded_install_with_domain_config(&mut harness).await;
+    std::fs::write(&domain, launchd_domain_xml(PERSISTED_PATH)).expect("domain configuration");
     let _domain_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&domain);
     let (result, judged) = upgrade_of_an_unloaded_job(
         &mut harness,
