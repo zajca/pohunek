@@ -2,7 +2,8 @@
 //!
 //! Launch, resume, fork, input framing, detection, probes, profile bases and
 //! inventory resolve an agent through the runtime registry, so production code
-//! under `crates/daemon/src` must not name the built-in agents `codex`,
+//! under `crates/daemon/src`, `crates/daemon-store/src` and
+//! `crates/native-session/src` must not name the built-in agents `codex`,
 //! `claude` or `hermes`. A name in a string literal or an identifier (for
 //! example `RuntimeRef::codex()` or `run_hermes_version_probe`) is a finding, in
 //! any letter case; comments and test code (as classified by
@@ -35,8 +36,20 @@ use sha2::{Digest, Sha256};
 
 use xtask::test_code::{classify, read_sources, SourceFile};
 
-/// Production sources the scan covers, as a workspace-relative path prefix.
-const SCANNED_PREFIX: &str = "crates/daemon/src/";
+/// Production sources the scan covers, as workspace-relative path prefixes,
+/// one per crate that carries daemon-side launch and store logic.
+const SCANNED_PREFIXES: &[&str] = &[
+    "crates/daemon/src/",
+    "crates/daemon-store/src/",
+    "crates/native-session/src/",
+];
+
+/// Whether `path` (workspace-relative) is under a scanned prefix.
+fn is_scanned(path: &str) -> bool {
+    SCANNED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
 
 /// Agent names that must not appear in production code (lowercase).
 const AGENT_NAMES: [&str; 3] = ["codex", "claude", "hermes"];
@@ -418,6 +431,14 @@ const ALLOW_LIST: &[Entry] = &[
         "#1065 upgrade-source rule: frozen v0.34.2 built-in descriptors; a reported reference adopted from a schema-5 (v0.34.x) store is already_not_resumable only when the adopting package declares the same native reference check; never used to launch",
     ),
     (
+        "crates/daemon-store/src/lib.rs",
+        Approved::Lines(&[
+            r#"pub const LEGACY_BASE_RUNTIME_IDS: [&str; 4] = ["shell", "codex", "claude", "hermes"];"#,
+        ]),
+        Owner::Data,
+        "LEGACY_BASE_RUNTIME_IDS: the frozen v0.33 built-in runtime ids whose stored lines name their own base; a daemon test pins the set into RESERVED_RUNTIME_IDS",
+    ),
+    (
         "crates/daemon-store/src/legacy_binding.rs",
         Approved::Lines(&[
     "id: \"claude\",",
@@ -469,7 +490,7 @@ fn digest_of(lines: &[String]) -> String {
 fn scan_files(files: &BTreeMap<String, String>) -> BTreeMap<String, Occurrences> {
     classify(files)
         .values()
-        .filter(|file| file.path().starts_with(SCANNED_PREFIX))
+        .filter(|file| is_scanned(file.path()))
         .map(|file| (file.path().to_owned(), finding_lines(file)))
         .filter(|(_, lines)| !lines.is_empty())
         .collect()
@@ -559,7 +580,7 @@ fn allow_list_entries_are_unique_existing_files_with_a_reason() {
     let root = pohunek_test_support::workspace_root();
     let mut seen = BTreeSet::new();
     for (path, approved, _, reason) in ALLOW_LIST {
-        assert!(path.starts_with(SCANNED_PREFIX), "{path} is not scanned");
+        assert!(is_scanned(path), "{path} is not scanned");
         assert!(root.join(path).is_file(), "{path} does not exist");
         assert!(seen.insert(*path), "{path} is listed twice");
         assert!(!reason.trim().is_empty(), "{path} has no reason");
@@ -637,9 +658,24 @@ fn ignores_comments_and_test_code() {
 }
 
 #[test]
-fn ignores_files_outside_the_daemon_sources() {
+fn ignores_files_outside_the_scanned_sources() {
     assert!(scan_one("crates/cli/src/x.rs", "let a = \"codex\";\n").is_empty());
     assert!(scan_one("crates/daemon/tests/x.rs", "let a = \"codex\";\n").is_empty());
+    assert!(scan_one("crates/daemon-store/tests/x.rs", "let a = \"codex\";\n").is_empty());
+}
+
+#[test]
+fn scans_the_extracted_store_and_native_session_crates() {
+    // B1/B2 moved production code out of the daemon; the guard follows it, so a
+    // new special case there fails instead of leaving the scan silently.
+    assert_eq!(
+        scan_one("crates/daemon-store/src/x.rs", "let a = \"codex\";\n"),
+        ["let a = \"codex\";"]
+    );
+    assert_eq!(
+        scan_one("crates/native-session/src/x.rs", "let a = \"claude\";\n"),
+        ["let a = \"claude\";"]
+    );
 }
 
 fn found(path: &str, text: &str) -> BTreeMap<String, Occurrences> {
