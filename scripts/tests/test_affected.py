@@ -43,6 +43,39 @@ FIXTURE = members(
 )
 
 
+class CloseTest(unittest.TestCase):
+    """The reverse-dependency closure, which the Rust superset test does not model.
+
+    `crates/xtask/src/affected/mod.rs` compares the script's closed selection with
+    its own `classify(...).0`, which never adds reverse dependents, so only these
+    fixtures keep the frontier loop and the single dev hop honest.
+    """
+
+    def test_reverse_library_dependencies_are_added_transitively(self):
+        selected = affected.close({"pohunek-paths"}, FIXTURE)
+        self.assertEqual(
+            selected,
+            {
+                "pohunek-paths",
+                "pohunek-client",
+                "pohunek-cli",
+                "pohunek-daemon",
+                "pohunek-session-worker",
+                "xtask",
+            },
+        )
+
+    def test_one_dev_dependency_hop_is_added_without_expanding_it(self):
+        selected = affected.close({"pohunek-test-support"}, FIXTURE)
+        self.assertEqual(selected, {"pohunek-test-support", "pohunek-protocol"})
+
+    def test_an_empty_selection_stays_empty(self):
+        self.assertEqual(affected.close(set(), FIXTURE), set())
+
+    def test_an_unknown_seed_is_dropped(self):
+        self.assertEqual(affected.close({"not-a-member"}, FIXTURE), set())
+
+
 class MainTest(unittest.TestCase):
     """`main` end to end: the paths a change takes, without building anything.
 
@@ -106,11 +139,48 @@ class MainTest(unittest.TestCase):
             calls[-1][:6], ["cargo", "nextest", "run", "--profile", "fast", "-p"]
         )
 
+    def test_a_shared_crate_selection_carries_its_reverse_dependents(self):
+        # `crates/paths` is everyone's dependency, so a change there must select
+        # every dependent package in the nextest command, not only the seed and
+        # `xtask`. The prefix assertion above cannot see that.
+        _, calls, report = self.run_main(["crates/paths/src/lib.rs"])
+        self.assertIn(
+            "selection: pohunek-cli, pohunek-client, pohunek-daemon, "
+            "pohunek-paths, pohunek-session-worker, xtask",
+            report,
+        )
+        selected = calls[-1][calls[-1].index("-p") :]
+        self.assertEqual(
+            selected,
+            [
+                "-p",
+                "pohunek-cli",
+                "-p",
+                "pohunek-client",
+                "-p",
+                "pohunek-daemon",
+                "-p",
+                "pohunek-paths",
+                "-p",
+                "pohunek-session-worker",
+                "-p",
+                "xtask",
+            ],
+        )
+
     def test_a_change_no_rust_test_covers_runs_nothing(self):
         code, calls, report = self.run_main(["docs/ROADMAP.md"])
         self.assertEqual(code, 0)
         self.assertIn("selection: no Rust test is affected", report)
         self.assertEqual(calls, [])
+
+
+class ParseTest(unittest.TestCase):
+    def test_nul_lists_drop_the_empty_trailer(self):
+        self.assertEqual(affected.nul_paths(b"a\0b/c\0\0"), ["a", "b/c"])
+
+    def test_nul_lists_keep_a_non_utf8_path_lossily(self):
+        self.assertEqual(affected.nul_paths(b"a\xff\0"), ["a\ufffd"])
 
 
 if __name__ == "__main__":

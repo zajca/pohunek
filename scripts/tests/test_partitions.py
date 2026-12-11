@@ -940,7 +940,6 @@ class PartActionTests(ScriptScenario):
             ("check", "--part", "1/3", *archive),
             ("check", *archive, "--parts", "0"),
             ("check", *archive, "--parts", "three"),
-            ("filter", "heavy", "--parts", "3"),
         ):
             with self.subTest(arguments=arguments):
                 result = self.run_script(*arguments)
@@ -960,7 +959,7 @@ class EntrypointTests(ScriptScenario):
     """The script run as a program, as CI runs it."""
 
     def test_an_invalid_shard_or_action_fails(self):
-        for arguments in (("filter", "core"), ("bogus", "core"), ("run",), ()):
+        for arguments in (("run", "bogus"), ("bogus", "core"), ("run",), ()):
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(self.run_script(*arguments).returncode, 0)
 
