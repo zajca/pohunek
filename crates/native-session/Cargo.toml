@@ -25,9 +25,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 pohunek-test-support = { workspace = true }
-# Persisted-shape guard helpers; a dev-dependency only, never linked. The
-# native launch and reference shapes are pinned by the daemon's store guard.
-pohunek-shape-guard = { workspace = true }
 # `tempfile::TempDir` names the guard type that pohunek-test-support returns.
 tempfile.workspace = true
 

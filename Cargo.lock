@@ -1667,7 +1667,6 @@ name = "pohunek-native-session"
 version = "0.46.1"
 dependencies = [
  "pohunek-protocol",
- "pohunek-shape-guard",
  "pohunek-test-support",
  "rustix",
  "serde",
