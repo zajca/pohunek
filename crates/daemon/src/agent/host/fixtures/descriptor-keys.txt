@@ -1,0 +1,231 @@
+# Descriptor key-set snapshot (issue #2829 PR 2).
+#
+# Columns: `<kind> <path> <shape> <status> <origin>`, one row per key path
+# the descriptor `Raw*` types accept, derived by driving them through a
+# recording deserializer in `host::descriptor_keys` (test-only, #2835:
+# this file gates schema changes at test time and never refuses a
+# published descriptor at load).
+#
+# Kinds: `runtime` (runtime.toml), `commands`/`context`/`command` (the
+# commands document, its context document, and one command entry),
+# `setup` (one setup entry), `manifest` (detect.toml). Shapes: the serde
+# path the value takes (`table`, `array`, scalar names, `enum`, `map`,
+# `open-table`, `recursive` for the manifest gate recursion cut by struct
+# name, `any` for content-buffered values), plus `variant:<name>` rows
+# for every serde enum variant. Statuses: `required`/`optional` decided
+# by withhold drives inside the recorder; `-` for `[]`/`*`/variant rows.
+# Origins: `baseline`, or the feature id whose gate covers the row.
+#
+# Append-only: existing rows never change identity, index, or origin;
+# a status relaxation appends a flip row justified by a `Missing` gate;
+# an optional-to-required change is always red. The opaque `commands`
+# and `setup` entry tables are covered by their parent rows
+# (`package-commands-v1`, `package-setup-v1`); their entry keys are not
+# rows here.
+command args array optional package-commands-v1
+command args[] string - package-commands-v1
+command expose enum optional package-commands-v1
+command expose variant:local - baseline
+command expose variant:peers - baseline
+command program string required package-commands-v1
+commands commands any required package-commands-v1
+commands id string required baseline
+commands requires array optional baseline
+commands requires[] string - baseline
+commands runtime_api u32 required baseline
+commands schema u32 required baseline
+commands version string required baseline
+context context table required package-context-v1
+context context.dir string required package-context-v1
+context id string required baseline
+context requires array optional baseline
+context requires[] string - baseline
+context runtime_api u32 required baseline
+context schema u32 required baseline
+context version string required baseline
+manifest process table optional baseline
+manifest process.cmdline any optional baseline
+manifest process.comm any optional baseline
+manifest program_status table optional baseline
+manifest program_status.answer_probe bool optional baseline
+manifest program_status.app string required baseline
+manifest program_status.authority_from string optional baseline
+manifest program_status.stale_after_ms u64 optional program-status-staleness-v1
+manifest rules array optional baseline
+manifest rules[] table - baseline
+manifest rules[].all array - baseline
+manifest rules[].all[] table - baseline
+manifest rules[].all[].all array - baseline
+manifest rules[].all[].all[] recursive - baseline
+manifest rules[].all[].any array - baseline
+manifest rules[].all[].any[] recursive - baseline
+manifest rules[].all[].composer_absent bool - detect-composer-absent-v1
+manifest rules[].all[].contains any - baseline
+manifest rules[].all[].line_regex any - baseline
+manifest rules[].all[].not recursive - baseline
+manifest rules[].all[].regex any - baseline
+manifest rules[].any array - baseline
+manifest rules[].any[] table - baseline
+manifest rules[].any[].all array - baseline
+manifest rules[].any[].all[] recursive - baseline
+manifest rules[].any[].any array - baseline
+manifest rules[].any[].any[] recursive - baseline
+manifest rules[].any[].composer_absent bool - detect-composer-absent-v1
+manifest rules[].any[].contains any - baseline
+manifest rules[].any[].line_regex any - baseline
+manifest rules[].any[].not recursive - baseline
+manifest rules[].any[].regex any - baseline
+manifest rules[].below_authority bool - baseline
+manifest rules[].composer_absent bool - detect-composer-absent-v1
+manifest rules[].contains any - baseline
+manifest rules[].gates table - baseline
+manifest rules[].gates.all array - baseline
+manifest rules[].gates.all[] recursive - baseline
+manifest rules[].gates.any array - baseline
+manifest rules[].gates.any[] recursive - baseline
+manifest rules[].gates.composer_absent bool - detect-composer-absent-v1
+manifest rules[].gates.contains any - baseline
+manifest rules[].gates.line_regex any - baseline
+manifest rules[].gates.not recursive - baseline
+manifest rules[].gates.regex any - baseline
+manifest rules[].id string - baseline
+manifest rules[].line_regex any - baseline
+manifest rules[].not table - baseline
+manifest rules[].not.all array - baseline
+manifest rules[].not.all[] recursive - baseline
+manifest rules[].not.any array - baseline
+manifest rules[].not.any[] recursive - baseline
+manifest rules[].not.composer_absent bool - detect-composer-absent-v1
+manifest rules[].not.contains any - baseline
+manifest rules[].not.line_regex any - baseline
+manifest rules[].not.not recursive - baseline
+manifest rules[].not.regex any - baseline
+manifest rules[].overrides_program_status bool - baseline
+manifest rules[].priority i32 - baseline
+manifest rules[].regex any - baseline
+manifest rules[].region string - baseline
+manifest rules[].skip_state_update bool - detect-skip-state-v1
+manifest rules[].state string - baseline
+manifest rules[].visible_blocker bool - baseline
+runtime agent_skill table optional agent-skill-v1
+runtime agent_skill.dir string required agent-skill-v1
+runtime agent_skill.root string required agent-skill-v1
+runtime commands any optional package-commands-v1
+runtime config_home table optional baseline
+runtime config_home.default string required baseline
+runtime config_home.env string required baseline
+runtime config_home.subdir string optional config-home-subdir-v1
+runtime fork any optional baseline
+runtime id string required baseline
+runtime input table required baseline
+runtime input.bracketed_paste bool required baseline
+runtime input.ready enum optional baseline
+runtime input.ready variant:bracketed_paste - baseline
+runtime input.ready variant:manifest_idle - baseline
+runtime input.ready variant:screen_idle - baseline
+runtime input.refuse_while_blocked bool optional input-refuse-while-blocked-v1
+runtime input.startup_grace_ms u64 optional baseline
+runtime input.submit_delay_configurable bool optional baseline
+runtime input.submit_delay_ms u64 required baseline
+runtime input.text_policy enum required baseline
+runtime input.text_policy variant:hermes_safe_text - baseline
+runtime input.text_policy variant:unrestricted - baseline
+runtime integration table optional baseline
+runtime integration.handler string required baseline
+runtime integration.hook_schema string required baseline
+runtime launch_env map optional launch-env-v1
+runtime launch_env.* string - launch-env-v1
+runtime naming table optional naming-launch-args-v1
+runtime naming.launch_args array required naming-launch-args-v1
+runtime naming.launch_args[] string - naming-launch-args-v1
+runtime native_reference table required baseline
+runtime native_reference.assign_fork any optional baseline
+runtime native_reference.assigned_prefix string optional assigned-reference-prefix-v1
+runtime native_reference.existence table optional baseline
+runtime native_reference.existence.check enum required baseline
+runtime native_reference.existence.check variant:file - baseline
+runtime native_reference.existence.check variant:none - baseline
+runtime native_reference.existence.dir string optional baseline
+runtime native_reference.existence.dir_name string optional transcripts-data-root-v1
+runtime native_reference.existence.file_name string optional baseline
+runtime native_reference.existence.max_depth u8 optional baseline
+runtime native_reference.existence.name_match enum optional baseline
+runtime native_reference.existence.name_match variant:ends_with - baseline
+runtime native_reference.existence.name_match variant:exact - baseline
+runtime native_reference.existence.relocating_args array optional baseline
+runtime native_reference.existence.relocating_args[] string - baseline
+runtime native_reference.existence.relocating_settings array optional baseline
+runtime native_reference.existence.relocating_settings[] table - baseline
+runtime native_reference.existence.relocating_settings[].base enum - baseline
+runtime native_reference.existence.relocating_settings[].base variant:cwd - baseline
+runtime native_reference.existence.relocating_settings[].base variant:root - baseline
+runtime native_reference.existence.relocating_settings[].key string - baseline
+runtime native_reference.existence.relocating_settings[].path string - baseline
+runtime native_reference.existence.root_env string optional baseline
+runtime native_reference.existence.root_home string optional baseline
+runtime native_reference.existence.store_env string optional baseline
+runtime native_reference.existence.store_max_depth u8 optional baseline
+runtime native_reference.launch_args array optional baseline
+runtime native_reference.launch_args[] string - baseline
+runtime native_reference.strategy enum required baseline
+runtime native_reference.strategy variant:assigned - baseline
+runtime native_reference.strategy variant:hook - baseline
+runtime native_reference.strategy variant:none - baseline
+runtime placement table optional placement-v1
+runtime placement.keep_local_args array optional placement-v1
+runtime placement.keep_local_args[] string - placement-v1
+runtime placement.keep_local_handler bool optional placement-v1
+runtime placement.mode enum required placement-v1
+runtime placement.mode variant:in_process - baseline
+runtime placement.mode variant:owned_server - baseline
+runtime placement.owned_helpers array optional placement-v1
+runtime placement.owned_helpers[] table - placement-v1
+runtime placement.owned_helpers[].argv1 string - placement-v1
+runtime placement.owned_helpers[].executable string - placement-v1
+runtime requires array optional baseline
+runtime requires[] string - baseline
+runtime resume table required baseline
+runtime resume.args array optional baseline
+runtime resume.args[] string - baseline
+runtime resume.reference_kind enum optional baseline
+runtime resume.reference_kind variant:id - baseline
+runtime resume.reference_kind variant:path - baseline
+runtime resume.supported bool required baseline
+runtime runtime table required baseline
+runtime runtime.args array required baseline
+runtime runtime.args[] string - baseline
+runtime runtime.detect_manifest string required baseline
+runtime runtime.id string required baseline
+runtime runtime.name string required baseline
+runtime runtime.program string required baseline
+runtime runtime.prompt_arg bool optional baseline
+runtime runtime.trusted_checkout_args array optional checkout-trust-args-v1
+runtime runtime.trusted_checkout_args[] string - baseline
+runtime runtime.trusted_checkout_paths array optional checkout-trust-args-v1
+runtime runtime.trusted_checkout_paths[] string - baseline
+runtime runtime.version_probe table optional baseline
+runtime runtime.version_probe.args array optional baseline
+runtime runtime.version_probe.args[] string - baseline
+runtime runtime.version_probe.below string optional baseline
+runtime runtime.version_probe.line string optional baseline
+runtime runtime.version_probe.min string optional baseline
+runtime runtime.version_probe.parser string required baseline
+runtime runtime_api u32 required baseline
+runtime schema u32 required baseline
+runtime setup any optional package-setup-v1
+runtime transcripts table optional baseline
+runtime transcripts.cwd_path array optional transcripts-head-paths-v1
+runtime transcripts.cwd_path[] string - baseline
+runtime transcripts.dir string required baseline
+runtime transcripts.id_path array optional transcripts-head-paths-v1
+runtime transcripts.id_path[] string - baseline
+runtime transcripts.max_depth u64 optional transcripts-data-root-v1
+runtime transcripts.parser string required baseline
+runtime transcripts.root_env string optional transcripts-data-root-v1
+runtime transcripts.root_home string optional transcripts-data-root-v1
+runtime version string required baseline
+setup args array optional package-setup-v1
+setup args[] string - package-setup-v1
+setup description string required package-setup-v1
+setup program string required package-setup-v1
+# landing block ends

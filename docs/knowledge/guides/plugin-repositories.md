@@ -184,7 +184,13 @@ The same two commands run locally:
 - `cargo xtask plugin features-check [--index <file>]` fails when a required
   runtime feature is missing from the registry
   (`crates/daemon/src/agent/host/fixtures/features.txt`, the same snapshot
-  the append-only guard compares `RUNTIME_FEATURES` against). It collects
+  the append-only guard compares `RUNTIME_FEATURES` against). The descriptor
+  key set is guarded the same way from the other side: the daemon test in
+  `host::descriptor_keys` derives every accepted descriptor and
+  detection-manifest key path from the `Raw*` types and compares it with
+  `crates/daemon/src/agent/host/fixtures/descriptor-keys.txt`, so a key,
+  variant or shape change lands only with the feature that owns it. The
+  guard is test-only and never refuses a published descriptor at load. It collects
   `requires` from `runtime-packages/*/runtime.toml` and from every `runtime`
   entry of an index document (the archive each entry lists is fetched from
   its `url`, verified against the entry's digest and read for its descriptor;

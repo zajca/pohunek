@@ -16,9 +16,7 @@ pub(crate) use error::{bounded_diagnostic, truncated};
 pub use error::{ManifestError, MatcherKind};
 
 use matcher::MatchEvaluation;
-use parser::{
-    compile_process_matchers, ComplexityBudget, RawManifest, Rule, MAX_RULES, MAX_SOURCE_BYTES,
-};
+use parser::{compile_process_matchers, ComplexityBudget, Rule, MAX_RULES, MAX_SOURCE_BYTES};
 
 // `MAX_MATCHER_BYTES` is only referenced by the test module (which sees it via
 // `use super::*`); `MAX_SOURCE_BYTES` is already in scope for `parse_str`.
@@ -26,6 +24,7 @@ use parser::{
 /// file before they hold it in memory.
 pub(crate) const MAX_MANIFEST_SOURCE_BYTES: usize = MAX_SOURCE_BYTES;
 
+pub(crate) use parser::RawManifest;
 #[cfg(test)]
 use parser::{MAX_MATCHERS, MAX_MATCHER_BYTES};
 

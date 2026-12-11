@@ -31,7 +31,7 @@ const MAX_SETUP_DESCRIPTION_BYTES: usize = 200;
 /// One `[setup.<name>]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawSetup {
+pub(super) struct RawSetup {
     program: String,
     #[serde(default)]
     args: Vec<String>,

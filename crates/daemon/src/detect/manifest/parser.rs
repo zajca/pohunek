@@ -453,7 +453,7 @@ fn check_depth(depth: usize) -> Result<(), ManifestError> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RawManifest {
+pub(crate) struct RawManifest {
     #[serde(default)]
     pub(super) rules: Vec<RawRule>,
     pub(super) process: Option<RawProcessSection>,

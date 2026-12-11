@@ -130,7 +130,7 @@ pub(super) enum Exports {
 /// to a runtime export.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawCommandsDocument {
+pub(super) struct RawCommandsDocument {
     schema: u32,
     id: String,
     version: String,
@@ -147,7 +147,7 @@ struct RawCommandsDocument {
 /// `[context]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawContextDocument {
+pub(super) struct RawContextDocument {
     schema: u32,
     id: String,
     version: String,
@@ -161,14 +161,14 @@ struct RawContextDocument {
 /// The `[context]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawContext {
+pub(super) struct RawContext {
     dir: String,
 }
 
 /// One `[commands.<name>]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawCommand {
+pub(super) struct RawCommand {
     program: String,
     #[serde(default)]
     args: Vec<String>,
@@ -179,7 +179,7 @@ struct RawCommand {
 /// `expose` as written in a descriptor; absent means local.
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RawExpose {
+pub(super) enum RawExpose {
     #[default]
     Local,
     Peers,

@@ -141,6 +141,21 @@ renamed, because a published descriptor may require it; the table equals a
 snapshot file that a test compares. Which core version first has a feature is
 not part of the refusal, because an older core cannot know it.
 
+The descriptor key set is snapshot-guarded the same way. A daemon test
+(`host::descriptor_keys`, test-only) drives every descriptor and
+detection-manifest `Raw*` type through a recording deserializer and
+compares the derived key paths, value shapes, enum variants and
+requiredness with `crates/daemon/src/agent/host/fixtures/descriptor-keys.txt`.
+Requiredness is decided inside the recorder by withhold drives, not by
+fixture files, and the manifest gate recursion is cut by struct name.
+The snapshot is append-only like the feature table: an identity exists
+once, no row is removed, a status relaxation appends a justified flip
+row, and an optional key made required at the serde level is always
+red, because `FEATURE_REQUIRED_KEYS` never changes a key's serde status.
+A brand-new required key needs a newly gated optional parent table. The
+guard is a compile-time/test-time schema snapshot in the style of the
+feature table; it never refuses a published descriptor at load.
+
 ### Choosing the core floor of an index entry
 
 An index entry's `core` range has no upper cap (see
