@@ -605,7 +605,7 @@ absence of egress).
   package's probe accepted the real release; screens and titles are read through
   the package manifest as well), the approval prompt, and the hook delivery.
   The hooks and their trust come from the launch's own `-c hooks=...` override,
-  so the real home is never touched. Run them with
+  so the real home is never touched. Run them with `cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util` first, then
   `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all --
   --include-ignored --test-threads 1 codex_package::`; without the variable and a `codex` on
   `PATH` they fail by name instead of skipping.
@@ -620,6 +620,7 @@ and put it first on `PATH`, move the current captures to
 `POHUNEK_CODEX_CAPTURE_DIR` set to the absolute path of `compat/codex/screens`:
 
 ```bash
+cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 cargo build -p pohunek-session-worker --bin pohunek-sessiond
 PATH=<npm prefix>/bin:$PATH POHUNEK_CODEX_E2E=1 \
   POHUNEK_CODEX_CAPTURE_DIR=$PWD/compat/codex/screens \

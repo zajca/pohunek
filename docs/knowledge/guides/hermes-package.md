@@ -246,7 +246,7 @@ digest.
   (`crates/cli-daemon-tests/tests/support/hermes_provider.rs`), submits one prompt with
   `session input`, reads the reply from `session screen`, requires the
   reported native reference to be the conversation Hermes stored, and resumes
-  it after `session stop`. Run it with the provisioned stage's executable:
+  it after `session stop`. Build the CLI first (`cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util`), then run it with the provisioned stage's executable:
   `POHUNEK_HERMES_E2E=1 POHUNEK_HERMES_BIN=<abs>/venv/bin/hermes
   POHUNEK_PYTHON_BIN=<abs>/venv/bin/python cargo nextest run --profile package
   -p pohunek-cli-daemon-tests --test all -E 'test(/^hermes_package::/)' --run-ignored all
