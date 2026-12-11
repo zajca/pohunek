@@ -1,7 +1,7 @@
 //! The integration tests of `pohunek-cli` in one test binary, one module per
 //! file. One binary links the dependency graph once instead of once per file.
 //! Suites that need the daemon library live in `pohunek-cli-daemon-tests`
-//! (issue #2762, PR 2), so this binary links no daemon code.
+//! (issue #2762), so this binary links no daemon code.
 //! `release_upgrade.rs` stays a test target of its own: the release evidence
 //! workflow and `scripts/upgrade-test` build and run that binary on its own.
 

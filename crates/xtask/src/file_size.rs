@@ -421,7 +421,7 @@ fn verified_moves(
         let Ok(text) = fs::read_to_string(root.join(path)) else {
             continue;
         };
-        let digest = Sha256::digest(text.as_bytes());
+        let digest = normalized_digest(text.as_bytes());
         let mut candidate = None;
         for (old_path, &old_count) in &base.entries {
             if old_count != count || counts.contains_key(old_path) {
@@ -434,7 +434,7 @@ fn verified_moves(
             ) else {
                 continue;
             };
-            if Sha256::digest(&blob) == digest {
+            if normalized_digest(&blob) == digest {
                 if candidate.is_some() {
                     candidate = None;
                     break;
@@ -447,6 +447,27 @@ fn verified_moves(
         }
     }
     moves
+}
+
+/// SHA-256 of `bytes` with module-path attribute lines removed.
+///
+/// A verified move may differ only in `#[path = "..."]` lines, which name
+/// where the moved file's modules live now; every other byte must match the
+/// merge base's file.
+fn normalized_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let trimmed = line
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .count();
+        if line[trimmed..].starts_with(b"#[path") {
+            continue;
+        }
+        hasher.update(line);
+        hasher.update(b"\n");
+    }
+    hasher.finalize().into()
 }
 
 /// Process exit code of a rejected change, so a workflow tells a failed gate

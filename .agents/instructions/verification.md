@@ -666,6 +666,7 @@ installs the locked release from npm and runs them; locally:
 
 ```bash
 cargo xtask package build runtime-packages/pi --output ABS/pi.tar.zst
+cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 POHUNEK_PI_E2E=1 POHUNEK_PI_PACKAGE_ARCHIVE=ABS/pi.tar.zst \
   cargo test -p pohunek-cli-daemon-tests --test all -- --include-ignored --test-threads 1 pi_package::
 ```
@@ -684,6 +685,7 @@ tests install the built archive through a signed catalog with a throwaway key
 and trust anchor, so the real-Codex tests launch through the installed package
 and its version probe; the fixture kills every process it started, also when a
 test fails. Run them with
+(`cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util` first: the crate owns no `[[bin]]`, so Cargo does not build `pohunek` for its tests)
 `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all --
 --include-ignored --test-threads 1 codex_package::`; the `codex-package` CI job installs the
 locked release from npm and also runs `crates/cli/tests/codex_subagent_sequences.rs`

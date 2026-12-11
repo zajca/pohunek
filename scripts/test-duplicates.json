@@ -24,7 +24,7 @@
       "reason": "the package job runs the claude_package module of pohunek-cli-daemon-tests::all under its real-runtime environment; the fast-tests job's cli shard report keeps its run of the module's non-ignored tests until the per-test audit of #1226 settles it"
     },
     {
-      "binaries": ["pohunek-cli-daemon-tests::all"],
+      "binaries": ["pohunek-cli::all", "pohunek-cli-daemon-tests::all"],
       "sources": ["nextest-junit-fast/cli", "package-junit-codex"],
       "reason": "the package job runs the codex_package module of pohunek-cli-daemon-tests::all and the codex_subagent_sequences module of pohunek-cli::all under its real-runtime environment; the fast-tests job's cli shard report keeps its run of the modules' non-ignored tests until the per-test audit of #1226 settles it"
     },

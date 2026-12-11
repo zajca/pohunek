@@ -55,7 +55,7 @@ mod capture;
 mod messages_stub;
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
-#[path = "support/process_guard.rs"]
+#[path = "../../cli/tests/support/process_guard.rs"]
 mod process_guard;
 
 use messages_stub::MessagesStub;

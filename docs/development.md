@@ -968,10 +968,11 @@ The report (`schema`, `runtime`, `package_digest`, `upstream_version`,
 the suite version of the `compat/matrix.json` this executable was built with
 and the SHA-256 of the three executed images, not strings from the lock.
 
-Prerequisite of the guard scenarios: this build's `pohunekd`, `pohunek-sessiond`
-and `pohunek-test-reaper` must exist beside the test profile, as for the other
+Prerequisite of the guard scenarios: this build's `pohunekd`, `pohunek-sessiond`,
+`pohunek` and `pohunek-test-reaper` must exist beside the test profile, as for the other
 daemon-backed tests (`cargo build -p pohunek-daemon --bin pohunekd`, `cargo
-build -p pohunek-session-worker --bin pohunek-sessiond` and `cargo build -p
+build -p pohunek-session-worker --bin pohunek-sessiond`, `cargo build -p
+pohunek-cli --bin pohunek --features pohunek-cli/test-util` and `cargo build -p
 pohunek-test-support --bin pohunek-test-reaper`; CI builds every binary first,
 and the failure message names these commands). They fail rather than skip when
 a binary is missing.
@@ -996,8 +997,11 @@ resumed process reports itself again, a `prepare` function that writes the
 upstream's hermetic configuration (throwaway home or config directory, the
 loopback stub as its only model endpoint, every update, telemetry and
 marketplace switch off) and returns the profile `[env]`, and the text of the
-reply as it appears on screen. Reuse a stub from `crates/cli/tests/support/` or
-add one beside them. Drivers exist for `pi`, `codex`, `claude` and `hermes`.
+reply as it appears on screen. Reuse a stub from
+`crates/cli-daemon-tests/tests/support/` (the per-runtime drivers and their
+model stubs) or `crates/cli/tests/support/` (the supports shared with the CLI
+suites, cross-included from there), or add one beside them. Drivers exist for
+`pi`, `codex`, `claude` and `hermes`.
 
 The Hermes driver writes a private Hermes home whose only model provider is
 the loopback endpoint of `crates/cli-daemon-tests/tests/support/hermes_provider.rs` (the

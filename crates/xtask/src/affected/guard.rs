@@ -146,12 +146,6 @@ pub(crate) const LOOKUP_FUNCTIONS: &[LookupFunction] = &[
         why: "callers pass POHUNEK_DAEMON_BIN or POHUNEK_WORKER_BIN with the binary beside the CLI",
     },
     LookupFunction {
-        file: "crates/cli-daemon-tests/tests/support/native.rs",
-        function: "binary",
-        binaries: &["pohunekd", "pohunek-sessiond"],
-        why: "callers pass POHUNEK_DAEMON_BIN or POHUNEK_WORKER_BIN with the binary beside the CLI",
-    },
-    LookupFunction {
         file: "crates/cli-daemon-tests/tests/support/setup_release.rs",
         function: "stage_binaries",
         binaries: &["pohunekd", "pohunek-sessiond"],

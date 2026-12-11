@@ -29,10 +29,10 @@ use protocol::{Request, Response, PROTOCOL_VERSION};
 use serde_json::Value;
 
 #[cfg(target_os = "linux")]
-#[path = "support/connect_redirect.rs"]
+#[path = "../../cli/tests/support/connect_redirect.rs"]
 mod connect_redirect;
 #[cfg(target_os = "linux")]
-#[path = "support/pin_overlay.rs"]
+#[path = "../../cli/tests/support/pin_overlay.rs"]
 mod pin_overlay;
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;

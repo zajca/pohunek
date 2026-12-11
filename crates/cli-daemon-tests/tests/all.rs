@@ -1,7 +1,7 @@
 //! The daemon-coupled integration tests of `pohunek-cli` in one test binary,
 //! one module per file. One binary links the dependency graph once instead of
 //! once per file. These suites drive a real in-process daemon, so they live
-//! in their own crate (issue #2762, PR 2) instead of `pohunek-cli`'s own test
+//! in their own crate (issue #2762) instead of `pohunek-cli`'s own test
 //! binary, which must not link `pohunek-daemon`.
 //! `release_consumer.rs` stays a test target of its own: the release evidence
 //! workflow builds and runs that binary on its own. `session_owner_death.rs`

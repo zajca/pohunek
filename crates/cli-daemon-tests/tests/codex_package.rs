@@ -65,7 +65,7 @@ mod capture;
 mod native_reference_diagnostics;
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
-#[path = "support/responses_stub.rs"]
+#[path = "../../cli/tests/support/responses_stub.rs"]
 mod responses_stub;
 
 use native_reference_diagnostics::{NativeReferenceDiagnostics, MAX_EVENTS};

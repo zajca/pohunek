@@ -31,7 +31,7 @@ mod messages_stub;
 mod model_stub;
 #[path = "support/native_reference_diagnostics.rs"]
 mod native_reference_diagnostics;
-#[path = "support/process_guard.rs"]
+#[path = "../../cli/tests/support/process_guard.rs"]
 mod process_guard;
 #[path = "support/release_bounded.rs"]
 mod release_bounded;
@@ -51,7 +51,7 @@ mod release_report;
 mod release_scenario;
 #[path = "support/response_relay.rs"]
 mod response_relay;
-#[path = "support/responses_stub.rs"]
+#[path = "../../cli/tests/support/responses_stub.rs"]
 mod responses_stub;
 
 use process_guard::ProcessGuard;

@@ -208,25 +208,30 @@ fn a_new_large_file_fails_but_a_pure_move_passes_against_the_merge_base() {
         );
     };
     git(&["init", "--quiet", "--initial-branch=main"]);
-    // The base commit carries a small file and an empty baseline header.
-    let base_source = root.join("crates/demo/src/lib.rs");
-    fs::create_dir_all(base_source.parent().expect("source directory"))
-        .expect("create the directory");
-    fs::write(&base_source, "// small\n").expect("write the source");
-    let baseline_path = root.join(BASELINE_PATH);
-    fs::create_dir_all(baseline_path.parent().expect("baseline directory"))
-        .expect("create the baseline directory");
-    fs::write(&baseline_path, BASELINE_HEADER).expect("write the baseline");
+    // The base commit carries an over-limit file with its baseline entry: the
+    // file a later commit moves, content unchanged, to a new path.
+    write_fixture(&root, MAX_LINES + 1, None);
     git(&["add", "--all"]);
     git(&["commit", "--quiet", "-m", "base"]);
 
     // A new over-limit file with a declared raise, but nothing moved into it.
+    // The committed baseline keeps the old file's entry, so the only ground
+    // for refusal is the new path the merge base does not carry.
     write_fixture_at(
         &root,
         "crates/new/src/lib.rs",
         MAX_LINES + 1,
         Some(("#2762 moved unchanged", MAX_LINES + 1)),
     );
+    let baseline_path = root.join(BASELINE_PATH);
+    let mut text = fs::read_to_string(&baseline_path).expect("read the baseline");
+    writeln!(
+        text,
+        "crates/demo/src/lib.rs {lines}",
+        lines = MAX_LINES + 1
+    )
+    .expect("writing to a String cannot fail");
+    fs::write(&baseline_path, text).expect("write the baseline");
     git(&["add", "--all"]);
     git(&["commit", "--quiet", "-m", "new large file"]);
     let refused = run(
@@ -240,19 +245,17 @@ fn a_new_large_file_fails_but_a_pure_move_passes_against_the_merge_base() {
         "a new large file fails despite its declared raise: {refused:?}"
     );
 
-    // The over-limit content now stands at a path the base held under another
-    // name: the old path is removed in the same commit, a pure move.
-    let old_source = root.join("crates/demo/src/lib.rs");
-    fs::write(&old_source, "// one line\n".repeat(MAX_LINES + 1)).expect("write the source");
-    git(&["add", "--all"]);
-    git(&["commit", "--quiet", "-m", "grow the old path"]);
+    // The same content stands at the new path and the old path is removed in
+    // the same commit: a pure move, judged against the base that held the
+    // old file and its baseline entry, so only the verified-move escape can
+    // admit it.
     write_fixture_at(
         &root,
         "crates/new/src/lib.rs",
         MAX_LINES + 1,
         Some(("#2762 moved unchanged", MAX_LINES + 1)),
     );
-    fs::remove_file(&old_source).expect("remove the old path");
+    fs::remove_file(root.join("crates/demo/src/lib.rs")).expect("remove the old path");
     git(&["add", "--all"]);
     git(&["commit", "--quiet", "-m", "move the file"]);
     let moved = run(

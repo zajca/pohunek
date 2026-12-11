@@ -40,7 +40,7 @@ use tokio::net::TcpListener;
 mod hermes_provider;
 #[path = "support/hermes_warmup.rs"]
 mod hermes_warmup;
-#[path = "support/interpreter.rs"]
+#[path = "../../cli/tests/support/interpreter.rs"]
 mod interpreter;
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
@@ -55,7 +55,7 @@ mod worker_identity_answers;
     dead_code,
     reason = "the module is shared with scenarios that use more of its helpers"
 )]
-#[path = "support/assistant_index.rs"]
+#[path = "../../cli/tests/support/assistant_index.rs"]
 mod assistant_index;
 
 #[path = "support/hermes_assistant.rs"]

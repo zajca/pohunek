@@ -2911,7 +2911,7 @@ jobs:
 
       # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
       - name: Build the session worker and the daemon
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The gate wrote into the stage it used; the session runs on a fresh restore.
       - name: Restore the pristine Hermes stage
@@ -3421,7 +3421,7 @@ jobs:
           echo "The rebuilt pi archive is the released baseline $actual."
 
       - name: Build the session worker
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The `package` profile runs the binary serially with a per-test timeout and
       # writes JUnit only at the end; a restored report is removed first.
@@ -3567,15 +3567,14 @@ jobs:
           echo "The rebuilt codex archive is the released baseline $actual."
 
       - name: Build the session worker
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The `package` profile runs the binary serially with a per-test timeout and
       # writes JUnit only at the end; a restored report is removed first.
       - name: Drive the real Codex
         run: |
           rm -f target/nextest/package/junit.xml
-          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests --test all -E 'test(/^codex_package::/)' --run-ignored all --test-threads 1
-          cargo nextest run --locked --profile package -p pohunek-cli --test all -E 'test(/^codex_subagent_sequences::/)' --run-ignored all --test-threads 1
+          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests -p pohunek-cli --test all -E 'test(/^codex_(package|subagent_sequences)::/)' --run-ignored all --test-threads 1
 
       - name: Summarize flaky tests
         if: always()
@@ -3728,7 +3727,7 @@ jobs:
           echo "The rebuilt claude archive is the released baseline $actual."
 
       - name: Build the session worker
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The `package` profile runs the binary serially with a per-test timeout and
       # writes JUnit only at the end; a restored report is removed first.
@@ -4031,7 +4030,7 @@ jobs:
 
       # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
       - name: Build the session worker and the daemon
-        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The previous step wrote into the stage it used; the next runs on a fresh restore.
       - name: Restore the pristine Hermes stage

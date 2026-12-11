@@ -95,7 +95,7 @@ not (
     (kind(test) or test(/^(api::handler::tests::|session::|runtime::client::|governance::owner_path_tests::|capabilities::|external::)/)))
   or (package(=pohunek-session-worker) and (kind(test) or test(/^(pty|server)::/)))
   or (package(=pohunek-cli) and
-    (test(/^hermes_integration::/) or (binary(=all) and test(/^session_process_api::/)) or (binary(=all) and test(/^plugin_catalog_install::/)) or (binary(=all) and test(/^overlay_tailscale_daemon::/))))
+    (test(/^hermes_integration::/) or (binary(=all) and test(/^hermes_plugin_/)) or (binary(=all) and test(/^session_process_api::/)) or (binary(=all) and test(/^plugin_catalog_install::/)) or (binary(=all) and test(/^overlay_tailscale_daemon::/))))
   or (package(=pohunek-cli-daemon-tests) and
     (binary(=all) and (test(/^hermes_/) or test(/^doctor_worker_compat::/) or test(/^session_background::/) or test(/^session_background_work::/))))
   or (package(=pohunek-client) and test(/^netbird_cancellation::/))

@@ -54,8 +54,9 @@ knowledge = { package = "pohunek-knowledge", path = "crates/knowledge" }
 pohunek-assistant = { path = "crates/assistant" }
 pohunek-cli = { path = "crates/cli" }
 pohunek-client = { path = "crates/client" }
-# Dev-dependency of the daemon-coupled CLI suites (`pohunek-cli-daemon-tests`)
-# and of `pohunek-plugin-kit`; never a normal dependency of the CLI itself.
+# Dev-dependency of the daemon-coupled CLI suites
+# (`pohunek-cli-daemon-tests`); never a normal dependency of the CLI itself.
+# (`pohunek-plugin-kit` declares its own optional path dependency.)
 pohunek-daemon = { path = "crates/daemon" }
 pohunek-hostcheck = { path = "crates/hostcheck" }
 pohunek-host-state = { path = "crates/host-state" }
