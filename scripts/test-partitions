@@ -64,7 +64,7 @@ SHARDS = ("core", "daemon", "cli", "heavy")
 LANE_PACKAGES = (
     "pohunek-platform", "pohunek-worker-protocol",
     "pohunek-session-worker", "pohunek-service-config", "pohunek-test-support",
-    "pohunek-daemon", "pohunek-cli", "pohunek-hostcheck",
+    "pohunek-daemon", "pohunek-cli", "pohunek-hostcheck", "pohunek-host-state",
 )
 TIER_PACKAGES = (
     "pohunek-client", "pohunek-netbird", "pohunek-overlay-tailscale", "pohunek-package",
@@ -999,7 +999,7 @@ def main():
     parser.add_argument("shard", nargs="?", choices=SHARDS)
     parser.add_argument(
         "--scope", choices=tuple(MACOS_SCOPES),
-        help="check-macos only: `all` (default) checks the 13-package set, `lane` the PR lane's 8 packages",
+        help="check-macos only: `all` (default) checks the 14-package set, `lane` the PR lane's 9 packages",
     )
     parser.add_argument(
         "--archive-file", type=Path,

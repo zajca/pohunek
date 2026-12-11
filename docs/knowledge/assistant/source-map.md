@@ -147,7 +147,7 @@ Shipped host-local identity and governance:
 - `crates/protocol/src/governance.rs`
 - `crates/protocol/src/method.rs`
 - `crates/daemon/src/governance.rs`
-- `crates/daemon/src/host_state/`
+- `crates/host-state/src/` — `pohunek-host-state`: owner-private host-state persistence and record codecs.
 - `crates/daemon/src/doctor.rs`
 - `crates/daemon/src/api/handler/governance.rs` — strict null-only
   `host.governance.inspect` parameters, safe public projection, and the fixed
@@ -511,7 +511,7 @@ Daemon, sessions, integrations, and project state:
 - `crates/worker-protocol/src/hook_schema.rs` — the closed registry of hook
   schemas that worker and daemon validation read.
 - `crates/platform/fixtures/runtime-paths.json`
-- `crates/daemon/src/host_state/`
+- `crates/host-state/src/` — `pohunek-host-state`: owner-private host-state persistence and record codecs.
 - `crates/daemon/src/store/mod.rs`
 - `crates/daemon/src/store/schema.rs` — `STORE_SCHEMA_VERSION`, the `MIGRATIONS`
   table, the `.pre-schema-<old>` backup, and `StoreSchemaError`.
@@ -519,8 +519,8 @@ Daemon, sessions, integrations, and project state:
   migration used by the upgrade preflight.
 - `crates/daemon/src/store/shape_guard.rs` — persisted-shape guard test (keys and
   enum values) and its `fixtures/shape/schema-<N>.txt` snapshots.
-- `crates/daemon/src/host_state/records/shape_guard.rs` — governance and identity
-  record guard and its `host_state/fixtures/*-<N>.txt` snapshots.
+- `crates/host-state/src/records/shape_guard.rs` — governance and identity
+  record guard and its `crates/host-state/src/fixtures/` snapshots `governance-2.txt` and `identity-2.txt`.
 - `crates/package/src/registry/shape_guard.rs` — `registry.json` guard (keys and
   `PackageSource` values) and its `registry/fixtures/registry-<N>.txt` snapshots,
   tied to `REGISTRY_SCHEMA`.

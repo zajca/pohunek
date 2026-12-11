@@ -177,10 +177,10 @@ failure:
 
 `governance.json` and `identity.json` carry their own format versions
 (`GOVERNANCE_FORMAT_VERSION`, `IDENTITY_FORMAT_VERSION` in
-`crates/daemon/src/host_state/records.rs`), and each reader accepts exactly one.
-The sibling guard `crates/daemon/src/host_state/records/shape_guard.rs` pins the
+`crates/host-state/src/records.rs`), and each reader accepts exactly one.
+The sibling guard `crates/host-state/src/records/shape_guard.rs` pins the
 key and enum value sets of both records to
-`crates/daemon/src/host_state/fixtures/{governance,identity}-<N>.txt`. A failure
+`crates/host-state/src/fixtures/{governance,identity}-<N>.txt`. A failure
 means: bump the format constant, make the reader accept the previous format, and
 add the new snapshot.
 

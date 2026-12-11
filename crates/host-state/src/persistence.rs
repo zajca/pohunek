@@ -102,7 +102,7 @@ pub struct HostStateDir {
     path: PathBuf,
     dir: File,
     trusted: TrustedDir,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     faults: Faults,
 }
 
@@ -177,7 +177,7 @@ impl HostStateDir {
             path: state_path.join(pohunek_platform::paths::HOST_STATE_SUBDIR),
             dir: host.try_clone_descriptor().map_err(platform_error)?,
             trusted: host,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             faults: Faults::default(),
         })
     }
@@ -232,7 +232,7 @@ impl HostStateDir {
             return Ok(None);
         };
         let mut bytes = Vec::with_capacity(record.length.min(MAX_RECORD_BYTES));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         self.faults.grow_after_stat(&record.path)?;
         Self::read_record_bytes(record, &mut bytes)?;
         Ok(Some(bytes))
@@ -249,7 +249,7 @@ impl HostStateDir {
     /// # Errors
     ///
     /// Returns [`HostStateError`] for unsafe files, oversized data, or I/O failure.
-    pub(crate) fn read_secret_record(
+    pub fn read_secret_record(
         &self,
         name: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, HostStateError> {
@@ -257,7 +257,7 @@ impl HostStateDir {
             return Ok(None);
         };
         let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_RECORD_READ_BYTES));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         self.faults.grow_after_stat(&record.path)?;
         Self::read_record_bytes(record, &mut bytes)?;
         Ok(Some(bytes))
@@ -329,9 +329,9 @@ impl HostStateDir {
                 max_bytes: MAX_RECORD_BYTES,
             });
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-util")))]
         let use_shared_primitive = true;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let use_shared_primitive = !self.faults.replace_is_armed();
         if use_shared_primitive {
             return self.replace_record_shared(name, bytes);
@@ -346,11 +346,11 @@ impl HostStateDir {
                 io_error("set temporary record permissions", &temp_path, source)
             })?;
             validate_private_file(&temp, &temp_path)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             self.faults.write(&temp_path)?;
             temp.write_all(bytes)
                 .map_err(|source| io_error("write temporary record", &temp_path, source))?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             self.faults.file_sync(&temp_path)?;
             pohunek_platform::filesystem::sync_file(&temp).map_err(|source| {
                 io_error(
@@ -360,15 +360,15 @@ impl HostStateDir {
                 )
             })?;
             drop(temp);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             self.faults.rename(&path)?;
             fs::renameat(&self.dir, &temp_name, &self.dir, name)
                 .map_err(|source| io_error("rename record", &path, source))?;
             committed = true;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             self.faults
                 .reoccupy_temp_after_rename(&self.dir, &temp_name, &path)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             self.faults.dir_sync(&path)?;
             pohunek_platform::filesystem::sync_file(&self.dir).map_err(|source| {
                 HostStateError::CommittedDurabilityUncertain {
@@ -491,12 +491,12 @@ impl HostStateDir {
 
     fn create_temp(&self, record_name: &str) -> Result<(String, OwnedFd), HostStateError> {
         for _ in 0..TEMP_NAME_ATTEMPTS {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             let suffix = self
                 .faults
                 .take_temp_suffix()
                 .map_or_else(random_temp_suffix, Ok)?;
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-util")))]
             let suffix = random_temp_suffix()?;
             let name = format!(".{record_name}.tmp.{suffix}");
             let path = self.record_path(&name);
@@ -539,42 +539,84 @@ impl HostStateDir {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn inject_write(&self, kind: io::ErrorKind) {
         self.faults.set_write(kind);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn inject_file_sync(&self, kind: io::ErrorKind) {
         self.faults.set_file_sync(kind);
     }
 
-    #[cfg(test)]
-    pub(super) fn inject_rename(&self, kind: io::ErrorKind) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn inject_rename(&self, kind: io::ErrorKind) {
         self.faults.set_rename(kind);
     }
 
-    #[cfg(test)]
-    pub(super) fn inject_directory_sync(&self, kind: io::ErrorKind) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn inject_directory_sync(&self, kind: io::ErrorKind) {
         self.faults.set_dir_sync(kind);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn inject_next_temp_suffix(&self, suffix: &str) {
         self.faults.set_temp_suffix(suffix);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn inject_temp_suffixes(&self, suffixes: impl IntoIterator<Item = String>) {
         self.faults.set_temp_suffixes(suffixes);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn inject_grow_after_stat(&self) {
         self.faults.set_grow_after_stat();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn inject_reoccupy_temp_after_rename(&self) {
         self.faults.set_reoccupy_temp_after_rename();
     }
@@ -715,7 +757,7 @@ fn random_temp_suffix() -> Result<String, HostStateError> {
     Ok(u128::from_le_bytes(bytes).to_string())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct Faults {
     write: std::sync::Mutex<Option<io::ErrorKind>>,
@@ -727,7 +769,7 @@ struct Faults {
     reoccupy_temp_after_rename: std::sync::Mutex<bool>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl Faults {
     fn replace_is_armed(&self) -> bool {
         self.write
@@ -802,6 +844,13 @@ impl Faults {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn set_write(&self, kind: io::ErrorKind) {
         *self
             .write
@@ -809,6 +858,13 @@ impl Faults {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kind);
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn set_file_sync(&self, kind: io::ErrorKind) {
         *self
             .file_sync
@@ -830,6 +886,13 @@ impl Faults {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kind);
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn set_temp_suffix(&self, suffix: &str) {
         *self
             .temp_suffixes
@@ -838,6 +901,13 @@ impl Faults {
             std::collections::VecDeque::from([suffix.to_owned()]);
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn set_temp_suffixes(&self, suffixes: impl IntoIterator<Item = String>) {
         *self
             .temp_suffixes
@@ -869,6 +939,13 @@ impl Faults {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn set_grow_after_stat(&self) {
         *self
             .grow_after_stat
@@ -876,6 +953,13 @@ impl Faults {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "fault seam for the crate tests, enabled by test-util for the daemon"
+        )
+    )]
     fn set_reoccupy_temp_after_rename(&self) {
         *self
             .reoccupy_temp_after_rename

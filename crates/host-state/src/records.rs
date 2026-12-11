@@ -169,7 +169,7 @@ const IDENTITY_FIELDS: &[&str] = &["format_version", "host_id", "phase"];
 
 /// Internal durable governance state including the one allowed outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GovernanceState {
+pub struct GovernanceState {
     status: HostGovernanceStatus,
     /// Private lifecycle preserved for evidence-gated projection-conflict recovery.
     quarantine_origin: Option<EnrollmentStatus>,
@@ -180,7 +180,7 @@ pub(crate) struct GovernanceState {
 /// One bounded preceding enrollment generation retained for reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RetiredEnrollment {
+pub struct RetiredEnrollment {
     enrollment: EnrollmentInfo,
     owner: HostOwner,
     owner_revision: OwnerRevision,
@@ -189,7 +189,7 @@ pub(crate) struct RetiredEnrollment {
 
 impl RetiredEnrollment {
     /// Creates the only retained locally-unenrolled generation summary.
-    pub(crate) fn new(
+    pub fn new(
         enrollment: EnrollmentInfo,
         owner: HostOwner,
         owner_revision: OwnerRevision,
@@ -208,25 +208,29 @@ impl RetiredEnrollment {
         })
     }
 
-    pub(crate) fn enrollment(&self) -> &EnrollmentInfo {
+    #[must_use]
+    pub fn enrollment(&self) -> &EnrollmentInfo {
         &self.enrollment
     }
 
-    pub(crate) fn owner(&self) -> &HostOwner {
+    #[must_use]
+    pub fn owner(&self) -> &HostOwner {
         &self.owner
     }
 
-    pub(crate) const fn owner_revision(&self) -> OwnerRevision {
+    #[must_use]
+    pub const fn owner_revision(&self) -> OwnerRevision {
         self.owner_revision
     }
 
-    pub(crate) fn latest_transfer_outcome(&self) -> Option<&SignedTransferOutcome> {
+    #[must_use]
+    pub fn latest_transfer_outcome(&self) -> Option<&SignedTransferOutcome> {
         self.latest_transfer_outcome.as_ref()
     }
 }
 
 impl GovernanceState {
-    pub(crate) fn initial(
+    pub fn initial(
         host_id: HostId,
         approval_key_reference: ApprovalKeyReference,
     ) -> Result<Self, HostStateRepositoryError> {
@@ -240,7 +244,7 @@ impl GovernanceState {
         )
     }
 
-    pub(crate) fn new(
+    pub fn new(
         status: HostGovernanceStatus,
         latest_transfer_outcome: Option<SignedTransferOutcome>,
         retired_enrollment: Option<RetiredEnrollment>,
@@ -249,7 +253,7 @@ impl GovernanceState {
     }
 
     /// Creates one state with private provenance for a quarantined lifecycle.
-    pub(crate) fn with_quarantine_origin(
+    pub fn with_quarantine_origin(
         status: HostGovernanceStatus,
         quarantine_origin: Option<EnrollmentStatus>,
         latest_transfer_outcome: Option<SignedTransferOutcome>,
@@ -313,23 +317,27 @@ impl GovernanceState {
         })
     }
 
-    pub(crate) fn status(&self) -> &HostGovernanceStatus {
+    #[must_use]
+    pub fn status(&self) -> &HostGovernanceStatus {
         &self.status
     }
 
-    pub(crate) fn latest_transfer_outcome(&self) -> Option<&SignedTransferOutcome> {
+    #[must_use]
+    pub fn latest_transfer_outcome(&self) -> Option<&SignedTransferOutcome> {
         self.latest_transfer_outcome.as_ref()
     }
 
-    pub(crate) const fn quarantine_origin(&self) -> Option<EnrollmentStatus> {
+    #[must_use]
+    pub const fn quarantine_origin(&self) -> Option<EnrollmentStatus> {
         self.quarantine_origin
     }
 
-    pub(crate) fn retired_enrollment(&self) -> Option<&RetiredEnrollment> {
+    #[must_use]
+    pub fn retired_enrollment(&self) -> Option<&RetiredEnrollment> {
         self.retired_enrollment.as_ref()
     }
 
-    pub(crate) fn encode(&self) -> Result<Vec<u8>, HostStateRepositoryError> {
+    pub fn encode(&self) -> Result<Vec<u8>, HostStateRepositoryError> {
         let bytes = serde_json::to_vec(&GovernanceWire {
             format_version: GOVERNANCE_FORMAT_VERSION,
             host_id: self.status.host_id(),
@@ -354,7 +362,7 @@ impl GovernanceState {
         Ok(bytes)
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HostStateRepositoryError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, HostStateRepositoryError> {
         if bytes.len() > MAX_GOVERNANCE_RECORD_BYTES {
             return Err(HostStateRepositoryError::RecordTooLarge {
                 record: "governance.json",

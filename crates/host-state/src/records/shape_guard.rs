@@ -35,7 +35,7 @@ use super::{
     GovernanceState, GovernanceWireOwned, IdentityBootstrapPhase, IdentityRecord,
     IdentityWireOwned, RetiredEnrollment, GOVERNANCE_FORMAT_VERSION, IDENTITY_FORMAT_VERSION,
 };
-use crate::host_state::approval_key::{generate_host_id, ApprovalKeyRecord};
+use crate::approval_key::{generate_host_id, ApprovalKeyRecord};
 
 /// Governance key and value snapshots by format version.
 const GOVERNANCE_SNAPSHOTS: &[(u8, &str)] = &[(2, include_str!("../fixtures/governance-2.txt"))];
@@ -357,7 +357,7 @@ fn check_format(
     actual: &BTreeSet<String>,
     snapshots: &[(u8, &str)],
 ) -> Result<(), String> {
-    let fixture = format!("crates/daemon/src/host_state/fixtures/{record}-<N>.txt");
+    let fixture = format!("crates/host-state/src/fixtures/{record}-<N>.txt");
     check_snapshot(
         &SnapshotGuard {
             record: &format!("{record} record"),
