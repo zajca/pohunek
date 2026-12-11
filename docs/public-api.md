@@ -1864,8 +1864,9 @@ alone is rejected. Omitting `below` declares an open-ended range `[min, ..)`:
 every release from `min` on is supported, so a later major release is admitted
 until the package is updated. An official package always declares `below`:
 the next major of `min`, never the next minor, so a new upstream major is
-admitted only by a reviewed package release, not by silence. A descriptor that omits `below` lists the runtime
-feature `version-probe-open-range-v1` in `requires`; without it the package is
+admitted only by a reviewed package release, not by silence. A descriptor
+that omits `below` lists the runtime feature `version-probe-open-range-v1`
+in `requires`; without it the package is
 refused with `runtime_feature_unsupported`, and a core that predates the feature
 refuses the package for the same reason before it reads the probe. A release
 below `min` is refused with a message that names the minimum (`reports version
