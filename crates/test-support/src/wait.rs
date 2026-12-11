@@ -465,8 +465,12 @@ mod tests {
                     .map(String::as_str)
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .unwrap_or_default();
+                // Only the reported ceiling value is asserted: the observed
+                // elapsed seconds come from real time and overshoot the
+                // ceiling by an amount that varies under load, so matching
+                // them would assert a duration against real time.
                 assert!(
-                    message.contains("hang guard of 30ms elapsed after 30."),
+                    message.contains("hang guard of 30ms elapsed after"),
                     "the panic names the ceiling: {message}"
                 );
                 assert!(
