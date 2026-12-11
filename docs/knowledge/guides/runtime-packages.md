@@ -141,6 +141,34 @@ renamed, because a published descriptor may require it; the table equals a
 snapshot file that a test compares. Which core version first has a feature is
 not part of the refusal, because an older core cannot know it.
 
+### Choosing the core floor of an index entry
+
+An index entry's `core` range has no upper cap (see
+[Plugin repositories](plugin-repositories.md#accepted-index-design)); its
+lower bound is the oldest core the package is proved to load and run on.
+Choose that floor as the highest of three facts, never from the core the
+package happened to be built with:
+
+- the `since` version of every runtime feature in the descriptor's
+  `requires` (the table above) and of every feature its detection manifest
+  needs;
+- the first core whose supported `runtime_api` generation accepts the
+  descriptor's `runtime_api`;
+- the first core whose descriptor schema parses this descriptor: a key or
+  table the descriptor omits may be required by an older core's schema
+  (the `[fork]` table is required by cores 0.40.x and optional from
+  0.41.0). A floor below that core admits an entry whose descriptor the
+  host faults as `descriptor_invalid`.
+
+`built_with` in an entry's `[source]` table names the core tag the archive
+was rebuilt and attested with at admission; it records provenance, not
+support, and copying it as the floor excludes older cores that load the
+package fine, so those hosts silently resolve the older entry. Name the
+floor from the three facts above and keep `built_with` only as the
+admission rebuild tag. Admission checks the range only from above today
+(`core-lower-bound` in `crates/xtask/src/plugin_index/admit.rs`); proving
+the floor against the lowest admitted core is #2829.
+
 ### Compatibility report
 
 `pohunek plugin compat [--json]` asks the local daemon what its core accepts
@@ -1397,6 +1425,17 @@ probe; without the entry the omission is refused on this core too. `below`
 without `min` is not a policy. Prefer a closed range unless the owner of the
 package accepted that drift is caught by periodic capture of the agent, not by
 the daemon.
+
+A closed range runs to the next major release of `min`, never to the next
+minor: `below` is the major version after `min` (`[0.164.0, 1.0.0)`,
+`[2.1.309, 3.0.0)`). Every future minor and patch of the same major is inside
+the range, because hosts update the agent CLI independently of Pohunek and a
+minor bump must not strand a working host. A missing `below` is not allowed
+for an official package: the open range above admits a new major too, and a
+new major is the one change a package must review before it admits it, so
+declare `below` and widen it deliberately in a package release. State the
+rule next to the range when a document or comment describes it; a comment
+that names the next minor as the bound is wrong.
 
 ### Version probe environment and deadline
 
