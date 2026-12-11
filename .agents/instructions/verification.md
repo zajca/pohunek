@@ -42,10 +42,14 @@ fsync-heavy rig builds otherwise push the slowest shard into the 180 s
 slow-timeout termination on the 3-vCPU hosted runner. A shard prints a
 one-line step marker (row, step, shard-elapsed seconds) to stderr when each
 leg starts and bounds each leg by the smaller of `HANG_GUARD` and the shard
-budget left (`SHARD_BUDGET` in `assistant_package_upgrade.rs`, 150 s), so a
-hang in a late leg panics naming the leg before the 180 s termination; the
-`macos` profile sets `failure-output = "final"` so a terminated shard's
-captured output (its last step marker) is printed. The
+budget left (`SHARD_BUDGET` in `assistant_package_upgrade.rs`, 170 s: at or
+above the measured healthy maximum of 113 s under `assistant-case-table`,
+10 s below the 180 s termination), so a hang in a late leg panics naming
+the leg before the termination — the blocking `check_setup` child wait
+takes the same leg ceiling (`wait_for_child_within`); the `macos`
+case-table override sets `failure-output = "immediate-final"` so each
+attempt's captured output (its step marker and panic) is printed even
+when a terminated first attempt is retried and passes. The
 job runs the lane packages' doctests natively (nextest runs none), runs the
 APFS foreign-owner test and the root admin-group lookup test as root from
 the extracted archive, and fails hard when

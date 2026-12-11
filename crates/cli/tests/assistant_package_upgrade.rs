@@ -363,9 +363,23 @@ impl Rig {
     }
 
     /// Runs `pohunek assistant --yes`, whose plan is the one `pohunek setup`
-    /// makes, against the same daemon and index.
+    /// makes, against the same daemon and index, with the child wait bounded
+    /// by the shard leg ceiling (`HANG_GUARD` outside a shard).
     fn setup(&self) -> (i32, Value, String) {
-        assistant_index::run_assistant(&self.install.env, &self.url(), &["--yes", "help me"])
+        self.setup_within(HANG_GUARD)
+    }
+
+    /// [`Self::setup`] with the blocking child wait bounded by `ceiling`:
+    /// the shard budget time left, so a late `check_setup` leg is bounded by
+    /// the shard budget, not a fresh `HANG_GUARD`, even though the wait
+    /// blocks the task thread and the async guard cannot fire during it.
+    fn setup_within(&self, ceiling: Duration) -> (i32, Value, String) {
+        assistant_index::run_assistant_within(
+            ceiling,
+            &self.install.env,
+            &self.url(),
+            &["--yes", "help me"],
+        )
     }
 
     /// Makes the daemon hold `digest` revoked: a signed catalog that lists a
@@ -2200,14 +2214,19 @@ fn all_case_rows() -> Vec<CaseRow> {
 /// Whole-shard wall budget before a leg must name itself (#2833).
 ///
 /// nextest terminates a test after 180 s (`slow-timeout`, `.config/nextest.toml`:
-/// 3 periods of 60 s for `ci` and the inheriting `macos` profile). The faulted
-/// shards finish healthy in 96-168 s, so a hang in a leg that starts after
-/// t=60 s never reaches the per-leg 120 s `HANG_GUARD` ceiling and the test is
-/// terminated unnamed. 150 s leaves 30 s of margin below the termination: a leg
-/// that starts at most 150 s into the shard is bounded by the time left of this
-/// budget (see `ShardClock`), so its panic names the leg before nextest kills
-/// the test, and the marker printed at its start is in the captured output.
-const SHARD_BUDGET: Duration = Duration::from_secs(150);
+/// 3 periods of 60 s for `ci` and the inheriting `macos` profile). Measured
+/// healthy shards under the `assistant-case-table` group (macOS `tier=main`,
+/// job 150310417586 at head `6f600e2b9`): the faulted shards took 104 s and
+/// 113 s, the other shards 24-59 s; locally the same shards take 21-76 s.
+/// So 170 s is at or above the measured healthy maximum (113 s) with 57 s
+/// of headroom, and 10 s below the 180 s termination: a leg that starts at
+/// most 170 s into the shard is bounded by the time left of this budget
+/// (see `ShardClock`), so its panic names the leg before nextest kills the
+/// test, and the marker printed at its start is in the captured output.
+/// The earlier 96-168 s range described the ungrouped shards contending
+/// for the 3-vCPU runner; with at most two shards beside each other the
+/// healthy maximum is the measured 113 s, not 168 s.
+const SHARD_BUDGET: Duration = Duration::from_secs(170);
 
 /// Wall clock of one case-table shard, shared by its rows.
 ///
@@ -2252,9 +2271,12 @@ impl ShardClock {
 ///
 /// The marker goes to stderr when the leg starts, so a leg that hangs past
 /// every in-test bound is still named in the captured output nextest prints
-/// for a terminated test (`failure-output` is `final` in the `macos` profile;
-/// the `default` profile prints captured output of a failed or terminated
-/// test). It carries the row, the step and the shard-elapsed seconds.
+/// for a terminated test (`profile.macos` sets
+/// `failure-output = "immediate-final"` for the case-table shards, which
+/// prints each attempt's output as it finishes, including a terminated
+/// first attempt later retried; the `default` profile prints captured
+/// output of a failed or terminated test). It carries the row, the step
+/// and the shard-elapsed seconds.
 async fn step<F>(clock: &ShardClock, what: String, future: F) -> F::Output
 where
     F: std::future::Future,
@@ -2361,13 +2383,14 @@ async fn drive_case_rows(rows: Vec<CaseRow>) {
             built.newest_healthy.as_deref(),
             listed_version,
         );
+        let setup_ceiling = clock.leg_ceiling();
         step(
             &clock,
             format!(
                 "{}: check_setup to finish (hang guard {HANG_GUARD:?})",
                 row.name
             ),
-            check_setup(row, &built, undo.as_deref()),
+            check_setup(row, &built, undo.as_deref(), setup_ceiling),
         )
         .await;
         if let Some(command) = &undo {
@@ -2765,7 +2788,7 @@ async fn check_upgrade(row: &CaseRow, built: &Built, undo: Option<&str>) {
 /// makes, driven directly, then — unless the row is a kept selection, where
 /// the launch runs from the serving selection and the plan is the action —
 /// the full `pohunek assistant` run with its exit code.
-async fn check_setup(row: &CaseRow, built: &Built, undo: Option<&str>) {
+async fn check_setup(row: &CaseRow, built: &Built, undo: Option<&str>, leg_ceiling: Duration) {
     use pohunek_cli::host_setup::AssistantStep;
     let name = &row.name;
     let step = built.rig.plan_step().await;
@@ -2796,7 +2819,7 @@ async fn check_setup(row: &CaseRow, built: &Built, undo: Option<&str>) {
         );
         return;
     }
-    let (code, setup, stderr) = built.rig.setup();
+    let (code, setup, stderr) = built.rig.setup_within(leg_ceiling);
     match row.setup {
         SetupAction::Install => {
             assert_eq!(code, 0, "{name}: {setup} / {stderr}");

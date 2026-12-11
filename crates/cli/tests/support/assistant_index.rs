@@ -24,7 +24,9 @@ use package::{
     SignedRevocations, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2,
 };
 use pohunek_test_support::catalog::{host_platform, key_id, ANY_CORE};
-use pohunek_test_support::wait::{wait_for_child, HANG_GUARD};
+use std::time::Duration;
+
+use pohunek_test_support::wait::{wait_for_child_within, HANG_GUARD};
 use protocol::{PackageId, PackageVersion};
 
 /// Package id of the assistant context package.
@@ -342,6 +344,20 @@ pub(crate) fn run_assistant(
     url: &str,
     arguments: &[&str],
 ) -> (i32, serde_json::Value, String) {
+    run_assistant_within(HANG_GUARD, env, url, arguments)
+}
+
+/// [`run_assistant`] with the child wait bounded by `ceiling` instead of
+/// [`HANG_GUARD`], for a leg of a multi-leg test whose remaining
+/// whole-test budget is smaller than `HANG_GUARD` (see
+/// `wait_for_child_within`). The ceiling bounds only the blocking child
+/// wait; the whole leg is additionally bounded by the caller's guard.
+pub(crate) fn run_assistant_within(
+    ceiling: Duration,
+    env: &pohunek_test_support::env::TestEnv,
+    url: &str,
+    arguments: &[&str],
+) -> (i32, serde_json::Value, String) {
     let mut full: Vec<&str> = vec![
         "assistant",
         "--agent",
@@ -371,8 +387,9 @@ pub(crate) fn run_assistant(
     let stderr_thread = stderr_pipe
         .take()
         .map(|pipe| std::thread::spawn(move || drain_pipe(pipe)));
-    let status = wait_for_child(
-        &format!("the pohunek child for {full:?} to exit (hang guard {HANG_GUARD:?})"),
+    let status = wait_for_child_within(
+        ceiling,
+        &format!("the pohunek child for {full:?} to exit (hang guard {ceiling:?})"),
         &mut child,
     )
     .unwrap_or_else(|error| panic!("wait for the pohunek child for {full:?}: {error}"));

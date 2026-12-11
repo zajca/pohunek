@@ -174,10 +174,6 @@ junit.store-success-output = true
 [profile.macos]
 inherits = "ci"
 junit.path = "junit.xml"
-# A terminated test's captured output is printed at the end of its run, so the
-# one-line step marker of a hanging leg (assistant_package_upgrade case-table
-# shards, #2833) names the leg when nextest terminates the shard at 180 s.
-failure-output = "final"
 # Many lane tests wait on timeouts rather than use CPU, so 5 slots on the
 # 3-vCPU hosted runner fill those waits. Measured on macos-15, 5 threads match
 # 6 in wall time (~450 s).
@@ -234,8 +230,17 @@ test-group = 'hermes-pty'
 # hang guard stays 120 s (crates/test-support/src/wait.rs), below it; each
 # shard leg is also bounded by the shard clock (SHARD_BUDGET in
 # assistant_package_upgrade.rs), so a late hang panics with a named step
-# before the termination, and failure-output = "final" above prints the
-# step marker of a terminated shard.
+# before the termination, and failure-output = "immediate-final" above
+# prints each attempt's step marker.
 [[profile.macos.overrides]]
 filter = 'package(=pohunek-cli) and binary(=all) and test(/^assistant_package_upgrade::case_table_/)'
+# A terminated attempt's captured output is printed as that attempt
+# finishes, so the one-line step marker and the shard-budget panic of a
+# hanging leg (assistant_package_upgrade case-table shards, #2833) are
+# visible even when nextest terminates the shard at 180 s and a retry
+# then passes (FLAKY). "final" alone would hide attempt 1 (nextest does
+# not store retried attempts for the final report); "immediate-final"
+# prints each attempt immediately and the last attempt again at the end.
+# Scoped to this override: the rest of the lane keeps the default.
+failure-output = 'immediate-final'
 test-group = 'assistant-case-table'

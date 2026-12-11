@@ -272,20 +272,66 @@ pub async fn guard_within<F: Future>(ceiling: Duration, what: &str, future: F) -
 /// ```
 #[track_caller]
 pub fn wait_for_child(what: &str, child: &mut Child) -> io::Result<ExitStatus> {
+    wait_for_child_within(HANG_GUARD, what, child)
+}
+
+/// [`wait_for_child`] bounded by `ceiling` instead of [`HANG_GUARD`], for the
+/// blocking wait inside a leg of a multi-leg test whose remaining
+/// whole-test budget is smaller than `HANG_GUARD`. The same incidental hang
+/// guard as [`guard_within`]: a per-leg `HANG_GUARD` starting late in a test
+/// would fire only after nextest terminates the test, so the caller passes
+/// the time left of the whole-test budget as the ceiling. Derived from named
+/// constants only, never a duration a test asserts against real time. The
+/// ceiling must stay below the smallest nextest termination of
+/// `.config/nextest.toml`; `HANG_GUARD` remains the single-incidental-wait
+/// ceiling.
+///
+/// # Errors
+///
+/// Returns the I/O error of [`std::process::Child::try_wait`].
+///
+/// # Panics
+///
+/// Panics, naming `what`, the child PID and the elapsed time, when `ceiling`
+/// has elapsed before the child exits, including when the child exits only
+/// after the ceiling. A zero ceiling panics as soon as the child is polled
+/// past the guard check (or earlier when already over budget), like
+/// [`guard_within`].
+///
+/// # Examples
+///
+/// ```
+/// # use std::process::Command;
+/// # use std::time::Duration;
+/// let mut child = Command::new("true").spawn().expect("spawn a child");
+/// let status = pohunek_test_support::wait::wait_for_child_within(
+///     Duration::from_secs(5),
+///     "a quick child",
+///     &mut child,
+/// )
+/// .expect("run the child");
+/// assert!(status.success());
+/// ```
+#[track_caller]
+pub fn wait_for_child_within(
+    ceiling: Duration,
+    what: &str,
+    child: &mut Child,
+) -> io::Result<ExitStatus> {
     let start = Instant::now();
     loop {
         let status = child.try_wait()?;
         let elapsed = start.elapsed();
         assert!(
-            elapsed < HANG_GUARD,
-            "hang guard of {HANG_GUARD:?} elapsed after {elapsed:?} waiting for {what} \
+            elapsed < ceiling,
+            "hang guard of {ceiling:?} elapsed after {elapsed:?} waiting for {what} \
              (child process {})",
             child.id()
         );
         if let Some(status) = status {
             return Ok(status);
         }
-        std::thread::sleep(POLL_INTERVAL.min(HANG_GUARD.saturating_sub(elapsed)));
+        std::thread::sleep(POLL_INTERVAL.min(ceiling.saturating_sub(elapsed)));
     }
 }
 
@@ -395,6 +441,44 @@ mod tests {
         })
         .await;
         assert_eq!(value, 9);
+    }
+
+    #[test]
+    fn wait_for_child_within_panics_naming_the_child_past_its_ceiling() {
+        // `sleep 5` outlives the 30 ms ceiling; the poll loop must panic
+        // naming the child instead of returning its status.
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn the sleeping child");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = wait_for_child_within(TINY_CEILING, "the sleeping child", &mut child);
+        }));
+        let _ = child.kill();
+        let _ = child.wait();
+        // timing-allowed: #2833 the child outlives the ceiling on purpose (sleep 5 vs a 30 ms guard)
+        match outcome {
+            Ok(()) => panic!("the child wait returned instead of panicking at its ceiling"),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or_default();
+                assert!(
+                    message.contains("hang guard of 30ms elapsed after 30."),
+                    "the panic names the ceiling: {message}"
+                );
+                assert!(
+                    message.contains("waiting for the sleeping child"),
+                    "the panic names the child wait: {message}"
+                );
+                assert!(
+                    message.contains("(child process "),
+                    "the panic names the child PID: {message}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
