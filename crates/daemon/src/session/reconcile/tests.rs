@@ -17427,8 +17427,7 @@ mod running_loss {
     }
 }
 
-/// Store written by the v0.33.0 daemon, with flat resume fields (see
-/// `crates/daemon-store/src/fixtures/v0.33.0`).
+/// Store written by the v0.33.0 daemon, with flat resume fields.
 #[cfg(target_os = "linux")]
 const V0_33_0_STORE: &str =
     include_str!("../../../../daemon-store/src/fixtures/v0.33.0/metadata.jsonl");
