@@ -29,7 +29,7 @@
 
 use std::io::{Error, Result, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Shell that opens and fills the file; a POSIX `sh` exists at this path on
@@ -51,6 +51,105 @@ const WRITER_PATH: &str = "/usr/bin:/bin";
 
 /// Mode [`write_executable`] sets.
 const EXECUTABLE_MODE: u32 = 0o755;
+
+/// Mode a [`ModeRestoreOnDrop`] guard restores: the fixture's private
+/// directory mode ([`crate::PRIVATE_DIR_MODE`]), the most restrictive
+/// owner-only mode a fixture needs restored before its tree can be deleted.
+const RESTORED_MODE: u32 = 0o700;
+
+/// Restores [`RESTORED_MODE`] on `path` — and, for a directory, on every
+/// directory below it — when dropped, so a fixture tree a test chmodded to
+/// deny access stays deletable on every exit path, a panic included,
+/// instead of only on the success path. When `path` itself is a regular
+/// file, its own mode is restored; files below a guarded directory keep
+/// their modes, because traversable parents are enough to list and delete
+/// the tree, and widening a file's mode could make a store reject it as
+/// unsafe.
+///
+/// The walk restores a parent before descending into it: a `0o000` parent
+/// hides its children until it is readable again, and listing it needs
+/// read+execute. A path that no longer exists is skipped, symlinks are
+/// never followed, and a path that cannot be chmodded is left as it is:
+/// the guard runs during unwinding, where a second panic would abort the
+/// test process and hide the real failure.
+pub struct ModeRestoreOnDrop {
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for ModeRestoreOnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModeRestoreOnDrop")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl ModeRestoreOnDrop {
+    /// Arms the guard for `path`, to be created right after the chmod that
+    /// denies access and before any check that can panic. The mode is
+    /// restored only when the guard drops.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `path` does not exist, since a fixture that cannot be
+    /// armed cannot be recovered from.
+    #[must_use]
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref().to_path_buf();
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok(),
+            "mode-restore guard for {} needs an existing path",
+            path.display()
+        );
+        Self { path }
+    }
+
+    /// Retargets the guard at `path` after `path` was renamed aside — the
+    /// drop then restores the set-aside tree instead of the missing original.
+    pub fn follow(&mut self, path: impl AsRef<Path>) {
+        self.path = path.as_ref().to_path_buf();
+    }
+
+    /// Chmods the guarded `path` and, for a directory, every directory
+    /// below it to [`RESTORED_MODE`], parent first, and ignores the first
+    /// error met: during unwinding a failure here must never mask the panic
+    /// that is already propagating.
+    fn restore(path: &Path) {
+        Self::restore_entry(path, true);
+    }
+
+    fn restore_entry(path: &Path, guarded: bool) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return;
+        }
+        if !file_type.is_dir() && !guarded {
+            return;
+        }
+        if std::fs::set_permissions(path, std::fs::Permissions::from_mode(RESTORED_MODE)).is_err() {
+            return;
+        }
+        if !file_type.is_dir() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            Self::restore_entry(&entry.path(), false);
+        }
+    }
+}
+
+impl Drop for ModeRestoreOnDrop {
+    fn drop(&mut self) {
+        Self::restore(&self.path);
+    }
+}
 
 /// Writes `content` to `path` through a child process, creating or truncating it.
 ///
@@ -331,6 +430,76 @@ mod tests {
         assert_eq!(std::fs::read(&large).expect("read"), content);
         write_file(&large, b"").expect("truncate");
         assert!(std::fs::read(&large).expect("read").is_empty());
+    }
+
+    #[test]
+    fn mode_restore_guard_makes_a_locked_tree_readable_on_drop() {
+        let dir = crate::tempdir().expect("fixture directory");
+        let locked = dir.path().join("locked");
+        let inner = locked.join("inner");
+        std::fs::create_dir_all(&inner).expect("create locked tree");
+        std::fs::write(inner.join("file"), b"").expect("write locked file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("make the tree unreadable");
+        {
+            let _guard = ModeRestoreOnDrop::new(&locked);
+            assert_eq!(
+                std::fs::metadata(&locked)
+                    .expect("stat the locked directory")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o000,
+                "the guard does not restore before drop"
+            );
+        };
+        assert_eq!(
+            std::fs::metadata(&locked)
+                .expect("stat the restored directory")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "the guard restored the directory on drop"
+        );
+        assert!(inner.join("file").exists(), "the tree is readable again");
+        std::fs::remove_dir_all(&locked).expect("the tree is deletable again");
+    }
+
+    #[test]
+    fn mode_restore_guard_restores_on_panic_unwind() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let dir = crate::tempdir().expect("fixture directory");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("create locked directory");
+        std::fs::write(locked.join("file"), b"").expect("write locked file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("make the directory unreadable");
+        let locked_for_panic = locked.clone();
+        let outcome = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = ModeRestoreOnDrop::new(&locked_for_panic);
+            panic!("the test body fails after the chmod");
+        }));
+        assert!(outcome.is_err(), "the body panicked");
+        assert_eq!(
+            std::fs::metadata(&locked)
+                .expect("stat the restored directory")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "the guard restored the mode while unwinding"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&locked)
+            .expect("the directory is readable from outside")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("file")],
+            "the file inside survived below a readable directory"
+        );
     }
 
     #[test]

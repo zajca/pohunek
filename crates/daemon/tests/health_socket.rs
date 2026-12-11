@@ -9295,6 +9295,8 @@ async fn every_session_gets_a_private_tmpdir_that_its_removal_deletes() {
     let socket = temp_socket("session-tmpdir");
     let tmp_root = private_tmp_base(&socket, "cache").join("session-tmp");
     let profile_tmpdir = temp_dir("profile-tmpdir");
+    // The guard restores the script's chmodded tree on every exit path.
+    let _profile_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&*profile_tmpdir);
     let agents = socket.dir.join("agents");
     std::fs::create_dir(&agents).expect("create agent profiles");
     std::fs::write(
@@ -9380,13 +9382,6 @@ async fn every_session_gets_a_private_tmpdir_that_its_removal_deletes() {
         profile_tmpdir.join("data").exists(),
         "the profile's own TMPDIR is never deleted"
     );
-    for dir in ["ro", "locked"] {
-        std::fs::set_permissions(
-            profile_tmpdir.join(dir),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .expect("let the fixture delete the profile's TMPDIR");
-    }
 
     let _ = shutdown.send(());
     let _ = handle.await;
@@ -9434,6 +9429,8 @@ async fn startup_deletes_the_tmpdirs_of_sessions_without_a_record() {
     std::fs::write(orphan.join("ro").join("inner").join("file"), b"").expect("orphan file");
     std::fs::set_permissions(orphan.join("ro"), std::fs::Permissions::from_mode(0o555))
         .expect("make the orphan's directory read-only");
+    // The guard restores the orphan tree on every exit path, panic included.
+    let _orphan_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&orphan);
     let leftover = tmp_root.join(".pohunek-session-tmp-leftover");
     std::fs::create_dir(&leftover).expect("create the quarantined leftover");
     std::fs::write(leftover.join("file"), b"").expect("leftover file");
@@ -9544,6 +9541,7 @@ async fn a_wide_read_only_tmpdir_is_deleted_under_a_low_descriptor_limit() {
     std::fs::create_dir(&cwd).expect("create the session's working directory");
     let (session, tmpdir) = session_with_reported_tmpdir(&mut control, "shell", &cwd).await;
     assert_eq!(tmpdir, tmp_root.join(&session.id.0));
+    let _tmpdir_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&tmpdir); // restore `wide` on every exit path
 
     remove_session(&mut control, &session.id).await;
     assert!(
@@ -9700,6 +9698,8 @@ async fn a_session_under_a_configured_tmp_root_gets_its_tmpdir_below_it() {
 
     let (session, tmpdir) = session_with_reported_tmpdir(&mut control, "shell", &cwd).await;
     assert_eq!(tmpdir, tmp_root.join(&session.id.0));
+    // The guard restores `ro` and `locked` on every exit path, so the tree stays deletable.
+    let _tmpdir_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&tmpdir);
     assert!(
         tmpdir.is_dir(),
         "the session directory exists below the root"

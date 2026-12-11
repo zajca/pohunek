@@ -5530,13 +5530,13 @@ async fn an_evaluation_stalled_in_a_file_system_call_is_abandoned_at_its_deadlin
         "the unmodified checkout is trusted"
     );
 
-    // A call that never returns: the observer blocks the evaluation's thread
-    // right before a declared file is opened, and holds it until `release` is
-    // sent or dropped. The ceiling only keeps an evaluation that is not
-    // abandoned from hanging the test. Once released, the evaluation finds the
-    // file unreadable, so its late outcome is a failure that would be logged
-    // if the launch had not abandoned it.
+    // A call that never returns: the observer blocks the evaluation's thread right before
+    // a declared file opens, until `release` is sent or dropped. The ceiling only keeps an
+    // evaluation that is not abandoned from hanging; released, it finds the file unreadable,
+    // so its late outcome is a failure the launch would log if it had not abandoned it.
     let rules = dir.join(".agents/rules.md");
+    // Created before the hook chmods the file unreadable; restores it on drop.
+    let _rules_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&rules);
     let reached = Arc::new(tokio::sync::Notify::new());
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (signal, unreadable) = (Arc::clone(&reached), rules.clone());

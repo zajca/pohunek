@@ -1182,7 +1182,7 @@ async fn a_failed_registry_install_leaves_the_marks_raised_and_the_package_absen
     // A package store that cannot be written fails the registry install after
     // the index state was recorded.
     let store = fixture.plugins.join("packages");
-    let writable = std::fs::metadata(&store).expect("store").permissions();
+    let store_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&store);
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500))
         .expect("make the package store read-only");
     let failed = fixture
@@ -1190,7 +1190,7 @@ async fn a_failed_registry_install_leaves_the_marks_raised_and_the_package_absen
         .packages()
         .package_install(index_install(&fixture, &package, &document, false))
         .await;
-    std::fs::set_permissions(&store, writable).expect("restore the package store");
+    drop(store_mode);
 
     failed.expect_err("the registry install fails");
     assert_eq!(index_state(&fixture).index_high_water, Some(sequence));

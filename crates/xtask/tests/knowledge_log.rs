@@ -350,13 +350,11 @@ fn a_migration_that_fails_part_way_removes_the_fragments_it_wrote() {
     // A read-only bundle root lets the fragments be written into the existing
     // log.d, then refuses the replacement log.
     fs::create_dir_all(root.join("log.d")).expect("create log.d");
-    let original = fs::metadata(root).expect("root metadata").permissions();
+    let root_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(root);
     fs::set_permissions(root, fs::Permissions::from_mode(READ_ONLY_DIR_MODE))
         .expect("make the root read-only");
-
     let outcome = migrate_log(root, false);
-
-    fs::set_permissions(root, original).expect("restore the root's mode");
+    drop(root_mode);
     outcome.expect_err("the replacement log cannot be written");
     assert!(
         !root.join("log.d/1-first.md").exists(),

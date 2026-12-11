@@ -579,7 +579,7 @@ fn a_failed_removal_of_an_owned_skill_is_an_error_not_a_foreign_skill() {
     rig.install(&RuntimeRef::claude(), &HomeSelection::Runtime, true)
         .expect("install");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("read-only directory");
-
+    let _dir_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&dir);
     let failure = uninstall_in_with(
         &rig.homes,
         &RuntimeRef::claude(),
@@ -589,7 +589,6 @@ fn a_failed_removal_of_an_owned_skill_is_an_error_not_a_foreign_skill() {
     .expect_err("the removal fails");
 
     assert_eq!(failure.code, "integration_agent_skill_unsafe");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE)).expect("restore");
     assert!(dir.join("SKILL.md").exists());
 }
 

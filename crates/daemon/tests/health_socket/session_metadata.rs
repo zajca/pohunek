@@ -174,6 +174,9 @@ async fn a_metadata_write_the_store_refuses_is_reported_and_changes_nothing() {
 
     std::fs::set_permissions(&*state, std::fs::Permissions::from_mode(0o500))
         .expect("make the store directory read-only");
+    // The guard restores the store directory on every exit path, so a panic
+    // in the exchange below cannot leave it read-only for the fixture.
+    let state_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&*state);
     let refused = err_payload(
         exchange(
             &mut control,
@@ -181,9 +184,9 @@ async fn a_metadata_write_the_store_refuses_is_reported_and_changes_nothing() {
         )
         .await,
     );
-    std::fs::set_permissions(&*state, std::fs::Permissions::from_mode(0o700))
-        .expect("let the fixture clean up");
-
+    // The read-only window ends here for the success path; on an earlier
+    // panic the guard still restores the directory while unwinding.
+    drop(state_mode);
     assert_eq!(refused.code, "session_store_failed", "{refused:?}");
     let unchanged = inspect_session(&mut control, &session.id).await;
     assert!(

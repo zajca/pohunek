@@ -517,17 +517,22 @@ async fn repair_sets_aside_a_directory_the_owner_cannot_open() {
     let harness = Harness::new();
     harness.install(V1).await.expect("install");
     harness.fake.world().running = false;
-    std::fs::set_permissions(
-        version_dir(&harness, V1),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .expect("close the version directory");
+    let closed = version_dir(&harness, V1);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+        .expect("close the version directory");
+    let mut closed_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&closed);
 
     let report = repair_with(&harness, harness.engine(), V1)
         .await
         .expect("repair");
 
-    assert!(report.repair.expect("repair").set_aside.is_some());
+    // Repair renames the closed dir aside; retarget so a later panic restores
+    // the set-aside tree at its new path, not the missing original.
+    let moved = report.repair.expect("repair").set_aside;
+    if let Some(moved) = &moved {
+        closed_mode.follow(moved);
+    }
+    assert!(moved.is_some());
     harness.assert_installed(V1);
     for entry in refused_entries(&harness) {
         std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755))

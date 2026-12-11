@@ -782,6 +782,7 @@ mod tests {
         file.set_len(5 << 20).expect("sparse growth");
         drop(file);
         // Write-only: any attempt to read the old journal fails.
+        let _old_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&old);
         fs::set_permissions(&old, fs::Permissions::from_mode(0o200)).expect("chmod");
         let logs = LogCapture::default();
         let _guard = logs.install();

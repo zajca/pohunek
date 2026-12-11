@@ -2040,9 +2040,10 @@ fn binding_persist_failure_rolls_back_the_worktree() {
     fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o500))
         .expect("make store dir read-only");
     let probe = store_dir.join(".probe");
+    let store_mode = pohunek_test_support::fs::ModeRestoreOnDrop::new(&store_dir);
     if fs::write(&probe, b"x").is_ok() {
         let _ = fs::remove_file(&probe);
-        let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700));
+        drop(store_mode);
         eprintln!(
             "skipping binding_persist_failure_rolls_back_the_worktree: perms not enforced (root?)"
         );
@@ -2055,8 +2056,7 @@ fn binding_persist_failure_rolls_back_the_worktree() {
     );
 
     // Restore perms first so the temp dir is cleanable regardless of the outcome.
-    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700))
-        .expect("restore store dir perms");
+    drop(store_mode);
 
     let err = result.expect_err("bind must fail when the binding cannot be persisted");
     assert_eq!(err.code, "worktree_store_error", "got: {err:?}");
