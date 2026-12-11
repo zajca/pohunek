@@ -19,7 +19,7 @@ mod cache_tests;
 mod explain;
 mod latch;
 mod machine;
-mod manifest;
+pub(crate) mod manifest;
 mod osc;
 mod process_activity;
 mod provider_error;

@@ -1423,7 +1423,7 @@ fn descriptor_digest(facts: &DescriptorFacts<'_>) -> DescriptorDigest {
 /// Text policy names accepted in `[input]`.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RawTextPolicy {
+pub(super) enum RawTextPolicy {
     Unrestricted,
     HermesSafeText,
 }
@@ -1452,7 +1452,7 @@ fn input_rules_for(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawDefinition {
+pub(super) struct RawDefinition {
     schema: u32,
     id: String,
     version: String,
@@ -1495,20 +1495,20 @@ struct RawDefinition {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAgentSkill {
+pub(super) struct RawAgentSkill {
     root: String,
     dir: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawNaming {
+pub(super) struct RawNaming {
     launch_args: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawRuntime {
+pub(super) struct RawRuntime {
     id: String,
     name: String,
     program: String,
@@ -1529,7 +1529,7 @@ struct RawRuntime {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawInput {
+pub(super) struct RawInput {
     bracketed_paste: bool,
     submit_delay_ms: u64,
     text_policy: RawTextPolicy,
@@ -1646,7 +1646,7 @@ impl RawConfigHome {
 /// Readiness names accepted in `[input]`.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RawInputReadiness {
+pub(super) enum RawInputReadiness {
     #[default]
     BracketedPaste,
     ScreenIdle,
@@ -1665,7 +1665,7 @@ impl RawInputReadiness {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawResume {
+pub(super) struct RawResume {
     supported: bool,
     #[serde(default)]
     reference_kind: Option<SessionRefKind>,
@@ -1676,7 +1676,7 @@ struct RawResume {
 /// Strategy names accepted in `[native_reference]`.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RawStrategy {
+pub(super) enum RawStrategy {
     None,
     Hook,
     Assigned,
@@ -1684,7 +1684,7 @@ enum RawStrategy {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawNativeReference {
+pub(super) struct RawNativeReference {
     strategy: RawStrategy,
     /// Argv that passes the generated reference at launch; `assigned` only.
     #[serde(default)]
@@ -1704,14 +1704,14 @@ struct RawNativeReference {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawIntegration {
+pub(super) struct RawIntegration {
     handler: String,
     hook_schema: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawConfigHome {
+pub(super) struct RawConfigHome {
     env: String,
     default: String,
     /// Directory below the `env` value; absent means the value is the home.
@@ -1721,7 +1721,7 @@ struct RawConfigHome {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawTranscripts {
+pub(super) struct RawTranscripts {
     parser: String,
     dir: String,
     /// Variable that relocates the transcript root; with `root_home`, replaces

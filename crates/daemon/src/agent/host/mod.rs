@@ -14,6 +14,8 @@ mod claim;
 mod commands;
 mod config_home;
 mod definition;
+#[cfg(test)]
+mod descriptor_keys;
 mod features;
 #[cfg(test)]
 pub(crate) mod fixture;

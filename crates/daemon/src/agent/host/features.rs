@@ -371,6 +371,28 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
     },
 ];
 
+/// The detection-manifest keys [`manifest_covered`] enforces, as
+/// `(feature, dotted path)` with `[]` for a rule item.
+///
+/// This is the mirror the descriptor key-set guard (`descriptor_keys`)
+/// reads; keep it in step with [`manifest_covered`]. `composer_absent`
+/// occurs at every path where it occurs: at rule level, inside `all`/
+/// `any` gates and under `not`/`gates`, which the guard's recursive-row
+/// spelling collapses to the two prefixes below.
+#[cfg(test)]
+pub(super) const MANIFEST_COVERED_KEYS: &[(&str, &str)] = &[
+    (COMPOSER_ABSENT_FEATURE, "rules[].composer_absent"),
+    (COMPOSER_ABSENT_FEATURE, "rules[].all[].composer_absent"),
+    (COMPOSER_ABSENT_FEATURE, "rules[].any[].composer_absent"),
+    (COMPOSER_ABSENT_FEATURE, "rules[].not.composer_absent"),
+    (COMPOSER_ABSENT_FEATURE, "rules[].gates.composer_absent"),
+    (
+        PROGRAM_STATUS_STALENESS_FEATURE,
+        "program_status.stale_after_ms",
+    ),
+    (SKIP_STATE_FEATURE, "rules[].skip_state_update"),
+];
+
 /// Descriptor keys a feature makes mandatory once `requires` lists it:
 /// `(feature, dotted key path)`.
 ///
