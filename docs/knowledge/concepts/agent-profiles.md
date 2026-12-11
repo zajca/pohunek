@@ -392,11 +392,14 @@ or adding it to a profile that had none, takes effect on the next resume of an
 already launched session without `--accept-profile-change`. The revision covers
 the launch shape, and the note only changes what a relaunch is told. The
 exclusion is a byte cut, so it holds only for the layouts the cut claims: a
-standard `[recovery_note]` table (with the blank-line separator directly above
-its header), an inline table, or dotted `recovery_note.…` lines on consecutive
-lines leave no trace in the revision. A dotted table scattered among other
-keys, and any other edit to the file around the table (a comment or blank line
-added as its own line, a moved table), still moves the revision. A preset
+standard `[recovery_note]` table, an inline table, or dotted
+`recovery_note.…` lines on consecutive lines leave no trace in the revision.
+A dotted table scattered among other keys still moves the revision, and so
+does any other edit to the file around the table (a comment or blank line
+added as its own line). Moving the table together with the blank-line
+separator directly above its header does not move the revision: the cut
+takes the whitespace-only lines directly above the header with the table.
+A preset
 may carry the table too and merges it key by key over its parent's.
 
 ## Creating a profile

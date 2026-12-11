@@ -151,6 +151,7 @@ ACK=$CRASH_NOTE_ACK
 HOOK=$CLAUDE_CONFIG_DIR/hooks/pohunek-agent-state.sh
 if ! stty raw -echo; then
   printf 'fake note agent: stty raw -echo failed\n' >&2
+  printf 'fake note agent: stty raw -echo failed\n' > "$FIXTURE/stty-error.log"
   exit 1
 fi
 FIRST=1
@@ -344,8 +345,12 @@ done
         std::fs::read(&self.capture).unwrap_or_default()
     }
 
-    /// The bytes the current launch read, once they hold `marker`.
+    /// The bytes the current launch read, once they hold `marker`; a guard
+    /// timeout names what the launch left behind, so a stub that died
+    /// before reading (its `stty` failure is recorded beside the capture)
+    /// shows its error instead of an unexplained hang.
     async fn captured_until(&self, marker: &[u8]) -> Vec<u8> {
+        let _report = LaunchDiagnostics::new(&self.capture);
         read_file_until(&self.capture, marker).await
     }
 
@@ -360,6 +365,30 @@ done
         // timing-allowed: #424 a note that never arrives is an absence; only elapsed real time can show it.
         tokio::time::sleep(NOTE_READY_GRACE + NOTE_SETTLE_SLACK).await;
         self.captured()
+    }
+}
+
+/// Prints what the launch left behind when a capture wait panics: the
+/// capture (already reported by `read_file_until`) plus the stub's named
+/// `stty` error file, so a launch that died before reading shows why
+/// instead of hanging to the guard with no diagnosis.
+struct LaunchDiagnostics<'a>(&'a Path);
+
+impl<'a> LaunchDiagnostics<'a> {
+    fn new(capture: &'a Path) -> Self {
+        Self(capture)
+    }
+}
+
+impl Drop for LaunchDiagnostics<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let error_log = self.0.with_file_name("stty-error.log");
+            match std::fs::read_to_string(&error_log) {
+                Ok(message) => eprintln!("{}: {}", error_log.display(), message.trim()),
+                Err(error) => eprintln!("{} is unreadable: {error}", error_log.display()),
+            }
+        }
     }
 }
 
@@ -436,12 +465,15 @@ const DRAINED_TOKEN: &str = "drained-note";
 /// PTY writes from one session are ordered, and the agent reads them in
 /// order, so the acked token proves the note ahead of it was drained —
 /// the capture is complete, and a stray carriage return on the prefill
-/// would still be in it. The daemon's waiting input path (`session.input`
-/// held until the agent is input-ready) is what orders the scenario's
-/// sentinel behind the note delivery, so no real-time wait is involved.
-/// The sentinel arrives on the prefill's own line — the prefill submits
-/// nothing — so the stub acks it off the accumulated line, and the raw
-/// capture shows the two texts back to back with no byte between them.
+/// would still be in it. The order itself comes from the scenario
+/// awaiting the note bytes in the capture (`captured_until`) and from the
+/// per-session input gate inside the daemon, which serializes the
+/// sentinel's `session.input` write behind the note delivery; the
+/// sentinel goes out with `wait: None`, so no readiness waiting is
+/// involved. The sentinel arrives on the prefill's own line — the prefill
+/// submits nothing — so the stub acks it off the accumulated line, and
+/// the raw capture shows the two texts back to back with no byte between
+/// them.
 async fn drained_capture(rig: &mut NoteRig, id: &SessionId) -> String {
     let sentinel = format!("drained {DRAINED_TOKEN}");
     let submitted = input_session(&mut rig.rig.control, id, &sentinel).await;
@@ -485,7 +517,7 @@ async fn the_default_note_is_submitted_with_the_values_of_the_lost_runtime() {
     let raw_body = note_body(&captured);
     assert!(
         raw_body.ends_with('\r') && !raw_body[..raw_body.len() - 1].contains('\r'),
-        "the submitted note ends with its one submit byte: {raw_body:?}"
+        "the submitted note ends with exactly one submit byte: {raw_body:?}"
     );
     let body = raw_body.trim_end_matches('\r');
     let detected = runtime
