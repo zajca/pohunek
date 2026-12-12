@@ -220,7 +220,7 @@ impl WriteCoordinator {
     ///
     /// Completion is published only after all fragments are flushed. Control
     /// plans are serialized as a whole, so their fragments never interleave
-    /// with another control plan. Attach writes and worker replies may land
+    /// with another control plan or a worker reply. Attach writes may land
     /// between fragments, while a fragment's delay runs, but never inside a
     /// fragment. The
     /// lease sequence must increase in request order. A changed lease starts a
@@ -377,6 +377,11 @@ impl WriteCoordinator {
     /// The reply is no client input: it carries no write identifier, takes no
     /// part in deduplication, and is bounded by the control stall like a
     /// control plan, so a stalled PTY never holds the task for longer.
+    /// The reply takes the plan lock like a one-fragment control plan, so it
+    /// lands before a whole plan or after it, never between two fragments of
+    /// one: a program gated on a body fragment would otherwise read the reply
+    /// where the plan's next fragment (the submit Enter) belongs and swallow
+    /// its first byte as that fragment (#2881).
     /// `on_locked` runs once the execution lock is held, before the write.
     ///
     /// # Errors
@@ -387,14 +392,15 @@ impl WriteCoordinator {
         reply: InputFragment,
         on_locked: impl FnOnce(),
     ) -> Result<(), InputError> {
+        let _plan = lock_within(&self.locks.plans, self.stall, 0, reply.bytes.len()).await?;
         self.execute_locked(&[reply], self.stall, on_locked)
             .await
             .map(|_receipt| ())
     }
 
-    /// Runs a control plan as one unit: no other control plan runs between its
-    /// fragments, while attach writes and replies may land at fragment
-    /// boundaries.
+    /// Runs a control plan as one unit: no other control plan and no worker
+    /// reply runs between its fragments, while attach writes may land at
+    /// fragment boundaries.
     async fn execute_plan(&self, fragments: &[InputFragment]) -> Result<WriteReceipt, InputError> {
         let total = fragments.iter().map(|fragment| fragment.bytes.len()).sum();
         let _plan = lock_within(&self.locks.plans, self.stall, 0, total).await?;
@@ -869,6 +875,53 @@ mod tests {
         first.await.expect("first joins").expect("first plan");
         second.await.expect("second joins").expect("second plan");
         assert_eq!(&*log.lock().expect("write log"), b"a0a1b0");
+    }
+
+    /// A worker query reply is a one-fragment control write as far as
+    /// ordering goes: it lands before a whole plan or after it, never
+    /// between a plan's fragments (#2881). The plan parks inside its first
+    /// fragment while the reply queues; releasing the first fragment lets
+    /// the plan finish, and only then may the reply bytes reach the PTY.
+    #[tokio::test]
+    async fn a_reply_never_lands_between_a_plans_fragments() {
+        let Rig {
+            coordinator,
+            log,
+            entered,
+            release,
+        } = gated_coordinator(vec![b"a0"], None);
+        let plan = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move {
+                coordinator
+                    .execute_control(PRODUCER, 1, two_fragment_plan("plan-a", b"a0", b"a1"))
+                    .await
+            }
+        });
+        // The plan is parked inside its first fragment; the reply queues
+        // behind the plan lock and cannot take the execution lock at the
+        // fragment boundary.
+        entered.notified().await;
+        let reply = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move {
+                coordinator
+                    .execute_reply(
+                        InputFragment {
+                            bytes: b"REPLY".to_vec(),
+                            delay_after: Duration::ZERO,
+                        },
+                        || {},
+                    )
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        release.send(()).expect("release the first fragment");
+
+        plan.await.expect("plan joins").expect("plan");
+        reply.await.expect("reply joins").expect("reply");
+        assert_eq!(&*log.lock().expect("write log"), b"a0a1REPLY");
     }
 
     #[tokio::test(start_paused = true)]
