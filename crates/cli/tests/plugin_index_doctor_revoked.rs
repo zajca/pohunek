@@ -14,7 +14,95 @@
 
 #![cfg(unix)]
 
-use super::plugin_index_install::{archive_with_note, Rig, PACKAGE_ID, RUNTIME};
+use package::{build_archive, read_archive, ArchiveEntry, Limits};
+use pohunek_test_support::catalog::{host_platform, ANY_CORE};
+
+use super::plugin_index_install::{
+    Archive, Listing, Rig, DETECT_MANIFEST, PACKAGE_ID, PROGRAM, RUNTIME,
+};
+
+/// An archive whose `[runtime]` name carries `note`, so its bytes and
+/// digest differ from the plain archive of the same declared version.
+fn archive_with_note(package: &str, runtime: &str, version: &str, note: &str) -> Archive {
+    let entries = [
+        ArchiveEntry {
+            path: "runtime.toml".to_owned(),
+            contents: runtime_document_with_note(package, runtime, version, note).into_bytes(),
+            executable: false,
+        },
+        ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            contents: DETECT_MANIFEST.as_bytes().to_vec(),
+            executable: false,
+        },
+    ];
+    let bytes = build_archive(&entries, &Limits::DEFAULT).expect("the archive builds");
+    let digest = read_archive(&bytes, &Limits::DEFAULT)
+        .expect("the archive reads")
+        .digest()
+        .clone();
+    Archive { bytes, digest }
+}
+
+/// A runtime package descriptor whose `[runtime]` name carries `note`.
+fn runtime_document_with_note(package: &str, runtime: &str, version: &str, note: &str) -> String {
+    format!(
+        r#"schema = 1
+id = "{package}"
+version = "{version}"
+runtime_api = 1
+
+[runtime]
+id = "{runtime}"
+name = "Idx fixture{note}"
+program = "{PROGRAM}"
+args = []
+detect_manifest = "detect.toml"
+prompt_arg = true
+
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+
+[resume]
+supported = true
+reference_kind = "id"
+args = ["--session", "{{reference}}"]
+
+[fork]
+supported = false
+
+[native_reference]
+strategy = "assigned"
+launch_args = ["--session-id", "{{reference}}"]
+
+[native_reference.existence]
+check = "none"
+"#
+    )
+}
+
+impl Rig {
+    /// A listing of a prebuilt `archive` (for example a rebuilt one of the
+    /// same version) served at `path` on this rig's server.
+    pub(super) fn listing_for(
+        &self,
+        archive: Archive,
+        version: &'static str,
+        path: &str,
+    ) -> Listing {
+        Listing {
+            archive,
+            package: PACKAGE_ID,
+            runtime: RUNTIME,
+            version,
+            url: self.server.url(path),
+            platform: host_platform(),
+            core: ANY_CORE,
+        }
+    }
+}
 
 /// When the index admits only a lower version for this host, doctor names
 /// installing that version and selecting it, because `plugin update` refuses

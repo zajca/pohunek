@@ -44,7 +44,7 @@ pub(super) const PACKAGE_ID: &str = "pohunek.runtime.idxfix";
 pub(super) const RUNTIME: &str = "idxfix";
 
 /// Program the fixture runtime launches; it only has to exist.
-const PROGRAM: &str = "/bin/sh";
+pub(super) const PROGRAM: &str = "/bin/sh";
 
 /// Path of the index document on the loopback server.
 const INDEX_PATH: &str = "/official-index-v1.json";
@@ -68,7 +68,7 @@ const OVER_ARCHIVE_CAP: usize = 8 * 1024 * 1024 + 1;
 /// A host no test server answers on; the documentation range of RFC 5737.
 const FOREIGN_URL: &str = "http://198.51.100.1/x";
 
-const DETECT_MANIFEST: &str = r#"[[rules]]
+pub(super) const DETECT_MANIFEST: &str = r#"[[rules]]
 id = "idle_prompt"
 state = "idle"
 priority = 100
@@ -78,11 +78,6 @@ any = [{ contains = "ready" }]
 
 /// A runtime package descriptor for `package` serving `runtime`.
 fn runtime_document_of(package: &str, runtime: &str, version: &str) -> String {
-    runtime_document_with_note(package, runtime, version, "")
-}
-
-/// A runtime package descriptor whose `[runtime]` name carries `note`.
-fn runtime_document_with_note(package: &str, runtime: &str, version: &str, note: &str) -> String {
     format!(
         r#"schema = 1
 id = "{package}"
@@ -91,7 +86,7 @@ runtime_api = 1
 
 [runtime]
 id = "{runtime}"
-name = "Idx fixture{note}"
+name = "Idx fixture"
 program = "{PROGRAM}"
 args = []
 detect_manifest = "detect.toml"
@@ -138,24 +133,12 @@ fn archive(version: &str) -> Archive {
     archive_of(PACKAGE_ID, RUNTIME, version)
 }
 
-/// An archive of the runtime package `package` serving `runtime`; `pub(super)`
-/// so a scenario can build a rebuilt archive of the same version.
-pub(super) fn archive_of(package: &str, runtime: &str, version: &str) -> Archive {
-    archive_with_note(package, runtime, version, "")
-}
-
-/// An archive whose `[runtime]` name carries `note`, so its bytes and digest
-/// differ from the plain archive of the same declared version.
-pub(super) fn archive_with_note(
-    package: &str,
-    runtime: &str,
-    version: &str,
-    note: &str,
-) -> Archive {
+/// An archive of the runtime package `package` serving `runtime`.
+fn archive_of(package: &str, runtime: &str, version: &str) -> Archive {
     let entries = [
         ArchiveEntry {
             path: "runtime.toml".to_owned(),
-            contents: runtime_document_with_note(package, runtime, version, note).into_bytes(),
+            contents: runtime_document_of(package, runtime, version).into_bytes(),
             executable: false,
         },
         ArchiveEntry {
@@ -182,12 +165,12 @@ pub(super) struct Archive {
 
 /// What the signed index lists for one archive.
 pub(super) struct Listing {
-    archive: Archive,
-    package: &'static str,
-    runtime: &'static str,
-    version: &'static str,
-    url: String,
-    platform: String,
+    pub(super) archive: Archive,
+    pub(super) package: &'static str,
+    pub(super) runtime: &'static str,
+    pub(super) version: &'static str,
+    pub(super) url: String,
+    pub(super) platform: String,
     pub(super) core: &'static str,
 }
 
@@ -418,7 +401,7 @@ struct ServerState {
 }
 
 /// A loopback HTTP server on a thread; it records the path of every request.
-struct Server {
+pub(super) struct Server {
     addr: SocketAddr,
     state: Arc<ServerState>,
     stop: Arc<AtomicBool>,
@@ -453,7 +436,7 @@ impl Server {
         }
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }
 
@@ -548,7 +531,7 @@ fn write_response(
 pub(super) struct Rig {
     pub(super) install: Install,
     keys: Keys,
-    server: Server,
+    pub(super) server: Server,
 }
 
 impl Rig {
@@ -636,25 +619,6 @@ impl Rig {
     /// A listing whose archive is served by this rig's server.
     pub(super) fn listing(&self, version: &'static str) -> Listing {
         Listing::new(version, self.server.url(&archive_path(version)))
-    }
-
-    /// A listing of a prebuilt `archive` (for example a rebuilt one of the
-    /// same version) served at `path` on this rig's server.
-    pub(super) fn listing_for(
-        &self,
-        archive: Archive,
-        version: &'static str,
-        path: &str,
-    ) -> Listing {
-        Listing {
-            archive,
-            package: PACKAGE_ID,
-            runtime: RUNTIME,
-            version,
-            url: self.server.url(path),
-            platform: host_platform(),
-            core: ANY_CORE,
-        }
     }
 
     fn index_url(&self) -> String {
