@@ -203,7 +203,7 @@ impl Listing {
         }
     }
 
-    fn entry(&self) -> IndexEntry {
+    pub(super) fn entry(&self) -> IndexEntry {
         IndexEntry {
             package_id: PackageId::parse(self.package).expect("package id"),
             kind: None,
@@ -218,9 +218,15 @@ impl Listing {
 }
 
 /// The endorser root R and the index key K it endorses.
-struct Keys {
+pub(super) struct Keys {
     root: SigningKey,
-    key: SigningKey,
+    pub(super) key: SigningKey,
+    /// The sequence last handed to a fixture document. The daemon shares
+    /// one index high-water mark across the schema 1 and schema 2 documents of
+    /// a publication, and a later publication must clear every earlier mark:
+    /// `now()` has one-second resolution, so equal or inverted sequences from
+    /// back-to-back calls would make a refresh look like a rollback (#2868).
+    last_sequence: Mutex<u64>,
 }
 
 impl Keys {
@@ -228,7 +234,25 @@ impl Keys {
         Self {
             root: test_key(),
             key: test_key(),
+            last_sequence: Mutex::new(0),
         }
+    }
+
+    /// The next fixture sequence: never below the wall clock and always
+    /// strictly above every sequence handed out before, so a sequence can
+    /// only move forward however fast documents are signed (#2868).
+    fn next_sequence(&self) -> u64 {
+        let mut last = self.last_sequence.lock().expect("fixture lock");
+        let sequence = now().max(last.saturating_add(1));
+        *last = sequence;
+        sequence
+    }
+
+    /// The sequence the last fixture document was signed at, for a paired
+    /// copy of the same publication: the daemon shares one high-water mark
+    /// across both schemas, so the pair must carry one sequence (#2868).
+    fn current_sequence(&self) -> u64 {
+        *self.last_sequence.lock().expect("fixture lock")
     }
 
     fn record(&self, subject: &SigningKey) -> IndexKeyRecord {
@@ -250,13 +274,30 @@ impl Keys {
     }
 
     /// An index document signed by `signer` at `sequence` listing `entries`.
-    fn document(&self, signer: &SigningKey, sequence: u64, entries: Vec<IndexEntry>) -> Vec<u8> {
+    pub(super) fn document(
+        &self,
+        signer: &SigningKey,
+        sequence: u64,
+        entries: Vec<IndexEntry>,
+    ) -> Vec<u8> {
         self.document_of(INDEX_SCHEMA_VERSION, signer, sequence, entries)
     }
 
     /// A schema 2 document signed by K, current as of now.
     fn signed_v2(&self, entries: Vec<IndexEntry>) -> Vec<u8> {
-        self.document_of(INDEX_SCHEMA_VERSION_2, &self.key, now(), entries)
+        self.document_of(
+            INDEX_SCHEMA_VERSION_2,
+            &self.key,
+            self.next_sequence(),
+            entries,
+        )
+    }
+
+    /// A schema 2 document signed by K at `sequence`, the paired copy of the
+    /// schema 1 document [`Keys::signed_at`]. One publication carries one
+    /// sequence in both schemas (#2868).
+    fn signed_v2_at(&self, sequence: u64, entries: Vec<IndexEntry>) -> Vec<u8> {
+        self.document_of(INDEX_SCHEMA_VERSION_2, &self.key, sequence, entries)
     }
 
     /// An index document of `schema` signed by `signer` at `sequence`. The
@@ -318,7 +359,13 @@ impl Keys {
     /// A schema 1 document signed by K, current as of now, that expires
     /// `lifetime` seconds after its sequence.
     fn signed_living(&self, lifetime: u64, entries: Vec<IndexEntry>) -> Vec<u8> {
-        self.document_living(INDEX_SCHEMA_VERSION, &self.key, now(), lifetime, entries)
+        self.document_living(
+            INDEX_SCHEMA_VERSION,
+            &self.key,
+            self.next_sequence(),
+            lifetime,
+            entries,
+        )
     }
 
     fn document_living(
@@ -363,8 +410,14 @@ impl Keys {
     }
 
     /// A document signed by K, current as of now.
-    fn signed(&self, entries: Vec<IndexEntry>) -> Vec<u8> {
-        self.document(&self.key, now(), entries)
+    pub(super) fn signed(&self, entries: Vec<IndexEntry>) -> Vec<u8> {
+        self.signed_at(self.next_sequence(), entries)
+    }
+
+    /// A document signed by K at `sequence`; the paired copy of
+    /// [`Keys::signed_v2_at`].
+    fn signed_at(&self, sequence: u64, entries: Vec<IndexEntry>) -> Vec<u8> {
+        self.document(&self.key, sequence, entries)
     }
 
     fn anchor(&self) -> Anchor {
@@ -530,7 +583,7 @@ fn write_response(
 /// A daemon with the index channel, the signing keys and a loopback server.
 pub(super) struct Rig {
     pub(super) install: Install,
-    keys: Keys,
+    pub(super) keys: Keys,
     pub(super) server: Server,
 }
 
@@ -596,8 +649,13 @@ impl Rig {
     /// Serves `listings` as the signed index and each archive at `/<version>.tar.zst`.
     pub(super) fn publish(&self, listings: &[Listing]) {
         let entries: Vec<_> = listings.iter().map(Listing::entry).collect();
-        self.server
-            .set(INDEX_PATH, Route::Body(self.keys.signed(entries.clone())));
+        // One publication, one sequence in both schemas: the daemon shares
+        // a single index high-water mark across them (#2868).
+        let sequence = self.keys.next_sequence();
+        self.server.set(
+            INDEX_PATH,
+            Route::Body(self.keys.signed_at(sequence, entries.clone())),
+        );
         // A schema 2 document names the kind of every entry.
         let kinded = entries
             .into_iter()
@@ -606,8 +664,10 @@ impl Rig {
                 entry
             })
             .collect();
-        self.server
-            .set(INDEX_PATH_V2, Route::Body(self.keys.signed_v2(kinded)));
+        self.server.set(
+            INDEX_PATH_V2,
+            Route::Body(self.keys.signed_v2_at(sequence, kinded)),
+        );
         for listing in listings {
             self.server.set(
                 &archive_path(listing.version),
@@ -653,7 +713,7 @@ impl Rig {
         self.server.state.requests.lock().expect("requests").clear();
     }
 
-    fn staging_leftovers(&self) -> Vec<String> {
+    pub(super) fn staging_leftovers(&self) -> Vec<String> {
         fs::read_dir(self.install.env.tmp_dir())
             .expect("read the private TMPDIR")
             .filter_map(Result::ok)
@@ -835,7 +895,7 @@ impl Rig {
     }
 
     /// Whether the host launches a session of `runtime`.
-    async fn serves(&self, runtime: &str) -> bool {
+    pub(super) async fn serves(&self, runtime: &str) -> bool {
         let cwd = self
             .install
             .env
@@ -2228,8 +2288,13 @@ async fn a_context_install_refreshes_a_stored_copy_below_the_marks() {
 async fn a_fresh_stored_copy_without_the_package_is_refreshed_once() {
     let rig = Rig::start().await;
     rig.publish(&[rig.listing("0.1.0")]);
-    rig.server
-        .set(INDEX_PATH, Route::Body(rig.keys.signed(Vec::new())));
+    // The empty schema 1 copy is the same publication as the listing schema
+    // 2 one: one shared sequence, or the daemon's shared high-water mark
+    // would refuse whichever document is read second (#2868).
+    rig.server.set(
+        INDEX_PATH,
+        Route::Body(rig.keys.signed_at(rig.keys.current_sequence(), Vec::new())),
+    );
     rig.refresh().await;
     // Younger than a day, yet older than the schema 2 copy the refresh stores.
     rig.age_stored(DAY / 24);
@@ -2665,7 +2730,9 @@ async fn a_runtime_conflict_names_the_holding_package() {
 
 /// Asserts that the one installed package is still `version`, selected and
 /// enabled, that its runtime launches, and that no staging directory remains.
-async fn assert_only_version_serves(rig: &Rig, version: &str) {
+// Used by the scenarios of `plugin_index_doctor_revoked` (issue #2868): the
+/// rig and keys are shared, so this helper stays here beside them.
+pub(super) async fn assert_only_version_serves(rig: &Rig, version: &str) {
     let packages = rig.install.packages().await;
     assert_eq!(packages.len(), 1, "{packages:?}");
     assert_eq!(packages[0]["package"]["version"], version, "{packages:?}");
@@ -2676,67 +2743,6 @@ async fn assert_only_version_serves(rig: &Rig, version: &str) {
         rig.staging_leftovers().is_empty(),
         "the staging directory is removed"
     );
-}
-
-/// An update authorized by an index file that no longer lists the new digest
-/// is refused, whichever file carries it: an older document that still lists
-/// the digest is below the stored high-water mark, and a current document that
-/// omits it authorizes nothing. Either way nothing is replaced and the
-/// installed package keeps launching.
-#[tokio::test]
-async fn an_update_to_a_digest_the_stored_index_no_longer_lists_is_refused() {
-    let rig = Rig::start().await;
-    rig.publish(&[rig.listing("0.1.0")]);
-    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
-    assert_eq!(code, 0, "{document}");
-    let second = rig.listing("0.2.0");
-    let second_file = rig.install.write("0.2.0.tar.zst", &second.archive.bytes);
-    let second_path = second_file.to_str().expect("utf-8 path").to_owned();
-    let older = rig.install.write(
-        "older-index.json",
-        &rig.keys.document(
-            &rig.keys.key,
-            now() - KEY_BACK_DATE / 2,
-            vec![second.entry()],
-        ),
-    );
-    let older_path = older.to_str().expect("utf-8 path").to_owned();
-    let current = rig.install.write(
-        "current-index.json",
-        &rig.keys.signed(vec![rig.listing("0.1.0").entry()]),
-    );
-    let current_path = current.to_str().expect("utf-8 path").to_owned();
-    // The stored copy lists 0.1.0 only and is newer than the older document.
-    rig.refresh().await;
-
-    for (name, index, code_name) in [
-        (
-            "an index below the stored mark",
-            &older_path,
-            "package_index_rollback",
-        ),
-        (
-            "an index that omits the digest",
-            &current_path,
-            "package_untrusted",
-        ),
-    ] {
-        let (code, document) = rig
-            .install
-            .json(&[
-                "plugin",
-                "update",
-                PACKAGE_ID,
-                &second_path,
-                "--index",
-                index,
-                "--yes",
-            ])
-            .await;
-        assert_ne!(code, 0, "{name} is refused: {document}");
-        assert_eq!(err_code(&document), code_name, "{name}: {document}");
-        assert_only_version_serves(&rig, "0.1.0").await;
-    }
 }
 
 /// An update to a digest that a recorded catalog revoked is refused as revoked

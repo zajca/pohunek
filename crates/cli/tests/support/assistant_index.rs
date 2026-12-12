@@ -110,6 +110,9 @@ pub(crate) fn assistant_archive(version: &str, marker: &str) -> Archive {
 pub(crate) struct Keys {
     pub(crate) root: SigningKey,
     pub(crate) key: SigningKey,
+    /// The sequence last handed to a fixture document; see the matching
+    /// allocator in `plugin_index_install` (#2868).
+    last_sequence: Mutex<u64>,
 }
 
 impl Keys {
@@ -118,7 +121,17 @@ impl Keys {
         Self {
             root,
             key: pohunek_test_support::catalog::test_key(),
+            last_sequence: Mutex::new(0),
         }
+    }
+
+    /// The next fixture sequence: never below the wall clock and always
+    /// strictly above every sequence handed out before (#2868).
+    pub(crate) fn next_sequence(&self) -> u64 {
+        let mut last = self.last_sequence.lock().expect("fixture lock");
+        let sequence = now().max(last.saturating_add(1));
+        *last = sequence;
+        sequence
     }
 
     fn record(&self, subject: &SigningKey) -> IndexKeyRecord {
@@ -181,7 +194,7 @@ impl Keys {
 
     /// A document signed by K, issued now.
     pub(crate) fn signed(&self, entries: Vec<IndexEntry>) -> Vec<u8> {
-        self.document(&self.key, now(), entries)
+        self.document(&self.key, self.next_sequence(), entries)
     }
 
     /// A document signed by K, issued `age` seconds ago.
