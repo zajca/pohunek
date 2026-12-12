@@ -557,8 +557,23 @@ version of an id, warn for an unselected one a profile pin or session still refe
 an unreferenced one; when the selected version is revoked and the verified index admits only
 lower versions for this host's core and platform, the fail detail names
 `pohunek plugin install <id>@<highest admitted> --yes` followed by
-`pohunek plugin select <id> --version <highest admitted>` instead of `pohunek plugin update`,
-which refuses a downgrade; catalog-provenance bundled runtimes are never checked here), or
+`pohunek plugin select <id> --version <highest admitted>` (by digest when that admitted
+digest is already installed) instead of `pohunek plugin update`,
+which refuses a downgrade; when the admitted version is installed under an older digest
+the index no longer admits (it republished that version), either branch names
+`pohunek plugin uninstall <id> --digest <older digest> --yes` first, because the install
+is refused while that digest stays installed; when it admits a higher version, the detail names
+`pohunek plugin install <id> --yes` followed by `pohunek plugin select <id> --version <highest
+admitted>` (when that admitted digest is already installed, the select names the digest,
+because selecting by version is refused as ambiguous whenever another digest of the same
+version is installed; an equal admitted version under another digest names
+`pohunek plugin uninstall <id> --digest <delisted digest> --yes` first, because the registry
+refuses a second digest of an installed id and version; a detail naming uninstalling a
+delisted digest a session or profile still references adds that the profile pin or the
+session using it must be removed first); when it admits no version for this
+host, the detail names uninstalling the delisted version by version, or selecting another
+installed admitted version by its digest; catalog-provenance bundled runtimes are never
+checked here), or
 `runtime_id_reserved_by_official` (local-provenance holder of a reserved id).
 
 **Install-time authorization.** `VerifiedIndex::authorize` takes the entry

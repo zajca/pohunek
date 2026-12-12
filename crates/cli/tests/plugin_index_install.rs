@@ -41,10 +41,10 @@ use super::plugin_catalog_install::{Anchor, Channel, Install};
 
 /// Package id and runtime id of the indexed fixture package.
 pub(super) const PACKAGE_ID: &str = "pohunek.runtime.idxfix";
-const RUNTIME: &str = "idxfix";
+pub(super) const RUNTIME: &str = "idxfix";
 
 /// Program the fixture runtime launches; it only has to exist.
-const PROGRAM: &str = "/bin/sh";
+pub(super) const PROGRAM: &str = "/bin/sh";
 
 /// Path of the index document on the loopback server.
 const INDEX_PATH: &str = "/official-index-v1.json";
@@ -68,7 +68,7 @@ const OVER_ARCHIVE_CAP: usize = 8 * 1024 * 1024 + 1;
 /// A host no test server answers on; the documentation range of RFC 5737.
 const FOREIGN_URL: &str = "http://198.51.100.1/x";
 
-const DETECT_MANIFEST: &str = r#"[[rules]]
+pub(super) const DETECT_MANIFEST: &str = r#"[[rules]]
 id = "idle_prompt"
 state = "idle"
 priority = 100
@@ -129,13 +129,6 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// A package archive: its bytes and digest.
-#[derive(Clone)]
-struct Archive {
-    bytes: Vec<u8>,
-    digest: PackageDigest,
-}
-
 fn archive(version: &str) -> Archive {
     archive_of(PACKAGE_ID, RUNTIME, version)
 }
@@ -162,18 +155,32 @@ fn archive_of(package: &str, runtime: &str, version: &str) -> Archive {
     Archive { bytes, digest }
 }
 
+/// A package archive: its bytes and digest; `pub(super)` so a scenario can
+/// list a rebuilt archive of a version it already installed.
+#[derive(Clone)]
+pub(super) struct Archive {
+    pub(super) bytes: Vec<u8>,
+    pub(super) digest: PackageDigest,
+}
+
 /// What the signed index lists for one archive.
 pub(super) struct Listing {
-    archive: Archive,
-    package: &'static str,
-    runtime: &'static str,
-    version: &'static str,
-    url: String,
-    platform: String,
+    pub(super) archive: Archive,
+    pub(super) package: &'static str,
+    pub(super) runtime: &'static str,
+    pub(super) version: &'static str,
+    pub(super) url: String,
+    pub(super) platform: String,
     pub(super) core: &'static str,
 }
 
 impl Listing {
+    /// Digest of the listed archive; `pub(super)` for scenarios that rebuild
+    /// one version under another digest.
+    pub(super) fn digest(&self) -> PackageDigest {
+        self.archive.digest.clone()
+    }
+
     fn new(version: &'static str, url: String) -> Self {
         Self::of(PACKAGE_ID, RUNTIME, version, url)
     }
@@ -394,7 +401,7 @@ struct ServerState {
 }
 
 /// A loopback HTTP server on a thread; it records the path of every request.
-struct Server {
+pub(super) struct Server {
     addr: SocketAddr,
     state: Arc<ServerState>,
     stop: Arc<AtomicBool>,
@@ -429,7 +436,7 @@ impl Server {
         }
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }
 
@@ -524,7 +531,7 @@ fn write_response(
 pub(super) struct Rig {
     pub(super) install: Install,
     keys: Keys,
-    server: Server,
+    pub(super) server: Server,
 }
 
 impl Rig {
