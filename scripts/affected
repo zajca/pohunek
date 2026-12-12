@@ -391,7 +391,7 @@ def place_binaries(binaries):
         if features:
             command += ["--features", ",".join(features)]
         if run(command, ROOT).returncode != 0:
-            raise AffectedError("cannot build {binary}: {}".format(" ".join(command)))
+            raise AffectedError("cannot build {}: {}".format(binary, " ".join(command)))
 
 
 def nextest_command(packages, extra):
