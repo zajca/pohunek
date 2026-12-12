@@ -52,22 +52,20 @@ const MIN_NODE_MAJOR = 20;
 const WEBSOCKET_NODE_MAJOR = 22;
 const NODE_TIMEOUT_MS = 60_000;
 const TSC_TIMEOUT_MS = 120_000;
-// The consumer install resolves three URL tarballs. Bun's installer fetches
-// them concurrently, and Bun 1.3.11's resolver drops the transitive
-// `@pohunek/protocol` tarball when a sibling response is slow to arrive
-// (issue #2838): with the install capped at one network request the
-// resolver stays sequential and every tarball resolves. The cap is a
-// resolver workaround, not a timing allowance; the install still has to
-// fetch all three tarballs from a live loopback server.
-const INSTALL_NETWORK_CONCURRENCY = 1;
+// The consumer install resolves three URL tarballs at Bun's default
+// network concurrency, the shape a consumer runs. Bun versions before
+// 1.4.0 can drop the transitive `@pohunek/protocol` tarball when a sibling
+// response is slow to arrive (issue #2838); the slow-first-response
+// scenario below guards that regression at default concurrency.
 // One `fetch` of a ready asset decides the loopback server is accepting
 // connections. A refused or timed-out probe fails the setup immediately
 // instead of surfacing as a resolver error inside `bun install`.
 const SERVER_READY_PROBE_TIMEOUT_MS = 10_000;
 // The delayed-first-response scenario holds the first consumer tarball
-// response for this long. Bun 1.3.11's resolver fails the install on a
-// first response delayed barely past 10 ms, so 500 ms exercises the
-// failure many times over while staying far inside the install budget.
+// response for this long. A resolver that drops a late-enqueued duplicate
+// dependency fails the install on a first response delayed barely past
+// 10 ms, so 500 ms exercises the failure many times over while staying
+// far inside the install budget.
 const SLOW_FIRST_RESPONSE_MS = 500;
 const SKIP_NODE_MESSAGE = `${NODE_BIN_ENV} is unset: skipping the Node runtime assertions (CI sets it)`;
 if (NODE_BIN === undefined) {
@@ -345,10 +343,10 @@ async function runBun(args: string[], cwd: string): Promise<string> {
   return stdout;
 }
 
-// Runs `bun install` in the consumer with the resolver capped at one
-// network request; see INSTALL_NETWORK_CONCURRENCY.
+// Runs `bun install` in the consumer at Bun's default network concurrency,
+// the install shape consumers run.
 async function runConsumerInstall(consumer: string): Promise<void> {
-  await runBun(["install", `--network-concurrency=${INSTALL_NETWORK_CONCURRENCY}`], consumer);
+  await runBun(["install"], consumer);
 }
 
 // Serves one packed asset by file name, like a GitHub release download URL
@@ -644,11 +642,11 @@ describe("SDK release pack contract", () => {
   // even when the asset server answers its first tarball slowly. The
   // scenario mirrors the consumer install above (same two URL tarballs,
   // same dead registry) against the shared asset server with its first
-  // response delayed by SLOW_FIRST_RESPONSE_MS and the same capped network
-  // concurrency. On the pre-fix shape (concurrent resolver, no cap) a
-  // delayed first response made Bun 1.3.11 fail the install with
-  // `@pohunek/protocol@<url> failed to resolve` although the server served
-  // every tarball with 200.
+  // response delayed by SLOW_FIRST_RESPONSE_MS, at the default network
+  // concurrency a consumer runs. A resolver that drops a late-enqueued
+  // duplicate dependency fails this install with
+  // `@pohunek/protocol@<url> failed to resolve` although the server serves
+  // every tarball with 200; Bun 1.4.0 and later resolve it.
   test("a consumer install survives a slow first tarball response", async () => {
     server!.armSlowFirstResponse(SLOW_FIRST_RESPONSE_MS);
     const consumer = join(workDir, "consumer-slow");

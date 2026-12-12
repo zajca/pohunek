@@ -21,6 +21,13 @@ before pohunek 1.0. Consume it from the Bun workspace, a local checkout, or the
 `@pohunek/protocol` dependency is rewritten to the sibling release asset of the
 same tag (see "TypeScript SDK Surface" in `docs/public-api.md`).
 
+URL installs need Bun 1.4.0 or later. Both `@pohunek/sdk` and `@pohunek/testkit`
+depend on `@pohunek/protocol` through its release-asset URL, and Bun before
+1.4.0 can fail such an install with `@pohunek/protocol@<url> failed to resolve`
+when one parent tarball arrives late, although the server answers every
+tarball with 200. On an older Bun, install with
+`bun install --network-concurrency=1` to resolve the tarballs sequentially.
+
 The release asset contains compiled ES modules and `.d.ts` declarations (not
 TypeScript sources), so it runs under Bun and Node >= 20 (direct socket
 transport) and Node >= 22 (WebSocket transport), and type-checks under
