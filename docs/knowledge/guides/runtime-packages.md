@@ -118,7 +118,7 @@ The features this core implements:
 | `placement-v1` | 0.40.0 | `[placement]` |
 | `checkout-trust-args-v1` | 0.40.0 | `[runtime] trusted_checkout_args`, `trusted_checkout_paths` |
 | `integration-cline-hook-v1` | 0.40.0 | `integration.handler = "cline-hook-v1"` |
-| `program-status-gate-v1` | 0.41.0 | detection manifest `[program_status] authority_from` and rule `below_authority` (no descriptor key; the package lists it so an older core refuses it) |
+| `program-status-gate-v1` | 0.41.0 | detection manifest `[program_status] authority_from` and a rule with `below_authority = true` (no descriptor key; the package lists it so an older core refuses it) |
 | `program-status-staleness-v1` | 0.43.0 | detection manifest `[program_status] stale_after_ms` (no descriptor key; the package lists it so an older core refuses it) |
 | `package-context-v1` | 0.41.0 | `[context]` |
 | `version-probe-open-range-v1` | 0.42.0 | `version_probe` with `min` and no `below` |
@@ -1716,12 +1716,13 @@ stale_after_ms = 30000   # optional 1..=3600000, milliseconds
 or above it, as probed by the launch's `version_probe`; below it, or with the
 release unknown, the worker answers no probe, records are ignored and the
 screen decides. Without the key the records are authoritative for every
-release. The feature `program-status-gate-v1` owns the key and the rule key
-`below_authority`: a package whose detection manifest declares either one
-without listing the feature in `requires` is refused with
+release. The feature `program-status-gate-v1` owns the key and a rule's
+`below_authority = true`: a package whose detection manifest declares
+`authority_from`, or has a rule with `below_authority = true`, without
+listing the feature in `requires` is refused with
 `runtime_feature_unsupported` naming `detect_manifest` (the same refusal an
-older core gives a package that lists the feature), and a manifest without
-both keys installs without the feature.
+older core gives a package that lists the feature). An explicit
+`below_authority = false` is the same as absent and needs no feature.
 
 `stale_after_ms` bounds how long a held record may disagree with the screen
 before the screen decides: a `blocked` record over an idle or working screen

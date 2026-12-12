@@ -1,8 +1,9 @@
 ## Unreleased (2026-12-12, the loader enforces the program-status authority gate, #2829)
 
 - `manifest_covered` now enforces `program-status-gate-v1`: a detection
-  manifest that declares `[program_status] authority_from` or a rule that
-  sets `below_authority` needs the feature in the descriptor's `requires`,
+  manifest that declares `[program_status] authority_from` or a rule with
+  `below_authority = true` needs the feature in the descriptor's `requires`
+  (an explicit `below_authority = false` is the same as absent),
   otherwise the package is refused with `runtime_feature_unsupported`
   naming `detect_manifest`. Before this change the feature owned the two
   keys only in the registry and the admission floor rules (ruling R3), so a

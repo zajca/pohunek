@@ -31,7 +31,7 @@ use parser::{MAX_MATCHERS, MAX_MATCHER_BYTES};
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent compiled manifest facts; a state machine would not model them better"
+    reason = "independent compiled detector needs derived from the rules; a state machine would not model them better"
 )]
 pub struct Manifest {
     rules: Vec<Rule>,
@@ -46,7 +46,7 @@ pub struct Manifest {
     uses_composer_fact: bool,
     /// Whether any rule sets `skip_state_update`.
     uses_skip_state: bool,
-    /// Whether any rule sets `below_authority`.
+    /// Whether any rule sets `below_authority = true`.
     uses_below_authority: bool,
     /// Where the source came from, for diagnostics. A parse reports
     /// [`ManifestOrigin::Package`]; the other loaders mark theirs.
@@ -290,7 +290,7 @@ impl Manifest {
         self.uses_skip_state
     }
 
-    /// Whether a rule sets `below_authority`, which a package must declare
+    /// Whether a rule sets `below_authority = true`, which a package must declare
     /// through the `program-status-gate-v1` runtime feature.
     #[must_use]
     pub fn uses_below_authority(&self) -> bool {
