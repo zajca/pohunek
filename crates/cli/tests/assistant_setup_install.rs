@@ -1321,3 +1321,48 @@ async fn n2_a_core_below_every_generation_floor_lists_nothing_newer() {
         "the materialize result names the not-listed-for-core cause"
     );
 }
+
+#[tokio::test]
+async fn not_listed_when_the_verified_index_has_no_assistant_entry() {
+    // A verified stored index with no assistant entry at all reports
+    // `not_listed`, distinct from `not_listed_for_core` (entries exist
+    // but none admits this core).
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(&rig, &[]);
+    assert_eq!(
+        rig.materialize_listed().await,
+        Some(protocol::AssistantListing::Unavailable {
+            unavailable: protocol::AssistantListingUnavailable::NotListed,
+        }),
+        "no assistant entry at all is not_listed"
+    );
+}
+
+#[tokio::test]
+async fn c4_no_remedy_when_the_listed_version_equals_the_bundle() {
+    // When the daemon lists the very bundle that is running for its own
+    // core, the core-mismatch note carries no remedy: selecting the
+    // listed version would change nothing.
+    let newer = newer_core_bundle_version();
+    let rig = Rig::start().await;
+    rig.publish_with_core(&newer, ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_index(&rig, &newer);
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a newer-core bundle carries the content note");
+    assert!(
+        !note.contains("pohunek plugin select"),
+        "no remedy when listed equals the bundle: {note}"
+    );
+    assert!(
+        note.contains("may use behaviour of the newer core"),
+        "the note is not inverted: {note}"
+    );
+}

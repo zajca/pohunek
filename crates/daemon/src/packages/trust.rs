@@ -17,8 +17,6 @@ use tracing::warn;
 
 use crate::catalog_anchor::IndexTrust;
 
-pub(crate) use crate::test_hooks::core_version;
-
 /// The root keys and revoked key ids the host trusts independently of any
 /// catalog.
 ///
@@ -310,6 +308,29 @@ pub(super) fn authorize_official(
 /// not name.
 pub(crate) fn host_platform() -> Result<String, PackageErrorKind> {
     package::host_platform().ok_or(PackageErrorKind::Incompatible)
+}
+
+/// The core version this daemon matches catalog and index entry ranges
+/// against: the `test-util` override when one is set, else this build's
+/// release triple.
+///
+/// # Errors
+///
+/// Returns [`PackageErrorKind::RegistryFailed`] when the version is not
+/// valid semver, which a build defect (or a malformed test override the
+/// startup validation should have refused) would cause.
+pub(crate) fn core_version() -> Result<Version, PackageErrorKind> {
+    #[cfg(feature = "test-util")]
+    if let Ok(override_version) = std::env::var(protocol::ENV_TEST_CORE_VERSION) {
+        return Version::parse(&override_version).map_err(|error| {
+            warn!(%error, "the test core version override is not valid semver");
+            PackageErrorKind::RegistryFailed
+        });
+    }
+    Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| {
+        warn!(%error, "the daemon version is not valid semver");
+        PackageErrorKind::RegistryFailed
+    })
 }
 
 /// Maps an `IndexError` to the `plugin.index.apply` error kind.

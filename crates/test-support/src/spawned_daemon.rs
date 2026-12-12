@@ -36,11 +36,15 @@ pub const TEST_HOST_VIEW_READABLE: &str = "readable";
 /// Environment variable overriding the core version a `test-util` daemon
 /// matches index entries against.
 ///
-/// Only a build with the `test-util` feature reads it; a release daemon
-/// neither reads nor accepts it. The value must be a semantic version
+/// The single definition lives in `protocol` as
+/// [`ENV_TEST_CORE_VERSION`](protocol::ENV_TEST_CORE_VERSION),
+/// because the daemon, the CLI and the test harnesses all depend on it
+/// already; this name is kept for callers that already spell it here. Only
+/// a build with the `test-util` feature reads it; a release daemon neither
+/// reads nor accepts it. The value must be a semantic version
 /// (`major.minor.patch`); the daemon fails closed at startup on any other
 /// value so a misspelled override cannot silently act as the real host.
-pub const TEST_CORE_VERSION_VARIABLE: &str = "POHUNEK_TEST_CORE_VERSION";
+pub const TEST_CORE_VERSION_VARIABLE: &str = protocol::ENV_TEST_CORE_VERSION;
 
 /// Environment variable that tells a spawned daemon its starting test already
 /// holds the host lock exclusively.

@@ -198,42 +198,43 @@ async fn install(
         Ok(wanted) => wanted,
         Err(error) => return failed(error.to_string()),
     };
-    let resolved = match plugin_index::resolve(&wanted, options.index_url, None).await {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            // While gated, a resolve failure falls back to the pre-index
-            // hold when it names a command that works without the listing.
-            if gated {
-                if let Some(hold) = pre_index_fallback(&listed.packages) {
-                    return held_outcome(hold);
+    let (resolved, selection) =
+        match plugin_index::resolve_selection(&wanted, options.index_url, None).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                // While gated, a resolve failure falls back to the pre-index
+                // hold when it names a command that works without the listing.
+                if gated {
+                    if let Some(hold) = pre_index_fallback(&listed.packages) {
+                        return held_outcome(hold);
+                    }
                 }
-            }
-            if plugin_index::is_unlisted_for_core(&error)
-                || matches!(error, Error::IndexPlatformUnsupported { .. })
-            {
-                // No entry fits this core or this platform: the index does not
-                // publish the package for this host yet.
-                return not_published(core, selected_version);
-            }
-            // No listing could be read (the index is unreachable or
-            // unreadable). A serving selection stays `current` — not
-            // compared, never `failed` — because the upgrade must not
-            // turn an already-current package into a failure over an
-            // index it cannot reach (#2835 round 4). A selection that
-            // does not serve still reports the failure.
-            if let Some(selected) = selected_version {
-                let serving = listed.packages.iter().any(|info| {
-                    info.package.id.to_string() == PACKAGE_ID
-                        && info.package.version.to_string() == selected
-                        && setup_assistant::serves(info)
-                });
-                if serving {
-                    return not_compared_outcome(selected);
+                if plugin_index::is_unlisted_for_core(&error)
+                    || matches!(error, Error::IndexPlatformUnsupported { .. })
+                {
+                    // No entry fits this core or this platform: the index does not
+                    // publish the package for this host yet.
+                    return not_published(core, selected_version);
                 }
+                // No listing could be read (the index is unreachable or
+                // unreadable). A serving selection stays `current` — not
+                // compared, never `failed` — because the upgrade must not
+                // turn an already-current package into a failure over an
+                // index it cannot reach (#2835 round 4). A selection that
+                // does not serve still reports the failure.
+                if let Some(selected) = selected_version {
+                    let serving = listed.packages.iter().any(|info| {
+                        info.package.id.to_string() == PACKAGE_ID
+                            && info.package.version.to_string() == selected
+                            && setup_assistant::serves(info)
+                    });
+                    if serving {
+                        return not_compared_outcome(selected, &error);
+                    }
+                }
+                return failed(error.to_string());
             }
-            return failed(error.to_string());
-        }
-    };
+        };
     let version = resolved.version.to_string();
     let digest = resolved.digest.as_str().to_owned();
     match setup_assistant::decide(&listed.packages, &resolved) {
@@ -245,9 +246,14 @@ async fn install(
         Decision::Revoked(detail) => failed_for(&version, detail),
         Decision::Held(hold) => held_outcome_for(&version, hold),
         Decision::Install { replaces } => {
-            match setup_assistant::install(&mut client, &version, &digest, options.index_url, None)
-                .await
-            {
+            if let Err(error) = setup_assistant::can_install_context(&mut client).await {
+                return failed_for(&version, error.to_string());
+            }
+            let staged = match plugin_index::stage_selected(selection).await {
+                Ok(staged) => staged,
+                Err(error) => return failed_for(&version, error.to_string()),
+            };
+            match setup_assistant::install_staged(&mut client, &digest, staged).await {
                 Ok(()) => installed_outcome(version, digest, replaces),
                 Err(failure) => {
                     // An install that restored a faulted root changed the
@@ -401,7 +407,7 @@ fn current_outcome(installed: &str, listed: &str) -> AssistantInstall {
 /// The `current` outcome when no listing could be read: the serving
 /// selection is reported as it stands, not compared against any listing.
 /// Carries the selected version so `mark_outdated` finds nothing newer.
-fn not_compared_outcome(selected: &str) -> AssistantInstall {
+fn not_compared_outcome(selected: &str, cause: &Error) -> AssistantInstall {
     AssistantInstall {
         result: AssistantInstallResult::Current,
         version: Some(selected.to_owned()),
@@ -409,8 +415,7 @@ fn not_compared_outcome(selected: &str) -> AssistantInstall {
         replaced_version: None,
         replaced_digest: None,
         detail: Some(format!(
-            "the installed {PACKAGE_ID} {selected} is left as it is: not compared, \
-             no readable plugin index"
+            "the installed {PACKAGE_ID} {selected} is left as it is: not compared: {cause}"
         )),
         command: Some(UPDATE_COMMAND.to_owned()),
     }

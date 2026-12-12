@@ -623,17 +623,17 @@ pub(crate) fn core_mismatch_note(
         return None;
     }
     let remedy = match listed {
-        Some(listed) => format!(
+        Some(listed) if listed != bundle => format!(
             "; run `pohunek plugin select {ASSISTANT_PACKAGE}@{listed}` to use \
              the version the index lists for this daemon's core"
         ),
-        None => String::new(),
+        _ => String::new(),
     };
     Some(format!(
         "the assistant package {ASSISTANT_PACKAGE} {bundle} is built for core \
          {bundle_major}.{bundle_minor} but the daemon that serves it is core \
-         {daemon_major}.{daemon_minor}; it still runs, but content built for this \
-         daemon's core may know newer daemon behaviour{remedy}",
+         {daemon_major}.{daemon_minor}; it still runs, but its content may use \
+         behaviour of the newer core that this daemon does not have{remedy}",
         bundle_major = bundle_core.0,
         bundle_minor = bundle_core.1,
         daemon_major = daemon_core.0,
@@ -694,6 +694,28 @@ pub(crate) async fn install(
     let staged = plugin_index::stage(&wanted, index_url, daemon_core)
         .await
         .map_err(|error| failure(error.to_string()))?;
+    install_staged(client, digest, staged).await
+}
+
+/// Whether the daemon can authorize a context-package install through
+/// the index. Callers run this before staging an archive, so a daemon
+/// without the capability never costs an archive fetch.
+pub(crate) async fn can_install_context(client: &mut Client) -> Result<(), CliError> {
+    require_context_install(client).await
+}
+
+/// Install a package staged from an already-fetched index selection, so
+/// the index is fetched once for the resolve and the install. The caller
+/// has already run [`can_install_context`] before staging.
+pub(crate) async fn install_staged(
+    client: &mut Client,
+    digest: &str,
+    staged: plugin_index::Staged,
+) -> Result<(), InstallFailure> {
+    let failure = |detail: String| InstallFailure {
+        detail,
+        root_restored: false,
+    };
     if staged.resolved.digest.as_str() != digest {
         return Err(failure(format!(
             "the index now lists digest {} for {}, not the previewed {digest}; nothing was installed",
