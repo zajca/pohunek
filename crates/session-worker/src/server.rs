@@ -56,7 +56,10 @@ use tokio_util::task::TaskTracker;
 use tracing::{event, Level};
 
 mod forwarded_identity;
+mod hook_peer;
 mod launch_claim;
+
+use hook_peer::{attest_hook_reporter, hook_claim_valid, AttestedReporter};
 
 use launch_claim::verify_launch_claim;
 #[cfg(test)]
@@ -4862,8 +4865,22 @@ where
                     return write_refusal(writer).await;
                 }
             };
+            let attested = match attest_hook_reporter(
+                peer,
+                Reporter {
+                    pid,
+                    start_identity,
+                },
+            ) {
+                Ok(attested) => attested,
+                Err(reason) => {
+                    reject_identity(&shared, "identity_report", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
+            let lock_started = Instant::now();
             let mut state = shared.state.lock().await;
-            identity_timing.lock_wait = answer_started.elapsed();
+            identity_timing.lock_wait = lock_started.elapsed();
             let current_runtime = state.worker_instance_id.as_ref().map(ToString::to_string);
             let admitted = admit_hook(
                 state.hook_schema,
@@ -4902,8 +4919,7 @@ where
                     "identity_report",
                     peer,
                     ancestry,
-                    pid,
-                    start_identity,
+                    &attested,
                     root_identity.pid,
                 ) && root_report_from_root(&shared, peer, pid, &root_identity);
                 let reporting = Reporter {
@@ -5131,6 +5147,19 @@ where
                     return write_refusal(writer).await;
                 }
             };
+            let attested = match attest_hook_reporter(
+                peer,
+                Reporter {
+                    pid,
+                    start_identity,
+                },
+            ) {
+                Ok(attested) => attested,
+                Err(reason) => {
+                    reject_identity(&shared, "identity_release", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let mut state = shared.state.lock().await;
             let current_runtime = state.worker_instance_id.as_ref().map(ToString::to_string);
             let admitted = admit_hook(
@@ -5158,8 +5187,7 @@ where
                     "identity_release",
                     peer,
                     ancestry,
-                    pid,
-                    start_identity,
+                    &attested,
                     root_identity.pid,
                 ) && root_report_from_root(&shared, peer, pid, &root_identity);
                 // A `/clear` ends the session and starts it again in the same
@@ -5258,6 +5286,19 @@ where
             agent_type,
         } => {
             let occurred_at_ms = unix_ms();
+            let attested = match attest_hook_reporter(
+                peer,
+                Reporter {
+                    pid,
+                    start_identity,
+                },
+            ) {
+                Ok(attested) => attested,
+                Err(reason) => {
+                    reject_identity(&shared, "subagent_start", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let mut state = shared.state.lock().await;
             let current_runtime = state.worker_instance_id.as_ref().map(ToString::to_string);
             let admitted = admit_hook(
@@ -5298,8 +5339,7 @@ where
                         "subagent_start",
                         peer,
                         schema.ancestry,
-                        pid,
-                        start_identity,
+                        &attested,
                         pty.identity().pid,
                     )
                 })
@@ -5364,6 +5404,19 @@ where
             outcome,
         } => {
             let occurred_at_ms = unix_ms();
+            let attested = match attest_hook_reporter(
+                peer,
+                Reporter {
+                    pid,
+                    start_identity,
+                },
+            ) {
+                Ok(attested) => attested,
+                Err(reason) => {
+                    reject_identity(&shared, "subagent_stop", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let mut state = shared.state.lock().await;
             let current_runtime = state.worker_instance_id.as_ref().map(ToString::to_string);
             let admitted = admit_hook(
@@ -5399,8 +5452,7 @@ where
                         "subagent_stop",
                         peer,
                         schema.ancestry,
-                        pid,
-                        start_identity,
+                        &attested,
                         pty.identity().pid,
                     )
                 })
@@ -5446,7 +5498,20 @@ where
             }
         }
         HookRequest::SubagentSnapshot(snapshot) => {
-            let ok = apply_subagent_snapshot(&shared, snapshot, peer).await?;
+            let attested = match attest_hook_reporter(
+                peer,
+                Reporter {
+                    pid: snapshot.pid,
+                    start_identity: snapshot.start_identity,
+                },
+            ) {
+                Ok(attested) => attested,
+                Err(reason) => {
+                    reject_identity(&shared, "subagent_snapshot", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
+            let ok = apply_subagent_snapshot(&shared, snapshot, &attested, peer).await?;
             return writer
                 .write(&HookResponse {
                     ok,
@@ -5471,8 +5536,22 @@ where
                     return write_refusal(writer).await;
                 }
             };
+            let attested = match attest_hook_reporter(
+                peer,
+                Reporter {
+                    pid,
+                    start_identity,
+                },
+            ) {
+                Ok(attested) => attested,
+                Err(reason) => {
+                    reject_identity(&shared, "prompt_accepted", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let ok = apply_prompt_accepted(
                 &shared,
+                &attested,
                 PromptAcceptedClaim {
                     worker_instance_id: &worker_instance_id,
                     provider: &provider,
@@ -5503,6 +5582,19 @@ where
             sequence,
             params,
         } => {
+            let attested = match attest_hook_reporter(
+                peer,
+                Reporter {
+                    pid,
+                    start_identity,
+                },
+            ) {
+                Ok(attested) => attested,
+                Err(reason) => {
+                    reject_identity(&shared, "notification_create", reason, peer);
+                    return write_refusal(writer).await;
+                }
+            };
             let line = {
                 let state = shared.state.lock().await;
                 let current_runtime = state.worker_instance_id.as_ref().map(ToString::to_string);
@@ -5527,8 +5619,7 @@ where
                             "notification_create",
                             peer,
                             schema.ancestry,
-                            pid,
-                            start_identity,
+                            &attested,
                             pty.identity().pid,
                         )
                     })
@@ -5635,6 +5726,7 @@ struct PromptAcceptedClaim<'a> {
 /// report is logged and answered `ok: false`.
 async fn apply_prompt_accepted(
     shared: &Shared,
+    attested: &AttestedReporter,
     claim: PromptAcceptedClaim<'_>,
     peer: &PeerContext,
 ) -> bool {
@@ -5665,8 +5757,7 @@ async fn apply_prompt_accepted(
                 "prompt_accepted",
                 peer,
                 schema.ancestry,
-                claim.reporter.pid,
-                claim.reporter.start_identity,
+                attested,
                 root.pid,
             ) && root_report_from_root(shared, peer, claim.reporter.pid, &root)
         })
@@ -5761,6 +5852,7 @@ fn micros(duration: Duration) -> u64 {
 async fn apply_subagent_snapshot(
     shared: &Shared,
     request: SnapshotRequest,
+    attested: &AttestedReporter,
     peer: &PeerContext,
 ) -> Result<bool, WorkerError> {
     let occurred_at_ms = unix_ms();
@@ -5799,8 +5891,7 @@ async fn apply_subagent_snapshot(
                 "subagent_snapshot",
                 peer,
                 schema.ancestry,
-                request.pid,
-                request.start_identity,
+                attested,
                 pty.identity().pid,
             )
         })
@@ -7656,35 +7747,6 @@ fn validate_hook_process(
     Ok(())
 }
 
-/// Returns whether the connecting peer may speak for the reported process.
-///
-/// A report is accepted only from the subject itself or from a process it
-/// spawned, which is the shape every shipped hook already has: Codex and Claude
-/// run their hook as a child of the agent whose id they report, and the pinned
-/// Hermes plugin reports from the agent process. Binding a claim to the process
-/// that vouches for it keeps an unrelated command in the same terminal from
-/// rewriting another process's identity, which matters because the PTY root's
-/// environment carries the worker instance id and the private socket path to everything
-/// the operator runs.
-///
-/// The ancestry walk reads live parent links, so the relationship holds only
-/// while the chain is alive. A reporter whose intermediate parent has exited is
-/// reparented out of the subject's subtree and is rejected, which is the
-/// conservative direction and stays distinguishable through its own reason code.
-///
-/// The stricter `peer == subject` binding belongs to the explicit in-process
-/// identity mode in <https://github.com/zajca/pohunek/issues/52>, which can
-/// demand it on a wire shape of its own without breaking child hooks. A session
-/// whose launch rule is the frozen root already demands it for a report naming
-/// the PTY root, in [`root_report_from_root`].
-fn peer_vouches_for(peer: &PeerContext, subject: u32) -> Result<bool, WorkerError> {
-    let peer_pid = peer.identity().pid;
-    if peer_pid == subject {
-        return Ok(true);
-    }
-    is_descendant(peer_pid, subject)
-}
-
 /// Re-reads the kernel peer before one control request is dispatched.
 ///
 /// Capture runs once per connection, so checking only at acquisition would let a
@@ -7741,11 +7803,13 @@ fn authorize_data_frame(
     }
 }
 
-/// Returns why a hook claim is inadmissible before its process is inspected.
+/// Returns why a hook claim is inadmissible under the state lock.
 ///
-/// The schema verdict, runtime generation, and runtime phase are the rules
-/// every hook variant shares. Reporting them as distinct codes is what lets
-/// an operator tell a stale hook from a rejected one.
+/// The reporting peer is attested before the lock is taken (see
+/// [`hook_peer`]); this check covers the state-dependent verdicts the schema,
+/// runtime generation, and runtime phase share across every hook variant.
+/// Reporting them as distinct codes is what lets an operator tell a stale
+/// hook from a rejected one.
 fn hook_claim_admissible(
     schema_rejection: Option<RejectReason>,
     runtime_matches: bool,
@@ -7761,49 +7825,6 @@ fn hook_claim_admissible(
         return Some(RejectReason::PhaseNotRunning);
     }
     None
-}
-
-/// Validates one hook claim end to end and records why it was rejected.
-///
-/// Combines the peer binding with the existing reported-process rules so every
-/// hook variant applies both, and emits exactly one payload-free event naming
-/// the stable reason.
-fn hook_claim_valid(
-    shared: &Shared,
-    operation: &'static str,
-    peer: &PeerContext,
-    ancestry: AncestryMatcher,
-    pid: u32,
-    start_identity: u64,
-    root_pid: u32,
-) -> bool {
-    if let Err(reason) = authorize_hook_report(peer, pid) {
-        reject_identity(shared, operation, reason, peer);
-        return false;
-    }
-    if validate_hook_process(ancestry, pid, start_identity, root_pid).is_err() {
-        reject_identity(
-            shared,
-            operation,
-            RejectReason::ReportedProcessInvalid,
-            peer,
-        );
-        return false;
-    }
-    true
-}
-
-/// Rejects a hook whose peer cannot be bound to the process it reports.
-///
-/// Runs before any journal mutation, and re-reads the kernel answer first so a
-/// peer that changed since the connection was accepted cannot slip through.
-fn authorize_hook_report(peer: &PeerContext, subject: u32) -> Result<(), RejectReason> {
-    peer.reverify()?;
-    if peer_vouches_for(peer, subject).map_err(|_error| RejectReason::ReportedProcessInvalid)? {
-        Ok(())
-    } else {
-        Err(RejectReason::PeerOutsideSubject)
-    }
 }
 
 async fn scoped_pty(
