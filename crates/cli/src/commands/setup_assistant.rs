@@ -685,6 +685,9 @@ pub(crate) async fn install(
         detail,
         root_restored: false,
     };
+    require_context_install(client)
+        .await
+        .map_err(|error| failure(error.to_string()))?;
     let pinned = protocol::PackageVersion::parse(version)
         .map_err(|error| failure(format!("the previewed version is invalid: {error}")))?;
     let wanted = request(Some(&pinned)).map_err(|error| failure(error.to_string()))?;
@@ -694,8 +697,16 @@ pub(crate) async fn install(
     install_staged(client, digest, staged).await
 }
 
+/// Whether the daemon can authorize a context-package install through
+/// the index. Callers run this before staging an archive, so a daemon
+/// without the capability never costs an archive fetch.
+pub(crate) async fn can_install_context(client: &mut Client) -> Result<(), CliError> {
+    require_context_install(client).await
+}
+
 /// Install a package staged from an already-fetched index selection, so
-/// the index is fetched once for the resolve and the install.
+/// the index is fetched once for the resolve and the install. The caller
+/// has already run [`can_install_context`] before staging.
 pub(crate) async fn install_staged(
     client: &mut Client,
     digest: &str,
@@ -705,9 +716,6 @@ pub(crate) async fn install_staged(
         detail,
         root_restored: false,
     };
-    require_context_install(client)
-        .await
-        .map_err(|error| failure(error.to_string()))?;
     if staged.resolved.digest.as_str() != digest {
         return Err(failure(format!(
             "the index now lists digest {} for {}, not the previewed {digest}; nothing was installed",

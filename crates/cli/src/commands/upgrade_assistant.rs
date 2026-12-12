@@ -246,6 +246,9 @@ async fn install(
         Decision::Revoked(detail) => failed_for(&version, detail),
         Decision::Held(hold) => held_outcome_for(&version, hold),
         Decision::Install { replaces } => {
+            if let Err(error) = setup_assistant::can_install_context(&mut client).await {
+                return failed_for(&version, error.to_string());
+            }
             let staged = match plugin_index::stage_selected(selection).await {
                 Ok(staged) => staged,
                 Err(error) => return failed_for(&version, error.to_string()),
