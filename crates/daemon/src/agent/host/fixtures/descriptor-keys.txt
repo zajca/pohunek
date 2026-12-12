@@ -255,3 +255,5 @@ runtime runtime.version_probe.parser variant:semver-v1 - baseline
 runtime runtime.version_probe.parser variant:semver-line-v1 - baseline
 runtime runtime.version_probe.parser variant:semver-revision-line-v1 - version-probe-revision-v1
 runtime runtime.version_probe.parser variant:semver-prerelease-line-v1 - version-probe-prerelease-v1
+manifest program_status.authority_from string optional program-status-gate-v1
+manifest rules[].below_authority bool optional program-status-gate-v1

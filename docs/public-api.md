@@ -842,7 +842,7 @@ Errors use the error contract below. Every code has fixed message and
 | `integration_agent_skill_foreign` | `configuration` | A skill named `pohunek` exists in the skill location without a valid ownership marker; it was left as found (in an install report's `skill.error`). |
 | `integration_agent_skill_modified` | `configuration` | The installed skill was edited since Pohunek wrote it; it was left as found (in an install report's `skill.error`). |
 | `integration_agent_skill_unsafe` | `configuration` | A link, a foreign owner or a group- or world-writable directory lies on the skill location, or the skill could not be written safely; nothing was followed (in an install report's `skill.error`). |
-| `runtime_feature_unsupported` | `runtime` | The descriptor's `requires` names a runtime feature this core does not implement, or the descriptor uses a key or compiled parser or handler id of a feature it does not list in `requires`; nothing was recorded. |
+| `runtime_feature_unsupported` | `runtime` | The descriptor's `requires` names a runtime feature this core does not implement, or the descriptor (or the detection manifest it names) uses a key or compiled parser or handler id of a feature it does not list in `requires`; nothing was recorded. |
 
 ### Rejected Store Lines
 

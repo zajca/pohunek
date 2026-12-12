@@ -2001,10 +2001,10 @@ fn check_floor_reports_a_declared_floor_above_the_computed_one() {
 #[test]
 fn check_floor_refuses_manifest_keys_no_gate_enforces() {
     let tooling = Tooling::new();
-    // `authority_from` belongs to `program-status-gate-v1` on paper, but the
-    // loader does not enforce that ownership (ruling R3), and the 0.40.x
-    // manifest structs are `deny_unknown_fields`. A `[fork]` table is present
-    // so only the manifest key raises the floor.
+    // The 0.40.x manifest structs are `deny_unknown_fields`, so they refuse
+    // a manifest that holds `authority_from` outright, whatever `requires`
+    // says. A `[fork]` table is present so only the manifest key raises the
+    // floor (floor rule R3).
     let manifest = "[program_status]\napp = \"fixture\"\nauthority_from = \"0.41.0\"\n";
     let (archive, digest) =
         floor_archive(&tooling, "manifest-r3.tar.zst", true, None, Some(manifest));

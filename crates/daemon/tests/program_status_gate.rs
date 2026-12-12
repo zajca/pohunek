@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use package::version_probe::ProbeVersion;
-use pohunek_daemon::agent::host::InputReadiness;
+use package::{build_archive, read_archive, ArchiveEntry, Limits};
+use pohunek_daemon::agent::host::{descriptor_from_archive, InputReadiness};
 use pohunek_daemon::detect::{
     ActivityTransition, DetectionConfig, Detector, DetectorConfig, GateReason, Manifest,
 };
@@ -363,4 +364,138 @@ fn a_reconfigure_with_the_same_release_keeps_the_gate_open() {
     assert!(harness.detector.authority_gate().open);
     harness.feed(&record(SYNTHETIC_APP, "working"));
     assert!(harness.record_held());
+}
+
+/// The descriptor a package scenario archives, with `@REQUIRES@` replaced by
+/// the `requires` line under test (or nothing).
+const GATE_DESCRIPTOR: &str = r#"schema = 1
+id = "acme.runtime.pi"
+version = "1.0.0"
+runtime_api = 1
+@REQUIRES@
+[runtime]
+id = "pi"
+name = "Pi"
+program = "/bin/sh"
+args = ["--model", "fast"]
+detect_manifest = "detect.toml"
+prompt_arg = true
+
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+
+[resume]
+supported = true
+reference_kind = "id"
+args = ["--session", "{reference}"]
+
+[fork]
+supported = true
+args = ["--fork", "{reference}"]
+
+[native_reference]
+strategy = "assigned"
+launch_args = ["--session-id", "{reference}"]
+
+[native_reference.existence]
+check = "none"
+"#;
+
+/// A manifest that declares the gate and marks a rule `below_authority`.
+const AUTHORITY_GATE_MANIFEST: &str = r#"[program_status]
+app = "fixture"
+answer_probe = true
+authority_from = "1.2.0"
+
+[[rules]]
+id = "working"
+state = "working"
+priority = 100
+region = "whole_recent"
+contains = "working on it"
+below_authority = true
+"#;
+
+/// A manifest that declares the gate with no rule below it.
+const AUTHORITY_FROM_ONLY_MANIFEST: &str = r#"[program_status]
+app = "fixture"
+answer_probe = true
+authority_from = "1.2.0"
+
+[[rules]]
+id = "working"
+state = "working"
+priority = 100
+region = "whole_recent"
+contains = "working on it"
+"#;
+
+/// A published-shape manifest: a `[program_status]` table with no gate keys.
+const PLAIN_PROGRAM_STATUS_MANIFEST: &str = r#"[program_status]
+app = "fixture"
+answer_probe = true
+
+[[rules]]
+id = "working"
+state = "working"
+priority = 100
+region = "whole_recent"
+contains = "working on it"
+"#;
+
+fn gate_entries(requires: &str, manifest: &str) -> Vec<ArchiveEntry> {
+    vec![
+        ArchiveEntry {
+            path: "runtime.toml".to_owned(),
+            contents: GATE_DESCRIPTOR.replace("@REQUIRES@", requires).into_bytes(),
+            executable: false,
+        },
+        ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            contents: manifest.as_bytes().to_vec(),
+            executable: false,
+        },
+    ]
+}
+
+/// The verdict `package.install` validation gives a gate package, through the
+/// same archive parser the install path runs.
+fn gate_verdict(requires: &str, manifest: &str) -> Result<(), String> {
+    let entries = gate_entries(requires, manifest);
+    let bytes = build_archive(&entries, &Limits::DEFAULT).expect("the archive builds");
+    let digest = read_archive(&bytes, &Limits::DEFAULT)
+        .expect("the archive reads")
+        .digest()
+        .clone();
+    descriptor_from_archive(&entries, &digest)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// The gate keys belong to the feature: without it the package is refused the
+/// way a core that does not know the feature refuses it. The rule key on its
+/// own (its manifest also declares `authority_from`, as the parser requires)
+/// and `authority_from` on its own are each refused; a manifest without
+/// either key installs without the feature, as a published shape does.
+#[test]
+fn a_manifest_with_authority_from_installs_only_with_its_feature() {
+    for (name, manifest) in [
+        ("authority-and-rule", AUTHORITY_GATE_MANIFEST),
+        ("authority-only", AUTHORITY_FROM_ONLY_MANIFEST),
+    ] {
+        let refused = gate_verdict("", manifest).expect_err("the gate keys need their feature");
+        assert!(
+            refused.contains("program-status-gate-v1"),
+            "{name}: {refused}"
+        );
+    }
+    gate_verdict(
+        "requires = [\"program-status-gate-v1\"]",
+        AUTHORITY_GATE_MANIFEST,
+    )
+    .expect("the descriptor that requires the feature installs");
+    gate_verdict("", PLAIN_PROGRAM_STATUS_MANIFEST)
+        .expect("a manifest without the gate keys installs without the feature");
 }
