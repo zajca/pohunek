@@ -84,7 +84,7 @@ pub const ENV_TEST_CORE_VERSION: &str = "POHUNEK_TEST_CORE_VERSION";
 /// Every managed daemon hook asset carries this version marker. It is exposed
 /// through `protocol` because CLI and SDK consumers need the same expected value
 /// without linking the daemon implementation.
-pub const EXPECTED_INTEGRATION_VERSION: u32 = 19;
+pub const EXPECTED_INTEGRATION_VERSION: u32 = 20;
 
 /// Parameters for `integration.install`.
 ///
