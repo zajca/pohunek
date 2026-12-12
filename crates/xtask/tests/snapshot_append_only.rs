@@ -11,7 +11,7 @@
 //! required row needs an optional parent appended in the same change at a
 //! path the merge base holds no row for.
 
-// Rust guideline compliant 2026-12-11
+// Rust guideline compliant 2026-12-12
 
 use std::fs;
 

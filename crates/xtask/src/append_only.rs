@@ -32,7 +32,7 @@
 //! introduces it has nothing to be a prefix of. A missing head file fails, and
 //! a base revision with no merge base is a usage error, never a pass.
 
-// Rust guideline compliant 2026-12-11
+// Rust guideline compliant 2026-12-12
 
 use std::fs;
 use std::path::Path;
