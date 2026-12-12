@@ -327,10 +327,12 @@ fn a_session_removed_before_the_reconnect_probe_ends_the_remote_attach() {
     let scene = Scene::with_removed_before_probe(false, true);
     // The scenario drives no terminal behavior (no key, no resize, no
     // session bytes), and the removed line it asserts on is an `eprintln!`
-    // immediately before exit: collect stdout and stderr through pipes,
-    // which retain buffered bytes until EOF on every platform, instead of
-    // a PTY master that can drop the unread line on macOS after the slave
-    // closes (zajca/pohunek#2872, same shape as #2865).
+    // immediately before exit. This file is Linux-only
+    // (`cfg(target_os = "linux")` above), where the PTY kept that line in
+    // the #2865 delayed-reader probe (5/5) — there is no red proof here.
+    // Pipes are used anyway for consistency with the `attach_ended_refused`
+    // harness after #2872: buffered bytes survive in a pipe until EOF,
+    // and the assertion never depends on PTY read scheduling.
     let mut command = scene.command();
     command
         .stdin(Stdio::piped())
