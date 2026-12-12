@@ -554,7 +554,11 @@ Doctor verifies the stored copy: `current`, `stale`, `package_index_expired`,
 `package_index_invalid`, `package_index_state_unreadable`, `not_refreshed` (an index-origin
 package and no stored copy), `package_revoked` (index-provenance delisting only: fail for the selected
 version of an id, warn for an unselected one a profile pin or session still references, silent for
-an unreferenced one; catalog-provenance bundled runtimes are never checked here), or
+an unreferenced one; when the selected version is revoked and the verified index admits only
+lower versions for this host's core and platform, the fail detail names
+`pohunek plugin install <id>@<highest admitted> --yes` followed by
+`pohunek plugin select <id> --version <highest admitted>` instead of `pohunek plugin update`,
+which refuses a downgrade; catalog-provenance bundled runtimes are never checked here), or
 `runtime_id_reserved_by_official` (local-provenance holder of a reserved id).
 
 **Install-time authorization.** `VerifiedIndex::authorize` takes the entry

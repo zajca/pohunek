@@ -40,7 +40,7 @@ use serde_json::Value;
 use super::plugin_catalog_install::{Anchor, Channel, Install};
 
 /// Package id and runtime id of the indexed fixture package.
-const PACKAGE_ID: &str = "pohunek.runtime.idxfix";
+pub(super) const PACKAGE_ID: &str = "pohunek.runtime.idxfix";
 const RUNTIME: &str = "idxfix";
 
 /// Program the fixture runtime launches; it only has to exist.
@@ -163,7 +163,7 @@ fn archive_of(package: &str, runtime: &str, version: &str) -> Archive {
 }
 
 /// What the signed index lists for one archive.
-struct Listing {
+pub(super) struct Listing {
     archive: Archive,
     package: &'static str,
     runtime: &'static str,
@@ -521,14 +521,14 @@ fn write_response(
 }
 
 /// A daemon with the index channel, the signing keys and a loopback server.
-struct Rig {
-    install: Install,
+pub(super) struct Rig {
+    pub(super) install: Install,
     keys: Keys,
     server: Server,
 }
 
 impl Rig {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let keys = Keys::new();
         let channel = keys.channel();
         let install = Install::start_with_channel(
@@ -547,7 +547,7 @@ impl Rig {
     }
 
     /// Serves `listings` as the signed index and each archive at `/<version>.tar.zst`.
-    fn publish(&self, listings: &[Listing]) {
+    pub(super) fn publish(&self, listings: &[Listing]) {
         let entries: Vec<_> = listings.iter().map(Listing::entry).collect();
         self.server
             .set(INDEX_PATH, Route::Body(self.keys.signed(entries.clone())));
@@ -570,7 +570,7 @@ impl Rig {
     }
 
     /// A listing whose archive is served by this rig's server.
-    fn listing(&self, version: &'static str) -> Listing {
+    pub(super) fn listing(&self, version: &'static str) -> Listing {
         Listing::new(version, self.server.url(&archive_path(version)))
     }
 
@@ -579,7 +579,7 @@ impl Rig {
     }
 
     /// `pohunek plugin install <arguments> --index-url <server> --yes --json`.
-    async fn install(&self, source: &str, extra: &[&str]) -> (i32, Value) {
+    pub(super) async fn install(&self, source: &str, extra: &[&str]) -> (i32, Value) {
         let url = self.index_url();
         let mut arguments = vec!["plugin", "install", source, "--index-url", &url];
         arguments.extend_from_slice(extra);
@@ -737,7 +737,7 @@ impl Rig {
     }
 
     /// A refresh from the schema 1 document that must succeed.
-    async fn refresh(&self) -> Value {
+    pub(super) async fn refresh(&self) -> Value {
         let (code, document) = self.refresh_from(&self.index_url(), &[]).await;
         assert_eq!(code, 0, "{document}");
         document
@@ -771,7 +771,7 @@ impl Rig {
     }
 
     /// The `plugin_index` check of `pohunek doctor`: exit code, status, detail.
-    async fn doctor_index(&self) -> (i32, String, String) {
+    pub(super) async fn doctor_index(&self) -> (i32, String, String) {
         let (code, document) = self.install.json(&["doctor"]).await;
         let check = document["ok"]["checks"]
             .as_array()
@@ -831,7 +831,7 @@ impl Rig {
     }
 
     /// Versions of the installed packages, selected ones marked.
-    async fn selected_versions(&self) -> Vec<String> {
+    pub(super) async fn selected_versions(&self) -> Vec<String> {
         self.install
             .packages()
             .await

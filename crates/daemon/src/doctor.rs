@@ -1414,11 +1414,20 @@ fn plugin_index_check(
         }
     }
     if let Some((id, ver)) = failed {
-        return check(
-            CHECK,
-            DoctorStatus::Fail,
-            &format!("package_revoked: {id}@{ver}: run `pohunek plugin update {id}` or remove it"),
-        );
+        let detail = match admitted_below_selected(verified.entries(), &id, &ver) {
+            Some(lower) => format!(
+                "package_revoked: {id}@{ver}: the index admits only {lower} for this host; \
+                 `pohunek plugin update` does not downgrade, so run \
+                 `pohunek plugin install {id}@{lower} --yes`, then \
+                 `pohunek plugin select {id} --version {lower}`, or remove it"
+            ),
+            None => {
+                format!(
+                    "package_revoked: {id}@{ver}: run `pohunek plugin update {id}` or remove it"
+                )
+            }
+        };
+        return check(CHECK, DoctorStatus::Fail, &detail);
     }
     if let Some((id, ver)) = warned {
         return check(
@@ -1465,6 +1474,45 @@ fn plugin_index_check(
     } else {
         check(CHECK, DoctorStatus::Warn, STALE)
     }
+}
+
+/// The highest version the verified index admits for this host under `id`,
+/// when every admitted version is below the selected `ver`.
+///
+/// Admitted means the entry supports this daemon's core (read from this
+/// crate's version, reduced to its release triple, so a pre-release build
+/// matches release ranges) and this host's platform, the same predicate
+/// plugin-index selection uses. A
+/// version that is not semantic never orders, so neither side counts: the
+/// caller keeps the plain `plugin update` hint. Returning the highest
+/// admitted version keeps `plugin update` refused for every admitted move
+/// while naming the newest version the host can select instead.
+fn admitted_below_selected(entries: &[package::IndexEntry], id: &str, ver: &str) -> Option<String> {
+    let selected = semver::Version::parse(ver).ok()?;
+    let core = {
+        let parsed = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
+        semver::Version::new(parsed.major, parsed.minor, parsed.patch)
+    };
+    let platform = package::host_platform()?;
+    let mut highest: Option<(semver::Version, String)> = None;
+    for entry in entries {
+        if entry.package_id.as_str() != id || !entry.supports(&core, &platform) {
+            continue;
+        }
+        let Ok(version) = semver::Version::parse(entry.version.as_str()) else {
+            continue;
+        };
+        if !version.cmp_precedence(&selected).is_lt() {
+            return None;
+        }
+        if highest
+            .as_ref()
+            .is_none_or(|(known, _)| version.cmp_precedence(known).is_gt())
+        {
+            highest = Some((version, entry.version.to_string()));
+        }
+    }
+    highest.map(|(_, version)| version)
 }
 
 #[cfg(test)]

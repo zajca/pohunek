@@ -89,6 +89,8 @@ mod plugin_catalog_install;
 mod plugin_cli;
 #[path = "plugin_compat.rs"]
 mod plugin_compat;
+#[path = "plugin_index_doctor_revoked.rs"]
+mod plugin_index_doctor_revoked;
 #[path = "plugin_index_install.rs"]
 mod plugin_index_install;
 #[path = "prompt_link.rs"]
