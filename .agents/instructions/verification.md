@@ -861,7 +861,19 @@ the hermetic test of the committed baseline runs beside it. A file that
 genuinely cannot be split declares the raise with
 `# raised: <path> <count> #<issue> <reason>` in the baseline, which admits
 exactly that count and which the regenerating test drops once the file is
-back below the entry. A discard that cannot be avoided
+back below the entry. The same `docs check` job runs
+`cargo xtask snapshot-append-only --base <the base commit>` beside it: the
+daemon fixture snapshots `features.txt`, `floor-rules.txt` and
+`descriptor-keys.txt` at the merge base must be an exact body prefix of
+the head files (the body is the raw lines from the first data line to
+the last non-empty line; header comments before the first data line and
+blank lines after the body may change), and every required row appended
+to `descriptor-keys.txt` needs an optional parent appended in the same
+change at a path the merge base has no row for (C6), so a row edited,
+moved, inserted inside the body or deleted together with its source
+fails even though the
+in-tree snapshot guard compares the edited pair; the scenarios live in
+`crates/xtask/tests/snapshot_append_only.rs`. A discard that cannot be avoided
 carries `// lifecycle-result-allowed: #<issue> <reason>` on or directly above its
 line; new background work of the registry goes through its tracker
 (`spawn_background`, `spawn_cooperative` or `spawn_transaction`).

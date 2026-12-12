@@ -22,6 +22,8 @@ use serde::Deserializer;
 
 use super::commands::{RawCommand, RawCommandsDocument, RawContextDocument};
 use super::definition::RawDefinition;
+use persisted_shape::descriptor_rows::{ancestors, split_row, unparented_required, SnapshotRow};
+
 use super::features::{
     GateRule, FEATURE_GATES, FEATURE_REQUIRED_KEYS, MANIFEST_COVERED_KEYS, RUNTIME_FEATURES,
 };
@@ -794,12 +796,14 @@ impl Row {
     }
 }
 
+/// The comment that ends the landing block; the one place its literal
+/// lives. `landing_block_end` finds it with `line.trim()`, so leading
+/// and trailing whitespace on the marker line still counts.
+const LANDING_MARKER: &str = "# landing block ends";
+
 /// Parse the snapshot; a malformed row fails with its line number.
 fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
-    let landing_end = text
-        .lines()
-        .position(|line| line.trim() == "# landing block ends")
-        .map_or(0, |index| index + 1);
+    let landing_end = landing_block_end(text);
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line_no = index + 1;
@@ -807,25 +811,8 @@ fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(kind), Some(path), Some(shape), Some(status), Some(origin), extra) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
-            return Err(format!(
-                "descriptor-keys.txt line {line_no}: expected \
-                 `<kind> <path> <shape> <status> <origin>`, found `{line}`"
-            ));
-        };
-        if extra.is_some() {
-            return Err(format!(
-                "descriptor-keys.txt line {line_no}: expected five columns, found `{line}`"
-            ));
-        }
+        let [kind, path, shape, status, origin] = split_row(trimmed)
+            .map_err(|error| format!("descriptor-keys.txt line {line_no}: {error}"))?;
         let Some(kind) = Kind::from_name(kind) else {
             return Err(format!(
                 "descriptor-keys.txt line {line_no}: unknown kind `{kind}`"
@@ -883,33 +870,6 @@ fn item_status(identity: &Derived) -> bool {
         || identity.shape == "recursive"
         || identity.path.ends_with("[]")
         || identity.path.ends_with(".*")
-}
-
-/// The dotted prefixes of `path` from longest to shortest, each proper:
-/// `a.b.c` yields `a.b`, `a`. A prefix that is an array item row also
-/// yields its `[]`-stripped form: `a[].b` yields `a[]`, `a`, so the array
-/// row `a` counts as an ancestor of its item keys (the C6 parent of
-/// `a[].b` is `a`, as with the `owned_helpers` pattern).
-fn ancestors(path: &str) -> Vec<String> {
-    let mut prefixes = Vec::new();
-    let mut rest = path;
-    while let Some(index) = rest.rfind('.') {
-        rest = &rest[..index];
-        prefixes.push(rest.to_owned());
-    }
-    let mut out = Vec::new();
-    for prefix in prefixes {
-        if !out.contains(&prefix) {
-            out.push(prefix.clone());
-        }
-        if let Some(stripped) = prefix.strip_suffix("[]") {
-            let stripped = stripped.to_owned();
-            if !out.contains(&stripped) {
-                out.push(stripped);
-            }
-        }
-    }
-    out
 }
 
 /// Candidates of `path`: itself, then its ancestors, longest first.
@@ -1303,56 +1263,64 @@ fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
             }
         }
     }
-    // C6: a required row after the landing block needs an optional ancestor
-    // row after the block with the same feature (a newly gated table). The
-    // only post-landing row that can satisfy C6 for a new required key is
-    // an earlier, first-at-its-`(kind, path)` row of the same kind and
-    // feature with `optional` status at an ancestor path: any earlier row
-    // at that path — a landing row re-stated after the block (same status,
-    // so C4 skips it), a new shape identity on a landing path (dropping
-    // `deny_unknown_fields` adds `open-table` next to `table`), or an
-    // earlier post-landing row — means the table already exists in a
-    // published descriptor. An array parent counts through its item rows:
-    // `ancestors` yields `X` for `X[].k`, so a newly gated array of tables
-    // with a required item key is accepted.
-    let mut seen: BTreeSet<(Kind, String)> = BTreeSet::new();
-    let first_at_path: BTreeSet<usize> = rows
+    // C6 (necessary condition only): a required row after the landing
+    // block needs an optional ancestor row after the block, before it,
+    // with the same kind and feature, at a path no landing (or earlier
+    // post-landing) row of that kind already occupies — a newly gated
+    // table. The shared predicate judges the landing rows as `before`
+    // and the post-landing rows as `appended`; it reads no version, so
+    // appends never turn it red for rows already in the tree. It is not
+    // sufficient on its own: a parent an earlier change appended after
+    // the landing block satisfies it inside one tree. The merge-base
+    // check `cargo xtask snapshot-append-only` decides whether the
+    // parent is new in this change.
+    let landing: Vec<SnapshotRow<'_>> = rows
         .iter()
-        .filter_map(|row| {
-            seen.insert((row.kind, row.path.clone()))
-                .then_some(row.line)
-        })
+        .filter(|row| row.line <= landing_end)
+        .map(snapshot_row)
         .collect();
-    let post_landing: Vec<&Row> = rows.iter().filter(|row| row.line > landing_end).collect();
-    for row in &post_landing {
-        if row.status != "required" {
-            continue;
-        }
-        let has_new_parent = post_landing.iter().any(|candidate| {
-            candidate.kind == row.kind
-                && candidate.origin == row.origin
-                && candidate.status == "optional"
-                && candidate.line < row.line
-                && first_at_path.contains(&candidate.line)
-                && ancestors(&row.path).contains(&candidate.path)
-        });
-        if !has_new_parent {
-            return Some(format!(
-                "C6: line {} `{}` is required in an existing table; a new required key needs a \
-             newly gated optional parent table with the same feature: this refuses \
-             published descriptors (#2835)",
-                row.line,
-                row.render()
-            ));
-        }
+    let post_landing: Vec<SnapshotRow<'_>> = rows
+        .iter()
+        .filter(|row| row.line > landing_end)
+        .map(snapshot_row)
+        .collect();
+    if let Some(row) = unparented_required(&landing, &post_landing) {
+        return Some(format!(
+            "C6: line {} `{}` is required in an existing table; a new required key \
+             needs a newly gated optional parent table with the same feature: this \
+             refuses published descriptors (#2835). The merge-base check `cargo xtask \
+             snapshot-append-only` decides whether the parent is new in this change",
+            row.line,
+            render_row(row)
+        ));
     }
     None
+}
+
+/// The shared-predicate view of one snapshot row.
+fn snapshot_row(row: &Row) -> SnapshotRow<'_> {
+    SnapshotRow {
+        line: row.line,
+        kind: row.kind.name(),
+        path: &row.path,
+        shape: &row.shape,
+        status: row.status,
+        origin: &row.origin,
+    }
+}
+
+/// The five snapshot columns of one row, as the file stores them.
+fn render_row(row: &SnapshotRow<'_>) -> String {
+    format!(
+        "{} {} {} {} {}",
+        row.kind, row.path, row.shape, row.status, row.origin
+    )
 }
 
 /// Where the landing block ends: the marker line, or 0 when absent.
 fn landing_block_end(text: &str) -> usize {
     text.lines()
-        .position(|line| line.trim() == "# landing block ends")
+        .position(|line| line.trim() == LANDING_MARKER)
         .map_or(0, |index| index + 1)
 }
 
@@ -1500,8 +1468,8 @@ mod tests {
     #[test]
     fn c6_new_array_parent_accepts_required_item_key() {
         // A newly gated array of tables with a required item key (the
-        // `owned_helpers` pattern): `placement.pohunek_new` is the parent
-        // of `placement.pohunek_new[].x`, so C6 accepts the item key.
+        // `owned_helpers` pattern): `placement.pohunek_new` is the parent of
+        // `placement.pohunek_new[].x`, so C6 accepts the item key.
         let extra = [
             (
                 derived_row(Kind::Runtime, "placement.pohunek_new", "array"),
@@ -1528,6 +1496,37 @@ mod tests {
             ancestors("placement.pohunek_new[].x").contains(&"placement.pohunek_new".to_owned()),
             "the array row is an ancestor of its item keys"
         );
+        assert_eq!(
+            guard_violation(&derived, &required, &rows, landing_end),
+            None
+        );
+    }
+
+    #[test]
+    fn c6_released_parent_feature_passes_the_in_tree_side() {
+        // R1u, in-tree side: a required key under a parent an earlier
+        // change appended after the landing block (here named by the
+        // released `placement-v1`) passes the in-tree guard, because the
+        // in-tree rule reads no version. That shape is the bypass
+        // `cargo xtask snapshot-append-only` must refuse against the
+        // merge base (scenario `c6_parent_from_an_earlier_change_fails`
+        // in the xtask snapshot_append_only tests); this test pins that
+        // the daemon side stays green and reads no `since`.
+        let extra = [
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new", "array"),
+                "optional",
+            ),
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new[]", "table"),
+                "optional",
+            ),
+            (
+                derived_row(Kind::Runtime, "placement.pohunek_new[].x", "string"),
+                "required",
+            ),
+        ];
+        let (derived, required, rows, landing_end) = c6_rows(&extra);
         assert_eq!(
             guard_violation(&derived, &required, &rows, landing_end),
             None

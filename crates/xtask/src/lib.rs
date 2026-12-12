@@ -2,6 +2,7 @@
 
 mod affected;
 mod agent_skill;
+pub mod append_only;
 mod attestation;
 mod catalog;
 mod catalog_key;
@@ -549,6 +550,7 @@ where
         TopCommand::Claude { action } => run_claude(action),
         TopCommand::Affected(options) => affected::run(&root, &options),
         TopCommand::FileSize(options) => file_size::run(&root, &options),
+        TopCommand::SnapshotAppendOnly(options) => append_only::run(&root, &options),
         TopCommand::Package { action } => run_package(action),
         TopCommand::Catalog { action } => run_catalog(action),
         TopCommand::Index { action } => run_index(action),
@@ -677,6 +679,19 @@ enum TopCommand {
     /// revision, so a change that grows a file and raises its entry by the same
     /// amount fails instead of passing (split the file by concern instead).
     FileSize(file_size::Options),
+    /// Check that the daemon fixture snapshots are append-only against the
+    /// merge base.
+    ///
+    /// The body of `features.txt`, `floor-rules.txt` and
+    /// `descriptor-keys.txt` at the merge base of `HEAD` and `--base` — the
+    /// raw lines from the first data line to the last non-empty line — must
+    /// be an exact prefix of the head body: rows are appended, never
+    /// edited, moved, inserted inside the body or deleted. For
+    /// `descriptor-keys.txt` every appended required row also needs an
+    /// optional parent row appended in the same change at a path the
+    /// merge base holds no row for (C6 against the merge base).
+    #[command(name = "snapshot-append-only")]
+    SnapshotAppendOnly(append_only::Options),
     /// Build, sign and verify the runtime catalog and its trust anchor.
     ///
     /// A signing key is read only from a file named by `--key-file`: it must

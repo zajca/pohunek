@@ -4665,6 +4665,29 @@ jobs:
           esac
           "$XTASK" file-size "${base[@]}"
 
+      # The daemon fixture snapshots are append-only against the same merge
+      # base: rows are appended, never edited, moved, inserted above or
+      # deleted, so a snapshot edit together with its source cannot pass.
+      - name: Check the snapshots against the merge base
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSHED_FROM: ${{ github.event.before }}
+          NULL_SHA: 0000000000000000000000000000000000000000
+        run: |
+          set -euo pipefail
+          base=()
+          case "$EVENT" in
+            pull_request) base=(--base "$BASE_SHA") ;;
+            push)
+              if [ -n "$PUSHED_FROM" ] && [ "$PUSHED_FROM" != "$NULL_SHA" ]; then
+                base=(--base "$PUSHED_FROM")
+              fi
+              ;;
+          esac
+          "$XTASK" snapshot-append-only "${base[@]}"
+
       - name: plugin features-check
         timeout-minutes: 10
         run: '"$XTASK" plugin features-check'

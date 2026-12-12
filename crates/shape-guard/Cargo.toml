@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Dev-dependency-only helpers of the persisted-shape guard tests: key and string-leaf collection, enum registry classification, snapshot comparison and the unit_values!/data_values! macros."
+description = "Dev-dependency-only helpers of the persisted-shape guard tests: key and string-leaf collection, enum registry classification, snapshot comparison and the unit_values!/data_values! macros; also the shared descriptor-row C6 predicate used by the daemon guard and by cargo xtask (a workspace tool, never a shipped binary)."
 publish = false
 
 [lib]
