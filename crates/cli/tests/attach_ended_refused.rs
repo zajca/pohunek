@@ -17,12 +17,23 @@
 //! removed before or during a reconnect must end the attach at once, while a
 //! daemon restart is still retried until the window ends).
 //!
-//! The two refusal-only modes collect the CLI's output through pipes, not a
-//! PTY: those scenarios never drive terminal behavior, and a PTY master that
-//! is read only after the slave closed loses unread output on macOS (the
-//! first read returns `EIO` and discards the buffered line), which flaked
-//! zajca/pohunek#2865 with an empty refusal text. Pipe reads retain buffered
-//! bytes until EOF on every platform.
+//! Every scenario collects the CLI's output through pipes, not a PTY: none
+//! of them drives terminal behavior (no key is typed, no resize is sent,
+//! the fixture sends no session bytes), and the line each scenario asserts
+//! on is an `eprintln!` immediately before the process exits. A PTY master
+//! that is read only after the slave closed loses unread output on macOS
+//! (the first read returns `EIO` and discards the buffered line), which
+//! flaked zajca/pohunek#2865 with an empty refusal text and kept the same
+//! race on every remaining PTY scenario here (zajca/pohunek#2872). Pipe
+//! reads retain buffered bytes until EOF on every platform, and the reader
+//! threads are joined before the output is asserted, so the assertion
+//! never races a late chunk. The piped stdin is held open and never
+//! written: closing it early would shut the stream's write half down and
+//! end the attach as `InputClosed` instead of through the stream EOF under
+//! test. A non-TTY stdout also skips the menu modal, the status
+//! subscription, and the program-status reports; the post-EOF request
+//! sequences the assertions check are control-connection RPCs and do not
+//! depend on any of those.
 
 // Rust guideline compliant 2026-12-12
 
@@ -39,7 +50,6 @@ use std::thread;
 
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::wait::poll_until;
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use protocol::{ErrorClass, ProtocolError, Request, Response, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
@@ -48,12 +58,6 @@ const SESSION_ID: &str = "s-attach-ended-refused";
 
 /// Stream id the fixture daemon hands out for the first attach.
 const STREAM_ID: &str = "attach-ended-refused-stream";
-
-/// Terminal size of the PTY scenario: rows must clear the status modal floor.
-const TERMINAL_ROWS: u16 = 24;
-
-/// Terminal width of the PTY scenario.
-const TERMINAL_COLS: u16 = 80;
 
 /// Read buffer for the threads that collect a piped CLI's output.
 const PIPE_READ_CHUNK: usize = 4096;
@@ -247,8 +251,10 @@ impl Fixture {
     }
 }
 
-/// Kills the CLI if the scenario fails before it exits.
-struct CliProcess(Box<dyn portable_pty::Child + Send + Sync>);
+/// Kills the CLI if the scenario fails before it exits. A bare `Child`
+/// does not kill on drop, so a panic mid-scenario would leak the client
+/// (review finding 3 of gate review a-388d077c on the refusal harness).
+struct CliProcess(std::process::Child);
 
 impl Drop for CliProcess {
     fn drop(&mut self) {
@@ -257,48 +263,24 @@ impl Drop for CliProcess {
     }
 }
 
-/// Runs a refusal-only scenario through pipes and returns the CLI's exit
-/// status, combined output, and the fixture record.
+/// A running piped attach: the child guard, the two pipe readers, their
+/// shared output buffer, and the held-open stdin pipe.
 ///
-/// The attach is refused before any stream opens, so the CLI never needs a
-/// terminal: raw mode is skipped for a non-TTY stdin, no terminal size is
-/// read, and the refusal is rendered to stderr. Pipes keep the rendered line
-/// until EOF even when the reader threads only run after the CLI exited,
-/// unlike a PTY master on macOS (zajca/pohunek#2865). The readers are joined
-/// before the output is read, so the assertion never races a late chunk.
-fn piped_refusal_scenario(mode: Mode) -> (bool, String, Fixture) {
-    let env = TestEnv::new().expect("create the hermetic test environment");
-    let root = env.root().to_path_buf();
-    for directory in ["run/pohunek", "state/pohunek", "home"] {
-        fs::create_dir_all(root.join(directory)).expect("create the test directory");
-    }
-    let config_dir = env.config_home().join("pohunek");
-    fs::create_dir_all(&config_dir).expect("create the config directory");
-    for directory in ["run/pohunek", "state/pohunek"] {
-        fs::set_permissions(
-            root.join(directory),
-            fs::Permissions::from_mode(PRIVATE_DIR_MODE),
-        )
-        .expect("make the directory owner-private");
-    }
-    fs::set_permissions(&config_dir, fs::Permissions::from_mode(CONFIG_DIR_MODE))
-        .expect("make the config directory owner-private");
-    fs::write(
-        config_dir.join("attach.conf"),
-        format!(
-            "attach_reconnect_seconds = {RECONNECT_WINDOW_SECONDS}\n\
-             attach_reconnect_interval_seconds = {RECONNECT_INTERVAL_SECONDS}\n\
-             attach_reconnect_max_attempts = {RECONNECT_MAX_ATTEMPTS}\n"
-        ),
-    )
-    .expect("write the attach reconnect settings");
-    let socket = root.join("run/pohunek/daemon.sock");
-    let fixture = Fixture {
-        mode: Arc::new(Mutex::new(mode)),
-        socket_path: Arc::new(Mutex::new(socket.clone())),
-        ..Fixture::default()
-    };
-    serve_fixture_daemon(&socket, &fixture);
+/// The stdin handle stays in the run until the client exits: closing it
+/// early would shut the stream's write half down and end the attach as
+/// `InputClosed` instead of through the fixture's stream EOF. Nothing is
+/// ever written to it.
+struct PipedRun {
+    child: CliProcess,
+    readers: (thread::JoinHandle<()>, thread::JoinHandle<()>),
+    output: Arc<Mutex<Vec<u8>>>,
+    stdin: std::process::ChildStdin,
+}
+
+/// Starts a real `pohunek attach` against the fixture daemon through
+/// pipes. The readers drain from spawn; the caller drives the fixture
+/// stream and finishes with [`finish_piped`].
+fn spawn_piped(env: &TestEnv) -> PipedRun {
     let mut command = env.command(pohunek_test_support::bin_exe("pohunek"));
     command.arg("attach");
     command.arg(SESSION_ID);
@@ -306,28 +288,43 @@ fn piped_refusal_scenario(mode: Mode) -> (bool, String, Fixture) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("start the attach");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let mut child = CliProcess(command.spawn().expect("start the attach"));
+    let stdin = child.0.stdin.take().expect("piped stdin");
+    let stdout = child.0.stdout.take().expect("piped stdout");
+    let stderr = child.0.stderr.take().expect("piped stderr");
     let output = Arc::new(Mutex::new(Vec::new()));
     let stdout_thread = spawn_pipe_reader(stdout, Arc::clone(&output));
     let stderr_thread = spawn_pipe_reader(stderr, Arc::clone(&output));
-    // The refused attach ends on its own: the refusal leaves the reconnect
-    // loop at once, and the exit is the happens-before edge that makes the
-    // joined pipe output final.
-    let status = poll_until("the attach client to exit after the refusal", || {
-        child.try_wait().expect("poll the attach client")
+    PipedRun {
+        child,
+        readers: (stdout_thread, stderr_thread),
+        output,
+        stdin,
+    }
+}
+
+/// Waits for the client to end on its own, joins the pipe readers, and
+/// reads the combined output, so the assertion never races a late chunk.
+fn finish_piped(run: PipedRun) -> (bool, String) {
+    let PipedRun {
+        mut child,
+        readers,
+        output,
+        stdin,
+    } = run;
+    // The client must end on its own once the stop commits. With the
+    // trailing `stopped` scripted, a reverted client ends on the
+    // `stopped` probe and fails the removed-message and tail assertions.
+    let status = poll_until("the attach client to exit after the stop", || {
+        child.0.try_wait().expect("poll the attach client")
     });
     let exited_zero = status.success();
-    stdout_thread.join().expect("join the stdout reader");
-    stderr_thread.join().expect("join the stderr reader");
-    let _env = env;
+    drop(child);
+    drop(stdin);
+    readers.0.join().expect("join the stdout reader");
+    readers.1.join().expect("join the stderr reader");
     let bytes = output.lock().expect("output lock").clone();
-    (
-        exited_zero,
-        String::from_utf8_lossy(&bytes).into_owned(),
-        fixture,
-    )
+    (exited_zero, String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Spawns a thread that drains one pipe into the shared output buffer until
@@ -350,8 +347,10 @@ fn spawn_pipe_reader(
     })
 }
 
-/// Starts a real `pohunek attach` against the fixture daemon on a PTY and
-/// returns its exit status, combined output, and the fixture record.
+/// Starts a real `pohunek attach` against the fixture daemon through
+/// pipes and returns its exit status, combined output, and the fixture
+/// record. The refusal-only modes need no stream kill: the refusal ends
+/// the attach before any stream opens.
 ///
 /// The fixture behaves as `mode` selects after the stream EOF; `attach.conf`
 /// always sets a long reconnect window and a short interval, so a fixed run
@@ -364,9 +363,6 @@ fn spawn_pipe_reader(
     reason = "the fixture answers every method inline, including the restart modes"
 )]
 fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
-    if matches!(mode, Mode::RefuseFirstAttach | Mode::RefuseRedeem) {
-        return piped_refusal_scenario(mode);
-    }
     let env = TestEnv::new().expect("create the hermetic test environment");
     let root = env.root().to_path_buf();
     for directory in ["run/pohunek", "state/pohunek", "home"] {
@@ -490,63 +486,19 @@ fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
     }
     serve_fixture_daemon(&socket, &fixture);
 
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: TERMINAL_ROWS,
-            cols: TERMINAL_COLS,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("open a pty");
-    let std_command = env.command(pohunek_test_support::bin_exe("pohunek"));
-    let mut command = CommandBuilder::new(std_command.get_program());
-    command.env_clear();
-    for (name, value) in std_command.get_envs() {
-        if let Some(value) = value {
-            command.env(name, value);
-        }
-    }
-    for argument in std_command.get_args() {
-        command.arg(argument);
-    }
-    command.arg("attach");
-    command.arg(SESSION_ID);
-    command.cwd(env.cwd());
-    let child = pair.slave.spawn_command(command).expect("start the attach");
-    drop(pair.slave);
-    let mut cli = CliProcess(child);
-    let _env = env;
-    let mut reader = pair.master.try_clone_reader().expect("pty reader");
-    let output = Arc::new(Mutex::new(Vec::new()));
-    // The reader is joined after the child exits, before the output is
-    // asserted: the child writes the ended message and then exits, and
-    // nothing orders a detached reader's last chunk before the exit poll.
-    let output_writer = Arc::clone(&output);
-    let reader_thread = thread::spawn(move || {
-        let mut buffer = [0_u8; 4096];
-        while let Ok(read) = reader.read(&mut buffer) {
-            if read == 0 {
-                break;
-            }
-            output_writer
-                .lock()
-                .expect("output lock")
-                .extend_from_slice(&buffer[..read]);
-        }
-    });
+    let mut run = spawn_piped(&env);
 
     if !matches!(mode, Mode::RefuseFirstAttach | Mode::RefuseRedeem) {
-        // The raw stream and the status updater's subscription arrive on
-        // two fixture threads, so neither orders the other: wait for both
-        // the subscription record and the stored first stream before the
-        // kill takes the stream the client reads from.
-        poll_until("the fixture to serve the attach and subscription", || {
-            let subscribed = fixture
-                .methods()
-                .iter()
-                .any(|method| method == protocol::method::SUBSCRIBE);
-            let stored = fixture.stream.lock().expect("stream lock").is_some();
-            (subscribed && stored).then_some(())
+        // With a piped stdout the client opens no status subscription, so
+        // the stored first stream alone orders the kill: wait for it
+        // before taking the stream the client reads from.
+        poll_until("the fixture to store the attach stream", || {
+            fixture
+                .stream
+                .lock()
+                .expect("stream lock")
+                .is_some()
+                .then_some(())
         });
         // The stop kills the raw stream while the session is still listed as
         // running; the client reads EOF on its next read.
@@ -578,7 +530,8 @@ fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
         // to stop.
         poll_until("the fixture to serve the re-attach", || {
             (fixture.restart_attaches() >= 1).then_some(()).or_else(|| {
-                cli.0
+                run.child
+                    .0
                     .try_wait()
                     .expect("poll the attach client")
                     .map(|_| ())
@@ -592,13 +545,15 @@ fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
                 .is_some()
                 .then_some(())
                 .or_else(|| {
-                    cli.0
+                    run.child
+                        .0
                         .try_wait()
                         .expect("poll the attach client")
                         .map(|_| ())
                 })
         });
-        if cli
+        if run
+            .child
             .0
             .try_wait()
             .expect("poll the attach client before the stop")
@@ -615,22 +570,8 @@ fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
         }
     }
 
-    // The client must end on its own once the stop commits. With the
-    // trailing `stopped` scripted, a reverted client ends on the
-    // `stopped` probe and fails the removed-message and tail
-    // assertions.
-    let status = poll_until("the attach client to exit after the stop", || {
-        cli.0.try_wait().expect("poll the attach client")
-    });
-    let exited_zero = status.success();
-    drop(cli);
-    reader_thread.join().expect("join the pty reader");
-    let bytes = output.lock().expect("output lock").clone();
-    (
-        exited_zero,
-        String::from_utf8_lossy(&bytes).into_owned(),
-        fixture,
-    )
+    let (exited_zero, output) = finish_piped(run);
+    (exited_zero, output, fixture)
 }
 
 /// Starts the fixture listener thread and returns once it owns the socket

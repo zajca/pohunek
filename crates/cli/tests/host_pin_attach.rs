@@ -325,54 +325,38 @@ fn result_for(request: &Request) -> Value {
 #[test]
 fn a_session_removed_before_the_reconnect_probe_ends_the_remote_attach() {
     let scene = Scene::with_removed_before_probe(false, true);
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: TERMINAL_ROWS,
-            cols: TERMINAL_COLS,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("open a pty");
-    let std_command = scene.command();
-    let mut command = CommandBuilder::new(std_command.get_program());
-    command.env_clear();
-    for (name, value) in std_command.get_envs() {
-        if let Some(value) = value {
-            command.env(name, value);
-        }
-    }
-    for argument in std_command.get_args() {
-        command.arg(argument);
-    }
-    command.cwd(scene.env.cwd());
-    let mut child = pair.slave.spawn_command(command).expect("start the attach");
-    drop(pair.slave);
-    let (mut reader, writer) = (
-        pair.master.try_clone_reader().expect("pty reader"),
-        pair.master.take_writer().expect("pty writer"),
+    // The scenario drives no terminal behavior (no key, no resize, no
+    // session bytes), and the removed line it asserts on is an `eprintln!`
+    // immediately before exit. This file is Linux-only
+    // (`cfg(target_os = "linux")` above), where the PTY kept that line in
+    // the #2865 delayed-reader probe (5/5) — there is no red proof here.
+    // Pipes are used anyway for consistency with the `attach_ended_refused`
+    // harness after #2872: buffered bytes survive in a pipe until EOF,
+    // and the assertion never depends on PTY read scheduling.
+    let mut command = scene.command();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = CliProcess(command.spawn().expect("start the attach"));
+    // Hold stdin open and write nothing: closing it early would shut the
+    // stream's write half down and end the attach as `InputClosed`
+    // instead of through the removed probe.
+    let _stdin = child.0.stdin.take().expect("piped stdin");
+    let mut stdout = child.0.stdout.take().expect("piped stdout");
+    let mut stderr = child.0.stderr.take().expect("piped stderr");
+    let readers = (
+        thread::spawn(move || drain_pipe(&mut stdout)),
+        thread::spawn(move || drain_pipe(&mut stderr)),
     );
-    let mut output = Vec::new();
-    // Drop the writer only once the peer closes: closing it early would
-    // hang up the PTY while the attach still runs.
-    let reader_thread = thread::spawn(move || {
-        let writer = writer;
-        let mut buffer = [0_u8; 4096];
-        while let Ok(read) = std::io::Read::read(&mut reader, &mut buffer) {
-            if read == 0 {
-                break;
-            }
-            output.extend_from_slice(&buffer[..read]);
-        }
-        drop(writer);
-        output
-    });
     // The stream closes right after its prelude; the client detaches and
     // probes, and the fixture refuses the first post-detach probe with
     // `session_not_found`. The attach must end at once with exit 0.
     let status = poll_until("the remote attach to end", || {
-        child.try_wait().expect("poll the remote attach")
+        child.0.try_wait().expect("poll the remote attach")
     });
-    let output = reader_thread.join().expect("join the pty reader");
+    let mut output = readers.0.join().expect("join the stdout reader");
+    output.extend(readers.1.join().expect("join the stderr reader"));
     let output = String::from_utf8_lossy(&output).into_owned();
     assert!(
         status.success(),
@@ -499,6 +483,19 @@ fn the_status_subscription_and_menu_action_stay_on_the_first_peer() {
         dialed.iter().all(|ip| ip == FIRST_IP),
         "no later connection follows the name to the second peer: {dialed:?}"
     );
+}
+
+/// Drains one pipe to EOF, so buffered bytes survive the writer's exit.
+fn drain_pipe(pipe: &mut impl std::io::Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    while let Ok(read) = pipe.read(&mut buffer) {
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    bytes
 }
 
 /// Waits until the fixture served `method`.
