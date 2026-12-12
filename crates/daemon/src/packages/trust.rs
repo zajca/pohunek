@@ -17,8 +17,7 @@ use tracing::warn;
 
 use crate::catalog_anchor::IndexTrust;
 
-/// Core version a catalog entry's compatibility range is checked against.
-const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) use crate::test_hooks::core_version;
 
 /// The root keys and revoked key ids the host trusts independently of any
 /// catalog.
@@ -300,19 +299,6 @@ pub(super) fn authorize_official(
     } else {
         Err(PackageErrorKind::Incompatible)
     }
-}
-
-/// The core version of this daemon.
-///
-/// # Errors
-///
-/// Returns [`PackageErrorKind::RegistryFailed`] when the crate version is not
-/// valid semver, which a build defect would cause.
-pub(crate) fn core_version() -> Result<Version, PackageErrorKind> {
-    Version::parse(CORE_VERSION).map_err(|error| {
-        warn!(%error, "the daemon version is not valid semver");
-        PackageErrorKind::RegistryFailed
-    })
 }
 
 /// The platform name of this host in the catalog's target-triple style, such

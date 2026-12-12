@@ -528,15 +528,18 @@ pub(super) struct Rig {
 }
 
 impl Rig {
-    pub(super) async fn start() -> Self {
+    /// Starts the rig, with the daemon matching index entries as core
+    /// `core` (a semantic version) when one is given.
+    pub(super) async fn start_with_core(core: Option<&str>) -> Self {
         let keys = Keys::new();
         let channel = keys.channel();
-        let install = Install::start_with_channel(
+        let install = Install::start_with_core(
             &keys.anchor(),
             Some(Channel {
                 bytes: &channel,
                 mode: 0o644,
             }),
+            core,
         )
         .await;
         Self {
@@ -544,6 +547,43 @@ impl Rig {
             keys,
             server: Server::start(),
         }
+    }
+
+    pub(super) async fn start() -> Self {
+        Self::start_with_core(None).await
+    }
+
+    /// `plugin install <arguments> --index-url <server> --yes --json` with
+    /// the CLI matching entries as core `core` through the test override.
+    pub(super) async fn install_as_core(
+        &self,
+        source: &str,
+        extra: &[&str],
+        core: &str,
+    ) -> (i32, Value) {
+        let url = self.index_url();
+        let mut arguments = vec!["plugin", "install", source, "--index-url", &url];
+        arguments.extend_from_slice(extra);
+        let mut arguments: Vec<&str> = arguments;
+        arguments.push("--json");
+        let output = self
+            .install
+            .run_with_env(
+                &arguments,
+                &[(
+                    pohunek_test_support::spawned_daemon::TEST_CORE_VERSION_VARIABLE,
+                    core,
+                )],
+            )
+            .await;
+        let document = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout is one JSON document ({error}): {} / {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output.status.code().expect("exit code"), document)
     }
 
     /// Serves `listings` as the signed index and each archive at `/<version>.tar.zst`.
@@ -2932,57 +2972,4 @@ async fn a_context_install_refreshes_a_stored_copy_below_the_revocation_mark() {
         rig.server.requests(),
         vec![INDEX_PATH_V2.to_owned(), archive_path("0.3.0")]
     );
-}
-
-#[tokio::test]
-async fn n2_install_selects_the_highest_generation_the_core_admits() {
-    // N2 (issue #2853 PR B, ruling R3): selection over a fixture index whose
-    // assistant generations each floor at their own core minor, proven
-    // through the supported CLI install boundary: this host's core admits
-    // the 0.46.2 generation (floored at core 0.46.0) but not the 0.47.0
-    // generation (floored at core 0.47.0), so an unpinned install takes
-    // 0.46.2, a pin of 0.44.1 (admitted: its floor is core 0.44.0) installs
-    // that generation, and a pin of 0.47.0 reports the version-not-listed
-    // error without installing anything.
-    let rig = Rig::start().await;
-    let mut gen44 = rig.listing("0.44.1");
-    gen44.core = ">=0.44.0, <1.0.0";
-    let mut gen45 = rig.listing("0.45.0");
-    gen45.core = ">=0.45.0, <1.0.0";
-    let mut gen46 = rig.listing("0.46.2");
-    gen46.core = ">=0.46.0, <1.0.0";
-    let mut gen47 = rig.listing("0.47.0");
-    gen47.core = ">=0.47.0, <1.0.0";
-    rig.publish(&[gen44, gen45, gen46, gen47]);
-    rig.clear_stored();
-
-    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
-    assert_eq!(code, 0, "{document}");
-    assert_eq!(rig.selected_versions().await, vec!["0.46.2".to_owned()]);
-
-    let (code, document) = rig
-        .install(&format!("{PACKAGE_ID}@0.44.1"), &["--yes"])
-        .await;
-    assert_eq!(code, 0, "{document}");
-    let installed: Vec<String> = rig
-        .install
-        .packages()
-        .await
-        .iter()
-        .map(|package| {
-            package["package"]["version"]
-                .as_str()
-                .expect("version")
-                .to_owned()
-        })
-        .collect();
-    assert!(installed.iter().any(|v| v == "0.44.1"), "{installed:?}");
-    assert_eq!(rig.selected_versions().await, vec!["0.46.2".to_owned()]);
-
-    let (code, document) = rig
-        .install(&format!("{PACKAGE_ID}@0.47.0"), &["--yes"])
-        .await;
-    assert_eq!(code, 1, "{document}");
-    assert_eq!(err_code(&document), "plugin_index_version_not_found");
-    assert_eq!(rig.selected_versions().await, vec!["0.46.2".to_owned()]);
 }

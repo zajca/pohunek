@@ -67,7 +67,16 @@ pub(crate) fn official_index_url_v2() -> String {
 /// Core version an entry's `core` range is matched against: this build's.
 const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Env var a test build reads for the core version its entry ranges are
+/// matched against; a release binary neither contains nor reads it. The
+/// value must be a semantic version; anything else is an invalid index.
+#[cfg(any(test, feature = "test-util"))]
+const TEST_CORE_VERSION_ENV: &str = "POHUNEK_TEST_CORE_VERSION";
+
 /// The core version `core_override` names, or this build's when `None`.
+/// A test build may override this build's version through
+/// [`TEST_CORE_VERSION_ENV`] so a scenario can select as an older or newer
+/// host.
 /// The owned value lives in `owned` so the borrow outlives the call.
 fn or_own_core<'a>(
     core_override: Option<&'a Version>,
@@ -75,6 +84,13 @@ fn or_own_core<'a>(
 ) -> Result<&'a Version, Error> {
     if let Some(core) = core_override {
         return Ok(core);
+    }
+    #[cfg(any(test, feature = "test-util"))]
+    if let Ok(value) = std::env::var(TEST_CORE_VERSION_ENV) {
+        *owned = Version::parse(&value).map_err(|_error| Error::IndexInvalid {
+            detail: format!("{TEST_CORE_VERSION_ENV}={value} is not a semantic version"),
+        })?;
+        return Ok(owned);
     }
     *owned = Version::parse(CORE_VERSION).map_err(|_error| Error::IndexInvalid {
         detail: "this build has no semantic version to match entries against".to_owned(),

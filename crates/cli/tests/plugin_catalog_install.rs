@@ -25,7 +25,7 @@ use package::{
 };
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::fs::{write_executable, write_file};
-use pohunek_test_support::spawned_daemon::use_test_host_view_tokio;
+use pohunek_test_support::spawned_daemon::{use_test_core_version_tokio, use_test_host_view_tokio};
 use pohunek_test_support::wait::{guard, wait_until, HANG_GUARD};
 use pohunek_test_support::{bin_exe, worker_binary};
 use protocol::{PackageId, PackageVersion, RuntimeId};
@@ -165,6 +165,21 @@ impl Install {
     }
 
     pub(crate) async fn start_with_channel(anchor: &Anchor, channel: Option<Channel<'_>>) -> Self {
+        Self::start_with_core(anchor, channel, None).await
+    }
+
+    /// Spawns the daemon, additionally matching index entries as core
+    /// `core` (a semantic version) when one is given, so a scenario can
+    /// drive selection as an older or newer host than this build.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture setup walks the release directory, anchor, channel and spawn in sequence"
+    )]
+    pub(crate) async fn start_with_core(
+        anchor: &Anchor,
+        channel: Option<Channel<'_>>,
+        core: Option<&str>,
+    ) -> Self {
         let env = TestEnv::new().expect("create the hermetic environment");
         let release = env.root().join("release");
         fs::create_dir(&release).expect("create the release directory");
@@ -246,6 +261,9 @@ impl Install {
         // A session removal on this daemon is decided by this install's own
         // fixture, not by a non-dumpable process another test left behind (#2592).
         use_test_host_view_tokio(&mut command);
+        if let Some(core) = core {
+            use_test_core_version_tokio(&mut command, core);
+        }
         let mut child = command.spawn().expect("spawn the daemon");
         let socket = env.runtime_dir().join("pohunek/daemon.sock");
         let connected = wait_until("the daemon control socket accepts connections", || async {

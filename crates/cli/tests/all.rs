@@ -93,6 +93,8 @@ mod plugin_compat;
 mod plugin_index_doctor_revoked;
 #[path = "plugin_index_install.rs"]
 mod plugin_index_install;
+#[path = "plugin_index_n2_install.rs"]
+mod plugin_index_n2_install;
 #[path = "prompt_link.rs"]
 mod prompt_link;
 #[path = "prompt_render.rs"]

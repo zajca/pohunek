@@ -10,7 +10,7 @@
 
 // Rust guideline compliant 2026-12-12
 
-use super::trust::{host_platform, verify_index_for_apply};
+use super::trust::{core_version, host_platform, verify_index_for_apply};
 use super::{unix_now, PackageService};
 use crate::catalog_anchor::{CatalogTrust, IndexTrust};
 use package::{IndexScope, INDEX_SCHEMA_VERSION_2};
@@ -56,8 +56,7 @@ fn listing(packages: &PackageService) -> Result<String, AssistantListingUnavaila
         .catalog_state()
         .map_err(|_error| Cause::Unverified)?;
     let index_state = registry.index_state().map_err(|_error| Cause::Unverified)?;
-    let parsed =
-        semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|_error| Cause::Unverified)?;
+    let parsed = core_version().map_err(|_error| Cause::Unverified)?;
     let core = semver::Version::new(parsed.major, parsed.minor, parsed.patch);
     let platform = host_platform().map_err(|_error| Cause::Unverified)?;
     let now = unix_now().map_err(|_error| Cause::Unverified)?;

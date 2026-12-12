@@ -44,7 +44,9 @@ struct Rig {
 }
 
 impl Rig {
-    async fn start() -> Self {
+    /// Starts the rig, with the daemon matching index entries as core
+    /// `core` (a semantic version) when one is given.
+    async fn start_with_core(core: Option<&str>) -> Self {
         let root = test_key();
         let anchor = Anchor::File {
             bytes: anchor_for(&root),
@@ -53,12 +55,13 @@ impl Rig {
         let channel = IndexChannel::new(key_id(&root))
             .to_bytes()
             .expect("encode the index channel");
-        let install = Install::start_with_channel(
+        let install = Install::start_with_core(
             &anchor,
             Some(Channel {
                 bytes: &channel,
                 mode: 0o644,
             }),
+            core,
         )
         .await;
         Self {
@@ -66,6 +69,10 @@ impl Rig {
             server: Server::start(),
             keys: Keys::with_root(root),
         }
+    }
+
+    async fn start() -> Self {
+        Self::start_with_core(None).await
     }
 
     fn url(&self) -> String {
@@ -1011,6 +1018,82 @@ async fn n2_the_daemon_listing_picks_the_highest_generation_its_core_admits() {
     // bundle is older than 0.46.2 and names that version; nothing is
     // fetched from the index server to learn it.
     let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(
+        &rig,
+        &[
+            ("0.44.1", ">=0.44.0, <1.0.0"),
+            ("0.45.0", ">=0.45.0, <1.0.0"),
+            ("0.46.2", ">=0.46.0, <1.0.0"),
+        ],
+    );
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a bundle below the daemon-listed generation carries a note");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.46.2 the plugin index lists"),
+        "{note}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+#[tokio::test]
+async fn n2_an_older_host_lists_its_own_generation() {
+    // N2's older-host leg (ruling R3): over the same generation index, a
+    // core 0.44.3 host admits only the 0.44.1 generation (floored at core
+    // 0.44.0); the 0.45.0 and 0.46.2 generations floor above it. The
+    // daemon listing therefore names 0.44.1, and a bundle older than that
+    // is noted against 0.44.1, never against a generation its core cannot
+    // use.
+    let rig = Rig::start_with_core(Some("0.44.3")).await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(
+        &rig,
+        &[
+            ("0.44.1", ">=0.44.0, <1.0.0"),
+            ("0.45.0", ">=0.45.0, <1.0.0"),
+            ("0.46.2", ">=0.46.0, <1.0.0"),
+        ],
+    );
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a bundle below the daemon-listed generation carries a note");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.44.1 the plugin index lists"),
+        "{note}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+#[tokio::test]
+async fn n2_a_newer_host_without_a_build_lists_the_latest_generation() {
+    // N2's newer-host-without-a-build leg (ruling R3): over the same
+    // generation index, a core 0.48.0 host admits every generation, but
+    // no build floors at 0.48, so the highest admitted is still 0.46.2.
+    // The daemon listing names 0.46.2: a later core minor with no new
+    // package release is current at the newest generation, not outdated
+    // against a version that does not exist.
+    let rig = Rig::start_with_core(Some("0.48.0")).await;
     rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
     let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
     assert_eq!(code, 0, "{document} / {stderr}");
