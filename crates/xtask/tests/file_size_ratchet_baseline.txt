@@ -4,13 +4,12 @@
 # A file that cannot be split declares its raise instead:
 # `# raised: <workspace-relative path> <count> #<issue> <reason>`.
 # Regenerate with the ignored `regenerate_file_size_baseline` test.
+# raised: crates/cli-daemon-tests/tests/claude_package.rs 6302 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size
+# raised: crates/cli-daemon-tests/tests/codex_package.rs 5528 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size
+# raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
 # raised: crates/cli/src/commands/session.rs 5170 #424 the resume command parses --no-recovery-note and its test covers the opt-out
 # raised: crates/cli/src/lib.rs 3370 #424 the resume preflight carries the note opt-out into the request
 # raised: crates/cli/src/service/engine_tests.rs 13440 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439
-# raised: crates/cli-daemon-tests/tests/claude_package.rs 6302 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli-daemon-tests/tests/codex_package.rs 5528 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli-daemon-tests/tests/hermes_package.rs 3958 #2762 moved unchanged from crates/cli/tests/hermes_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
 # raised: crates/daemon/src/session/mod.rs 11759 #424 the resume path threads the note plan, the caller opt-out and the follow-up input, and the session record keeps the note live-only
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3468 #423 the startup pass opens its loss group
@@ -23,7 +22,7 @@
 # raised: crates/service-config/tests/service_config.rs 3686 #424 the existing default, round trip and bounds scenarios cover the new table
 crates/cli-daemon-tests/tests/claude_package.rs 6302
 crates/cli-daemon-tests/tests/codex_package.rs 5528
-crates/cli-daemon-tests/tests/hermes_package.rs 3958
+crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 4196
 crates/cli/src/commands/session.rs 5170
