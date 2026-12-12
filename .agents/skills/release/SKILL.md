@@ -48,14 +48,16 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    `WORKER_JOURNAL_SCHEMA_VERSION` (`crates/daemon/src/runtime/lifecycle.rs`),
    `EXPECTED_INTEGRATION_VERSION` (`crates/protocol/src/integration.rs`), and
    the plugin-facing `SUPPORTED_SCHEMA` and `SUPPORTED_RUNTIME_API`
-   (`crates/daemon/src/agent/host/definition.rs`). The last two do not alter
-   the upgrade contract, but a change to either means published plugins no
-   longer load and a plugin release is required (step 9).
-   Each one that changed alters the upgrade contract in
-   `.agents/instructions/project.md` ("Upgrade
-   window"), so the release needs a notes file with one line naming each changed
-   constant and what an operator must do. Write it before the dry run and pass
-   it as `--notes FILE`; the script aborts when a changed constant has no line.
+   (`crates/daemon/src/agent/host/definition.rs`). A change to one of the
+   upgrade-contract constants alters the upgrade contract in
+   `.agents/instructions/project.md` ("Upgrade window"); a change to one of
+   the plugin-facing two does not, but means published plugins no longer
+   load and a plugin release is required (step 9). Either way the release
+   needs a notes file with one line naming each changed constant and what
+   an operator must do. Write it before the dry run and pass it as
+   `--notes FILE`; the script aborts when a changed constant has no line.
+   The script's constant list is `compat_constants` in `scripts/release`;
+   add a constant there in the same change that introduces it.
 
 2. **Confirm the bump.** Determine `patch`, `minor`, `major`, or an explicit
    `X.Y.Z` from the user's request ("minor release" → `minor`).
@@ -485,25 +487,23 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    major, step 9b) already admits the new core.
 
 9b. **Admit the assistant to the official plugin index, when step 9 released
-    it.** Each such release needs two index pull requests in this order,
-    because the core-range admission stage refuses a range that excludes
-    `CORE_TAG` (see
-    [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)):
-    moving `CORE_TAG` (step 1 below) is an optional release-time step:
-    do it when the new entry's range would otherwise exclude the pinned
-    core, and leave `CORE_TAG` where it is when no admission needs the move.
-    When step 9 released nothing, neither pull request runs.
+    it.** Each such release needs one index pull request adding the entry
+    (step 2 below), plus a `CORE_TAG` move pull request beforehand
+    (step 1) only when the new entry's `core` range would exclude the
+    pinned core: the core-range admission stage refuses a range that
+    excludes `CORE_TAG` (see
+    [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)).
+    A range written per step 2 (`>=<floor>.0.0, <1.0.0` while core is 0.x)
+    admits every 0.x core from the floor to the next major, so a
+    `CORE_TAG` on an older 0.x minor does not block it and the move is
+    skipped; when step 9 released nothing, neither pull request runs.
 
-    1. A pull request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index`
-       to `vX.Y.Z`, the released core tag. A `CORE_TAG` behind the release
-       blocks the entry pull request of step 2 only when the entry's `core`
-       range excludes the version `CORE_TAG` names: `scripts/admit` checks
-       the entry's `core` range against that version, and a range written
-       per step 2 (`>=<floor>.0.0, <1.0.0` while core is 0.x) admits every
-       0.x core from the floor to the next major, so a `CORE_TAG` on an
-       older 0.x minor does not block it. Owner GO
-       to merge; the merge publishes, because the sign job signs on merge.
-       Before asking for the GO:
+    1. Only when step 2's range would exclude the pinned core: a pull
+       request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index` to
+       `vX.Y.Z`, the released core tag. `scripts/admit` checks the entry's
+       `core` range against the version `CORE_TAG` names. Owner GO to
+       merge; the merge publishes, because the sign job signs on merge.
+       Before asking for the GO for the move:
 
        - The index builds the core's `xtask` with
          `cargo build --locked -p xtask --no-default-features` (the default

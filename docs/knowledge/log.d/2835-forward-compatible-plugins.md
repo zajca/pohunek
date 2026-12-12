@@ -19,4 +19,8 @@
   Scenarios `s7`/`s8` in `crates/cli/tests/assistant_setup_install.rs`
   prove the forward range installs on a later core minor and that a
   one-minor-capped entry is refused with the not-listed recovery
-  (#2835).
+  (#2835). `scripts/release` now also diffs the plugin-facing
+  `SUPPORTED_SCHEMA` and `SUPPORTED_RUNTIME_API`
+  (`compat_constants`), so a release that changes either aborts until
+  the notes name it, with a regression scenario in
+  `scripts/tests/test_release_compat_check.py` (#2835).
