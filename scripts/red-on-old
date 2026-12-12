@@ -17,7 +17,8 @@ clean). The old code is a scratch worktree of `HEAD` under `--scratch-root` in
 which every changed file that is not test code is restored to the merge base of
 `--base` and `HEAD` (a file the diff added is removed). Test code is kept: files
 under a `tests` or `fixtures` directory, `tests.rs`, `*_tests.rs`,
-`crates/test-support/`, and every `.rs` file under `crates/*/src` that a
+`crates/test-support/`, `scripts/spawned_binaries.py`, and every `.rs` file under
+`crates/*/src` that a
 `#[cfg(test)] mod name;` declaration names (a `#[path]` attribute is honoured)
 or that lies below such a directory module. A file whose `mod` declaration
 cannot be found or read counts as mixed (see the refusal below). The scratch worktree is the only path the script removes,
@@ -49,8 +50,7 @@ production code. `--package` adds a package to the ones the scenarios run in; at
 one package is required for a row that has a `--scenario`.
 
 Each tree first builds every binary a test of another package can start
-(`pohunek-sessiond`, `pohunek-test-reaper`, `pohunekd` and `pohunek`, the
-cross-package rows of `scripts/spawned_binaries.py`), whatever package the
+(the cross-package rows of the spawned-binary table), whatever package the
 scenario runs in: a test in any package may spawn any of them (the
 `pohunek-cli-daemon-tests` suites spawn `pohunek`, for example), and an
 override that points at a binary the tree never built fails the scenario
@@ -67,8 +67,8 @@ holds none until this script builds one, so without it the scenario would
 fail for the missing reaper instead of the behaviour under test (a false
 red). Each tree's scenario run therefore points `$POHUNEK_REAPER_BIN`,
 `$POHUNEK_DAEMON_BIN`, `$POHUNEK_WORKER_BIN` and `$POHUNEK_CLI_BIN` at that
-tree's own builds (`<target>/debug/<binary>`), overriding any value
-the caller exported: a leaked caller binary would bypass the per-tree test-util
+tree's own builds (`<target>/debug/<binary>`), overriding any value the
+caller exported: a leaked caller binary would bypass the per-tree test-util
 builds and the row would report the caller's binary instead of the tree's
 behaviour. The own-package binaries (`xtask`, `pohunek-plugin-kit`) are
 spawned only by their own package's tests, where Cargo sets
@@ -76,7 +76,14 @@ spawned only by their own package's tests, where Cargo sets
 `$POHUNEK_XTASK_BIN`, `$POHUNEK_PLUGIN_KIT_BIN` and the doubled form
 `bin_exe` derives from the file name from each tree's environment instead,
 so a caller-exported value cannot outrank `CARGO_BIN_EXE_<name>` inside
-`bin_exe` and reach both trees. The old tree builds into its
+`bin_exe` and reach both trees. The spawned-binary table is a property
+of this harness, not of the code under test: one copy, loaded from the
+new tree beside this script, defines both trees' builds and overrides,
+so a pull request that adds or changes the table still runs (each tree
+builds the rows from its own sources), and the old tree keeps the new
+table instead of losing the file to restoration. A tree whose sources
+have no such binary then fails its build step (`BUILD FAIL`), never a
+false red. The old tree builds into its
 own target directory inside the scratch worktree; when the new tree's target directory (`$CARGO_TARGET_DIR`, else
 `<root>/target`) holds a `debug` build, its dependency caches are reflink-copied
 into it first, otherwise the old tree builds cold. Every cargo command this
@@ -117,15 +124,20 @@ TEST_FILE_NAMES = ("tests.rs",)
 TEST_FILE_SUFFIX = "_tests.rs"
 TEST_SUPPORT_PREFIX = "crates/test-support/"
 SPAWNED_BINARIES_SCRIPT = "scripts/spawned_binaries.py"
+HARNESS_PATHS = (SPAWNED_BINARIES_SCRIPT,)
 
 
 def load_spawned_binaries(root: Path):
-    """`scripts/spawned_binaries.py` of `root`, the one table of spawned binaries.
+    """`scripts/spawned_binaries.py` beside this script, the one spawned table.
 
-    The module lives beside this script in every checkout, so it is loaded
-    from the tree under test, never from a copy on `sys.path`: the old tree
-    must build and point at its own rows, and a copy without the module
-    fails here instead of running a foreign table.
+    The table defines what the harness builds and points at, so it is
+    loaded once from the new tree and used for both trees: the old tree is
+    scratch code restored to the merge base, which would delete or revert
+    the module on the very pull requests that add or change it. Each tree
+    still builds the rows from its own sources, so a row the old tree has
+    no binary for fails that tree's build (`BUILD FAIL`), never a red.
+    A new tree without the module is refused here instead of silently
+    running a foreign table.
     """
     path = root / SPAWNED_BINARIES_SCRIPT
     if not path.is_file():
@@ -185,6 +197,7 @@ def is_test_path(path: str) -> bool:
         or name in TEST_FILE_NAMES
         or name.endswith(TEST_FILE_SUFFIX)
         or path.startswith(TEST_SUPPORT_PREFIX)
+        or path in HARNESS_PATHS
     )
 
 
@@ -684,7 +697,7 @@ def execute(arguments: argparse.Namespace) -> int:
             restore_old_code(worktree, merge_base, changes, kept)
             old_target = worktree / OLD_TARGET_NAME
             print(f"red-on-old: {seed_target(new_tree.target, old_target)}", file=sys.stderr)
-            cells = evaluate(rows, scenarios, manual, runner, new_tree, Tree(worktree, old_target, "old", load_spawned_binaries(worktree)))
+            cells = evaluate(rows, scenarios, manual, runner, new_tree, Tree(worktree, old_target, "old", new_tree.spawned))
     else:
         cells = evaluate(rows, scenarios, manual, runner, new_tree, None)
     print(table(rows, scenarios, cells))

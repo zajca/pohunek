@@ -11,7 +11,8 @@ is a pass-through.
 Filtersets the stand-in knows: `red` fails while the tree holds `broken`, `green`
 always passes, `empty` selects no test. A tree whose `lib.rs` says `nobuild` does
 not compile, and every filter needs `crates/demo/tests/scenarios.rs` (test code
-the old tree must keep).
+the old tree must keep). A build of `pohunek-demo-extra` succeeds only in a tree
+whose `lib.rs` says `extra-bin` (a spawned binary the old tree does not have).
 """
 
 import os
@@ -65,6 +66,8 @@ FAKE_CARGO = textwrap.dedent(
                 calls.write(os.getcwd() + " nextest " + variable + "=" + os.environ.get(variable, "<unset>") + "\\n")
     lib = open("crates/demo/src/lib.rs").read()
     if args[0] == "build":
+        if "pohunek-demo-extra" in args and "extra-bin" not in lib:
+            sys.exit("error: package pohunek-demo-extra has no binary in this tree")
         if "nobuild" in lib:
             sys.exit("error: could not compile `demo`")
         sys.exit(0)
@@ -134,7 +137,8 @@ class RedOnOldScenarios(unittest.TestCase):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         self.write("scripts/stress-changed-tests", STRESS.read_text())
-        self.write("scripts/spawned_binaries.py", SPAWNED_BINARIES.read_text())
+        if not getattr(self, "without_spawned_table", False):
+            self.write("scripts/spawned_binaries.py", SPAWNED_BINARIES.read_text())
         self.write("scripts/red-on-old", RED_ON_OLD.read_text())
         (self.repo / "scripts/red-on-old").chmod(0o755)
         self.write(LIB, "broken\n")
@@ -411,6 +415,95 @@ class RedOldPassingNew(RedOnOldScenarios):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         old_runs = [call for call in self.calls.read_text().splitlines() if "red-on-old-" in call]
         self.assertTrue(old_runs)
+
+    def test_a_pr_that_adds_the_spawned_table_still_proves_both_trees(self):
+        # Review round 1 on #2880: the table is harness, not code under
+        # test. When the fix commit adds `scripts/spawned_binaries.py`,
+        # restoring the old tree must not delete it and refuse before any
+        # scenario runs; both trees build the rows from their own sources.
+        # The base (`main`) has no module: the commit that removes it and
+        # the fix branch both come from `main`, so the merge base really
+        # lacks the file and restoration would delete the fix's copy.
+        self.git("checkout", "-q", "main")
+        self.git("rm", "-q", "scripts/spawned_binaries.py")
+        self.commit("base without the spawned table")
+        self.git("checkout", "-q", "-b", "fix2")
+        table = SPAWNED_BINARIES.read_text()
+        self.assertIn("pohunek-test-reaper", table)
+        self.write("scripts/spawned_binaries.py", table)
+        self.fix()
+        result = self.red_on_old("--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            self.rows(result)["R1"],
+            ["R1", "`test(red)`", "FAIL (demo::scenarios the_scenario)", "PASS"],
+        )
+        calls = self.calls.read_text().splitlines()
+        builds = [call for call in calls if "build -p pohunek-test-support --bin pohunek-test-reaper" in call]
+        self.assertEqual(len(builds), 2, calls)
+
+    def test_a_pr_that_adds_a_spawned_binary_row_builds_it_on_both_trees(self):
+        # A new cross-package row in the fix commit must be built on the old
+        # tree too; otherwise its override points at a path the old tree
+        # never built and a scenario spawning it fails for the missing
+        # binary (a false red) instead of the behaviour under test. The
+        # binary exists in the base tree (`extra-bin` in its lib.rs), so
+        # both trees can build it; only the row is new.
+        self.git("checkout", "-q", "main")
+        self.write(LIB, "broken extra-bin\n")
+        self.commit("base with the extra binary")
+        self.git("checkout", "-q", "-b", "fix2")
+        table = SPAWNED_BINARIES.read_text()
+        extra_row = '    ("pohunek-demo-extra", "pohunek-demo-extra", (), "POHUNEK_POHUNEK_DEMO_EXTRA_BIN"),\n'
+        self.assertIn('    ("xtask", "xtask"', table)
+        extended = table.replace('    ("xtask", "xtask"', extra_row + '    ("xtask", "xtask"')
+        self.write("scripts/spawned_binaries.py", extended)
+        self.fix(lib="fixed extra-bin\n")
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo",
+            environment={"POHUNEK_POHUNEK_DEMO_EXTRA_BIN": "/caller/pohunek-demo-extra"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.rows(result)["R1"][2:], ["FAIL (demo::scenarios the_scenario)", "PASS"])
+        calls = self.calls.read_text().splitlines()
+        builds = [call for call in calls if "build -p pohunek-demo-extra --bin pohunek-demo-extra" in call]
+        self.assertEqual(len(builds), 2, calls)
+        self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+        self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+        self.assertNotIn("/caller/", "\n".join(calls))
+
+    def test_a_spawned_binary_missing_from_the_old_tree_is_a_build_failure_not_a_red(self):
+        # The harness table is shared, but each tree builds from its own
+        # sources: a binary the old tree does not have fails its build
+        # step. The row is BUILD FAIL (not a red result), never a false
+        # red from a scenario that never ran the new binary. The fake
+        # cargo refuses the extra package in a tree whose lib.rs does not
+        # name it (the old tree), so only the new tree builds it.
+        self.fix(lib="fixed extra-bin\n")
+        table = SPAWNED_BINARIES.read_text()
+        extra_row = '    ("pohunek-demo-extra", "pohunek-demo-extra", (), "POHUNEK_POHUNEK_DEMO_EXTRA_BIN"),\n'
+        self.assertIn('    ("xtask", "xtask"', table)
+        extended = table.replace('    ("xtask", "xtask"', extra_row + '    ("xtask", "xtask"')
+        self.write("scripts/spawned_binaries.py", extended)
+        self.commit("add extra spawned row")
+        result = self.red_on_old("--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.rows(result)["R1"][2:], ["BUILD FAIL (not a red result)", "PASS"])
+        self.assertIn("red-on-old: old tree binaries: cargo build -p pohunek-demo-extra --bin pohunek-demo-extra", result.stderr)
+
+
+class SpawnedTableMissingFromNewTree(RedOnOldScenarios):
+    without_spawned_table = True
+
+    def test_a_new_tree_without_the_spawned_table_is_refused(self):
+        # The shared table is loaded from the new tree beside the script:
+        # a checkout without it is refused with a clear message (exit 2,
+        # no table printed), never silently run with a foreign copy.
+        self.fix()
+        result = self.red_on_old("--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("scripts/spawned_binaries.py is missing", result.stderr)
+        self.assertNotIn("| row |", result.stdout)
 
 
 class OldTreeThatDoesNotBuild(RedOnOldScenarios):

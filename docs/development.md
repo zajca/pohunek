@@ -664,7 +664,12 @@ environment, so a caller-exported value cannot outrank
 (`scripts/spawned_binaries.py`) defines the spawned binaries, their features
 and override variables for `scripts/red-on-old` and `scripts/affected`,
 pinned against `BINARY_OVERRIDE_VARS` in `crates/test-support` by
-`scripts/tests/test_spawned_binaries.py`. Every build the script runs is for
+`scripts/tests/test_spawned_binaries.py`. The table is a property of the
+harness, not of the code under test: `red-on-old` loads it once from the
+new tree beside the script and builds its rows from each tree's own
+sources, so a pull request that adds or changes the table still runs and a
+tree without such a binary fails its build step instead of going red.
+Every build the script runs is for
 the host target only (no `--target` triple).
 
 Routine loops (cargo-nextest profiles live in `.config/nextest.toml`; see the

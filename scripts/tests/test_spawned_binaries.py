@@ -33,8 +33,17 @@ def load(name, path):
 spawned = load("spawned_binaries", MODULE)
 
 
+TABLE_ROW = re.compile(r"(\w+|\"[^\"]*\")\s*,\s*(\w+(?:::\w+)*|\"[^\"]*\")")
+
+
 def rust_table():
-    """`BINARY_OVERRIDE_VARS` of the Rust source, plus the constants it names."""
+    """`BINARY_OVERRIDE_VARS` of the Rust source, plus the constants it names.
+
+    Every row of the table body must parse: a row written with a string
+    literal or a qualified constant is resolved here, and a row in any
+    other shape is an assertion error instead of a silently skipped pair
+    (an unparsed row would otherwise shrink the pin without failing it).
+    """
     text = RUST_SOURCE.read_text()
     constants = dict(
         re.findall(r'const\s+(\w+):\s*&str\s*=\s*"([^"]*)"', text)
@@ -44,15 +53,25 @@ def rust_table():
     )
     if table is None:
         raise AssertionError("BINARY_OVERRIDE_VARS not found in the Rust source")
-    pairs = {}
-    for file_name, variable in re.findall(r"\((\w+),\s*(\w+|\"[^\"]*\")\)", table.group(1)):
-        # The file name is a `*_FILE_NAME` constant; the variable is either a
-        # literal or a `*_OVERRIDE_VAR` constant.
-        binary = constants[file_name]
-        pairs[binary] = (
-            variable[1:-1] if variable.startswith('"') else constants[variable]
-        )
-    return pairs
+
+    def resolve(token):
+        if token.startswith('"'):
+            return token[1:-1]
+        name = token.rpartition("::")[2]
+        if name not in constants:
+            raise AssertionError(f"{token!r} is not a string constant of the Rust source")
+        return constants[name]
+
+    rows = []
+    for chunk in table.group(1).split("),"):
+        chunk = chunk.strip().strip("()")
+        if not chunk:
+            continue
+        match = TABLE_ROW.fullmatch(chunk)
+        if match is None:
+            raise AssertionError(f"unparsed BINARY_OVERRIDE_VARS row: {chunk!r}")
+        rows.append((resolve(match.group(1)), resolve(match.group(2))))
+    return dict(rows)
 
 
 class RustTableTest(unittest.TestCase):
@@ -148,10 +167,15 @@ class ScriptParityTest(unittest.TestCase):
         selected = {row[0] for row in spawned.SPAWNED_BINARIES}
         self.assertEqual(affected.placed_binaries(selected, all_members), [])
 
-    def test_red_on_old_loads_the_shared_module_from_each_tree(self):
+    def test_red_on_old_loads_the_shared_module_once_from_the_new_tree(self):
+        # The table is a property of the harness, not of the code under
+        # test: loaded once from the new tree and shared by both trees, so
+        # restoring the old tree to the merge base cannot delete or revert
+        # the module mid-run (the MEDIUM of review round 1 on #2880).
         text = (SCRIPTS / "red-on-old").read_text()
         self.assertIn("load_spawned_binaries(root)", text)
-        self.assertIn("load_spawned_binaries(worktree)", text)
+        self.assertNotIn("load_spawned_binaries(worktree)", text)
+        self.assertIn("new_tree.spawned", text)
         self.assertIn("scrubbed_override_vars()", text)
 
     def test_no_script_keeps_a_second_spawned_table(self):
