@@ -324,6 +324,7 @@ pub(crate) async fn run(action: Action) -> Result<ExitCode, CliError> {
 pub(crate) async fn assistant_state(
     core_version: &str,
     paths: Result<Paths, CliError>,
+    index_url: Option<&str>,
 ) -> report::AssistantPackageReport {
     let listed = async {
         let mut client = Client::connect_with_request_timeout(
@@ -364,14 +365,15 @@ pub(crate) async fn assistant_state(
         setup_assistant::PACKAGE_ID,
         core_version,
     ) {
-        if selected.older {
-            state.status = report::AssistantPackageStatus::Outdated;
-            state.command = Some(setup_assistant::UPDATE_COMMAND.to_owned());
-        } else {
-            state.status = report::AssistantPackageStatus::Current;
-        }
         state.version = Some(selected.info.package.version.to_string());
+        // `Outdated` is not decided here: this read asks no index, so a
+        // serving selection reads `Current` and the upgrade step re-reads
+        // it as `Outdated` only when the listing it asked names a newer
+        // version (see `upgrade_assistant::reconcile`). The core version
+        // never ages a package.
+        state.status = report::AssistantPackageStatus::Current;
     }
+    let _ = index_url;
     state
 }
 
@@ -388,11 +390,11 @@ pub(crate) fn render_assistant(text: &mut String, state: &report::AssistantPacka
         report::AssistantPackageStatus::Outdated => {
             let _ = writeln!(
                 text,
-                "assistant  {} {} is older than pohunek {}; the upgrade does not install it. \
-                 Run `{}` to install the version the plugin index lists for this release",
+                "assistant  {} {} is older than the version {} the plugin index lists \
+                 for this core; the upgrade does not install it. Run `{}` to install it",
                 state.package_id,
                 state.version.as_deref().unwrap_or("-"),
-                state.core_version,
+                state.detail.as_deref().unwrap_or("-"),
                 state
                     .command
                     .as_deref()
@@ -427,6 +429,14 @@ fn render_install_outcome(
         .as_deref()
         .unwrap_or(setup_assistant::UPDATE_COMMAND);
     match install.result {
+        report::AssistantInstallResult::Current => {
+            let _ = writeln!(
+                text,
+                "assistant  {} {} is current: the version the plugin index lists for this core",
+                state.package_id,
+                state.version.as_deref().unwrap_or("-")
+            );
+        }
         report::AssistantInstallResult::Installed => {
             let current = install.version.as_deref().unwrap_or("-");
             let change = match install.replaced_version.as_deref() {

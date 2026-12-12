@@ -477,7 +477,10 @@ daemon (which verifies the signature and the digest as `setup` does) and prints
 an `assistant` line with the outcome. The package is published right after the
 core release and listed by the official index once it is admitted, so an upgrade
 made before that reports `not_published` and keeps the old package; run
-`pohunek setup` later to install it. The step never fails the upgrade: an
+`pohunek setup` later to install it. When the selected package already is
+the highest admitted version for this core — including a forward-compatible
+package on a later core minor, with no new package release — the step
+reports `current`, never `not_published`. The step never fails the upgrade: an
 unreachable index or a refused document is reported as `failed` and the old
 package stays. A package you disabled, or an installed one with no selected version, stays
 as set (`held`, with the `plugin enable` and `plugin select` steps), and so
@@ -494,7 +497,9 @@ digest the same way if you want the older bundle. On a host without access to th
 index pass `--no-assistant-package` to `pohunek service upgrade` or to
 `install-daemon.sh`. A fresh `install-daemon.sh` install does not install the
 package: `pohunek setup` does, and the installer names it. `pohunek assistant`
-prints a note while an older bundle is selected.
+prints a note while the index lists a newer bundle for this core than the
+selected one; a forward-compatible package on a later core minor is
+current, not older, even though its number is below the core's.
 Only the official index installs `pohunek.context.assistant`. When the index
 cannot be reached, rerun `pohunek assistant setup` (or `pohunek setup`) once it
 can.

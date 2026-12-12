@@ -127,8 +127,8 @@ struct AssistantMeta<'a> {
     intent: &'a str,
     agent: &'a str,
     knowledge_bundle_version: &'a str,
-    /// Set when the bundle is older than this pohunek release, with the
-    /// command that updates it.
+    /// Set when the plugin index lists a newer package for this core
+    /// than the installed bundle, with the command that updates it.
     #[serde(skip_serializing_if = "Option::is_none")]
     knowledge_bundle_note: Option<String>,
     snapshot_included: bool,
@@ -136,10 +136,13 @@ struct AssistantMeta<'a> {
     knowledge: &'a str,
 }
 
-/// The note for a bundle of `version` that is older than the daemon
-/// (`daemon_version`) that serves it.
-fn bundle_note(version: &str, daemon_version: &str) -> Option<String> {
-    crate::commands::setup_assistant::outdated_note(version, daemon_version)
+/// The note for a bundle of `version` when the plugin index lists a newer
+/// version for the daemon (`daemon_version`) that serves it. The core
+/// version itself never makes a forward-compatible package outdated: a
+/// later core minor with no new package release carries no note.
+async fn bundle_note(version: &str, daemon_version: &str) -> Option<String> {
+    let listed = crate::commands::setup_assistant::listed_version(daemon_version).await?;
+    crate::commands::setup_assistant::outdated_note(version, &listed)
 }
 
 /// Run `pohunek assistant`.
@@ -456,7 +459,7 @@ async fn run_prepared(
             .map_err(core_error)?;
 
     if opts.print_prompt {
-        print_prompt(opts, &prepared)?;
+        print_prompt(opts, &prepared).await?;
         return Ok(());
     }
 
@@ -478,10 +481,10 @@ async fn run_prepared(
             opts.host
         );
     }
-    emit_launch_output(opts, &launched)
+    emit_launch_output(opts, &launched).await
 }
 
-fn print_prompt(
+async fn print_prompt(
     opts: &AssistantOptions,
     prepared: &core_assistant::PreparedLaunch,
 ) -> Result<(), CliError> {
@@ -513,7 +516,8 @@ fn print_prompt(
                 knowledge_bundle_note: bundle_note(
                     &prepared.knowledge.version,
                     &prepared.knowledge.daemon_version,
-                ),
+                )
+                .await,
                 knowledge: prepared.knowledge.label,
             })?
         );
@@ -530,7 +534,9 @@ fn print_prompt(
         if let Some(note) = bundle_note(
             &prepared.knowledge.version,
             &prepared.knowledge.daemon_version,
-        ) {
+        )
+        .await
+        {
             eprintln!("note: {note}");
         }
         if let Some(bundle_path) = &prepared.knowledge.bundle_path {
@@ -567,7 +573,7 @@ fn confirm_remote_launch(opts: &AssistantOptions) -> Result<(), CliError> {
     }
 }
 
-fn emit_launch_output(
+async fn emit_launch_output(
     opts: &AssistantOptions,
     result: &core_assistant::LaunchResult,
 ) -> Result<(), CliError> {
@@ -595,7 +601,8 @@ fn emit_launch_output(
                     knowledge_bundle_note: bundle_note(
                         &result.assistant.knowledge_bundle_version,
                         &result.assistant.daemon_version,
-                    ),
+                    )
+                    .await,
                     snapshot_included: result.assistant.snapshot_included,
                     auto_started_daemon: result.assistant.auto_started_daemon,
                     knowledge: result.assistant.knowledge,
@@ -637,7 +644,9 @@ fn emit_launch_output(
         if let Some(note) = bundle_note(
             &result.assistant.knowledge_bundle_version,
             &result.assistant.daemon_version,
-        ) {
+        )
+        .await
+        {
             eprintln!("note: {note}");
         }
         println!(

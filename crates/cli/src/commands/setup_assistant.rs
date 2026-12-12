@@ -565,18 +565,46 @@ pub(crate) fn not_listed_text(daemon_version: &str) -> String {
     protocol::ProtocolError::assistant_missing_hint(daemon_version)
 }
 
-/// The note for an assistant bundle `bundle` that is older than the core
-/// `core`, with the command that updates it; `None` when it is not older or
-/// not comparable.
-pub(crate) fn outdated_note(bundle: &str, core: &str) -> Option<String> {
-    is_older(bundle, core).then(|| {
+/// The note for an installed assistant bundle `bundle` when the plugin
+/// index lists a newer version `listed` for this core, with the command
+/// that updates it; `None` when the installed version is the listed one
+/// (the forward-compatible case: a later core minor with no new package
+/// release is current, not outdated) or not comparable.
+pub(crate) fn outdated_note(bundle: &str, listed: &str) -> Option<String> {
+    is_older(bundle, listed).then(|| {
         format!(
-            "the assistant package {ASSISTANT_PACKAGE} {bundle} is older than pohunek {core}; \
-             run `{UPDATE_COMMAND}` on the host that runs the session to install the version \
-             the plugin index lists for this release (a package you disabled or did not select \
-             stays as set and the command names the steps)"
+            "the assistant package {ASSISTANT_PACKAGE} {bundle} is older than the version \
+             {listed} the plugin index lists for this core; run `{UPDATE_COMMAND}` on the \
+             host that runs the session to install it (a package you disabled or did not \
+             select stays as set and the command names the steps)"
         )
     })
+}
+
+/// The version the plugin index lists for the assistant package on the
+/// core matching `daemon_version`, or `None` when no listing can be read:
+/// an unreadable index never makes an installed, serving package look
+/// outdated.
+pub(crate) async fn listed_version(daemon_version: &str) -> Option<String> {
+    listed_version_at(daemon_version, None).await
+}
+
+/// [`listed_version`] at an explicit index URL (the upgrade step's
+/// `Options::index_url`; `None` reads the official index).
+pub(crate) async fn listed_version_at(
+    daemon_version: &str,
+    index_url: Option<&str>,
+) -> Option<String> {
+    // A prerelease daemon version (`0.0.0-test` in test hosts) matches no
+    // release range, not even `>=0.0.0`; the range question is about the
+    // release triple, so match on that.
+    let parsed = semver::Version::parse(daemon_version).ok()?;
+    let core = semver::Version::new(parsed.major, parsed.minor, parsed.patch);
+    let wanted = request(None).ok()?;
+    let resolved = crate::commands::plugin_index::resolve(&wanted, index_url, Some(&core))
+        .await
+        .ok()?;
+    Some(resolved.version.to_string())
 }
 
 /// Whether `current` is a semantic version lower than `listed`; a version

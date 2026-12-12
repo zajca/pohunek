@@ -252,6 +252,17 @@ async fn s7_forward_range_entry_installs_on_a_later_core_minor() {
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0]["selected"], true, "{listed:?}");
     assert_eq!(listed[0]["digest"], archive.digest.as_str(), "{listed:?}");
+    // #2835: the installed package is the version the index lists for this
+    // core, so the launch carries no outdated note even though 0.42.0 is
+    // older than the core version.
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "no outdated note for a forward-compatible package: {document}"
+    );
+    assert!(
+        !stderr.contains("note: the assistant package"),
+        "no note on stderr either: {stderr}"
+    );
 }
 
 #[tokio::test]
@@ -279,6 +290,39 @@ async fn s8_one_minor_capped_entry_is_refused_with_the_not_listed_recovery() {
         "the recovery names the runnable command: {combined}"
     );
     assert!(rig.listed().await.is_empty(), "nothing installed");
+}
+
+#[tokio::test]
+async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
+    // #2835: the index now lists a newer version for this core than the
+    // installed bundle, so the launch carries the outdated note naming
+    // both versions and the update command. The comparison is against
+    // the listed version, never against the core version.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "the listed bundle carries no note: {document}"
+    );
+    // The index moves on: a newer bundle is listed for this core, but the
+    // installed one stays 0.42.0.
+    rig.publish_with_core("0.43.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a bundle below the listed version carries a note");
+    assert!(note.contains("0.42.0"), "{note}");
+    assert!(note.contains("0.43.0"), "{note}");
+    assert!(note.contains("pohunek setup"), "{note}");
+    // The JSON run never prints the note on stderr; the human line's
+    // absence for a forward-compatible bundle is covered by s7.
+    assert!(
+        !stderr.contains("note: the assistant package"),
+        "no note on stderr in a JSON run: {stderr}"
+    );
 }
 
 #[tokio::test]

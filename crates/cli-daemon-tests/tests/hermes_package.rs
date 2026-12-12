@@ -3264,7 +3264,6 @@ async fn hermes_launches_only_from_the_installed_official_package() {
             ])
             .await
     };
-
     let (code, refused) = launch().await;
     assert_eq!(code, 1, "no runtime serves hermes: {refused}");
     assert_eq!(
@@ -3318,33 +3317,23 @@ async fn hermes_launches_only_from_the_installed_official_package() {
         "{no_bundle}"
     );
     // A bundle older than the serving daemon (which reports `0.0.0-test`)
-    // names the command that updates it; one at the daemon's version carries
+    // carries no note by itself (#2835): the note compares against the
+    // version the index lists for this core, and no index can be read
+    // here, so nothing is outdated. A bundle below a listed newer version
+    // carries the note (next block); one at the daemon's version carries
     // no note.
     hermes_assistant::install(&harness, &cwd, "0.0.0-alpha.1", false, &key).await;
     let (code, picked) = assistant().await;
     assert_eq!(code, 0, "{picked}");
     assert_eq!(picked["ok"]["agent"], "hermes", "{picked}");
-    let note = picked["ok"]["knowledge_bundle_note"]
-        .as_str()
-        .expect("an older bundle carries a note");
-    assert!(note.contains("0.0.0-alpha.1"), "{note}");
-    assert!(note.contains("pohunek setup"), "{note}");
-    let human = harness
-        .run(&[
-            "assistant",
-            "--print-prompt",
-            "--no-snapshot",
-            "--no-start-daemon",
-        ])
-        .await;
     assert!(
-        String::from_utf8_lossy(&human.stderr).contains("note: the assistant package"),
-        "{human:?}"
+        picked["ok"].get("knowledge_bundle_note").is_none(),
+        "no core-based outdated note: {picked}"
     );
-    assert!(
-        !String::from_utf8_lossy(&human.stdout).contains("note:"),
-        "the note stays off stdout: {human:?}"
-    );
+    // The index-driven note (a bundle below the version the index lists
+    // for this core) is covered in-process in `assistant_setup_install`:
+    // this harness runs the release CLI binary, which never reads the
+    // test index URL from the environment.
     // A bundle version that is not semantic never counts as older.
     hermes_assistant::install(&harness, &cwd, "nightly", true, &key).await;
     let (code, unordered) = assistant().await;
