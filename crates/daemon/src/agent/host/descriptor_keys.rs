@@ -29,6 +29,7 @@ use super::features::{
 };
 use super::setup::RawSetup;
 use super::transcripts::TranscriptParser;
+use super::DATA_DRIVEN_PARSERS;
 use crate::detect::manifest::RawManifest;
 
 /// One document kind a descriptor or manifest can be.
@@ -825,12 +826,7 @@ fn compiled_ids(path: &str) -> Vec<&'static str> {
             .iter()
             .flat_map(|schema| schema.handlers.iter().copied())
             .collect(),
-        "runtime.version_probe.parser" => vec![
-            super::SEMVER_PARSER_ID,
-            super::SEMVER_LINE_PARSER_ID,
-            super::SEMVER_REVISION_LINE_PARSER_ID,
-            super::SEMVER_PRERELEASE_LINE_PARSER_ID,
-        ],
+        "runtime.version_probe.parser" => DATA_DRIVEN_PARSERS.to_vec(),
         "transcripts.parser" => TranscriptParser::ALL
             .iter()
             .map(|parser| parser.id())
@@ -839,19 +835,29 @@ fn compiled_ids(path: &str) -> Vec<&'static str> {
     }
 }
 
+/// The compiled-domain ids that already existed when the variant rows
+/// landed and that no `Value` gate owns (#2840): the frozen domain of the
+/// post-marker `baseline` exception. A new ungated compiled id is never
+/// admitted by it — it needs a `Value` gate and a feature row, or removing
+/// it from the compiled list (C5).
+const BASELINE_VARIANT_IDS: [(&str, &str); 6] = [
+    ("integration.handler", "hermes-hook-v1"),
+    ("integration.handler", "codex-hook-v1"),
+    ("integration.handler", "claude-hook-v1"),
+    ("transcripts.parser", "jsonl-head-v1"),
+    ("runtime.version_probe.parser", "semver-v1"),
+    ("runtime.version_probe.parser", "semver-line-v1"),
+];
+
 /// Whether `row` may carry the `baseline` origin after the landing
-/// marker: only a compiled-domain variant row whose id no `Value` gate
-/// owns (#2840). Gated ids name their gate's feature; every other
-/// post-marker row still needs an attributable feature (C5).
+/// marker: only a variant row for one of the frozen ungated ids in
+/// [`BASELINE_VARIANT_IDS`] (#2840). Every other post-marker row still
+/// needs an attributable feature (C5).
 fn baseline_variant_allowed(row: &Row) -> bool {
     row.kind == Kind::Runtime
-        && row.shape.starts_with("variant:")
-        && COMPILED_ID_PATHS.contains(&row.path.as_str())
-        && !FEATURE_GATES.iter().any(|gate| {
-            matches!(gate.rule, GateRule::Value(gated_path, value)
-                if gated_path == row.path
-                    && format!("variant:{value}") == row.shape)
-        })
+        && BASELINE_VARIANT_IDS
+            .iter()
+            .any(|(path, id)| *path == row.path && row.shape == format!("variant:{id}"))
 }
 
 /// Parse the snapshot; a malformed row fails with its line number.
@@ -2067,6 +2073,29 @@ mod tests {
         muse.origin = "integration-cline-hook-v1".to_owned();
         let violation =
             guard_violation(&derived, &required, &wrong_owner, landing_end).expect("C5");
+        assert!(violation.starts_with("C5:"), "{violation}");
+
+        // Round 2 / C5 (frozen baseline domain): a new ungated compiled id
+        // plus an appended `baseline` row is refused — the exception
+        // covers only the ids frozen in `BASELINE_VARIANT_IDS`. The row's
+        // identity is derived here so C2 stays silent and C5 decides.
+        let mut new_id_rows = clone_rows(&rows);
+        let mut new_id_derived = derived;
+        new_id_derived.insert(Derived {
+            kind: Kind::Runtime,
+            path: "integration.handler".to_owned(),
+            shape: "variant:new-hook-v1".to_owned(),
+        });
+        new_id_rows.push(Row {
+            kind: Kind::Runtime,
+            path: "integration.handler".to_owned(),
+            shape: "variant:new-hook-v1".to_owned(),
+            status: "-",
+            origin: "baseline".to_owned(),
+            line: landing_end + 101,
+        });
+        let violation =
+            guard_violation(&new_id_derived, &required, &new_id_rows, landing_end).expect("C5");
         assert!(violation.starts_with("C5:"), "{violation}");
     }
 }

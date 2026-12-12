@@ -40,7 +40,7 @@ use crate::agent::{
 use crate::detect::Manifest;
 use package::version_probe::{
     VersionProbeDeclaration, VersionProbeError, VersionProbePolicy, SEMVER_LINE_PARSER_ID,
-    SEMVER_PARSER_ID, SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
+    SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
 };
 
 /// `schema` value this build accepts in a runtime definition.
@@ -1110,15 +1110,7 @@ fn validate_version_probe(
     policy: Option<&VersionProbePolicy>,
 ) -> Result<(), DefinitionError> {
     let parser = parser.map(HandlerId::as_str);
-    let data_driven = matches!(
-        parser,
-        Some(
-            SEMVER_PARSER_ID
-                | SEMVER_LINE_PARSER_ID
-                | SEMVER_REVISION_LINE_PARSER_ID
-                | SEMVER_PRERELEASE_LINE_PARSER_ID
-        )
-    );
+    let data_driven = parser.is_some_and(package::version_probe::is_data_driven);
     match (data_driven, policy) {
         (true, None) => Err(DefinitionError::Field {
             field: "runtime.version_probe",
