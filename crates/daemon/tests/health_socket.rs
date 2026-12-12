@@ -25,6 +25,8 @@ mod branch_source;
 mod connection_shutdown;
 #[path = "health_socket/control_lines.rs"]
 mod control_lines;
+#[path = "health_socket/marker_reader.rs"]
+mod marker_reader;
 #[path = "health_socket/native_attestation.rs"]
 mod native_attestation;
 #[path = "health_socket/native_recovery.rs"]
@@ -113,6 +115,8 @@ use pohunek_test_support::process_env::ProcessEnv;
 use pohunek_test_support::wait::{self, wait_until, HANG_GUARD};
 use pohunek_test_support::workers::WorkerGuard;
 use pohunek_test_support::{bin_exe, worker_binary};
+
+use marker_reader::{read_until_marker, MarkerReader};
 
 // Sessions use the production stop grace, `SessionRegistryConfig::default()`:
 // a shorter grace reaches the forced-stop path on a loaded host, and no test
@@ -1545,25 +1549,6 @@ async fn open_attach_stream(socket: &std::path::Path, stream_id: &str) -> UnixSt
         .expect("send attach header");
     raw.write_all(b"\n").await.expect("terminate attach header");
     raw
-}
-
-async fn read_until_marker(stream: &mut UnixStream, marker: &[u8]) -> Vec<u8> {
-    wait::guard("marker arrives before timeout", async {
-        let mut collected = Vec::new();
-        let mut buf = [0_u8; 1024];
-        loop {
-            let n = stream.read(&mut buf).await.expect("read raw stream");
-            assert_ne!(n, 0, "raw stream closed before marker arrived");
-            collected.extend_from_slice(&buf[..n]);
-            if collected
-                .windows(marker.len())
-                .any(|window| window == marker)
-            {
-                return collected;
-            }
-        }
-    })
-    .await
 }
 
 async fn assert_raw_stream_closes(stream: &mut UnixStream) {
@@ -7922,22 +7907,24 @@ async fn attach_without_stream_format_stays_raw() {
 /// reply. (#2622 answering + #2536 roles, review finding 2)
 #[tokio::test]
 async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
-    // The program prints one cursor-position query and dumps the first six bytes
-    // its terminal sends back (a CPR reply is seven bytes, but the `ESC [`
-    // prefix this test checks fits in six; the trailing `R` stays queued), then
-    // ends at a marker. The gate byte is the test's own input, so the program
-    // ignores every other buffered byte until it sees `g`.
-    let script = concat!(
-        "stty raw -echo; printf 'QUERY-READY'; ",
-        "while [ \"$(dd bs=1 count=1 2>/dev/null)\" != g ]; do :; done; ",
-        // The daemon's own input path submits with a carriage return behind
-        // the gate byte; swallow it so the dump starts at the first reply byte.
-        // Both reads count bytes exactly: a BSD `head -c` reads a whole block
-        // and writes only the bytes it was asked for (issue #2639).
-        "dd bs=1 count=1 2>/dev/null >/dev/null; ",
-        "printf '\\033[6n'; dd bs=1 count=6 2>/dev/null | od -An -tx1 | tr -d ' \\n'; ",
-        "printf ':SIX\\n'",
-    );
+    // The fixture program prints one cursor-position query and dumps the first
+    // six bytes its terminal sends back (a CPR reply is seven bytes, but the
+    // `ESC [` prefix this test checks fits in six; the trailing `R` stays
+    // queued), then ends at a marker.
+    //
+    // The fixture is a Python program the shell `exec`s, so one process owns
+    // the terminal for the whole scenario. The previous shell fixture read
+    // the gate byte and the dump through `dd` subshells and a pipeline, and
+    // under load those reads raced the input the test itself typed to start
+    // the fixture: the newline and carriage return behind the fixture line
+    // sat in the input queue ahead of the gate byte, and a `dd` in a
+    // pipeline could report an empty dump while the reply was still queued
+    // (#2881). The Python fixture discards input byte by byte until the gate
+    // byte `g`, then reads until the carriage return the daemon submits
+    // behind it (the owner half sends that carriage return itself), so no
+    // buffered byte is mistaken for the reply and no fixed-count read can
+    // eat the reply's first byte. It then reads exactly six bytes.
+    const FIXTURE_SOURCE: &str = marker_reader::QUERY_FIXTURE_SOURCE;
     for ownership in [
         protocol::AttachOwnership::Viewer,
         protocol::AttachOwnership::Auto,
@@ -7947,6 +7934,11 @@ async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
         } else {
             "attach-query-owner"
         });
+        let fixture_script = socket.dir.join("query-fixture.py");
+        std::fs::write(&fixture_script, FIXTURE_SOURCE).expect("write query fixture");
+        let fixture_launcher = socket.dir.join("query-fixture");
+        write_executable(&fixture_launcher, &python_launcher(&fixture_script));
+        let script = format!("exec '{}'", fixture_launcher.display());
         let config = SessionRegistryConfig {
             shell_command: ShellCommand::new("/bin/sh", std::iter::empty::<&str>()),
             ..SessionRegistryConfig::default()
@@ -7975,11 +7967,13 @@ async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
         );
         let mut stream = open_attach_stream(&socket, &result.stream_id).await;
 
+        let mut reader = MarkerReader::new();
+
         // The fixture program is typed into the session's shell, so it is the
         // daemon's own input path, not the attach stream, that starts it.
-        input_session(&mut control, &created.id, script).await;
+        input_session(&mut control, &created.id, &script).await;
         input_session(&mut control, &created.id, "\n").await;
-        read_until_marker(&mut stream, b"QUERY-READY").await;
+        reader.read_until(&mut stream, b"QUERY-READY").await;
         // The gate byte releases the query. A viewer's own bytes never reach the
         // PTY, so the viewer half drives the fixture through `session.input`
         // (which submits with a carriage return); the owner half writes raw
@@ -7990,14 +7984,14 @@ async fn basic_queries_are_answered_for_a_viewer_and_not_for_an_owner() {
         } else {
             input_session(&mut control, &created.id, "g").await;
         }
-        read_until_marker(&mut stream, b"\x1b[6n").await;
+        reader.read_until(&mut stream, b"\x1b[6n").await;
         if sends_to_pty {
             // The program waits for exactly six bytes. Nothing answers this
             // owner's query (its terminal is the test, which does not reply),
             // so the filler is what the program reads.
             stream.write_all(b"SSSSSS").await.expect("send the filler");
         }
-        let bytes = read_until_marker(&mut stream, b":SIX").await;
+        let bytes = reader.read_until(&mut stream, b":SIX").await;
         let text = String::from_utf8_lossy(&bytes);
         // The dump is the hex of the six bytes the program read, printed just
         // before the end marker.

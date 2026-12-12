@@ -153,9 +153,15 @@ pub trait InputWriter: Send {
 struct WriteLocks {
     /// Held while one fragment is written; released across a fragment's delay.
     execution: AsyncMutex<()>,
-    /// Held for the whole run of a control plan, so control plans never
-    /// interleave with each other while `execution` is free during a delay.
+    /// Held across a control plan's fragment-to-fragment steps that carry no
+    /// delay, and released while a fragment's delay runs, so control plans
+    /// serialized as a whole never interleave while a delayed plan pauses.
     plans: AsyncMutex<()>,
+    /// Held by a control plan between two fragments that follow each other
+    /// without a delay, so a worker reply cannot land between a body
+    /// fragment and the fragment that follows it immediately. Released
+    /// across every `delay_after`, where replies must still land.
+    reply_gate: AsyncMutex<()>,
 }
 
 /// Cloneable ordered input coordinator.
@@ -220,9 +226,10 @@ impl WriteCoordinator {
     ///
     /// Completion is published only after all fragments are flushed. Control
     /// plans are serialized as a whole, so their fragments never interleave
-    /// with another control plan. Attach writes and worker replies may land
-    /// between fragments, while a fragment's delay runs, but never inside a
-    /// fragment. The
+    /// with another control plan, and a worker reply never lands between two
+    /// fragments that follow each other without a delay. Attach writes and
+    /// worker replies may land while a fragment's delay runs, but never
+    /// inside a fragment. The
     /// lease sequence must increase in request order. A changed lease starts a
     /// fresh namespace because the previous lease is rejected before input
     /// handling.
@@ -377,6 +384,12 @@ impl WriteCoordinator {
     /// The reply is no client input: it carries no write identifier, takes no
     /// part in deduplication, and is bounded by the control stall like a
     /// control plan, so a stalled PTY never holds the task for longer.
+    /// The reply takes the reply gate like a one-fragment control plan, so
+    /// it never lands between two fragments that follow each other without
+    /// a delay: a program gated on a body fragment would otherwise read the
+    /// reply where the plan's next fragment (the submit Enter) belongs and
+    /// swallow its first byte as that fragment (#2881). During a fragment's
+    /// delay the gate is free, so a probe reply still lands there.
     /// `on_locked` runs once the execution lock is held, before the write.
     ///
     /// # Errors
@@ -387,13 +400,16 @@ impl WriteCoordinator {
         reply: InputFragment,
         on_locked: impl FnOnce(),
     ) -> Result<(), InputError> {
-        self.execute_locked(&[reply], self.stall, on_locked)
+        let _gate = lock_within(&self.locks.reply_gate, self.stall, 0, reply.bytes.len()).await?;
+        self.execute_locked(&[reply], self.stall, on_locked, false)
             .await
             .map(|_receipt| ())
     }
 
-    /// Runs a control plan as one unit: no other control plan runs between its
-    /// fragments, while attach writes and replies may land at fragment
+    /// Runs a control plan as one unit against other control plans: no
+    /// other control plan runs between its fragments. Against worker
+    /// replies only the fragment boundaries without a delay are closed (see
+    /// [`Self::execute_locked`]); attach writes may land at fragment
     /// boundaries.
     async fn execute_plan(&self, fragments: &[InputFragment]) -> Result<WriteReceipt, InputError> {
         let total = fragments.iter().map(|fragment| fragment.bytes.len()).sum();
@@ -411,21 +427,34 @@ impl WriteCoordinator {
         fragments: &[InputFragment],
         stall: Option<Duration>,
     ) -> Result<WriteReceipt, InputError> {
-        self.execute_locked(fragments, stall, || {}).await
+        self.execute_locked(fragments, stall, || {}, true).await
     }
 
     /// [`Self::execute_once`] that calls `on_locked` after the first
-    /// fragment's lock is taken.
+    /// fragment's execution lock is taken.
+    ///
+    /// When `close_reply_gap` is set, the reply gate is held from before
+    /// the first fragment until after the last one whenever the fragments
+    /// follow each other without a delay, so no worker reply lands between
+    /// a body fragment and the fragment that follows it immediately. A
+    /// fragment's `delay_after` releases the gate for the length of the
+    /// delay, where a reply must still land, and the next fragment retakes
+    /// it. A single-fragment write closes nothing.
     async fn execute_locked(
         &self,
         fragments: &[InputFragment],
         stall: Option<Duration>,
         on_locked: impl FnOnce(),
+        close_reply_gap: bool,
     ) -> Result<WriteReceipt, InputError> {
         let total = fragments.iter().map(|fragment| fragment.bytes.len()).sum();
         let mut on_locked = Some(on_locked);
         let mut written = 0;
         let mut submit_mark_ns = None;
+        let mut reply_gate = None;
+        if close_reply_gap && fragments.len() > 1 {
+            reply_gate = Some(lock_within(&self.locks.reply_gate, stall, written, total).await?);
+        }
         for (index, fragment) in fragments.iter().enumerate() {
             let execution = lock_within(&self.locks.execution, stall, written, total).await?;
             if let Some(on_locked) = on_locked.take() {
@@ -471,7 +500,16 @@ impl WriteCoordinator {
             // Other writers may take the PTY while the delay runs.
             drop(execution);
             if !fragment.delay_after.is_zero() {
+                // The delay is the plan's pause: a worker reply must land
+                // there, so the reply gate is free for the length of the
+                // delay and retaken before the next fragment.
+                let gate = reply_gate.take();
+                drop(gate);
                 tokio::time::sleep(fragment.delay_after).await;
+                if close_reply_gap && index + 1 < fragments.len() {
+                    reply_gate =
+                        Some(lock_within(&self.locks.reply_gate, stall, written, total).await?);
+                }
             }
         }
         Ok(WriteReceipt { submit_mark_ns })
@@ -869,6 +907,112 @@ mod tests {
         first.await.expect("first joins").expect("first plan");
         second.await.expect("second joins").expect("second plan");
         assert_eq!(&*log.lock().expect("write log"), b"a0a1b0");
+    }
+
+    /// A worker query reply never lands between two fragments that follow
+    /// each other without a delay (#2881): the plan parks inside its first
+    /// fragment while the reply queues; releasing the first fragment lets
+    /// the plan write its second fragment first, and only then may the
+    /// reply bytes reach the PTY.
+    #[tokio::test]
+    async fn a_reply_never_lands_between_a_plans_fragments() {
+        let Rig {
+            coordinator,
+            log,
+            entered,
+            release,
+        } = gated_coordinator(vec![b"a0"], None);
+        let plan = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move {
+                coordinator
+                    .execute_control(PRODUCER, 1, two_fragment_plan("plan-a", b"a0", b"a1"))
+                    .await
+            }
+        });
+        // The plan is parked inside its first fragment; the reply queues
+        // behind the plan lock and cannot take the execution lock at the
+        // fragment boundary.
+        entered.notified().await;
+        let reply = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move {
+                coordinator
+                    .execute_reply(
+                        InputFragment {
+                            bytes: b"REPLY".to_vec(),
+                            delay_after: Duration::ZERO,
+                        },
+                        || {},
+                    )
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        release.send(()).expect("release the first fragment");
+
+        plan.await.expect("plan joins").expect("plan");
+        reply.await.expect("reply joins").expect("reply");
+        assert_eq!(&*log.lock().expect("write log"), b"a0a1REPLY");
+    }
+
+    /// During a fragment's delay the plan pauses and the reply gate is free,
+    /// so a worker reply lands there, before the plan's next fragment: a
+    /// probe-waiting program must not wait out a paced plan's delay for its
+    /// answer. The delay runs on a paused clock the scenario elapses once
+    /// the reply has landed between the fragments.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_lands_during_a_plans_delay() {
+        let Rig {
+            coordinator,
+            log,
+            entered,
+            release,
+        } = gated_coordinator(vec![b"a0"], None);
+        let paced = InputPlan {
+            write_id: "plan-a".to_owned(),
+            fragments: vec![
+                InputFragment {
+                    bytes: b"a0".to_vec(),
+                    delay_after: Duration::from_secs(3600),
+                },
+                InputFragment {
+                    bytes: b"a1".to_vec(),
+                    delay_after: Duration::ZERO,
+                },
+            ],
+        };
+        let plan = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move { coordinator.execute_control(PRODUCER, 1, paced).await }
+        });
+        // The plan is parked inside its first fragment.
+        entered.notified().await;
+        let reply = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move {
+                coordinator
+                    .execute_reply(
+                        InputFragment {
+                            bytes: b"REPLY".to_vec(),
+                            delay_after: Duration::ZERO,
+                        },
+                        || {},
+                    )
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        release.send(()).expect("release the first fragment");
+        // Let the plan enter its delay and the reply land between the
+        // fragments, then elapse the delay by hand: a running blocking
+        // write stops the paused clock from advancing by itself.
+        tokio::time::advance(Duration::ZERO).await;
+        reply.await.expect("reply joins").expect("reply");
+        assert_eq!(&*log.lock().expect("write log"), b"a0REPLY");
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        plan.await.expect("plan joins").expect("plan");
+        assert_eq!(&*log.lock().expect("write log"), b"a0REPLYa1");
     }
 
     #[tokio::test(start_paused = true)]
