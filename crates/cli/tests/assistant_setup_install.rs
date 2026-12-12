@@ -343,8 +343,11 @@ async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
     let note = document["ok"]["knowledge_bundle_note"]
         .as_str()
         .expect("a bundle below the listed version carries a note");
-    assert!(note.contains("0.42.0"), "{note}");
-    assert!(note.contains("0.43.0"), "{note}");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.43.0 the plugin index lists"),
+        "{note}"
+    );
     assert!(note.contains("pohunek setup"), "{note}");
     assert_eq!(
         rig.server.requests().len(),
@@ -428,6 +431,13 @@ async fn n4_a_bundle_for_a_newer_core_carries_the_content_note() {
         .expect("a newer-core bundle carries the content note");
     let flat: Vec<&str> = note.split_whitespace().collect();
     assert!(
+        note.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("pohunek.context.assistant 0.47.0 is built for core"),
+        "{note}"
+    );
+    assert!(
         flat.windows(2)
             .any(|w| w[0] == "core" && w[1].trim_end_matches(';') == "0.47"),
         "note names the bundle core: {note}"
@@ -447,6 +457,12 @@ async fn n4_a_bundle_for_a_newer_core_carries_the_content_note() {
         flat.windows(2)
             .any(|w| w[0] == "core" && w[1].trim_end_matches(';') == daemon_core),
         "note names the daemon core {daemon_core}: {note}"
+    );
+    // The store_index leg lists 0.43.0 for this core, so the note also
+    // names the remedy that installs the listed version.
+    assert!(
+        note.contains(&format!("pohunek plugin select {ASSISTANT_PACKAGE}@0.43.0")),
+        "note names the listed-version remedy: {note}"
     );
 }
 
@@ -951,4 +967,95 @@ async fn s5_old_placeholder_hint_never_reaches_the_output() {
             "no placeholder reaches the output: {combined}"
         );
     }
+}
+
+/// Writes a signed index listing several assistant generations as the stored
+/// copy the daemon keeps, each entry carrying `core` as its declared core
+/// range. The pairs are `(version, core range)`.
+fn store_generations(rig: &Rig, generations: &[(&str, &str)]) {
+    let entries: Vec<_> = generations
+        .iter()
+        .map(|(version, core)| {
+            let archive = assistant_index::assistant_archive(version, version);
+            let mut entry = assistant_index::assistant_entry(
+                &archive,
+                version,
+                rig.server.url(&assistant_index::archive_path(version)),
+            );
+            (*core).clone_into(&mut entry.core);
+            entry
+        })
+        .collect();
+    let index_dir = rig.install.env.state_home().join("pohunek/plugins/index");
+    std::fs::create_dir_all(&index_dir).expect("create the stored index directory");
+    std::fs::write(index_dir.join("official-v2.json"), rig.keys.signed(entries))
+        .expect("write the stored index");
+    let stored_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs();
+    std::fs::write(
+        index_dir.join("stored.json"),
+        format!("{{\"schema\":1,\"official-v2\":{stored_at}}}"),
+    )
+    .expect("write the stored sidecar");
+}
+
+#[tokio::test]
+async fn n2_the_daemon_listing_picks_the_highest_generation_its_core_admits() {
+    // N2 (ruling R3): the daemon's stored index lists the assistant
+    // generations of issue #2853, each floored at its own core minor. This
+    // daemon's core (0.46.x) admits the 0.46.2 generation, so the listing
+    // that drives the launch note names 0.46.2, not the older 0.45.0 or
+    // 0.44.1 the same index also lists. The launch notes the installed
+    // bundle is older than 0.46.2 and names that version; nothing is
+    // fetched from the index server to learn it.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(
+        &rig,
+        &[
+            ("0.44.1", ">=0.44.0, <1.0.0"),
+            ("0.45.0", ">=0.45.0, <1.0.0"),
+            ("0.46.2", ">=0.46.0, <1.0.0"),
+        ],
+    );
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a bundle below the daemon-listed generation carries a note");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.46.2 the plugin index lists"),
+        "{note}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+#[tokio::test]
+async fn n2_a_core_below_every_generation_floor_lists_nothing_newer() {
+    // N2's core-unsupported leg (ruling R3): when every listed generation
+    // floors above this daemon's core, the daemon lists no version for its
+    // core and the launch carries no outdated note, even though the index
+    // lists newer bundles. The stored copy is rewritten to a single future
+    // generation and the launch of the installed bundle stays quiet.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(&rig, &[("0.99.0", ">=999.0.0, <1000.0.0")]);
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "no generation the core admits, no note: {document}"
+    );
 }
