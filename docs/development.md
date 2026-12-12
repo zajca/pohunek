@@ -644,7 +644,18 @@ an `UNDECIDED` line is a gate only CI can decide (see the gates skill). A diff
 that changes a file under `crates/` also carries the table of
 `scripts/red-on-old` in the PR body: each regression scenario run on the old
 code (the changed non-test files restored to the merge base, in a scratch
-worktree) and on the new code (see the `pr-handoff` skill).
+worktree) and on the new code (see the `pr-handoff` skill). Each tree
+builds every binary a scenario can start (the test reaper
+`pohunek-test-reaper`, `pohunekd`, `pohunek` and `pohunek-sessiond`) whatever
+package the scenario runs in, and points `POHUNEK_REAPER_BIN`,
+`POHUNEK_DAEMON_BIN`, `POHUNEK_WORKER_BIN` and `POHUNEK_CLI_BIN` at that
+tree's own builds, overriding any value the caller exported, so a scenario
+on the old tree fails for the behaviour under test, not for a missing
+reaper, an unbuilt override or a leaked caller binary. The spawned binaries
+are built with the `test-util` feature, the test seams their integration
+scenarios drive; a plain build would overwrite them and fail the scenario on
+the missing seams. Every build the script runs is for the host target only
+(no `--target` triple).
 
 Routine loops (cargo-nextest profiles live in `.config/nextest.toml`; see the
 [verification guide](../.agents/instructions/verification.md) for watcher and

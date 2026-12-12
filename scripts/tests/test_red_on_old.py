@@ -32,10 +32,18 @@ LIB = "crates/demo/src/lib.rs"
 SCENARIOS = "crates/demo/tests/scenarios.rs"
 MIXED = "crates/demo/src/mixed.rs"
 
+REAPER_VAR = "POHUNEK_REAPER_BIN"
+WORKER_VAR = "POHUNEK_WORKER_BIN"
+DAEMON_VAR = "POHUNEK_DAEMON_BIN"
+CLI_VAR = "POHUNEK_CLI_BIN"
+BIN_OVERRIDE_VARS = {"pohunek-sessiond": WORKER_VAR, "pohunekd": DAEMON_VAR, "pohunek": CLI_VAR}
+
 FAKE_CARGO = textwrap.dedent(
     """\
     #!/usr/bin/env python3
     import os, sys
+    REAPER_VAR = "POHUNEK_REAPER_BIN"
+    OVERRIDE_VARS = ("POHUNEK_WORKER_BIN", "POHUNEK_DAEMON_BIN", "POHUNEK_CLI_BIN")
     args = sys.argv[1:]
     sources = []
     for directory, _, names in os.walk("crates/demo/src"):
@@ -45,6 +53,11 @@ FAKE_CARGO = textwrap.dedent(
                 sources.append(path + "=" + open(path).read().split("\\n")[0])
     with open(os.environ["FAKE_CALLS"], "a") as calls:
         calls.write(os.getcwd() + " cargo " + " ".join(args) + " | " + " ".join(sorted(sources)) + "\\n")
+    if args[:2] == ["nextest", "run"]:
+        with open(os.environ["FAKE_CALLS"], "a") as calls:
+            calls.write(os.getcwd() + " nextest " + REAPER_VAR + "=" + os.environ.get(REAPER_VAR, "<unset>") + "\\n")
+            for variable in OVERRIDE_VARS:
+                calls.write(os.getcwd() + " nextest " + variable + "=" + os.environ.get(variable, "<unset>") + "\\n")
     lib = open("crates/demo/src/lib.rs").read()
     if args[0] == "build":
         if "nobuild" in lib:
@@ -131,6 +144,8 @@ class RedOnOldScenarios(unittest.TestCase):
             FAKE_CALLS=str(self.calls),
         )
         self.environment.pop("CARGO_TARGET_DIR", None)
+        for variable in (REAPER_VAR, WORKER_VAR, DAEMON_VAR, CLI_VAR):
+            self.environment.pop(variable, None)
 
     def write(self, relative, text):
         path = self.repo / relative
@@ -184,6 +199,145 @@ class RedOldPassingNew(RedOnOldScenarios):
         )
         self.assertIn("| row | scenario | old code | new code |", result.stdout)
         self.assertIn("old tree builds cold", result.stderr)
+
+    def test_each_tree_builds_the_test_reaper_and_points_the_env_at_its_own_build(self):
+        # #2869: a TestEnv scenario needs the reaper binary. The script builds
+        # it per tree and points POHUNEK_REAPER_BIN at that tree's own build;
+        # a caller-exported value must not leak into either tree's run.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo",
+            environment={REAPER_VAR: "/caller/reaper"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        builds = [call for call in calls if "build -p pohunek-test-support --bin pohunek-test-reaper" in call]
+        self.assertEqual(len(builds), 2, calls)
+        self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+        self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+        runs = [call for call in calls if f" nextest {REAPER_VAR}=" in call]
+        self.assertEqual(len(runs), 2, calls)
+        new_run = [call for call in runs if call.startswith(str(self.repo))]
+        old_run = [call for call in runs if "red-on-old-" in call]
+        self.assertEqual(new_run, [f"{self.repo} nextest {REAPER_VAR}={self.repo}/target/debug/pohunek-test-reaper"])
+        self.assertEqual(len(old_run), 1, calls)
+        old_cwd, _, old_env = old_run[0].partition(" nextest ")
+        self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+        self.assertEqual(old_env, f"{REAPER_VAR}={old_cwd}/target/debug/pohunek-test-reaper")
+        self.assertNotIn("/caller/reaper", "\n".join(runs))
+
+    def test_each_tree_builds_the_spawned_binaries_with_the_test_util_feature(self):
+        # Scenarios spawn test binaries: built without `test-util` they carry
+        # none of the seams (the test-host view, the session registry) and the
+        # scenario fails on them instead of the behaviour under test. Each
+        # tree's build of every spawned binary that has the feature must
+        # therefore request it, as `scripts/affected` does.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-cli",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        for package, binary in (
+            ("pohunek-daemon", "pohunekd"),
+            ("pohunek-cli", "pohunek"),
+            ("pohunek-session-worker", "pohunek-sessiond"),
+        ):
+            builds = [
+                call for call in calls
+                if f"build -p {package} --bin {binary}" in call
+            ]
+            self.assertEqual(len(builds), 2, (package, calls))
+            for build in builds:
+                self.assertIn("--features test-util", build, calls)
+            self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+            self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+
+    def test_a_relative_cargo_target_dir_is_absolutized_for_the_reaper_env(self):
+        # A relative `$CARGO_TARGET_DIR` is relative to each tree's cwd, so
+        # the reaper path handed to `TestEnv` must be absolute: the old tree
+        # cannot resolve a path relative to the new tree's directory.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo",
+            environment={"CARGO_TARGET_DIR": "rel-target"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        runs = [call for call in calls if f" nextest {REAPER_VAR}=" in call]
+        self.assertEqual(len(runs), 2, calls)
+        new_run = [call for call in runs if call.startswith(str(self.repo))]
+        old_run = [call for call in runs if "red-on-old-" in call]
+        self.assertEqual(new_run, [f"{self.repo} nextest {REAPER_VAR}={self.repo}/rel-target/debug/pohunek-test-reaper"])
+        self.assertEqual(len(old_run), 1, calls)
+        # The old tree builds into its own scratch target; its env must be
+        # absolute and inside that tree, never the new tree's relative path.
+        old_cwd, _, old_env = old_run[0].partition(" nextest ")
+        self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+        self.assertEqual(old_env, f"{REAPER_VAR}={old_cwd}/target/debug/pohunek-test-reaper")
+        self.assertNotIn("rel-target", old_env)
+
+    def test_each_tree_points_the_spawned_binary_overrides_at_its_own_builds(self):
+        # A caller-exported binary override must not reach either tree: it
+        # bypasses the per-tree test-util builds and the row reports the
+        # caller's binary instead of the tree's behaviour (a false PASS on
+        # the old tree when the caller binary already carries the fix).
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-cli",
+            environment={
+                WORKER_VAR: "/caller/pohunek-sessiond",
+                DAEMON_VAR: "/caller/pohunekd",
+                CLI_VAR: "/caller/pohunek",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        for binary, variable in BIN_OVERRIDE_VARS.items():
+            runs = [call for call in calls if f" nextest {variable}=" in call]
+            self.assertEqual(len(runs), 2, (variable, calls))
+            new_run = [call for call in runs if call.startswith(str(self.repo))]
+            old_run = [call for call in runs if "red-on-old-" in call]
+            self.assertEqual(
+                new_run,
+                [f"{self.repo} nextest {variable}={self.repo}/target/debug/{binary}"],
+                (variable, calls),
+            )
+            self.assertEqual(len(old_run), 1, (variable, calls))
+            old_cwd, _, old_env = old_run[0].partition(" nextest ")
+            self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+            self.assertEqual(old_env, f"{variable}={old_cwd}/target/debug/{binary}")
+        self.assertNotIn("/caller/", "\n".join(calls))
+
+    def test_a_cli_daemon_tests_scenario_builds_the_cli_it_spawns(self):
+        # `pohunek-cli-daemon-tests` suites spawn the `pohunek` binary by
+        # path (`bin_exe("pohunek")`), but they are neither `pohunek-cli` nor
+        # `pohunek-daemon`, so a per-package build list never built it for
+        # them and the per-tree `POHUNEK_CLI_BIN` override pointed at an
+        # unbuilt path: ENOENT, a false red on the old tree. Every spawned
+        # binary must be built per tree whatever package runs.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-cli-daemon-tests",
+            environment={CLI_VAR: "/caller/pohunek"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        builds = [call for call in calls if "build -p pohunek-cli --bin pohunek" in call]
+        self.assertEqual(len(builds), 2, calls)
+        for build in builds:
+            self.assertIn("--features test-util", build, calls)
+        self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+        self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+        runs = [call for call in calls if f" nextest {CLI_VAR}=" in call]
+        self.assertEqual(len(runs), 2, calls)
+        new_run = [call for call in runs if call.startswith(str(self.repo))]
+        old_run = [call for call in runs if "red-on-old-" in call]
+        self.assertEqual(new_run, [f"{self.repo} nextest {CLI_VAR}={self.repo}/target/debug/pohunek"])
+        self.assertEqual(len(old_run), 1, calls)
+        old_cwd, _, old_env = old_run[0].partition(" nextest ")
+        self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+        self.assertEqual(old_env, f"{CLI_VAR}={old_cwd}/target/debug/pohunek")
 
     def test_the_report_is_found_when_nextest_stores_it_under_the_workspace_target(self):
         self.fix()
@@ -257,6 +411,22 @@ class OldTreeThatDoesNotBuild(RedOnOldScenarios):
         self.assertFalse([call for call in self.calls.read_text().splitlines() if "red-on-old-" in call])
 
 
+    def test_a_binary_build_failure_on_the_old_tree_prints_its_reason(self):
+        # #2878: a failed binary build must name the tree and the failed
+        # cargo command on stderr, or every row is a bare BUILD FAIL and the
+        # operator cannot tell which binary or tree failed, or why.
+        self.git("checkout", "-q", "main")
+        self.write(LIB, "nobuild\n")
+        self.commit("main binaries do not build")
+        self.git("checkout", "-q", "-b", "fix2")
+        self.fix()
+        result = self.red_on_old("--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.rows(result)["R1"][2:], ["BUILD FAIL (not a red result)", "PASS"])
+        self.assertIn("red-on-old: old tree binaries: cargo build -p pohunek-session-worker --bin pohunek-sessiond", result.stderr)
+        self.assertIn("could not compile", result.stderr)
+
+
 class FilterThatSelectsNothing(RedOnOldScenarios):
     def test_a_filter_that_selects_no_test_is_a_failure_and_never_a_red_result(self):
         self.fix()
@@ -317,7 +487,11 @@ class ModulesThatOnlyATestBuildCompiles(RedOnOldScenarios):
     """A `mod` declaration decides whether a changed source file is test code."""
 
     def old_tree_runs(self):
-        return [call for call in self.calls.read_text().splitlines() if "red-on-old-" in call and " nextest " in call]
+        return [
+            call
+            for call in self.calls.read_text().splitlines()
+            if "red-on-old-" in call and " cargo nextest run " in call
+        ]
 
     def run_fix(self, lib_old, lib_new, files_old, files_new, *extra):
         for path, text in files_old.items():
