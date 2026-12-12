@@ -26,6 +26,7 @@ use package::{
 use pohunek_test_support::catalog::{host_platform, key_id, ANY_CORE};
 use std::time::Duration;
 
+use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::wait::{wait_for_child_within, HANG_GUARD};
 use protocol::{PackageId, PackageVersion};
 
@@ -187,6 +188,50 @@ impl Keys {
     pub(crate) fn signed_ago(&self, age: u64, entries: Vec<IndexEntry>) -> Vec<u8> {
         self.document(&self.key, now() - age, entries)
     }
+
+    /// A document signed by K whose `sequence` is `sequence` and whose
+    /// `expires_at` is `sequence + lifetime` instead of the default
+    /// lifetime: an already-expired document whose sequence still clears
+    /// any earlier high-water mark, so verification reaches the expiry
+    /// check instead of stopping at the rollback guard.
+    pub(crate) fn signed_short_lived(
+        &self,
+        sequence: u64,
+        lifetime: u64,
+        entries: Vec<IndexEntry>,
+    ) -> Vec<u8> {
+        let body = IndexBody {
+            schema_version: INDEX_SCHEMA_VERSION_2,
+            scope: "official".to_owned(),
+            sequence,
+            expires_at: sequence + lifetime,
+            entries,
+        };
+        let message = index_signing_message(&body).expect("index message");
+        let revocations = RevocationBody {
+            schema_version: INDEX_SCHEMA_VERSION,
+            sequence: 1,
+            revoked_key_ids: Vec::new(),
+        };
+        let revocation_message = revocation_signing_message(&revocations).expect("revocations");
+        serde_json::to_vec(&IndexEnvelope {
+            schema_version: INDEX_SCHEMA_VERSION_2,
+            index: body,
+            key_records: vec![self.record(&self.key)],
+            signatures: vec![CatalogSignature {
+                key_id: key_id(&self.key),
+                signature: hex(&self.key.sign(&message).to_bytes()),
+            }],
+            revocations: SignedRevocations {
+                signature: CatalogSignature {
+                    key_id: key_id(&self.root),
+                    signature: hex(&self.root.sign(&revocation_message).to_bytes()),
+                },
+                revocations,
+            },
+        })
+        .expect("serialize the index")
+    }
 }
 
 /// The `context` entry that lists `archive` as the assistant package, served
@@ -330,6 +375,29 @@ fn drain_pipe<R: std::io::Read>(mut pipe: R) -> Vec<u8> {
     let mut bytes = Vec::new();
     let _ = pipe.read_to_end(&mut bytes);
     bytes
+}
+
+/// Asks the spawned daemon for `assistant.materialize` over its control
+/// socket and returns the typed `listed` field of the result: the
+/// version its verified stored index lists, or why it lists none.
+///
+/// # Panics
+///
+/// Panics when the daemon is unreachable, the call fails, or the result
+/// carries no `listed` field.
+pub(crate) async fn materialize_listed(env: &TestEnv) -> Option<protocol::AssistantListing> {
+    let socket = env.runtime_dir().join("pohunek/daemon.sock");
+    let mut client = pohunek_client::Client::connect_local(&socket)
+        .await
+        .expect("connect to the spawned daemon");
+    let result = client
+        .call::<protocol::method::AssistantMaterialize>(protocol::AssistantMaterializeParams {
+            snapshot: "{}".to_owned(),
+            request_id: None,
+        })
+        .await
+        .expect("assistant.materialize against the spawned daemon");
+    result.listed
 }
 
 /// Runs `pohunek assistant` with `arguments` against the index at `url` and

@@ -142,7 +142,7 @@ struct AssistantMeta<'a> {
 /// that daemon's. The listing comes from the daemon's materialize result,
 /// never from a CLI-side stored copy, so a launch against a remote daemon
 /// is answered about that daemon's host; the launch path opens no network
-/// connection. A daemon that predates the listing answers no note.
+/// connection. A daemon that predates the listing answers no outdated note.
 fn bundle_note(
     version: &str,
     daemon_version: &str,

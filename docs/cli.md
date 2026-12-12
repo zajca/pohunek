@@ -875,14 +875,15 @@ stored signed index copy, on its own core version and platform, and carried
 in the `assistant.materialize` result (`listed`). A daemon with no stored
 index, an expired or unverifiable stored copy, or no listed entry for its
 core or platform reports which cause applies and simply carries no outdated
-note; a daemon that predates the listing field answers no note at all. A
+note (the newer-core note still applies when the bundle names one); a
+daemon that predates the listing field answers no outdated note. A
 client-side stored copy on the launching host is never consulted for a
 launch, so a remote launch is answered about the remote host. A later core
 minor with a forward-compatible package (the index admits the installed
 version for the new core) never carries the note: the core version alone is
 not compared. When the bundle's own `major.minor` names a newer core minor
 than the serving daemon's (the bundle was built for a newer core than the
-daemon that serves it), the note instead names the bundle's core against the
+daemon that serves it), the note names the bundle's core against the
 daemon's; the bundle still runs. Run the command on the host whose daemon
 serves the launch.
 
