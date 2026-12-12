@@ -5,3 +5,6 @@
 
 #[path = "protocol_conversion.rs"]
 mod protocol_conversion;
+
+#[path = "published_bundle.rs"]
+mod published_bundle;

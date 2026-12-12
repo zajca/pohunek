@@ -565,18 +565,37 @@ pub(crate) fn not_listed_text(daemon_version: &str) -> String {
     protocol::ProtocolError::assistant_missing_hint(daemon_version)
 }
 
-/// The note for an assistant bundle `bundle` that is older than the core
-/// `core`, with the command that updates it; `None` when it is not older or
-/// not comparable.
-pub(crate) fn outdated_note(bundle: &str, core: &str) -> Option<String> {
-    is_older(bundle, core).then(|| {
+/// The note for an installed assistant bundle `bundle` when the plugin
+/// index lists a newer version `listed` for this core, with the command
+/// that updates it; `None` when the installed version is the listed one
+/// (the forward-compatible case: a later core minor with no new package
+/// release is current, not outdated) or not comparable.
+pub(crate) fn outdated_note(bundle: &str, listed: &str) -> Option<String> {
+    is_older(bundle, listed).then(|| {
         format!(
-            "the assistant package {ASSISTANT_PACKAGE} {bundle} is older than pohunek {core}; \
-             run `{UPDATE_COMMAND}` on the host that runs the session to install the version \
-             the plugin index lists for this release (a package you disabled or did not select \
-             stays as set and the command names the steps)"
+            "the assistant package {ASSISTANT_PACKAGE} {bundle} is older than the version \
+             {listed} the plugin index lists for this core; run `{UPDATE_COMMAND}` on the \
+             host that runs the session to install it (a package you disabled or did not \
+             select stays as set and the command names the steps)"
         )
     })
+}
+
+/// The version the stored plugin index lists for the assistant package
+/// on the core matching `daemon_version`, or `None` when no stored
+/// listing can be read. Stored only, never the network: the launch path
+/// (`pohunek assistant`, `--print-prompt`) must not fetch the index, and
+/// a missing or stale stored copy simply yields no note (#2835 round 4).
+/// An unreadable listing never makes an installed, serving package look
+/// outdated.
+pub(crate) fn listed_version(daemon_version: &str) -> Option<String> {
+    // A prerelease daemon version (`0.0.0-test` in test hosts) matches no
+    // release range, not even `>=0.0.0`; the range question is about the
+    // release triple, so match on that.
+    let parsed = semver::Version::parse(daemon_version).ok()?;
+    let core = semver::Version::new(parsed.major, parsed.minor, parsed.patch);
+    let wanted = request(None).ok()?;
+    crate::commands::plugin_index::stored_listed_version(&wanted, &core)
 }
 
 /// Whether `current` is a semantic version lower than `listed`; a version

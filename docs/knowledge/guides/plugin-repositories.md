@@ -348,6 +348,23 @@ Two range rules follow from the declaration:
   `built_with`, which records only the admission rebuild tag. See
   [Choosing the core floor of an index entry](runtime-packages.md#choosing-the-core-floor-of-an-index-entry).
 
+A plugin release is forward compatible: it keeps working on later core
+releases of the same major until a new plugin release is required. The
+index entry's `core` range runs from that computed floor to the next
+major (`>=<floor>, <1.0.0` while core is 0.x), never to the next minor:
+the 1.0.0 cliff is intended, and at a major core release a new plugin
+release is required (the range never admits the new major). A same-major
+core release by itself therefore does not require a plugin release; the
+published entry already admits the new core. A new plugin release is
+required when the runtime API changes (`SUPPORTED_RUNTIME_API` or a
+required runtime feature), when the descriptor/bundle schema changes
+(`SUPPORTED_SCHEMA`, the context descriptor shape, or the context
+reader's expected bundle shape), or, for runtime plugins, when the
+protocol changes (`PROTOCOL_VERSION`/`MIN_PROTOCOL_VERSION`, or a wire
+method, event or error a plugin depends on); otherwise it is optional
+and decided at release time. Each case names its detecting check in the
+release skill (step 9).
+
 ## Admission through the index
 
 The plugin index `pohunekd/pohunek-plugin-index` is the list of plugins that
@@ -479,11 +496,17 @@ every checkbox links one doc line:
   by admission (`plugin-release.yml`), not entry data. `runtime_api` and
   required features stay in the package descriptor, checked by the install
   path and previewed with `pohunek plugin compat`.
-- Core cap: there is no "last proved core" upper cap on an entry range.
-  Admission already refuses a range that excludes the pinned core tag
-  (`core-excludes-core-tag`, `crates/xtask/src/plugin_index/admit.rs:425`);
-  plugins are re-proved per core release, and the fix for a failed re-proof
-  is de-admission.
+- Core cap: there is no "last proved core" upper cap on an entry range:
+  the range runs from the computed floor to the next major (see
+  [Compatibility declaration](#compatibility-declaration)), never to the
+  next minor. Admission already refuses a range that excludes the pinned
+  core tag (`core-excludes-core-tag`, `crates/xtask/src/plugin_index/admit.rs:425`);
+  runtime plugins are re-proved per core release (the release plugin
+  proof is runtime-only), and the fix for a failed re-proof is
+  de-admission. A context package such as the assistant is not re-proved
+  per core release: the published-shape bundle test in
+  `crates/knowledge/tests/` keeps its reader honest against the oldest
+  admitted bundle shape.
 - Default URLs and the channel file: the official index URLs are compiled into
   the CLI (`crates/cli/src/commands/plugin_index.rs:32`, `:52`), and the
   channel file (`plugin-index-channel.json`) names only the endorser key id

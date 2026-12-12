@@ -358,8 +358,13 @@ held.
 `pohunek service
 upgrade` installs the package itself after a committed upgrade to a newer version
 (`--no-assistant-package` skips it) and reports the outcome as `assistant.install`,
-with `not_published` and `pohunek setup` while the index does not list it yet;
-`pohunek assistant` prints a note for an older bundle.
+with `not_published` and `pohunek setup` while the index does not list it yet,
+and `current` when the selected package already is the highest admitted
+version for the upgraded core — a forward-compatible package on a later
+core minor is current, never `not_published` or outdated;
+`pohunek assistant` prints a note only while the stored signed index
+copy lists a newer bundle for this core than the selected one; the
+launch itself reads no network.
 `--hooks none|all|<agent[:profile]>,...` (default `all`) limits the hooks to
 none or to the listed agent homes: the preview, the result and `--dry-run
 --json` then list only the selected homes (and the gaps about their profile

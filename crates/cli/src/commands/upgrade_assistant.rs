@@ -70,9 +70,40 @@ pub(crate) async fn reconcile(
     } else {
         before
     };
+    // `Outdated` only against the listing the step asked: when the step
+    // ran, refused or held, and the index lists a newer version than the
+    // selection, the package is outdated against that listing (#2835).
+    // The listing version rides on the outcome, so no second index read
+    // happens; a step that asked no index (opt-out, no forward move,
+    // current serving selection) leaves the state the daemon read
+    // decides.
+    if let Some(install) = &install {
+        mark_outdated(&mut state, install);
+    }
     state.install = install;
     report.assistant = Some(state);
     report
+}
+
+/// Re-reads a `Current` state as `Outdated` when the step's listing
+/// (`install.version`) is newer than the selected one. Only the step
+/// that ran and read the index supplies a version, so a current, held
+/// or opted-out run keeps its no-index contract.
+fn mark_outdated(
+    state: &mut crate::service::report::AssistantPackageReport,
+    install: &AssistantInstall,
+) {
+    if state.status != AssistantPackageStatus::Current {
+        return;
+    }
+    let (Some(selected), Some(listed)) = (&state.version, &install.version) else {
+        return;
+    };
+    if setup_assistant::is_older(selected, listed) {
+        state.status = AssistantPackageStatus::Outdated;
+        state.detail = Some(listed.clone());
+        state.command = Some(UPDATE_COMMAND.to_owned());
+    }
 }
 
 /// Whether the upgrade moved the core forward to this build's version, the
@@ -112,34 +143,19 @@ async fn attempt(
     if !moved_forward(report, options.repair) {
         return None;
     }
-    if *status == AssistantPackageStatus::Current {
-        // A selected version that serves is current: the step has nothing to
-        // do and asks no index. One the owner disabled, or that is revoked
-        // or faulted, does not serve, so the step still runs and reports
-        // the hold, the refusal or the repair instead of staying silent.
-        let serves =
-            match Client::connect_with_request_timeout(LOCAL_HOST, paths, SETUP_RESPONSE_TIMEOUT)
-                .await
-            {
-                Ok(mut client) => match plugin::list(&mut client).await {
-                    Ok(listed) => listed.packages.iter().any(|info| {
-                        info.package.id.to_string() == PACKAGE_ID
-                            && info.selected
-                            && setup_assistant::serves(info)
-                    }),
-                    Err(_) => return None,
-                },
-                Err(_) => return None,
-            };
-        if serves {
-            return None;
-        }
-    }
+    // The daemon read alone cannot tell a serving selection that is the
+    // listed version from one the index has moved past (#2835: `Current`
+    // from that read only means a selection exists). The step therefore
+    // runs whenever the core moved forward and asks the index once;
+    // `decide` keeps a selection that is not older than the listing and
+    // the outcome reports it `current`, and a selection that does not
+    // serve (disabled, revoked, faulted) reaches the hold, refusal or
+    // repair instead of silence. An unchecked daemon asked nothing.
     Some(install(&report.to_version, selected_version, paths, options).await)
 }
 
 /// Installs the version the index lists for `core` unless the owner holds the
-/// package or the index lists nothing newer than `selected_version`.
+/// package or the installed version already is the listed one.
 async fn install(
     core: &str,
     selected_version: Option<&str>,
@@ -199,15 +215,35 @@ async fn install(
                 // publish the package for this host yet.
                 return not_published(core, selected_version);
             }
+            // No listing could be read (the index is unreachable or
+            // unreadable). A serving selection stays `current` — not
+            // compared, never `failed` — because the upgrade must not
+            // turn an already-current package into a failure over an
+            // index it cannot reach (#2835 round 4). A selection that
+            // does not serve still reports the failure.
+            if let Some(selected) = selected_version {
+                let serving = listed.packages.iter().any(|info| {
+                    info.package.id.to_string() == PACKAGE_ID
+                        && info.package.version.to_string() == selected
+                        && setup_assistant::serves(info)
+                });
+                if serving {
+                    return not_compared_outcome(selected);
+                }
+            }
             return failed(error.to_string());
         }
     };
     let version = resolved.version.to_string();
     let digest = resolved.digest.as_str().to_owned();
     match setup_assistant::decide(&listed.packages, &resolved) {
-        Decision::Keep(_) => not_published(core, selected_version),
-        Decision::Revoked(detail) => failed(detail),
-        Decision::Held(hold) => held_outcome(hold),
+        // The installed version is at least the one the index lists for
+        // this core: current, with nothing to install (the
+        // forward-compatible case: a later core minor with no new
+        // package release).
+        Decision::Keep(info) => current_outcome(info.package.version.as_ref(), &version),
+        Decision::Revoked(detail) => failed_for(&version, detail),
+        Decision::Held(hold) => held_outcome_for(&version, hold),
         Decision::Install { replaces } => {
             match setup_assistant::install(&mut client, &version, &digest, options.index_url, None)
                 .await
@@ -223,18 +259,36 @@ async fn install(
                             if let Decision::Held(hold) =
                                 setup_assistant::decide(&listed.packages, &resolved)
                             {
-                                return held_outcome(hold);
+                                return held_outcome_for(&version, hold);
                             }
                         }
                     }
-                    failed(failure.detail)
+                    failed_for(&version, failure.detail)
                 }
             }
         }
     }
 }
 
-/// The `held` outcome for a hold the upgrade leaves as it is.
+/// The `held` outcome for a hold the upgrade leaves as it is. `listed`
+/// is the version the index lists for this core, carried so the report
+/// state can be read outdated against it without a second index read.
+fn held_outcome_for(listed: &str, hold: setup_assistant::OwnerHold) -> AssistantInstall {
+    AssistantInstall {
+        result: AssistantInstallResult::Held,
+        version: Some(listed.to_owned()),
+        digest: None,
+        replaced_version: None,
+        replaced_digest: None,
+        detail: Some(format!(
+            "{}, which the upgrade leaves as it is",
+            hold.detail
+        )),
+        command: Some(hold.command),
+    }
+}
+
+/// The `held` outcome before the index was read (a pre-index hold).
 fn held_outcome(hold: setup_assistant::OwnerHold) -> AssistantInstall {
     outcome(
         AssistantInstallResult::Held,
@@ -300,6 +354,66 @@ fn failed(detail: String) -> AssistantInstall {
         Some(detail),
         Some(UPDATE_COMMAND.to_owned()),
     )
+}
+
+/// A failure after the index was read: carries the listed version like
+/// [`held_outcome_for`], for the outdated state.
+fn failed_for(listed: &str, detail: String) -> AssistantInstall {
+    AssistantInstall {
+        result: AssistantInstallResult::Failed,
+        version: Some(listed.to_owned()),
+        digest: None,
+        replaced_version: None,
+        replaced_digest: None,
+        detail: Some(detail),
+        command: Some(UPDATE_COMMAND.to_owned()),
+    }
+}
+
+/// The `current` outcome when the step read the listing: names the
+/// installed (selected) version, and words the installed-newer-than-
+/// listed case separately from the exactly-listed one.
+fn current_outcome(installed: &str, listed: &str) -> AssistantInstall {
+    // `decide` keeps only selections serving and not older than the
+    // listing, so `installed` is the listed version or newer.
+    let detail = if installed == listed {
+        format!(
+            "the installed {PACKAGE_ID} {installed} is the version the plugin index \
+             lists for this core"
+        )
+    } else {
+        format!(
+            "the installed {PACKAGE_ID} {installed} is newer than the version {listed} \
+             the plugin index lists for this core; left as it is"
+        )
+    };
+    AssistantInstall {
+        result: AssistantInstallResult::Current,
+        version: Some(installed.to_owned()),
+        digest: None,
+        replaced_version: None,
+        replaced_digest: None,
+        detail: Some(detail),
+        command: Some(UPDATE_COMMAND.to_owned()),
+    }
+}
+
+/// The `current` outcome when no listing could be read: the serving
+/// selection is reported as it stands, not compared against any listing.
+/// Carries the selected version so `mark_outdated` finds nothing newer.
+fn not_compared_outcome(selected: &str) -> AssistantInstall {
+    AssistantInstall {
+        result: AssistantInstallResult::Current,
+        version: Some(selected.to_owned()),
+        digest: None,
+        replaced_version: None,
+        replaced_digest: None,
+        detail: Some(format!(
+            "the installed {PACKAGE_ID} {selected} is left as it is: not compared, \
+             no readable plugin index"
+        )),
+        command: Some(UPDATE_COMMAND.to_owned()),
+    }
 }
 
 fn not_published(core: &str, selected_version: Option<&str>) -> AssistantInstall {

@@ -21,6 +21,7 @@ CHANGELOG_TOOL = Path(__file__).resolve().parents[1] / "changelog"
 STORE_FILE = "crates/service-config/src/lib.rs"
 LEGACY_STORE_FILE = "crates/daemon/src/store/schema.rs"
 PROTOCOL_FILE = "crates/protocol/src/version.rs"
+DEFINITION_FILE = "crates/daemon/src/agent/host/definition.rs"
 
 CARGO_TOML = '[workspace.package]\nversion = "0.1.0"\n'
 
@@ -260,6 +261,41 @@ class ReleaseCompatCheckTest(unittest.TestCase):
         result = self.release()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("no schema or protocol constant changed", result.stdout)
+
+    def test_plugin_facing_constants_change_needs_notes(self):
+        # #2835: SUPPORTED_SCHEMA and SUPPORTED_RUNTIME_API are plugin-facing:
+        # published plugins refuse to load when they change, so the script
+        # must flag them like the upgrade-contract constants.
+        write(
+            self.repo, DEFINITION_FILE,
+            "pub const SUPPORTED_SCHEMA: u32 = 1;\n"
+            "pub const SUPPORTED_RUNTIME_API: u32 = 1;\n",
+        )
+        self.git("add", "-A")
+        self.commit("plugin-facing constants")
+        self.tag_release("0.1.1")
+        write(
+            self.repo, DEFINITION_FILE,
+            "pub const SUPPORTED_SCHEMA: u32 = 2;\n"
+            "pub const SUPPORTED_RUNTIME_API: u32 = 2;\n",
+        )
+        self.git("add", "-A")
+        self.commit("bump plugin-facing constants")
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SUPPORTED_SCHEMA changed since v0.1.1 (1 -> 2)", result.stdout)
+        self.assertIn(
+            "SUPPORTED_RUNTIME_API changed since v0.1.1 (1 -> 2)", result.stdout
+        )
+        self.assertIn("--notes", result.stderr)
+        notes = self.tmp / "notes.md"
+        notes.write_text(
+            "- SUPPORTED_SCHEMA 1 -> 2: published plugins need a release\n"
+            "- SUPPORTED_RUNTIME_API 1 -> 2: published plugins need a release\n"
+        )
+        result = self.release("--notes", str(notes))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("name every changed constant", result.stdout)
 
     def test_notes_flag_requires_a_file(self):
         result = self.release("--notes")

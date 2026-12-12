@@ -127,8 +127,8 @@ struct AssistantMeta<'a> {
     intent: &'a str,
     agent: &'a str,
     knowledge_bundle_version: &'a str,
-    /// Set when the bundle is older than this pohunek release, with the
-    /// command that updates it.
+    /// Set when the plugin index lists a newer package for this core
+    /// than the installed bundle, with the command that updates it.
     #[serde(skip_serializing_if = "Option::is_none")]
     knowledge_bundle_note: Option<String>,
     snapshot_included: bool,
@@ -136,10 +136,15 @@ struct AssistantMeta<'a> {
     knowledge: &'a str,
 }
 
-/// The note for a bundle of `version` that is older than the daemon
-/// (`daemon_version`) that serves it.
+/// The note for a bundle of `version` when the stored plugin index lists
+/// a newer version for the daemon (`daemon_version`) that serves it.
+/// Stored only: the launch path never fetches the index, so a missing or
+/// stale stored copy yields no note. The core version itself never makes
+/// a forward-compatible package outdated: a later core minor with no new
+/// package release carries no note.
 fn bundle_note(version: &str, daemon_version: &str) -> Option<String> {
-    crate::commands::setup_assistant::outdated_note(version, daemon_version)
+    let listed = crate::commands::setup_assistant::listed_version(daemon_version)?;
+    crate::commands::setup_assistant::outdated_note(version, &listed)
 }
 
 /// Run `pohunek assistant`.

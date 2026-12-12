@@ -520,11 +520,13 @@ async fn the_upgrade_installs_the_listed_package_over_an_older_selection() {
     assert!(requests > 0);
     let again = document_of_upgrade(&rig).await;
     assert_eq!(again["assistant"]["status"], "current", "{again}");
-    assert!(again["assistant"].get("install").is_none(), "{again}");
+    // The serving selection asks the listing once (#2835) and `decide`
+    // keeps it: the outcome is `current`, nothing installs.
+    assert_eq!(install_of(&again)["result"], "current", "{again}");
     assert_eq!(
         rig.server.requests().len(),
-        requests,
-        "a current package asks no index"
+        requests + 1,
+        "a serving selection asks the listing once"
     );
 }
 
@@ -557,11 +559,13 @@ async fn an_unpublished_package_is_reported_and_the_old_one_stays() {
         "{text}"
     );
 
-    // An older package is selected and the index lists nothing for the core.
+    // An older package is selected and the index lists nothing for the core:
+    // with no listed version to be older than, the state reads `current`
+    // (#2835) and the install step still reports `not_published`.
     rig.install_by_digest(OLDER_VERSION).await;
     let report = rig.upgrade().await;
     let document = as_json(&report);
-    assert_eq!(document["assistant"]["status"], "outdated", "{document}");
+    assert_eq!(document["assistant"]["status"], "current", "{document}");
     assert_eq!(
         install_of(&document)["result"],
         "not_published",
@@ -573,14 +577,13 @@ async fn an_unpublished_package_is_reported_and_the_old_one_stays() {
         .contains(OLDER_VERSION));
     assert!(only_selected(&rig.listed().await, OLDER_VERSION));
 
-    // The index lists only the version that is selected already.
+    // The index lists only the version that is selected already: the
+    // installed package is current even though it is older than the core
+    // version (forward compatibility).
     rig.publish(OLDER_VERSION);
     let document = document_of_upgrade(&rig).await;
-    assert_eq!(
-        install_of(&document)["result"],
-        "not_published",
-        "{document}"
-    );
+    assert_eq!(document["assistant"]["status"], "current", "{document}");
+    assert_eq!(install_of(&document)["result"], "current", "{document}");
     assert!(only_selected(&rig.listed().await, OLDER_VERSION));
 
     // The first listing for the core installs it, as the setup does.
@@ -630,6 +633,34 @@ async fn an_entry_for_another_core_or_platform_is_not_published() {
     assert!(rig.listed().await.is_empty());
 }
 
+/// #2835: a selected package that is the highest (only) version the index
+/// lists for this core — and older than the core version itself — is
+/// current: no outdated line and no `not_published`.
+#[tokio::test]
+async fn a_forward_compatible_selection_is_current_not_not_published() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let rig = Rig::start().await;
+    rig.publish(OLDER_VERSION);
+    rig.install_by_digest(OLDER_VERSION).await;
+    let report = rig.upgrade().await;
+    let document = as_json(&report);
+    assert_eq!(document["assistant"]["status"], "current", "{document}");
+    if let Some(install) = document["assistant"].get("install") {
+        assert!(
+            install.is_null() || install["result"] == "current",
+            "{document}"
+        );
+    }
+    let text = upgrade_assistant::render_report(&report);
+    assert!(
+        !text.contains("not published") && !text.contains("older than"),
+        "{text}"
+    );
+    assert!(only_selected(&rig.listed().await, OLDER_VERSION));
+}
+
 /// An index or an archive that cannot be fetched, a signature the host does
 /// not trust and an archive whose bytes are not the listed digest are refused
 /// without a change, and a later good index installs: a refused install does
@@ -657,10 +688,21 @@ async fn a_refused_install_changes_nothing_and_a_later_good_index_installs() {
     assert_eq!(document["assistant"]["status"], "outdated", "{document}");
     assert_eq!(rig.listed().await, before);
 
-    // The index is gone.
+    // The index is gone: no listing can be read, so the serving
+    // selection is reported `current` (not compared), never `failed`
+    // (#2835 round 4).
     rig.server.remove(INDEX_PATH);
     let document = document_of_upgrade(&rig).await;
-    assert_failed(&document, "plugin index cannot be fetched");
+    assert_eq!(document["assistant"]["status"], "current", "{document}");
+    let install = install_of(&document);
+    assert_eq!(install["result"], "current", "{document}");
+    assert!(
+        install["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("not compared"),
+        "{document}"
+    );
     assert_eq!(rig.listed().await, before);
 
     // The archive bytes are not the listed digest.
@@ -1043,16 +1085,17 @@ async fn the_upgrade_and_setup_agree_on_an_unlisted_a_missing_and_a_kept_package
         "both end with the listed version selected"
     );
 
-    // Listed, installed and selected: both leave it alone.
+    // Listed, installed and selected: both leave it alone. The upgrade
+    // asks the listing once and keeps the selection (#2835).
     let before = set_up.listed().await;
     let requests = set_up.server.requests().len();
     let document = document_of_upgrade(&set_up).await;
     assert_eq!(document["assistant"]["status"], "current", "{document}");
-    assert!(document["assistant"].get("install").is_none(), "{document}");
+    assert_eq!(install_of(&document)["result"], "current", "{document}");
     assert_eq!(
         set_up.server.requests().len(),
-        requests,
-        "a current package asks no index"
+        requests + 1,
+        "a serving selection asks the listing once"
     );
     let (code, setup, stderr) = set_up.setup();
     assert_eq!(code, 0, "{setup} / {stderr}");
@@ -1659,8 +1702,9 @@ async fn a_faulted_disabled_selection_is_held_with_a_working_command() {
     assert!(selected.enabled, "{selected:?}");
 }
 
-/// `--no-assistant-package` asks no index and installs nothing; the report
-/// still tells that the package is older than the core.
+/// `--no-assistant-package` asks no index and installs nothing; with no
+/// listing read, the state cannot be outdated against it (#2835) and
+/// reads `current` for the serving selection.
 #[tokio::test]
 async fn the_opt_out_asks_no_index_and_installs_nothing() {
     if !pohunek_test_support::process_env::in_own_process() {
@@ -1673,7 +1717,7 @@ async fn the_opt_out_asks_no_index_and_installs_nothing() {
 
     let report = rig.reconcile(OLDER_VERSION, VERSION, true, false).await;
     let document = as_json(&report);
-    assert_eq!(document["assistant"]["status"], "outdated", "{document}");
+    assert_eq!(document["assistant"]["status"], "current", "{document}");
     assert_eq!(install_of(&document)["result"], "skipped", "{document}");
     assert!(
         rig.server.requests().is_empty(),
@@ -1682,10 +1726,9 @@ async fn the_opt_out_asks_no_index_and_installs_nothing() {
     );
     assert_eq!(rig.listed().await, before);
     let text = upgrade_assistant::render_report(&report);
-    assert!(
-        text.contains(OLDER_VERSION) && text.contains("pohunek setup"),
-        "{text}"
-    );
+    // The opt-out prints no assistant line (the `current` state is silent
+    // in text); the report object above carries the state.
+    assert!(!text.contains("assistant"), "{text}");
 }
 
 /// A run that is not a forward move to this build installs nothing: a
@@ -1726,12 +1769,15 @@ async fn a_run_that_does_not_move_the_core_forward_installs_nothing() {
     ];
     for report in &runs {
         let document = as_json(report);
-        assert_eq!(document["assistant"]["status"], "outdated", "{document}");
+        // A run that does not move the core forward asks no index, so the
+        // state cannot be outdated against a listing it never read
+        // (#2835): the serving selection reads `current`.
+        assert_eq!(document["assistant"]["status"], "current", "{document}");
         assert!(document["assistant"].get("install").is_none(), "{document}");
     }
     assert!(
         rig.server.requests().is_empty(),
-        "{:?}",
+        "no index asked: {:?}",
         rig.server.requests()
     );
     assert_eq!(rig.listed().await, before);
@@ -1963,9 +2009,10 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
     // `Keep` of `decide`, which is judged ahead of everything. The setup leg
     // plans `present` when the listing is known and gaps when it is not (the
     // plan resolves the index before it decides); the upgrade leg reports
-    // `current` only for a `Same` selection at the core version — a `Newer`
-    // selection is outdated against the core, so the upgrade runs the
-    // install step and the `Keep` reports `not_published`.
+    // it current — a `Same` selection is the listed one, and a `Newer`
+    // selection is newer than the listing (#2835: the core version never
+    // ages a package) — unless the listing is unknown, where the core
+    // comparison decides the ahead-of-index arm.
     if keeps {
         return Some(CaseRow {
             name,
@@ -1975,7 +2022,7 @@ fn decide_combo(c: Combo) -> Option<CaseRow> {
             } else {
                 SetupAction::Present
             },
-            upgrade: if c.listed == Same {
+            upgrade: if c.listed == Same || (c.order == Order::Newer && c.listed != Unknown) {
                 UpgradeAction::Current
             } else {
                 UpgradeAction::NotPublished
@@ -2741,10 +2788,19 @@ async fn check_upgrade(row: &CaseRow, built: &Built, undo: Option<&str>) {
                 document["assistant"]["status"], "current",
                 "{name}: {document}"
             );
-            assert!(
-                document["assistant"].get("install").is_none(),
-                "{name}: {document}"
-            );
+            // A current selection either asked no index (`install` absent)
+            // or ran the step and reported the listed version current
+            // (#2835).
+            if let Some(install) = document["assistant"].get("install") {
+                assert!(
+                    install.is_null()
+                        || install["result"] == "current"
+                            && install["detail"]
+                                .as_str()
+                                .is_some_and(|detail| detail.contains("lists for this core")),
+                    "{name}: {document}"
+                );
+            }
         }
         UpgradeAction::NotPublished => {
             let install = install_of(&document);

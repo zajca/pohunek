@@ -235,11 +235,14 @@ if [ "$bump" != patch ] && [ "$bump" != minor ] && [ "$bump" != major ] && [ "$n
   version_already_bumped=true
 fi
 
-# Persisted-state and wire-compatibility constants, as "NAME|git pathspec". A
-# constant that moved between crates lists every path it has lived at, oldest
-# last, so its value at an older tag is still found. A change to any of them
-# alters the upgrade contract (.agents/instructions/project.md, "Upgrade
-# window"), so the release notes must carry a line naming each changed one.
+# Persisted-state, wire-compatibility and plugin-facing constants, as
+# "NAME|git pathspec". A constant that moved between crates lists every
+# path it has lived at, oldest last, so its value at an older tag is still
+# found. A change to a persisted-state or wire constant alters the upgrade
+# contract (.agents/instructions/project.md, "Upgrade window"); a change
+# to a plugin-facing one refuses published plugins at load, so it requires
+# a plugin release. Either way the release notes must carry a line naming
+# each changed constant.
 compat_constants="
 STORE_SCHEMA_VERSION|crates/service-config/src,crates/daemon/src/store
 PROTOCOL_VERSION|crates/protocol/src/version.rs
@@ -248,6 +251,8 @@ CURRENT_VERSION|crates/worker-protocol/src/version.rs
 PREVIOUS_VERSION|crates/worker-protocol/src/version.rs
 WORKER_JOURNAL_SCHEMA_VERSION|crates/daemon/src/runtime
 EXPECTED_INTEGRATION_VERSION|crates/protocol/src/integration.rs
+SUPPORTED_SCHEMA|crates/daemon/src/agent/host/definition.rs
+SUPPORTED_RUNTIME_API|crates/daemon/src/agent/host/definition.rs
 "
 
 # Prints the value of `const NAME` under pathspec at git ref, or nothing when

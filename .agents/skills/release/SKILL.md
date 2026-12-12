@@ -46,12 +46,18 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    (`crates/protocol/src/version.rs`), the worker protocol `CURRENT_VERSION` and
    `PREVIOUS_VERSION` (`crates/worker-protocol/src/version.rs`),
    `WORKER_JOURNAL_SCHEMA_VERSION` (`crates/daemon/src/runtime/lifecycle.rs`),
-   and `EXPECTED_INTEGRATION_VERSION` (`crates/protocol/src/integration.rs`).
-   Each one that changed alters the upgrade contract in
-   `.agents/instructions/project.md` ("Upgrade
-   window"), so the release needs a notes file with one line naming each changed
-   constant and what an operator must do. Write it before the dry run and pass
-   it as `--notes FILE`; the script aborts when a changed constant has no line.
+   `EXPECTED_INTEGRATION_VERSION` (`crates/protocol/src/integration.rs`), and
+   the plugin-facing `SUPPORTED_SCHEMA` and `SUPPORTED_RUNTIME_API`
+   (`crates/daemon/src/agent/host/definition.rs`). A change to one of the
+   upgrade-contract constants alters the upgrade contract in
+   `.agents/instructions/project.md` ("Upgrade window"); a change to one of
+   the plugin-facing two does not, but means published plugins no longer
+   load and a plugin release is required (step 9). Either way the release
+   needs a notes file with one line naming each changed constant and what
+   an operator must do. Write it before the dry run and pass it as
+   `--notes FILE`; the script aborts when a changed constant has no line.
+   The script's constant list is `compat_constants` in `scripts/release`;
+   add a constant there in the same change that introduces it.
 
 2. **Confirm the bump.** Determine `patch`, `minor`, `major`, or an explicit
    `X.Y.Z` from the user's request ("minor release" → `minor`).
@@ -408,11 +414,16 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
        step 11. State that nothing was published. The thread is posted only
        after the release post is published and the website entry is checked.
 
-9. **Release `pohunekd/plugin-assistant` from the new core tag.** The assistant
-   knowledge bundle ships as the context package `pohunek.context.assistant`, and
-   the plugin release workflow builds it with the `xtask` of a published core tag,
-   so this step runs after the core release is verified. In a clone of
-   `pohunekd/plugin-assistant`:
+9. **Release `pohunekd/plugin-assistant`.** A plugin release is **required**
+   when a trigger below fires; otherwise it is **optional** and decided at
+   release time (for example to ship refreshed knowledge or CLI text), with
+   the decision recorded in the release record either way. When no trigger
+   fires and no optional release is decided, skip steps 9 and 9b: a published
+   plugin stays installable on later core releases of the same major while
+   its index `core` range admits them (step 9b). A decided release, required
+   or optional, runs after the core release is verified, because the plugin
+   release workflow builds the package with the `xtask` of a published core
+   tag. In a clone of `pohunekd/plugin-assistant`:
 
    ```bash
    scripts/assemble-bundle <checkout of the vX.Y.Z tag>   # refreshes package/bundle
@@ -437,21 +448,76 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
    `gh release edit "vX.Y.Z" --repo zajca/pohunek --notes-file FILE`, so the
    release post stays. The notes are where
    `docs/install.md` ("Install the assistant package") sends operators for the
-   digest. Without this release, `pohunek assistant` answers
-   `assistant_package_missing` on every host.
+   digest. Without an admitted entry whose `core` range admits the host,
+   `pohunek assistant` answers `assistant_package_missing` on that host;
+   an already admitted entry with a forward range covers later core minors
+   with no new plugin release.
 
-9b. **Admit the assistant to the official plugin index.** Each release needs
-    two index pull requests in this order, because the core-range admission
-    stage refuses a range that excludes `CORE_TAG` (see
-    [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)):
+   **When a plugin release is required.** A new plugin release is required
+   when a compatibility constant or shape the published packages depend on
+   changes, and at every core **major** bump. Name the check that detects
+   each case at release time:
 
-    1. A pull request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index`
-       to `vX.Y.Z`, the released core tag. A `CORE_TAG` behind the release
-       blocks the entry pull request of step 2: `scripts/admit` checks the
-       entry's `core` range against the version `CORE_TAG` names, and
-       `core = ">=X.Y.0, <X.(Y+1).0"` does not admit an older minor. Owner GO
-       to merge; the merge publishes, because the sign job signs on merge.
-       Before asking for the GO:
+   - **Core major:** step 2's bump is `major` (or an explicit `X.Y.Z` whose
+     major differs from the previous tag). The published entry's range
+     (floor to the next major, step 9b) never admits the new major, so a
+     plugin release **is required**: build and admit an entry whose range
+     admits it before the major release ships, or hosts answer
+     `assistant_package_missing`.
+   - **Runtime API:** `SUPPORTED_RUNTIME_API` (`crates/daemon/src/agent/host/definition.rs`)
+     changes value, or a runtime feature the descriptor requires is removed
+     or renamed (the append-only feature table in `crates/daemon/src/agent/host/fixtures/features.txt`,
+     guarded by `cargo xtask plugin features-check`). A published descriptor
+     whose `runtime_api` or `requires` the new core no longer accepts is
+     refused at install, so the plugin needs a release built and admitted
+     against the new core.
+   - **Descriptor/bundle schema:** `SUPPORTED_SCHEMA`
+     (`crates/daemon/src/agent/host/definition.rs`) changes value, the
+     context descriptor shape the loader parses changes (`RawContextDocument`
+     in `crates/daemon/src/agent/host/commands.rs`, snapshot-guarded by the
+     `host::descriptor_keys` test against `crates/daemon/src/agent/host/fixtures/descriptor-keys.txt`),
+     or the context reader's expected bundle shape changes (the knowledge
+     bundle index and prompt contract in `crates/knowledge/src/index.rs` and
+     `crates/knowledge/src/prompt_contract.rs`: frontmatter fields, file
+     layout, `assistant/system.md` sections). The detector is the
+     published-shape bundle test in `crates/knowledge/tests/`
+     (`published_assistant_bundle_reads_with_the_current_reader`): it reads
+     a frozen minimal copy of the oldest admitted bundle shape with the
+     current reader, so a reader change that breaks published bundles goes
+     red. `cargo xtask docs check` validates only the in-tree bundle and
+     does not detect this. A published bundle that the new reader cannot
+     parse needs a rebuild.
+   - **Protocol:** affects runtime plugins, not the assistant context
+     package (markdown, no wire speech) or other context packages. A changed
+     `PROTOCOL_VERSION`/`MIN_PROTOCOL_VERSION` (`crates/protocol/src/version.rs`)
+     is already flagged by the `scripts/release` compatibility check
+     (step 1); `cargo xtask ts check` is generated-types drift only. A
+     semantic wire break raises `MIN_PROTOCOL_VERSION`, and runtime
+     plugins whose wire contract moved need a release against the new
+     window; context packages need none for a protocol change alone.
+
+   A core release that fires none of these needs no plugin release unless
+   one is optionally decided above; the published entry's `core` range
+   (floor to the next major, step 9b) then already admits the new core.
+
+9b. **Admit the assistant to the official plugin index, when step 9 released
+    it.** Each such release needs one index pull request adding the entry
+    (step 2 below), plus a `CORE_TAG` move pull request beforehand
+    (step 1) only when the new entry's `core` range would exclude the
+    pinned core: the core-range admission stage refuses a range that
+    excludes `CORE_TAG` (see
+    [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)).
+    A range written per step 2 (`>=<floor>, <1.0.0` while core is 0.x)
+    admits every 0.x core from the floor to the next major, so a
+    `CORE_TAG` on an older 0.x minor does not block it and the move is
+    skipped; when step 9 released nothing, neither pull request runs.
+
+    1. Only when step 2's range would exclude the pinned core: a pull
+       request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index` to
+       `vX.Y.Z`, the released core tag. `scripts/admit` checks the entry's
+       `core` range against the version `CORE_TAG` names. Owner GO to
+       merge; the merge publishes, because the sign job signs on merge.
+       Before asking for the GO for the move:
 
        - The index builds the core's `xtask` with
          `cargo build --locked -p xtask --no-default-features` (the default
@@ -475,11 +541,16 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
          `publish=false` and builds nothing. Set locally, the variable only
          opens the script's own gate: the script reads GitHub and writes
          `<work>`, it signs and publishes nothing.
-    2. After it merges, a pull request adding
-       `official/pohunek.context.assistant/X.Y.Z.toml` with
+    2. After it merges (or, when step 1 was skipped, directly), a pull
+       request adding `official/pohunek.context.assistant/X.Y.Z.toml` with
        `kind = "context"`, the release URL, the `SHA256SUMS` digest, both
-       platforms, `core = ">=X.Y.0, <X.(Y+1).0"` and `[source]` with
-       `built_with = "vX.Y.Z"`. Owner GO to merge.
+       platforms, `core = ">=0.42.0, <1.0.0"` (the computed floor from
+       [Choosing the core floor of an index entry](../../docs/knowledge/guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry),
+       `0.42.0` for the assistant context package, up to the next major:
+       `<1.0.0` while core is 0.x) and `[source]` with
+       `built_with = "vX.Y.Z"`. Owner GO to merge. The upper bound is the
+       next major, never the next minor: the 1.0.0 cliff is intended, and at
+       a major core release a new plugin release is required (step 9).
     3. Verify that the next signed `official-index-v2.json` lists the entry
        (and that `official-index-v1.json` does not: schema 1 carries runtime
        entries only).
@@ -499,8 +570,8 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     | `pohunekd/pohunek-companion` | A pull request moving `tag = "vX.Y.Z"` of `pohunek-client` and `pohunek-assistant` in `Cargo.toml` (with `Cargo.lock`), then the feature pull requests that waited for this release, then a companion release. | The companion release names core vX.Y.Z. |
     | `pohunekd/pohunek-companion-android` | The pin (`pohunek_protocol_tag` in `app/src/main/res/values/config.xml`, `POHUNEK_VERSION` and the sha256 args in `container/Containerfile`, the tag in `docs/architecture.md`) moves when the release changes `PROTOCOL_VERSION` or `MIN_PROTOCOL_VERSION`, or when the app needs a feature of it; then an app release. | The app release names core vX.Y.Z, or the coordinator records why the pin stays. |
     | `pohunekd/omarchy` | No pin: `tools/verified-download.bash` installs the newest core release. Check that what the widget reads (`pohunek session list --json`) stays compatible; change and release only when it does not. | The check result is recorded; a needed change is released. |
-    | `pohunekd/plugin-assistant` | Step 9. | Its release vX.Y.Z is published and the digest is in the core notes. |
-    | `pohunekd/pohunek-plugin-index` | Step 9b: the PR moving `CORE_TAG` to `vX.Y.Z`, then the `pohunek.context.assistant/X.Y.Z` entry PR. | `CORE_TAG` names `vX.Y.Z` and the signed `official-index-v2.json` lists the assistant entry. |
+    | `pohunekd/plugin-assistant` | Step 9: required when a trigger fires (major bump, runtime API, descriptor/bundle schema, protocol for runtime plugins); otherwise optional, decided at release. | The decision is recorded either way; when a release ships, its digest is in the core notes and the signed index lists an entry whose `core` range admits vX.Y.Z. |
+    | `pohunekd/pohunek-plugin-index` | Step 9b, only when step 9 released: the `CORE_TAG` move when the pinned core would otherwise be excluded, then the `pohunek.context.assistant/X.Y.Z` entry PR. | The signed `official-index-v2.json` lists an assistant entry that admits vX.Y.Z (`CORE_TAG` names vX.Y.Z only when step 9b.1 ran). |
     | `zajca/homebrew-pohunek` | Nothing to change: the published tag dispatches `bump.yml`, which rewrites the formula and pushes `main`. | Step 7's tap check passed for this release's bump. |
     | Hosts that run pohunek for other services (the `pohunekd/autoreview` review hosts) | Their operator gets the version and whether the protocol window requires an upgrade; upgrade on their schedule. | The operator acknowledged. |
     | pohunek.dev | `follow-release` moves the `pohunek` pin in `releases.config.json` and records the post (step 8); a manual run is `gh workflow run follow-release.yml --repo pohunekd/pohunek.dev -f product=pohunek`. The roadmap is hand-written and is reconciled in step 10b. | The site shows vX.Y.Z with the post, the roadmap names vX.Y.Z as released (step 10b), and each downstream release above once it is out. |
