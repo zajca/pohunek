@@ -516,6 +516,18 @@ async fn the_upgrade_installs_the_listed_package_over_an_older_selection() {
     assert_eq!(selected.digest, archive.digest.as_str());
     assert!(selected.enabled);
 
+    // A forward install fetched the index exactly once: the resolve and
+    // the install stage from the same fetch.
+    assert_eq!(
+        rig.server
+            .requests()
+            .iter()
+            .filter(|path| path.as_str() == INDEX_PATH)
+            .count(),
+        1,
+        "the index is fetched once: {:?}",
+        rig.server.requests()
+    );
     let requests = rig.server.requests().len();
     assert!(requests > 0);
     let again = document_of_upgrade(&rig).await;
@@ -696,12 +708,11 @@ async fn a_refused_install_changes_nothing_and_a_later_good_index_installs() {
     assert_eq!(document["assistant"]["status"], "current", "{document}");
     let install = install_of(&document);
     assert_eq!(install["result"], "current", "{document}");
+    let detail = install["detail"].as_str().expect("detail");
+    // The drop to `current` names the cause: the index could not be fetched.
     assert!(
-        install["detail"]
-            .as_str()
-            .expect("detail")
-            .contains("not compared"),
-        "{document}"
+        detail.contains("not compared") && detail.contains("plugin index cannot be fetched"),
+        "{detail}"
     );
     assert_eq!(rig.listed().await, before);
 

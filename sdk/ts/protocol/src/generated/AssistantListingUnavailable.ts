@@ -4,4 +4,4 @@
  * Why the serving daemon produced no [`AssistantListing::Version`].
  */
 export type AssistantListingUnavailable =
-  "no_stored_index" | "expired" | "unverified" | "not_listed_for_core" | "not_listed_for_platform";
+  "no_stored_index" | "expired" | "unverified" | "not_listed" | "not_listed_for_core" | "not_listed_for_platform";

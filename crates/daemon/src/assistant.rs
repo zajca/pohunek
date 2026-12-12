@@ -43,9 +43,10 @@ pub async fn materialize_assistant(
         .context_dir(id)
         .await
         .map_err(|error| context_error(&error))?;
-    let listed = packages.assistant_listing();
+    let packages = packages.clone();
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
+        let listed = packages.assistant_listing();
         let concepts: Vec<protocol::ConceptMeta> = bundle_index(&context.dir)
             .map_err(|err| {
                 ProtocolError::materialization_failed("assistant bundle index", &err.to_string())

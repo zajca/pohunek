@@ -5,7 +5,7 @@
   field the serving daemon answers from its own verified stored signed
   index copy, on its own core version and platform — the version it lists
   for this core, or the cause none could be listed (`no_stored_index`,
-  `expired`, `unverified`, `not_listed_for_core`,
+  `expired`, `unverified`, `not_listed`, `not_listed_for_core`,
   `not_listed_for_platform`). A remote launch is answered about the
   remote host's daemon, and the note's selection is the same highest
   admitted generation the installer picks, so an older host is never
