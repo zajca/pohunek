@@ -897,8 +897,10 @@ states the contract and then the current state.
   `PREVIOUS_VERSION..=CURRENT_VERSION` (`crates/worker-protocol/src/version.rs`,
   currently 8 through 10), so workers started by the previous shipped release keep
   serving through a daemon update. The window spans three versions because
-  version 9 was current only on an unreleased main: the shipped release's
-  workers negotiate at most 8, and the search capability needs 10. A worker
+  version 9 was current only on an unreleased main, and the previous shipped
+  release (v0.46.x) already speaks version 10; version 8 stays in the window
+  so a daemon update still adopts workers started by a v0.45-era release on
+  hosts that skipped v0.46. A worker
   below the window is not adopted, and the upgrade preflight reports its
   session as `would_not_be_adopted`.
 - **Worker journal.** The daemon reads the previous journal schema. The
@@ -1195,7 +1197,10 @@ after it. The answered set is exactly:
   nothing: a wrong cursor is worse than no answer.
 
 Each completed query is answered once, written between input plans and attach
-frames like the probe replies. Probe replies and basic-query replies share
+frames like the probe replies. A reply never lands between two fragments of
+one plan that follow each other without a delay. It may land during a
+fragment's delay, between plans, and during the daemon's submit delay;
+each of these is a pause in which a real terminal would answer. Probe replies and basic-query replies share
 one queue and are written in the order the requests arrived in the output
 stream, the way a real terminal answers — the order is a contract, not a
 courtesy: pi 1.4.0 sends its OSC 7501 probe and DA1 in one startup burst and
@@ -1835,11 +1840,14 @@ daemon parses the table into the runtime definition
 (`crates/daemon/src/agent/host/definition.rs`), and the worker input plan below
 applies it.
 
-Every worker input plan preserves provider framing as two fragments: the body
-fragment owns the provider submit delay and a separate fragment carries the
-submit byte. The per-session input gate serializes that complete plan against
-both waited and fire-and-forget calls. Fire-and-forget retains each provider's
-blocked-input policy and delayed submit behavior.
+Every worker input transaction preserves provider framing. Zero-delay
+framing sends one plan: a body fragment and a separate submit fragment.
+Delayed framing sends two one-fragment plans, body then submit, with the
+submit delay waited in the daemon, so the daemon can re-check the agent's
+activity under the session lock before Enter. The per-session input gate
+serializes the whole transaction against both waited and fire-and-forget
+calls in both cases. Fire-and-forget retains each provider's blocked-input
+policy and delayed submit behavior.
 
 An optional bounded input wait uses one overall deadline measured before
 delivery. Waiting for the per-session input gate consumes the same budget

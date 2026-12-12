@@ -389,7 +389,10 @@ impl WriteCoordinator {
     /// a delay: a program gated on a body fragment would otherwise read the
     /// reply where the plan's next fragment (the submit Enter) belongs and
     /// swallow its first byte as that fragment (#2881). During a fragment's
-    /// delay the gate is free, so a probe reply still lands there.
+    /// delay the gate is free, so a probe reply still lands there. The gate
+    /// is also free between plans, so a reply may land between a body plan
+    /// and the Enter plan that a delayed-submit runtime's daemon writes
+    /// after its submit delay, which is the same kind of pause.
     /// `on_locked` runs once the execution lock is held, before the write.
     ///
     /// # Errors

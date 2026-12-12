@@ -23,8 +23,10 @@ pub const CURRENT_VERSION: Version = Version(10);
 ///
 /// Version nine was current only on an unreleased main, so no shipped worker
 /// speaks it. This release therefore spans a three-version window (`8..=10`):
-/// the shipped release's workers negotiate at most version eight and must stay
-/// adoptable after an upgrade, while the search capability needs version ten.
+/// the previous shipped release (v0.46.x) already negotiates version ten and
+/// must stay adoptable after an upgrade; version eight stays in the window so
+/// workers started by a v0.45-era release on hosts that skipped v0.46 are
+/// adopted too, while the search capability needs version ten.
 pub const PREVIOUS_VERSION: Version = Version(8);
 
 /// First version with atomic attach snapshots.

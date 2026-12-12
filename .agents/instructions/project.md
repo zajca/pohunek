@@ -24,8 +24,10 @@ rule. The current state of each place is stated separately.
 - **Live workers.** Contract and state: the private worker protocol accepts
   `PREVIOUS_VERSION` as well as `CURRENT_VERSION`
   (`crates/worker-protocol/src/version.rs`, today 8 through 10; version 9 was
-  current only on an unreleased main, so the shipped release's workers speak
-  at most 8), so a daemon update leaves running sessions alone. A worker below
+  current only on an unreleased main, and the previous shipped release
+  (v0.46.x) already speaks version 10, so version 8 stays in the window so a
+  daemon update still adopts workers started by a v0.45-era release on hosts
+  that skipped v0.46), so a daemon update leaves running sessions alone. A worker below
   the window is not adopted and the upgrade preflight reports it as
   `would_not_be_adopted`.
 - **Worker journal.** Contract: the daemon reads the previous journal schema.
