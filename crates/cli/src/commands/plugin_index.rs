@@ -71,11 +71,11 @@ const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// matched against; a release binary neither contains nor reads it. The
 /// value must be a semantic version; anything else is an invalid index.
 #[cfg(any(test, feature = "test-util"))]
-const TEST_CORE_VERSION_ENV: &str = "POHUNEK_TEST_CORE_VERSION";
+const TEST_CORE_VERSION_VARIABLE: &str = "POHUNEK_TEST_CORE_VERSION";
 
 /// The core version `core_override` names, or this build's when `None`.
 /// A test build may override this build's version through
-/// [`TEST_CORE_VERSION_ENV`] so a scenario can select as an older or newer
+/// [`TEST_CORE_VERSION_VARIABLE`] so a scenario can select as an older or newer
 /// host.
 /// The owned value lives in `owned` so the borrow outlives the call.
 fn or_own_core<'a>(
@@ -86,9 +86,9 @@ fn or_own_core<'a>(
         return Ok(core);
     }
     #[cfg(any(test, feature = "test-util"))]
-    if let Ok(value) = std::env::var(TEST_CORE_VERSION_ENV) {
+    if let Ok(value) = std::env::var(TEST_CORE_VERSION_VARIABLE) {
         *owned = Version::parse(&value).map_err(|_error| Error::IndexInvalid {
-            detail: format!("{TEST_CORE_VERSION_ENV}={value} is not a semantic version"),
+            detail: format!("{TEST_CORE_VERSION_VARIABLE}={value} is not a semantic version"),
         })?;
         return Ok(owned);
     }
@@ -437,7 +437,7 @@ async fn fetch_official_index(client: &Client, kind: IndexEntryKind) -> Result<V
 }
 
 /// The index document and the entry `request` resolved to.
-struct Selection {
+pub(crate) struct Selection {
     index_bytes: Vec<u8>,
     entry: IndexEntry,
 }
@@ -497,6 +497,38 @@ pub(crate) async fn resolve(
     Ok(select_entry(&client, request, index_url, core_override)
         .await?
         .resolved())
+}
+
+/// Fetch the index at `index_url` (the official one when `None`) and resolve
+/// `request` without downloading the archive, matching entries against
+/// `core_override` (this build's core version when `None`), keeping the
+/// fetched index so a following install stages from the same bytes instead
+/// of fetching the index a second time.
+///
+/// # Errors
+///
+/// Returns the first failed step as an [`Error`].
+pub(crate) async fn resolve_selection(
+    request: &PackageRef,
+    index_url: Option<&str>,
+    core_override: Option<&Version>,
+) -> Result<(Resolved, Selection), Error> {
+    let client = client()?;
+    let selection = select_entry(&client, request, index_url, core_override).await?;
+    let resolved = selection.resolved();
+    Ok((resolved, selection))
+}
+
+/// Stage the archive and index of an already-selected entry, without
+/// fetching the index again.
+///
+/// # Errors
+///
+/// Returns the first failed step as an [`Error`]; nothing is sent to the
+/// daemon by this function.
+pub(crate) async fn stage_selected(selection: Selection) -> Result<Staged, Error> {
+    let client = client()?;
+    stage_from_selection(&client, selection).await
 }
 
 /// Fetch the index at `index_url` (the official one when `None`), resolve

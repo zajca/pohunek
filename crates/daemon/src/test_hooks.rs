@@ -9,9 +9,8 @@
 
 // Rust guideline compliant 2026-12-12
 
-use protocol::PackageErrorKind;
+#[cfg(feature = "test-util")]
 use semver::Version;
-use tracing::warn;
 
 #[cfg(feature = "test-util")]
 use crate::DaemonError;
@@ -29,7 +28,7 @@ const TEST_HOST_VIEW_READABLE: &str = "readable";
 /// are matched against; a release build never contains or reads it. The
 /// value must be a semantic version; the daemon validates it at startup.
 #[cfg(feature = "test-util")]
-pub(crate) const TEST_CORE_VERSION_ENV: &str = "POHUNEK_TEST_CORE_VERSION";
+pub(crate) const TEST_CORE_VERSION_VARIABLE: &str = "POHUNEK_TEST_CORE_VERSION";
 
 /// Whether the test-host process view named by [`TEST_HOST_VIEW_ENV`] is requested.
 ///
@@ -62,39 +61,16 @@ pub fn test_host_view_requested() -> Result<bool, DaemonError> {
 /// against this build's real core version.
 #[cfg(feature = "test-util")]
 pub fn validate_test_core_version() -> Result<(), DaemonError> {
-    let Ok(value) = std::env::var(TEST_CORE_VERSION_ENV) else {
+    let Ok(value) = std::env::var(TEST_CORE_VERSION_VARIABLE) else {
         return Ok(());
     };
     if Version::parse(&value).is_ok() {
         Ok(())
     } else {
         Err(DaemonError::InvalidEnv {
-            var: TEST_CORE_VERSION_ENV.to_owned(),
+            var: TEST_CORE_VERSION_VARIABLE.to_owned(),
             value,
             expected: "a semantic version such as 0.44.3",
         })
     }
-}
-
-/// The core version this daemon matches catalog and index entry ranges
-/// against: the `test-util` override when one is set, else this build's
-/// release triple.
-///
-/// # Errors
-///
-/// Returns [`PackageErrorKind::RegistryFailed`] when the version is not
-/// valid semver, which a build defect (or a malformed test override the
-/// startup validation should have refused) would cause.
-pub(crate) fn core_version() -> Result<Version, PackageErrorKind> {
-    #[cfg(feature = "test-util")]
-    if let Ok(override_version) = std::env::var(TEST_CORE_VERSION_ENV) {
-        return Version::parse(&override_version).map_err(|error| {
-            warn!(%error, "the test core version override is not valid semver");
-            PackageErrorKind::RegistryFailed
-        });
-    }
-    Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| {
-        warn!(%error, "the daemon version is not valid semver");
-        PackageErrorKind::RegistryFailed
-    })
 }

@@ -98,7 +98,10 @@ pub enum AssistantListingUnavailable {
     /// The stored index document does not verify (signature, revocations,
     /// freshness window, channel or persisted state).
     Unverified,
-    /// The verified index lists no assistant entry this core version can use.
+    /// The verified index lists no assistant entry at all.
+    NotListed,
+    /// The verified index lists assistant entries, but none this core
+    /// version can use.
     NotListedForCore,
     /// Entries admit this core version but none lists this platform.
     NotListedForPlatform,

@@ -3553,6 +3553,23 @@ fn assistant_listing_roundtrips_each_variant() {
         serde_json::from_value(legacy).expect("legacy payload decodes");
     assert_eq!(decoded.listed, None);
     assert_eq!(decoded.prompt_contract, "");
+    // A future listing cause inside the untagged listing decodes
+    // tolerantly to Unknown; strict decoding still rejects it.
+    let future = serde_json::json!({
+        "bundle_path": "/b", "snapshot_path": "/s", "version": "0.46.0",
+        "content_hash": "sha256:x", "concepts": [],
+        "listed": { "unavailable": "a_cause_from_a_newer_daemon" }
+    });
+    serde_json::from_value::<AssistantMaterializeResult>(future.clone())
+        .expect_err("plain decoding rejects an unknown listing cause");
+    let decoded: AssistantMaterializeResult =
+        protocol::tolerant::from_value(future).expect("tolerant decode");
+    assert_eq!(
+        decoded.listed,
+        Some(AssistantListing::Unavailable {
+            unavailable: protocol::AssistantListingUnavailable::Unknown,
+        })
+    );
 }
 
 #[test]
