@@ -4,7 +4,8 @@
   for the selected version and the stored verified index admits only lower
   versions for this host's core and platform, the detail names
   `pohunek plugin install <id>@<highest admitted> --yes` followed by
-  `pohunek plugin select <id> --version <highest admitted>` and notes that
+  `pohunek plugin select <id> --version <highest admitted>` (by digest
+  when that digest is already installed) and notes that
   `pohunek plugin update` does not downgrade. An admitted equal or higher
   version names install by id and select by version (by digest when the
   admitted digest is already installed), and an empty admitted

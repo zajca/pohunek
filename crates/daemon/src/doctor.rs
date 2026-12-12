@@ -1474,25 +1474,32 @@ fn plugin_index_check(
 /// - an admitted version below the selected one is installed by id and
 ///   selected by version, because `plugin update` refuses a downgrade;
 /// - an admitted version above the selected one is installed by id
-///   (which picks the highest admitted version) and selected by version,
-///   because `plugin update` takes an archive path, not a package id;
-///   when the admitted digest is already installed, it is selected by
-///   digest instead, because selecting by version alone is refused as
-///   ambiguous whenever another digest of the same version is installed;
+///   (which picks the highest admitted version) and selected by version
+///   or by digest, because `plugin update` takes an archive path, not a
+///   package id;
 /// - an admitted equal version under another digest first uninstalls the
 ///   delisted digest by digest selector, then installs by id and selects
 ///   by version, because the registry refuses a second digest of an
 ///   installed id and version (`package_identity_installed`);
+/// - in the below and above branches, when the admitted version is
+///   already installed under an older digest the index no longer admits,
+///   the detail first uninstalls that digest by digest selector (with
+///   the referenced clause), because the install is refused with
+///   `package_identity_installed` while it stays installed; when the
+///   admitted digest itself is installed, the select names the digest,
+///   because selecting by version alone is refused as ambiguous
+///   whenever another digest of the same version is installed;
 /// - with no admitted entry for this host, no install can succeed, so the
 ///   detail names uninstalling the delisted version by version, or
 ///   selecting another installed version admitted for this host by its
 ///   digest when one exists.
 ///
 /// A version that is not semantic never orders, so it counts neither as
-/// admitted nor as selected ordering: `install <id>` still picks the
-/// highest semantic admitted entry by id, and a selected version that does
-/// not parse cannot be ordered against the admitted ones, so the detail
-/// falls back to the uninstall advice.
+/// admitted nor as selected ordering. When a semantic admitted entry
+/// exists, `install <id>` still picks the highest one by id, so the
+/// install-and-select advice applies even when the selected version does
+/// not parse. Without one, the detail falls back to the uninstall
+/// advice below.
 fn revoked_detail(
     entries: &[package::IndexEntry],
     state: &package::registry::RegistryState,
@@ -1528,14 +1535,7 @@ fn revoked_detail(
         .max_by(|(left, _), (right, _)| left.cmp_precedence(right));
     if let (Some((highest, entry)), Some(selected)) = (&highest_semantic, &selected) {
         if highest.cmp_precedence(selected).is_lt() {
-            let lower = entry.version.as_str();
-            let select = select_command(state, id, entry);
-            return format!(
-                "package_revoked: {id}@{ver}: the index admits only {lower} for this host; \
-                 `pohunek plugin update` does not downgrade, so run \
-                 `pohunek plugin install {id}@{lower} --yes`, then \
-                 `{select}`, or remove it"
-            );
+            return lower_only_detail(state, id, ver, entry);
         }
     }
     if let Some((highest, entry)) = highest_semantic {
@@ -1553,6 +1553,13 @@ fn revoked_detail(
             );
         }
         let select = select_command(state, id, entry);
+        if let Some(old) = other_digest_of_version(state, id, entry) {
+            return format!(
+                "package_revoked: {id}@{ver}: run `pohunek plugin uninstall {id} --digest {old} --yes`, then \
+                 `pohunek plugin install {id} --yes`, then \
+                 `{select}`, or remove it. {REFERENCED_CLAUSE}"
+            );
+        }
         return format!(
             "package_revoked: {id}@{ver}: run `pohunek plugin install {id} --yes`, then \
              `{select}`, or remove it"
@@ -1591,6 +1598,60 @@ fn revoked_detail(
              remove it with `pohunek plugin uninstall {id} --version {ver} --yes`. {REFERENCED_CLAUSE}"
         ),
     }
+}
+
+/// The `package_revoked` detail when the index admits only the lower
+/// `entry` for this host: `plugin update` does not downgrade, so the
+/// pinned install and the select are named, headed by uninstalling an
+/// older digest of that version when one is installed.
+fn lower_only_detail(
+    state: &package::registry::RegistryState,
+    id: &str,
+    ver: &str,
+    entry: &package::IndexEntry,
+) -> String {
+    const REFERENCED_CLAUSE: &str =
+        "If a session or profile still references the delisted digest, \
+        remove the profile pin or end the session that uses it first";
+    let lower = entry.version.as_str();
+    let select = select_command(state, id, entry);
+    if let Some(old) = other_digest_of_version(state, id, entry) {
+        return format!(
+            "package_revoked: {id}@{ver}: the index admits only {lower} for this host; \
+             `pohunek plugin update` does not downgrade, so run \
+             `pohunek plugin uninstall {id} --digest {old} --yes`, then \
+             `pohunek plugin install {id}@{lower} --yes`, then \
+             `{select}`, or remove it. {REFERENCED_CLAUSE}"
+        );
+    }
+    format!(
+        "package_revoked: {id}@{ver}: the index admits only {lower} for this host; \
+         `pohunek plugin update` does not downgrade, so run \
+         `pohunek plugin install {id}@{lower} --yes`, then \
+         `{select}`, or remove it"
+    )
+}
+
+/// The digest selector of an installed record carrying the admitted
+/// `entry`'s id and version under a digest the index no longer admits,
+/// when one exists. Such a record blocks the install: the registry
+/// refuses a second digest of an installed id and version
+/// (`package_identity_installed`), so its selector heads the named
+/// sequence.
+fn other_digest_of_version(
+    state: &package::registry::RegistryState,
+    id: &str,
+    entry: &package::IndexEntry,
+) -> Option<String> {
+    state
+        .packages()
+        .iter()
+        .find(|record| {
+            record.identity().id.as_str() == id
+                && record.identity().version.as_str() == entry.version.as_str()
+                && record.digest() != &entry.digest
+        })
+        .map(|record| digest_selector(record.digest().as_str()))
 }
 
 /// The `plugin select` command naming the admitted `entry`.

@@ -557,8 +557,12 @@ version of an id, warn for an unselected one a profile pin or session still refe
 an unreferenced one; when the selected version is revoked and the verified index admits only
 lower versions for this host's core and platform, the fail detail names
 `pohunek plugin install <id>@<highest admitted> --yes` followed by
-`pohunek plugin select <id> --version <highest admitted>` instead of `pohunek plugin update`,
-which refuses a downgrade; when it admits a higher version, the detail names
+`pohunek plugin select <id> --version <highest admitted>` (by digest when that admitted
+digest is already installed) instead of `pohunek plugin update`,
+which refuses a downgrade; when the admitted version is installed under an older digest
+the index no longer admits (it republished that version), either branch names
+`pohunek plugin uninstall <id> --digest <older digest> --yes` first, because the install
+is refused while that digest stays installed; when it admits a higher version, the detail names
 `pohunek plugin install <id> --yes` followed by `pohunek plugin select <id> --version <highest
 admitted>` (when that admitted digest is already installed, the select names the digest,
 because selecting by version is refused as ambiguous whenever another digest of the same
