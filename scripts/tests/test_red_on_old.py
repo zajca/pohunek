@@ -26,6 +26,7 @@ import hermetic_git  # noqa: F401  (isolates git from the developer's configurat
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 RED_ON_OLD = SCRIPTS / "red-on-old"
+SPAWNED_BINARIES = SCRIPTS / "spawned_binaries.py"
 STRESS = SCRIPTS / "stress-changed-tests"
 
 LIB = "crates/demo/src/lib.rs"
@@ -37,13 +38,17 @@ WORKER_VAR = "POHUNEK_WORKER_BIN"
 DAEMON_VAR = "POHUNEK_DAEMON_BIN"
 CLI_VAR = "POHUNEK_CLI_BIN"
 BIN_OVERRIDE_VARS = {"pohunek-sessiond": WORKER_VAR, "pohunekd": DAEMON_VAR, "pohunek": CLI_VAR}
+XTASK_VAR = "POHUNEK_XTASK_BIN"
+PLUGIN_KIT_VAR = "POHUNEK_PLUGIN_KIT_BIN"
+PLUGIN_KIT_DERIVED_VAR = "POHUNEK_POHUNEK_PLUGIN_KIT_BIN"
+SCRUBBED_VARS = (XTASK_VAR, PLUGIN_KIT_VAR, PLUGIN_KIT_DERIVED_VAR)
 
 FAKE_CARGO = textwrap.dedent(
     """\
     #!/usr/bin/env python3
     import os, sys
     REAPER_VAR = "POHUNEK_REAPER_BIN"
-    OVERRIDE_VARS = ("POHUNEK_WORKER_BIN", "POHUNEK_DAEMON_BIN", "POHUNEK_CLI_BIN")
+    OVERRIDE_VARS = ("POHUNEK_WORKER_BIN", "POHUNEK_DAEMON_BIN", "POHUNEK_CLI_BIN", "POHUNEK_XTASK_BIN", "POHUNEK_PLUGIN_KIT_BIN", "POHUNEK_POHUNEK_PLUGIN_KIT_BIN")
     args = sys.argv[1:]
     sources = []
     for directory, _, names in os.walk("crates/demo/src"):
@@ -129,6 +134,7 @@ class RedOnOldScenarios(unittest.TestCase):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         self.write("scripts/stress-changed-tests", STRESS.read_text())
+        self.write("scripts/spawned_binaries.py", SPAWNED_BINARIES.read_text())
         self.write("scripts/red-on-old", RED_ON_OLD.read_text())
         (self.repo / "scripts/red-on-old").chmod(0o755)
         self.write(LIB, "broken\n")
@@ -144,7 +150,7 @@ class RedOnOldScenarios(unittest.TestCase):
             FAKE_CALLS=str(self.calls),
         )
         self.environment.pop("CARGO_TARGET_DIR", None)
-        for variable in (REAPER_VAR, WORKER_VAR, DAEMON_VAR, CLI_VAR):
+        for variable in (REAPER_VAR, WORKER_VAR, DAEMON_VAR, CLI_VAR, *SCRUBBED_VARS):
             self.environment.pop(variable, None)
 
     def write(self, relative, text):
@@ -309,6 +315,38 @@ class RedOldPassingNew(RedOnOldScenarios):
             self.assertEqual(old_env, f"{variable}={old_cwd}/target/debug/{binary}")
         self.assertNotIn("/caller/", "\n".join(calls))
 
+    def test_the_own_package_bin_variables_are_scrubbed_from_both_trees(self):
+        # `xtask` and `pohunek-plugin-kit` are spawned only by their own
+        # package's tests, where Cargo sets `CARGO_BIN_EXE_<name>`; the
+        # script builds neither ahead (building `xtask` would rebuild the
+        # CLI without its test seams). A caller-exported derived override
+        # (`POHUNEK_XTASK_BIN`, `POHUNEK_PLUGIN_KIT_BIN` and the doubled
+        # form `bin_exe` derives from the file name) outranks
+        # `CARGO_BIN_EXE_<name>` inside `bin_exe`, so it must reach
+        # neither tree: both runs see the variables unset.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo",
+            environment={
+                XTASK_VAR: "/caller/xtask",
+                PLUGIN_KIT_VAR: "/caller/pohunek-plugin-kit",
+                PLUGIN_KIT_DERIVED_VAR: "/caller/pohunek-plugin-kit",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        for variable in SCRUBBED_VARS:
+            runs = [call for call in calls if f" nextest {variable}=" in call]
+            self.assertEqual(len(runs), 2, (variable, calls))
+            for run_line in runs:
+                self.assertIn(f"{variable}=<unset>", run_line, (variable, calls))
+        self.assertNotIn("/caller/", "\n".join(calls))
+        # Neither own-package binary is built ahead of the scenario run.
+        self.assertNotIn("build -p xtask --bin xtask", "\n".join(calls))
+        self.assertNotIn(
+            "build -p pohunek-plugin-kit --bin pohunek-plugin-kit", "\n".join(calls)
+        )
+
     def test_a_cli_daemon_tests_scenario_builds_the_cli_it_spawns(self):
         # `pohunek-cli-daemon-tests` suites spawn the `pohunek` binary by
         # path (`bin_exe("pohunek")`), but they are neither `pohunek-cli` nor
@@ -423,7 +461,7 @@ class OldTreeThatDoesNotBuild(RedOnOldScenarios):
         result = self.red_on_old("--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.rows(result)["R1"][2:], ["BUILD FAIL (not a red result)", "PASS"])
-        self.assertIn("red-on-old: old tree binaries: cargo build -p pohunek-session-worker --bin pohunek-sessiond", result.stderr)
+        self.assertIn("red-on-old: old tree binaries: cargo build -p pohunek-cli --bin pohunek --features test-util", result.stderr)
         self.assertIn("could not compile", result.stderr)
 
 

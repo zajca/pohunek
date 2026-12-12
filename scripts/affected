@@ -42,6 +42,7 @@ Usage:
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import subprocess
@@ -50,6 +51,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+
+def _load_spawned_binaries():
+    """`scripts/spawned_binaries.py` beside this script, the one spawned table.
+
+    Loaded by path, like `scripts/ci-evidence` loads `ci_eligibility.py`: a
+    checkout always carries the module next to this script, and a copy
+    without it fails here instead of running a foreign table. Raises
+    `AffectedError` naming the missing module.
+    """
+    path = Path(__file__).resolve().parent / "spawned_binaries.py"
+    if not path.is_file():
+        raise AffectedError(
+            "scripts/spawned_binaries.py is missing next to affected: "
+            "copy it with the script (release runs must not lose the table)"
+        )
+    loader = importlib.util.spec_from_file_location("spawned_binaries", path)
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    return module
+
 # Cargo alias that runs the cost-filtered fast nextest loop; reusing its name
 # keeps the profile and the feature flags identical to `cargo t`.
 FAST_LOOP_ALIAS = "t"
@@ -57,19 +78,17 @@ FAST_LOOP_ALIAS = "t"
 # Revisions tried in order when `--base` is absent, as in `cargo xtask affected`.
 DEFAULT_BASES = ("origin/main", "main")
 
-# Packages whose binaries the fast fixtures spawn from beside the test
-# executable, with the feature the binary needs: `pohunek` (cli), `pohunekd`
-# (daemon), `pohunek-sessiond` (session-worker) and `pohunek-test-reaper`
-# (test-support). `cargo nextest run -p` builds only the selected packages, so a
-# narrowed run places the ones that are not selected first; building them from
-# the same default-feature world as the test build keeps cargo from recompiling
-# them again for the tests.
-SPAWNED_BINARIES = (
-    ("pohunek-cli", "pohunek", ("test-util",)),
-    ("pohunek-daemon", "pohunekd", ("test-util",)),
-    ("pohunek-session-worker", "pohunek-sessiond", ("test-util",)),
-    ("pohunek-test-support", "pohunek-test-reaper", ()),
-)
+# The binaries a narrowed run must place: the cross-package rows of the
+# shared table (`scripts/spawned_binaries.py`, one source for this script,
+# `scripts/red-on-old` and the override names in `crates/test-support`).
+# `cargo nextest run -p` builds only the selected packages, so a narrowed
+# run places the cross-package binaries of unselected packages first;
+# building them from the same default-feature world as the test build
+# keeps cargo from recompiling them again for the tests. The own-package
+# binaries (`xtask`, `pohunek-plugin-kit`) are built by their own package's
+# test run through `CARGO_BIN_EXE_<name>`, so they are never placed ahead.
+# The shared module is loaded after `AffectedError` is defined below; the
+# placement list is built where it is used (`placed_binaries`).
 
 # Sources whose tests `xtask` reads although no Cargo edge selects it: the
 # repository ratchet and guard tests scan `crates/`, and the SDK timing ratchet
@@ -158,6 +177,9 @@ GIT_REDIRECTING_VARS = (
 
 class AffectedError(Exception):
     """A failure that ends the run with a message and no test run."""
+
+
+spawned_binaries = _load_spawned_binaries()
 
 
 def run(command, cwd):
@@ -357,7 +379,7 @@ def placed_binaries(selected, members):
     names = {member["name"] for member in members}
     return [
         (package, binary, features)
-        for package, binary, features in SPAWNED_BINARIES
+        for package, binary, features, _variable in spawned_binaries.cross_package()
         if package in names and package not in selected
     ]
 
