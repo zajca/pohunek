@@ -86,7 +86,7 @@ MOLD_VERSION = (
 )
 
 # The bun release `.bun-version` and `packageManager` pin in the copy.
-BUN_PIN = "1.3.11"
+BUN_PIN = "1.4.5"
 SHELLCHECK_VERSION = (
     "ShellCheck - shell script analysis tool\nversion: 0.10.0\n"
     "license: GNU General Public License, version 3\n"
@@ -1120,11 +1120,13 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
 
     def test_sdk_bun_other_than_the_pin_fails_only_under_strict(self):
         self.write_bun_config()
-        self.write_tool("bun", "1.4.2\n")
+        # A bun newer than the pin: at or above the required minimum, but not
+        # the pinned version, so only the strict pin check fails.
+        self.write_tool("bun", "1.4.6\n")
         status, output = self.run_script("--path", "sdk")
         self.assertEqual(status, 0, output)
         self.assertIn(
-            f"warn     bun 1.4.2 at {self.fakes / 'bun'} differs from the "
+            f"warn     bun 1.4.6 at {self.fakes / 'bun'} differs from the "
             f".bun-version pin {BUN_PIN} (pin)",
             output,
         )
@@ -1134,7 +1136,7 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
         self.assertEqual(status, 1, doc)
         pin = next(row for row in doc["rows"] if row["name"] == "bun-pin")
         self.assertEqual(pin["status"], "pin-mismatch")
-        self.assertEqual(pin["version"], "1.4.2")
+        self.assertEqual(pin["version"], "1.4.6")
         self.assertEqual(pin["minimum"], BUN_PIN)
         self.assertEqual(doc["failing"], ["bun-pin"])
 

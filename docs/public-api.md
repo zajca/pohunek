@@ -6467,7 +6467,13 @@ Each release attaches three npm-pack tarballs, `pohunek-ts-protocol-X.Y.Z.tgz`,
 the other release checksums. A consumer pins the release asset URL in its
 `package.json`, for example
 `"@pohunek/sdk": "https://github.com/zajca/pohunek/releases/download/vX.Y.Z/pohunek-ts-sdk-X.Y.Z.tgz"`,
-and the lockfile records the tarball integrity. Inside each tarball every
+and the lockfile records the tarball integrity. URL installs need Bun
+1.4.0 or later: both `@pohunek/sdk` and `@pohunek/testkit` depend on
+`@pohunek/protocol` through its release-asset URL, and Bun before 1.4.0 can
+fail such an install with `@pohunek/protocol@<url> failed to resolve` when
+one parent tarball arrives late, although the server answers every tarball
+with 200. On an older Bun, `bun install --network-concurrency=1` avoids the
+failure by resolving the tarballs sequentially. Inside each tarball every
 `@pohunek/*` dependency is rewritten to the exact release-asset URL of the
 sibling package for the same tag, so the closure resolves from one release and
 the `@pohunek` scope is never looked up on a registry. `devDependencies`,
