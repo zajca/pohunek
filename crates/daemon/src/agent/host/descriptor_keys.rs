@@ -817,8 +817,8 @@ const COMPILED_ID_PATHS: [&str; 3] = [
 ];
 
 /// Every compiled id at `path` in [`COMPILED_ID_PATHS`], in compiled
-/// order. A handler driven by several schemas appears once, at its first
-/// occurrence; the derived set dedupes it anyway.
+/// order. A handler driven by several schemas appears once per schema;
+/// the derived set dedupes it.
 fn compiled_ids(path: &str) -> Vec<&'static str> {
     match path {
         "integration.handler" => pohunek_worker_protocol::hook_schemas()
@@ -989,6 +989,16 @@ fn origin_covered(kind: Kind, path: &str, shape: &str, feature: &str) -> bool {
             });
     }
     if shape.starts_with("variant:") {
+        // A compiled-domain row names the feature whose `Value` gate owns
+        // this exact id (#2840); a serde-enum variant row is covered by
+        // any `Value` gate at the path.
+        if COMPILED_ID_PATHS.contains(&path) {
+            return FEATURE_GATES.iter().any(|gate| {
+                gate.feature == feature
+                    && matches!(gate.rule, GateRule::Value(gated_path, value)
+                        if gated_path == path && format!("variant:{value}") == shape)
+            });
+        }
         return FEATURE_GATES.iter().any(|gate| {
             gate.feature == feature
                 && matches!(gate.rule, GateRule::Value(gated_path, _) if gated_path == path)
@@ -1719,14 +1729,15 @@ mod tests {
     fn c6_runtime_routes_stay_red() {
         // variant / dash-status / sibling / after: the candidate is a
         // post-landing runtime row; the variant candidate sits on
-        // `transcripts.parser` naming its `Value`-gate feature (the only
-        // non-baseline origin a variant row may carry), the others name
-        // `placement-v1` under its gate.
+        // `transcripts.parser` naming the feature whose `Value` gate
+        // owns that exact id (the only non-baseline origin a compiled-
+        // domain variant row may carry), the others name `placement-v1`
+        // under its gate.
         let runtime_scenarios: [(&str, &str, &str, &'static str, &str, bool); 4] = [
             (
                 "variant",
                 "transcripts.parser",
-                "variant:x",
+                "variant:cline-session-v1",
                 "-",
                 "transcripts-cline-session-v1",
                 false,
@@ -2043,6 +2054,19 @@ mod tests {
             .expect("the muse-hook-v1 row");
         muse.origin = "baseline".to_owned();
         let violation = guard_violation(&derived, &required, &gated, landing_end).expect("C5");
+        assert!(violation.starts_with("C5:"), "{violation}");
+
+        // M-V3/C5 (value ownership): a gated id's row naming a different
+        // feature that also gates this path is refused — the origin must
+        // be the feature whose `Value` gate owns this exact id.
+        let mut wrong_owner = clone_rows(&rows);
+        let muse = wrong_owner
+            .iter_mut()
+            .find(|row| row.shape == "variant:muse-hook-v1")
+            .expect("the muse-hook-v1 row");
+        muse.origin = "integration-cline-hook-v1".to_owned();
+        let violation =
+            guard_violation(&derived, &required, &wrong_owner, landing_end).expect("C5");
         assert!(violation.starts_with("C5:"), "{violation}");
     }
 }
