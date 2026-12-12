@@ -3,7 +3,7 @@
 # managed by pohunek; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # POHUNEK_INTEGRATION_ID=@POHUNEK_AGENT_ID@
-# POHUNEK_INTEGRATION_VERSION=19
+# POHUNEK_INTEGRATION_VERSION=20
 #
 # Session and subagent lifecycle hook: report active-agent identity, capture the
 # agent's native session id for direct-session resume, release active-agent
@@ -717,16 +717,17 @@ def process_start_identity(pid):
         return None
 
 
-def exchange(path, request, route):
+def exchange(path, request, route, timeout=SOCKET_TIMEOUT_SECS):
     # Sends one request line and returns the answer object, or traces why there
-    # is none with a reason prefixed by `route`.
+    # is none with a reason prefixed by `route`. `timeout` bounds the connect
+    # and the answer alike.
     try:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     except OSError as error:
         trace(route + "_unreachable", errno_name(error))
         return None
     try:
-        client.settimeout(SOCKET_TIMEOUT_SECS)
+        client.settimeout(timeout)
         try:
             client.connect(path)
         except socket.timeout:
@@ -763,8 +764,18 @@ def exchange(path, request, route):
     return answer
 
 
-def send_worker(request):
-    answer = exchange(worker_socket_path, request, "worker")
+def worker_wait_timeout():
+    # The socket timeout for a worker exchange the reporter must wait out:
+    # the remaining announced retry budget when a policy was announced, never
+    # less than the socket timeout. Without a policy the socket timeout stays
+    # the bound.
+    if retry is None:
+        return SOCKET_TIMEOUT_SECS
+    return max(SOCKET_TIMEOUT_SECS, retry[0] - (time.monotonic() - invocation_start))
+
+
+def send_worker(request, timeout=SOCKET_TIMEOUT_SECS):
+    answer = exchange(worker_socket_path, request, "worker", timeout)
     if answer is None:
         return False
     if answer.get("ok") is True:
@@ -773,7 +784,7 @@ def send_worker(request):
     return False
 
 
-def send_worker_hook(request_type):
+def send_worker_hook(request_type, timeout=SOCKET_TIMEOUT_SECS):
     problem = worker_route_problem()
     if problem is not None:
         trace(*problem)
@@ -811,7 +822,7 @@ def send_worker_hook(request_type):
         if isinstance(reason, str) and reason in RELEASE_REASONS:
             request["release_reason"] = reason
     # Pending launch verification is durably owned and retried by the worker.
-    return send_worker(request)
+    return send_worker(request, timeout)
 
 
 def send_worker_subagent(request_type):
@@ -981,6 +992,9 @@ if action == ACTION_STOP:
     # ordered by `sequence`, and it recovers a SessionStart report that was lost
     # because the agent killed that hook. The worker is the only route.
     if native_session_id:
+        # The repeat keeps the socket timeout: it is the backstop for a lost
+        # SessionStart report, and a Stop hook must not wait out the budget at
+        # every turn end.
         send_worker_hook("identity_report")
     if input_problem is not None:
         trace(*input_problem)
@@ -1024,7 +1038,9 @@ if action == ACTION_RELEASE:
     release_agent_params = once(release_params)
 
     def release_attempt():
-        if worker_socket_path and send_worker_hook("identity_release"):
+        if worker_socket_path and send_worker_hook(
+            "identity_release", worker_wait_timeout()
+        ):
             return False
         if daemon_unusable():
             return False
@@ -1091,7 +1107,12 @@ report_native_params = once(native_params)
 
 
 def report_attempt():
-    if worker_socket_path and send_worker_hook("identity_report"):
+    # The reporter waits on this same connection for the answer: the request
+    # is never resent, and a reporter that exits first loses its report when
+    # the worker rechecks the reporting process.
+    if worker_socket_path and send_worker_hook(
+        "identity_report", worker_wait_timeout()
+    ):
         return False
     if daemon_unusable():
         return False

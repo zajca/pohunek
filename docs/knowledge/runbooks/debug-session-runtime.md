@@ -265,7 +265,9 @@ The `reason` codes:
   start identity could not be read): the hook could not build or route the
   claim;
 - `worker_unreachable` (connect failed, `detail` the errno),
-  `worker_timeout` (no answer within the 0.5 s socket timeout),
+  `worker_timeout` (no answer within the report budget: the announced retry
+  deadline for the identity report and the Claude release, 0.5 s otherwise
+  and on the daemon fallback),
   `worker_closed` (no usable answer line; `detail` an errno, `empty` or
   `malformed`);
   A hook timeout means no answer arrived within the deadline, not that the

@@ -40,6 +40,10 @@ enum Answer {
     Ok,
     Err(&'static str),
     Silent,
+    /// Waste the given milliseconds before answering, so a caller bound by a
+    /// shorter deadline times out first. The deadline under test is the
+    /// reporter's; this delay is the scripted peer, not a wait of the test.
+    Delayed(u64),
 }
 
 /// Scripted daemon: answers the n-th request with the n-th answer, and the
@@ -79,6 +83,13 @@ impl ScriptedDaemon {
                     .unwrap_or(Answer::Ok);
                 let body = match answer {
                     Answer::Silent => continue,
+                    Answer::Delayed(milliseconds) => {
+                        // timing-allowed: #2882 the scripted peer must answer after the caller's 0.5 s socket timeout but inside the announced retry budget; the delay scripts the peer, it is not a wait of the test
+                        tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
+                        // The worker answers a hook with a boolean `ok`, not
+                        // an object: the reporter reads exactly that flag.
+                        json!({"ok": true, "applied": true})
+                    }
                     Answer::Ok => json!({"ok": {"recorded": true}}),
                     Answer::Err(code) => {
                         json!({"err": {"class": "daemon", "code": code, "msg": "scripted"}})
@@ -471,6 +482,91 @@ async fn a_retried_report_keeps_the_sequence_it_offered_the_worker_first() {
         assert!(
             sequences.windows(2).all(|pair| pair[0] == pair[1]),
             "{agent}: {sequences:?}"
+        );
+    }
+}
+
+/// An identity exchange with the worker has up to the remaining announced
+/// retry budget to be answered, so a worker that answers after the 0.5 s
+/// socket timeout but inside the deadline applies the report on the same
+/// connection: exactly one worker connection, no daemon fallback and no
+/// `worker_timeout` trace. Without a policy the 0.5 s bound falls back to the
+/// daemon as before.
+const WAITED_POLICY: Policy = Policy {
+    deadline: 5_000,
+    backoff: 10,
+    backoff_max: 40,
+};
+
+/// How long the scripted worker wastes before its answer: past the 0.5 s
+/// socket timeout, inside the 5 s announced deadline.
+const WORKER_DELAY_MS: u64 = 1_500;
+
+fn worker_route_env(worker: &ScriptedDaemon) -> Vec<(&'static str, String)> {
+    vec![
+        ("POHUNEK_WORKER_INSTANCE_ID", "instance-1".to_owned()),
+        (
+            "POHUNEK_WORKER_SOCKET_PATH",
+            worker.socket.display().to_string(),
+        ),
+        ("POHUNEK_AGENT_PID", std::process::id().to_string()),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_and_a_release_wait_for_a_late_worker_answer_within_the_announced_deadline() {
+    for agent in AGENTS {
+        let worker = ScriptedDaemon::start(vec![Answer::Delayed(WORKER_DELAY_MS)]);
+        let daemon = ScriptedDaemon::start(vec![Answer::Ok]);
+        let mut run = Run::state(agent);
+        run.policy = Some(&WAITED_POLICY);
+        let env = worker_route_env(&worker);
+        run.extra_env = &env;
+        let trace = run.run(&daemon).await;
+        let offered = worker.requests();
+        assert_eq!(offered.len(), 1, "{agent}: {offered:?}");
+        assert_eq!(offered[0]["type"], "identity_report", "{agent}");
+        assert!(
+            daemon.requests().is_empty(),
+            "{agent}: no daemon fallback: {:?}",
+            daemon.requests()
+        );
+        assert!(!trace.contains("worker_timeout"), "{agent}: {trace}");
+    }
+
+    let worker = ScriptedDaemon::start(vec![Answer::Delayed(WORKER_DELAY_MS)]);
+    let daemon = ScriptedDaemon::start(vec![Answer::Ok]);
+    let mut run = Run::state("claude");
+    run.args = &["release"];
+    run.policy = Some(&WAITED_POLICY);
+    let env = worker_route_env(&worker);
+    run.extra_env = &env;
+    let trace = run.run(&daemon).await;
+    let offered = worker.requests();
+    assert_eq!(offered.len(), 1, "release: {offered:?}");
+    assert_eq!(offered[0]["type"], "identity_release", "release");
+    assert!(
+        daemon.requests().is_empty(),
+        "release: no daemon fallback: {:?}",
+        daemon.requests()
+    );
+    assert!(!trace.contains("worker_timeout"), "release: {trace}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_announced_policy_a_late_worker_answer_times_out_at_the_socket_bound() {
+    for agent in AGENTS {
+        let worker = ScriptedDaemon::start(vec![Answer::Delayed(WORKER_DELAY_MS)]);
+        let daemon = ScriptedDaemon::start(vec![Answer::Ok]);
+        let mut run = Run::state(agent);
+        let env = worker_route_env(&worker);
+        run.extra_env = &env;
+        let trace = run.run(&daemon).await;
+        assert_eq!(worker.requests().len(), 1, "{agent}: never resends");
+        assert!(trace.contains("worker_timeout"), "{agent}: {trace}");
+        assert!(
+            !daemon.requests().is_empty(),
+            "{agent}: the daemon fallback still runs"
         );
     }
 }

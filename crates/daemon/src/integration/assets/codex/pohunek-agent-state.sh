@@ -3,7 +3,7 @@
 # managed by pohunek; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # POHUNEK_INTEGRATION_ID=@POHUNEK_AGENT_ID@
-# POHUNEK_INTEGRATION_VERSION=19
+# POHUNEK_INTEGRATION_VERSION=20
 #
 # Session and subagent lifecycle hook: report active-agent identity, capture the
 # native session id for direct-session resume, and journal sanitized child state.
@@ -372,16 +372,17 @@ def process_start_identity(pid):
         return None
 
 
-def exchange(path, request, route):
+def exchange(path, request, route, timeout=SOCKET_TIMEOUT_SECS):
     # Sends one request line and returns the answer object, or traces why there
-    # is none with a reason prefixed by `route`.
+    # is none with a reason prefixed by `route`. `timeout` bounds the connect
+    # and the answer alike.
     try:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     except OSError as error:
         trace(route + "_unreachable", errno_name(error))
         return None
     try:
-        client.settimeout(SOCKET_TIMEOUT_SECS)
+        client.settimeout(timeout)
         try:
             client.connect(path)
         except socket.timeout:
@@ -418,8 +419,18 @@ def exchange(path, request, route):
     return answer
 
 
-def send_worker(request):
-    answer = exchange(worker_socket_path, request, "worker")
+def worker_wait_timeout():
+    # The socket timeout for the worker exchange of an identity report whose
+    # answer the reporter must wait for: the remaining announced retry budget
+    # when a policy was announced, never less than the socket timeout. Without
+    # a policy the socket timeout stays the bound.
+    if retry is None:
+        return SOCKET_TIMEOUT_SECS
+    return max(SOCKET_TIMEOUT_SECS, retry[0] - (time.monotonic() - invocation_start))
+
+
+def send_worker(request, timeout=SOCKET_TIMEOUT_SECS):
+    answer = exchange(worker_socket_path, request, "worker", timeout)
     if answer is None:
         return False
     if answer.get("ok") is True:
@@ -452,7 +463,10 @@ def send_worker_identity():
         "native_reference": native_reference if reference_kind in ("id", "path") else None,
     }
     # Pending launch verification is durably owned and retried by the worker.
-    return send_worker(request)
+    # The reporter waits on this same connection for the answer: the request
+    # is never resent, and a reporter that exits first loses its report when
+    # the worker rechecks the reporting process.
+    return send_worker(request, worker_wait_timeout())
 
 
 def send_worker_subagent(request_type, outcome="completed"):
