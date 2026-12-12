@@ -103,8 +103,7 @@ const TERMINAL_ROWS: u16 = 40;
 /// `Child` does not kill on drop, so a panic mid-scenario would leak the
 /// client (the kill-on-drop pattern of #2874). The kill fires only while
 /// the child is still running: after `try_wait` has reaped it, the stored
-/// pid is stale and `kill` would deliver SIGHUP to whoever reused it (#2877
-/// review, `stale-pid-sighup`).
+/// pid is stale and `kill` would deliver SIGHUP to whoever reused it.
 struct TerminalChild(Box<dyn portable_pty::Child + Send + Sync>);
 
 impl Drop for TerminalChild {
@@ -252,9 +251,9 @@ async fn run_detached(harness: &Harness, arguments: &[&str], extra: &[(&str, &st
 /// slave as its controlling terminal. Spawning the client there would make
 /// the client's own exit the controlling-process exit, which on macOS (XNU
 /// `proc_exit` of a session leader) sends SIGHUP, revokes the terminal and
-/// flushes unread output before the reader thread can drain it (#2877
-/// review, `macos-drain-inert`; `FIONREAD` on the master counts the replica
-/// input queue, never the output queue, so it cannot observe the drain).
+/// flushes unread output before the reader thread can drain it. A master
+/// `FIONREAD` cannot observe the drain either: on XNU it counts the replica
+/// input queue, never the output queue.
 /// The wrapper therefore runs the client in the foreground, records its
 /// exit status in a file, and only then waits for the harness release file
 /// before exiting with that status. While it waits, unread output stays
@@ -276,13 +275,14 @@ exit "$code"
 
 /// Whether unread output is still queued on the PTY master.
 ///
-/// `ptcselect` on XNU reports the master readable while the replica output
-/// queue is non-empty, and Linux reports the master readable while output
-/// is pending, so `poll(POLLIN)` with a zero timeout is the cross-platform
-/// drain signal. `FIONREAD` on a master is not: it counts the input queue
-/// the master writes into, not the output the replica produced. Returns
-/// `None` when the poll itself fails, so the caller can treat the drain as
-/// not yet observed.
+/// The master is readable while output is pending: on XNU the master
+/// readiness path watches the replica output queue, and Linux reports the
+/// master readable while output is pending, so `poll(POLLIN)` with a zero
+/// timeout is the cross-platform drain signal. `FIONREAD` on a master is
+/// not: it counts the input queue the master writes into, not the output the
+/// replica produced. Returns `None` when the poll itself fails or reports
+/// an error condition without `POLLIN`, so the caller can treat the drain
+/// as not yet observed rather than complete.
 fn output_pending(fd: std::os::unix::io::RawFd) -> Option<bool> {
     let mut pfd = libc::pollfd {
         fd,
@@ -292,7 +292,8 @@ fn output_pending(fd: std::os::unix::io::RawFd) -> Option<bool> {
     // SAFETY: `pfd` is a valid one-element array and `fd` is the PTY master
     // the harness owns for the whole scenario, so it cannot close here.
     let result = unsafe { libc::poll(std::ptr::addr_of_mut!(pfd), 1, 0) };
-    (result >= 0).then_some(result > 0 && pfd.revents & libc::POLLIN != 0)
+    (result >= 0 && pfd.revents & (libc::POLLERR | libc::POLLNVAL) == 0)
+        .then_some(result > 0 && pfd.revents & libc::POLLIN != 0)
 }
 
 /// Runs `pohunek` on a pseudo terminal, so stdin and stderr are terminals, and
@@ -384,8 +385,9 @@ fn run_on_terminal_typing(
         fs::read_to_string(&status_file).ok()
     });
     // Drain before releasing the wrapper: `poll` reports the master
-    // readable while output is queued (XNU `ptcselect` watches the replica
-    // output queue), so "not readable" is the happens-before edge that
+    // readable while output is queued (the XNU master readiness path
+    // watches the replica output queue), so "not readable" is the
+    // happens-before edge that
     // makes the joined transcript final. Bounded by `HANG_GUARD` through
     // `poll_until`; a readiness signal, never a duration assertion.
     poll_until(
