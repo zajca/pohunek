@@ -1,18 +1,20 @@
 //! The `plugin_index` doctor check over a revoked selected version through
-//! the plugin index (issue #2862).
+//! the plugin index (issues #2862 and #2866).
 //!
 //! When the index admits only a lower version for this host, doctor names
 //! installing that version and selecting it, because `plugin update` refuses
 //! a downgrade; when it admits a version at or above the selected one,
-//! doctor keeps the `plugin update` hint. The rig, signing keys and loopback
-//! server are the ones of [`super::plugin_index_install`]; this file only
-//! adds the scenarios.
+//! doctor names installing by id and selecting that version, because
+//! `plugin update` takes an archive path, not a package id; when it admits
+//! no version for this host, doctor names uninstalling the delisted one. The
+//! rig, signing keys and loopback server are the ones of
+//! [`super::plugin_index_install`]; this file only adds the scenarios.
 
 // Rust guideline compliant 2026-12-12
 
 #![cfg(unix)]
 
-use super::plugin_index_install::{Rig, PACKAGE_ID};
+use super::plugin_index_install::{archive_with_note, Rig, PACKAGE_ID, RUNTIME};
 
 /// When the index admits only a lower version for this host, doctor names
 /// installing that version and selecting it, because `plugin update` refuses
@@ -66,14 +68,16 @@ async fn a_revoked_version_with_only_a_lower_admitted_installs_and_selects_it() 
     assert_eq!(code, 0, "{detail}");
 }
 
-/// When the index admits a higher version, doctor keeps the `plugin update`
-/// hint for the revoked selected version.
+/// When the index admits a higher version, doctor names installing by id
+/// and selecting it (never the non-parsing `plugin update <id>`); the named
+/// sequence must succeed on the same state.
 #[tokio::test]
-async fn a_revoked_version_with_a_higher_admitted_keeps_the_update_hint() {
+async fn a_revoked_version_with_a_higher_admitted_installs_and_selects_it() {
     let rig = Rig::start().await;
     rig.publish(&[rig.listing("0.1.0")]);
     let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
     assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.1.0"]);
     // De-admit 0.1.0; the index now admits only the higher 0.2.0 for this host.
     rig.publish(&[rig.listing("0.2.0")]);
     rig.refresh().await;
@@ -82,10 +86,159 @@ async fn a_revoked_version_with_a_higher_admitted_keeps_the_update_hint() {
 
     assert_eq!(status, "fail", "{detail}");
     assert!(
-        detail.contains(&format!("run `pohunek plugin update {PACKAGE_ID}`")),
+        detail.contains(&format!("pohunek plugin install {PACKAGE_ID} --yes")),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "pohunek plugin select {PACKAGE_ID} --version 0.2.0"
+        )),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains(&format!("pohunek plugin update {PACKAGE_ID}`")),
+        "{detail}"
+    );
+    assert_ne!(code, 0, "a failed check fails doctor");
+
+    // The named sequence is accepted: install leaves 0.1.0 selected, then
+    // select moves the selection to the admitted higher version.
+    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.1.0"]);
+    let (code, document) = rig
+        .install
+        .json(&["plugin", "select", PACKAGE_ID, "--version", "0.2.0"])
+        .await;
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.2.0"]);
+    let (code, status, detail) = rig.doctor_index().await;
+    assert_eq!(status, "ok", "{detail}");
+    assert_eq!(code, 0, "{detail}");
+}
+
+/// When the index admits no version for this host, doctor names
+/// uninstalling the delisted version (never an install no entry can
+/// satisfy); the named command must succeed on the same state.
+#[tokio::test]
+async fn a_revoked_version_without_an_admitted_version_names_uninstall() {
+    let rig = Rig::start().await;
+    rig.publish(&[rig.listing("0.1.0")]);
+    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
+    assert_eq!(code, 0, "{document}");
+    // De-admit 0.1.0 and admit nothing else for this host.
+    rig.publish(&[]);
+    rig.refresh().await;
+
+    let (code, status, detail) = rig.doctor_index().await;
+
+    assert_eq!(status, "fail", "{detail}");
+    assert!(
+        detail.contains("the index admits no version for this host"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "pohunek plugin uninstall {PACKAGE_ID} --version 0.1.0 --yes"
+        )),
         "{detail}"
     );
     assert!(!detail.contains("plugin install"), "{detail}");
-    assert!(!detail.contains("plugin select"), "{detail}");
+    assert!(!detail.contains("plugin update"), "{detail}");
     assert_ne!(code, 0, "a failed check fails doctor");
+
+    // The named command is accepted and clears the fail.
+    let (code, document) = rig
+        .install
+        .json(&[
+            "plugin",
+            "uninstall",
+            PACKAGE_ID,
+            "--version",
+            "0.1.0",
+            "--yes",
+        ])
+        .await;
+    assert_eq!(code, 0, "{document}");
+    assert!(rig.selected_versions().await.is_empty());
+    let (code, status, detail) = rig.doctor_index().await;
+    assert_eq!(status, "ok", "{detail}");
+    assert_eq!(code, 0, "{detail}");
+}
+
+/// When the only admitted entry carries the selected version under another
+/// digest, doctor names uninstalling the delisted digest first (the registry
+/// refuses a second digest of an installed id and version), then installing
+/// by id and selecting by version; the named sequence must succeed on the
+/// same state.
+#[tokio::test]
+async fn a_revoked_version_admitted_only_under_another_digest_uninstalls_first() {
+    let rig = Rig::start().await;
+    let first = rig.listing("0.1.0");
+    let first_selector = first
+        .digest()
+        .as_str()
+        .strip_prefix("sha256:")
+        .expect("digest prefix")
+        .to_owned();
+    rig.publish(&[first]);
+    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
+    assert_eq!(code, 0, "{document}");
+    // A rebuilt archive of the same declared version: equal name, different
+    // bytes and digest. It is served at the version path the first listing
+    // used, so publishing replaces the bytes under that path; the index
+    // entry names the rebuilt digest, so installing it by id is refused
+    // while the delisted digest of the same version stays installed.
+    let rebuilt = archive_with_note(PACKAGE_ID, RUNTIME, "0.1.0", " rebuilt");
+    assert_ne!(rebuilt.digest.as_str(), format!("sha256:{first_selector}"));
+    let listing = rig.listing_for(rebuilt, "0.1.0", "/0.1.0.tar.zst");
+    rig.publish(&[listing]);
+    rig.refresh().await;
+
+    let (code, status, detail) = rig.doctor_index().await;
+
+    assert_eq!(status, "fail", "{detail}");
+    assert!(
+        detail.contains(&format!(
+            "pohunek plugin uninstall {PACKAGE_ID} --digest {first_selector} --yes"
+        )),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!("pohunek plugin install {PACKAGE_ID} --yes")),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "pohunek plugin select {PACKAGE_ID} --version 0.1.0"
+        )),
+        "{detail}"
+    );
+    assert_ne!(code, 0, "a failed check fails doctor");
+
+    // The named sequence is accepted: uninstall the delisted digest, then
+    // install the admitted rebuild and select it.
+    let (code, document) = rig
+        .install
+        .json(&[
+            "plugin",
+            "uninstall",
+            PACKAGE_ID,
+            "--digest",
+            &first_selector,
+            "--yes",
+        ])
+        .await;
+    assert_eq!(code, 0, "{document}");
+    assert!(rig.selected_versions().await.is_empty());
+    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
+    assert_eq!(code, 0, "{document}");
+    let (code, document) = rig
+        .install
+        .json(&["plugin", "select", PACKAGE_ID, "--version", "0.1.0"])
+        .await;
+    assert_eq!(code, 0, "{document}");
+    let (code, status, detail) = rig.doctor_index().await;
+    assert_eq!(status, "ok", "{detail}");
+    assert_eq!(code, 0, "{detail}");
 }

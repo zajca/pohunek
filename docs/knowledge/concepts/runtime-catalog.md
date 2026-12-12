@@ -558,7 +558,14 @@ an unreferenced one; when the selected version is revoked and the verified index
 lower versions for this host's core and platform, the fail detail names
 `pohunek plugin install <id>@<highest admitted> --yes` followed by
 `pohunek plugin select <id> --version <highest admitted>` instead of `pohunek plugin update`,
-which refuses a downgrade; catalog-provenance bundled runtimes are never checked here), or
+which refuses a downgrade; when it admits a higher version, the detail names
+`pohunek plugin install <id> --yes` followed by `pohunek plugin select <id> --version <highest
+admitted>` (an equal admitted version under another digest names
+`pohunek plugin uninstall <id> --digest <delisted digest> --yes` first, because the registry
+refuses a second digest of an installed id and version); when it admits no version for this
+host, the detail names uninstalling the delisted version by version, or selecting another
+installed admitted version by its digest; catalog-provenance bundled runtimes are never
+checked here), or
 `runtime_id_reserved_by_official` (local-provenance holder of a reserved id).
 
 **Install-time authorization.** `VerifiedIndex::authorize` takes the entry

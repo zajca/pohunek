@@ -1,0 +1,19 @@
+## Unreleased (2026-12-12, doctor package_revoked hint for admitted equal/higher and empty sets, #2866)
+
+- When `pohunek doctor` fails the `plugin_index` check with `package_revoked`
+  for the selected version and the stored verified index admits a higher
+  version for this host's core and platform, the detail names
+  `pohunek plugin install <id> --yes` followed by
+  `pohunek plugin select <id> --version <highest admitted>`, never
+  `pohunek plugin update <id>` (which takes an archive path and a trust
+  flag and does not parse). When the highest admitted version equals the
+  selected one under another digest, the detail names
+  `pohunek plugin uninstall <id> --digest <delisted digest> --yes` first,
+  then the same install and select, because the registry refuses a second
+  digest of an installed id and version (`package_identity_installed`).
+  When the verified index admits no version for this host, the detail says
+  so and names `pohunek plugin uninstall <id> --version <delisted version>
+  --yes`, or selecting another installed admitted version by its digest
+  when one exists. The lower-only branch of #2862 is unchanged. Nothing is
+  fetched, installed, selected or uninstalled by doctor; the named
+  commands run the usual consent and selection rules.
