@@ -162,9 +162,14 @@ feature table; it never refuses a published descriptor at load.
 
 ### Choosing the core floor of an index entry
 
-An index entry's `core` range has no upper cap (see
-[Plugin repositories](plugin-repositories.md#accepted-index-design)); its
-lower bound is the oldest core the package is proved to load and run on.
+An index entry's `core` range runs from its lower bound to the next
+major, never to the next minor, and carries no "last proved core" cap
+beyond that (see
+[Plugin repositories](plugin-repositories.md#compatibility-declaration));
+its lower bound is the oldest core the package is proved to load and run
+on, so a published package stays installable on later core releases of
+the same major until a plugin release is required by an API, schema or
+protocol change.
 Choose that floor as the highest of three facts, never from the core the
 package happened to be built with:
 

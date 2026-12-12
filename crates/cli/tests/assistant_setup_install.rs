@@ -83,6 +83,18 @@ impl Rig {
         archive
     }
 
+    /// Serves a signed index whose only assistant entry carries `core`
+    /// as its declared core range.
+    fn publish_with_core(&self, version: &str, core: &str) -> Archive {
+        let archive = assistant_index::assistant_archive(version, version);
+        let path = assistant_index::archive_path(version);
+        let mut entry = assistant_index::assistant_entry(&archive, version, self.server.url(&path));
+        core.clone_into(&mut entry.core);
+        self.server.set(INDEX_PATH, self.keys.signed(vec![entry]));
+        self.server.set(&path, archive.bytes.clone());
+        archive
+    }
+
     /// Serves a signed index that lists nothing.
     fn publish_nothing(&self) {
         self.server.set(INDEX_PATH, self.keys.signed(Vec::new()));
@@ -217,6 +229,54 @@ async fn s6_index_for_another_core_names_the_daemon_version() {
     assert!(
         !combined.contains('<'),
         "no placeholder remains: {combined}"
+    );
+    assert!(rig.listed().await.is_empty(), "nothing installed");
+}
+
+#[tokio::test]
+async fn s7_forward_range_entry_installs_on_a_later_core_minor() {
+    // Case table R1 (#2835): the only assistant entry declares the forward
+    // range `>=0.42.0, <1.0.0` (floor to the next major), so a host on a
+    // later 0.x core minor selects and installs it. The archive is the
+    // 0.42.0 bundle: descriptor schema and runtime_api 1, requiring
+    // `package-context-v1`.
+    let rig = Rig::start().await;
+    let archive = rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert_eq!(
+        document["ok"]["intent"], "help",
+        "the launch prints the prompt: {document}"
+    );
+    let listed = rig.listed().await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["selected"], true, "{listed:?}");
+    assert_eq!(listed[0]["digest"], archive.digest.as_str(), "{listed:?}");
+}
+
+#[tokio::test]
+async fn s8_one_minor_capped_entry_is_refused_with_the_not_listed_recovery() {
+    // Case table R2 (#2835): the only assistant entry keeps the old
+    // one-minor cap `>=0.42.0, <0.43.0`, which excludes this host's core,
+    // so the recovery is the not-listed text naming the daemon version
+    // and nothing installs. This is the failure the forward range removes.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <0.43.0");
+    let version = daemon_version(&rig);
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_ne!(code, 0, "{document} / {stderr}");
+    let combined = format!("{document}{stderr}");
+    assert_eq!(
+        document["err"]["code"], "assistant_package_missing",
+        "{combined}"
+    );
+    assert!(
+        combined.contains(&format!("not available for core v{version}")),
+        "the not-listed recovery names the daemon version: {combined}"
+    );
+    assert!(
+        combined.contains("pohunek assistant setup"),
+        "the recovery names the runnable command: {combined}"
     );
     assert!(rig.listed().await.is_empty(), "nothing installed");
 }
