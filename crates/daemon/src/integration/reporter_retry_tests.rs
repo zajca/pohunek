@@ -571,6 +571,104 @@ async fn without_an_announced_policy_a_late_worker_answer_times_out_at_the_socke
     }
 }
 
+/// A Codex model-request hook is registered async, so its subagent claim
+/// waits on the same connection up to the remaining announced deadline,
+/// like the identity report: a worker that answers after the 0.5 s socket
+/// timeout but inside the deadline applies the claim, exactly one worker
+/// connection, no daemon fallback and no `worker_timeout` trace. The
+/// synchronous subagent hooks keep the 0.5 s bound and time out instead.
+/// timing-allowed: #2887 the scripted peer must answer after the caller's 0.5 s socket timeout but inside the announced retry budget; the delay scripts the peer, it is not a wait of the test
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_request_claim_waits_for_a_late_worker_answer() {
+    for (action, claim) in [
+        ("model-request-pre", "subagent_start"),
+        ("model-request-post", "cancelled"),
+    ] {
+        let worker = ScriptedDaemon::start(vec![Answer::Delayed(WORKER_DELAY_MS)]);
+        let daemon = ScriptedDaemon::start(vec![Answer::Ok]);
+        let mut run = Run::state("codex");
+        let args = [action];
+        run.args = &args;
+        let status = if claim == "cancelled" {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        let stdin = format!("{{\"agent_id\":\"child-1\",\"status\":\"{status}\"}}");
+        run.stdin = &stdin;
+        run.policy = Some(&WAITED_POLICY);
+        let env = worker_route_env(&worker);
+        run.extra_env = &env;
+        let trace = run.run(&daemon).await;
+        let offered = worker.requests();
+        assert_eq!(offered.len(), 1, "{action}: {offered:?}");
+        let expected = if claim == "cancelled" {
+            "subagent_stop"
+        } else {
+            claim
+        };
+        assert_eq!(offered[0]["type"], expected, "{action}");
+        assert!(
+            daemon.requests().is_empty(),
+            "{action}: no daemon fallback: {:?}",
+            daemon.requests()
+        );
+        assert!(!trace.contains("worker_timeout"), "{action}: {trace}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn synchronous_worker_claims_time_out_at_the_socket_bound() {
+    // Synchronous hooks block the provider's next step, so they keep the
+    // 0.5 s bound even when the daemon announced a retry policy: the late
+    // answer is not awaited and the claim is never resent.
+    let mut cases: Vec<(Run<'_>, &str, &str)> = Vec::new();
+    {
+        let mut run = Run::state("codex");
+        run.args = &["subagent-start"];
+        run.stdin = r#"{"agent_id":"child-1"}"#;
+        cases.push((run, "codex subagent-start", "subagent_start"));
+    };
+    {
+        let mut run = Run::state("claude");
+        run.args = &["subagent-start"];
+        run.stdin = r#"{"agent_id":"child-1"}"#;
+        cases.push((run, "claude subagent-start", "subagent_start"));
+    };
+    {
+        let mut run = Run::state("claude");
+        run.args = &["prompt-submit"];
+        run.stdin = r#"{"prompt":"hello"}"#;
+        cases.push((run, "claude prompt-submit", "prompt_accepted"));
+    };
+    {
+        let mut run = Run::state("claude");
+        run.args = &["stop"];
+        run.stdin = r#"{"background_tasks":[{"id":"t-1","type":"shell","status":"running"}]}"#;
+        cases.push((run, "claude stop snapshot", "subagent_snapshot"));
+    };
+    for (mut run, label, claim) in cases {
+        let worker = ScriptedDaemon::start(vec![Answer::Delayed(WORKER_DELAY_MS)]);
+        let daemon = ScriptedDaemon::start(vec![Answer::Ok]);
+        run.policy = Some(&WAITED_POLICY);
+        let env = worker_route_env(&worker);
+        run.extra_env = &env;
+        let trace = run.run(&daemon).await;
+        let offered = worker.requests();
+        assert_eq!(offered.len(), 1, "{label}: {offered:?}");
+        assert!(
+            offered.iter().any(|request| request["type"] == claim),
+            "{label}: {offered:?}"
+        );
+        assert!(trace.contains("worker_timeout"), "{label}: {trace}");
+        assert!(
+            daemon.requests().is_empty(),
+            "{label}: no daemon fallback: {:?}",
+            daemon.requests()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_is_retried_like_a_report() {
     let daemon = ScriptedDaemon::start(vec![Answer::Err(RETRYABLE), Answer::Ok]);
