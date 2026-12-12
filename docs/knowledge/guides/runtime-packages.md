@@ -146,6 +146,15 @@ The descriptor key set is snapshot-guarded the same way. A daemon test
 detection-manifest `Raw*` type through a recording deserializer and
 compares the derived key paths, value shapes, enum variants and
 requiredness with `crates/daemon/src/agent/host/fixtures/descriptor-keys.txt`.
+Three descriptor paths accept validated strings rather than serde enums,
+so no drive can see their domains: `integration.handler` (the handlers
+the compiled hook schemas drive), `transcripts.parser` (every compiled
+`TranscriptParser`) and `runtime.version_probe.parser` (the four compiled
+semver parsers). The guard feeds one `variant:<id>` identity per
+compiled id into the derived set, so a new id without a `Value` gate and
+its row, or a removed id, is red under the same C1/C2/C5 rules as a serde
+enum variant; an id no `Value` gate owns names `baseline` anywhere in
+the file.
 Requiredness is decided inside the recorder by withhold drives, not by
 fixture files, and the manifest gate recursion is cut by struct name.
 The snapshot is append-only like the feature table: an identity exists
@@ -168,7 +177,13 @@ row together with its source, moving a landing row, or inserting above
 one fails even though the in-tree guards compare the edited tree. The
 same check decides C6 against the merge base: every appended required
 row needs an optional ancestor row appended in the same change, of the
-same kind and origin, at a path the merge base holds no row for. The
+same kind and origin, at a path the merge base holds no row for. The same check also judges the `since` of every `features.txt` row a
+change appends (#2851): it must be strictly greater than the highest
+released `v*` tag — every `v<semver>` tag in the local repository counts,
+including a maintenance tag that is not on `main`, because `since` is
+floor data the plugin index derives admission floors from. With no `v*`
+tag present the check refuses the invocation rather than passing open;
+the CI step that runs it fetches tags explicitly. The
 guard is a compile-time/test-time schema snapshot in the style of the
 feature table; it never refuses a published descriptor at load.
 

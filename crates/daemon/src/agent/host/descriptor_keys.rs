@@ -28,6 +28,7 @@ use super::features::{
     GateRule, FEATURE_GATES, FEATURE_REQUIRED_KEYS, MANIFEST_COVERED_KEYS, RUNTIME_FEATURES,
 };
 use super::setup::RawSetup;
+use super::transcripts::TranscriptParser;
 use crate::detect::manifest::RawManifest;
 
 /// One document kind a descriptor or manifest can be.
@@ -801,6 +802,58 @@ impl Row {
 /// and trailing whitespace on the marker line still counts.
 const LANDING_MARKER: &str = "# landing block ends";
 
+/// Descriptor paths whose accepted values are compiled id domains rather
+/// than serde enums (#2840): a descriptor names an id the code validates
+/// against a closed list, so no recorder drive can see the domain. The
+/// `derive_all` extension below feeds one `variant:<id>` identity per
+/// compiled id into the derived set, and C2/C5 then judge them like enum
+/// variants. `integration.handler` takes the union of the handlers its
+/// hook schemas drive — the same set `is_known_hook_handler` accepts —
+/// because a descriptor naming a handler must be known and schema-matched.
+const COMPILED_ID_PATHS: [&str; 3] = [
+    "integration.handler",
+    "runtime.version_probe.parser",
+    "transcripts.parser",
+];
+
+/// Every compiled id at `path` in [`COMPILED_ID_PATHS`], in compiled
+/// order. A handler driven by several schemas appears once, at its first
+/// occurrence; the derived set dedupes it anyway.
+fn compiled_ids(path: &str) -> Vec<&'static str> {
+    match path {
+        "integration.handler" => pohunek_worker_protocol::hook_schemas()
+            .iter()
+            .flat_map(|schema| schema.handlers.iter().copied())
+            .collect(),
+        "runtime.version_probe.parser" => vec![
+            super::SEMVER_PARSER_ID,
+            super::SEMVER_LINE_PARSER_ID,
+            super::SEMVER_REVISION_LINE_PARSER_ID,
+            super::SEMVER_PRERELEASE_LINE_PARSER_ID,
+        ],
+        "transcripts.parser" => TranscriptParser::ALL
+            .iter()
+            .map(|parser| parser.id())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `row` may carry the `baseline` origin after the landing
+/// marker: only a compiled-domain variant row whose id no `Value` gate
+/// owns (#2840). Gated ids name their gate's feature; every other
+/// post-marker row still needs an attributable feature (C5).
+fn baseline_variant_allowed(row: &Row) -> bool {
+    row.kind == Kind::Runtime
+        && row.shape.starts_with("variant:")
+        && COMPILED_ID_PATHS.contains(&row.path.as_str())
+        && !FEATURE_GATES.iter().any(|gate| {
+            matches!(gate.rule, GateRule::Value(gated_path, value)
+                if gated_path == row.path
+                    && format!("variant:{value}") == row.shape)
+        })
+}
+
 /// Parse the snapshot; a malformed row fails with its line number.
 fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
     let landing_end = landing_block_end(text);
@@ -829,7 +882,18 @@ fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
                 ));
             }
         };
-        if origin == "baseline" && landing_end > 0 && line_no > landing_end {
+        if origin == "baseline"
+            && landing_end > 0
+            && line_no > landing_end
+            && !baseline_variant_allowed(&Row {
+                kind,
+                path: path.to_owned(),
+                shape: shape.to_owned(),
+                status,
+                origin: origin.to_owned(),
+                line: line_no,
+            })
+        {
             return Err(format!(
                 "descriptor-keys.txt line {line_no}: `baseline` after the landing marker; \
                  append rows with the feature that owns them"
@@ -1048,6 +1112,15 @@ fn derive_all() -> Result<DerivedSet, String> {
             derived.extend(identities);
         }};
     }
+    for path in COMPILED_ID_PATHS {
+        for id in compiled_ids(path) {
+            derived.insert(Derived {
+                kind: Kind::Runtime,
+                path: path.to_owned(),
+                shape: format!("variant:{id}"),
+            });
+        }
+    }
     collect!(Kind::Runtime, RawDefinition);
     collect!(Kind::Commands, RawCommandsDocument);
     collect!(Kind::Context, RawContextDocument);
@@ -1209,7 +1282,7 @@ fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
     // (parse_snapshot refuses it first; this keeps the check total).
     for row in rows {
         if row.origin == "baseline" {
-            if row.line > landing_end && landing_end > 0 {
+            if row.line > landing_end && landing_end > 0 && !baseline_variant_allowed(row) {
                 return Some(format!(
                     "C5: line {} `{}` is `baseline` after the landing block; append the row \
                      with the feature that owns it",
@@ -1898,5 +1971,78 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn compiled_domain_variant_rows_are_guarded() {
+        // #2840: the handler and parser id domains are validated strings,
+        // so the derived set carries one `variant:<id>` identity per
+        // compiled id. Removing a row fires C1, a row for a non-compiled
+        // id fires C2, and a gated id's row naming a feature without a
+        // covering `Value` gate fires C5.
+        let (derived, required) = derive_all().expect("derive the descriptor key set");
+        let text = include_str!("fixtures/descriptor-keys.txt");
+        let rows = parse_snapshot(text).expect("parse descriptor-keys.txt");
+        let landing_end = landing_block_end(text);
+
+        // The compiled domains are in the derived set, one identity per id.
+        for path in COMPILED_ID_PATHS {
+            for id in compiled_ids(path) {
+                let identity = Derived {
+                    kind: Kind::Runtime,
+                    path: path.to_owned(),
+                    shape: format!("variant:{id}"),
+                };
+                assert!(derived.contains(&identity), "{identity:?} must be derived");
+            }
+        }
+
+        let clone_rows = |rows: &[Row]| -> Vec<Row> {
+            rows.iter()
+                .map(|row| Row {
+                    kind: row.kind,
+                    path: row.path.clone(),
+                    shape: row.shape.clone(),
+                    status: row.status,
+                    origin: row.origin.clone(),
+                    line: row.line,
+                })
+                .collect()
+        };
+
+        // M-V1/C1: dropping a compiled-domain row leaves its identity
+        // without a row.
+        let mut short = clone_rows(&rows);
+        let hermes = short
+            .iter()
+            .position(|row| row.shape == "variant:hermes-hook-v1")
+            .expect("the hermes-hook-v1 row");
+        short.remove(hermes);
+        let violation = guard_violation(&derived, &required, &short, landing_end).expect("C1");
+        assert!(violation.starts_with("C1:"), "{violation}");
+
+        // M-V2/C2: a row for an id no compiled list holds is not derived.
+        let mut unknown = clone_rows(&rows);
+        unknown.push(Row {
+            kind: Kind::Runtime,
+            path: "integration.handler".to_owned(),
+            shape: "variant:no-such-hook-v1".to_owned(),
+            status: "-",
+            origin: "baseline".to_owned(),
+            line: landing_end + 100,
+        });
+        let violation = guard_violation(&derived, &required, &unknown, landing_end).expect("C2");
+        assert!(violation.starts_with("C2:"), "{violation}");
+
+        // M-V3/C5: a gated id's row must name a feature whose `Value`
+        // gate covers the path; `baseline` is refused for gated ids.
+        let mut gated = clone_rows(&rows);
+        let muse = gated
+            .iter_mut()
+            .find(|row| row.shape == "variant:muse-hook-v1")
+            .expect("the muse-hook-v1 row");
+        muse.origin = "baseline".to_owned();
+        let violation = guard_violation(&derived, &required, &gated, landing_end).expect("C5");
+        assert!(violation.starts_with("C5:"), "{violation}");
     }
 }

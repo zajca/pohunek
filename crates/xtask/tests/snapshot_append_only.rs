@@ -42,6 +42,9 @@ impl Repo {
         repo.write(SNAPSHOTS[1], BASE_FLOOR);
         repo.write(SNAPSHOTS[2], BASE_DESCRIPTOR);
         repo.commit("base");
+        // The `since` rule (#2851) fails closed without a released tag;
+        // scenarios that append `since 0.47.0` rows need one below it.
+        repo.git(&["tag", "v0.1.0"]);
         repo
     }
 
@@ -444,6 +447,78 @@ fn c6_sibling_parent_fails() {
     );
     let verdict = committed(&repo, SNAPSHOTS[2], &head);
     assert_refused(&verdict, "a sibling parent fails");
+}
+
+#[test]
+fn an_appended_since_at_or_below_the_highest_release_fails() {
+    // S-R1/S-R2 (#2851): the repository's highest released tag is v0.46.1
+    // (a maintenance tag, not on main's history). A features row appended
+    // with `since` 0.46.0 or 0.46.1 names a release that has shipped, so
+    // plugin-index floors derived from it would claim a core without the
+    // feature.
+    for since in ["0.46.0", "0.46.1"] {
+        let repo = Repo::new();
+        repo.git(&["tag", "v0.46.1"]);
+        repo.git(&["tag", "v0.45.0"]);
+        let verdict = committed(
+            &repo,
+            SNAPSHOTS[0],
+            &format!("{BASE_FEATURES}gamma-v1 {since}\n"),
+        );
+        assert_refused(
+            &verdict,
+            "an appended since at or below the highest release fails",
+        );
+    }
+}
+
+#[test]
+fn an_appended_since_above_the_highest_release_passes() {
+    // S-G1 (#2851): `since` strictly greater than every released tag is
+    // the legitimate append of a feature the next release will ship.
+    let repo = Repo::new();
+    repo.git(&["tag", "v0.46.1"]);
+    let verdict = committed(
+        &repo,
+        SNAPSHOTS[0],
+        &format!("{BASE_FEATURES}gamma-v1 0.47.0\n"),
+    );
+    assert!(verdict.is_ok(), "a next-minor since passes: {verdict:?}");
+}
+
+#[test]
+fn since_rows_at_the_base_are_not_judged_again() {
+    // S-G2 (#2851): rows already at the merge base keep their `since`
+    // even when it names a released version (the feature shipped in a
+    // patch release); only appended rows are judged.
+    let repo = Repo::new();
+    repo.git(&["tag", "v0.46.1"]);
+    let verdict = committed(
+        &repo,
+        SNAPSHOTS[0],
+        &format!("{BASE_FEATURES}gamma-v1 0.47.0\n"),
+    );
+    assert!(verdict.is_ok(), "base rows are not re-judged: {verdict:?}");
+}
+
+#[test]
+fn missing_release_tags_fail_closed() {
+    // S-R3 (#2851): a repository with no `v*` tag cannot judge `since`;
+    // the check refuses the invocation instead of passing open. The
+    // harness tags one release by default, so delete every tag first.
+    let repo = Repo::new();
+    for tag in ["v0.1.0", "v0.45.0", "v0.46.1"] {
+        let _ = repo.env.git_command().args(["tag", "-d", tag]).output();
+    }
+    let verdict = committed(
+        &repo,
+        SNAPSHOTS[0],
+        &format!("{BASE_FEATURES}gamma-v1 0.47.0\n"),
+    );
+    assert!(
+        matches!(verdict, Err(XtaskError::Usage(_))),
+        "no release tags fails closed: {verdict:?}"
+    );
 }
 
 #[test]

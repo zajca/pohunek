@@ -12,14 +12,20 @@
 # path the value takes (`table`, `array`, scalar names, `enum`, `map`,
 # `open-table`, `recursive` for the manifest gate recursion cut by struct
 # name, `any` for content-buffered values), plus `variant:<name>` rows
-# for every serde enum variant. Statuses: `required`/`optional` decided
+# for every serde enum variant and, since #2840, for every id of the
+# compiled domains at `integration.handler`, `transcripts.parser` and
+# `runtime.version_probe.parser` (validated strings, not serde enums;
+# the ids come from the compiled lists in `host::descriptor_keys`).
+# Statuses: `required`/`optional` decided
 # by withhold drives inside the recorder, item keys below `[]`/`.*`
 # included; `-` only for the `[]`/`.*` item rows, variant rows and
 # the `recursive` cut row.
 # Origins: `baseline`, or the feature id whose gate covers the row.
 #
 # Append-only: existing rows never change identity, index, or origin;
-# a status relaxation appends a flip row justified by a `Missing` gate;
+# a compiled-domain variant row with no `Value` gate names `baseline`
+# anywhere in the file (#2840); a status relaxation appends a flip row
+# justified by a `Missing` gate;
 # an optional-to-required change is always red. A required key after the
 # marker needs a new optional parent row of the same feature: a landing
 # identity re-stated after the marker does not count, and an array row
@@ -234,3 +240,18 @@ setup args[] string - package-setup-v1
 setup description string required package-setup-v1
 setup program string required package-setup-v1
 # landing block ends
+runtime integration.handler variant:hermes-hook-v1 - baseline
+runtime integration.handler variant:codex-hook-v1 - baseline
+runtime integration.handler variant:claude-hook-v1 - baseline
+runtime integration.handler variant:muse-hook-v1 - integration-muse-hook-v1
+runtime integration.handler variant:cline-hook-v1 - integration-cline-hook-v1
+runtime integration.handler variant:claude-launch-hook-v1 - integration-claude-launch-hook-v1
+runtime integration.handler variant:codex-launch-hook-v1 - integration-codex-launch-hook-v1
+runtime integration.handler variant:pi-launch-hook-v1 - integration-pi-launch-hook-v1
+runtime transcripts.parser variant:jsonl-head-v1 - baseline
+runtime transcripts.parser variant:muse-session-v1 - transcripts-data-root-v1
+runtime transcripts.parser variant:cline-session-v1 - transcripts-cline-session-v1
+runtime runtime.version_probe.parser variant:semver-v1 - baseline
+runtime runtime.version_probe.parser variant:semver-line-v1 - baseline
+runtime runtime.version_probe.parser variant:semver-revision-line-v1 - version-probe-revision-v1
+runtime runtime.version_probe.parser variant:semver-prerelease-line-v1 - version-probe-prerelease-v1
