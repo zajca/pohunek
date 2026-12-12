@@ -75,7 +75,13 @@ fn listing(packages: &PackageService) -> Result<String, AssistantListingUnavaila
     let registry = context.store.registry();
     let stored = match registry.stored_index(INDEX_SCHEMA_VERSION_2) {
         Ok(Some(stored)) => stored,
-        Ok(None) => return Err(Cause::NoStoredIndex),
+        Ok(None) => {
+            warn!(
+                event = "assistant.listing_unverified",
+                "no stored index for the assistant listing"
+            );
+            return Err(Cause::NoStoredIndex);
+        }
         Err(error) => {
             warn!(%error, event = "assistant.listing_unverified", "the stored index could not be read for the assistant listing");
             return Err(Cause::Unverified);
@@ -126,7 +132,14 @@ fn listing(packages: &PackageService) -> Result<String, AssistantListingUnavaila
         now,
     )
     .map_err(|kind| match kind {
-        PackageErrorKind::IndexExpired => Cause::Expired,
+        PackageErrorKind::IndexExpired => {
+            warn!(
+                event = "assistant.listing_unverified",
+                kind = PackageErrorKind::IndexExpired.code(),
+                "the stored index has expired for the assistant listing"
+            );
+            Cause::Expired
+        }
         other => {
             warn!(
                 event = "assistant.listing_unverified",

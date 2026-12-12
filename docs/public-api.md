@@ -3488,7 +3488,9 @@ new core and installs it through the daemon, which verifies the signature,
 revocations, freshness and archive digest as for `pohunek setup`. The step reads
 the index when the selected version may be older than the listing or the
 package is absent; a held selection (disabled, or installed with none selected)
-and `--no-assistant-package` ask no index. `assistant.install` is
+asks no index unless the daemon lists a revoked or faulted digest of the
+package, which the index then judges under the hold; `--no-assistant-package`
+also asks no index. `assistant.install` is
 present when the step did something and carries `result`, `version` and `digest`
 (for `installed`), `replaced_version` and `replaced_digest` (the previously
 selected one, so `pohunek plugin select pohunek.context.assistant --digest
@@ -3512,7 +3514,8 @@ not apply are `null`. `result` is one of:
   official index lists it only once it is admitted), so the old package is
   kept; `command` is `pohunek setup`;
 - `held`: the selected version is disabled, or a version is installed and none
-  is selected (no index request is made), or the listed version is installed
+  is selected (no index request is made unless the daemon lists a revoked or
+  faulted digest, which the index then judges under the hold), or the listed version is installed
   and not selected or disabled (found after the index is read; a daemon
   install of an installed digest keeps its recorded state, so only
   `plugin select` changes the selection, and the step changes none); `command` names
@@ -3524,7 +3527,8 @@ not apply are `null`. `result` is one of:
   list its packages (`detail` carries the reason); the daemon installs
   nothing it did not verify, `status` and `version` are read after the
   attempt and `command` is `pohunek setup`;
-- `skipped`: `--no-assistant-package` was given; no index request was made.
+- `skipped`: the assistant-package step was skipped by flag; no index request
+  was made.
 
 An absent package is installed; an explicit `plugin select` of an older version
 that still serves is replaced, as `pohunek setup` replaces it, unless the listed

@@ -250,7 +250,7 @@ async fn install(
                 Ok(staged) => staged,
                 Err(error) => return failed_for(&version, error.to_string()),
             };
-            match setup_assistant::install_staged(&mut client, &version, &digest, staged).await {
+            match setup_assistant::install_staged(&mut client, &digest, staged).await {
                 Ok(()) => installed_outcome(version, digest, replaces),
                 Err(failure) => {
                     // An install that restored a faulted root changed the

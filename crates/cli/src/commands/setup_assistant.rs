@@ -691,14 +691,13 @@ pub(crate) async fn install(
     let staged = plugin_index::stage(&wanted, index_url, daemon_core)
         .await
         .map_err(|error| failure(error.to_string()))?;
-    install_staged(client, version, digest, staged).await
+    install_staged(client, digest, staged).await
 }
 
 /// Install a package staged from an already-fetched index selection, so
 /// the index is fetched once for the resolve and the install.
 pub(crate) async fn install_staged(
     client: &mut Client,
-    _version: &str,
     digest: &str,
     staged: plugin_index::Staged,
 ) -> Result<(), InstallFailure> {
