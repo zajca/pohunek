@@ -20,9 +20,8 @@ use protocol::{
 use tracing::debug;
 
 use crate::agent::host::{
-    runtime_feature_ids, LaunchProgram, ProbeVersion, RuntimeDefinition, RuntimeRegistry, Spawn,
-    VersionProbePolicy, VersionRefusal, RESERVED_RUNTIME_IDS, SEMVER_LINE_PARSER_ID,
-    SEMVER_PARSER_ID, SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
+    is_data_driven, runtime_feature_ids, LaunchProgram, ProbeVersion, RuntimeDefinition,
+    RuntimeRegistry, Spawn, VersionProbePolicy, VersionRefusal, RESERVED_RUNTIME_IDS,
     SUPPORTED_RUNTIME_API,
 };
 use crate::agent::profile::options;
@@ -85,11 +84,13 @@ const VERSION_OUTPUT_LIMIT: usize = 4 * 1024;
 /// Version-probe parsers the daemon compiles in, selected by the parser id a
 /// runtime definition names under `version_probe.parser`.
 ///
-/// The compiled parsers (`semver-v1`, `semver-line-v1` and
-/// `semver-revision-line-v1`) are data-driven: the declared arguments print one
-/// `MAJOR.MINOR.PATCH` release (with a `-R<n>[.<m>]` revision for the last),
-/// bare or inside the declared line template, that must lie in the declared
-/// range, so a package update moves the range without a daemon release.
+/// The compiled parsers ([`crate::agent::host::DATA_DRIVEN_PARSERS`]:
+/// `semver-v1`, `semver-line-v1`, `semver-revision-line-v1` and
+/// `semver-prerelease-line-v1`) are data-driven:
+/// the declared arguments print one `MAJOR.MINOR.PATCH` release (with a
+/// `-R<n>[.<m>]` revision or a `-<prerelease>` suffix for the last two), bare
+/// or inside the declared line template, that must lie in the declared range,
+/// so a package update moves the range without a daemon release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VersionProbe<'a>(&'a VersionProbePolicy);
 
@@ -97,13 +98,9 @@ impl<'a> VersionProbe<'a> {
     /// Resolves a definition's parser id, or `None` for an id this daemon does
     /// not compile in or a data-driven parser without its policy.
     fn for_definition(definition: &'a RuntimeDefinition) -> Option<Self> {
-        match definition.version_probe_parser()?.as_str() {
-            SEMVER_PARSER_ID
-            | SEMVER_LINE_PARSER_ID
-            | SEMVER_REVISION_LINE_PARSER_ID
-            | SEMVER_PRERELEASE_LINE_PARSER_ID => definition.version_probe_policy().map(Self),
-            _ => None,
-        }
+        is_data_driven(definition.version_probe_parser()?.as_str())
+            .then(|| definition.version_probe_policy().map(Self))
+            .flatten()
     }
 
     /// The version the declared grammar reads from raw probe `output`.

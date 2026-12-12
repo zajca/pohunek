@@ -15,14 +15,24 @@
 //! base holds no row for. The same predicate judges the daemon guard
 //! in-tree, with the landing block as `before`; here `before` is the
 //! merge-base snapshot, which is what makes a parent appended by an
-//! earlier change fail. The check reads no feature row and no version:
-//! released and unreleased parents are judged by the same rows.
+//! earlier change fail. That rule reads no version: released and
+//! unreleased parents are judged by the same rows.
+//!
+//! `features.txt` carries the `since` rule (#2851): `since` is floor data
+//! the plugin index derives admission floors from, so a row appended in a
+//! change must name a `since` strictly greater than the highest released
+//! `v*` tag. "Released" is every `v<semver>` tag in the local repository,
+//! including tags not on `main` (a maintenance release ships elsewhere
+//! but has still shipped); the maximum is the fail-closed reading. Tags
+//! come from local git, never the network, and when the repository holds
+//! no `v*` tag the check refuses the invocation rather than passing
+//! open — CI fetches tags explicitly.
 //!
 //! A snapshot absent at the merge base passes with a note: the change that
 //! introduces it has nothing to be a prefix of. A missing head file fails, and
 //! a base revision with no merge base is a usage error, never a pass.
 
-// Rust guideline compliant 2026-12-11
+// Rust guideline compliant 2026-12-12
 
 use std::fs;
 use std::path::Path;
@@ -41,6 +51,9 @@ pub const SNAPSHOTS: [&str; 3] = [
 
 /// The descriptor snapshot, whose appended required rows C6 judges.
 const DESCRIPTOR_KEYS: &str = "crates/daemon/src/agent/host/fixtures/descriptor-keys.txt";
+
+/// The features snapshot, whose appended rows the `since` rule judges.
+const FEATURES: &str = "crates/daemon/src/agent/host/fixtures/features.txt";
 
 /// Process exit code of a rejected change, so a workflow tells a failed gate
 /// from a refused invocation.
@@ -190,6 +203,63 @@ fn c6_violation(path: &str, base: &str, head: &str) -> Option<String> {
     })
 }
 
+/// The highest released version among `tags`: every `v<semver>` tag
+/// counts, on `main` or not, because a shipped maintenance release has
+/// shipped. Non-semver `v*` tags are ignored. `None` when the repository
+/// holds no release tag at all.
+#[must_use]
+pub fn highest_release<'a>(tags: impl Iterator<Item = &'a str>) -> Option<semver::Version> {
+    tags.filter_map(|tag| tag.strip_prefix('v'))
+        .filter_map(|version| semver::Version::parse(version).ok())
+        .max()
+}
+
+/// Why an appended `features.txt` row breaks the `since` rule, or `None`:
+/// its `since` is not strictly greater than `highest`, the highest
+/// released `v*` tag. A row that is not `<id> <since>` fails here too.
+#[must_use]
+pub fn since_violation(
+    path: &str,
+    line_no: usize,
+    line: &str,
+    highest: &semver::Version,
+) -> Option<String> {
+    let mut columns = line.split_whitespace();
+    let (Some(_id), Some(since_text), None) = (columns.next(), columns.next(), columns.next())
+    else {
+        return Some(format!(
+            "{path}: body line {line_no} is not a two-column `<id> <since>` features row: `{line}`"
+        ));
+    };
+    let Ok(since) = semver::Version::parse(since_text) else {
+        return Some(format!(
+            "{path}: body line {line_no} has no semver `since` (`{since_text}`): `{line}`; \
+             an appended row names the release that first has the feature"
+        ));
+    };
+    (since <= *highest).then(|| {
+        format!(
+            "{path}: body line {line_no} `{line}` has `since` {since}, which is not greater \
+             than the highest released tag v{highest}; an appended feature row must name \
+             a release that has not shipped yet, or plugin-index floors derived from it \
+             would name a core that lacks the feature (#2851)"
+        )
+    })
+}
+
+/// The `since` violations of the rows `features.txt` appends after the
+/// base body. Rows at the merge base are never judged again.
+fn since_violations(path: &str, base: &str, head: &str, highest: &semver::Version) -> Vec<String> {
+    let base_len = body(base).len();
+    body(head)
+        .iter()
+        .enumerate()
+        .skip(base_len)
+        .filter(|(_offset, line)| is_data_line(line))
+        .filter_map(|(offset, line)| since_violation(path, offset + 1, line, highest))
+        .collect()
+}
+
 /// Runs `cargo xtask snapshot-append-only`, printing one line per violation.
 ///
 /// # Errors
@@ -232,6 +302,22 @@ pub fn run(root: &Path, options: &Options) -> Result<(), XtaskError> {
         let base_text = String::from_utf8_lossy(&base);
         if let Some(violation) = first_violation(path, &base_text, &head) {
             failures.push(violation);
+        } else if path == FEATURES {
+            let tag_output = command_output(
+                root,
+                GIT,
+                &["tag", "--list", "v*", "--format=%(refname:short)"],
+            )?;
+            let Some(highest) = highest_release(String::from_utf8_lossy(&tag_output).lines())
+            else {
+                return Err(XtaskError::Usage(
+                    "snapshot-append-only: no released `v*` tag found, so the `since` rule of \
+                     `features.txt` cannot be judged; fetch the tags (`git fetch --tags`) — \
+                     the check fails closed rather than passing without them (#2851)"
+                        .to_owned(),
+                ));
+            };
+            failures.extend(since_violations(path, &base_text, &head, &highest));
         } else if path == DESCRIPTOR_KEYS {
             if let Some(violation) = c6_violation(path, &base_text, &head) {
                 failures.push(violation);

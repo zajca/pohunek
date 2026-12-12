@@ -32,7 +32,7 @@
 //! and `1.0.0-alpha.1` is not, because it leads to the first unsupported
 //! release. Anything unreadable is an unsupported runtime.
 
-// Rust guideline compliant 2026-10-04
+// Rust guideline compliant 2026-12-12
 
 use std::fmt;
 
@@ -54,6 +54,24 @@ pub const SEMVER_REVISION_LINE_PARSER_ID: &str = "semver-revision-line-v1";
 /// a declared [`LineTemplate`] and whose release carries a semver pre-release
 /// suffix, `MAJOR.MINOR.PATCH-<prerelease>`.
 pub const SEMVER_PRERELEASE_LINE_PARSER_ID: &str = "semver-prerelease-line-v1";
+
+/// Every data-driven version-probe parser id this build compiles in: the one
+/// source of truth the descriptor validator, the probe runner and the
+/// descriptor key-set guard all read, so the compiled domain cannot drift
+/// from the validated domain (#2840).
+pub const DATA_DRIVEN_PARSERS: [&str; 4] = [
+    SEMVER_PARSER_ID,
+    SEMVER_LINE_PARSER_ID,
+    SEMVER_REVISION_LINE_PARSER_ID,
+    SEMVER_PRERELEASE_LINE_PARSER_ID,
+];
+
+/// Whether `parser` names one of the [`DATA_DRIVEN_PARSERS`]: a parser whose
+/// probe a descriptor drives with its own arguments and version range.
+#[must_use]
+pub fn is_data_driven(parser: &str) -> bool {
+    DATA_DRIVEN_PARSERS.contains(&parser)
+}
 
 /// Marker between the release triple and its revision.
 const REVISION_MARKER: &str = "-R";
@@ -158,7 +176,7 @@ enum TokenSuffix {
 }
 
 impl TokenSuffix {
-    /// The suffix the parser id declares; an id this module does not know
+    /// The suffix the parser id declares; an id outside [`DATA_DRIVEN_PARSERS`]
     /// reads a bare release, which the descriptor validator refuses.
     fn of(parser: &str) -> Self {
         match parser {

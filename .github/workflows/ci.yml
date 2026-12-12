@@ -4668,6 +4668,10 @@ jobs:
       # The daemon fixture snapshots are append-only against the same merge
       # base: rows are appended, never edited, moved, inserted above or
       # deleted, so a snapshot edit together with its source cannot pass.
+      # The `since` rule of features.txt (#2851) reads the released `v*`
+      # tags, so fetch them explicitly: the checkout above fetches history
+      # but tags pointing outside it (a maintenance release) may be absent,
+      # and the check fails closed without them.
       - name: Check the snapshots against the merge base
         shell: bash
         env:
@@ -4686,6 +4690,7 @@ jobs:
               fi
               ;;
           esac
+          git fetch --tags --force
           "$XTASK" snapshot-append-only "${base[@]}"
 
       - name: plugin features-check

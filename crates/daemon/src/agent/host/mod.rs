@@ -31,9 +31,9 @@ mod source;
 mod transcripts;
 
 pub use ::package::version_probe::{
-    LineTemplate, LineTemplateError, ProbeVersion, VersionProbePolicy, VersionRefusal,
-    MAX_PROBE_ARGS, SEMVER_LINE_PARSER_ID, SEMVER_PARSER_ID, SEMVER_PRERELEASE_LINE_PARSER_ID,
-    SEMVER_REVISION_LINE_PARSER_ID,
+    is_data_driven, LineTemplate, LineTemplateError, ProbeVersion, VersionProbePolicy,
+    VersionRefusal, DATA_DRIVEN_PARSERS, MAX_PROBE_ARGS, SEMVER_LINE_PARSER_ID, SEMVER_PARSER_ID,
+    SEMVER_PRERELEASE_LINE_PARSER_ID, SEMVER_REVISION_LINE_PARSER_ID,
 };
 pub use agent_skill::{AgentSkill, AgentSkillRoot};
 pub use builtin::BuiltinSource;

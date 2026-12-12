@@ -41,7 +41,7 @@
 //! A runtime without the table contributes no transcript root to the external
 //! observer.
 
-// Rust guideline compliant 2026-10-12
+// Rust guideline compliant 2026-12-12
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -186,15 +186,12 @@ impl TranscriptParser {
     /// Every compiled parser.
     pub const ALL: [Self; 3] = [Self::JsonlHeadV1, Self::MuseSessionV1, Self::ClineSessionV1];
 
-    /// The compiled parser named `id`, if core provides one.
+    /// The compiled parser named `id`, if core provides one. Derived from
+    /// [`ALL`](Self::ALL) so the descriptor validator's domain is the
+    /// descriptor key-set guard's domain (#2840).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
-        match id {
-            JSONL_HEAD_V1_PARSER_ID => Some(Self::JsonlHeadV1),
-            MUSE_SESSION_PARSER_ID => Some(Self::MuseSessionV1),
-            CLINE_SESSION_PARSER_ID => Some(Self::ClineSessionV1),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|parser| parser.id() == id)
     }
 
     /// The id a descriptor names this parser by.
