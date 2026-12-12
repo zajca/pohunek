@@ -33,12 +33,17 @@ SCENARIOS = "crates/demo/tests/scenarios.rs"
 MIXED = "crates/demo/src/mixed.rs"
 
 REAPER_VAR = "POHUNEK_REAPER_BIN"
+WORKER_VAR = "POHUNEK_WORKER_BIN"
+DAEMON_VAR = "POHUNEK_DAEMON_BIN"
+CLI_VAR = "POHUNEK_CLI_BIN"
+BIN_OVERRIDE_VARS = {"pohunek-sessiond": WORKER_VAR, "pohunekd": DAEMON_VAR, "pohunek": CLI_VAR}
 
 FAKE_CARGO = textwrap.dedent(
     """\
     #!/usr/bin/env python3
     import os, sys
     REAPER_VAR = "POHUNEK_REAPER_BIN"
+    OVERRIDE_VARS = ("POHUNEK_WORKER_BIN", "POHUNEK_DAEMON_BIN", "POHUNEK_CLI_BIN")
     args = sys.argv[1:]
     sources = []
     for directory, _, names in os.walk("crates/demo/src"):
@@ -51,6 +56,8 @@ FAKE_CARGO = textwrap.dedent(
     if args[:2] == ["nextest", "run"]:
         with open(os.environ["FAKE_CALLS"], "a") as calls:
             calls.write(os.getcwd() + " nextest " + REAPER_VAR + "=" + os.environ.get(REAPER_VAR, "<unset>") + "\\n")
+            for variable in OVERRIDE_VARS:
+                calls.write(os.getcwd() + " nextest " + variable + "=" + os.environ.get(variable, "<unset>") + "\\n")
     lib = open("crates/demo/src/lib.rs").read()
     if args[0] == "build":
         if "nobuild" in lib:
@@ -137,7 +144,8 @@ class RedOnOldScenarios(unittest.TestCase):
             FAKE_CALLS=str(self.calls),
         )
         self.environment.pop("CARGO_TARGET_DIR", None)
-        self.environment.pop(REAPER_VAR, None)
+        for variable in (REAPER_VAR, WORKER_VAR, DAEMON_VAR, CLI_VAR):
+            self.environment.pop(variable, None)
 
     def write(self, relative, text):
         path = self.repo / relative
@@ -269,6 +277,38 @@ class RedOldPassingNew(RedOnOldScenarios):
         self.assertEqual(old_env, f"{REAPER_VAR}={old_cwd}/target/debug/pohunek-test-reaper")
         self.assertNotIn("rel-target", old_env)
 
+    def test_each_tree_points_the_spawned_binary_overrides_at_its_own_builds(self):
+        # A caller-exported binary override must not reach either tree: it
+        # bypasses the per-tree test-util builds and the row reports the
+        # caller's binary instead of the tree's behaviour (a false PASS on
+        # the old tree when the caller binary already carries the fix).
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-cli",
+            environment={
+                WORKER_VAR: "/caller/pohunek-sessiond",
+                DAEMON_VAR: "/caller/pohunekd",
+                CLI_VAR: "/caller/pohunek",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        for binary, variable in BIN_OVERRIDE_VARS.items():
+            runs = [call for call in calls if f" nextest {variable}=" in call]
+            self.assertEqual(len(runs), 2, (variable, calls))
+            new_run = [call for call in runs if call.startswith(str(self.repo))]
+            old_run = [call for call in runs if "red-on-old-" in call]
+            self.assertEqual(
+                new_run,
+                [f"{self.repo} nextest {variable}={self.repo}/target/debug/{binary}"],
+                (variable, calls),
+            )
+            self.assertEqual(len(old_run), 1, (variable, calls))
+            old_cwd, _, old_env = old_run[0].partition(" nextest ")
+            self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+            self.assertEqual(old_env, f"{variable}={old_cwd}/target/debug/{binary}")
+        self.assertNotIn("/caller/", "\n".join(calls))
+
     def test_the_report_is_found_when_nextest_stores_it_under_the_workspace_target(self):
         self.fix()
         shared = self.base / "shared-target"
@@ -339,6 +379,22 @@ class OldTreeThatDoesNotBuild(RedOnOldScenarios):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.rows(result)["R1"][2:], ["manual: reverted the guard by hand", "PASS"])
         self.assertFalse([call for call in self.calls.read_text().splitlines() if "red-on-old-" in call])
+
+
+    def test_a_binary_build_failure_on_the_old_tree_prints_its_reason(self):
+        # #2878: a failed binary build must name the tree and the failed
+        # cargo command on stderr, or every row is a bare BUILD FAIL and the
+        # operator cannot tell which binary or tree failed, or why.
+        self.git("checkout", "-q", "main")
+        self.write(LIB, "nobuild\n")
+        self.commit("main binaries do not build")
+        self.git("checkout", "-q", "-b", "fix2")
+        self.fix()
+        result = self.red_on_old("--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.rows(result)["R1"][2:], ["BUILD FAIL (not a red result)", "PASS"])
+        self.assertIn("red-on-old: old tree binaries: cargo build -p pohunek-session-worker --bin pohunek-sessiond", result.stderr)
+        self.assertIn("could not compile", result.stderr)
 
 
 class FilterThatSelectsNothing(RedOnOldScenarios):

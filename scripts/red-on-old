@@ -60,11 +60,12 @@ false red as the missing reaper). The reaper build matters on the old tree:
 a `TestEnv` scenario also needs the test reaper, and the old tree's target
 holds none until this script builds one, so without it the scenario would
 fail for the missing reaper instead of the behaviour under test (a false
-red). Each tree's scenario run therefore points `$POHUNEK_REAPER_BIN` at
-that tree's own reaper build, overriding any value the caller exported,
-while the other per-tree binary overrides (`$POHUNEK_DAEMON_BIN`,
-`$POHUNEK_WORKER_BIN`, `$POHUNEK_CLI_BIN`) keep resolving beside the test
-binary in that tree's profile directory. The old tree builds into its
+red). Each tree's scenario run therefore points `$POHUNEK_REAPER_BIN`,
+`$POHUNEK_DAEMON_BIN`, `$POHUNEK_WORKER_BIN` and `$POHUNEK_CLI_BIN` at that
+tree's own builds (`<target>/debug/<binary>`), overriding any value the
+caller exported: a leaked caller binary would bypass the per-tree test-util
+builds and the row would report the caller's binary instead of the tree's
+behaviour. The old tree builds into its
 own target directory inside the scratch worktree; when the new tree's target directory (`$CARGO_TARGET_DIR`, else
 `<root>/target`) holds a `debug` build, its dependency caches are reflink-copied
 into it first, otherwise the old tree builds cold. Every cargo command this
@@ -119,6 +120,16 @@ REAPER_BUILD = ("pohunek-test-support", "pohunek-test-reaper")
 REAPER_VAR = "POHUNEK_REAPER_BIN"
 DAEMON_BUILD = ("pohunek-daemon", "pohunekd", ("test-util",))
 CLI_BUILD = ("pohunek-cli", "pohunek", ("test-util",))
+# Variables through which a scenario names the binaries it spawns. Each tree
+# points all four at its own builds, so a caller-exported binary never reaches
+# either tree: it would bypass the per-tree test-util builds above and the row
+# would report the caller's binary instead of the tree's behaviour. The names
+# match `BINARY_OVERRIDE_VARS` in crates/test-support/src/lib.rs.
+BIN_OVERRIDE_VARS = {
+    WORKER_BUILD[1]: "POHUNEK_WORKER_BIN",
+    DAEMON_BUILD[1]: "POHUNEK_DAEMON_BIN",
+    CLI_BUILD[1]: "POHUNEK_CLI_BIN",
+}
 BINARY_BUILDS = {
     "pohunek-daemon": (WORKER_BUILD, DAEMON_BUILD),
     "pohunek-cli": (WORKER_BUILD, DAEMON_BUILD, CLI_BUILD),
@@ -377,6 +388,8 @@ class Tree:
             self.target = (root / self.target).resolve()
             self.environment["CARGO_TARGET_DIR"] = str(self.target)
         self.environment[REAPER_VAR] = str(self.target / "debug" / REAPER_BUILD[1])
+        for binary, variable in BIN_OVERRIDE_VARS.items():
+            self.environment[variable] = str(self.target / "debug" / binary)
 
     def reports(self) -> list[Path]:
         """Where nextest may write the JUnit report: under the cargo target directory, or under
@@ -564,6 +577,8 @@ def evaluate(rows: list[str], scenarios: dict[str, str], manual: dict[str, str],
     new_cells: dict[str, Cell] = {}
     if runnable:
         new_build = runner.build_binaries(new_tree)
+        if new_build:
+            print(f"red-on-old: {new_tree.label} tree binaries: {new_build}", file=sys.stderr)
         for row in runnable:
             new_cells[row] = (
                 Cell(BUILD, "BUILD FAIL (not a red result)") if new_build else runner.scenario(new_tree, scenarios[row])
@@ -572,6 +587,8 @@ def evaluate(rows: list[str], scenarios: dict[str, str], manual: dict[str, str],
     to_run_old = [row for row in runnable if row not in manual]
     if to_run_old and old_tree is not None:
         old_build = runner.build_binaries(old_tree)
+        if old_build:
+            print(f"red-on-old: {old_tree.label} tree binaries: {old_build}", file=sys.stderr)
         for row in to_run_old:
             old_cells[row] = (
                 Cell(BUILD, "BUILD FAIL (not a red result)") if old_build else runner.scenario(old_tree, scenarios[row])
