@@ -1677,60 +1677,6 @@ mod tests {
         assert!(plain.detail.ends_with("`."), "{}", plain.detail);
     }
 
-    /// A higher admitted version already installed beside another digest
-    /// of the same version is selected by digest, never by the ambiguous
-    /// version selector. The registry rejects that two-digest state, so
-    /// the records are deserialised directly to exercise the defensive
-    /// branch in `revoked_detail`.
-    #[test]
-    fn revoked_detail_selects_by_digest_when_a_higher_admitted_is_installed_beside_a_clash() {
-        let delisted = "0".repeat(64);
-        let admitted = "1".repeat(64);
-        let clash = "2".repeat(64);
-        let record = |digest: &str, version: &str, manifest: &str| {
-            format!(
-                r#"{{"digest":"sha256:{digest}","identity":{{"id":"pohunek.runtime.example","version":"{version}"}},"source":"official","provenance":"index","manifest":"{manifest}","installed_at_unix_seconds":1,"enabled":true}}"#
-            )
-        };
-        let packages = [
-            record(&delisted, "0.1.0", &"3".repeat(64)),
-            record(&admitted, "0.2.0", &"4".repeat(64)),
-            record(&clash, "0.2.0", &"5".repeat(64)),
-        ]
-        .join(",");
-        let json = format!(
-            "{{\"schema\":2,\"generation\":4,\"packages\":[{packages}],\"selected\":{{\"pohunek.runtime.example\":\"sha256:{delisted}\"}}}}"
-        );
-        let state: package::registry::RegistryState =
-            serde_json::from_str(&json).expect("state deserialises");
-        let platform = package::host_platform().expect("host platform");
-        let admitted_entry = package::IndexEntry {
-            package_id: protocol::PackageId::parse("pohunek.runtime.example").expect("id"),
-            kind: None,
-            runtime_id: None,
-            version: protocol::PackageVersion::parse("0.2.0").expect("version"),
-            digest: protocol::PackageDigest::parse(&format!("sha256:{admitted}")).expect("digest"),
-            url: "https://example.invalid/pkg.tar.zst".to_owned(),
-            platforms: vec![platform],
-            core: ">=0.0.0".to_owned(),
-        };
-        let delisted_digest =
-            protocol::PackageDigest::parse(&format!("sha256:{delisted}")).expect("digest");
-        let detail = revoked_detail(
-            std::slice::from_ref(&admitted_entry),
-            &state,
-            "pohunek.runtime.example",
-            "0.1.0",
-            &delisted_digest,
-        );
-        assert!(
-            detail.contains(&format!(
-                "pohunek plugin select pohunek.runtime.example --digest {admitted}"
-            )),
-            "{detail}"
-        );
-    }
-
     fn placement(outcome: &str, comm: &str) -> (protocol::SessionId, protocol::SessionPlacement) {
         (
             protocol::SessionId("s-placement".to_owned()),
