@@ -137,8 +137,9 @@ case " $* " in
 *" term "*) kill -TERM $$ ;;
 *" interrupt "*)
     trap 'printf "GOT_INT\n"; exit 9' INT
+    ( trap - INT; exec sleep 60 ) &
     printf 'READY_FOR_INT\n'
-    sleep 60
+    wait
     exit 3 ;;
 *" wait "*)
     trap 'exit 41' TERM
@@ -289,14 +290,16 @@ async fn run_detached(harness: &Harness, arguments: &[&str], extra: &[(&str, &st
 /// wrapper itself survives them and still releases the slave last. It
 /// also ignores SIGTERM while supervising: the harness signals the whole
 /// process group to end the client, and the client resets SIGTERM to its
-/// default disposition before `exec`. The release wait is bounded by the harness hang guard
+/// default disposition before `exec`. The child also resets SIGPIPE and
+/// SIGXFSZ, which Python sets to ignore and which would otherwise survive
+/// `exec`. The release wait is bounded by the harness hang guard
 /// (`HANG_GUARD.as_secs()`, passed as an argument) plus a margin, so a
 /// harness that never releases fails in the wrapper instead of looping
 /// forever, and never fires before the harness's own guard would.
 const LEADER_WRAPPER: &str = r"#!/usr/bin/env python3
 import os, signal, sys, time
-status_file, release_file, release_timeout, client_pid_file = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
-client_argv = sys.argv[5:]
+status_file, release_file, release_timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+client_argv = sys.argv[4:]
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGQUIT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -305,13 +308,14 @@ if pid == 0:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     signal.signal(signal.SIGQUIT, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
     os.execv(client_argv[0], client_argv)
 def write_atomically(path, text):
     tmp_path = path + '.tmp'
     with open(tmp_path, 'w') as handle:
         handle.write(text)
     os.replace(tmp_path, path)
-write_atomically(client_pid_file, str(pid))
 _, status = os.waitpid(pid, 0)
 if os.WIFSIGNALED(status):
     outcome = ('signal', os.WTERMSIG(status)); recorded = 'signal:%d' % outcome[1]
@@ -324,7 +328,8 @@ while not os.path.exists(release_file):
         sys.stderr.write('release timeout\n'); sys.exit(124)
     time.sleep(0.05)
 if outcome[0] == 'signal':
-    signal.signal(outcome[1], signal.SIG_DFL)
+    if outcome[1] not in (signal.SIGKILL, signal.SIGSTOP):
+        signal.signal(outcome[1], signal.SIG_DFL)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), outcome[1])
     sys.exit(128 + outcome[1])
@@ -439,10 +444,6 @@ impl TerminalAction {
 
 /// Like [`run_on_terminal`]; with `action` set, performs it once the
 /// transcript holds `marker`.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the harness owns the whole profile inline so the scenario reads as one sequence"
-)]
 fn run_on_terminal_action(
     harness: &Harness,
     arguments: &[&str],
@@ -458,11 +459,10 @@ fn run_on_terminal_action(
         .expect("open a pty");
     let std_command = harness.env.command(bin_exe("pohunek"));
     let root = harness.env.root();
-    let wrapper = root.join("plugin-run-leader.sh");
+    let wrapper = root.join("plugin-run-leader.py");
     let status_file = root.join("plugin-run-status.txt");
     let release_file = root.join("plugin-run-release.txt");
-    let client_pid_file = root.join("plugin-run-client-pid.txt");
-    for stale in [&status_file, &release_file, &client_pid_file] {
+    for stale in [&status_file, &release_file] {
         let _removed = fs::remove_file(stale);
     }
     fs::write(&wrapper, LEADER_WRAPPER).expect("write the session-leader wrapper");
@@ -472,7 +472,6 @@ fn run_on_terminal_action(
     command.arg(&status_file);
     command.arg(&release_file);
     command.arg((HANG_GUARD.as_secs() + RELEASE_TIMEOUT_MARGIN_SECS).to_string());
-    command.arg(&client_pid_file);
     command.arg(std_command.get_program());
     command.env_clear();
     for (name, value) in std_command.get_envs() {
@@ -506,7 +505,7 @@ fn run_on_terminal_action(
                 .extend_from_slice(&chunk[..read]);
         }
     });
-    perform_terminal_action(action, &collected, pair.master.as_ref(), &client_pid_file);
+    perform_terminal_action(action, &collected, pair.master.as_ref(), &child);
     // The wrapper records the client's exit status before waiting for the
     // release: its presence is the client's exit, observed without the
     // client being the controlling process whose exit would revoke the
@@ -562,7 +561,7 @@ fn perform_terminal_action(
     action: &TerminalAction,
     collected: &Arc<Mutex<Vec<u8>>>,
     master: &(dyn portable_pty::MasterPty + Send),
-    client_pid_file: &std::path::Path,
+    child: &TerminalChild,
 ) {
     let Some(marker) = action.marker() else {
         return;
@@ -580,34 +579,24 @@ fn perform_terminal_action(
             writer.flush().expect("flush the terminal");
         }
         TerminalAction::SignalClient => {
-            // The wrapper recorded the client's real pid (its own pid is
-            // the wrapper's). Signal the whole process group: the client
-            // and its setup program share it, so both end even if the
-            // client dies without forwarding the signal. A group that no
-            // longer exists means the client already ended on its own,
-            // which the recorded outcome then reports honestly.
-            let client_pid_text = poll_until("the wrapper to record the client pid", || {
-                fs::read_to_string(client_pid_file).ok()
-            });
-            let pid: libc::pid_t = client_pid_text
-                .trim()
-                .parse()
-                .expect("the recorded client pid");
-            // SAFETY: `pid` was recorded by the wrapper moments ago. The
-            // process group is read from that pid, not assumed:
-            // `portable-pty` makes the wrapper a session leader, so the
-            // client shares the wrapper's group, whose id is the
-            // wrapper's pid, not the client's.
-            let group = unsafe { libc::getpgid(pid) };
-            assert!(
-                group > 0,
-                "the client process group: {}",
-                std::io::Error::last_os_error()
-            );
-            // SAFETY: `group` names the live group recorded above;
-            // signalling it delivers the signal to the client and its
-            // setup program, which trap it and exit promptly.
-            let sent = unsafe { libc::kill(-group, CLIENT_SIGNAL) };
+            // Signal the whole process group: the client and its setup
+            // program share it, so both end even if the client dies
+            // without forwarding the signal. `portable-pty` made the
+            // wrapper the session and group leader, and the wrapper stays
+            // alive until the harness releases it, so signalling the
+            // child's own pid as a negative group id always names a live
+            // group; if the client already ended on its own, the recorded
+            // outcome reports that honestly.
+            let leader: libc::pid_t = child
+                .0
+                .process_id()
+                .expect("the wrapper pid")
+                .try_into()
+                .expect("the wrapper pid fits");
+            // SAFETY: `leader` is the live wrapper's pid and its process
+            // group id; signalling it delivers the signal to the client
+            // and its setup program, which trap it and exit promptly.
+            let sent = unsafe { libc::kill(-leader, CLIENT_SIGNAL) };
             assert!(
                 sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
                 "kill the client process group: {}",
