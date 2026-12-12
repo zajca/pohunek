@@ -6,6 +6,14 @@
 //! entry: a shell script that reports the names of the variables it inherited
 //! (never their values) and the arguments it received, then exits as the owner
 //! asked. The test environment sets decoy variables that must not arrive.
+//!
+//! `plugin run` needs a terminal on stdin and stderr, so the success
+//! scenarios cannot collect their output through pipes the way the attach
+//! scenarios do (#2874). The terminal harness therefore holds its own slave
+//! descriptor open until the reader thread has drained the buffered output
+//! (`FIONREAD` reaching zero, bounded by `HANG_GUARD`): on macOS a master
+//! read that starts after the last slave close discards unread buffered
+//! output, which can lose the final line a scenario asserts on (#2875).
 
 // Rust guideline compliant 2026-11-23
 
@@ -86,6 +94,18 @@ const SETUP_ENV: [&str; 3] = [
 /// Columns and rows of the pseudo terminal the CLI runs on.
 const TERMINAL_COLS: u16 = 120;
 const TERMINAL_ROWS: u16 = 40;
+
+/// Kills the terminal child if the scenario fails before it exits. A bare
+/// `Child` does not kill on drop, so a panic mid-scenario would leak the
+/// client (the kill-on-drop pattern of #2874).
+struct TerminalChild(Box<dyn portable_pty::Child + Send + Sync>);
+
+impl Drop for TerminalChild {
+    fn drop(&mut self) {
+        let _killed = self.0.kill();
+        let _reaped = self.0.wait();
+    }
+}
 
 /// The fixture setup program. It prints the argument vector, then the names of
 /// the variables it inherited, then acts on the first owner argument.
@@ -217,6 +237,26 @@ async fn run_detached(harness: &Harness, arguments: &[&str], extra: &[(&str, &st
         .expect("run the pohunek binary")
 }
 
+/// Number of bytes unread on a file descriptor, by platform request.
+///
+/// On macOS `FIONREAD` is `c_ulong` and Darwin's `ioctl` takes a `c_ulong`
+/// request; on Linux both are `c_int`. `as _` picks the platform's request
+/// type (dead on Linux, widening on macOS, where Clippy wants the cast
+/// named), so the allow exists for the macOS type.
+#[allow(
+    clippy::as_conversions,
+    clippy::unnecessary_cast,
+    trivial_numeric_casts,
+    reason = "the FIONREAD request type differs between Linux (c_int) and macOS (c_ulong); on macOS this cast widens"
+)]
+fn queued_bytes(fd: std::os::unix::io::RawFd) -> Option<i64> {
+    let mut count: libc::c_int = -1;
+    // SAFETY: `count` is a valid pointer to a `c_int`; `fd` is the PTY master
+    // the harness owns for the whole scenario, so it cannot close here.
+    let result = unsafe { libc::ioctl(fd, libc::FIONREAD as _, std::ptr::addr_of_mut!(count)) };
+    (result == 0).then_some(i64::from(count))
+}
+
 /// Runs `pohunek` on a pseudo terminal, so stdin and stderr are terminals, and
 /// returns the exit status and the transcript with CRLF line endings folded.
 fn run_on_terminal(harness: &Harness, arguments: &[&str]) -> (u32, String) {
@@ -251,8 +291,13 @@ fn run_on_terminal_typing(
     }
     command.args(arguments);
     command.cwd(harness.env.cwd());
-    let mut child = pair.slave.spawn_command(command).expect("start pohunek");
-    drop(pair.slave);
+    let mut child = TerminalChild(pair.slave.spawn_command(command).expect("start pohunek"));
+    // Keep the harness slave open until the reader has drained the PTY.
+    // Dropping it here would make the child's exit the last slave close,
+    // and macOS discards output that is unread at that point (see the
+    // `run_on_terminal_typing` drain below).
+    let slave = pair.slave;
+    let master_fd = pair.master.as_raw_fd().expect("pty master descriptor");
     let mut reader = pair.master.try_clone_reader().expect("pty reader");
     let collected = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&collected);
@@ -280,8 +325,24 @@ fn run_on_terminal_typing(
         writer.flush().expect("flush the terminal");
     }
     let status = poll_until("the pohunek child to exit", || {
-        child.try_wait().expect("poll pohunek")
+        child.0.try_wait().expect("poll pohunek")
     });
+    // The child has exited, so no new output can arrive. Wait until the
+    // reader thread has drained the buffered transcript, and only then
+    // drop the harness slave: dropping it earlier would make the child's
+    // slave close the last one, and on macOS a master read that starts
+    // after the last slave close returns EOF/EIO and discards unread
+    // buffered output, which can lose the final line the scenario asserts
+    // on. `FIONREAD` reports the bytes still queued on the master; while
+    // the harness slave stays open the reader keeps draining them, so
+    // zero queued bytes is the happens-before edge that makes the joined
+    // transcript final. The wait is bounded by `HANG_GUARD` through
+    // `poll_until`; it is a readiness signal, never a duration assertion.
+    poll_until(
+        "the pty reader to drain the output buffered at exit",
+        || (queued_bytes(master_fd) == Some(0)).then_some(()),
+    );
+    drop(slave);
     transcript.join().expect("transcript thread");
     let output = collected.lock().expect("transcript lock").clone();
     let text = String::from_utf8_lossy(&output).replace("\r\n", "\n");
