@@ -345,13 +345,22 @@ Two range rules follow from the declaration:
 - The index entry's `core` floor is the highest of the required features'
   `since` versions, the first core accepting the descriptor's `runtime_api`,
   and the first core whose descriptor schema parses the descriptor; never
-  `built_with`, which records only the admission rebuild tag. See
+  `built_with`, which records only the admission rebuild tag. A context
+  entry has no descriptor, so its floor is the higher of the first schema 2
+  core and the minor of `built_with`, which for a context entry states the
+  core its content describes. See
   [Choosing the core floor of an index entry](runtime-packages.md#choosing-the-core-floor-of-an-index-entry).
 
 A plugin release is forward compatible: it keeps working on later core
 releases of the same major until a new plugin release is required. The
 index entry's `core` range runs from that computed floor to the next
-major (`>=<floor>, <1.0.0` while core is 0.x), never to the next minor:
+major (`>=<floor>, <1.0.0` while core is 0.x), never to the next minor.
+For a context package the forward rule is the newest older bundle:
+selection stays the highest admitted entry the host supports, the range
+starts at the `built_with` minor and excludes the next major, and the
+package version's major.minor equals `built_with`'s, so a host on a later
+core minor with no newer bundle keeps the nearest older one and a host
+older than every build gets none:
 the 1.0.0 cliff is intended, and at a major core release a new plugin
 release is required (the range never admits the new major). A same-major
 core release by itself therefore does not require a plugin release; the
@@ -427,8 +436,11 @@ install by id.
   `predicate=core-floor` when the range admits a core below that floor. On
   success it prints `lower_bound=` and `computed_floor=`; a declared floor
   above the computed one passes, and the admission workflow warns on the
-  gap. A context entry prints `computed_floor=0.42.0` and the note `no
-  descriptor rules`. Stage
+  gap. A context entry opens no archive: it prints the higher of `0.42.0`
+  and the `built_with` minor as `computed_floor=` with the note `no
+  descriptor rules`, and the stage also refuses a context entry whose
+  package version's major.minor differs from `built_with`'s or whose range
+  admits the next major after `built_with`. Stage
   `schema` enforces the identity binding (`check_identity_binding` in
   `crates/xtask/src/plugin_index/admit.rs`): a runtime entry's package id is
   `pohunek.runtime.` plus the runtime id, a context entry's is

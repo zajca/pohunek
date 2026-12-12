@@ -507,10 +507,12 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     pinned core: the core-range admission stage refuses a range that
     excludes `CORE_TAG` (see
     [Admission through the index](../../docs/knowledge/guides/plugin-repositories.md#admission-through-the-index)).
-    A range written per step 2 (`>=<floor>, <1.0.0` while core is 0.x)
-    admits every 0.x core from the floor to the next major, so a
-    `CORE_TAG` on an older 0.x minor does not block it and the move is
-    skipped; when step 9 released nothing, neither pull request runs.
+    The range of step 2 starts at the released core tag's minor, so a
+    `CORE_TAG` on an older minor excludes the pinned core and the move to
+    the released tag runs first; when step 9 released nothing, neither
+    pull request runs. This happens only when a plugin release is
+    decided, never because of a core release alone: a later core release
+    without a plugin release keeps selecting the newest older bundle.
 
     1. Only when step 2's range would exclude the pinned core: a pull
        request moving `CORE_TAG` of `pohunekd/pohunek-plugin-index` to
@@ -544,13 +546,16 @@ hand-edit `Cargo.toml`/`Cargo.lock` versions or hand-craft the tag.
     2. After it merges (or, when step 1 was skipped, directly), a pull
        request adding `official/pohunek.context.assistant/X.Y.Z.toml` with
        `kind = "context"`, the release URL, the `SHA256SUMS` digest, both
-       platforms, `core = ">=0.42.0, <1.0.0"` (the computed floor from
-       [Choosing the core floor of an index entry](../../docs/knowledge/guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry),
-       `0.42.0` for the assistant context package, up to the next major:
-       `<1.0.0` while core is 0.x) and `[source]` with
-       `built_with = "vX.Y.Z"`. Owner GO to merge. The upper bound is the
-       next major, never the next minor: the 1.0.0 cliff is intended, and at
-       a major core release a new plugin release is required (step 9).
+       platforms, `core = ">=X.Y.0, <1.0.0"` (the content floor from
+       [Choosing the core floor of an index entry](../../docs/knowledge/guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry):
+       for a context entry the lower bound is the minor of `vX.Y.Z`, the
+       released core tag of step 9, up to the next major: `<1.0.0` while
+       core is 0.x) and `[source]` with `built_with = "vX.Y.Z"`, equal to
+       the released core tag, the `assemble-bundle` checkout and the
+       `core-tag` of the plugin's `release.yml`. Owner GO to merge. The
+       upper bound is the next major, never the next minor: the 1.0.0 cliff
+       is intended, and at a major core release a new plugin release is
+       required (step 9).
     3. Verify that the next signed `official-index-v2.json` lists the entry
        (and that `official-index-v1.json` does not: schema 1 carries runtime
        entries only).

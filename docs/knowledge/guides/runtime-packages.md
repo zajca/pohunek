@@ -197,11 +197,14 @@ package happened to be built with:
   host faults as `descriptor_invalid`.
 
 `built_with` in an entry's `[source]` table names the core tag the archive
-was rebuilt and attested with at admission; it records provenance, not
-support, and copying it as the floor excludes older cores that load the
-package fine, so those hosts silently resolve the older entry. Name the
-floor from the three facts above and keep `built_with` only as the
-admission rebuild tag.
+was rebuilt and attested with at admission; for a runtime entry it records
+provenance, not support, and copying it as the floor excludes older cores
+that load the package fine, so those hosts silently resolve the older
+entry. Name the floor from the three facts above and keep `built_with`
+only as the admission rebuild tag. A context entry is the exception: it
+has no descriptor whose facts could set a floor, and its bundle is
+markdown content written for one core minor, so its `built_with` states
+which core the content describes (below).
 
 Admission proves the floor from the archive: the `core-floor` stage of
 `index check-entry` (in `crates/xtask/src/plugin_index/admit.rs`) verifies
@@ -217,6 +220,19 @@ instead of silent. The check is the necessary conditions recorded as data,
 not the floor core's loader: semantic validation changes between cores
 (template bounds, value ranges, cross-field rules) are not emulated, and
 the pinned core's prove step stays the only real loader that runs.
+
+A context entry has no runtime descriptor and its archive is not opened by
+the stage. Its content floor is the higher of the first core that reads
+schema 2 (0.42.0) and the minor of its `[source] built_with`: the signed
+`core` range is `>=M.m.0, <(M+1).0.0` for `built_with = vM.m.p`, so the
+range states which core the bundle's content describes and reaches to
+the next major and no further. The stage refuses, under the same
+`core-floor` predicate, a context entry whose package version's
+major.minor differs from `built_with`'s and a range that admits
+`(M+1).0.0`. Selection is unchanged (the highest admitted entry a host
+supports), so every host gets the bundle built for its core minor or the
+nearest older one, and a host older than every build gets none. The
+`built_with` of a runtime entry still sets nothing.
 
 ### Compatibility report
 
@@ -1410,6 +1426,12 @@ dir = "bundle"   # package-relative directory that holds the files
   `assistant_package_missing` while no package is installed, selected and
   enabled; its recovery names the step that fits the cause (install, select,
   enable, or reinstall after a modified root).
+- The index entry's signed `core` range carries the content statement: for
+  `built_with = vM.m.p` it is `>=M.m.0, <(M+1).0.0`, and the package
+  version's major.minor equals `M.m`, so a client that sees only the
+  installed version knows which core minor the bundle describes. Admission
+  refuses a context entry that breaks either half (`predicate=core-floor`;
+  see [Choosing the core floor of an index entry](#choosing-the-core-floor-of-an-index-entry)).
 
 ## Declaring a version probe
 

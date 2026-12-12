@@ -596,9 +596,12 @@ built_with = "v0.40.0" # release tag of the workflow that built it, never a sha
 
 The seven fields before `[source]` are the signed entry. A context entry sets
 `kind = "context"`, omits `runtime_id` and uses a package id of the form
-`pohunek.context.<name>` with `core = ">=0.42.0, <1.0.0"` (the computed
-floor to the next major; admission refuses a
-context entry whose range admits a core below the first one that reads schema 2);
+`pohunek.context.<name>` with `core = ">=M.m.0, <(M+1).0.0"` for
+`built_with = "vM.m.p"` (the content floor to the next major; admission
+refuses a context entry whose range admits a core below the higher of the
+first core that reads schema 2 and the `built_with` minor, whose package
+version's major.minor differs from `built_with`'s, or which admits the next
+major after `built_with`);
 `kind = "runtime"` is the default. `index build --schema-version 1` (the
 default) leaves the context entries of the tree out, because schema 1 cannot
 list them, and `--schema-version 2` writes the `kind` of every entry. `[source]` is

@@ -1489,6 +1489,18 @@ fn context_entry_text(name: &str, digit: char) -> String {
     .replace("runtime_id = \"x\"\n", "kind = \"context\"\n")
 }
 
+/// A context entry file for `check-entry --stage core-floor` with the given
+/// package version, core range and `built_with` tag; `digit` makes the
+/// digest unique inside one test.
+fn context_floor_entry(version: &str, core: &str, built_with: &str, digit: char) -> String {
+    admission_entry("x", "pohunek.context.floor", version, digit, core)
+        .replace("runtime_id = \"x\"\n", "kind = \"context\"\n")
+        .replace(
+            "built_with = \"v0.40.0\"",
+            &format!("built_with = \"{built_with}\""),
+        )
+}
+
 #[test]
 fn the_throwaway_signs_a_schema_2_index_for_a_context_tree() {
     let tooling = Tooling::new();
@@ -2172,16 +2184,123 @@ fn check_floor_refuses_an_archive_that_differs_from_the_entry_digest() {
 #[test]
 fn check_floor_prints_the_context_floor_without_descriptor_rules() {
     let tooling = Tooling::new();
-    let text = context_entry_text("floor", '5');
+    // Version 0.40.0 built with v0.40.0: the version tracks built_with, and
+    // the content floor is the higher of the first context index core
+    // (0.42.0) and the built_with minor (0.40.0), so the printed computed
+    // floor stays 0.42.0.
+    let text = context_floor_entry("0.40.0", ">=0.42.0, <1.0.0", "v0.40.0", '5');
     // A context entry has no runtime descriptor: the stage opens no archive,
     // so a path that does not exist is fine.
     let missing = tooling.path("no-archive.tar.zst");
-    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    // The pinned core admits the range and sits below the next major after
+    // built_with; the older minor of built_with does not raise the floor.
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.42.0");
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(
         stdout,
         "core floor ok: lower_bound=0.42.0 computed_floor=0.42.0 (no descriptor rules)\n"
     );
+}
+
+#[test]
+fn check_floor_context_refuses_a_range_below_the_content_floor() {
+    let tooling = Tooling::new();
+    // A context entry has no runtime descriptor: the stage opens no archive,
+    // so a path that does not exist is fine.
+    let missing = tooling.path("no-archive-content.tar.zst");
+    // R1: a range that admits cores below the built_with minor is refused,
+    // because on those cores this bundle would serve content written for a
+    // newer core.
+    let text = context_floor_entry("0.46.2", ">=0.42.0, <1.0.0", "v0.46.1", '1');
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "core range admits 0.42.0, below the computed floor 0.46.0 (built_with v0.46.1)"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn check_floor_context_accepts_the_content_floor_range() {
+    let tooling = Tooling::new();
+    // A context entry has no runtime descriptor: the stage opens no archive,
+    // so a path that does not exist is fine.
+    let missing = tooling.path("no-archive-content.tar.zst");
+    // R2: the range that starts at the built_with minor and excludes the
+    // next major passes and prints both bounds.
+    let text = context_floor_entry("0.46.2", ">=0.46.0, <1.0.0", "v0.46.1", '2');
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.46.0 computed_floor=0.46.0 (no descriptor rules)\n"
+    );
+}
+
+#[test]
+fn check_floor_context_refuses_a_range_without_a_ceiling() {
+    let tooling = Tooling::new();
+    let missing = tooling.path("no-archive-content.tar.zst");
+    // R3: without an upper bound the range admits the next major after
+    // built_with, so the refusal names the missing ceiling.
+    let text = context_floor_entry("0.46.2", ">=0.46.0", "v0.46.1", '3');
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("admits 1.0.0"), "{stderr}");
+}
+
+#[test]
+fn check_floor_context_refuses_a_version_off_the_content_minor() {
+    let tooling = Tooling::new();
+    let missing = tooling.path("no-archive-content.tar.zst");
+    // R4: the package version's major.minor must track built_with, so a
+    // client that sees only the installed version knows which core minor
+    // the bundle describes.
+    let text = context_floor_entry("0.47.0", ">=0.46.0, <1.0.0", "v0.46.1", '4');
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(
+        stderr.contains("package version 0.47.0 does not track built_with v0.46.1"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn check_floor_context_accepts_a_floor_above_the_content_floor() {
+    let tooling = Tooling::new();
+    let missing = tooling.path("no-archive-content.tar.zst");
+    // R5: a declared floor above the computed one passes and prints both
+    // bounds, so the gap stays visible instead of silent.
+    let text = context_floor_entry("0.46.2", ">=0.47.0, <1.0.0", "v0.46.1", '6');
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.47.0");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "core floor ok: lower_bound=0.47.0 computed_floor=0.46.0 (no descriptor rules)\n"
+    );
+}
+
+#[test]
+fn check_floor_context_refuses_an_unparsable_built_with_tag() {
+    let tooling = Tooling::new();
+    let missing = tooling.path("no-archive-content.tar.zst");
+    // The entry validator admits a leading zero in a number, which semver
+    // refuses; the stage refuses under its own predicate instead of
+    // panicking on the tag it must read.
+    let text = context_floor_entry("0.46.2", ">=0.46.0, <1.0.0", "v0.046.1", '7');
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("predicate=core-floor"), "{stderr}");
+    assert!(stderr.contains("is not a release version"), "{stderr}");
 }
 
 #[test]
