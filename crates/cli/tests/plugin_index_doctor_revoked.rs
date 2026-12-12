@@ -17,9 +17,24 @@
 use package::{build_archive, read_archive, ArchiveEntry, Limits};
 use pohunek_test_support::catalog::{host_platform, ANY_CORE};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use super::plugin_index_install::{
-    Archive, Listing, Rig, DETECT_MANIFEST, PACKAGE_ID, PROGRAM, RUNTIME,
+    assert_only_version_serves, err_code, Archive, Listing, Rig, DETECT_MANIFEST, PACKAGE_ID,
+    PROGRAM, RUNTIME,
 };
+
+/// How far before now a fixture key record opens; the older index document
+/// below is signed at half this age, between the key record opening and
+/// the stored publication.
+const KEY_BACK_DATE: u64 = 1_000;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs()
+}
 
 /// An archive whose `[runtime]` name carries `note`, so its bytes and
 /// digest differ from the plain archive of the same declared version.
@@ -580,4 +595,65 @@ async fn a_revoked_version_with_a_lower_admitted_under_another_digest_uninstalls
     let (code, status, detail) = rig.doctor_index().await;
     assert_eq!(status, "ok", "{detail}");
     assert_eq!(code, 0, "{detail}");
+}
+
+/// An update authorized by an index file that no longer lists the new digest
+/// is refused, whichever file carries it: an older document that still lists
+/// the digest is below the stored high-water mark, and a current document that
+/// omits it authorizes nothing. Either way nothing is replaced and the
+/// installed package keeps launching.
+#[tokio::test]
+async fn an_update_to_a_digest_the_stored_index_no_longer_lists_is_refused() {
+    let rig = Rig::start().await;
+    rig.publish(&[rig.listing("0.1.0")]);
+    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
+    assert_eq!(code, 0, "{document}");
+    let second = rig.listing("0.2.0");
+    let second_file = rig.install.write("0.2.0.tar.zst", &second.archive.bytes);
+    let second_path = second_file.to_str().expect("utf-8 path").to_owned();
+    let older = rig.install.write(
+        "older-index.json",
+        &rig.keys.document(
+            &rig.keys.key,
+            now() - KEY_BACK_DATE / 2,
+            vec![second.entry()],
+        ),
+    );
+    let older_path = older.to_str().expect("utf-8 path").to_owned();
+    let current = rig.install.write(
+        "current-index.json",
+        &rig.keys.signed(vec![rig.listing("0.1.0").entry()]),
+    );
+    let current_path = current.to_str().expect("utf-8 path").to_owned();
+    // The stored copy lists 0.1.0 only and is newer than the older document.
+    rig.refresh().await;
+
+    for (name, index, code_name) in [
+        (
+            "an index below the stored mark",
+            &older_path,
+            "package_index_rollback",
+        ),
+        (
+            "an index that omits the digest",
+            &current_path,
+            "package_untrusted",
+        ),
+    ] {
+        let (code, document) = rig
+            .install
+            .json(&[
+                "plugin",
+                "update",
+                PACKAGE_ID,
+                &second_path,
+                "--index",
+                index,
+                "--yes",
+            ])
+            .await;
+        assert_ne!(code, 0, "{name} is refused: {document}");
+        assert_eq!(err_code(&document), code_name, "{name}: {document}");
+        assert_only_version_serves(&rig, "0.1.0").await;
+    }
 }
