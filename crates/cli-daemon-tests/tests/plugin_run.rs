@@ -270,7 +270,9 @@ async fn run_detached(harness: &Harness, arguments: &[&str], extra: &[(&str, &st
 /// `FIONREAD` cannot observe the drain either: on XNU it counts the replica
 /// input queue, never the output queue.
 /// The wrapper therefore runs the client in the foreground, records its
-/// outcome in a file, and only then waits for the harness release file
+/// outcome in a file (atomically, via a temporary name and `os.replace`,
+/// so a harness poll never sees an empty or partial file), and only then
+/// waits for the harness release file
 /// before reproducing that outcome: a normal exit code is re-exited, a
 /// death by signal is re-raised by killing the wrapper itself with that
 /// signal. A shell reports a signalled child only as `128 + n`, which is
@@ -304,15 +306,18 @@ if pid == 0:
     signal.signal(signal.SIGQUIT, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.execv(client_argv[0], client_argv)
-with open(client_pid_file, 'w') as handle:
-    handle.write(str(pid))
+def write_atomically(path, text):
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w') as handle:
+        handle.write(text)
+    os.replace(tmp_path, path)
+write_atomically(client_pid_file, str(pid))
 _, status = os.waitpid(pid, 0)
 if os.WIFSIGNALED(status):
     outcome = ('signal', os.WTERMSIG(status)); recorded = 'signal:%d' % outcome[1]
 else:
     outcome = ('exit', os.WEXITSTATUS(status)); recorded = str(outcome[1])
-with open(status_file, 'w') as handle:
-    handle.write(recorded)
+write_atomically(status_file, recorded)
 deadline = time.monotonic() + release_timeout
 while not os.path.exists(release_file):
     if time.monotonic() >= deadline:
@@ -337,6 +342,9 @@ enum ClientOutcome {
 
 /// The signal number behind the name `portable-pty` reports for a signal
 /// death (`strsignal` text, or `Signal <n>` when the name is unknown).
+/// This pairs with that naming: `portable-pty`'s `signal()` yields the
+/// `strsignal` description on Unix, so the number is recovered by matching
+/// the same text.
 fn signal_number(name: &str) -> i32 {
     if let Some(number) = name.strip_prefix("Signal ") {
         return number.parse().expect("the reported signal number");
