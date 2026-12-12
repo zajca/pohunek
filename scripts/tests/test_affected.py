@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import io
 import pathlib
+import tempfile
 import unittest
 import unittest.mock
 
@@ -173,6 +174,34 @@ class MainTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("selection: no Rust test is affected", report)
         self.assertEqual(calls, [])
+
+
+class PlaceBinariesTest(unittest.TestCase):
+    """A failed placed-binary build raises AffectedError with its message.
+
+    `place_binaries` runs a real `cargo build` through a fake cargo on
+    PATH that exits non-zero; the failure must surface as an
+    `AffectedError` naming the binary and the build command.
+    """
+
+    def test_a_failing_build_raises_affected_error_with_the_command(self):
+        with tempfile.TemporaryDirectory(prefix="affected-fake-cargo-") as tmp:
+            fake = pathlib.Path(tmp) / "cargo"
+            fake.write_text("#!/bin/sh\nexit 7\n")
+            fake.chmod(0o755)
+            with unittest.mock.patch.dict(
+                "os.environ", {"PATH": str(pathlib.Path(tmp))}
+            ):
+                with self.assertRaises(affected.AffectedError) as raised:
+                    affected.place_binaries(
+                        [("pohunek-daemon", "pohunekd", ("test-util",))]
+                    )
+        message = str(raised.exception)
+        self.assertIn("cannot build pohunekd:", message)
+        self.assertIn(
+            "cargo build -p pohunek-daemon --bin pohunekd --features test-util",
+            message,
+        )
 
 
 class ParseTest(unittest.TestCase):
