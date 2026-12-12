@@ -31,7 +31,7 @@ use std::thread;
 
 use package::{build_archive, read_archive, ArchiveEntry, Limits};
 use pohunek_test_support::bin_exe;
-use pohunek_test_support::wait::{guard, poll_until};
+use pohunek_test_support::wait::{guard, poll_until, HANG_GUARD};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::Value;
 
@@ -60,6 +60,16 @@ const EXIT_STATUS_CODE: u32 = 7;
 
 /// Owner argument that makes the fixture terminate itself with SIGTERM.
 const SIGNAL_ARG: &str = "term";
+
+/// Owner argument that makes the fixture wait for a terminal interrupt so
+/// the harness can signal the client while it is running.
+const WAIT_ARG: &str = "wait";
+
+/// What the fixture prints once it waits for a signal to the client.
+const WAIT_READY: &str = "READY_FOR_SIGNAL";
+
+/// Signal that ends a client killed by the harness scenario.
+const CLIENT_SIGNAL: i32 = libc::SIGTERM;
 
 /// Owner argument that makes the fixture trap SIGINT and wait for it.
 const INTERRUPT_ARG: &str = "interrupt";
@@ -129,6 +139,11 @@ case " $* " in
     trap 'printf "GOT_INT\n"; exit 9' INT
     printf 'READY_FOR_INT\n'
     sleep 60
+    exit 3 ;;
+*" wait "*)
+    trap 'exit 41' TERM
+    printf 'READY_FOR_SIGNAL\n'
+    sleep 30
     exit 3 ;;
 esac
 exit 0
@@ -255,23 +270,114 @@ async fn run_detached(harness: &Harness, arguments: &[&str], extra: &[(&str, &st
 /// `FIONREAD` cannot observe the drain either: on XNU it counts the replica
 /// input queue, never the output queue.
 /// The wrapper therefore runs the client in the foreground, records its
-/// exit status in a file, and only then waits for the harness release file
-/// before exiting with that status. While it waits, unread output stays
-/// queued on the master, readable by the reader thread. The trapped
-/// SIGINT/SIGQUIT dispositions are reset by `exec`, so the client and the
-/// setup program keep receiving terminal interrupts normally; the wrapper
-/// itself survives them and still releases the slave last.
-const LEADER_WRAPPER: &str = r#"#!/bin/sh
-status_file=$1
-release_file=$2
-shift 2
-trap ':' INT QUIT
-"$@"
-code=$?
-printf '%s' "$code" > "$status_file"
-while [ ! -e "$release_file" ]; do sleep 0.05; done
-exit "$code"
-"#;
+/// outcome in a file, and only then waits for the harness release file
+/// before reproducing that outcome: a normal exit code is re-exited, a
+/// death by signal is re-raised by killing the wrapper itself with that
+/// signal. A shell reports a signalled child only as `128 + n`, which is
+/// indistinguishable from a normal exit with that code, so the harness
+/// must not read the shell code alone. The wrapper is therefore a small
+/// Python supervisor: it `waitpid`s the client directly, writes
+/// `signal:<n>` for a signal death and the plain code otherwise (see
+/// [`parse_recorded_status`]), waits for the release file, and then
+/// either exits with the code or resets the signal to its default
+/// disposition and kills itself with it. While it waits, unread output
+/// stays queued on the master, readable by the reader thread. The
+/// supervisor ignores SIGINT/SIGQUIT while the client runs, so terminal
+/// interrupts reach the client and the setup program normally; the
+/// wrapper itself survives them and still releases the slave last. It
+/// also ignores SIGTERM while supervising: the harness signals the whole
+/// process group to end the client, and the client resets SIGTERM to its
+/// default disposition before `exec`. The release wait is bounded by the harness hang guard
+/// (`HANG_GUARD.as_secs()`, passed as an argument) plus a margin, so a
+/// harness that never releases fails in the wrapper instead of looping
+/// forever, and never fires before the harness's own guard would.
+const LEADER_WRAPPER: &str = r"#!/usr/bin/env python3
+import os, signal, sys, time
+status_file, release_file, release_timeout, client_pid_file = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+client_argv = sys.argv[5:]
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pid = os.fork()
+if pid == 0:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.execv(client_argv[0], client_argv)
+with open(client_pid_file, 'w') as handle:
+    handle.write(str(pid))
+_, status = os.waitpid(pid, 0)
+if os.WIFSIGNALED(status):
+    outcome = ('signal', os.WTERMSIG(status)); recorded = 'signal:%d' % outcome[1]
+else:
+    outcome = ('exit', os.WEXITSTATUS(status)); recorded = str(outcome[1])
+with open(status_file, 'w') as handle:
+    handle.write(recorded)
+deadline = time.monotonic() + release_timeout
+while not os.path.exists(release_file):
+    if time.monotonic() >= deadline:
+        sys.stderr.write('release timeout\n'); sys.exit(124)
+    time.sleep(0.05)
+if outcome[0] == 'signal':
+    signal.signal(outcome[1], signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), outcome[1])
+    sys.exit(128 + outcome[1])
+sys.exit(outcome[1])
+";
+
+/// The outcome of the client as recorded by the wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientOutcome {
+    /// The client exited with this code.
+    Exit(u32),
+    /// The client was ended by this signal number.
+    Signal(i32),
+}
+
+/// The signal number behind the name `portable-pty` reports for a signal
+/// death (`strsignal` text, or `Signal <n>` when the name is unknown).
+fn signal_number(name: &str) -> i32 {
+    if let Some(number) = name.strip_prefix("Signal ") {
+        return number.parse().expect("the reported signal number");
+    }
+    (1..=31)
+        .find(|signal| {
+            // SAFETY: `signal` is a valid signal number and `strsignal` returns
+            // a static string or null for an unknown signal.
+            let text = unsafe { libc::strsignal(*signal) };
+            // SAFETY: `text` is non-null here and points to a static string.
+            !text.is_null() && name == unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy()
+        })
+        .expect("the reported signal name is known")
+}
+
+/// Parses the outcome recorded by the wrapper: `signal:<n>` for a death by
+/// signal, or the plain exit code otherwise.
+///
+/// # Panics
+///
+/// Panics when the recorded text is neither form.
+fn parse_recorded_status(recorded: &str) -> ClientOutcome {
+    let recorded = recorded.trim();
+    if let Some(signal) = recorded.strip_prefix("signal:") {
+        return ClientOutcome::Signal(
+            signal
+                .parse()
+                .expect("the recorded client signal is a number"),
+        );
+    }
+    ClientOutcome::Exit(
+        recorded
+            .parse()
+            .expect("the recorded client status is a number"),
+    )
+}
+
+/// Hang-guard margin the wrapper release wait gets beyond the harness guard,
+/// in seconds: the wrapper must never fail before the harness guard would;
+/// it only bounds a harness that dies without releasing.
+const RELEASE_TIMEOUT_MARGIN_SECS: u64 = 5;
 
 /// Whether unread output is still queued on the PTY master.
 ///
@@ -281,8 +387,8 @@ exit "$code"
 /// timeout is the cross-platform drain signal. `FIONREAD` on a master is
 /// not: it counts the input queue the master writes into, not the output the
 /// replica produced. Returns `None` when the poll itself fails or reports
-/// an error condition without `POLLIN`, so the caller can treat the drain
-/// as not yet observed rather than complete.
+/// `POLLERR`/`POLLNVAL` in `revents` (with or without `POLLIN`), so the
+/// caller can treat the drain as not yet observed rather than complete.
 fn output_pending(fd: std::os::unix::io::RawFd) -> Option<bool> {
     let mut pfd = libc::pollfd {
         fd,
@@ -297,18 +403,43 @@ fn output_pending(fd: std::os::unix::io::RawFd) -> Option<bool> {
 }
 
 /// Runs `pohunek` on a pseudo terminal, so stdin and stderr are terminals, and
-/// returns the exit status and the transcript with CRLF line endings folded.
-fn run_on_terminal(harness: &Harness, arguments: &[&str]) -> (u32, String) {
-    run_on_terminal_typing(harness, arguments, None)
+/// returns the client outcome and the transcript with CRLF line endings folded.
+fn run_on_terminal(harness: &Harness, arguments: &[&str]) -> (ClientOutcome, String) {
+    run_on_terminal_action(harness, arguments, &TerminalAction::None)
 }
 
-/// Like [`run_on_terminal`]; with `type_after` set to `(marker, bytes)`, writes
-/// `bytes` to the terminal once the transcript holds `marker`.
-fn run_on_terminal_typing(
+/// What to do once the transcript holds `marker` while the client runs.
+enum TerminalAction {
+    /// Let the client finish on its own.
+    None,
+    /// Write these bytes to the terminal once `marker` appears.
+    Type(Vec<u8>),
+    /// Kill the client with `CLIENT_SIGNAL` once `marker` appears.
+    SignalClient,
+}
+
+impl TerminalAction {
+    /// The transcript marker that gates the action, if any.
+    fn marker(&self) -> Option<&'static str> {
+        match self {
+            TerminalAction::None => None,
+            TerminalAction::Type(_) => Some(INTERRUPT_READY),
+            TerminalAction::SignalClient => Some(WAIT_READY),
+        }
+    }
+}
+
+/// Like [`run_on_terminal`]; with `action` set, performs it once the
+/// transcript holds `marker`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the harness owns the whole profile inline so the scenario reads as one sequence"
+)]
+fn run_on_terminal_action(
     harness: &Harness,
     arguments: &[&str],
-    type_after: Option<(&str, &[u8])>,
-) -> (u32, String) {
+    action: &TerminalAction,
+) -> (ClientOutcome, String) {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: TERMINAL_ROWS,
@@ -322,16 +453,18 @@ fn run_on_terminal_typing(
     let wrapper = root.join("plugin-run-leader.sh");
     let status_file = root.join("plugin-run-status.txt");
     let release_file = root.join("plugin-run-release.txt");
-    for stale in [&status_file, &release_file] {
+    let client_pid_file = root.join("plugin-run-client-pid.txt");
+    for stale in [&status_file, &release_file, &client_pid_file] {
         let _removed = fs::remove_file(stale);
     }
     fs::write(&wrapper, LEADER_WRAPPER).expect("write the session-leader wrapper");
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
         .expect("make the session-leader wrapper executable");
-    let mut command = CommandBuilder::new("/bin/sh");
-    command.arg(&wrapper);
+    let mut command = CommandBuilder::new(&wrapper);
     command.arg(&status_file);
     command.arg(&release_file);
+    command.arg((HANG_GUARD.as_secs() + RELEASE_TIMEOUT_MARGIN_SECS).to_string());
+    command.arg(&client_pid_file);
     command.arg(std_command.get_program());
     command.env_clear();
     for (name, value) in std_command.get_envs() {
@@ -365,17 +498,7 @@ fn run_on_terminal_typing(
                 .extend_from_slice(&chunk[..read]);
         }
     });
-    if let Some((marker, bytes)) = type_after {
-        let mut writer = pair.master.take_writer().expect("pty writer");
-        poll_until("the setup program to print its marker", || {
-            let seen = collected.lock().expect("transcript lock");
-            String::from_utf8_lossy(&seen)
-                .contains(marker)
-                .then_some(())
-        });
-        writer.write_all(bytes).expect("type into the terminal");
-        writer.flush().expect("flush the terminal");
-    }
+    perform_terminal_action(action, &collected, pair.master.as_ref(), &client_pid_file);
     // The wrapper records the client's exit status before waiting for the
     // release: its presence is the client's exit, observed without the
     // client being the controlling process whose exit would revoke the
@@ -394,23 +517,25 @@ fn run_on_terminal_typing(
         "the pty reader to drain the output buffered at exit",
         || (output_pending(master_fd) == Some(false)).then_some(()),
     );
-    // Release the wrapper: it exits with the client's status, and only now
-    // does the controlling process go away, with nothing left unread.
+    // Release the wrapper: it reproduces the client's outcome, and only
+    // now does the controlling process go away, with nothing left unread.
     fs::write(&release_file, "released").expect("release the session leader");
     let status = poll_until("the pohunek child to exit", || {
         child.0.try_wait().expect("poll pohunek")
     });
-    // The wrapper exits with the client's status, so the reaped status is
-    // the client's; assert they agree rather than trusting either alone.
-    let recorded = fs::read_to_string(&status_file)
-        .expect("read the recorded client status")
-        .trim()
-        .parse::<u32>()
-        .expect("the recorded client status is a number");
+    // The wrapper reproduces the client's outcome, so the reaped status
+    // and the recorded outcome must agree in kind, not only in number:
+    // a signal death reaps as that signal, a normal exit as its code.
+    // A `128 + n` normal exit must never be read back as a signal death.
+    let recorded_text = fs::read_to_string(&status_file).expect("read the recorded client status");
+    let recorded = parse_recorded_status(&recorded_text);
+    let reaped = match status.signal() {
+        Some(name) => ClientOutcome::Signal(signal_number(name)),
+        None => ClientOutcome::Exit(status.exit_code()),
+    };
     assert_eq!(
-        status.exit_code(),
-        recorded,
-        "the wrapper must exit with the client's status"
+        reaped, recorded,
+        "the wrapper must reproduce the client's outcome"
     );
     // Drop the harness slave before joining: the reader only ends on
     // EOF/EIO once the last slave descriptor is gone, and the wrapper has
@@ -420,7 +545,69 @@ fn run_on_terminal_typing(
     transcript.join().expect("transcript thread");
     let output = collected.lock().expect("transcript lock").clone();
     let text = String::from_utf8_lossy(&output).replace("\r\n", "\n");
-    (status.exit_code(), text)
+    (recorded, text)
+}
+
+/// Performs `action` once the transcript holds its marker: typing into the
+/// terminal, or signalling the client's process group.
+fn perform_terminal_action(
+    action: &TerminalAction,
+    collected: &Arc<Mutex<Vec<u8>>>,
+    master: &(dyn portable_pty::MasterPty + Send),
+    client_pid_file: &std::path::Path,
+) {
+    let Some(marker) = action.marker() else {
+        return;
+    };
+    poll_until("the setup program to print its marker", || {
+        let seen = collected.lock().expect("transcript lock");
+        String::from_utf8_lossy(&seen)
+            .contains(marker)
+            .then_some(())
+    });
+    match action {
+        TerminalAction::Type(bytes) => {
+            let mut writer = master.take_writer().expect("pty writer");
+            writer.write_all(bytes).expect("type into the terminal");
+            writer.flush().expect("flush the terminal");
+        }
+        TerminalAction::SignalClient => {
+            // The wrapper recorded the client's real pid (its own pid is
+            // the wrapper's). Signal the whole process group: the client
+            // and its setup program share it, so both end even if the
+            // client dies without forwarding the signal. A group that no
+            // longer exists means the client already ended on its own,
+            // which the recorded outcome then reports honestly.
+            let client_pid_text = poll_until("the wrapper to record the client pid", || {
+                fs::read_to_string(client_pid_file).ok()
+            });
+            let pid: libc::pid_t = client_pid_text
+                .trim()
+                .parse()
+                .expect("the recorded client pid");
+            // SAFETY: `pid` was recorded by the wrapper moments ago. The
+            // process group is read from that pid, not assumed:
+            // `portable-pty` makes the wrapper a session leader, so the
+            // client shares the wrapper's group, whose id is the
+            // wrapper's pid, not the client's.
+            let group = unsafe { libc::getpgid(pid) };
+            assert!(
+                group > 0,
+                "the client process group: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: `group` names the live group recorded above;
+            // signalling it delivers the signal to the client and its
+            // setup program, which trap it and exit promptly.
+            let sent = unsafe { libc::kill(-group, CLIENT_SIGNAL) };
+            assert!(
+                sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+                "kill the client process group: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        TerminalAction::None => unreachable!("the marker requires an action"),
+    }
 }
 
 /// The environment names the setup program reported, one per `ENV ` line.
@@ -537,11 +724,11 @@ async fn profile_program_must_be_absolute() {
 async fn runs_the_program_with_allowlisted_environment_and_owner_arguments() {
     let harness = Harness::start().await;
     harness.install_setup_package().await;
-    let (code, transcript) = run_on_terminal(
+    let (outcome, transcript) = run_on_terminal(
         &harness,
         &["plugin", "run", PACKAGE, SETUP, "add", "work", "--login"],
     );
-    assert_eq!(code, 0, "{transcript}");
+    assert_eq!(outcome, ClientOutcome::Exit(0), "{transcript}");
     assert!(
         transcript.contains("ARGS [--fixed] [add] [work] [--login]"),
         "{transcript}"
@@ -568,48 +755,88 @@ async fn runs_the_program_with_allowlisted_environment_and_owner_arguments() {
 async fn runtime_id_alias_resolves_to_the_same_package() {
     let harness = Harness::start().await;
     harness.install_setup_package().await;
-    let (code, transcript) = run_on_terminal(&harness, &["plugin", "run", RUNTIME, SETUP]);
-    assert_eq!(code, 0, "{transcript}");
+    let (outcome, transcript) = run_on_terminal(&harness, &["plugin", "run", RUNTIME, SETUP]);
+    assert_eq!(outcome, ClientOutcome::Exit(0), "{transcript}");
     assert!(transcript.contains("ARGS [--fixed]"), "{transcript}");
+}
+
+#[test]
+fn recorded_status_parsing_distinguishes_signal_death_from_exit_code() {
+    assert_eq!(
+        parse_recorded_status("signal:15"),
+        ClientOutcome::Signal(15)
+    );
+    assert_eq!(parse_recorded_status("143"), ClientOutcome::Exit(143));
+    assert_eq!(
+        parse_recorded_status("7\n"),
+        ClientOutcome::Exit(EXIT_STATUS_CODE)
+    );
 }
 
 #[tokio::test]
 async fn propagates_the_program_exit_status() {
     let harness = Harness::start().await;
     harness.install_setup_package().await;
-    let (code, transcript) =
+    let (outcome, transcript) =
         run_on_terminal(&harness, &["plugin", "run", PACKAGE, SETUP, EXIT_ARG]);
-    assert_eq!(code, EXIT_STATUS_CODE, "{transcript}");
+    assert_eq!(
+        outcome,
+        ClientOutcome::Exit(EXIT_STATUS_CODE),
+        "{transcript}"
+    );
 }
 
 #[tokio::test]
 async fn reports_a_signalled_program_as_128_plus_signal() {
     let harness = Harness::start().await;
     harness.install_setup_package().await;
-    let (code, transcript) =
+    let (outcome, transcript) =
         run_on_terminal(&harness, &["plugin", "run", PACKAGE, SETUP, SIGNAL_ARG]);
-    assert_eq!(code, SIGTERM_STATUS, "{transcript}");
+    // The setup program dies by SIGTERM; the client maps that to its own
+    // normal exit `128 + 15`, which must not be read back as a signal
+    // death of the client.
+    assert_eq!(outcome, ClientOutcome::Exit(SIGTERM_STATUS), "{transcript}");
 }
 
 #[tokio::test]
 async fn an_interrupt_reaches_the_program_and_the_command_ends_with_its_status() {
     let harness = Harness::start().await;
     harness.install_setup_package().await;
-    let (code, transcript) = run_on_terminal_typing(
+    let (outcome, transcript) = run_on_terminal_action(
         &harness,
         &["plugin", "run", PACKAGE, SETUP, INTERRUPT_ARG],
-        Some((INTERRUPT_READY, CTRL_C)),
+        &TerminalAction::Type(CTRL_C.to_vec()),
     );
-    assert_eq!(code, INTERRUPT_STATUS, "{transcript}");
+    assert_eq!(
+        outcome,
+        ClientOutcome::Exit(INTERRUPT_STATUS),
+        "{transcript}"
+    );
     assert!(transcript.contains("GOT_INT"), "{transcript}");
+}
+
+#[tokio::test]
+async fn a_signalled_client_is_reported_as_signal_death() {
+    let harness = Harness::start().await;
+    harness.install_setup_package().await;
+    let (outcome, transcript) = run_on_terminal_action(
+        &harness,
+        &["plugin", "run", PACKAGE, SETUP, WAIT_ARG],
+        &TerminalAction::SignalClient,
+    );
+    assert_eq!(
+        outcome,
+        ClientOutcome::Signal(CLIENT_SIGNAL),
+        "{transcript}"
+    );
 }
 
 #[tokio::test]
 async fn undeclared_setup_entry_is_refused_by_the_daemon() {
     let harness = Harness::start().await;
     harness.install_setup_package().await;
-    let (code, transcript) = run_on_terminal(&harness, &["plugin", "run", PACKAGE, "missing"]);
-    assert_ne!(code, 0, "{transcript}");
+    let (outcome, transcript) = run_on_terminal(&harness, &["plugin", "run", PACKAGE, "missing"]);
+    assert_ne!(outcome, ClientOutcome::Exit(0), "{transcript}");
     assert!(
         transcript.contains("declares no such setup entry"),
         "{transcript}"
