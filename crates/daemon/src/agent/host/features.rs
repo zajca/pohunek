@@ -40,7 +40,7 @@ pub(super) const COMPOSER_ABSENT_FEATURE: &str = "detect-composer-absent-v1";
 pub(super) const PROGRAM_STATUS_STALENESS_FEATURE: &str = "program-status-staleness-v1";
 
 /// The feature that owns the detection manifest key `[program_status]
-/// authority_from` and the rule key `below_authority`.
+/// authority_from` and a rule's `below_authority = true`.
 ///
 /// The keys live in the detection manifest, which the descriptor gate rows
 /// cannot see; [`manifest_covered`] enforces it.
@@ -513,7 +513,7 @@ pub(super) fn check_gates(
 /// manifest uses `composer_absent` and `requires` lacks its feature, or when
 /// the manifest declares `[program_status] stale_after_ms` and `requires`
 /// lacks the staleness feature, or when the manifest declares
-/// `[program_status] authority_from` or a rule sets `below_authority` and
+/// `[program_status] authority_from` or a rule sets `below_authority = true` and
 /// `requires` lacks the program-status gate feature, or when a rule sets
 /// `skip_state_update` and `requires` lacks the skip-state feature.
 pub(super) fn manifest_covered(
