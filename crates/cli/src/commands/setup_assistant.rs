@@ -581,30 +581,21 @@ pub(crate) fn outdated_note(bundle: &str, listed: &str) -> Option<String> {
     })
 }
 
-/// The version the plugin index lists for the assistant package on the
-/// core matching `daemon_version`, or `None` when no listing can be read:
-/// an unreadable index never makes an installed, serving package look
+/// The version the stored plugin index lists for the assistant package
+/// on the core matching `daemon_version`, or `None` when no stored
+/// listing can be read. Stored only, never the network: the launch path
+/// (`pohunek assistant`, `--print-prompt`) must not fetch the index, and
+/// a missing or stale stored copy simply yields no note (#2835 round 4).
+/// An unreadable listing never makes an installed, serving package look
 /// outdated.
-pub(crate) async fn listed_version(daemon_version: &str) -> Option<String> {
-    listed_version_at(daemon_version, None).await
-}
-
-/// [`listed_version`] at an explicit index URL (the upgrade step's
-/// `Options::index_url`; `None` reads the official index).
-pub(crate) async fn listed_version_at(
-    daemon_version: &str,
-    index_url: Option<&str>,
-) -> Option<String> {
+pub(crate) fn listed_version(daemon_version: &str) -> Option<String> {
     // A prerelease daemon version (`0.0.0-test` in test hosts) matches no
     // release range, not even `>=0.0.0`; the range question is about the
     // release triple, so match on that.
     let parsed = semver::Version::parse(daemon_version).ok()?;
     let core = semver::Version::new(parsed.major, parsed.minor, parsed.patch);
     let wanted = request(None).ok()?;
-    let resolved = crate::commands::plugin_index::resolve(&wanted, index_url, Some(&core))
-        .await
-        .ok()?;
-    Some(resolved.version.to_string())
+    crate::commands::plugin_index::stored_listed_version(&wanted, &core)
 }
 
 /// Whether `current` is a semantic version lower than `listed`; a version

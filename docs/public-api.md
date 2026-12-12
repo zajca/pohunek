@@ -3485,8 +3485,10 @@ upgraded daemon: `package_id`, `status` (`current`, `outdated`, `absent`,
 version that is not `--repair` and not `--no-assistant-package` also installs the
 package: it asks the signed plugin index for the highest version listed for the
 new core and installs it through the daemon, which verifies the signature,
-revocations, freshness and archive digest as for `pohunek setup`. The step makes
-no index request when the package is already current. `assistant.install` is
+revocations, freshness and archive digest as for `pohunek setup`. The step reads
+the index when the selected version may be older than the listing or the
+package is absent; a held selection (disabled, or installed with none selected)
+and `--no-assistant-package` ask no index. `assistant.install` is
 present when the step did something and carries `result`, `version` and `digest`
 (for `installed`), `replaced_version` and `replaced_digest` (the previously
 selected one, so `pohunek plugin select pohunek.context.assistant --digest
@@ -3499,23 +3501,29 @@ not apply are `null`. `result` is one of:
   selected version that does not serve (a damaged root, or a revoked digest other
   than the listed one) and is not older than the listing: setup and the upgrade
   replace it with the listed version. A revoked listed digest is `failed`;
-- `not_published`: the index lists no version newer than the selected, serving one for the
-  new core and this host's platform (the package is published after the core
-  release, and the official index lists it only once it is admitted), so the old
-  package is kept;
-  `command` is `pohunek setup`;
+- `current`: the installed version is at least the version the index lists
+  for this core (a later core minor with a forward-compatible package lands
+  here, never in `not_published`), or no listing could be read to compare
+  against — a serving selection stays `current` with `detail` "not compared,
+  no readable plugin index" instead of becoming `failed` over an unreachable
+  index; `command` is `pohunek setup`;
+- `not_published`: the index lists no version for the new core and this
+  host's platform (the package is published after the core release, and the
+  official index lists it only once it is admitted), so the old package is
+  kept; `command` is `pohunek setup`;
 - `held`: the selected version is disabled, or a version is installed and none
   is selected (no index request is made), or the listed version is installed
   and not selected or disabled (found after the index is read; a daemon
   install of an installed digest keeps its recorded state, so only
   `plugin select` changes the selection, and the step changes none); `command` names
   `plugin select`, preceded by `plugin enable` when the digest is disabled;
-- `failed`: the index or the archive could not be fetched, or the index or the
-  digest was refused, the listed digest is revoked, a faulted listed digest was
-  installed again and is not the selected package, or the daemon could not list
-  its packages (`detail` carries the reason); the daemon installs nothing
-  it did not verify, `status` and `version` are read after the attempt and
-  `command` is `pohunek setup`;
+- `failed`: the index or the archive could not be fetched (a serving
+  selection is `current` instead, above), or the index or the digest was
+  refused, the listed digest is revoked, a faulted listed digest was
+  installed again and is not the selected package, or the daemon could not
+  list its packages (`detail` carries the reason); the daemon installs
+  nothing it did not verify, `status` and `version` are read after the
+  attempt and `command` is `pohunek setup`;
 - `skipped`: `--no-assistant-package` was given; no index request was made.
 
 An absent package is installed; an explicit `plugin select` of an older version

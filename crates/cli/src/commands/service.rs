@@ -324,7 +324,6 @@ pub(crate) async fn run(action: Action) -> Result<ExitCode, CliError> {
 pub(crate) async fn assistant_state(
     core_version: &str,
     paths: Result<Paths, CliError>,
-    index_url: Option<&str>,
 ) -> report::AssistantPackageReport {
     let listed = async {
         let mut client = Client::connect_with_request_timeout(
@@ -373,7 +372,6 @@ pub(crate) async fn assistant_state(
         // never ages a package.
         state.status = report::AssistantPackageStatus::Current;
     }
-    let _ = index_url;
     state
 }
 
@@ -432,7 +430,7 @@ fn render_install_outcome(
         report::AssistantInstallResult::Current => {
             let _ = writeln!(
                 text,
-                "assistant  {} {} is current: the version the plugin index lists for this core",
+                "assistant  {} {} is current: {detail}",
                 state.package_id,
                 state.version.as_deref().unwrap_or("-")
             );

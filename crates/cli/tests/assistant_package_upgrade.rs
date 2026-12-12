@@ -688,10 +688,21 @@ async fn a_refused_install_changes_nothing_and_a_later_good_index_installs() {
     assert_eq!(document["assistant"]["status"], "outdated", "{document}");
     assert_eq!(rig.listed().await, before);
 
-    // The index is gone.
+    // The index is gone: no listing can be read, so the serving
+    // selection is reported `current` (not compared), never `failed`
+    // (#2835 round 4).
     rig.server.remove(INDEX_PATH);
     let document = document_of_upgrade(&rig).await;
-    assert_failed(&document, "plugin index cannot be fetched");
+    assert_eq!(document["assistant"]["status"], "current", "{document}");
+    let install = install_of(&document);
+    assert_eq!(install["result"], "current", "{document}");
+    assert!(
+        install["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("not compared"),
+        "{document}"
+    );
     assert_eq!(rig.listed().await, before);
 
     // The archive bytes are not the listed digest.

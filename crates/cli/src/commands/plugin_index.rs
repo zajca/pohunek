@@ -669,6 +669,19 @@ pub(crate) struct StagedOfficial {
     pub(crate) index_path: String,
 }
 
+/// The version the stored index copy lists for `request` on `core`, with
+/// no network access: `None` when no usable, fresh stored copy lists an
+/// entry this host can use. The launch path reads the note from here so
+/// `pohunek assistant` never fetches the index (#2835 round 4).
+pub(crate) fn stored_listed_version(request: &PackageRef, core: &Version) -> Option<String> {
+    if !stored_is_fresh(wanted_kind(request)) {
+        return None;
+    }
+    let stored = read_stored(wanted_kind(request))?;
+    let selection = select_from_bytes(&stored.bytes, request, Some(core)).ok()?;
+    Some(selection.entry.version.to_string())
+}
+
 /// Whether the stored copy that can serve `kind` is usable and younger than
 /// [`STORED_INDEX_MAX_AGE`]. An expired copy is never fresh.
 pub(crate) fn stored_is_fresh(kind: IndexEntryKind) -> bool {

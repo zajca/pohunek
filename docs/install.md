@@ -481,8 +481,9 @@ made before that reports `not_published` and keeps the old package; run
 the highest admitted version for this core — including a forward-compatible
 package on a later core minor, with no new package release — the step
 reports `current`, never `not_published`. The step never fails the upgrade: an
-unreachable index or a refused document is reported as `failed` and the old
-package stays. A package you disabled, or an installed one with no selected version, stays
+unreachable index leaves a serving package `current` (not compared, never
+`failed`) and the old package stays; only a selection that does not serve, or
+a refused document, is reported `failed`. A package you disabled, or an installed one with no selected version, stays
 as set (`held`, with the `plugin enable` and `plugin select` steps), and so
 does a case where the version the index lists is already installed but not
 selected, for example after you rolled back with `plugin select` (`held`, naming
@@ -497,9 +498,10 @@ digest the same way if you want the older bundle. On a host without access to th
 index pass `--no-assistant-package` to `pohunek service upgrade` or to
 `install-daemon.sh`. A fresh `install-daemon.sh` install does not install the
 package: `pohunek setup` does, and the installer names it. `pohunek assistant`
-prints a note while the index lists a newer bundle for this core than the
-selected one; a forward-compatible package on a later core minor is
-current, not older, even though its number is below the core's.
+prints a note while the stored signed index copy lists a newer bundle
+for this core than the selected one (the launch reads no network); a
+forward-compatible package on a later core minor is current, not older,
+even though its number is below the core's.
 Only the official index installs `pohunek.context.assistant`. When the index
 cannot be reached, rerun `pohunek assistant setup` (or `pohunek setup`) once it
 can.

@@ -292,12 +292,40 @@ async fn s8_one_minor_capped_entry_is_refused_with_the_not_listed_recovery() {
     assert!(rig.listed().await.is_empty(), "nothing installed");
 }
 
+/// Writes a signed index listing `version` as the stored index copy the
+/// daemon keeps, as a daemon that fetched the newer listing would leave
+/// it: the exact signed bytes at `index/official-v2.json` and the
+/// sidecar `stored.json` marking when they were stored. The launch reads
+/// only this copy; it never fetches (#2835 round 4).
+fn store_index(rig: &Rig, version: &str) {
+    let archive = assistant_index::assistant_archive(version, version);
+    let path = assistant_index::archive_path(version);
+    let entry = assistant_index::assistant_entry(&archive, version, rig.server.url(&path));
+    let index_dir = rig.install.env.state_home().join("pohunek/plugins/index");
+    std::fs::create_dir_all(&index_dir).expect("create the stored index directory");
+    std::fs::write(
+        index_dir.join("official-v2.json"),
+        rig.keys.signed(vec![entry]),
+    )
+    .expect("write the stored index");
+    let stored_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs();
+    std::fs::write(
+        index_dir.join("stored.json"),
+        format!("{{\"schema\":1,\"official-v2\":{stored_at}}}"),
+    )
+    .expect("write the stored sidecar");
+}
+
 #[tokio::test]
 async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
-    // #2835: the index now lists a newer version for this core than the
-    // installed bundle, so the launch carries the outdated note naming
-    // both versions and the update command. The comparison is against
-    // the listed version, never against the core version.
+    // #2835: the stored index lists a newer version for this core than
+    // the installed bundle, so the launch carries the outdated note
+    // naming both versions and the update command. The comparison is
+    // against the version the stored index lists, never against the
+    // core version, and the launch fetches nothing to learn it.
     let rig = Rig::start().await;
     rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
     let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
@@ -306,9 +334,10 @@ async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
         document["ok"].get("knowledge_bundle_note").is_none(),
         "the listed bundle carries no note: {document}"
     );
-    // The index moves on: a newer bundle is listed for this core, but the
-    // installed one stays 0.42.0.
-    rig.publish_with_core("0.43.0", ">=0.42.0, <1.0.0");
+    // The stored listing moves on: a newer bundle is listed for this
+    // core, but the installed one stays 0.42.0.
+    store_index(&rig, "0.43.0");
+    let requests = rig.server.requests().len();
     let (code, document, stderr) = rig.assistant(&["help me"]);
     assert_eq!(code, 0, "{document} / {stderr}");
     let note = document["ok"]["knowledge_bundle_note"]
@@ -317,11 +346,47 @@ async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
     assert!(note.contains("0.42.0"), "{note}");
     assert!(note.contains("0.43.0"), "{note}");
     assert!(note.contains("pohunek setup"), "{note}");
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
     // The JSON run never prints the note on stderr; the human line's
     // absence for a forward-compatible bundle is covered by s7.
     assert!(
         !stderr.contains("note: the assistant package"),
         "no note on stderr in a JSON run: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn s10_the_launch_never_fetches_the_index() {
+    // #2835 round 4: with no stored index copy at all, the launch still
+    // succeeds promptly, carries no note, and opens no connection to the
+    // index server. The server counts every request it receives.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    // Drop the stored copy the install left behind.
+    let index_dir = rig.install.env.state_home().join("pohunek/plugins/index");
+    for name in ["official-v2.json", "stored.json"] {
+        let path = index_dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).expect("remove the stored index copy");
+        }
+    }
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "no stored listing, no note: {document}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch opened no connection to the index server"
     );
 }
 

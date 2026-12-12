@@ -3317,23 +3317,23 @@ async fn hermes_launches_only_from_the_installed_official_package() {
         "{no_bundle}"
     );
     // A bundle older than the serving daemon (which reports `0.0.0-test`)
-    // carries no note by itself (#2835): the note compares against the
-    // version the index lists for this core, and no index can be read
-    // here, so nothing is outdated. A bundle below a listed newer version
-    // carries the note (next block); one at the daemon's version carries
-    // no note.
+    // carries no note (#2835 round 4): the launch note compares against
+    // the version the stored index lists for this core and fetches
+    // nothing, and this harness installs bundles directly, so no stored
+    // index copy exists to list a newer version. What this proves is
+    // exactly that: with no readable stored listing there is no note,
+    // whatever the bundle and core versions are. The stored-listing
+    // note itself is covered in-process in `assistant_setup_install`
+    // (s9, s10), where the loopback server also proves the launch opens
+    // no connection.
     hermes_assistant::install(&harness, &cwd, "0.0.0-alpha.1", false, &key).await;
     let (code, picked) = assistant().await;
     assert_eq!(code, 0, "{picked}");
     assert_eq!(picked["ok"]["agent"], "hermes", "{picked}");
     assert!(
         picked["ok"].get("knowledge_bundle_note").is_none(),
-        "no core-based outdated note: {picked}"
+        "no stored listing, no note: {picked}"
     );
-    // The index-driven note (a bundle below the version the index lists
-    // for this core) is covered in-process in `assistant_setup_install`:
-    // this harness runs the release CLI binary, which never reads the
-    // test index URL from the environment.
     // A bundle version that is not semantic never counts as older.
     hermes_assistant::install(&harness, &cwd, "nightly", true, &key).await;
     let (code, unordered) = assistant().await;

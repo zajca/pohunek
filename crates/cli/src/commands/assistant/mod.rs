@@ -136,12 +136,14 @@ struct AssistantMeta<'a> {
     knowledge: &'a str,
 }
 
-/// The note for a bundle of `version` when the plugin index lists a newer
-/// version for the daemon (`daemon_version`) that serves it. The core
-/// version itself never makes a forward-compatible package outdated: a
-/// later core minor with no new package release carries no note.
-async fn bundle_note(version: &str, daemon_version: &str) -> Option<String> {
-    let listed = crate::commands::setup_assistant::listed_version(daemon_version).await?;
+/// The note for a bundle of `version` when the stored plugin index lists
+/// a newer version for the daemon (`daemon_version`) that serves it.
+/// Stored only: the launch path never fetches the index, so a missing or
+/// stale stored copy yields no note. The core version itself never makes
+/// a forward-compatible package outdated: a later core minor with no new
+/// package release carries no note.
+fn bundle_note(version: &str, daemon_version: &str) -> Option<String> {
+    let listed = crate::commands::setup_assistant::listed_version(daemon_version)?;
     crate::commands::setup_assistant::outdated_note(version, &listed)
 }
 
@@ -459,7 +461,7 @@ async fn run_prepared(
             .map_err(core_error)?;
 
     if opts.print_prompt {
-        print_prompt(opts, &prepared).await?;
+        print_prompt(opts, &prepared)?;
         return Ok(());
     }
 
@@ -481,10 +483,10 @@ async fn run_prepared(
             opts.host
         );
     }
-    emit_launch_output(opts, &launched).await
+    emit_launch_output(opts, &launched)
 }
 
-async fn print_prompt(
+fn print_prompt(
     opts: &AssistantOptions,
     prepared: &core_assistant::PreparedLaunch,
 ) -> Result<(), CliError> {
@@ -516,8 +518,7 @@ async fn print_prompt(
                 knowledge_bundle_note: bundle_note(
                     &prepared.knowledge.version,
                     &prepared.knowledge.daemon_version,
-                )
-                .await,
+                ),
                 knowledge: prepared.knowledge.label,
             })?
         );
@@ -534,9 +535,7 @@ async fn print_prompt(
         if let Some(note) = bundle_note(
             &prepared.knowledge.version,
             &prepared.knowledge.daemon_version,
-        )
-        .await
-        {
+        ) {
             eprintln!("note: {note}");
         }
         if let Some(bundle_path) = &prepared.knowledge.bundle_path {
@@ -573,7 +572,7 @@ fn confirm_remote_launch(opts: &AssistantOptions) -> Result<(), CliError> {
     }
 }
 
-async fn emit_launch_output(
+fn emit_launch_output(
     opts: &AssistantOptions,
     result: &core_assistant::LaunchResult,
 ) -> Result<(), CliError> {
@@ -601,8 +600,7 @@ async fn emit_launch_output(
                     knowledge_bundle_note: bundle_note(
                         &result.assistant.knowledge_bundle_version,
                         &result.assistant.daemon_version,
-                    )
-                    .await,
+                    ),
                     snapshot_included: result.assistant.snapshot_included,
                     auto_started_daemon: result.assistant.auto_started_daemon,
                     knowledge: result.assistant.knowledge,
@@ -644,9 +642,7 @@ async fn emit_launch_output(
         if let Some(note) = bundle_note(
             &result.assistant.knowledge_bundle_version,
             &result.assistant.daemon_version,
-        )
-        .await
-        {
+        ) {
             eprintln!("note: {note}");
         }
         println!(

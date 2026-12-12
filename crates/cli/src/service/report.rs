@@ -271,9 +271,11 @@ pub enum AssistantInstallResult {
     /// A newer version was installed from the signed plugin index and
     /// selected.
     Installed,
-    /// The installed version is the one the index lists for this core:
-    /// current, with nothing to install. A forward-compatible package on
-    /// a later core minor lands here, never in `NotPublished`.
+    /// The installed version is at least the one the index lists for
+    /// this core, or no listing could be read to compare against:
+    /// current, with nothing to install. A forward-compatible package
+    /// on a later core minor lands here, never in `NotPublished`; the
+    /// `detail` says when the comparison did not happen.
     Current,
     /// The plugin index lists no version for this core release.
     NotPublished,
@@ -292,8 +294,11 @@ pub enum AssistantInstallResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantPackageStatus {
-    /// The selected version is the listed one, or cannot be ordered
-    /// against it. The core version alone never makes a package outdated.
+    /// A selection exists and serves, and no read listing is newer than
+    /// it: either it is the listed version, or no listing was compared
+    /// (`install` absent, or a `current` outcome whose `detail` says it
+    /// was not compared). The core version alone never makes a package
+    /// outdated.
     Current,
     /// The index lists a newer version for this core than the selected one.
     Outdated,

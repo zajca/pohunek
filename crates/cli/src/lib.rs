@@ -77,8 +77,7 @@ pub mod upgrade_assistant {
         core_version: &str,
         base: &pohunek_platform::paths::BasePaths,
     ) -> AssistantPackageReport {
-        crate::commands::service::assistant_state(core_version, Ok(Paths::from_base(base)), None)
-            .await
+        crate::commands::service::assistant_state(core_version, Ok(Paths::from_base(base))).await
     }
 
     /// `report` carrying the assistant package state and the outcome of the
