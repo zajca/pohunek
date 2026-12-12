@@ -45,6 +45,7 @@ pub mod doctor;
 pub mod runtime;
 pub mod session;
 pub mod shutdown;
+pub mod test_hooks;
 
 pub mod agent;
 pub mod detect;

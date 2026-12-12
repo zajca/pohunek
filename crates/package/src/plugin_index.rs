@@ -274,6 +274,93 @@ impl IndexEntry {
     }
 }
 
+/// Why an empty candidate set selected nothing: the three causes, kept apart
+/// so a caller never claims a core-specific reason without checking.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum SelectError {
+    /// No entry names the package id at the kind the request wants.
+    #[error("no entry lists the package")]
+    NotFound,
+    /// Entries name the package, but none of their core ranges admits `core`.
+    #[error("no entry admits this core version")]
+    CoreUnsupported,
+    /// Entries admit `core`, but none lists `platform`.
+    #[error("no entry lists this platform")]
+    PlatformUnsupported,
+    /// A pinned version is not among the supporting candidates.
+    #[error("the pinned version is not listed for this core and platform")]
+    VersionNotFound,
+}
+
+/// The kind of entry a package id with `id` resolves to: ids under the
+/// context prefix resolve to `context` entries only, every other id to
+/// `runtime` entries.
+#[must_use]
+pub fn wanted_kind_of(id: &PackageId) -> IndexEntryKind {
+    if id.as_str().starts_with(OFFICIAL_CONTEXT_PACKAGE_PREFIX) {
+        IndexEntryKind::Context
+    } else {
+        IndexEntryKind::Runtime
+    }
+}
+
+/// Selects the entry `id` (optionally pinned to `version`) resolves to among
+/// `entries`, for `core` on `platform`: a pinned version the exact entry,
+/// otherwise the highest semantic version among the entries that support
+/// this core and platform. An entry whose version is not semantic is never
+/// chosen by the unpinned form.
+///
+/// # Errors
+///
+/// Returns [`SelectError::NotFound`] when no entry names the id at the
+/// wanted kind, [`SelectError::CoreUnsupported`] when entries name it but
+/// none admits `core`, [`SelectError::PlatformUnsupported`] when entries
+/// admit `core` but none lists `platform`, and
+/// [`SelectError::VersionNotFound`] when a pinned version is not among the
+/// supporting candidates.
+pub fn select<'a>(
+    entries: &'a [IndexEntry],
+    id: &PackageId,
+    version: Option<&PackageVersion>,
+    core: &Version,
+    platform: &str,
+) -> Result<&'a IndexEntry, SelectError> {
+    let wanted = wanted_kind_of(id);
+    let mut named = entries
+        .iter()
+        .filter(|entry| &entry.package_id == id && entry.kind() == wanted);
+    let Some(first) = named.next() else {
+        return Err(SelectError::NotFound);
+    };
+    let named: Vec<&IndexEntry> = std::iter::once(first).chain(named).collect();
+    if named.iter().all(|entry| !entry.core_supports(core)) {
+        return Err(SelectError::CoreUnsupported);
+    }
+    if named
+        .iter()
+        .all(|entry| !entry.core_supports(core) || !entry.supports(core, platform))
+    {
+        return Err(SelectError::PlatformUnsupported);
+    }
+    let mut candidates = named
+        .into_iter()
+        .filter(|entry| entry.supports(core, platform));
+    if let Some(version) = version {
+        return candidates
+            .find(|entry| &entry.version == version)
+            .ok_or(SelectError::VersionNotFound);
+    }
+    candidates
+        .filter_map(|entry| {
+            Version::parse(entry.version.as_str())
+                .ok()
+                .map(|parsed| (parsed, entry))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp_precedence(right))
+        .map(|(_, entry)| entry)
+        .ok_or(SelectError::NotFound)
+}
+
 /// The signed index body.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

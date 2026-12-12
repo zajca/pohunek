@@ -26,6 +26,7 @@ mod create;
 pub(crate) mod ensure;
 mod error;
 mod fault;
+pub(crate) mod listing;
 mod remove;
 mod retention;
 mod revocation;
@@ -82,9 +83,9 @@ use crate::session::SessionRegistry;
 
 /// What a package method needs from the authority.
 struct Context {
-    store: PackageStore,
-    runtimes: RuntimeHost,
-    trust: CatalogTrust,
+    pub(super) store: PackageStore,
+    pub(super) runtimes: RuntimeHost,
+    pub(super) trust: CatalogTrust,
     /// Integrations read from installed packages during this request.
     integrations: Mutex<Integrations>,
 }
@@ -223,6 +224,15 @@ impl PackageService {
                 warn!(%error, "a context package lookup task failed");
                 ContextError::LookupFailed
             })?
+    }
+
+    /// The assistant-package listing of this daemon's verified stored
+    /// plugin index, for the launch note of `assistant.materialize`.
+    ///
+    /// A host without a package store lists nothing (`no_stored_index`).
+    #[must_use]
+    pub fn assistant_listing(&self) -> protocol::AssistantListing {
+        listing::assistant_listing(self)
     }
 
     /// The verified files of the context package `id` at `digest`: an

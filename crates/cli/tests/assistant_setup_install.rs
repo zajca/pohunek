@@ -44,7 +44,9 @@ struct Rig {
 }
 
 impl Rig {
-    async fn start() -> Self {
+    /// Starts the rig, with the daemon matching index entries as core
+    /// `core` (a semantic version) when one is given.
+    async fn start_with_core(core: Option<&str>) -> Self {
         let root = test_key();
         let anchor = Anchor::File {
             bytes: anchor_for(&root),
@@ -53,12 +55,13 @@ impl Rig {
         let channel = IndexChannel::new(key_id(&root))
             .to_bytes()
             .expect("encode the index channel");
-        let install = Install::start_with_channel(
+        let install = Install::start_with_core(
             &anchor,
             Some(Channel {
                 bytes: &channel,
                 mode: 0o644,
             }),
+            core,
         )
         .await;
         Self {
@@ -66,6 +69,10 @@ impl Rig {
             server: Server::start(),
             keys: Keys::with_root(root),
         }
+    }
+
+    async fn start() -> Self {
+        Self::start_with_core(None).await
     }
 
     fn url(&self) -> String {
@@ -103,6 +110,13 @@ impl Rig {
     /// Runs `assistant` with `arguments`; see [`assistant_index::run_assistant`].
     fn assistant(&self, arguments: &[&str]) -> (i32, Value, String) {
         assistant_index::run_assistant(&self.install.env, &self.url(), arguments)
+    }
+
+    /// The daemon's `assistant.materialize` listing against the spawned
+    /// daemon: its verified stored index's version for this core, or why
+    /// none could be listed.
+    async fn materialize_listed(&self) -> Option<protocol::AssistantListing> {
+        assistant_index::materialize_listed(&self.install.env).await
     }
 
     /// The assistant package versions the daemon lists.
@@ -343,8 +357,11 @@ async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
     let note = document["ok"]["knowledge_bundle_note"]
         .as_str()
         .expect("a bundle below the listed version carries a note");
-    assert!(note.contains("0.42.0"), "{note}");
-    assert!(note.contains("0.43.0"), "{note}");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.43.0 the plugin index lists"),
+        "{note}"
+    );
     assert!(note.contains("pohunek setup"), "{note}");
     assert_eq!(
         rig.server.requests().len(),
@@ -356,6 +373,151 @@ async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
     assert!(
         !stderr.contains("note: the assistant package"),
         "no note on stderr in a JSON run: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn n3_an_expired_stored_index_yields_no_note() {
+    // N3 (ruling R3/C3): the daemon's stored schema 2 index has expired,
+    // so the listing is unavailable and the launch carries no note.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    // Replace the stored copy with one already expired by its own
+    // expires_at: sequence one day ago with a one-minute lifetime.
+    // Verification stops at the rollback guard only below the high-water
+    // mark the install recorded, so the persisted verifier state is reset
+    // to this document's sequence -- exactly the state of a daemon whose
+    // newest stored copy is this one and has since expired.
+    let archive = assistant_index::assistant_archive("0.43.0", "0.43.0");
+    let path = assistant_index::archive_path("0.43.0");
+    let entry = assistant_index::assistant_entry(&archive, "0.43.0", rig.server.url(&path));
+    let index_dir = rig.install.env.state_home().join("pohunek/plugins/index");
+    let sequence = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs()
+        - 24 * 60 * 60;
+    std::fs::write(
+        index_dir.join("official-v2.json"),
+        rig.keys.signed_short_lived(sequence, 60, vec![entry]),
+    )
+    .expect("write the expired stored index");
+    let plugins_dir = rig.install.env.state_home().join("pohunek/plugins");
+    std::fs::write(
+        plugins_dir.join("index-state.json"),
+        format!(
+            "{{\"schema\":2,\"index_high_water\":{sequence},\"revocation_high_water\":1,\"revoked_key_ids\":[],\"reserved_runtime_ids\":[]}}"
+        ),
+    )
+    .expect("reset the verifier high-water mark to the expired document");
+    std::fs::write(
+        index_dir.join("stored.json"),
+        format!(
+            "{{\"schema\":1,\"official-v2\":{}}}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_secs()
+        ),
+    )
+    .expect("write the stored sidecar");
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "an expired listing carries no note: {document}"
+    );
+    // The daemon itself reports the expired cause: a caller never has to
+    // guess whether a missing note means current or unknown.
+    assert_eq!(
+        rig.materialize_listed().await,
+        Some(protocol::AssistantListing::Unavailable {
+            unavailable: protocol::AssistantListingUnavailable::Expired,
+        }),
+        "the materialize result names the expired cause"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+/// The bundle version one core minor above this build's, with patch 0:
+/// `CARGO_PKG_VERSION` minor + 1. Derived at runtime so the newer-core
+/// scenarios stay newer at every release bump instead of naming a fixed
+/// minor that a bump would turn equal.
+fn newer_core_bundle_version() -> String {
+    let parsed =
+        semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the build version is semantic");
+    format!("{}.{}.0", parsed.major, parsed.minor + 1)
+}
+
+#[tokio::test]
+async fn n4_a_bundle_for_a_newer_core_carries_the_content_note() {
+    // N4 (ruling C4): the installed bundle targets one core minor above
+    // this build's (derived from `CARGO_PKG_VERSION`); the launch note
+    // names the bundle's core against the daemon's, even when the daemon
+    // lists nothing newer.
+    let newer = newer_core_bundle_version();
+    let rig = Rig::start().await;
+    rig.publish_with_core(&newer, ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    // The first launch already carries the content note: the bundle targets
+    // a core minor above this daemon's, regardless of listing.
+    let first_note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a newer-core bundle carries the content note on first launch");
+    assert!(first_note.contains(&newer), "{first_note}");
+    // The stored listing advances to an older generation the daemon admits;
+    // the installed bundle is not older than it, so the core note remains.
+    store_index(&rig, "0.43.0");
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a newer-core bundle carries the content note");
+    let flat: Vec<&str> = note.split_whitespace().collect();
+    assert!(
+        note.contains(&format!(
+            "pohunek.context.assistant {newer} is built for core"
+        )),
+        "{note}"
+    );
+    let newer_core = {
+        let parsed = semver::Version::parse(&newer).expect("the derived version is semantic");
+        format!("{}.{}", parsed.major, parsed.minor)
+    };
+    assert!(
+        flat.windows(2)
+            .any(|w| w[0] == "core" && w[1].trim_end_matches(';') == newer_core),
+        "note names the bundle core: {note}"
+    );
+    let daemon = daemon_version(&rig);
+    let version = daemon
+        .split_whitespace()
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let mut parts = version.split('.');
+    let daemon_core = format!(
+        "{}.{}",
+        parts.next().unwrap_or("0"),
+        parts.next().unwrap_or("0")
+    );
+    assert!(
+        flat.windows(2)
+            .any(|w| w[0] == "core" && w[1].trim_end_matches(';') == daemon_core),
+        "note names the daemon core {daemon_core}: {note}"
+    );
+    // The store_index leg lists 0.43.0 for this core, so the note also
+    // names the remedy that installs the listed version.
+    assert!(
+        note.contains(&format!("pohunek plugin select {ASSISTANT_PACKAGE}@0.43.0")),
+        "note names the listed-version remedy: {note}"
     );
 }
 
@@ -388,6 +550,130 @@ async fn s10_the_launch_never_fetches_the_index() {
         requests,
         "the launch opened no connection to the index server"
     );
+}
+
+#[tokio::test]
+async fn n5_the_launch_ignores_a_cli_side_stored_copy() {
+    // N5 (issue #2855, ruling R3): the launch note is answered by the
+    // serving daemon alone. The CLI runs with a state home separate from
+    // the daemon's that holds a signed copy listing a newer version,
+    // while the daemon's own copy is absent: the launch carries no
+    // outdated note, because the daemon lists nothing (the CLI copy is
+    // never consulted). The socket stays under the daemon's runtime
+    // directory, so both processes still share one control socket.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    // The daemon's stored copy goes away; the CLI's own state home gains
+    // a signed copy listing 0.43.0 for this core.
+    let daemon_index_dir = rig.install.env.state_home().join("pohunek/plugins/index");
+    for name in ["official-v2.json", "stored.json"] {
+        let path = daemon_index_dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).expect("remove the daemon stored index copy");
+        }
+    }
+    let cli_state = pohunek_test_support::tempdir().expect("the CLI state home");
+    let cli_index_dir = cli_state.path().join("pohunek/plugins/index");
+    std::fs::create_dir_all(&cli_index_dir).expect("create the CLI stored index directory");
+    let archive = assistant_index::assistant_archive("0.43.0", "0.43.0");
+    let path = assistant_index::archive_path("0.43.0");
+    let entry = assistant_index::assistant_entry(&archive, "0.43.0", rig.server.url(&path));
+    std::fs::write(
+        cli_index_dir.join("official-v2.json"),
+        rig.keys.signed(vec![entry]),
+    )
+    .expect("write the CLI-side stored index");
+    let stored_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs();
+    std::fs::write(
+        cli_index_dir.join("stored.json"),
+        format!("{{\"schema\":1,\"official-v2\":{stored_at}}}"),
+    )
+    .expect("write the CLI-side stored sidecar");
+    let requests = rig.server.requests().len();
+    // The CLI process runs with its own state home; the daemon keeps the
+    // rig's, so the socket (under the runtime directory) still reaches it.
+    let (code, document, stderr) = run_assistant_with_cli_state(&rig, cli_state.path());
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "a CLI-side copy listing a newer version never notes: {document}"
+    );
+    assert_eq!(
+        rig.materialize_listed().await,
+        Some(protocol::AssistantListing::Unavailable {
+            unavailable: protocol::AssistantListingUnavailable::NoStoredIndex,
+        }),
+        "the daemon lists nothing: its stored copy is absent"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+/// Runs `pohunek assistant --print-prompt` in the rig's environment with
+/// `XDG_STATE_HOME` overridden to `state_home`, against the rig's index.
+fn run_assistant_with_cli_state(rig: &Rig, state_home: &std::path::Path) -> (i32, Value, String) {
+    use std::io::Read as _;
+
+    let mut child = rig
+        .install
+        .env
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args([
+            "assistant",
+            "--agent",
+            "fixture-agent",
+            "--print-prompt",
+            "--no-snapshot",
+            "--no-start-daemon",
+            "help me",
+            "--json",
+        ])
+        .env("XDG_STATE_HOME", state_home)
+        .env("POHUNEK_TEST_OFFICIAL_INDEX_URL_V2", rig.url())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the pohunek child");
+    let mut stdout_pipe = child.stdout.take().expect("the child stdout pipe");
+    let mut stderr_pipe = child.stderr.take().expect("the child stderr pipe");
+    let stdout_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut bytes);
+        bytes
+    });
+    let status = pohunek_test_support::wait::wait_for_child_within(
+        pohunek_test_support::wait::HANG_GUARD,
+        "the pohunek child to exit (hang guard)",
+        &mut child,
+    )
+    .expect("wait for the pohunek child");
+    let stdout = stdout_thread.join().expect("join the stdout reader");
+    let stderr = stderr_thread.join().expect("join the stderr reader");
+    let document: Value = serde_json::from_slice(&stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout is one JSON document ({error}): {} / {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        )
+    });
+    (
+        status.code().expect("exit code"),
+        document,
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
 }
 
 #[tokio::test]
@@ -860,4 +1146,178 @@ async fn s5_old_placeholder_hint_never_reaches_the_output() {
             "no placeholder reaches the output: {combined}"
         );
     }
+}
+
+/// Writes a signed index listing several assistant generations as the stored
+/// copy the daemon keeps, each entry carrying `core` as its declared core
+/// range. The pairs are `(version, core range)`.
+fn store_generations(rig: &Rig, generations: &[(&str, &str)]) {
+    let entries: Vec<_> = generations
+        .iter()
+        .map(|(version, core)| {
+            let archive = assistant_index::assistant_archive(version, version);
+            let mut entry = assistant_index::assistant_entry(
+                &archive,
+                version,
+                rig.server.url(&assistant_index::archive_path(version)),
+            );
+            (*core).clone_into(&mut entry.core);
+            entry
+        })
+        .collect();
+    let index_dir = rig.install.env.state_home().join("pohunek/plugins/index");
+    std::fs::create_dir_all(&index_dir).expect("create the stored index directory");
+    std::fs::write(index_dir.join("official-v2.json"), rig.keys.signed(entries))
+        .expect("write the stored index");
+    let stored_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs();
+    std::fs::write(
+        index_dir.join("stored.json"),
+        format!("{{\"schema\":1,\"official-v2\":{stored_at}}}"),
+    )
+    .expect("write the stored sidecar");
+}
+
+#[tokio::test]
+async fn n2_the_daemon_listing_picks_the_highest_generation_its_core_admits() {
+    // N2 (ruling R3): the daemon's stored index lists the assistant
+    // generations of issue #2853, each floored at its own core minor. This
+    // daemon's core (0.46.x) admits the 0.46.2 generation, so the listing
+    // that drives the launch note names 0.46.2, not the older 0.45.0 or
+    // 0.44.1 the same index also lists. The launch notes the installed
+    // bundle is older than 0.46.2 and names that version; nothing is
+    // fetched from the index server to learn it.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(
+        &rig,
+        &[
+            ("0.44.1", ">=0.44.0, <1.0.0"),
+            ("0.45.0", ">=0.45.0, <1.0.0"),
+            ("0.46.2", ">=0.46.0, <1.0.0"),
+        ],
+    );
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a bundle below the daemon-listed generation carries a note");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.46.2 the plugin index lists"),
+        "{note}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+#[tokio::test]
+async fn n2_an_older_host_lists_its_own_generation() {
+    // N2's older-host leg (ruling R3): over the same generation index, a
+    // core 0.44.3 host admits only the 0.44.1 generation (floored at core
+    // 0.44.0); the 0.45.0 and 0.46.2 generations floor above it. The
+    // daemon listing therefore names 0.44.1, and a bundle older than that
+    // is noted against 0.44.1, never against a generation its core cannot
+    // use.
+    let rig = Rig::start_with_core(Some("0.44.3")).await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(
+        &rig,
+        &[
+            ("0.44.1", ">=0.44.0, <1.0.0"),
+            ("0.45.0", ">=0.45.0, <1.0.0"),
+            ("0.46.2", ">=0.46.0, <1.0.0"),
+        ],
+    );
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a bundle below the daemon-listed generation carries a note");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.44.1 the plugin index lists"),
+        "{note}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+#[tokio::test]
+async fn n2_a_newer_host_without_a_build_lists_the_latest_generation() {
+    // N2's newer-host-without-a-build leg (ruling R3): over the same
+    // generation index, a core 0.48.0 host admits every generation, but
+    // no build floors at 0.48, so the highest admitted is still 0.46.2.
+    // The daemon listing names 0.46.2: a later core minor with no new
+    // package release is current at the newest generation, not outdated
+    // against a version that does not exist.
+    let rig = Rig::start_with_core(Some("0.48.0")).await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(
+        &rig,
+        &[
+            ("0.44.1", ">=0.44.0, <1.0.0"),
+            ("0.45.0", ">=0.45.0, <1.0.0"),
+            ("0.46.2", ">=0.46.0, <1.0.0"),
+        ],
+    );
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a bundle below the daemon-listed generation carries a note");
+    assert!(note.contains("pohunek.context.assistant 0.42.0"), "{note}");
+    assert!(
+        note.contains("version 0.46.2 the plugin index lists"),
+        "{note}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+#[tokio::test]
+async fn n2_a_core_below_every_generation_floor_lists_nothing_newer() {
+    // N2's core-unsupported leg (ruling R3): when every listed generation
+    // floors above this daemon's core, the daemon lists no version for its
+    // core and the launch carries no outdated note, even though the index
+    // lists newer bundles. The stored copy is rewritten to a single future
+    // generation and the launch of the installed bundle stays quiet.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    store_generations(&rig, &[("0.99.0", ">=999.0.0, <1000.0.0")]);
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "no generation the core admits, no note: {document}"
+    );
+    assert_eq!(
+        rig.materialize_listed().await,
+        Some(protocol::AssistantListing::Unavailable {
+            unavailable: protocol::AssistantListingUnavailable::NotListedForCore,
+        }),
+        "the materialize result names the not-listed-for-core cause"
+    );
 }

@@ -114,17 +114,6 @@ const WORKERS_SUBDIR: &str = pohunek_platform::paths::WORKERS_SUBDIR;
 
 /// Env var enabling opt-in observation of agents outside pohunek-owned PTYs.
 const OBSERVE_EXTERNAL_AGENTS_ENV: &str = "POHUNEK_OBSERVE_EXTERNAL_AGENTS";
-/// Env var selecting the test-host process view of a spawned test daemon.
-///
-/// Only a build with the `test-util` feature reads it; `crates/daemon/Cargo.toml`
-/// enables that feature solely through the crate's own dev-dependency, so a
-/// release `pohunekd` neither reads nor accepts this switch. The value is
-/// pinned by `pohunek_test_support::spawned_daemon::TEST_HOST_VIEW_READABLE`.
-#[cfg(feature = "test-util")]
-const TEST_HOST_VIEW_ENV: &str = "POHUNEK_TEST_HOST_VIEW";
-/// Value of [`TEST_HOST_VIEW_ENV`] that selects the test-host process view.
-#[cfg(feature = "test-util")]
-const TEST_HOST_VIEW_READABLE: &str = "readable";
 /// Selects the dev/test supervision mode; its only accepted value is
 /// [`SUBPROCESS_LAUNCHER`]. Native supervision is selected by
 /// [`SERVICE_CONFIG_FLAG`] instead.
@@ -622,6 +611,8 @@ async fn run() -> Result<(), DaemonError> {
     // 1. Select worker supervision and resolve all paths up front; fail fast on
     //    a missing mode or required env.
     let arguments = parse_arguments(std::env::args_os().skip(1))?;
+    #[cfg(feature = "test-util")]
+    pohunek_daemon::test_hooks::validate_test_core_version()?;
     let mode = select_supervision(
         arguments.service_config,
         std::env::var_os(WORKER_LAUNCHER_ENV),
@@ -1294,7 +1285,7 @@ fn production_registry(
     supervisor: Arc<dyn WorkerLauncher>,
 ) -> Result<SessionRegistry, DaemonError> {
     #[cfg(feature = "test-util")]
-    if test_host_view_requested()? {
+    if pohunek_daemon::test_hooks::test_host_view_requested()? {
         info!(
             event = "daemon.test_host_view",
             "observing the host through the test-host process view"
@@ -1307,28 +1298,6 @@ fn production_registry(
         .map_err(DaemonError::Reconcile);
     }
     SessionRegistry::new_production(config, supervisor).map_err(DaemonError::Reconcile)
-}
-
-/// Whether the test-host process view named by [`TEST_HOST_VIEW_ENV`] is requested.
-///
-/// # Errors
-///
-/// Returns [`DaemonError::InvalidEnv`] when the variable is set to a value other
-/// than [`TEST_HOST_VIEW_READABLE`], so a scenario cannot silently run with the
-/// production view and then flake on another test's process.
-#[cfg(feature = "test-util")]
-fn test_host_view_requested() -> Result<bool, DaemonError> {
-    let Some(value) = std::env::var_os(TEST_HOST_VIEW_ENV) else {
-        return Ok(false);
-    };
-    if value == TEST_HOST_VIEW_READABLE {
-        return Ok(true);
-    }
-    Err(DaemonError::InvalidEnv {
-        var: TEST_HOST_VIEW_ENV.to_owned(),
-        value: value.to_string_lossy().into_owned(),
-        expected: TEST_HOST_VIEW_READABLE,
-    })
 }
 
 /// Validates the bootstrap environment every worker job carries and returns

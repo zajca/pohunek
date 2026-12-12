@@ -6,13 +6,13 @@ use std::{collections::BTreeMap, path::PathBuf};
 use proptest::prelude::*;
 use protocol::{
     event, method, negotiate, ActivityRevision, AgentActivity, AgentRuntime, AgentStateEvent,
-    ApprovalKeyReference, AssistantMaterializeParams, AssistantMaterializeResult, AttachHeader,
-    BackgroundItem, BackgroundKind, BackgroundRevision, BackgroundStatus, BlockedKind,
-    ConceptDeprecation, ConceptIntent, ConceptMeta, ConceptType, CwdSource, DaemonDoctorResult,
-    DetectionRegionKind, DetectionRegionPreview, DoctorCheck, DoctorReport, DoctorStatus,
-    EnrollmentInfo, EnrollmentRevision, EnrollmentStatus, ErrorClass, Event, ExpectedPin,
-    HostApprovalSignature, HostCapabilities, HostGovernanceStatus, HostHookScripts, HostId,
-    HostOwner, IntegrationAgentDoctor, IntegrationAgentStatus, IntegrationDoctorParams,
+    ApprovalKeyReference, AssistantListing, AssistantMaterializeParams, AssistantMaterializeResult,
+    AttachHeader, BackgroundItem, BackgroundKind, BackgroundRevision, BackgroundStatus,
+    BlockedKind, ConceptDeprecation, ConceptIntent, ConceptMeta, ConceptType, CwdSource,
+    DaemonDoctorResult, DetectionRegionKind, DetectionRegionPreview, DoctorCheck, DoctorReport,
+    DoctorStatus, EnrollmentInfo, EnrollmentRevision, EnrollmentStatus, ErrorClass, Event,
+    ExpectedPin, HostApprovalSignature, HostCapabilities, HostGovernanceStatus, HostHookScripts,
+    HostId, HostOwner, IntegrationAgentDoctor, IntegrationAgentStatus, IntegrationDoctorParams,
     IntegrationDoctorResult, IntegrationFinding, IntegrationFindingCode,
     IntegrationFindingSeverity, IntegrationInstallState, IntegrationRecovery,
     IntegrationUninstallState, NotificationCreateParams, NotificationCreateResult,
@@ -3492,6 +3492,9 @@ fn assistant_materialize_result_json_shape_roundtrips() {
             }),
         }],
         prompt_contract: "## Safety\n- Be safe.\n".to_owned(),
+        listed: Some(AssistantListing::Version {
+            version: "0.2.0".to_owned(),
+        }),
     };
 
     let value = serde_json::to_value(&result).expect("serialize result");
@@ -3515,12 +3518,41 @@ fn assistant_materialize_result_json_shape_roundtrips() {
                     "successor": "launcher-v2"
                 }
             }],
-            "prompt_contract": "## Safety\n- Be safe.\n"
+            "prompt_contract": "## Safety\n- Be safe.\n",
+            "listed": { "version": "0.2.0" }
         })
     );
 
     let back = line_roundtrip(&result);
     assert_eq!(back, result);
+}
+
+#[test]
+fn assistant_listing_roundtrips_each_variant() {
+    for listing in [
+        AssistantListing::Version {
+            version: "0.46.2".to_owned(),
+        },
+        AssistantListing::Unavailable {
+            unavailable: protocol::AssistantListingUnavailable::NoStoredIndex,
+        },
+        AssistantListing::Unavailable {
+            unavailable: protocol::AssistantListingUnavailable::Expired,
+        },
+    ] {
+        let value = serde_json::to_value(&listing).expect("serialize listing");
+        let back: AssistantListing = serde_json::from_value(value).expect("deserialize listing");
+        assert_eq!(back, listing);
+    }
+    // Untouched by old clients: a pre-listing payload still decodes.
+    let legacy = serde_json::json!({
+        "bundle_path": "/b", "snapshot_path": "/s", "version": "0.46.0",
+        "content_hash": "sha256:x", "concepts": []
+    });
+    let decoded: AssistantMaterializeResult =
+        serde_json::from_value(legacy).expect("legacy payload decodes");
+    assert_eq!(decoded.listed, None);
+    assert_eq!(decoded.prompt_contract, "");
 }
 
 #[test]

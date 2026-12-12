@@ -33,6 +33,15 @@ pub const TEST_HOST_VIEW_VARIABLE: &str = "POHUNEK_TEST_HOST_VIEW";
 /// Value of [`TEST_HOST_VIEW_VARIABLE`] that enables the view.
 pub const TEST_HOST_VIEW_READABLE: &str = "readable";
 
+/// Environment variable overriding the core version a `test-util` daemon
+/// matches index entries against.
+///
+/// Only a build with the `test-util` feature reads it; a release daemon
+/// neither reads nor accepts it. The value must be a semantic version
+/// (`major.minor.patch`); the daemon fails closed at startup on any other
+/// value so a misspelled override cannot silently act as the real host.
+pub const TEST_CORE_VERSION_VARIABLE: &str = "POHUNEK_TEST_CORE_VERSION";
+
 /// Environment variable that tells a spawned daemon its starting test already
 /// holds the host lock exclusively.
 ///
@@ -134,4 +143,11 @@ pub fn use_test_host_view(command: &mut std::process::Command) {
 /// Makes a spawned test daemon observe the host through the test-host view.
 pub fn use_test_host_view_tokio(command: &mut tokio::process::Command) {
     command.env(TEST_HOST_VIEW_VARIABLE, TEST_HOST_VIEW_READABLE);
+}
+
+/// Makes a spawned test daemon match index entries as core version `version`
+/// (a semantic version such as `0.44.3`), so a scenario can drive the
+/// listing and install selection of a host newer or older than this build.
+pub fn use_test_core_version_tokio(command: &mut tokio::process::Command, version: &str) {
+    command.env(TEST_CORE_VERSION_VARIABLE, version);
 }

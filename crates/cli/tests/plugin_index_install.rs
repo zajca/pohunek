@@ -170,7 +170,7 @@ pub(super) struct Listing {
     version: &'static str,
     url: String,
     platform: String,
-    core: &'static str,
+    pub(super) core: &'static str,
 }
 
 impl Listing {
@@ -528,15 +528,18 @@ pub(super) struct Rig {
 }
 
 impl Rig {
-    pub(super) async fn start() -> Self {
+    /// Starts the rig, with the daemon matching index entries as core
+    /// `core` (a semantic version) when one is given.
+    pub(super) async fn start_with_core(core: Option<&str>) -> Self {
         let keys = Keys::new();
         let channel = keys.channel();
-        let install = Install::start_with_channel(
+        let install = Install::start_with_core(
             &keys.anchor(),
             Some(Channel {
                 bytes: &channel,
                 mode: 0o644,
             }),
+            core,
         )
         .await;
         Self {
@@ -544,6 +547,43 @@ impl Rig {
             keys,
             server: Server::start(),
         }
+    }
+
+    pub(super) async fn start() -> Self {
+        Self::start_with_core(None).await
+    }
+
+    /// `plugin install <arguments> --index-url <server> --yes --json` with
+    /// the CLI matching entries as core `core` through the test override.
+    pub(super) async fn install_as_core(
+        &self,
+        source: &str,
+        extra: &[&str],
+        core: &str,
+    ) -> (i32, Value) {
+        let url = self.index_url();
+        let mut arguments = vec!["plugin", "install", source, "--index-url", &url];
+        arguments.extend_from_slice(extra);
+        let mut arguments: Vec<&str> = arguments;
+        arguments.push("--json");
+        let output = self
+            .install
+            .run_with_env(
+                &arguments,
+                &[(
+                    pohunek_test_support::spawned_daemon::TEST_CORE_VERSION_VARIABLE,
+                    core,
+                )],
+            )
+            .await;
+        let document = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout is one JSON document ({error}): {} / {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output.status.code().expect("exit code"), document)
     }
 
     /// Serves `listings` as the signed index and each archive at `/<version>.tar.zst`.
@@ -590,7 +630,7 @@ impl Rig {
     ///
     /// The CLI sidecar lives under `<XDG_STATE_HOME>/pohunek/plugins/index`
     /// (`state_dir` already joins `pohunek`), so the helper must include it.
-    fn clear_stored(&self) {
+    pub(super) fn clear_stored(&self) {
         let state_home = self.install.env.state_home();
         let index_dir = state_home.join("pohunek").join("plugins").join("index");
         assert!(fs::remove_dir_all(&index_dir).is_ok() || !index_dir.exists());
@@ -641,7 +681,7 @@ fn archive_path(version: &str) -> String {
     format!("/{version}.tar.zst")
 }
 
-fn err_code(document: &Value) -> &str {
+pub(super) fn err_code(document: &Value) -> &str {
     document["err"]["code"]
         .as_str()
         .unwrap_or_else(|| panic!("an error document: {document}"))
