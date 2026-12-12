@@ -54,18 +54,22 @@ pub const LANDING_MARKER: &str = "# landing block ends";
 
 /// The data lines of a snapshot: every non-empty line that is not a comment,
 /// plus — for `descriptor-keys.txt` only — the [`LANDING_MARKER`] line, whose
-/// position freezes the landing boundary the guard reads it from.
+/// position freezes the landing boundary the guard reads it from. The marker
+/// is recognised with exactly the guard's `line.trim()` normalisation, so a
+/// marker line with trailing whitespace is a data line here too; the raw
+/// line is kept, so the prefix comparison still refuses the whitespace
+/// change itself.
 #[must_use]
 pub fn data_lines<'a>(path: &str, text: &'a str) -> Vec<&'a str> {
     let is_descriptor_keys = path.ends_with("descriptor-keys.txt");
     text.lines()
         .filter(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() {
+            let trimmed_start = line.trim_start();
+            if trimmed_start.is_empty() {
                 return false;
             }
-            if trimmed.starts_with('#') {
-                return is_descriptor_keys && trimmed == LANDING_MARKER;
+            if trimmed_start.starts_with('#') {
+                return is_descriptor_keys && line.trim() == LANDING_MARKER;
             }
             true
         })

@@ -223,6 +223,78 @@ fn a_moved_or_deleted_landing_marker_fails() {
 }
 
 #[test]
+fn a_marker_with_trailing_whitespace_fails() {
+    // R7 (review round 2): the descriptor guard finds the landing boundary
+    // with `line.trim() == LANDING_MARKER`, so a marker line with trailing
+    // whitespace is still the boundary for the guard. The append-only check
+    // must recognise the marker with exactly the same normalisation,
+    // otherwise the changed line drops out of the prefix compared against
+    // the merge base and the marker can move in effect while the gate
+    // stays green.
+    let trailing_space_repo = Repo::new();
+    let trailing_space =
+        BASE_DESCRIPTOR.replace("# landing block ends\n", "# landing block ends \n");
+    assert_ne!(trailing_space, BASE_DESCRIPTOR);
+    let verdict = committed(&trailing_space_repo, SNAPSHOTS[2], &trailing_space);
+    assert!(
+        matches!(verdict, Err(XtaskError::ExitCode(1))),
+        "a marker with a trailing space fails: {verdict:?}"
+    );
+
+    let trailing_tab_repo = Repo::new();
+    let trailing_tab =
+        BASE_DESCRIPTOR.replace("# landing block ends\n", "# landing block ends\t\n");
+    assert_ne!(trailing_tab, BASE_DESCRIPTOR);
+    let verdict = committed(&trailing_tab_repo, SNAPSHOTS[2], &trailing_tab);
+    assert!(
+        matches!(verdict, Err(XtaskError::ExitCode(1))),
+        "a marker with a trailing tab fails: {verdict:?}"
+    );
+
+    let leading_space_repo = Repo::new();
+    let leading_space =
+        BASE_DESCRIPTOR.replace("# landing block ends\n", "  # landing block ends\n");
+    assert_ne!(leading_space, BASE_DESCRIPTOR);
+    let verdict = committed(&leading_space_repo, SNAPSHOTS[2], &leading_space);
+    assert!(
+        matches!(verdict, Err(XtaskError::ExitCode(1))),
+        "a marker with leading whitespace fails: {verdict:?}"
+    );
+
+    // The dangerous combination: a trailing-whitespace copy of the marker
+    // above the rows while the exact marker stays at the bottom. The
+    // guard's `trim()` takes the first occurrence as the boundary, so
+    // every landing row would become post-landing; the old `trim_start()`
+    // recognition dropped the copy and the prefix check stayed green.
+    let trailing_copy_repo = Repo::new();
+    let trailing_copy = format!("# landing block ends \n{BASE_DESCRIPTOR}");
+    assert_ne!(trailing_copy, BASE_DESCRIPTOR);
+    let verdict = committed(&trailing_copy_repo, SNAPSHOTS[2], &trailing_copy);
+    assert!(
+        matches!(verdict, Err(XtaskError::ExitCode(1))),
+        "a trailing-whitespace marker copy above the rows fails: {verdict:?}"
+    );
+
+    // Recognition uses the guard's `trim()`: a marker line with trailing
+    // whitespace is a data line (kept raw, so the prefix comparison still
+    // refuses the whitespace change), and only for descriptor-keys.txt.
+    assert_eq!(
+        data_lines(SNAPSHOTS[2], "# landing block ends \na\nb\n"),
+        vec!["# landing block ends ", "a", "b"]
+    );
+    assert_eq!(
+        data_lines(SNAPSHOTS[0], "# landing block ends \na\nb\n"),
+        vec!["a", "b"]
+    );
+    assert!(first_violation(
+        SNAPSHOTS[2],
+        "a\n# landing block ends\n",
+        "a\n# landing block ends \n"
+    )
+    .is_some());
+}
+
+#[test]
 fn data_lines_skip_comments_and_blanks() {
     let text = "# header\n\n  \nalpha-v1 0.38.0\n# comment\nbeta-v1 0.39.0\n";
     assert_eq!(
