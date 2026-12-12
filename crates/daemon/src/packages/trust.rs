@@ -16,8 +16,6 @@ use semver::Version;
 use tracing::warn;
 
 use crate::catalog_anchor::IndexTrust;
-#[cfg(feature = "test-util")]
-use crate::test_hooks::TEST_CORE_VERSION_VARIABLE;
 
 /// The root keys and revoked key ids the host trusts independently of any
 /// catalog.
@@ -323,7 +321,7 @@ pub(crate) fn host_platform() -> Result<String, PackageErrorKind> {
 /// startup validation should have refused) would cause.
 pub(crate) fn core_version() -> Result<Version, PackageErrorKind> {
     #[cfg(feature = "test-util")]
-    if let Ok(override_version) = std::env::var(TEST_CORE_VERSION_VARIABLE) {
+    if let Ok(override_version) = std::env::var(protocol::ENV_TEST_CORE_VERSION) {
         return Version::parse(&override_version).map_err(|error| {
             warn!(%error, "the test core version override is not valid semver");
             PackageErrorKind::RegistryFailed

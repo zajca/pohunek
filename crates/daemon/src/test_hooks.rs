@@ -27,8 +27,11 @@ const TEST_HOST_VIEW_READABLE: &str = "readable";
 /// Env var a `test-util` build reads for the core version its entry ranges
 /// are matched against; a release build never contains or reads it. The
 /// value must be a semantic version; the daemon validates it at startup.
+/// The single definition lives in `protocol` as
+/// [`ENV_TEST_CORE_VERSION`](protocol::ENV_TEST_CORE_VERSION), re-exported
+/// here so the daemon's readers share one import path.
 #[cfg(feature = "test-util")]
-pub(crate) const TEST_CORE_VERSION_VARIABLE: &str = "POHUNEK_TEST_CORE_VERSION";
+pub(crate) use protocol::ENV_TEST_CORE_VERSION as TEST_CORE_VERSION_VARIABLE;
 
 /// Whether the test-host process view named by [`TEST_HOST_VIEW_ENV`] is requested.
 ///

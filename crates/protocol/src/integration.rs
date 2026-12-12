@@ -67,6 +67,17 @@ pub const ENV_HOOK_TRACE_PATH: &str = "POHUNEK_HOOK_TRACE_PATH";
 /// Injected beside [`ENV_HOOK_TRACE_PATH`] so the hooks never hardcode the
 /// bound; the hooks write no trace unless it is a positive integer.
 pub const ENV_HOOK_TRACE_MAX_BYTES: &str = "POHUNEK_HOOK_TRACE_MAX_BYTES";
+/// Test-only override of the core version a test-util daemon or CLI build
+/// matches package entry ranges against.
+///
+/// This name is an env contract between the three readers: ready-made test
+/// harnesses set it on spawned processes, and a `test-util` daemon and CLI
+/// read it only when built with that feature. A release binary neither
+/// reads nor accepts it. The value must be a semantic version; a test-util
+/// daemon fails closed at startup on any other value. The single definition
+/// lives here because the daemon, the CLI and the test harnesses all depend
+/// on `protocol` already, so no reader hardcodes the literal.
+pub const ENV_TEST_CORE_VERSION: &str = "POHUNEK_TEST_CORE_VERSION";
 
 /// Expected integration asset version reported by `integration.status`.
 ///

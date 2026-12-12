@@ -70,8 +70,11 @@ const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Env var a test build reads for the core version its entry ranges are
 /// matched against; a release binary neither contains nor reads it. The
 /// value must be a semantic version; anything else is an invalid index.
+/// The single definition lives in `protocol` as
+/// [`ENV_TEST_CORE_VERSION`](protocol::ENV_TEST_CORE_VERSION), because the
+/// daemon, the CLI and the test harnesses all depend on it already.
 #[cfg(any(test, feature = "test-util"))]
-const TEST_CORE_VERSION_VARIABLE: &str = "POHUNEK_TEST_CORE_VERSION";
+use protocol::ENV_TEST_CORE_VERSION as TEST_CORE_VERSION_VARIABLE;
 
 /// The core version `core_override` names, or this build's when `None`.
 /// A test build may override this build's version through

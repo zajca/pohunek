@@ -3506,7 +3506,7 @@ not apply are `null`. `result` is one of:
 - `current`: the installed version is at least the version the index lists
   for this core (a later core minor with a forward-compatible package lands
   here, never in `not_published`), or no listing could be read to compare
-  against — a serving selection stays `current` with `detail` "not compared,
+  against — a serving selection stays `current` with `detail` "not compared:
   <cause>" naming the cause instead of becoming `failed` over an unreachable
   index; `command` is `pohunek setup`;
 - `not_published`: the index lists no version for the new core and this
