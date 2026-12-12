@@ -52,6 +52,23 @@ const MIN_NODE_MAJOR = 20;
 const WEBSOCKET_NODE_MAJOR = 22;
 const NODE_TIMEOUT_MS = 60_000;
 const TSC_TIMEOUT_MS = 120_000;
+// The consumer install resolves three URL tarballs. Bun's installer fetches
+// them concurrently, and Bun 1.3.11's resolver drops the transitive
+// `@pohunek/protocol` tarball when a sibling response is slow to arrive
+// (issue #2838): with the install capped at one network request the
+// resolver stays sequential and every tarball resolves. The cap is a
+// resolver workaround, not a timing allowance; the install still has to
+// fetch all three tarballs from a live loopback server.
+const INSTALL_NETWORK_CONCURRENCY = 1;
+// One `fetch` of a ready asset decides the loopback server is accepting
+// connections. A refused or timed-out probe fails the setup immediately
+// instead of surfacing as a resolver error inside `bun install`.
+const SERVER_READY_PROBE_TIMEOUT_MS = 10_000;
+// The delayed-first-response scenario holds the first consumer tarball
+// response for this long. Bun 1.3.11's resolver fails the install on a
+// first response delayed barely past 10 ms, so 500 ms exercises the
+// failure many times over while staying far inside the install budget.
+const SLOW_FIRST_RESPONSE_MS = 500;
 const SKIP_NODE_MESSAGE = `${NODE_BIN_ENV} is unset: skipping the Node runtime assertions (CI sets it)`;
 if (NODE_BIN === undefined) {
   console.warn(SKIP_NODE_MESSAGE);
@@ -285,7 +302,7 @@ const TS_RESOLUTIONS = [
 let workDir = "";
 let outDir = "";
 let packed: readonly PackedPackage[] = [];
-let server: ReturnType<typeof Bun.serve> | undefined;
+let server: AssetServerHandle | undefined;
 let baseUrl = "";
 
 async function expectRejection(operation: Promise<unknown>, fragment?: string): Promise<void> {
@@ -328,6 +345,76 @@ async function runBun(args: string[], cwd: string): Promise<string> {
   return stdout;
 }
 
+// Runs `bun install` in the consumer with the resolver capped at one
+// network request; see INSTALL_NETWORK_CONCURRENCY.
+async function runConsumerInstall(consumer: string): Promise<void> {
+  await runBun(["install", `--network-concurrency=${INSTALL_NETWORK_CONCURRENCY}`], consumer);
+}
+
+// Serves one packed asset by file name, like a GitHub release download URL
+// (`.../releases/download/<tag>/<asset>`). The handler reads the tarball
+// bytes for each request and answers with an explicit Content-Length (the
+// release host's shape), so the answer does not depend on a streamed file
+// open or a chunked transfer. `delayFirstResponseMs` holds the first
+// tarball response after `armSlowFirstResponse`.
+interface AssetServerHandle {
+  readonly baseUrl: string;
+  readonly stop: () => Promise<void>;
+  armSlowFirstResponse: (delayMs: number) => void;
+}
+
+function startAssetServer(): AssetServerHandle {
+  let slowDelayMs = 0;
+  const assetServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const name = new URL(request.url).pathname.split("/").pop() ?? "";
+      if (!/^pohunek-ts-[a-z]+-[0-9A-Za-z.-]+\.tgz$/u.test(name)) {
+        return new Response("not found", { status: 404 });
+      }
+      const bytes = await readFile(join(outDir, name)).catch(() => undefined);
+      if (bytes === undefined) {
+        return new Response("not found", { status: 404 });
+      }
+      if (slowDelayMs > 0) {
+        const delay = slowDelayMs;
+        slowDelayMs = 0;
+        await Bun.sleep(delay);
+      }
+      return new Response(new Uint8Array(bytes), {
+        headers: { "content-length": String(bytes.byteLength) },
+      });
+    },
+  });
+  return {
+    baseUrl: `http://127.0.0.1:${assetServer.port}/releases/download/v${TEST_VERSION}`,
+    stop: async () => {
+      await assetServer.stop(true);
+    },
+    armSlowFirstResponse: (delayMs: number) => {
+      slowDelayMs = delayMs;
+    },
+  };
+}
+
+// The server must answer before any install starts: probe with a real
+// fetch of a packed asset and bound the probe so a dead server fails the
+// setup with its own message, not the installer's.
+async function probeAssetServer(handle: AssetServerHandle): Promise<void> {
+  const probeName = packed[0]!.tarball.split("/").pop() as string;
+  await withinBudget(
+    "probing the loopback asset server",
+    SERVER_READY_PROBE_TIMEOUT_MS,
+    fetch(`${handle.baseUrl}/${probeName}`).then(async (response) => {
+      if (!response.ok) {
+        throw new Error(`asset server probe returned ${response.status} for ${probeName}`);
+      }
+      await response.arrayBuffer();
+    }),
+  );
+}
+
 let consumerInstall: Promise<string> | undefined;
 
 // Installs the packed tarballs by URL into a throwaway consumer once; every
@@ -357,7 +444,7 @@ function installedConsumer(): Promise<string> {
     await writeFile(join(consumer, "node-consumer.mjs"), NODE_CONSUMER_SCRIPT);
     await writeFile(join(consumer, "ts-consumer.ts"), TS_CONSUMER_SOURCE);
     await writeFile(join(consumer, "relay-consumer.ts"), RELAY_CONSUMER_SCRIPT);
-    await runBun(["install"], consumer);
+    await runConsumerInstall(consumer);
     return consumer;
   })();
   return consumerInstall;
@@ -396,31 +483,23 @@ async function reachableSpecifiers(packageRoot: string, entry: string): Promise<
 beforeAll(async () => {
   workDir = await mkdtemp(join(tmpdir(), "pohunek-pack-contract-"));
   outDir = join(workDir, "assets");
-  // Serves the asset whose name is the last URL path segment, like a GitHub
-  // release download URL (`.../releases/download/<tag>/<asset>`).
-  server = Bun.serve({
-    port: 0,
-    hostname: "127.0.0.1",
-    async fetch(request) {
-      const name = new URL(request.url).pathname.split("/").pop() ?? "";
-      const file = Bun.file(join(outDir, name));
-      if (!/^pohunek-ts-[a-z]+-[0-9A-Za-z.-]+\.tgz$/u.test(name) || !(await file.exists())) {
-        return new Response("not found", { status: 404 });
-      }
-      return new Response(file);
-    },
-  });
-  baseUrl = `http://127.0.0.1:${server.port}/releases/download/v${TEST_VERSION}`;
+  // The packed manifests embed the asset server's base URL, so the server
+  // starts (and fixes its port) before packing, is probed once the tarballs
+  // exist, and then stays up for the whole file: every consumer install
+  // below runs against it.
+  server = startAssetServer();
+  baseUrl = server.baseUrl;
   packed = await withinBudget("packing the release assets in beforeAll", PACK_TIMEOUT_MS, packRelease({
     version: TEST_VERSION,
     baseUrl,
     outDir,
     sourceDateEpoch: SOURCE_DATE_EPOCH,
   }));
+  await probeAssetServer(server);
 }, PACK_TIMEOUT_MS + STEP_REPORT_MARGIN_MS);
 
 afterAll(async () => {
-  await server?.stop(true);
+  await server?.stop();
   await rm(workDir, { recursive: true, force: true });
 });
 
@@ -559,6 +638,45 @@ describe("SDK release pack contract", () => {
     // (b) every documented entry point imports under Bun.
     const output = await runBun(["run", "consumer.ts"], consumer);
     expect(output).toContain("consumer-ok");
+  }, INSTALL_TIMEOUT_MS);
+
+  // Regression scenario for issue #2838: the consumer install must succeed
+  // even when the asset server answers its first tarball slowly. The
+  // scenario mirrors the consumer install above (same two URL tarballs,
+  // same dead registry) against the shared asset server with its first
+  // response delayed by SLOW_FIRST_RESPONSE_MS and the same capped network
+  // concurrency. On the pre-fix shape (concurrent resolver, no cap) a
+  // delayed first response made Bun 1.3.11 fail the install with
+  // `@pohunek/protocol@<url> failed to resolve` although the server served
+  // every tarball with 200.
+  test("a consumer install survives a slow first tarball response", async () => {
+    server!.armSlowFirstResponse(SLOW_FIRST_RESPONSE_MS);
+    const consumer = join(workDir, "consumer-slow");
+    await mkdir(consumer, { recursive: true });
+    await writeFile(
+      join(consumer, "package.json"),
+      JSON.stringify(
+        {
+          name: "pack-contract-consumer-slow",
+          private: true,
+          type: "module",
+          dependencies: {
+            "@pohunek/sdk": `${baseUrl}/pohunek-ts-sdk-${TEST_VERSION}.tgz`,
+            "@pohunek/testkit": `${baseUrl}/pohunek-ts-testkit-${TEST_VERSION}.tgz`,
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    await writeFile(join(consumer, "bunfig.toml"), `[install]\nregistry = "${DEAD_REGISTRY}"\n`);
+    await runConsumerInstall(consumer);
+    const lockfile = await readFile(join(consumer, "bun.lock"), "utf8");
+    expect(lockfile).toContain(`${baseUrl}/pohunek-ts-protocol-${TEST_VERSION}.tgz`);
+    const installedProtocol = JSON.parse(
+      await readFile(join(consumer, "node_modules", "@pohunek", "protocol", "package.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(installedProtocol["version"]).toBe(TEST_VERSION);
   }, INSTALL_TIMEOUT_MS);
 
   test("every entry point imports and runs under Node", async () => {
