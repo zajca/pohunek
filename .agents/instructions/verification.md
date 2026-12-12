@@ -865,7 +865,10 @@ back below the entry. The same `docs check` job runs
 `cargo xtask snapshot-append-only --base <the base commit>` beside it: the
 daemon fixture snapshots `features.txt`, `floor-rules.txt` and
 `descriptor-keys.txt` at the merge base must be a data-line prefix of the
-head files (comment and empty lines may change), so a row edited, moved,
+head files (comment and empty lines may change, except the
+`# landing block ends` marker of `descriptor-keys.txt`, which is a data
+line for this check because the descriptor guard derives the landing
+boundary from it), so a row edited, moved,
 inserted above or deleted together with its source fails even though the
 in-tree snapshot guard compares the edited pair; the scenarios live in
 `crates/xtask/tests/snapshot_append_only.rs`. A discard that cannot be avoided

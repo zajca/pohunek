@@ -8,7 +8,12 @@
 //! with rows only appended after it; for `features.txt` and `floor-rules.txt`
 //! it is the same rule over the whole file. Comment and empty lines are not
 //! data lines and may change, so a header comment can be edited while the
-//! rows stay append-only.
+//! rows stay append-only — with one exception: the `# landing block ends`
+//! marker of `descriptor-keys.txt` is a data line for this check, because
+//! the descriptor guard derives the landing boundary from that exact comment.
+//! Moving, deleting or duplicating it would silently reclassify landing rows
+//! as post-landing appends, so the prefix rule freezes its position among
+//! the data lines.
 //!
 //! A snapshot absent at the merge base passes with a note: the change that
 //! introduces it has nothing to be a prefix of. A missing head file fails, and
@@ -43,13 +48,26 @@ pub struct Options {
     pub base: Option<String>,
 }
 
-/// The data lines of a snapshot: every non-empty line that is not a comment.
+/// The comment that ends the landing block of `descriptor-keys.txt`; the
+/// descriptor guard derives the landing boundary from this exact line.
+pub const LANDING_MARKER: &str = "# landing block ends";
+
+/// The data lines of a snapshot: every non-empty line that is not a comment,
+/// plus — for `descriptor-keys.txt` only — the [`LANDING_MARKER`] line, whose
+/// position freezes the landing boundary the guard reads it from.
 #[must_use]
-pub fn data_lines(text: &str) -> Vec<&str> {
+pub fn data_lines<'a>(path: &str, text: &'a str) -> Vec<&'a str> {
+    let is_descriptor_keys = path.ends_with("descriptor-keys.txt");
     text.lines()
         .filter(|line| {
             let trimmed = line.trim_start();
-            !trimmed.is_empty() && !trimmed.starts_with('#')
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed.starts_with('#') {
+                return is_descriptor_keys && trimmed == LANDING_MARKER;
+            }
+            true
         })
         .collect()
 }
@@ -58,8 +76,8 @@ pub fn data_lines(text: &str) -> Vec<&str> {
 /// base data lines are a prefix of the head data lines.
 #[must_use]
 pub fn first_violation(path: &str, base: &str, head: &str) -> Option<String> {
-    let base_lines = data_lines(base);
-    let head_lines = data_lines(head);
+    let base_lines = data_lines(path, base);
+    let head_lines = data_lines(path, head);
     for (index, base_line) in base_lines.iter().enumerate() {
         let line_number = index + 1;
         match head_lines.get(index) {
@@ -68,14 +86,16 @@ pub fn first_violation(path: &str, base: &str, head: &str) -> Option<String> {
                 return Some(format!(
                     "{path}: data line {line_number} is `{head_line}`, the merge base has \
                      `{base_line}`.\n  Append new rows only; never edit, move or insert above \
-                     existing rows (comment and empty lines may change)."
+                     existing rows (comment and empty lines may change, except the \
+                     `# landing block ends` marker)."
                 ));
             }
             None => {
                 return Some(format!(
                     "{path}: data line {line_number} `{base_line}` is missing at HEAD; the \
                      head ends after {} data lines.\n  Append new rows only; never delete an \
-                     existing row (comment and empty lines may change).",
+                     existing row (comment and empty lines may change, except the \
+                     `# landing block ends` marker).",
                     head_lines.len()
                 ));
             }

@@ -162,7 +162,10 @@ version), so a table an earlier released change appended cannot pose as
 the new parent. The three snapshots (`features.txt`, `floor-rules.txt`,
 `descriptor-keys.txt`) are also append-only against the merge base:
 `cargo xtask snapshot-append-only` in the `docs` CI job requires every
-data row at the merge base to be a prefix of the head file, so editing a
+data row at the merge base to be a prefix of the head file (the
+`# landing block ends` marker counts as a data row for
+`descriptor-keys.txt`, because the guard derives the landing boundary
+from it), so editing a
 row together with its source, moving a landing row, or inserting above
 one fails even though the in-tree guards compare the edited tree. The
 guard is a compile-time/test-time schema snapshot in the style of the

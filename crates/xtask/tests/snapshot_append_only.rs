@@ -14,6 +14,7 @@ use std::fs;
 
 use pohunek_test_support::env::TestEnv;
 use xtask::append_only::{data_lines, first_violation, run, Options, SNAPSHOTS};
+
 use xtask::XtaskError;
 
 /// The three snapshots as the base commit holds them.
@@ -195,10 +196,52 @@ fn a_snapshot_absent_at_the_base_passes() {
 }
 
 #[test]
+fn a_moved_or_deleted_landing_marker_fails() {
+    // R6 (review round 1): `# landing block ends` is a data line for
+    // descriptor-keys.txt, because the descriptor guard derives the landing
+    // boundary from that exact comment. Moving it to the top would
+    // reclassify every landing row as a post-landing append; deleting it
+    // sets the landing end to 0 and disables the post-landing rules.
+    let moved_repo = Repo::new();
+    let moved = BASE_DESCRIPTOR.replace("# landing block ends\n", "");
+    let moved = format!("# landing block ends\n{moved}");
+    assert_ne!(moved, BASE_DESCRIPTOR);
+    let verdict = committed(&moved_repo, SNAPSHOTS[2], &moved);
+    assert!(
+        matches!(verdict, Err(XtaskError::ExitCode(1))),
+        "a moved landing marker fails: {verdict:?}"
+    );
+
+    let deleted_repo = Repo::new();
+    let deleted = BASE_DESCRIPTOR.replace("# landing block ends\n", "");
+    assert_ne!(deleted, BASE_DESCRIPTOR);
+    let verdict = committed(&deleted_repo, SNAPSHOTS[2], &deleted);
+    assert!(
+        matches!(verdict, Err(XtaskError::ExitCode(1))),
+        "a deleted landing marker fails: {verdict:?}"
+    );
+}
+
+#[test]
 fn data_lines_skip_comments_and_blanks() {
     let text = "# header\n\n  \nalpha-v1 0.38.0\n# comment\nbeta-v1 0.39.0\n";
-    assert_eq!(data_lines(text), vec!["alpha-v1 0.38.0", "beta-v1 0.39.0"]);
+    assert_eq!(
+        data_lines(SNAPSHOTS[0], text),
+        vec!["alpha-v1 0.38.0", "beta-v1 0.39.0"]
+    );
+    let descriptor = "# landing block ends\na\nb\n";
+    assert_eq!(
+        data_lines(SNAPSHOTS[2], descriptor),
+        vec!["# landing block ends", "a", "b"]
+    );
     assert_eq!(first_violation("p", "a\nb\n", "a\nb\nc\n"), None);
     assert!(first_violation("p", "a\nb\n", "a\nx\n").is_some());
     assert!(first_violation("p", "a\nb\n", "a\n").is_some());
+    // The marker counts only for descriptor-keys.txt.
+    assert!(first_violation(
+        SNAPSHOTS[2],
+        "a\n# landing block ends\n",
+        "# landing block ends\na\n"
+    )
+    .is_some());
 }

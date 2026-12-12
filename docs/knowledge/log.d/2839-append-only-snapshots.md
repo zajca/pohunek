@@ -4,7 +4,9 @@
   file-size ratchet with the same per-event merge base: every data line of
   `features.txt`, `floor-rules.txt` and `descriptor-keys.txt` at the merge
   base must be a prefix of the head file (comment and empty lines may
-  change), so a row edited, moved, inserted above or deleted together with
+  change, except the `# landing block ends` marker, which is a data line
+  for `descriptor-keys.txt` because the guard derives the landing
+  boundary from it), so a row edited, moved, inserted above or deleted together with
   its source fails although the in-tree snapshot guards compare only the
   edited tree. For `descriptor-keys.txt` the landing block is that prefix
   and later rows are only appended.
