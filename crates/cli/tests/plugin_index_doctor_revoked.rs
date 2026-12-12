@@ -242,3 +242,76 @@ async fn a_revoked_version_admitted_only_under_another_digest_uninstalls_first()
     assert_eq!(status, "ok", "{detail}");
     assert_eq!(code, 0, "{detail}");
 }
+
+/// When the admitted higher version is already installed, installing by
+/// id is an accepted no-op and doctor names selecting that digest, the
+/// selector that stays unambiguous; the named sequence must succeed on
+/// the same state.
+#[tokio::test]
+async fn a_revoked_version_with_a_higher_admitted_already_installed_selects_by_digest() {
+    let rig = Rig::start().await;
+    rig.publish(&[rig.listing("0.1.0"), rig.listing("0.2.0")]);
+    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.2.0"]);
+    // Install 0.1.0 too, then select it: the delisted-to-be version is
+    // selected while the admitted higher one is already installed.
+    let (code, document) = rig
+        .install(&format!("{PACKAGE_ID}@0.1.0"), &["--yes"])
+        .await;
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.2.0"]);
+    let (code, document) = rig
+        .install
+        .json(&["plugin", "select", PACKAGE_ID, "--version", "0.1.0"])
+        .await;
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.1.0"]);
+    let higher = rig
+        .install
+        .packages()
+        .await
+        .into_iter()
+        .find(|package| package["package"]["version"] == "0.2.0")
+        .expect("the higher admitted version is installed");
+    let higher_selector = higher["digest"]
+        .as_str()
+        .expect("digest")
+        .strip_prefix("sha256:")
+        .expect("digest prefix")
+        .to_owned();
+    // De-admit 0.1.0; the index still admits the installed 0.2.0.
+    rig.publish(&[rig.listing("0.2.0")]);
+    rig.refresh().await;
+
+    let (code, status, detail) = rig.doctor_index().await;
+
+    assert_eq!(status, "fail", "{detail}");
+    assert!(
+        detail.contains(&format!("pohunek plugin install {PACKAGE_ID} --yes")),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "pohunek plugin select {PACKAGE_ID} --digest {higher_selector}"
+        )),
+        "{detail}"
+    );
+    assert_ne!(code, 0, "a failed check fails doctor");
+
+    // The named sequence is accepted: install by id is a no-op for the
+    // already-installed digest, then select by digest moves the
+    // selection and clears the fail.
+    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.1.0"]);
+    let (code, document) = rig
+        .install
+        .json(&["plugin", "select", PACKAGE_ID, "--digest", &higher_selector])
+        .await;
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(rig.selected_versions().await, ["0.2.0"]);
+    let (code, status, detail) = rig.doctor_index().await;
+    assert_eq!(status, "ok", "{detail}");
+    assert_eq!(code, 0, "{detail}");
+}

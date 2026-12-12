@@ -1476,6 +1476,9 @@ fn plugin_index_check(
 /// - an admitted version above the selected one is installed by id
 ///   (which picks the highest admitted version) and selected by version,
 ///   because `plugin update` takes an archive path, not a package id;
+///   when the admitted digest is already installed, it is selected by
+///   digest instead, because selecting by version alone is refused as
+///   ambiguous whenever another digest of the same version is installed;
 /// - an admitted equal version under another digest first uninstalls the
 ///   delisted digest by digest selector, then installs by id and selects
 ///   by version, because the registry refuses a second digest of an
@@ -1497,6 +1500,12 @@ fn revoked_detail(
     ver: &str,
     digest: &package::PackageDigest,
 ) -> String {
+    // Uninstalling a digest a session or profile still references is
+    // refused (`StillReferenced`), so every detail that names uninstalling
+    // the delisted digest carries this clause.
+    const REFERENCED_CLAUSE: &str =
+        "If a session or profile still references the delisted digest, \
+        remove the profile pin or end the session that uses it first";
     let core = semver::Version::parse(env!("CARGO_PKG_VERSION"))
         .ok()
         .map(|parsed| semver::Version::new(parsed.major, parsed.minor, parsed.patch));
@@ -1520,11 +1529,12 @@ fn revoked_detail(
     if let (Some((highest, entry)), Some(selected)) = (&highest_semantic, &selected) {
         if highest.cmp_precedence(selected).is_lt() {
             let lower = entry.version.as_str();
+            let select = select_command(state, id, entry);
             return format!(
                 "package_revoked: {id}@{ver}: the index admits only {lower} for this host; \
                  `pohunek plugin update` does not downgrade, so run \
                  `pohunek plugin install {id}@{lower} --yes`, then \
-                 `pohunek plugin select {id} --version {lower}`, or remove it"
+                 `{select}`, or remove it"
             );
         }
     }
@@ -1538,14 +1548,14 @@ fn revoked_detail(
             return format!(
                 "package_revoked: {id}@{ver}: run `pohunek plugin uninstall {id} --digest {old} --yes`, then \
                  `pohunek plugin install {id} --yes`, then \
-                 `pohunek plugin select {id} --version {}`, or remove it",
+                 `pohunek plugin select {id} --version {}`, or remove it. {REFERENCED_CLAUSE}",
                 entry.version
             );
         }
+        let select = select_command(state, id, entry);
         return format!(
             "package_revoked: {id}@{ver}: run `pohunek plugin install {id} --yes`, then \
-             `pohunek plugin select {id} --version {}`, or remove it",
-            entry.version
+             `{select}`, or remove it"
         );
     }
     // No admitted version this install by id could pick: a non-semantic
@@ -1573,13 +1583,40 @@ fn revoked_detail(
             "package_revoked: {id}@{ver}: the index admits no other version for this host; \
              select the installed admitted version with \
              `pohunek plugin select {id} --digest {}`, or remove it with \
-             `pohunek plugin uninstall {id} --version {ver} --yes`",
+             `pohunek plugin uninstall {id} --version {ver} --yes`. {REFERENCED_CLAUSE}",
             digest_selector(other.as_str())
         ),
         _ => format!(
             "package_revoked: {id}@{ver}: the index admits no version for this host; \
-             remove it with `pohunek plugin uninstall {id} --version {ver} --yes`"
+             remove it with `pohunek plugin uninstall {id} --version {ver} --yes`. {REFERENCED_CLAUSE}"
         ),
+    }
+}
+
+/// The `plugin select` command naming the admitted `entry`.
+///
+/// Selecting by version is refused as ambiguous when another installed
+/// digest carries the same exact version string, so when the admitted
+/// digest is already installed the command selects by digest instead. The
+/// registry record rejects a second digest of an installed id and version,
+/// so the clash is reachable only defensively; the already-installed
+/// admitted digest is an ordinary install no-op.
+fn select_command(
+    state: &package::registry::RegistryState,
+    id: &str,
+    entry: &package::IndexEntry,
+) -> String {
+    let admitted_installed = state
+        .packages()
+        .iter()
+        .any(|record| record.digest() == &entry.digest);
+    if admitted_installed {
+        format!(
+            "pohunek plugin select {id} --digest {}",
+            digest_selector(entry.digest.as_str())
+        )
+    } else {
+        format!("pohunek plugin select {id} --version {}", entry.version)
     }
 }
 
@@ -1638,6 +1675,60 @@ mod tests {
         );
         let plain = integration_agent_check(&diagnosis, None);
         assert!(plain.detail.ends_with("`."), "{}", plain.detail);
+    }
+
+    /// A higher admitted version already installed beside another digest
+    /// of the same version is selected by digest, never by the ambiguous
+    /// version selector. The registry rejects that two-digest state, so
+    /// the records are deserialised directly to exercise the defensive
+    /// branch in `revoked_detail`.
+    #[test]
+    fn revoked_detail_selects_by_digest_when_a_higher_admitted_is_installed_beside_a_clash() {
+        let delisted = "0".repeat(64);
+        let admitted = "1".repeat(64);
+        let clash = "2".repeat(64);
+        let record = |digest: &str, version: &str, manifest: &str| {
+            format!(
+                r#"{{"digest":"sha256:{digest}","identity":{{"id":"pohunek.runtime.example","version":"{version}"}},"source":"official","provenance":"index","manifest":"{manifest}","installed_at_unix_seconds":1,"enabled":true}}"#
+            )
+        };
+        let packages = [
+            record(&delisted, "0.1.0", &"3".repeat(64)),
+            record(&admitted, "0.2.0", &"4".repeat(64)),
+            record(&clash, "0.2.0", &"5".repeat(64)),
+        ]
+        .join(",");
+        let json = format!(
+            "{{\"schema\":2,\"generation\":4,\"packages\":[{packages}],\"selected\":{{\"pohunek.runtime.example\":\"sha256:{delisted}\"}}}}"
+        );
+        let state: package::registry::RegistryState =
+            serde_json::from_str(&json).expect("state deserialises");
+        let platform = package::host_platform().expect("host platform");
+        let admitted_entry = package::IndexEntry {
+            package_id: protocol::PackageId::parse("pohunek.runtime.example").expect("id"),
+            kind: None,
+            runtime_id: None,
+            version: protocol::PackageVersion::parse("0.2.0").expect("version"),
+            digest: protocol::PackageDigest::parse(&format!("sha256:{admitted}")).expect("digest"),
+            url: "https://example.invalid/pkg.tar.zst".to_owned(),
+            platforms: vec![platform],
+            core: ">=0.0.0".to_owned(),
+        };
+        let delisted_digest =
+            protocol::PackageDigest::parse(&format!("sha256:{delisted}")).expect("digest");
+        let detail = revoked_detail(
+            std::slice::from_ref(&admitted_entry),
+            &state,
+            "pohunek.runtime.example",
+            "0.1.0",
+            &delisted_digest,
+        );
+        assert!(
+            detail.contains(&format!(
+                "pohunek plugin select pohunek.runtime.example --digest {admitted}"
+            )),
+            "{detail}"
+        );
     }
 
     fn placement(outcome: &str, comm: &str) -> (protocol::SessionId, protocol::SessionPlacement) {

@@ -6,7 +6,8 @@
   `pohunek plugin install <id>@<highest admitted> --yes` followed by
   `pohunek plugin select <id> --version <highest admitted>` and notes that
   `pohunek plugin update` does not downgrade. An admitted equal or higher
-  version names install by id and select by version, and an empty admitted
+  version names install by id and select by version (by digest when the
+  admitted digest is already installed), and an empty admitted
   set names uninstalling the delisted version (#2866). The admitted predicate is the plugin
   index selection predicate (`IndexEntry::supports`) with the daemon's own
   version reduced to its release triple, so a pre-release daemon matches

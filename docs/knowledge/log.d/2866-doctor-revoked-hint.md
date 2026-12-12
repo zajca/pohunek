@@ -6,11 +6,17 @@
   `pohunek plugin install <id> --yes` followed by
   `pohunek plugin select <id> --version <highest admitted>`, never
   `pohunek plugin update <id>` (which takes an archive path and a trust
-  flag and does not parse). When the highest admitted version equals the
+  flag and does not parse; when that admitted digest is already
+  installed, the select names the digest, because selecting by version
+  is refused as ambiguous whenever another digest of the same version is
+  installed. When the highest admitted version equals the
   selected one under another digest, the detail names
   `pohunek plugin uninstall <id> --digest <delisted digest> --yes` first,
   then the same install and select, because the registry refuses a second
   digest of an installed id and version (`package_identity_installed`).
+  A detail naming uninstalling a delisted digest adds that the profile
+  pin or the session using it must be removed first, because uninstall is
+  refused while referenced.
   When the verified index admits no version for this host, the detail says
   so and names `pohunek plugin uninstall <id> --version <delisted version>
   --yes`, or selecting another installed admitted version by its digest

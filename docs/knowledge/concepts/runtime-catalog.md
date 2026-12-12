@@ -560,9 +560,13 @@ lower versions for this host's core and platform, the fail detail names
 `pohunek plugin select <id> --version <highest admitted>` instead of `pohunek plugin update`,
 which refuses a downgrade; when it admits a higher version, the detail names
 `pohunek plugin install <id> --yes` followed by `pohunek plugin select <id> --version <highest
-admitted>` (an equal admitted version under another digest names
+admitted>` (when that admitted digest is already installed, the select names the digest,
+because selecting by version is refused as ambiguous whenever another digest of the same
+version is installed; an equal admitted version under another digest names
 `pohunek plugin uninstall <id> --digest <delisted digest> --yes` first, because the registry
-refuses a second digest of an installed id and version); when it admits no version for this
+refuses a second digest of an installed id and version; a detail naming uninstalling a
+delisted digest a session or profile still references adds that the profile pin or the
+session using it must be removed first); when it admits no version for this
 host, the detail names uninstalling the delisted version by version, or selecting another
 installed admitted version by its digest; catalog-provenance bundled runtimes are never
 checked here), or
