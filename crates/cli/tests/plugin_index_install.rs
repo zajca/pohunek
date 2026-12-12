@@ -40,7 +40,7 @@ use serde_json::Value;
 use super::plugin_catalog_install::{Anchor, Channel, Install};
 
 /// Package id and runtime id of the indexed fixture package.
-const PACKAGE_ID: &str = "pohunek.runtime.idxfix";
+pub(super) const PACKAGE_ID: &str = "pohunek.runtime.idxfix";
 const RUNTIME: &str = "idxfix";
 
 /// Program the fixture runtime launches; it only has to exist.
@@ -163,7 +163,7 @@ fn archive_of(package: &str, runtime: &str, version: &str) -> Archive {
 }
 
 /// What the signed index lists for one archive.
-struct Listing {
+pub(super) struct Listing {
     archive: Archive,
     package: &'static str,
     runtime: &'static str,
@@ -521,14 +521,14 @@ fn write_response(
 }
 
 /// A daemon with the index channel, the signing keys and a loopback server.
-struct Rig {
-    install: Install,
+pub(super) struct Rig {
+    pub(super) install: Install,
     keys: Keys,
     server: Server,
 }
 
 impl Rig {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let keys = Keys::new();
         let channel = keys.channel();
         let install = Install::start_with_channel(
@@ -547,7 +547,7 @@ impl Rig {
     }
 
     /// Serves `listings` as the signed index and each archive at `/<version>.tar.zst`.
-    fn publish(&self, listings: &[Listing]) {
+    pub(super) fn publish(&self, listings: &[Listing]) {
         let entries: Vec<_> = listings.iter().map(Listing::entry).collect();
         self.server
             .set(INDEX_PATH, Route::Body(self.keys.signed(entries.clone())));
@@ -570,7 +570,7 @@ impl Rig {
     }
 
     /// A listing whose archive is served by this rig's server.
-    fn listing(&self, version: &'static str) -> Listing {
+    pub(super) fn listing(&self, version: &'static str) -> Listing {
         Listing::new(version, self.server.url(&archive_path(version)))
     }
 
@@ -579,7 +579,7 @@ impl Rig {
     }
 
     /// `pohunek plugin install <arguments> --index-url <server> --yes --json`.
-    async fn install(&self, source: &str, extra: &[&str]) -> (i32, Value) {
+    pub(super) async fn install(&self, source: &str, extra: &[&str]) -> (i32, Value) {
         let url = self.index_url();
         let mut arguments = vec!["plugin", "install", source, "--index-url", &url];
         arguments.extend_from_slice(extra);
@@ -737,7 +737,7 @@ impl Rig {
     }
 
     /// A refresh from the schema 1 document that must succeed.
-    async fn refresh(&self) -> Value {
+    pub(super) async fn refresh(&self) -> Value {
         let (code, document) = self.refresh_from(&self.index_url(), &[]).await;
         assert_eq!(code, 0, "{document}");
         document
@@ -771,7 +771,7 @@ impl Rig {
     }
 
     /// The `plugin_index` check of `pohunek doctor`: exit code, status, detail.
-    async fn doctor_index(&self) -> (i32, String, String) {
+    pub(super) async fn doctor_index(&self) -> (i32, String, String) {
         let (code, document) = self.install.json(&["doctor"]).await;
         let check = document["ok"]["checks"]
             .as_array()
@@ -831,7 +831,7 @@ impl Rig {
     }
 
     /// Versions of the installed packages, selected ones marked.
-    async fn selected_versions(&self) -> Vec<String> {
+    pub(super) async fn selected_versions(&self) -> Vec<String> {
         self.install
             .packages()
             .await
@@ -2225,82 +2225,6 @@ async fn delisting_an_installed_package_fails_doctor_and_keeps_it_serving() {
     assert_eq!(packages.len(), 1, "{packages:?}");
     assert_eq!(packages[0]["enabled"], true);
     assert_eq!(packages[0]["selected"], true);
-}
-
-/// When the index admits only a lower version for this host, doctor names
-/// installing that version and selecting it, because `plugin update` refuses
-/// a downgrade; the named sequence must succeed on the same state.
-#[tokio::test]
-async fn a_revoked_version_with_only_a_lower_admitted_installs_and_selects_it() {
-    let rig = Rig::start().await;
-    rig.publish(&[rig.listing("0.2.0")]);
-    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
-    assert_eq!(code, 0, "{document}");
-    assert_eq!(rig.selected_versions().await, ["0.2.0"]);
-    // De-admit 0.2.0; the index now admits only the lower 0.1.0 for this host.
-    rig.publish(&[rig.listing("0.1.0")]);
-    rig.refresh().await;
-
-    let (code, status, detail) = rig.doctor_index().await;
-
-    assert_eq!(status, "fail", "{detail}");
-    assert!(
-        detail.contains("the index admits only 0.1.0 for this host"),
-        "{detail}"
-    );
-    assert!(detail.contains("does not downgrade"), "{detail}");
-    assert!(
-        detail.contains(&format!("pohunek plugin install {PACKAGE_ID}@0.1.0 --yes")),
-        "{detail}"
-    );
-    assert!(
-        detail.contains(&format!(
-            "pohunek plugin select {PACKAGE_ID} --version 0.1.0"
-        )),
-        "{detail}"
-    );
-    assert_ne!(code, 0, "a failed check fails doctor");
-
-    // The named sequence is accepted: install leaves 0.2.0 selected, then
-    // select moves the selection to the admitted lower version.
-    let (code, document) = rig
-        .install(&format!("{PACKAGE_ID}@0.1.0"), &["--yes"])
-        .await;
-    assert_eq!(code, 0, "{document}");
-    assert_eq!(rig.selected_versions().await, ["0.2.0"]);
-    let (code, document) = rig
-        .install
-        .json(&["plugin", "select", PACKAGE_ID, "--version", "0.1.0"])
-        .await;
-    assert_eq!(code, 0, "{document}");
-    assert_eq!(rig.selected_versions().await, ["0.1.0"]);
-    let (code, status, detail) = rig.doctor_index().await;
-    assert_eq!(status, "ok", "{detail}");
-    assert_eq!(code, 0, "{detail}");
-}
-
-/// When the index admits a higher version, doctor keeps the `plugin update`
-/// hint for the revoked selected version.
-#[tokio::test]
-async fn a_revoked_version_with_a_higher_admitted_keeps_the_update_hint() {
-    let rig = Rig::start().await;
-    rig.publish(&[rig.listing("0.1.0")]);
-    let (code, document) = rig.install(PACKAGE_ID, &["--yes"]).await;
-    assert_eq!(code, 0, "{document}");
-    // De-admit 0.1.0; the index now admits only the higher 0.2.0 for this host.
-    rig.publish(&[rig.listing("0.2.0")]);
-    rig.refresh().await;
-
-    let (code, status, detail) = rig.doctor_index().await;
-
-    assert_eq!(status, "fail", "{detail}");
-    assert!(
-        detail.contains(&format!("run `pohunek plugin update {PACKAGE_ID}`")),
-        "{detail}"
-    );
-    assert!(!detail.contains("plugin install"), "{detail}");
-    assert!(!detail.contains("plugin select"), "{detail}");
-    assert_ne!(code, 0, "a failed check fails doctor");
 }
 
 impl Rig {
