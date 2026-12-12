@@ -16,11 +16,16 @@
 //! digest before it parses the descriptor, and it prints only the two bounds,
 //! never a descriptor value.
 //!
-//! The floor is the highest of the first index core, the `since` of every
-//! feature in the descriptor's `requires`, the first core accepting the
-//! descriptor's `runtime_api` generation, and every row of
+//! The floor of a runtime entry is the highest of the first index core, the
+//! `since` of every feature in the descriptor's `requires`, the first core
+//! accepting the descriptor's `runtime_api` generation, and every row of
 //! `fixtures/floor-rules.txt` whose condition the descriptor or its detection
-//! manifest meets. Both snapshots are the daemon's, embedded with
+//! manifest meets. The floor of a context entry is the higher of the first
+//! context index core and the core minor of its `[source] built_with`, which
+//! for a context entry states the core whose content the bundle describes;
+//! its stage also refuses a package version whose major.minor differs from
+//! `built_with` and a range that admits the next major after `built_with`.
+//! Both snapshots are the daemon's, embedded with
 //! `include_str!`, so the stage judges with the data of the core tag it was
 //! built at. The check is necessary conditions recorded as data; it does not
 //! run the floor core's loader. The pinned core's loader runs in the workflow's
@@ -136,8 +141,9 @@ pub(crate) enum Predicate {
     /// Refused when the core range admits a core below the first index core.
     CoreLowerBound,
     /// Refused when the core range admits a core below the computed floor of
-    /// the entry's archive, or when the archive does not verify against the
-    /// entry's digest.
+    /// the entry's archive, when a context entry's package version or core
+    /// range does not track its `built_with` minor, or when the archive does
+    /// not verify against the entry's digest.
     CoreFloor,
 }
 
@@ -691,8 +697,12 @@ fn rule_floor(
 ///
 /// The archive verifies against the entry's digest before anything is
 /// parsed, and a mismatch is refused with this stage's predicate. A context
-/// entry has no runtime descriptor: its floor is the first context index
-/// core, and the archive is not opened.
+/// entry has no runtime descriptor and its archive is not opened: its floor
+/// is the higher of the first context index core and the core minor of its
+/// `built_with`. The context branch also refuses a package version whose
+/// major.minor differs from `built_with` and a range that admits the next
+/// major after `built_with`, so the signed range states the core the
+/// bundle's content describes and reaches no further than that major.
 fn core_floor(
     added: &EntryFile,
     core_version: &Version,
@@ -722,17 +732,7 @@ fn core_floor(
     }
     let lower = lower_bound_of(&requirement);
     if added.kind() == IndexEntryKind::Context {
-        if lower < FIRST_CONTEXT_INDEX_CORE {
-            return Err(refuse(
-                Predicate::CoreFloor,
-                format!(
-                    "core range admits {lower}, below the computed floor {FIRST_CONTEXT_INDEX_CORE} (no descriptor rules)"
-                ),
-            ));
-        }
-        return Ok(format!(
-            "core floor ok: lower_bound={lower} computed_floor={FIRST_CONTEXT_INDEX_CORE} (no descriptor rules)\n"
-        ));
+        return context_core_floor(added, &requirement, &lower);
     }
     let computed = computed_floor(added, archive)?;
     if lower < computed.floor {
@@ -747,6 +747,80 @@ fn core_floor(
     Ok(format!(
         "core floor ok: lower_bound={lower} computed_floor={}\n",
         computed.floor
+    ))
+}
+
+/// The context branch of the `core-floor` stage: a context package has no
+/// runtime descriptor, so its content floor is the core minor its
+/// `built_with` names (never below the first context index core), its
+/// package version's major.minor is that same minor, and its range excludes
+/// the next major after `built_with`. `built_with` was validated as a
+/// release tag `vX.Y.Z` when the entry file was read, but the validator
+/// admits a leading zero and an over-long number, so an unparsable tag is
+/// refused here under this stage's predicate instead of panicking.
+fn context_core_floor(
+    added: &EntryFile,
+    requirement: &semver::VersionReq,
+    lower: &Version,
+) -> Result<String, XtaskError> {
+    let built_with = added
+        .source
+        .built_with
+        .strip_prefix('v')
+        .and_then(release_version)
+        .ok_or_else(|| {
+            refuse(
+                Predicate::CoreFloor,
+                format!(
+                    "built_with `{}` is not a release version and cannot state the content floor",
+                    added.source.built_with
+                ),
+            )
+        })?;
+    let content_floor = Version::new(built_with.major, built_with.minor, 0);
+    let computed = content_floor.max(FIRST_CONTEXT_INDEX_CORE);
+    if lower < &computed {
+        return Err(refuse(
+            Predicate::CoreFloor,
+            format!(
+                "core range admits {lower}, below the computed floor {computed} (built_with {})",
+                added.source.built_with
+            ),
+        ));
+    }
+    let version = release_version(added.version.as_str()).ok_or_else(|| {
+        refuse(
+            Predicate::CoreFloor,
+            format!(
+                "package version `{}` is not a release version and cannot track built_with {}",
+                added.version, added.source.built_with
+            ),
+        )
+    })?;
+    if (version.major, version.minor) != (built_with.major, built_with.minor) {
+        return Err(refuse(
+            Predicate::CoreFloor,
+            format!(
+                "package version {} does not track built_with {}: the major.minor must match",
+                added.version, added.source.built_with
+            ),
+        ));
+    }
+    // The ceiling is the exclusive upper bound of the range: no comparator
+    // may admit the next major after `built_with`, which would serve the
+    // bundle to a core major it was never built for.
+    let next_major = Version::new(built_with.major.saturating_add(1), 0, 0);
+    if requirement.matches(&next_major) {
+        return Err(refuse(
+            Predicate::CoreFloor,
+            format!(
+                "core range admits {next_major}, the next major after built_with {}; the range must exclude it",
+                added.source.built_with
+            ),
+        ));
+    }
+    Ok(format!(
+        "core floor ok: lower_bound={lower} computed_floor={computed} (no descriptor rules)\n"
     ))
 }
 
