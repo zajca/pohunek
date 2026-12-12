@@ -16,14 +16,24 @@
 //! and F1 cases; the reconnect modes cover zajca/pohunek#2440 (a session
 //! removed before or during a reconnect must end the attach at once, while a
 //! daemon restart is still retried until the window ends).
+//!
+//! The two refusal-only modes collect the CLI's output through pipes, not a
+//! PTY: those scenarios never drive terminal behavior, and a PTY master that
+//! is read only after the slave closed loses unread output on macOS (the
+//! first read returns `EIO` and discards the buffered line), which flaked
+//! zajca/pohunek#2865 with an empty refusal text. Pipe reads retain buffered
+//! bytes until EOF on every platform.
+
+// Rust guideline compliant 2026-12-12
 
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -44,6 +54,9 @@ const TERMINAL_ROWS: u16 = 24;
 
 /// Terminal width of the PTY scenario.
 const TERMINAL_COLS: u16 = 80;
+
+/// Read buffer for the threads that collect a piped CLI's output.
+const PIPE_READ_CHUNK: usize = 4096;
 
 /// Mode of the runtime directory the client expects to be owner-private.
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -89,7 +102,8 @@ enum Mode {
     #[default]
     RefusedReattach,
     /// A first attach to a missing session: refused with
-    /// `session_not_found`, surfaced unchanged (non-zero exit).
+    /// `session_not_found`, surfaced unchanged (non-zero exit). Run through
+    /// pipes instead of a PTY; see the file header (zajca/pohunek#2865).
     RefuseFirstAttach,
     /// #2440 R2: after the stream EOF `session.detach` is answered
     /// normally; the first post-EOF `session.inspect` is answered with
@@ -108,6 +122,8 @@ enum Mode {
     /// client must report that typed error rather than reading the `{` as a
     /// frame length. The terminal-mode half of the sequence (a dropped resumed
     /// stream that keeps the terminal) is not exercised by this fixture mode.
+    /// Run through pipes instead of a PTY; see the file header
+    /// (zajca/pohunek#2865).
     RefuseRedeem,
     /// #2440 T3: after the stream EOF the fixture drops the accepted
     /// probe connection without a reply while it has not seen the
@@ -241,6 +257,99 @@ impl Drop for CliProcess {
     }
 }
 
+/// Runs a refusal-only scenario through pipes and returns the CLI's exit
+/// status, combined output, and the fixture record.
+///
+/// The attach is refused before any stream opens, so the CLI never needs a
+/// terminal: raw mode is skipped for a non-TTY stdin, no terminal size is
+/// read, and the refusal is rendered to stderr. Pipes keep the rendered line
+/// until EOF even when the reader threads only run after the CLI exited,
+/// unlike a PTY master on macOS (zajca/pohunek#2865). The readers are joined
+/// before the output is read, so the assertion never races a late chunk.
+fn piped_refusal_scenario(mode: Mode) -> (bool, String, Fixture) {
+    let env = TestEnv::new().expect("create the hermetic test environment");
+    let root = env.root().to_path_buf();
+    for directory in ["run/pohunek", "state/pohunek", "home"] {
+        fs::create_dir_all(root.join(directory)).expect("create the test directory");
+    }
+    let config_dir = env.config_home().join("pohunek");
+    fs::create_dir_all(&config_dir).expect("create the config directory");
+    for directory in ["run/pohunek", "state/pohunek"] {
+        fs::set_permissions(
+            root.join(directory),
+            fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .expect("make the directory owner-private");
+    }
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(CONFIG_DIR_MODE))
+        .expect("make the config directory owner-private");
+    fs::write(
+        config_dir.join("attach.conf"),
+        format!(
+            "attach_reconnect_seconds = {RECONNECT_WINDOW_SECONDS}\n\
+             attach_reconnect_interval_seconds = {RECONNECT_INTERVAL_SECONDS}\n\
+             attach_reconnect_max_attempts = {RECONNECT_MAX_ATTEMPTS}\n"
+        ),
+    )
+    .expect("write the attach reconnect settings");
+    let socket = root.join("run/pohunek/daemon.sock");
+    let fixture = Fixture {
+        mode: Arc::new(Mutex::new(mode)),
+        socket_path: Arc::new(Mutex::new(socket.clone())),
+        ..Fixture::default()
+    };
+    serve_fixture_daemon(&socket, &fixture);
+    let mut command = env.command(pohunek_test_support::bin_exe("pohunek"));
+    command.arg("attach");
+    command.arg(SESSION_ID);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("start the attach");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let stdout_thread = spawn_pipe_reader(stdout, Arc::clone(&output));
+    let stderr_thread = spawn_pipe_reader(stderr, Arc::clone(&output));
+    // The refused attach ends on its own: the refusal leaves the reconnect
+    // loop at once, and the exit is the happens-before edge that makes the
+    // joined pipe output final.
+    let status = poll_until("the attach client to exit after the refusal", || {
+        child.try_wait().expect("poll the attach client")
+    });
+    let exited_zero = status.success();
+    stdout_thread.join().expect("join the stdout reader");
+    stderr_thread.join().expect("join the stderr reader");
+    let _env = env;
+    let bytes = output.lock().expect("output lock").clone();
+    (
+        exited_zero,
+        String::from_utf8_lossy(&bytes).into_owned(),
+        fixture,
+    )
+}
+
+/// Spawns a thread that drains one pipe into the shared output buffer until
+/// EOF, so buffered bytes survive the writer's exit on every platform.
+fn spawn_pipe_reader(
+    mut pipe: impl Read + Send + 'static,
+    output: Arc<Mutex<Vec<u8>>>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buffer = [0_u8; PIPE_READ_CHUNK];
+        while let Ok(read) = pipe.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            output
+                .lock()
+                .expect("output lock")
+                .extend_from_slice(&buffer[..read]);
+        }
+    })
+}
+
 /// Starts a real `pohunek attach` against the fixture daemon on a PTY and
 /// returns its exit status, combined output, and the fixture record.
 ///
@@ -255,6 +364,9 @@ impl Drop for CliProcess {
     reason = "the fixture answers every method inline, including the restart modes"
 )]
 fn attach_scenario(mode: Mode) -> (bool, String, Fixture) {
+    if matches!(mode, Mode::RefuseFirstAttach | Mode::RefuseRedeem) {
+        return piped_refusal_scenario(mode);
+    }
     let env = TestEnv::new().expect("create the hermetic test environment");
     let root = env.root().to_path_buf();
     for directory in ["run/pohunek", "state/pohunek", "home"] {
@@ -1445,5 +1557,3 @@ fn a_refused_confirm_connection_ends_through_the_reconnect_budget() {
         fixture.methods()
     );
 }
-
-// Rust guideline compliant 2026-06-26
