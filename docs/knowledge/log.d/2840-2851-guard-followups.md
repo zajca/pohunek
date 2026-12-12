@@ -8,8 +8,12 @@
   serde enums, so no recorder drive could see the domain: a new id without
   a `Value` gate and its row now fires C1, a removed id fires C2, and a
   gated id's row naming a feature without a covering `Value` gate fires
-  C5. An ungated id names `baseline` anywhere in the file; every other
-  post-marker `baseline` row is still refused.
+  C5. Only the six ungated ids that predate the guard
+  (`BASELINE_VARIANT_IDS`: `hermes-hook-v1`, `codex-hook-v1`,
+  `claude-hook-v1`, `jsonl-head-v1`, `semver-v1`, `semver-line-v1`) may
+  name `baseline` after the landing marker; a new compiled id needs a
+  `Value` gate and a feature row, and every other post-marker `baseline`
+  row is refused (C5).
 - `cargo xtask snapshot-append-only` refuses a `features.txt` row a change
   appends whose `since` is not strictly greater than the highest released
   `v*` tag. Every `v<semver>` tag in the local repository counts,

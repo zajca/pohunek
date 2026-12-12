@@ -153,8 +153,11 @@ the compiled hook schemas drive), `transcripts.parser` (every compiled
 semver parsers). The guard feeds one `variant:<id>` identity per
 compiled id into the derived set, so a new id without a `Value` gate and
 its row, or a removed id, is red under the same C1/C2/C5 rules as a serde
-enum variant; an id no `Value` gate owns names `baseline` anywhere in
-the file.
+enum variant. Only the six ungated ids that predate the guard
+(`BASELINE_VARIANT_IDS` in `descriptor_keys.rs`: `hermes-hook-v1`,
+`codex-hook-v1`, `claude-hook-v1`, `jsonl-head-v1`, `semver-v1` and
+`semver-line-v1`) may name `baseline` after the landing marker; a new
+compiled id needs a `Value` gate and a feature row.
 Requiredness is decided inside the recorder by withhold drives, not by
 fixture files, and the manifest gate recursion is cut by struct name.
 The snapshot is append-only like the feature table: an identity exists
