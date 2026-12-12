@@ -645,7 +645,7 @@ that changes a file under `crates/` also carries the table of
 `scripts/red-on-old` in the PR body: each regression scenario run on the old
 code (the changed non-test files restored to the merge base, in a scratch
 worktree) and on the new code (see the `pr-handoff` skill). Each tree
-builds every binary a scenario can start (the test reaper
+builds every binary a test of another package can start (the test reaper
 `pohunek-test-reaper`, `pohunekd`, `pohunek` and `pohunek-sessiond`) whatever
 package the scenario runs in, and points `POHUNEK_REAPER_BIN`,
 `POHUNEK_DAEMON_BIN`, `POHUNEK_WORKER_BIN` and `POHUNEK_CLI_BIN` at that
@@ -654,8 +654,23 @@ on the old tree fails for the behaviour under test, not for a missing
 reaper, an unbuilt override or a leaked caller binary. The spawned binaries
 are built with the `test-util` feature, the test seams their integration
 scenarios drive; a plain build would overwrite them and fail the scenario on
-the missing seams. Every build the script runs is for the host target only
-(no `--target` triple).
+the missing seams. The own-package binaries (`xtask`, `pohunek-plugin-kit`)
+are spawned only by their own package's tests, where Cargo sets
+`CARGO_BIN_EXE_<name>`, so the script does not build them ahead; it removes
+their derived overrides (`POHUNEK_XTASK_BIN`, `POHUNEK_PLUGIN_KIT_BIN` and
+the doubled form `bin_exe` derives from the file name) from each tree's
+environment, so a caller-exported value cannot outrank
+`CARGO_BIN_EXE_<name>` and reach both trees. One table
+(`scripts/spawned_binaries.py`) defines the spawned binaries, their features
+and override variables for `scripts/red-on-old` and `scripts/affected`,
+pinned against `BINARY_OVERRIDE_VARS` in `crates/test-support` by
+`scripts/tests/test_spawned_binaries.py`. The table is a property of the
+harness, not of the code under test: `red-on-old` loads it once from the
+new tree beside the script and builds its rows from each tree's own
+sources, so a pull request that adds or changes the table still runs and a
+tree without such a binary fails its build step instead of going red.
+Every build the script runs is for
+the host target only (no `--target` triple).
 
 Routine loops (cargo-nextest profiles live in `.config/nextest.toml`; see the
 [verification guide](../.agents/instructions/verification.md) for watcher and
