@@ -32,10 +32,13 @@ LIB = "crates/demo/src/lib.rs"
 SCENARIOS = "crates/demo/tests/scenarios.rs"
 MIXED = "crates/demo/src/mixed.rs"
 
+REAPER_VAR = "POHUNEK_REAPER_BIN"
+
 FAKE_CARGO = textwrap.dedent(
     """\
     #!/usr/bin/env python3
     import os, sys
+    REAPER_VAR = "POHUNEK_REAPER_BIN"
     args = sys.argv[1:]
     sources = []
     for directory, _, names in os.walk("crates/demo/src"):
@@ -45,6 +48,9 @@ FAKE_CARGO = textwrap.dedent(
                 sources.append(path + "=" + open(path).read().split("\\n")[0])
     with open(os.environ["FAKE_CALLS"], "a") as calls:
         calls.write(os.getcwd() + " cargo " + " ".join(args) + " | " + " ".join(sorted(sources)) + "\\n")
+    if args[:2] == ["nextest", "run"]:
+        with open(os.environ["FAKE_CALLS"], "a") as calls:
+            calls.write(os.getcwd() + " nextest " + REAPER_VAR + "=" + os.environ.get(REAPER_VAR, "<unset>") + "\\n")
     lib = open("crates/demo/src/lib.rs").read()
     if args[0] == "build":
         if "nobuild" in lib:
@@ -131,6 +137,7 @@ class RedOnOldScenarios(unittest.TestCase):
             FAKE_CALLS=str(self.calls),
         )
         self.environment.pop("CARGO_TARGET_DIR", None)
+        self.environment.pop(REAPER_VAR, None)
 
     def write(self, relative, text):
         path = self.repo / relative
@@ -184,6 +191,53 @@ class RedOldPassingNew(RedOnOldScenarios):
         )
         self.assertIn("| row | scenario | old code | new code |", result.stdout)
         self.assertIn("old tree builds cold", result.stderr)
+
+    def test_each_tree_builds_the_test_reaper_and_points_the_env_at_its_own_build(self):
+        # #2869: a TestEnv scenario needs the reaper binary. The script builds
+        # it per tree and points POHUNEK_REAPER_BIN at that tree's own build;
+        # a caller-exported value must not leak into either tree's run.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo",
+            environment={REAPER_VAR: "/caller/reaper"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        builds = [call for call in calls if "build -p pohunek-test-support --bin pohunek-test-reaper" in call]
+        self.assertEqual(len(builds), 2, calls)
+        self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+        self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+        runs = [call for call in calls if f" nextest {REAPER_VAR}=" in call]
+        self.assertEqual(len(runs), 2, calls)
+        new_run = [call for call in runs if call.startswith(str(self.repo))]
+        old_run = [call for call in runs if "red-on-old-" in call]
+        self.assertEqual(new_run, [f"{self.repo} nextest {REAPER_VAR}={self.repo}/target/debug/pohunek-test-reaper"])
+        self.assertEqual(len(old_run), 1, calls)
+        old_cwd, _, old_env = old_run[0].partition(" nextest ")
+        self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+        self.assertEqual(old_env, f"{REAPER_VAR}={old_cwd}/target/debug/pohunek-test-reaper")
+        self.assertNotIn("/caller/reaper", "\n".join(runs))
+
+    def test_each_tree_builds_the_daemon_with_the_test_util_feature(self):
+        # Daemon scenarios spawn a test daemon: built without `test-util` the
+        # binary carries none of the seams (the test-host view, the session
+        # registry) and the scenario fails on them instead of the behaviour
+        # under test. Each tree's build must therefore request the feature.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-daemon",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        builds = [
+            call for call in calls
+            if "build -p pohunek-daemon --bin pohunekd" in call
+        ]
+        self.assertEqual(len(builds), 2, calls)
+        for build in builds:
+            self.assertIn("--features test-util", build, calls)
+        self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+        self.assertTrue(any("red-on-old-" in call for call in builds), calls)
 
     def test_the_report_is_found_when_nextest_stores_it_under_the_workspace_target(self):
         self.fix()
@@ -317,7 +371,11 @@ class ModulesThatOnlyATestBuildCompiles(RedOnOldScenarios):
     """A `mod` declaration decides whether a changed source file is test code."""
 
     def old_tree_runs(self):
-        return [call for call in self.calls.read_text().splitlines() if "red-on-old-" in call and " nextest " in call]
+        return [
+            call
+            for call in self.calls.read_text().splitlines()
+            if "red-on-old-" in call and " cargo nextest run " in call
+        ]
 
     def run_fix(self, lib_old, lib_new, files_old, files_new, *extra):
         for path, text in files_old.items():

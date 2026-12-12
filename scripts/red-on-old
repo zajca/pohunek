@@ -49,9 +49,22 @@ production code. `--package` adds a package to the ones the scenarios run in; at
 one package is required for a row that has a `--scenario`.
 
 Each tree first builds the binaries the scenarios start
-(`pohunek-sessiond`, and `pohunekd` and `pohunek` for the daemon and CLI
-packages). The old tree builds into its own target directory inside the scratch
-worktree; when the new tree's target directory (`$CARGO_TARGET_DIR`, else
+(`pohunek-sessiond` and `pohunek-test-reaper`, and `pohunekd` and `pohunek`
+for the daemon and CLI packages). `pohunekd` is built with the `test-util`
+feature: integration scenarios spawn it as a test daemon (the test-host view,
+the session-registry seams), and a plain build overwrites a test-util daemon
+the caller may already hold, so such a scenario would fail on the missing
+seams instead of the behaviour under test (the same class of false red as the
+missing reaper). The reaper build matters on the old tree:
+a `TestEnv` scenario also needs the test reaper, and the old tree's target
+holds none until this script builds one, so without it the scenario would
+fail for the missing reaper instead of the behaviour under test (a false
+red). Each tree's scenario run therefore points `$POHUNEK_REAPER_BIN` at
+that tree's own reaper build, overriding any value the caller exported,
+while the other per-tree binary overrides (`$POHUNEK_DAEMON_BIN`,
+`$POHUNEK_WORKER_BIN`, `$POHUNEK_CLI_BIN`) keep resolving beside the test
+binary in that tree's profile directory. The old tree builds into its
+own target directory inside the scratch worktree; when the new tree's target directory (`$CARGO_TARGET_DIR`, else
 `<root>/target`) holds a `debug` build, its dependency caches are reflink-copied
 into it first, otherwise the old tree builds cold.
 `$HEAVY_RUN` (required; `scripts/heavy-run` in real use) wraps every cargo
@@ -90,7 +103,19 @@ TEST_FILE_SUFFIX = "_tests.rs"
 TEST_SUPPORT_PREFIX = "crates/test-support/"
 # Packages whose scenarios start these binaries: (package, build arguments).
 WORKER_BUILD = ("pohunek-session-worker", "pohunek-sessiond")
-DAEMON_BUILD = ("pohunek-daemon", "pohunekd")
+# The test-owner reaper `TestEnv` arms for every fixture root. The variable
+# below is the override `TestEnv` reads first (REAPER_OVERRIDE_VAR in
+# crates/test-support/src/lib.rs), so a scenario run points it at the tree's
+# own build; the package and binary names are that crate's [[bin]] table.
+REAPER_BUILD = ("pohunek-test-support", "pohunek-test-reaper")
+REAPER_VAR = "POHUNEK_REAPER_BIN"
+# The daemon binary the scenarios spawn is a test daemon: built with
+# `test-util`, the feature the daemon's integration tests enable for
+# themselves (crates/daemon/Cargo.toml, dev-dependencies) and `scripts/affected`
+# requests for the same reason. A plain build carries none of the seams the
+# scenarios drive, and overwriting a test-util build with it makes them fail
+# on the missing seams instead of the behaviour under test.
+DAEMON_BUILD = ("pohunek-daemon", "pohunekd", ("test-util",))
 CLI_BUILD = ("pohunek-cli", "pohunek")
 BINARY_BUILDS = {
     "pohunek-daemon": (WORKER_BUILD, DAEMON_BUILD),
@@ -339,6 +364,7 @@ class Tree:
         if target is not None:
             self.environment["CARGO_TARGET_DIR"] = str(target)
         self.target = target if target is not None else Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
+        self.environment[REAPER_VAR] = str(self.target / "debug" / REAPER_BUILD[1])
 
     def reports(self) -> list[Path]:
         """Where nextest may write the JUnit report: under the cargo target directory, or under
@@ -354,19 +380,25 @@ class Runner:
         self.packages = packages
 
     def build_binaries(self, tree: Tree) -> str | None:
-        """Builds the binaries the scenarios start; returns a failure message or None."""
-        builds = [WORKER_BUILD]
+        """Builds the binaries the scenarios start; returns a failure message or None.
+
+        The reaper is built for every tree, whatever packages the scenarios
+        run in: a `TestEnv` fixture arms it in any package, and on the old
+        tree no target directory holds it until this build runs.
+        """
+        builds = [WORKER_BUILD, REAPER_BUILD]
         for package in self.packages:
             for build in BINARY_BUILDS.get(package, ()):
                 if build not in builds:
                     builds.append(build)
-        for package, binary in builds:
-            result = run(
-                [self.heavy_run, self.cargo, "build", "-p", package, "--bin", binary],
-                tree.root, tree.environment,
-            )
+        for package, binary, *features in builds:
+            command = [self.heavy_run, self.cargo, "build", "-p", package, "--bin", binary]
+            if features:
+                command += ["--features", ",".join(features[0])]
+            result = run(command, tree.root, tree.environment)
             if result.returncode != 0:
-                return f"cargo build -p {package} --bin {binary}: {last_line(result)}"
+                built = " ".join(command[2:])
+                return f"cargo {built}: {last_line(result)}"
         return None
 
     def scenario(self, tree: Tree, filterset: str) -> Cell:
