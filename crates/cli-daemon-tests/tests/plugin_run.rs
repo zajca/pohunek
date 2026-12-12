@@ -9,11 +9,14 @@
 //!
 //! `plugin run` needs a terminal on stdin and stderr, so the success
 //! scenarios cannot collect their output through pipes the way the attach
-//! scenarios do (#2874). The terminal harness therefore holds its own slave
-//! descriptor open until the reader thread has drained the buffered output
-//! (`FIONREAD` reaching zero, bounded by `HANG_GUARD`): on macOS a master
-//! read that starts after the last slave close discards unread buffered
-//! output, which can lose the final line a scenario asserts on (#2875).
+//! scenarios do (#2874). The terminal harness therefore runs the client
+//! under a session-leader wrapper on the PTY: the wrapper holds the slave
+//! open and releases it only after the reader thread has drained the
+//! buffered output (`poll` reporting no readable master, bounded by
+//! `HANG_GUARD`). On macOS the exit of the controlling process revokes the
+//! terminal (XNU `proc_exit` on a session leader) and a master read that
+//! starts after that last slave close discards unread buffered output,
+//! which can lose the final line a scenario asserts on (#2875).
 
 // Rust guideline compliant 2026-11-23
 
@@ -21,6 +24,7 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -97,13 +101,18 @@ const TERMINAL_ROWS: u16 = 40;
 
 /// Kills the terminal child if the scenario fails before it exits. A bare
 /// `Child` does not kill on drop, so a panic mid-scenario would leak the
-/// client (the kill-on-drop pattern of #2874).
+/// client (the kill-on-drop pattern of #2874). The kill fires only while
+/// the child is still running: after `try_wait` has reaped it, the stored
+/// pid is stale and `kill` would deliver SIGHUP to whoever reused it (#2877
+/// review, `stale-pid-sighup`).
 struct TerminalChild(Box<dyn portable_pty::Child + Send + Sync>);
 
 impl Drop for TerminalChild {
     fn drop(&mut self) {
-        let _killed = self.0.kill();
-        let _reaped = self.0.wait();
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _killed = self.0.kill();
+            let _reaped = self.0.wait();
+        }
     }
 }
 
@@ -237,24 +246,53 @@ async fn run_detached(harness: &Harness, arguments: &[&str], extra: &[(&str, &st
         .expect("run the pohunek binary")
 }
 
-/// Number of bytes unread on a file descriptor, by platform request.
+/// The session-leader wrapper the harness runs on the PTY.
 ///
-/// On macOS `FIONREAD` is `c_ulong` and Darwin's `ioctl` takes a `c_ulong`
-/// request; on Linux both are `c_int`. `as _` picks the platform's request
-/// type (dead on Linux, widening on macOS, where Clippy wants the cast
-/// named), so the allow exists for the macOS type.
-#[allow(
-    clippy::as_conversions,
-    clippy::unnecessary_cast,
-    trivial_numeric_casts,
-    reason = "the FIONREAD request type differs between Linux (c_int) and macOS (c_ulong); on macOS this cast widens"
-)]
-fn queued_bytes(fd: std::os::unix::io::RawFd) -> Option<i64> {
-    let mut count: libc::c_int = -1;
-    // SAFETY: `count` is a valid pointer to a `c_int`; `fd` is the PTY master
+/// `portable-pty` makes the spawned program the session leader with the
+/// slave as its controlling terminal. Spawning the client there would make
+/// the client's own exit the controlling-process exit, which on macOS (XNU
+/// `proc_exit` of a session leader) sends SIGHUP, revokes the terminal and
+/// flushes unread output before the reader thread can drain it (#2877
+/// review, `macos-drain-inert`; `FIONREAD` on the master counts the replica
+/// input queue, never the output queue, so it cannot observe the drain).
+/// The wrapper therefore runs the client in the foreground, records its
+/// exit status in a file, and only then waits for the harness release file
+/// before exiting with that status. While it waits, unread output stays
+/// queued on the master, readable by the reader thread. The trapped
+/// SIGINT/SIGQUIT dispositions are reset by `exec`, so the client and the
+/// setup program keep receiving terminal interrupts normally; the wrapper
+/// itself survives them and still releases the slave last.
+const LEADER_WRAPPER: &str = r#"#!/bin/sh
+status_file=$1
+release_file=$2
+shift 2
+trap ':' INT QUIT
+"$@"
+code=$?
+printf '%s' "$code" > "$status_file"
+while [ ! -e "$release_file" ]; do sleep 0.05; done
+exit "$code"
+"#;
+
+/// Whether unread output is still queued on the PTY master.
+///
+/// `ptcselect` on XNU reports the master readable while the replica output
+/// queue is non-empty, and Linux reports the master readable while output
+/// is pending, so `poll(POLLIN)` with a zero timeout is the cross-platform
+/// drain signal. `FIONREAD` on a master is not: it counts the input queue
+/// the master writes into, not the output the replica produced. Returns
+/// `None` when the poll itself fails, so the caller can treat the drain as
+/// not yet observed.
+fn output_pending(fd: std::os::unix::io::RawFd) -> Option<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid one-element array and `fd` is the PTY master
     // the harness owns for the whole scenario, so it cannot close here.
-    let result = unsafe { libc::ioctl(fd, libc::FIONREAD as _, std::ptr::addr_of_mut!(count)) };
-    (result == 0).then_some(i64::from(count))
+    let result = unsafe { libc::poll(std::ptr::addr_of_mut!(pfd), 1, 0) };
+    (result >= 0).then_some(result > 0 && pfd.revents & libc::POLLIN != 0)
 }
 
 /// Runs `pohunek` on a pseudo terminal, so stdin and stderr are terminals, and
@@ -279,7 +317,21 @@ fn run_on_terminal_typing(
         })
         .expect("open a pty");
     let std_command = harness.env.command(bin_exe("pohunek"));
-    let mut command = CommandBuilder::new(std_command.get_program());
+    let root = harness.env.root();
+    let wrapper = root.join("plugin-run-leader.sh");
+    let status_file = root.join("plugin-run-status.txt");
+    let release_file = root.join("plugin-run-release.txt");
+    for stale in [&status_file, &release_file] {
+        let _removed = fs::remove_file(stale);
+    }
+    fs::write(&wrapper, LEADER_WRAPPER).expect("write the session-leader wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("make the session-leader wrapper executable");
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.arg(&wrapper);
+    command.arg(&status_file);
+    command.arg(&release_file);
+    command.arg(std_command.get_program());
     command.env_clear();
     for (name, value) in std_command.get_envs() {
         if let Some(value) = value {
@@ -291,11 +343,10 @@ fn run_on_terminal_typing(
     }
     command.args(arguments);
     command.cwd(harness.env.cwd());
+    // The wrapper is the session leader and controlling process; the
+    // client runs in its foreground and exits without revoking the
+    // terminal. The harness slave stays open until the drain below.
     let mut child = TerminalChild(pair.slave.spawn_command(command).expect("start pohunek"));
-    // Keep the harness slave open until the reader has drained the PTY.
-    // Dropping it here would make the child's exit the last slave close,
-    // and macOS discards output that is unread at that point (see the
-    // `run_on_terminal_typing` drain below).
     let slave = pair.slave;
     let master_fd = pair.master.as_raw_fd().expect("pty master descriptor");
     let mut reader = pair.master.try_clone_reader().expect("pty reader");
@@ -324,24 +375,45 @@ fn run_on_terminal_typing(
         writer.write_all(bytes).expect("type into the terminal");
         writer.flush().expect("flush the terminal");
     }
+    // The wrapper records the client's exit status before waiting for the
+    // release: its presence is the client's exit, observed without the
+    // client being the controlling process whose exit would revoke the
+    // terminal. No new output can arrive after it, but output already
+    // queued on the master is still unread.
+    poll_until("the client to record its exit status", || {
+        fs::read_to_string(&status_file).ok()
+    });
+    // Drain before releasing the wrapper: `poll` reports the master
+    // readable while output is queued (XNU `ptcselect` watches the replica
+    // output queue), so "not readable" is the happens-before edge that
+    // makes the joined transcript final. Bounded by `HANG_GUARD` through
+    // `poll_until`; a readiness signal, never a duration assertion.
+    poll_until(
+        "the pty reader to drain the output buffered at exit",
+        || (output_pending(master_fd) == Some(false)).then_some(()),
+    );
+    // Release the wrapper: it exits with the client's status, and only now
+    // does the controlling process go away, with nothing left unread.
+    fs::write(&release_file, "released").expect("release the session leader");
     let status = poll_until("the pohunek child to exit", || {
         child.0.try_wait().expect("poll pohunek")
     });
-    // The child has exited, so no new output can arrive. Wait until the
-    // reader thread has drained the buffered transcript, and only then
-    // drop the harness slave: dropping it earlier would make the child's
-    // slave close the last one, and on macOS a master read that starts
-    // after the last slave close returns EOF/EIO and discards unread
-    // buffered output, which can lose the final line the scenario asserts
-    // on. `FIONREAD` reports the bytes still queued on the master; while
-    // the harness slave stays open the reader keeps draining them, so
-    // zero queued bytes is the happens-before edge that makes the joined
-    // transcript final. The wait is bounded by `HANG_GUARD` through
-    // `poll_until`; it is a readiness signal, never a duration assertion.
-    poll_until(
-        "the pty reader to drain the output buffered at exit",
-        || (queued_bytes(master_fd) == Some(0)).then_some(()),
+    // The wrapper exits with the client's status, so the reaped status is
+    // the client's; assert they agree rather than trusting either alone.
+    let recorded = fs::read_to_string(&status_file)
+        .expect("read the recorded client status")
+        .trim()
+        .parse::<u32>()
+        .expect("the recorded client status is a number");
+    assert_eq!(
+        status.exit_code(),
+        recorded,
+        "the wrapper must exit with the client's status"
     );
+    // Drop the harness slave before joining: the reader only ends on
+    // EOF/EIO once the last slave descriptor is gone, and the wrapper has
+    // already exited, so the harness slave is the last one. The drain
+    // above guarantees nothing unread is left to lose at this close.
     drop(slave);
     transcript.join().expect("transcript thread");
     let output = collected.lock().expect("transcript lock").clone();
