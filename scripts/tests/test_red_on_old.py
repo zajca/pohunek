@@ -309,6 +309,36 @@ class RedOldPassingNew(RedOnOldScenarios):
             self.assertEqual(old_env, f"{variable}={old_cwd}/target/debug/{binary}")
         self.assertNotIn("/caller/", "\n".join(calls))
 
+    def test_a_cli_daemon_tests_scenario_builds_the_cli_it_spawns(self):
+        # `pohunek-cli-daemon-tests` suites spawn the `pohunek` binary by
+        # path (`bin_exe("pohunek")`), but they are neither `pohunek-cli` nor
+        # `pohunek-daemon`, so a per-package build list never built it for
+        # them and the per-tree `POHUNEK_CLI_BIN` override pointed at an
+        # unbuilt path: ENOENT, a false red on the old tree. Every spawned
+        # binary must be built per tree whatever package runs.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-cli-daemon-tests",
+            environment={CLI_VAR: "/caller/pohunek"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        builds = [call for call in calls if "build -p pohunek-cli --bin pohunek" in call]
+        self.assertEqual(len(builds), 2, calls)
+        for build in builds:
+            self.assertIn("--features test-util", build, calls)
+        self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+        self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+        runs = [call for call in calls if f" nextest {CLI_VAR}=" in call]
+        self.assertEqual(len(runs), 2, calls)
+        new_run = [call for call in runs if call.startswith(str(self.repo))]
+        old_run = [call for call in runs if "red-on-old-" in call]
+        self.assertEqual(new_run, [f"{self.repo} nextest {CLI_VAR}={self.repo}/target/debug/pohunek"])
+        self.assertEqual(len(old_run), 1, calls)
+        old_cwd, _, old_env = old_run[0].partition(" nextest ")
+        self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+        self.assertEqual(old_env, f"{CLI_VAR}={old_cwd}/target/debug/pohunek")
+
     def test_the_report_is_found_when_nextest_stores_it_under_the_workspace_target(self):
         self.fix()
         shared = self.base / "shared-target"
