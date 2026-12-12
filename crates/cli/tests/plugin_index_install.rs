@@ -170,7 +170,7 @@ pub(super) struct Listing {
     version: &'static str,
     url: String,
     platform: String,
-    core: &'static str,
+    pub(super) core: &'static str,
 }
 
 impl Listing {
@@ -630,7 +630,7 @@ impl Rig {
     ///
     /// The CLI sidecar lives under `<XDG_STATE_HOME>/pohunek/plugins/index`
     /// (`state_dir` already joins `pohunek`), so the helper must include it.
-    fn clear_stored(&self) {
+    pub(super) fn clear_stored(&self) {
         let state_home = self.install.env.state_home();
         let index_dir = state_home.join("pohunek").join("plugins").join("index");
         assert!(fs::remove_dir_all(&index_dir).is_ok() || !index_dir.exists());
@@ -681,7 +681,7 @@ fn archive_path(version: &str) -> String {
     format!("/{version}.tar.zst")
 }
 
-fn err_code(document: &Value) -> &str {
+pub(super) fn err_code(document: &Value) -> &str {
     document["err"]["code"]
         .as_str()
         .unwrap_or_else(|| panic!("an error document: {document}"))
