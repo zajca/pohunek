@@ -4,7 +4,8 @@
 # change that an older core cannot parse, but that the feature mechanism
 # cannot express: the change is a relaxation (a key that became optional) or
 # a widening (a value that stopped being a bool), or a manifest key whose
-# feature ownership the loader does not enforce. `xtask index check-entry
+# owner feature the floor still needs because a 0.40.x core faults the
+# manifest before it can read `requires`. `xtask index check-entry
 # --stage core-floor` raises the computed floor of an entry whose descriptor
 # (or its detection manifest) meets a row's condition to the row's `since`.
 #
