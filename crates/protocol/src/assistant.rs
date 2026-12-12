@@ -41,7 +41,77 @@ pub struct AssistantMaterializeResult {
     /// the bundle. Empty from a daemon that predates the package-based bundle.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt_contract: String,
+    /// The assistant package version the daemon's verified stored plugin
+    /// index lists for this daemon's own core version and platform, so the
+    /// launch note is answered from the host that serves the launch. Absent
+    /// from a daemon that predates the listing; an older client ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub listed: Option<AssistantListing>,
 }
+
+/// What the serving daemon's verified stored plugin index lists for the
+/// assistant package on its own core version and platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AssistantListing.ts"))]
+#[serde(untagged)]
+pub enum AssistantListing {
+    /// The listed version: the highest admitted entry for this core and
+    /// platform.
+    Version {
+        /// The listed package version.
+        version: String,
+    },
+    /// No listing could be produced; the cause says why, so a caller never
+    /// has to guess whether a missing note means "current" or "unknown".
+    Unavailable {
+        /// Why no version is listed.
+        unavailable: AssistantListingUnavailable,
+    },
+}
+
+impl AssistantListing {
+    /// The listed version, when the daemon could list one.
+    #[must_use]
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Version { version } => Some(version),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+/// Why the serving daemon produced no [`AssistantListing::Version`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "AssistantListingUnavailable.ts")
+)]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum AssistantListingUnavailable {
+    /// The daemon holds no stored schema 2 plugin index document.
+    NoStoredIndex,
+    /// The stored index document has expired (`expires_at` has passed).
+    Expired,
+    /// The stored index document does not verify (signature, revocations,
+    /// freshness window, channel or persisted state).
+    Unverified,
+    /// The verified index lists no assistant entry this core version can use.
+    NotListedForCore,
+    /// Entries admit this core version but none lists this platform.
+    NotListedForPlatform,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(AssistantListingUnavailable);
 
 /// Package id of the assistant context package that `assistant.materialize`
 /// resolves on the daemon host.

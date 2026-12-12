@@ -581,21 +581,72 @@ pub(crate) fn outdated_note(bundle: &str, listed: &str) -> Option<String> {
     })
 }
 
-/// The version the stored plugin index lists for the assistant package
-/// on the core matching `daemon_version`, or `None` when no stored
-/// listing can be read. Stored only, never the network: the launch path
-/// (`pohunek assistant`, `--print-prompt`) must not fetch the index, and
-/// a missing or stale stored copy simply yields no note (#2835 round 4).
-/// An unreadable listing never makes an installed, serving package look
-/// outdated.
-pub(crate) fn listed_version(daemon_version: &str) -> Option<String> {
-    // A prerelease daemon version (`0.0.0-test` in test hosts) matches no
-    // release range, not even `>=0.0.0`; the range question is about the
-    // release triple, so match on that.
-    let parsed = semver::Version::parse(daemon_version).ok()?;
-    let core = semver::Version::new(parsed.major, parsed.minor, parsed.patch);
-    let wanted = request(None).ok()?;
-    crate::commands::plugin_index::stored_listed_version(&wanted, &core)
+/// The launch note for a materialized bundle: why it is older than what the
+/// serving daemon's verified stored index lists, or why its content targets
+/// a newer core than the serving daemon. The listing comes from the daemon
+/// (`assistant.materialize`), never from a CLI-side stored copy, so a launch
+/// against a remote daemon is answered about that daemon's host. A bundle
+/// older than the listed version keeps the outdated note even when it also
+/// names a newer core than the daemon's (the listed version is the newest
+/// admitted for that core, so the two never disagree about which to use).
+#[must_use]
+pub(crate) fn bundle_note(
+    bundle: &str,
+    daemon_version: &str,
+    listed: Option<&protocol::AssistantListing>,
+) -> Option<String> {
+    let listed_version = listed.and_then(protocol::AssistantListing::version);
+    if let Some(listed) = listed_version {
+        if is_older(bundle, listed) {
+            return outdated_note(bundle, listed);
+        }
+    }
+    core_mismatch_note(bundle, daemon_version, listed_version)
+}
+
+/// The note for a bundle whose content targets a newer core minor than the
+/// serving daemon's: the bundle's `major.minor` is the core minor it was
+/// built against (see the index entry's core range floor), so a mismatch
+/// names the bundle's core against the daemon's and, when the daemon lists
+/// a version for its own core, names that instead. Non-semantic inputs and
+/// an equal or older bundle core stay quiet: a bundle built for an older
+/// core is the ordinary compatibility case.
+#[must_use]
+pub(crate) fn core_mismatch_note(
+    bundle: &str,
+    daemon_version: &str,
+    listed: Option<&str>,
+) -> Option<String> {
+    let bundle_core = bundle_core_pair(bundle)?;
+    let daemon_core = bundle_core_pair(daemon_version)?;
+    if bundle_core <= daemon_core {
+        return None;
+    }
+    let remedy = match listed {
+        Some(listed) => format!(
+            "; run `pohunek plugin select {ASSISTANT_PACKAGE}@{listed}` to use \
+             the version the index lists for this daemon's core"
+        ),
+        None => String::new(),
+    };
+    Some(format!(
+        "the assistant package {ASSISTANT_PACKAGE} {bundle} is built for core \
+         {bundle_major}.{bundle_minor} but the daemon that serves it is core \
+         {daemon_major}.{daemon_minor}; it still runs, but content built for this \
+         daemon's core may know newer daemon behaviour{remedy}",
+        bundle_major = bundle_core.0,
+        bundle_minor = bundle_core.1,
+        daemon_major = daemon_core.0,
+        daemon_minor = daemon_core.1,
+    ))
+}
+
+/// The `(major, minor)` core pair a semantic version names, ignoring patch
+/// and prerelease (the daemon version of a development build still names
+/// its release triple's pair).
+fn bundle_core_pair(version: &str) -> Option<(u64, u64)> {
+    let parsed = semver::Version::parse(version).ok()?;
+    Some((parsed.major, parsed.minor))
 }
 
 /// Whether `current` is a semantic version lower than `listed`; a version
@@ -682,5 +733,91 @@ pub(crate) async fn install(
             detail: "the package installed but is not enabled and selected".to_owned(),
             root_restored: installed.status == protocol::PackageInstallStatus::RootRestored,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bundle_note, core_mismatch_note};
+    use protocol::{AssistantListing, AssistantListingUnavailable};
+
+    fn listed(version: &str) -> AssistantListing {
+        AssistantListing::Version {
+            version: version.to_owned(),
+        }
+    }
+
+    fn unavailable(cause: AssistantListingUnavailable) -> AssistantListing {
+        AssistantListing::Unavailable { unavailable: cause }
+    }
+
+    #[test]
+    fn bundle_note_names_the_daemon_listed_newer_version() {
+        let note = bundle_note("0.45.0", "0.46.1", Some(&listed("0.46.2"))).expect("note");
+        assert!(note.contains("0.46.2"), "{note}");
+        assert!(note.contains("pohunek.context.assistant 0.45.0"), "{note}");
+    }
+
+    #[test]
+    fn bundle_note_is_quiet_when_current_or_unlisted() {
+        assert_eq!(
+            bundle_note("0.46.2", "0.46.1", Some(&listed("0.46.2"))),
+            None
+        );
+        assert_eq!(
+            bundle_note(
+                "0.45.0",
+                "0.46.1",
+                Some(&unavailable(AssistantListingUnavailable::NoStoredIndex))
+            ),
+            None
+        );
+        assert_eq!(
+            bundle_note(
+                "0.45.0",
+                "0.46.1",
+                Some(&unavailable(AssistantListingUnavailable::Expired))
+            ),
+            None
+        );
+        assert_eq!(bundle_note("0.45.0", "0.46.1", None), None);
+    }
+
+    #[test]
+    fn core_mismatch_note_names_bundle_and_daemon_cores() {
+        let note = core_mismatch_note("0.46.2", "0.45.3", Some("0.45.0")).expect("note");
+        assert!(
+            note.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("core 0.46"),
+            "{note}"
+        );
+        assert!(
+            note.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("core 0.45"),
+            "{note}"
+        );
+        assert!(
+            note.contains("pohunek plugin select pohunek.context.assistant@0.45.0"),
+            "{note}"
+        );
+        assert_eq!(core_mismatch_note("0.44.1", "0.45.3", None), None);
+        assert_eq!(core_mismatch_note("0.45.9", "0.45.3", None), None);
+        assert_eq!(core_mismatch_note("not-semver", "0.45.3", None), None);
+    }
+
+    #[test]
+    fn bundle_note_falls_back_to_the_core_note_when_not_outdated() {
+        let note = bundle_note("0.46.2", "0.45.3", Some(&listed("0.45.0"))).expect("note");
+        assert!(
+            note.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("core 0.46"),
+            "{note}"
+        );
     }
 }

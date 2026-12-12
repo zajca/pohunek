@@ -859,8 +859,8 @@ daemon version that is not a semantic version stops the recovery with
 `host_cap_probe_failed` before anything installs, since the index entries
 cannot be matched against it.
 
-When the knowledge bundle of the launch is older than the version the stored
-plugin index lists for the daemon that serves it (package versions compared by
+When the knowledge bundle of the launch is older than the version the plugin
+index lists for the daemon that serves it (package versions compared by
 semantic version precedence; a version that cannot be ordered never counts as
 older), the human output prints `note: the assistant package ... is older
 than the version ... the plugin index lists for this core` on stderr (stdout
@@ -870,11 +870,21 @@ stays the launch result), and `--json` carries the same text in
 selected package with the version the plugin index lists; a package the owner
 disabled or did not select stays as set and `setup` names the `plugin enable`
 and `plugin select` steps. The launch itself is unchanged and never reads the
-network: the note is computed from the stored signed index copy only, and a
-missing, unreadable or stale copy simply carries no note. A later core minor
-with a forward-compatible package (the index admits the installed version for
-the new core) never carries the note: the core version alone is not compared.
-Run the command on the host whose daemon serves the launch.
+network: the listing is answered by the serving daemon from its own verified
+stored signed index copy, on its own core version and platform, and carried
+in the `assistant.materialize` result (`listed`). A daemon with no stored
+index, an expired or unverifiable stored copy, or no listed entry for its
+core or platform reports which cause applies and simply carries no outdated
+note; a daemon that predates the listing field answers no note at all. A
+client-side stored copy on the launching host is never consulted for a
+launch, so a remote launch is answered about the remote host. A later core
+minor with a forward-compatible package (the index admits the installed
+version for the new core) never carries the note: the core version alone is
+not compared. When the bundle's own `major.minor` names a newer core minor
+than the serving daemon's (the bundle was built for a newer core than the
+daemon that serves it), the note instead names the bundle's core against the
+daemon's; the bundle still runs. Run the command on the host whose daemon
+serves the launch.
 
 Keep a request out of the process list with `--request-stdin`. The CLI reads
 bounded UTF-8 text from stdin and trims surrounding whitespace. An empty

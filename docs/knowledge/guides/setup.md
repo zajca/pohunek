@@ -362,9 +362,11 @@ with `not_published` and `pohunek setup` while the index does not list it yet,
 and `current` when the selected package already is the highest admitted
 version for the upgraded core — a forward-compatible package on a later
 core minor is current, never `not_published` or outdated;
-`pohunek assistant` prints a note only while the stored signed index
-copy lists a newer bundle for this core than the selected one; the
-launch itself reads no network.
+`pohunek assistant` prints a note only while the serving daemon's
+verified stored signed index copy lists a newer bundle for its core
+than the selected one (or the bundle names a newer core minor than the
+daemon's); the listing travels in the `assistant.materialize` result,
+and the launch itself reads no network.
 `--hooks none|all|<agent[:profile]>,...` (default `all`) limits the hooks to
 none or to the listed agent homes: the preview, the result and `--dry-run
 --json` then list only the selected homes (and the gaps about their profile

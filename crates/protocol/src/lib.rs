@@ -59,8 +59,9 @@ mod version;
 pub use agent_options::{AgentOption, AgentOptionChoice, AgentOptionUnavailable};
 #[doc(inline)]
 pub use assistant::{
-    AssistantMaterializeParams, AssistantMaterializeResult, ConceptDeprecation, ConceptIntent,
-    ConceptMeta, ConceptType, ASSISTANT_CONTEXT_PACKAGE_ID,
+    AssistantListing, AssistantListingUnavailable, AssistantMaterializeParams,
+    AssistantMaterializeResult, ConceptDeprecation, ConceptIntent, ConceptMeta, ConceptType,
+    ASSISTANT_CONTEXT_PACKAGE_ID,
 };
 #[doc(inline)]
 pub use attach_ownership::{SessionAttachClient, SessionAttachOwnership};

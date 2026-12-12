@@ -97,6 +97,10 @@ pub struct KnowledgeInfo {
     pub version: String,
     /// Version of the daemon that serves the bundle.
     pub daemon_version: String,
+    /// The version the serving daemon's verified stored index lists for
+    /// its own core, or why it lists none; `None` from a daemon that
+    /// predates the listing.
+    pub listed: Option<protocol::AssistantListing>,
     pub label: &'static str,
 }
 
@@ -120,6 +124,10 @@ pub struct LaunchMeta {
     pub knowledge_bundle_version: String,
     /// Version of the daemon that serves the bundle.
     pub daemon_version: String,
+    /// The version the serving daemon's verified stored index lists for
+    /// its own core, or why it lists none; `None` from a daemon that
+    /// predates the listing.
+    pub listed: Option<protocol::AssistantListing>,
     pub snapshot_included: bool,
     pub auto_started_daemon: bool,
     pub knowledge: &'static str,
@@ -259,8 +267,9 @@ pub async fn prepare_with_options(
     let knowledge = KnowledgeInfo {
         bundle_path: Some(materialized.bundle_path.clone()),
         snapshot_path: materialized.snapshot_path.clone(),
-        version: materialized.version,
+        version: materialized.version.clone(),
         daemon_version: capabilities.daemon_version.clone(),
+        listed: materialized.listed,
         label: "materialized",
     };
 
@@ -321,6 +330,7 @@ pub async fn start_prepared_with_options(
             agent: prepared.selection.name,
             knowledge_bundle_version: prepared.knowledge.version,
             daemon_version: prepared.knowledge.daemon_version,
+            listed: prepared.knowledge.listed.clone(),
             snapshot_included: prepared.snapshot_included,
             auto_started_daemon: prepared.auto_started_daemon,
             knowledge: prepared.knowledge.label,

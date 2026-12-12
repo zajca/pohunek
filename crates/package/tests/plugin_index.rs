@@ -16,9 +16,9 @@ use package::{
     verify_key_record_document, BinarySet, Catalog, CatalogError, CatalogSignature, IndexBody,
     IndexEntry, IndexEntryKind, IndexEntryRefusal, IndexEntryRejection, IndexEnvelope, IndexError,
     IndexKeyRecord, IndexLimit, IndexScope, IndexVerifierState, KeyId, PackageDigest, Release,
-    RevocationBody, RootKey, Sha256Digest, SignedRevocations, TrustAnchor, CATALOG_SCHEMA_VERSION,
-    INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2, MAX_ENTRY_URL_BYTES, MAX_INDEX_BYTES,
-    MAX_INDEX_ENTRIES, MAX_INDEX_KEY_RECORDS, MAX_INDEX_KEY_WINDOW_SECONDS,
+    RevocationBody, RootKey, SelectError, Sha256Digest, SignedRevocations, TrustAnchor,
+    CATALOG_SCHEMA_VERSION, INDEX_SCHEMA_VERSION, INDEX_SCHEMA_VERSION_2, MAX_ENTRY_URL_BYTES,
+    MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_INDEX_KEY_RECORDS, MAX_INDEX_KEY_WINDOW_SECONDS,
     MAX_INDEX_LIFETIME_SECONDS, MAX_INDEX_SEQUENCE_SKEW_SECONDS, MAX_INDEX_SIGNATURES,
     MAX_REVOKED_KEYS, OFFICIAL_SCOPE, VERIFIED_SCOPE,
 };
@@ -1773,5 +1773,95 @@ fn a_schema_3_document_is_unsupported() {
     assert_eq!(
         verify(&bytes, &Fixture::new().endorser()).expect_err("schema 3"),
         IndexError::UnsupportedSchemaVersion
+    );
+}
+
+// --- selection: the shared pure selector (issue #2853 PR B, ruling R3) -----
+
+fn assistant_entry(version: &str, core: &str, digest_index: u64) -> IndexEntry {
+    let mut entry = context_entry("pohunek.context.assistant", version, digest_index);
+    core.clone_into(&mut entry.core);
+    entry
+}
+
+/// The assistant generations of issue #2853: each range floors at its own
+/// core minor (0.x: minor >= `built_with` minor, <1.0.0).
+fn generations() -> Vec<IndexEntry> {
+    vec![
+        assistant_entry("0.44.1", ">=0.44.0, <1.0.0", 1),
+        assistant_entry("0.45.0", ">=0.45.0, <1.0.0", 2),
+        assistant_entry("0.46.2", ">=0.46.0, <1.0.0", 3),
+    ]
+}
+
+fn select_version(entries: &[IndexEntry], core: &str) -> Result<String, SelectError> {
+    let id = PackageId::parse("pohunek.context.assistant").expect("package id");
+    let parsed = semver::Version::parse(core).expect("core");
+    package::select(entries, &id, None, &parsed, PLATFORM).map(|entry| entry.version.to_string())
+}
+
+#[test]
+fn select_picks_the_highest_generation_the_core_admits() {
+    let entries = generations();
+    assert_eq!(select_version(&entries, "0.44.3").as_deref(), Ok("0.44.1"));
+    assert_eq!(select_version(&entries, "0.48.0").as_deref(), Ok("0.46.2"));
+    assert_eq!(select_version(&entries, "0.46.1").as_deref(), Ok("0.46.2"));
+    assert_eq!(select_version(&entries, "0.46.0").as_deref(), Ok("0.46.2"));
+}
+
+#[test]
+fn select_reports_core_unsupported_below_every_floor() {
+    let entries = generations();
+    assert_eq!(
+        select_version(&entries, "0.43.0"),
+        Err(SelectError::CoreUnsupported)
+    );
+}
+
+#[test]
+fn select_reports_platform_and_not_found_causes() {
+    let entries = generations();
+    let parsed = semver::Version::parse("0.46.1").expect("core");
+    let id = PackageId::parse("pohunek.context.assistant").expect("package id");
+    assert_eq!(
+        package::select(&entries, &id, None, &parsed, "aarch64-apple-darwin")
+            .map(|e| e.version.to_string()),
+        Err(SelectError::PlatformUnsupported)
+    );
+    let other = PackageId::parse("pohunek.context.other").expect("package id");
+    assert_eq!(
+        package::select(&entries, &other, None, &parsed, PLATFORM).map(|e| e.version.to_string()),
+        Err(SelectError::NotFound)
+    );
+}
+
+#[test]
+fn select_pinned_version_must_be_admitted() {
+    let entries = generations();
+    let id = PackageId::parse("pohunek.context.assistant").expect("package id");
+    let parsed = semver::Version::parse("0.46.1").expect("core");
+    // An older pinned generation is admitted on a newer core (its range
+    // floors at its own minor), but a newer pinned generation is not
+    // admitted on an older core.
+    let pinned = PackageVersion::parse("0.44.1").expect("version");
+    assert_eq!(
+        package::select(&entries, &id, Some(&pinned), &parsed, PLATFORM)
+            .map(|e| e.version.to_string())
+            .as_deref(),
+        Ok("0.44.1")
+    );
+    let older_core = semver::Version::parse("0.44.3").expect("core");
+    let pinned = PackageVersion::parse("0.46.2").expect("version");
+    assert_eq!(
+        package::select(&entries, &id, Some(&pinned), &older_core, PLATFORM)
+            .map(|e| e.version.to_string()),
+        Err(SelectError::VersionNotFound)
+    );
+    let pinned = PackageVersion::parse("0.46.2").expect("version");
+    assert_eq!(
+        package::select(&entries, &id, Some(&pinned), &parsed, PLATFORM)
+            .map(|e| e.version.to_string())
+            .as_deref(),
+        Ok("0.46.2")
     );
 }

@@ -136,15 +136,19 @@ struct AssistantMeta<'a> {
     knowledge: &'a str,
 }
 
-/// The note for a bundle of `version` when the stored plugin index lists
-/// a newer version for the daemon (`daemon_version`) that serves it.
-/// Stored only: the launch path never fetches the index, so a missing or
-/// stale stored copy yields no note. The core version itself never makes
-/// a forward-compatible package outdated: a later core minor with no new
-/// package release carries no note.
-fn bundle_note(version: &str, daemon_version: &str) -> Option<String> {
-    let listed = crate::commands::setup_assistant::listed_version(daemon_version)?;
-    crate::commands::setup_assistant::outdated_note(version, &listed)
+/// The note for a bundle of `version` when the serving daemon's verified
+/// stored index lists a newer version for the daemon (`daemon_version`)
+/// that serves it, or when the bundle's content targets a newer core than
+/// that daemon's. The listing comes from the daemon's materialize result,
+/// never from a CLI-side stored copy, so a launch against a remote daemon
+/// is answered about that daemon's host; the launch path opens no network
+/// connection. A daemon that predates the listing answers no note.
+fn bundle_note(
+    version: &str,
+    daemon_version: &str,
+    listed: Option<&protocol::AssistantListing>,
+) -> Option<String> {
+    crate::commands::setup_assistant::bundle_note(version, daemon_version, listed)
 }
 
 /// Run `pohunek assistant`.
@@ -518,6 +522,7 @@ fn print_prompt(
                 knowledge_bundle_note: bundle_note(
                     &prepared.knowledge.version,
                     &prepared.knowledge.daemon_version,
+                    prepared.knowledge.listed.as_ref(),
                 ),
                 knowledge: prepared.knowledge.label,
             })?
@@ -535,6 +540,7 @@ fn print_prompt(
         if let Some(note) = bundle_note(
             &prepared.knowledge.version,
             &prepared.knowledge.daemon_version,
+            prepared.knowledge.listed.as_ref(),
         ) {
             eprintln!("note: {note}");
         }
@@ -600,6 +606,7 @@ fn emit_launch_output(
                     knowledge_bundle_note: bundle_note(
                         &result.assistant.knowledge_bundle_version,
                         &result.assistant.daemon_version,
+                        result.assistant.listed.as_ref(),
                     ),
                     snapshot_included: result.assistant.snapshot_included,
                     auto_started_daemon: result.assistant.auto_started_daemon,
@@ -642,6 +649,7 @@ fn emit_launch_output(
         if let Some(note) = bundle_note(
             &result.assistant.knowledge_bundle_version,
             &result.assistant.daemon_version,
+            result.assistant.listed.as_ref(),
         ) {
             eprintln!("note: {note}");
         }

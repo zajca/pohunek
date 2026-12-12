@@ -308,7 +308,7 @@ pub(super) fn authorize_official(
 ///
 /// Returns [`PackageErrorKind::RegistryFailed`] when the crate version is not
 /// valid semver, which a build defect would cause.
-pub(super) fn core_version() -> Result<Version, PackageErrorKind> {
+pub(crate) fn core_version() -> Result<Version, PackageErrorKind> {
     Version::parse(CORE_VERSION).map_err(|error| {
         warn!(%error, "the daemon version is not valid semver");
         PackageErrorKind::RegistryFailed
@@ -322,7 +322,7 @@ pub(super) fn core_version() -> Result<Version, PackageErrorKind> {
 ///
 /// Returns [`PackageErrorKind::Incompatible`] on a platform the catalog does
 /// not name.
-pub(super) fn host_platform() -> Result<String, PackageErrorKind> {
+pub(crate) fn host_platform() -> Result<String, PackageErrorKind> {
     package::host_platform().ok_or(PackageErrorKind::Incompatible)
 }
 

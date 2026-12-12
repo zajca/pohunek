@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use package::{
     archive_digest, host_platform, index_store::SIDECAR_KEY_V1, index_store::SIDECAR_KEY_V2,
     index_store::STORED_INDEX_MAX_AGE, parse_index_envelope, IndexEntry, IndexEntryKind,
-    MAX_COMPRESSED_BYTES, MAX_INDEX_BYTES, OFFICIAL_CONTEXT_PACKAGE_PREFIX,
+    MAX_COMPRESSED_BYTES, MAX_INDEX_BYTES,
 };
 use protocol::{PackageDigest, PackageId, PackageVersion};
 use reqwest::redirect::{Attempt, Policy};
@@ -356,83 +356,53 @@ fn unix_now() -> u64 {
 /// The kind of entry `request` can resolve to: ids under the context prefix
 /// resolve to `context` entries only, every other id to `runtime` entries.
 pub(crate) fn wanted_kind(request: &PackageRef) -> IndexEntryKind {
-    if request
-        .id
-        .as_str()
-        .starts_with(OFFICIAL_CONTEXT_PACKAGE_PREFIX)
-    {
-        IndexEntryKind::Context
-    } else {
-        IndexEntryKind::Runtime
-    }
+    package::wanted_kind_of(&request.id)
 }
 
 /// The entry `request` resolves to among `entries`, for `core` on `platform`.
 ///
-/// With a pinned version the exact entry is chosen; otherwise the highest
-/// semantic version. An entry whose version is not semantic is never chosen
-/// by the unpinned form.
-///
-/// An empty candidate set distinguishes three causes so callers never claim a
-/// core-specific reason without checking: no entry names the id at all,
-/// entries name it but none supports `core`, or entries support `core` but
-/// not `platform`.
+/// The selection itself is [`package::select`], shared with the daemon's
+/// assistant listing; this wrapper keeps the CLI's error vocabulary, with
+/// the three-way empty-set cause mapped onto it.
 fn select<'a>(
     entries: &'a [IndexEntry],
     request: &PackageRef,
     core: &Version,
     platform: &str,
 ) -> Result<&'a IndexEntry, Error> {
-    let wanted = wanted_kind(request);
-    let candidates: Vec<&IndexEntry> = entries
-        .iter()
-        .filter(|entry| {
-            entry.package_id == request.id
-                && entry.kind() == wanted
-                && entry.supports(core, platform)
-        })
-        .collect();
-    if candidates.is_empty() {
-        let wanted = wanted_kind(request);
-        let named = entries
-            .iter()
-            .filter(|entry| entry.package_id == request.id && entry.kind() == wanted);
-        if named.clone().next().is_none() {
-            return Err(Error::IndexPackageNotFound {
-                package: request.id.to_string(),
-            });
-        }
-        if named.clone().all(|entry| !entry.core_supports(core)) {
-            return Err(Error::IndexCoreUnsupported {
-                package: request.id.to_string(),
-                core: core.to_string(),
-            });
-        }
-        return Err(Error::IndexPlatformUnsupported {
-            package: request.id.to_string(),
-        });
+    package::select(
+        entries,
+        &request.id,
+        request.version.as_ref(),
+        core,
+        platform,
+    )
+    .map_err(|error| select_error(request.id.as_str(), request.version.as_ref(), core, error))
+}
+
+/// Maps the shared selector's empty-set cause onto the CLI error vocabulary.
+fn select_error(
+    package: &str,
+    version: Option<&PackageVersion>,
+    core: &Version,
+    error: package::SelectError,
+) -> Error {
+    match error {
+        package::SelectError::NotFound => Error::IndexPackageNotFound {
+            package: package.to_owned(),
+        },
+        package::SelectError::CoreUnsupported => Error::IndexCoreUnsupported {
+            package: package.to_owned(),
+            core: core.to_string(),
+        },
+        package::SelectError::PlatformUnsupported => Error::IndexPlatformUnsupported {
+            package: package.to_owned(),
+        },
+        package::SelectError::VersionNotFound => Error::IndexVersionNotFound {
+            package: package.to_owned(),
+            version: version.map(ToString::to_string).unwrap_or_default(),
+        },
     }
-    if let Some(version) = &request.version {
-        return candidates
-            .into_iter()
-            .find(|entry| &entry.version == version)
-            .ok_or_else(|| Error::IndexVersionNotFound {
-                package: request.id.to_string(),
-                version: version.to_string(),
-            });
-    }
-    candidates
-        .into_iter()
-        .filter_map(|entry| {
-            Version::parse(entry.version.as_str())
-                .ok()
-                .map(|version| (version, entry))
-        })
-        .max_by(|(left, _), (right, _)| left.cmp_precedence(right))
-        .map(|(_, entry)| entry)
-        .ok_or_else(|| Error::IndexPackageNotFound {
-            package: request.id.to_string(),
-        })
 }
 
 /// Fetches the official index document for entries of `kind`.
@@ -667,19 +637,6 @@ pub(crate) async fn stage_official(
 pub(crate) struct StagedOfficial {
     _dir: TempDir,
     pub(crate) index_path: String,
-}
-
-/// The version the stored index copy lists for `request` on `core`, with
-/// no network access: `None` when no usable, fresh stored copy lists an
-/// entry this host can use. The launch path reads the note from here so
-/// `pohunek assistant` never fetches the index (#2835 round 4).
-pub(crate) fn stored_listed_version(request: &PackageRef, core: &Version) -> Option<String> {
-    if !stored_is_fresh(wanted_kind(request)) {
-        return None;
-    }
-    let stored = read_stored(wanted_kind(request))?;
-    let selection = select_from_bytes(&stored.bytes, request, Some(core)).ok()?;
-    Some(selection.entry.version.to_string())
 }
 
 /// Whether the stored copy that can serve `kind` is usable and younger than

@@ -16,6 +16,8 @@ export type { AgentSkillState } from "./AgentSkillState";
 export type { AgentSkillStatus } from "./AgentSkillStatus";
 export type { AgentStateEvent } from "./AgentStateEvent";
 export type { ApprovalKeyReference } from "./ApprovalKeyReference";
+export type { AssistantListing } from "./AssistantListing";
+export type { AssistantListingUnavailable } from "./AssistantListingUnavailable";
 export type { AssistantMaterializeParams } from "./AssistantMaterializeParams";
 export type { AssistantMaterializeResult } from "./AssistantMaterializeResult";
 export type { AttachEvent } from "./AttachEvent";

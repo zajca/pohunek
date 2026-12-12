@@ -43,6 +43,7 @@ pub async fn materialize_assistant(
         .context_dir(id)
         .await
         .map_err(|error| context_error(&error))?;
+    let listed = packages.assistant_listing();
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
         let concepts: Vec<protocol::ConceptMeta> = bundle_index(&context.dir)
@@ -91,6 +92,7 @@ pub async fn materialize_assistant(
             content_hash: context.digest.to_string(),
             concepts,
             prompt_contract,
+            listed: Some(listed),
         })
     })
     .await

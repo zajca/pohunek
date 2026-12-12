@@ -360,6 +360,97 @@ async fn s9_a_bundle_below_the_listed_version_carries_the_note() {
 }
 
 #[tokio::test]
+async fn n3_an_expired_stored_index_yields_no_note() {
+    // N3 (ruling R3/C3): the daemon's stored schema 2 index has expired,
+    // so the listing is unavailable and the launch carries no note.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.42.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    // Replace the stored copy with one issued 8 days ago (lifetime 7 days):
+    // expired by the signed document's own expires_at.
+    let archive = assistant_index::assistant_archive("0.43.0", "0.43.0");
+    let path = assistant_index::archive_path("0.43.0");
+    let entry = assistant_index::assistant_entry(&archive, "0.43.0", rig.server.url(&path));
+    let index_dir = rig.install.env.state_home().join("pohunek/plugins/index");
+    std::fs::write(
+        index_dir.join("official-v2.json"),
+        rig.keys.signed_ago(8 * 24 * 60 * 60, vec![entry]),
+    )
+    .expect("write the expired stored index");
+    std::fs::write(
+        index_dir.join("stored.json"),
+        format!(
+            "{{\"schema\":1,\"official-v2\":{}}}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_secs()
+        ),
+    )
+    .expect("write the stored sidecar");
+    let requests = rig.server.requests().len();
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    assert!(
+        document["ok"].get("knowledge_bundle_note").is_none(),
+        "an expired listing carries no note: {document}"
+    );
+    assert_eq!(
+        rig.server.requests().len(),
+        requests,
+        "the launch asked the index server for nothing"
+    );
+}
+
+#[tokio::test]
+async fn n4_a_bundle_for_a_newer_core_carries_the_content_note() {
+    // N4 (ruling C4): the installed bundle (0.47.0) targets a newer core
+    // minor than the daemon (0.46.x); the launch note names the bundle's
+    // core against the daemon's, even when the daemon lists nothing newer.
+    let rig = Rig::start().await;
+    rig.publish_with_core("0.47.0", ">=0.42.0, <1.0.0");
+    let (code, document, stderr) = rig.assistant(&["--yes", "help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    // The first launch already carries the content note: the bundle targets
+    // core 0.47 while this daemon is core 0.46, regardless of listing.
+    let first_note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a newer-core bundle carries the content note on first launch");
+    assert!(first_note.contains("0.47.0"), "{first_note}");
+    // The stored listing advances to an older generation the daemon admits;
+    // the installed bundle is not older than it, so the core note remains.
+    store_index(&rig, "0.43.0");
+    let (code, document, stderr) = rig.assistant(&["help me"]);
+    assert_eq!(code, 0, "{document} / {stderr}");
+    let note = document["ok"]["knowledge_bundle_note"]
+        .as_str()
+        .expect("a newer-core bundle carries the content note");
+    let flat: Vec<&str> = note.split_whitespace().collect();
+    assert!(
+        flat.windows(2)
+            .any(|w| w[0] == "core" && w[1].trim_end_matches(';') == "0.47"),
+        "note names the bundle core: {note}"
+    );
+    let daemon = daemon_version(&rig);
+    let version = daemon
+        .split_whitespace()
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or("0.46.1");
+    let mut parts = version.split('.');
+    let daemon_core = format!(
+        "{}.{}",
+        parts.next().unwrap_or("0"),
+        parts.next().unwrap_or("0")
+    );
+    assert!(
+        flat.windows(2)
+            .any(|w| w[0] == "core" && w[1].trim_end_matches(';') == daemon_core),
+        "note names the daemon core {daemon_core}: {note}"
+    );
+}
+
+#[tokio::test]
 async fn s10_the_launch_never_fetches_the_index() {
     // #2835 round 4: with no stored index copy at all, the launch still
     // succeeds promptly, carries no note, and opens no connection to the
