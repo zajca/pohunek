@@ -864,12 +864,14 @@ exactly that count and which the regenerating test drops once the file is
 back below the entry. The same `docs check` job runs
 `cargo xtask snapshot-append-only --base <the base commit>` beside it: the
 daemon fixture snapshots `features.txt`, `floor-rules.txt` and
-`descriptor-keys.txt` at the merge base must be a data-line prefix of the
-head files (comment and empty lines may change, except the
-`# landing block ends` marker of `descriptor-keys.txt`, which is a data
-line for this check because the descriptor guard derives the landing
-boundary from it), so a row edited, moved,
-inserted above or deleted together with its source fails even though the
+`descriptor-keys.txt` at the merge base must be an exact body prefix of
+the head files (the body is the raw lines from the first data line to
+the last non-empty line; header comments before the first data line and
+blank lines after the body may change), and every required row appended
+to `descriptor-keys.txt` needs an optional parent appended in the same
+change at a path the merge base has no row for (C6), so a row edited,
+moved, inserted inside the body or deleted together with its source
+fails even though the
 in-tree snapshot guard compares the edited pair; the scenarios live in
 `crates/xtask/tests/snapshot_append_only.rs`. A discard that cannot be avoided
 carries `// lifecycle-result-allowed: #<issue> <reason>` on or directly above its

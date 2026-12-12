@@ -1,19 +1,22 @@
 //! Append-only check of the daemon fixture snapshots against the merge base.
 //!
 //! The in-tree guards compare each snapshot with the tree that holds it, so a
-//! change that edits or deletes a row together with its source passes. [`run`]
-//! therefore compares every snapshot with the file at the merge base of `HEAD`
-//! and a base revision: the base file's data lines must be a prefix of the
-//! head file's. For `descriptor-keys.txt` that is the landing block unchanged
-//! with rows only appended after it; for `features.txt` and `floor-rules.txt`
-//! it is the same rule over the whole file. Comment and empty lines are not
-//! data lines and may change, so a header comment can be edited while the
-//! rows stay append-only — with one exception: the `# landing block ends`
-//! marker of `descriptor-keys.txt` is a data line for this check, because
-//! the descriptor guard derives the landing boundary from that exact comment.
-//! Moving, deleting or duplicating it would silently reclassify landing rows
-//! as post-landing appends, so the prefix rule freezes its position among
-//! the data lines.
+//! change that edits or deletes a row together with its source passes. This
+//! check compares the working tree against the merge base instead: the
+//! *body* of each snapshot — the raw lines from the first data line to the
+//! last non-empty line — must start with exactly the merge-base body, so
+//! new rows only ever append after it. Comment lines before the first data
+//! line and blank lines after the body may change freely; every other
+//! line, comments included, is body.
+//!
+//! `descriptor-keys.txt` carries one more rule (C6 of the descriptor
+//! guard): a required row appended after the body must sit below an
+//! optional parent row appended in the same change, at a path the merge
+//! base holds no row for. The same predicate judges the daemon guard
+//! in-tree, with the landing block as `before`; here `before` is the
+//! merge-base snapshot, which is what makes a parent appended by an
+//! earlier change fail. The check reads no feature row and no version:
+//! released and unreleased parents are judged by the same rows.
 //!
 //! A snapshot absent at the merge base passes with a note: the change that
 //! introduces it has nothing to be a prefix of. A missing head file fails, and
@@ -24,6 +27,8 @@
 use std::fs;
 use std::path::Path;
 
+use persisted_shape::descriptor_rows::{split_row, unparented_required, SnapshotRow};
+
 use crate::affected::{command_output, merge_base, resolve_base, GIT};
 use crate::XtaskError;
 
@@ -33,6 +38,9 @@ pub const SNAPSHOTS: [&str; 3] = [
     "crates/daemon/src/agent/host/fixtures/floor-rules.txt",
     "crates/daemon/src/agent/host/fixtures/descriptor-keys.txt",
 ];
+
+/// The descriptor snapshot, whose appended required rows C6 judges.
+const DESCRIPTOR_KEYS: &str = "crates/daemon/src/agent/host/fixtures/descriptor-keys.txt";
 
 /// Process exit code of a rejected change, so a workflow tells a failed gate
 /// from a refused invocation.
@@ -48,64 +56,138 @@ pub struct Options {
     pub base: Option<String>,
 }
 
-/// The comment that ends the landing block of `descriptor-keys.txt`; the
-/// descriptor guard derives the landing boundary from this exact line.
-pub const LANDING_MARKER: &str = "# landing block ends";
-
-/// The data lines of a snapshot: every non-empty line that is not a comment,
-/// plus — for `descriptor-keys.txt` only — the [`LANDING_MARKER`] line, whose
-/// position freezes the landing boundary the guard reads it from. The marker
-/// is recognised with exactly the guard's `line.trim()` normalisation, so a
-/// marker line with trailing whitespace is a data line here too; the raw
-/// line is kept, so the prefix comparison still refuses the whitespace
-/// change itself.
-#[must_use]
-pub fn data_lines<'a>(path: &str, text: &'a str) -> Vec<&'a str> {
-    let is_descriptor_keys = path.ends_with("descriptor-keys.txt");
-    text.lines()
-        .filter(|line| {
-            let trimmed_start = line.trim_start();
-            if trimmed_start.is_empty() {
-                return false;
-            }
-            if trimmed_start.starts_with('#') {
-                return is_descriptor_keys && line.trim() == LANDING_MARKER;
-            }
-            true
-        })
-        .collect()
+/// Whether `line` is a data line: non-empty and not a comment (`#` after
+/// trimming leading whitespace).
+fn is_data_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.is_empty() && !trimmed.starts_with('#')
 }
 
-/// Why `head` is not an append-only extension of `base`, or `None` when the
-/// base data lines are a prefix of the head data lines.
+/// The body of one snapshot: the raw lines from the first data line to the
+/// last non-empty line, inclusive. Every line in between is body, comments
+/// included, so moving the landing marker fails as an edited body row. A
+/// snapshot with no data line has an empty body.
+#[must_use]
+pub fn body(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(first) = lines.iter().position(|line| is_data_line(line)) else {
+        return Vec::new();
+    };
+    let last = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .expect("the first data line is non-empty");
+    lines[first..=last].to_vec()
+}
+
+/// The first way `head` violates append-only against `base`: a body
+/// position whose raw line differs, or a base body longer than the head
+/// body. `None` when the head body starts with the whole base body (or the
+/// base body is empty).
 #[must_use]
 pub fn first_violation(path: &str, base: &str, head: &str) -> Option<String> {
-    let base_lines = data_lines(path, base);
-    let head_lines = data_lines(path, head);
-    for (index, base_line) in base_lines.iter().enumerate() {
-        let line_number = index + 1;
-        match head_lines.get(index) {
+    let base_body = body(base);
+    let head_body = body(head);
+    for (index, base_line) in base_body.iter().enumerate() {
+        match head_body.get(index) {
             Some(head_line) if head_line == base_line => {}
             Some(head_line) => {
                 return Some(format!(
-                    "{path}: data line {line_number} is `{head_line}`, the merge base has \
-                     `{base_line}`.\n  Append new rows only; never edit, move or insert above \
-                     existing rows (comment and empty lines may change, except the \
-                     `# landing block ends` marker)."
+                    "{path}: line {} changed from `{base_line}` to `{head_line}`; \
+                     snapshot rows are append-only, append a new row after the last row instead",
+                    index + 1
                 ));
             }
             None => {
                 return Some(format!(
-                    "{path}: data line {line_number} `{base_line}` is missing at HEAD; the \
-                     head ends after {} data lines.\n  Append new rows only; never delete an \
-                     existing row (comment and empty lines may change, except the \
-                     `# landing block ends` marker).",
-                    head_lines.len()
+                    "{path}: line {} `{base_line}` is missing; \
+                     snapshot rows are append-only, append a new row after the last row instead",
+                    index + 1
                 ));
             }
         }
     }
     None
+}
+
+/// The data rows of the appended tail of `descriptor-keys.txt`: the body
+/// lines after the base body length, parsed and numbered by their position
+/// in the head body. A malformed appended line is a gate failure naming
+/// its line; the daemon guard's own parse refuses malformed lines in the
+/// base body too.
+fn appended_rows<'a>(
+    path: &str,
+    base_body: &[&str],
+    head_body: &'a [&'a str],
+) -> Result<Vec<SnapshotRow<'a>>, Option<String>> {
+    let mut rows = Vec::new();
+    for (offset, line) in head_body.iter().enumerate().skip(base_body.len()) {
+        let line_no = offset + 1;
+        if !is_data_line(line) {
+            continue;
+        }
+        let [kind, row_path, shape, status, origin] = split_row(line).map_err(|error| {
+            Some(format!(
+                "{path}: body line {line_no} is not a five-column snapshot row ({error}): `{line}`"
+            ))
+        })?;
+        rows.push(SnapshotRow {
+            line: line_no,
+            kind,
+            path: row_path,
+            shape,
+            status,
+            origin,
+        });
+    }
+    Ok(rows)
+}
+
+/// The data rows of a base body, for the C6 `before` set. Malformed base
+/// lines become no row: the merge base is already merged history, and the
+/// installed tree is parse-checked by the daemon guard.
+fn base_rows<'a>(base_body: &'a [&'a str]) -> Vec<SnapshotRow<'a>> {
+    let mut rows = Vec::new();
+    for (offset, line) in base_body.iter().enumerate() {
+        if !is_data_line(line) {
+            continue;
+        }
+        if let Ok([kind, row_path, shape, status, origin]) = split_row(line) {
+            rows.push(SnapshotRow {
+                line: offset + 1,
+                kind,
+                path: row_path,
+                shape,
+                status,
+                origin,
+            });
+        }
+    }
+    rows
+}
+
+/// C6 against the merge base: every required row appended after the base
+/// body needs an optional ancestor row appended in the same change, at a
+/// path the merge base holds no row of the same kind for. `appended_rows`
+/// keeps file order and the predicate mirrors the daemon guard's in-tree
+/// side exactly, with the merge-base rows as `before`.
+fn c6_violation(path: &str, base: &str, head: &str) -> Option<String> {
+    let base_body = body(base);
+    let head_body = body(head);
+    let appended = match appended_rows(path, &base_body, &head_body) {
+        Ok(rows) => rows,
+        Err(violation) => return violation,
+    };
+    let before = base_rows(&base_body);
+    unparented_required(&before, &appended).map(|row| {
+        format!(
+            "{path}: body line {} `{} {} {} {} {}` is required, but no optional parent row \
+             was appended with it in this change at a path the merge base has no row for; \
+             a new required key needs a newly gated optional parent table appended in the \
+             same change",
+            row.line, row.kind, row.path, row.shape, row.status, row.origin
+        )
+    })
 }
 
 /// Runs `cargo xtask snapshot-append-only`, printing one line per violation.
@@ -115,8 +197,8 @@ pub fn first_violation(path: &str, base: &str, head: &str) -> Option<String> {
 /// Returns [`XtaskError::Io`] when a head snapshot cannot be read,
 /// [`XtaskError::Usage`] when the base revision cannot be resolved or has no
 /// merge base with `HEAD`, and [`XtaskError::ExitCode`] with
-/// [`GATE_FAILED_EXIT_CODE`] when a snapshot at the merge base is not a prefix
-/// of the head file.
+/// [`GATE_FAILED_EXIT_CODE`] when a head body does not start with its
+/// merge-base body or an appended required row has no new parent.
 pub fn run(root: &Path, options: &Options) -> Result<(), XtaskError> {
     let revision = resolve_base(root, options.base.as_deref())?;
     let commit = merge_base(root, &revision)?;
@@ -150,6 +232,10 @@ pub fn run(root: &Path, options: &Options) -> Result<(), XtaskError> {
         let base_text = String::from_utf8_lossy(&base);
         if let Some(violation) = first_violation(path, &base_text, &head) {
             failures.push(violation);
+        } else if path == DESCRIPTOR_KEYS {
+            if let Some(violation) = c6_violation(path, &base_text, &head) {
+                failures.push(violation);
+            }
         }
         checked += 1;
     }

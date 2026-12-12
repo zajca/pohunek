@@ -6,14 +6,17 @@
 //! scenarios build a real temporary git repository holding the three
 //! snapshots, commit a base, mutate the head files, and run
 //! [`xtask::append_only::run`] against the base commit: a legitimate append
-//! passes and every edit, move, insert or delete of a data row fails.
+//! passes and every edit, move, insert or delete inside the body fails.
+//! Descriptor scenarios also cover the merge-base side of C6: an appended
+//! required row needs an optional parent appended in the same change at a
+//! path the merge base holds no row for.
 
 // Rust guideline compliant 2026-12-11
 
 use std::fs;
 
 use pohunek_test_support::env::TestEnv;
-use xtask::append_only::{data_lines, first_violation, run, Options, SNAPSHOTS};
+use xtask::append_only::{body, first_violation, run, Options, SNAPSHOTS};
 
 use xtask::XtaskError;
 
@@ -83,10 +86,19 @@ fn committed(repo: &Repo, path: &str, text: &str) -> Result<(), XtaskError> {
     repo.check("HEAD~1")
 }
 
+fn assert_refused(verdict: &Result<(), XtaskError>, what: &str) {
+    assert!(
+        matches!(verdict, Err(XtaskError::ExitCode(1))),
+        "{what}: {verdict:?}"
+    );
+}
+
 #[test]
 fn appended_rows_pass() {
-    // Control (R0): rows appended to every snapshot, plus a header comment
-    // edit in the floor rules, which is not a data line.
+    // Control (R0): rows appended to every snapshot, a header comment edit
+    // before the first data line (outside the body), and a legitimate
+    // descriptor append whose required row carries its new optional parent
+    // in the same change (C6-G1).
     let repo = Repo::new();
     repo.write(SNAPSHOTS[0], &format!("{BASE_FEATURES}gamma-v1 0.47.0\n"));
     repo.write(
@@ -98,7 +110,10 @@ fn appended_rows_pass() {
     );
     repo.write(
         SNAPSHOTS[2],
-        &format!("{BASE_DESCRIPTOR}runtime transcripts.cwd_path array optional transcripts-head-paths-v1\n"),
+        &format!(
+            "{BASE_DESCRIPTOR}runtime transcripts.cwd_path array optional new-table-v1\n\
+             runtime transcripts.cwd_path[].path string required new-table-v1\n"
+        ),
     );
     repo.commit("append rows");
     let verdict = repo.check("HEAD~1");
@@ -115,17 +130,14 @@ fn a_moved_landing_row_fails() {
     );
     assert_ne!(moved, BASE_DESCRIPTOR);
     let verdict = committed(&repo, SNAPSHOTS[2], &moved);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a moved landing row fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "a moved landing row fails");
 }
 
 #[test]
-fn an_inserted_landing_row_fails() {
-    // R3: a row inserted into the middle of the landing block, between two
-    // landing rows (above the marker but among the frozen rows; a row added
-    // just above the marker is a legitimate post-landing append).
+fn an_inserted_row_inside_the_body_fails() {
+    // R3: a row inserted between two body rows, above the landing marker
+    // but among the frozen rows; a row appended after the last body row is
+    // a legitimate append.
     let repo = Repo::new();
     let inserted = BASE_DESCRIPTOR.replace(
         "runtime schema u32 required baseline\n",
@@ -133,10 +145,7 @@ fn an_inserted_landing_row_fails() {
     );
     assert_ne!(inserted, BASE_DESCRIPTOR);
     let verdict = committed(&repo, SNAPSHOTS[2], &inserted);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "an inserted landing row fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "an inserted body row fails");
 }
 
 #[test]
@@ -146,10 +155,7 @@ fn an_edited_features_row_fails() {
     let repo = Repo::new();
     let edited = BASE_FEATURES.replace("beta-v1 0.39.0", "beta-v1 0.40.0");
     let verdict = committed(&repo, SNAPSHOTS[0], &edited);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "an edited features row fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "an edited features row fails");
 }
 
 #[test]
@@ -162,21 +168,16 @@ fn reordered_floor_rows_fail() {
     );
     assert_ne!(reordered, BASE_FLOOR);
     let verdict = committed(&repo, SNAPSHOTS[1], &reordered);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "reordered floor rows fail: {verdict:?}"
-    );
+    assert_refused(&verdict, "reordered floor rows fail");
 }
 
 #[test]
 fn a_deleted_row_fails() {
     let repo = Repo::new();
     let deleted = BASE_FEATURES.replace("beta-v1 0.39.0\n", "");
+    assert_ne!(deleted, BASE_FEATURES);
     let verdict = committed(&repo, SNAPSHOTS[0], &deleted);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a deleted row fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "a deleted row fails");
 }
 
 #[test]
@@ -197,123 +198,278 @@ fn a_snapshot_absent_at_the_base_passes() {
 
 #[test]
 fn a_moved_or_deleted_landing_marker_fails() {
-    // R6 (review round 1): `# landing block ends` is a data line for
-    // descriptor-keys.txt, because the descriptor guard derives the landing
-    // boundary from that exact comment. Moving it to the top would
-    // reclassify every landing row as a post-landing append; deleting it
-    // sets the landing end to 0 and disables the post-landing rules.
+    // R6: `# landing block ends` sits after the first data line, so it is
+    // part of the body; moving it to the top of the file or deleting it
+    // changes the raw body lines and the prefix comparison refuses both.
     let moved_repo = Repo::new();
     let moved = BASE_DESCRIPTOR.replace("# landing block ends\n", "");
     let moved = format!("# landing block ends\n{moved}");
     assert_ne!(moved, BASE_DESCRIPTOR);
     let verdict = committed(&moved_repo, SNAPSHOTS[2], &moved);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a moved landing marker fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "a moved landing marker fails");
 
     let deleted_repo = Repo::new();
     let deleted = BASE_DESCRIPTOR.replace("# landing block ends\n", "");
     assert_ne!(deleted, BASE_DESCRIPTOR);
     let verdict = committed(&deleted_repo, SNAPSHOTS[2], &deleted);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a deleted landing marker fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "a deleted landing marker fails");
 }
 
 #[test]
-fn a_marker_with_trailing_whitespace_fails() {
-    // R7 (review round 2): the descriptor guard finds the landing boundary
-    // with `line.trim() == LANDING_MARKER`, so a marker line with trailing
-    // whitespace is still the boundary for the guard. The append-only check
-    // must recognise the marker with exactly the same normalisation,
-    // otherwise the changed line drops out of the prefix compared against
-    // the merge base and the marker can move in effect while the gate
-    // stays green.
+fn a_marker_with_changed_whitespace_fails() {
+    // R7: the marker is a raw body line, so any whitespace edit of it
+    // (trailing space, trailing tab, leading whitespace) fails the prefix
+    // comparison. A whitespace copy of the marker inserted above the first
+    // data line is outside the body for this check, but the daemon guard
+    // then reads it as the landing boundary and its parse refuses the
+    // `baseline` rows below it.
     let trailing_space_repo = Repo::new();
     let trailing_space =
         BASE_DESCRIPTOR.replace("# landing block ends\n", "# landing block ends \n");
     assert_ne!(trailing_space, BASE_DESCRIPTOR);
     let verdict = committed(&trailing_space_repo, SNAPSHOTS[2], &trailing_space);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a marker with a trailing space fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "a marker with a trailing space fails");
 
     let trailing_tab_repo = Repo::new();
     let trailing_tab =
         BASE_DESCRIPTOR.replace("# landing block ends\n", "# landing block ends\t\n");
     assert_ne!(trailing_tab, BASE_DESCRIPTOR);
     let verdict = committed(&trailing_tab_repo, SNAPSHOTS[2], &trailing_tab);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a marker with a trailing tab fails: {verdict:?}"
-    );
+    assert_refused(&verdict, "a marker with a trailing tab fails");
 
     let leading_space_repo = Repo::new();
     let leading_space =
         BASE_DESCRIPTOR.replace("# landing block ends\n", "  # landing block ends\n");
     assert_ne!(leading_space, BASE_DESCRIPTOR);
     let verdict = committed(&leading_space_repo, SNAPSHOTS[2], &leading_space);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a marker with leading whitespace fails: {verdict:?}"
-    );
-
-    // The dangerous combination: a trailing-whitespace copy of the marker
-    // above the rows while the exact marker stays at the bottom. The
-    // guard's `trim()` takes the first occurrence as the boundary, so
-    // every landing row would become post-landing; the old `trim_start()`
-    // recognition dropped the copy and the prefix check stayed green.
-    let trailing_copy_repo = Repo::new();
-    let trailing_copy = format!("# landing block ends \n{BASE_DESCRIPTOR}");
-    assert_ne!(trailing_copy, BASE_DESCRIPTOR);
-    let verdict = committed(&trailing_copy_repo, SNAPSHOTS[2], &trailing_copy);
-    assert!(
-        matches!(verdict, Err(XtaskError::ExitCode(1))),
-        "a trailing-whitespace marker copy above the rows fails: {verdict:?}"
-    );
-
-    // Recognition uses the guard's `trim()`: a marker line with trailing
-    // whitespace is a data line (kept raw, so the prefix comparison still
-    // refuses the whitespace change), and only for descriptor-keys.txt.
-    assert_eq!(
-        data_lines(SNAPSHOTS[2], "# landing block ends \na\nb\n"),
-        vec!["# landing block ends ", "a", "b"]
-    );
-    assert_eq!(
-        data_lines(SNAPSHOTS[0], "# landing block ends \na\nb\n"),
-        vec!["a", "b"]
-    );
-    assert!(first_violation(
-        SNAPSHOTS[2],
-        "a\n# landing block ends\n",
-        "a\n# landing block ends \n"
-    )
-    .is_some());
+    assert_refused(&verdict, "a marker with leading whitespace fails");
 }
 
 #[test]
-fn data_lines_skip_comments_and_blanks() {
-    let text = "# header\n\n  \nalpha-v1 0.38.0\n# comment\nbeta-v1 0.39.0\n";
-    assert_eq!(
-        data_lines(SNAPSHOTS[0], text),
-        vec!["alpha-v1 0.38.0", "beta-v1 0.39.0"]
+fn c6_parent_from_an_earlier_change_fails() {
+    // R1 (bypass 1): the merge base already holds the optional parent row
+    // (appended after the landing block by an earlier change). The head
+    // appends only the required child under it: the parent is not new in
+    // this change, so C6 refuses against the merge base.
+    let repo = Repo::new();
+    repo.write(
+        SNAPSHOTS[2],
+        &format!(
+            "{BASE_DESCRIPTOR}runtime placement.pohunek_new array optional placement-v1\n\
+             runtime placement.pohunek_new[] table optional placement-v1\n"
+        ),
     );
-    let descriptor = "# landing block ends\na\nb\n";
+    repo.commit("earlier change appends the parent");
+    repo.write(
+        SNAPSHOTS[2],
+        &format!(
+            "{}{}runtime placement.pohunek_new[].x string required placement-v1\n",
+            BASE_DESCRIPTOR,
+            "runtime placement.pohunek_new array optional placement-v1\n\
+             runtime placement.pohunek_new[] table optional placement-v1\n"
+        ),
+    );
+    repo.commit("head appends the required key");
+    let verdict = repo.check("HEAD~1");
+    assert_refused(&verdict, "a required key under an earlier parent fails");
+}
+
+#[test]
+fn c6_new_parent_in_the_same_change_passes_for_any_feature() {
+    // R1u / C6-G1: parent and required child appended together pass,
+    // whatever the feature's release state: the check reads no version
+    // and no feature row, so a parent named by an already released
+    // feature passes exactly like one named by an unreleased feature.
+    for origin in ["placement-v1", "future-table-v1"] {
+        let repo = Repo::new();
+        let head = format!(
+            "{BASE_DESCRIPTOR}runtime placement.pohunek_new array optional {origin}\n\
+             runtime placement.pohunek_new[] table optional {origin}\n\
+             runtime placement.pohunek_new[].x string required {origin}\n"
+        );
+        let verdict = committed(&repo, SNAPSHOTS[2], &head);
+        assert!(
+            verdict.is_ok(),
+            "a new parent in the same change passes (origin {origin}): {verdict:?}"
+        );
+    }
+}
+
+#[test]
+fn c6_split_landing_in_one_change_passes() {
+    // AC: the parent row and a first required child land in one commit of
+    // the change, a second required child in a later commit of the same
+    // change; checked against the merge base before both, the parent is
+    // appended in this change, so both required rows pass.
+    let repo = Repo::new();
+    let first = format!(
+        "{BASE_DESCRIPTOR}runtime placement.pohunek_new array optional placement-v1\n\
+         runtime placement.pohunek_new[].first string required placement-v1\n"
+    );
+    repo.write(SNAPSHOTS[2], &first);
+    repo.commit("parent and first required key");
+    let second =
+        format!("{first}runtime placement.pohunek_new[].second string required placement-v1\n");
+    repo.write(SNAPSHOTS[2], &second);
+    repo.commit("second required key");
+    let verdict = repo.check("HEAD~2");
+    assert!(
+        verdict.is_ok(),
+        "a split landing within one change passes: {verdict:?}"
+    );
+}
+
+#[test]
+fn c6_parent_path_already_in_the_base_under_another_origin_fails() {
+    // C6-G2: the merge base holds an optional row at the parent path
+    // under a different origin; appending a same-path parent under the
+    // child's origin does not make the table new.
+    let repo = Repo::new();
+    repo.write(
+        SNAPSHOTS[2],
+        &format!("{BASE_DESCRIPTOR}runtime placement.pohunek_new array optional other-v1\n"),
+    );
+    repo.commit("base holds the parent path");
+    repo.write(
+        SNAPSHOTS[2],
+        &format!(
+            "{BASE_DESCRIPTOR}runtime placement.pohunek_new array optional other-v1\n\
+             runtime placement.pohunek_new array optional placement-v1\n\
+             runtime placement.pohunek_new[].x string required placement-v1\n"
+        ),
+    );
+    repo.commit("head appends a same-path parent and the required key");
+    let verdict = repo.check("HEAD~1");
+    assert_refused(&verdict, "a parent path already in the base fails");
+}
+
+#[test]
+fn c6_required_row_before_its_parent_fails() {
+    // C6-G3: the parent row must precede the required row in the file.
+    let repo = Repo::new();
+    let head = format!(
+        "{BASE_DESCRIPTOR}runtime placement.pohunek_new[].x string required placement-v1\n\
+         runtime placement.pohunek_new array optional placement-v1\n"
+    );
+    let verdict = committed(&repo, SNAPSHOTS[2], &head);
+    assert_refused(&verdict, "a required row before its parent fails");
+}
+
+#[test]
+fn c6_restated_existing_parent_row_fails() {
+    // C6-R2: re-stating the landing parent row after the body (same
+    // status, so the in-tree guard skips it) is not a new parent: the
+    // merge base already holds rows at that path.
+    let repo = Repo::new();
+    let base =
+        "# Descriptor key-set snapshot.\nruntime placement table optional placement-v1\n# landing block ends\n";
+    repo.write(SNAPSHOTS[2], base);
+    repo.commit("base with a landing parent");
+    let head = format!(
+        "{base}runtime placement table optional placement-v1\n\
+         runtime placement.pohunek_req string required placement-v1\n"
+    );
+    repo.write(SNAPSHOTS[2], &head);
+    repo.commit("head restates the parent and adds the required key");
+    let verdict = repo.check("HEAD~1");
+    assert_refused(&verdict, "a restated parent row fails");
+}
+
+#[test]
+fn c6_new_shape_on_an_existing_path_fails() {
+    // C6-R3: a new shape identity on a landing path (dropping
+    // `deny_unknown_fields` adds `open-table` next to `table`) is not a
+    // newly gated table: the base already holds a row at that path.
+    let repo = Repo::new();
+    let base =
+        "# Descriptor key-set snapshot.\nruntime placement table optional placement-v1\n# landing block ends\n";
+    repo.write(SNAPSHOTS[2], base);
+    repo.commit("base with a landing parent");
+    let head = format!(
+        "{base}runtime placement open-table optional placement-v1\n\
+         runtime placement.pohunek_req string required placement-v1\n"
+    );
+    repo.write(SNAPSHOTS[2], &head);
+    repo.commit("head adds a new shape on the landing path");
+    let verdict = repo.check("HEAD~1");
+    assert_refused(&verdict, "a new shape on an existing path fails");
+}
+
+#[test]
+fn c6_parent_of_the_wrong_kind_fails() {
+    // C6-R4: a manifest parent cannot parent a runtime key.
+    let repo = Repo::new();
+    let head = format!(
+        "{BASE_DESCRIPTOR}manifest placement.pohunek_new array optional placement-v1\n\
+         runtime placement.pohunek_new[].x string required placement-v1\n"
+    );
+    let verdict = committed(&repo, SNAPSHOTS[2], &head);
+    assert_refused(&verdict, "a parent of the wrong kind fails");
+}
+
+#[test]
+fn c6_parent_with_the_wrong_origin_fails() {
+    // C6-R5: the parent must name the required row's feature.
+    let repo = Repo::new();
+    let head = format!(
+        "{BASE_DESCRIPTOR}runtime placement.pohunek_new array optional other-v1\n\
+         runtime placement.pohunek_new[].x string required placement-v1\n"
+    );
+    let verdict = committed(&repo, SNAPSHOTS[2], &head);
+    assert_refused(&verdict, "a parent with the wrong origin fails");
+}
+
+#[test]
+fn c6_parent_that_is_not_optional_fails() {
+    // C6-R6: only an optional parent row satisfies C6.
+    for status in ["required", "-"] {
+        let repo = Repo::new();
+        let head = format!(
+            "{BASE_DESCRIPTOR}runtime placement.pohunek_new array {status} placement-v1\n\
+             runtime placement.pohunek_new[].x string required placement-v1\n"
+        );
+        let verdict = committed(&repo, SNAPSHOTS[2], &head);
+        assert_refused(&verdict, "a non-optional parent fails");
+    }
+}
+
+#[test]
+fn c6_sibling_parent_fails() {
+    // C6-R7: the parent must be an ancestor of the required row's path,
+    // not a sibling.
+    let repo = Repo::new();
+    let head = format!(
+        "{BASE_DESCRIPTOR}runtime placement.sibling table optional placement-v1\n\
+         runtime placement.pohunek_req string required placement-v1\n"
+    );
+    let verdict = committed(&repo, SNAPSHOTS[2], &head);
+    assert_refused(&verdict, "a sibling parent fails");
+}
+
+#[test]
+fn body_starts_at_the_first_data_line() {
+    // Leading comments and blanks are outside the body; comments after
+    // the first data line are body rows, compared raw.
     assert_eq!(
-        data_lines(SNAPSHOTS[2], descriptor),
-        vec!["# landing block ends", "a", "b"]
+        body("# header\n\n  \nalpha-v1 0.38.0\n# comment\nbeta-v1 0.39.0\n\n"),
+        vec!["alpha-v1 0.38.0", "# comment", "beta-v1 0.39.0"]
+    );
+    assert_eq!(body("# only comments\n\n"), Vec::<&str>::new());
+    assert_eq!(
+        body("a\n# landing block ends\nb\n"),
+        vec!["a", "# landing block ends", "b"]
     );
     assert_eq!(first_violation("p", "a\nb\n", "a\nb\nc\n"), None);
     assert!(first_violation("p", "a\nb\n", "a\nx\n").is_some());
     assert!(first_violation("p", "a\nb\n", "a\n").is_some());
-    // The marker counts only for descriptor-keys.txt.
+    // A header comment edit before the first data line is not a violation.
+    assert_eq!(first_violation("p", "# old\na\nb\n", "# new\na\nb\n"), None);
+    // The landing marker is a body line like any other after the first
+    // data line: moving it fails.
     assert!(first_violation(
         SNAPSHOTS[2],
-        "a\n# landing block ends\n",
-        "# landing block ends\na\n"
+        "# head\na\n# landing block ends\n",
+        "# landing block ends\n# head\na\n"
     )
     .is_some());
 }

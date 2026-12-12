@@ -9,11 +9,17 @@
 //! lands in all of them at once.
 //!
 //! The crate is a dev-dependency of the guard owners only and is never a normal
-//! dependency of a shipped binary.
+//! dependency of a shipped binary. One exception: `cargo xtask`, a workspace
+//! tool that is never a shipped binary or a release artifact, also depends on
+//! it, because the merge-base snapshot check and the daemon guard share the
+//! C6 predicate of [`descriptor_rows`].
 
 #![forbid(unsafe_code)]
 
+pub mod descriptor_rows;
+
 use std::collections::{BTreeMap, BTreeSet};
+
 use std::fmt::{Debug, Display};
 
 use serde::de::DeserializeOwned;

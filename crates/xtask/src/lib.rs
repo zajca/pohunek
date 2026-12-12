@@ -682,12 +682,14 @@ enum TopCommand {
     /// Check that the daemon fixture snapshots are append-only against the
     /// merge base.
     ///
-    /// Every data line of `features.txt`, `floor-rules.txt` and
-    /// `descriptor-keys.txt` at the merge base of `HEAD` and `--base` must be a
-    /// prefix of the head file: rows are appended, never edited, moved,
-    /// inserted above or deleted. Comment and empty lines may change. For
-    /// `descriptor-keys.txt` the landing block is that prefix, so it stays
-    /// unchanged and later rows are only appended.
+    /// The body of `features.txt`, `floor-rules.txt` and
+    /// `descriptor-keys.txt` at the merge base of `HEAD` and `--base` — the
+    /// raw lines from the first data line to the last non-empty line — must
+    /// be an exact prefix of the head body: rows are appended, never
+    /// edited, moved, inserted inside the body or deleted. For
+    /// `descriptor-keys.txt` every appended required row also needs an
+    /// optional parent row appended in the same change at a path the
+    /// merge base holds no row for (C6 against the merge base).
     #[command(name = "snapshot-append-only")]
     SnapshotAppendOnly(append_only::Options),
     /// Build, sign and verify the runtime catalog and its trust anchor.

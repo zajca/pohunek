@@ -22,9 +22,10 @@ use serde::Deserializer;
 
 use super::commands::{RawCommand, RawCommandsDocument, RawContextDocument};
 use super::definition::RawDefinition;
+use persisted_shape::descriptor_rows::{ancestors, split_row, unparented_required, SnapshotRow};
+
 use super::features::{
-    FeatureGate, FeatureTables, GateRule, RuntimeFeature, FEATURE_GATES, FEATURE_REQUIRED_KEYS,
-    MANIFEST_COVERED_KEYS, RUNTIME_FEATURES,
+    GateRule, FEATURE_GATES, FEATURE_REQUIRED_KEYS, MANIFEST_COVERED_KEYS, RUNTIME_FEATURES,
 };
 use super::setup::RawSetup;
 use crate::detect::manifest::RawManifest;
@@ -795,12 +796,14 @@ impl Row {
     }
 }
 
+/// The comment that ends the landing block; the one place its literal
+/// lives. `landing_block_end` finds it with `line.trim()`, so leading
+/// and trailing whitespace on the marker line still counts.
+const LANDING_MARKER: &str = "# landing block ends";
+
 /// Parse the snapshot; a malformed row fails with its line number.
 fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
-    let landing_end = text
-        .lines()
-        .position(|line| line.trim() == "# landing block ends")
-        .map_or(0, |index| index + 1);
+    let landing_end = landing_block_end(text);
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line_no = index + 1;
@@ -808,25 +811,8 @@ fn parse_snapshot(text: &str) -> Result<Vec<Row>, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(kind), Some(path), Some(shape), Some(status), Some(origin), extra) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
-            return Err(format!(
-                "descriptor-keys.txt line {line_no}: expected \
-                 `<kind> <path> <shape> <status> <origin>`, found `{line}`"
-            ));
-        };
-        if extra.is_some() {
-            return Err(format!(
-                "descriptor-keys.txt line {line_no}: expected five columns, found `{line}`"
-            ));
-        }
+        let [kind, path, shape, status, origin] = split_row(trimmed)
+            .map_err(|error| format!("descriptor-keys.txt line {line_no}: {error}"))?;
         let Some(kind) = Kind::from_name(kind) else {
             return Err(format!(
                 "descriptor-keys.txt line {line_no}: unknown kind `{kind}`"
@@ -886,33 +872,6 @@ fn item_status(identity: &Derived) -> bool {
         || identity.path.ends_with(".*")
 }
 
-/// The dotted prefixes of `path` from longest to shortest, each proper:
-/// `a.b.c` yields `a.b`, `a`. A prefix that is an array item row also
-/// yields its `[]`-stripped form: `a[].b` yields `a[]`, `a`, so the array
-/// row `a` counts as an ancestor of its item keys (the C6 parent of
-/// `a[].b` is `a`, as with the `owned_helpers` pattern).
-fn ancestors(path: &str) -> Vec<String> {
-    let mut prefixes = Vec::new();
-    let mut rest = path;
-    while let Some(index) = rest.rfind('.') {
-        rest = &rest[..index];
-        prefixes.push(rest.to_owned());
-    }
-    let mut out = Vec::new();
-    for prefix in prefixes {
-        if !out.contains(&prefix) {
-            out.push(prefix.clone());
-        }
-        if let Some(stripped) = prefix.strip_suffix("[]") {
-            let stripped = stripped.to_owned();
-            if !out.contains(&stripped) {
-                out.push(stripped);
-            }
-        }
-    }
-    out
-}
-
 /// Candidates of `path`: itself, then its ancestors, longest first.
 fn candidates(path: &str) -> Vec<String> {
     let mut out = vec![path.to_owned()];
@@ -951,17 +910,11 @@ fn table_path(path: &str) -> &str {
 
 /// Whether `feature` may stand as the origin of this row: it is a listed
 /// feature with a covering gate (C5). `baseline` always passes.
-fn origin_covered(
-    tables: &FeatureTables<'_>,
-    kind: Kind,
-    path: &str,
-    shape: &str,
-    feature: &str,
-) -> bool {
+fn origin_covered(kind: Kind, path: &str, shape: &str, feature: &str) -> bool {
     if feature == "baseline" {
         return true;
     }
-    if !tables.features.iter().any(|row| row.id == feature) {
+    if !RUNTIME_FEATURES.iter().any(|row| row.id == feature) {
         return false;
     }
     if kind == Kind::Manifest {
@@ -972,7 +925,7 @@ fn origin_covered(
             });
     }
     if shape.starts_with("variant:") {
-        return tables.gates.iter().any(|gate| {
+        return FEATURE_GATES.iter().any(|gate| {
             gate.feature == feature
                 && matches!(gate.rule, GateRule::Value(gated_path, _) if gated_path == path)
         });
@@ -982,7 +935,7 @@ fn origin_covered(
         Kind::Setup => feature == "package-setup-v1",
         Kind::Runtime | Kind::Commands | Kind::Context => {
             let path_candidates = candidates(table_path(path));
-            tables.gates.iter().any(|gate| {
+            FEATURE_GATES.iter().any(|gate| {
                 gate.feature == feature
                     && matches!(gate.rule, GateRule::Key(gated) if path_candidates.iter().any(|candidate| candidate == gated))
             })
@@ -993,8 +946,8 @@ fn origin_covered(
 
 /// Whether `feature` owns a `Missing` gate whose absent key is `path`
 /// (the C4 justification of a required-to-optional flip).
-fn missing_gate(tables: &FeatureTables<'_>, feature: &str, path: &str) -> bool {
-    tables.gates.iter().any(|gate| {
+fn missing_gate(feature: &str, path: &str) -> bool {
+    FEATURE_GATES.iter().any(|gate| {
         gate.feature == feature
             && matches!(gate.rule, GateRule::Missing { absent, .. } if absent == path)
     })
@@ -1106,7 +1059,6 @@ fn derive_all() -> Result<DerivedSet, String> {
 
 /// Why the derived set and the snapshot disagree, or `None` (C1 to C7).
 fn guard_violation(
-    tables: &FeatureTables<'_>,
     derived: &BTreeSet<Derived>,
     required: &BTreeSet<(Kind, String)>,
     rows: &[Row],
@@ -1144,11 +1096,10 @@ fn guard_violation(
             ));
         }
     }
-    guard_tail(tables, required, &latest, rows, landing_end)
+    guard_tail(required, &latest, rows, landing_end)
 }
 
 fn guard_tail(
-    tables: &FeatureTables<'_>,
     required: &BTreeSet<(Kind, String)>,
     latest: &BTreeMap<Derived, &Row>,
     rows: &[Row],
@@ -1199,7 +1150,7 @@ fn guard_tail(
                     previous.status
                 ));
             }
-            if !missing_gate(tables, &row.origin, &identity.path) {
+            if !missing_gate(&row.origin, &identity.path) {
                 return Some(format!(
                     "C4: line {} relaxes `{} {} {}` to `optional` without a Missing gate of `{}`; \
                      add `GateRule::Missing` owning the omission first",
@@ -1212,7 +1163,7 @@ fn guard_tail(
             }
         }
     }
-    if let Some(violation) = guard_origin_rules(tables, rows, landing_end) {
+    if let Some(violation) = guard_origin_rules(rows, landing_end) {
         return Some(violation);
     }
     // C7: every FEATURE_REQUIRED_KEYS path is an optional runtime row.
@@ -1235,17 +1186,12 @@ fn guard_tail(
 /// runtime/commands/context kinds, or `None` when no gate covers it.
 /// Gates address tables only, so the search stops at the first `[]`/`*`
 /// segment (the same stop as C5 coverage).
-fn nearest_key_gate_feature(
-    tables: &FeatureTables<'_>,
-    kind: Kind,
-    path: &str,
-) -> Option<&'static str> {
+fn nearest_key_gate_feature(kind: Kind, path: &str) -> Option<&'static str> {
     if !matches!(kind, Kind::Runtime | Kind::Commands | Kind::Context) {
         return None;
     }
     for candidate in candidates(table_path(path)) {
-        if let Some(gate) = tables
-            .gates
+        if let Some(gate) = FEATURE_GATES
             .iter()
             .find(|gate| matches!(gate.rule, GateRule::Key(gated) if gated == candidate))
         {
@@ -1255,11 +1201,7 @@ fn nearest_key_gate_feature(
     None
 }
 
-fn guard_origin_rules(
-    tables: &FeatureTables<'_>,
-    rows: &[Row],
-    landing_end: usize,
-) -> Option<String> {
+fn guard_origin_rules(rows: &[Row], landing_end: usize) -> Option<String> {
     // C5: a row names a feature that is not listed or has no covering gate.
     // `baseline` rows are checked too: `origin_covered` accepts `baseline`
     // unconditionally, but a `baseline` row after the landing block is an
@@ -1277,7 +1219,7 @@ fn guard_origin_rules(
             }
             continue;
         }
-        if !origin_covered(tables, row.kind, &row.path, &row.shape, &row.origin) {
+        if !origin_covered(row.kind, &row.path, &row.shape, &row.origin) {
             if below_item(&row.path) {
                 return Some(format!(
                     "C5: line {} `{}` names `{}` below a `[]`/`*` segment with no covering \
@@ -1309,8 +1251,7 @@ fn guard_origin_rules(
         if !row.shape.starts_with("variant:")
             && matches!(row.kind, Kind::Runtime | Kind::Commands | Kind::Context)
         {
-            let expected =
-                nearest_key_gate_feature(tables, row.kind, &row.path).unwrap_or("baseline");
+            let expected = nearest_key_gate_feature(row.kind, &row.path).unwrap_or("baseline");
             if row.origin != expected {
                 return Some(format!(
                     "C5: line {} `{}` names `{}`; the nearest covering Key gate is `{expected}`; \
@@ -1322,103 +1263,64 @@ fn guard_origin_rules(
             }
         }
     }
-    // C6: a required row after the landing block needs an optional ancestor
-    // row after the block with the same, not yet released feature (a newly
-    // gated table). The parent feature must be unreleased: a parent table an
-    // earlier, already released change appended after the landing block is
-    // byte-identical to a newly gated one inside one tree, so only its
-    // `since` separates the two. The
-    // only post-landing row that can satisfy C6 for a new required key is
-    // an earlier, first-at-its-`(kind, path)` row of the same kind and
-    // feature with `optional` status at an ancestor path: any earlier row
-    // at that path — a landing row re-stated after the block (same status,
-    // so C4 skips it), a new shape identity on a landing path (dropping
-    // `deny_unknown_fields` adds `open-table` next to `table`), or an
-    // earlier post-landing row — means the table already exists in a
-    // published descriptor. An array parent counts through its item rows:
-    // `ancestors` yields `X` for `X[].k`, so a newly gated array of tables
-    // with a required item key is accepted.
-    let mut seen: BTreeSet<(Kind, String)> = BTreeSet::new();
-    let first_at_path: BTreeSet<usize> = rows
+    // C6 (necessary condition only): a required row after the landing
+    // block needs an optional ancestor row after the block, before it,
+    // with the same kind and feature, at a path no landing (or earlier
+    // post-landing) row of that kind already occupies — a newly gated
+    // table. The shared predicate judges the landing rows as `before`
+    // and the post-landing rows as `appended`; it reads no version, so
+    // appends never turn it red for rows already in the tree. It is not
+    // sufficient on its own: a parent an earlier change appended after
+    // the landing block satisfies it inside one tree. The merge-base
+    // check `cargo xtask snapshot-append-only` decides whether the
+    // parent is new in this change.
+    let landing: Vec<SnapshotRow<'_>> = rows
         .iter()
-        .filter_map(|row| {
-            seen.insert((row.kind, row.path.clone()))
-                .then_some(row.line)
-        })
+        .filter(|row| row.line <= landing_end)
+        .map(snapshot_row)
         .collect();
-    let post_landing: Vec<&Row> = rows.iter().filter(|row| row.line > landing_end).collect();
-    for row in &post_landing {
-        if row.status != "required" {
-            continue;
-        }
-        let parent = post_landing.iter().find(|candidate| {
-            candidate.kind == row.kind
-                && candidate.origin == row.origin
-                && candidate.status == "optional"
-                && candidate.line < row.line
-                && first_at_path.contains(&candidate.line)
-                && ancestors(&row.path).contains(&candidate.path)
-        });
-        match parent {
-            None => {
-                return Some(format!(
-                    "C6: line {} `{}` is required in an existing table; a new required key \
-                     needs a newly gated optional parent table with the same feature: this \
-                     refuses published descriptors (#2835)",
-                    row.line,
-                    row.render()
-                ));
-            }
-            Some(parent) => {
-                // The parent's feature is the required row's origin (the
-                // candidate matched on it). A missing or unparseable `since`
-                // refuses as C6; C5 already refused an unknown origin.
-                let since = parent_since(tables, &parent.origin);
-                if !feature_unreleased(since) {
-                    return Some(format!(
-                        "C6: line {} `{}` is required under parent `{}` of feature `{}` \
-                         (since `{}`), which is already released in `{}`; a new required key \
-                         needs a parent table whose feature is not yet released: this \
-                         refuses published descriptors (#2835)",
-                        row.line,
-                        row.render(),
-                        parent.render(),
-                        parent.origin,
-                        since.unwrap_or("unknown"),
-                        env!("CARGO_PKG_VERSION")
-                    ));
-                }
-            }
-        }
+    let post_landing: Vec<SnapshotRow<'_>> = rows
+        .iter()
+        .filter(|row| row.line > landing_end)
+        .map(snapshot_row)
+        .collect();
+    if let Some(row) = unparented_required(&landing, &post_landing) {
+        return Some(format!(
+            "C6: line {} `{}` is required in an existing table; a new required key \
+             needs a newly gated optional parent table with the same feature: this \
+             refuses published descriptors (#2835). The merge-base check `cargo xtask \
+             snapshot-append-only` decides whether the parent is new in this change",
+            row.line,
+            render_row(row)
+        ));
     }
     None
 }
 
-/// The `since` of `feature` in `tables`, or `None` when the feature is not
-/// listed.
-fn parent_since<'a>(tables: &FeatureTables<'a>, feature: &str) -> Option<&'a str> {
-    tables
-        .features
-        .iter()
-        .find(|row| row.id == feature)
-        .map(|row| row.since)
+/// The shared-predicate view of one snapshot row.
+fn snapshot_row(row: &Row) -> SnapshotRow<'_> {
+    SnapshotRow {
+        line: row.line,
+        kind: row.kind.name(),
+        path: &row.path,
+        shape: &row.shape,
+        status: row.status,
+        origin: &row.origin,
+    }
 }
 
-/// Whether `since` names a version greater than this crate's package
-/// version: the feature that first shipped it is not yet released. A
-/// missing or unparseable version is not greater, so it refuses.
-fn feature_unreleased(since: Option<&str>) -> bool {
-    let (Some(since), Ok(current)) = (since, semver::Version::parse(env!("CARGO_PKG_VERSION")))
-    else {
-        return false;
-    };
-    semver::Version::parse(since).is_ok_and(|since| since > current)
+/// The five snapshot columns of one row, as the file stores them.
+fn render_row(row: &SnapshotRow<'_>) -> String {
+    format!(
+        "{} {} {} {} {}",
+        row.kind, row.path, row.shape, row.status, row.origin
+    )
 }
 
 /// Where the landing block ends: the marker line, or 0 when absent.
 fn landing_block_end(text: &str) -> usize {
     text.lines()
-        .position(|line| line.trim() == "# landing block ends")
+        .position(|line| line.trim() == LANDING_MARKER)
         .map_or(0, |index| index + 1)
 }
 
@@ -1467,13 +1369,7 @@ mod tests {
             "descriptor-keys.txt lacks the `# landing block ends` marker"
         );
         assert_eq!(
-            guard_violation(
-                &FeatureTables::PRODUCTION,
-                &derived,
-                &required,
-                &rows,
-                landing_end
-            ),
+            guard_violation(&derived, &required, &rows, landing_end),
             None
         );
 
@@ -1491,14 +1387,7 @@ mod tests {
             })
             .collect();
         short.remove(0);
-        let violation = guard_violation(
-            &FeatureTables::PRODUCTION,
-            &derived,
-            &required,
-            &short,
-            landing_end,
-        )
-        .expect("C1");
+        let violation = guard_violation(&derived, &required, &short, landing_end).expect("C1");
         assert!(violation.starts_with("C1:"), "{violation}");
 
         let mut flipped_rows: Vec<Row> = rows
@@ -1517,14 +1406,8 @@ mod tests {
             .find(|row| row.status == "required")
             .expect("a required landing row");
         target.status = "optional";
-        let violation = guard_violation(
-            &FeatureTables::PRODUCTION,
-            &derived,
-            &required,
-            &flipped_rows,
-            landing_end,
-        )
-        .expect("C3");
+        let violation =
+            guard_violation(&derived, &required, &flipped_rows, landing_end).expect("C3");
         assert!(violation.starts_with("C3:"), "{violation}");
     }
 
@@ -1582,40 +1465,10 @@ mod tests {
         }
     }
 
-    /// The version after this crate's package version (`<major>.<minor+1>.0`),
-    /// built from the same `CARGO_PKG_VERSION` the guard compares against, so
-    /// the synthetic feature stays unreleased at every workspace version.
-    fn future_since() -> String {
-        let version =
-            semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is semver");
-        format!("{}.{}.0", version.major, version.minor + 1)
-    }
-
-    /// Synthetic tables for the green C6 scenario: the production rows plus
-    /// one not yet released feature (`placement-future-v1`) and the `Key`
-    /// gates the scenario's rows name, so the parent-feature rule can accept
-    /// a genuinely new table. The returned `since` string lives in the
-    /// feature rows; the caller keeps both vectors alive for the guard call.
-    fn future_tables() -> (Vec<RuntimeFeature>, Vec<FeatureGate>) {
-        let since: &'static str = Box::leak(future_since().into_boxed_str());
-        let mut features = RUNTIME_FEATURES.to_vec();
-        features.push(RuntimeFeature {
-            id: "placement-future-v1",
-            since,
-        });
-        let mut gates = FEATURE_GATES.to_vec();
-        gates.push(FeatureGate {
-            feature: "placement-future-v1",
-            rule: GateRule::Key("placement.pohunek_new"),
-        });
-        (features, gates)
-    }
-
     #[test]
     fn c6_new_array_parent_accepts_required_item_key() {
         // A newly gated array of tables with a required item key (the
-        // `owned_helpers` pattern) under a feature that is not yet
-        // released: `placement.pohunek_new` is the parent of
+        // `owned_helpers` pattern): `placement.pohunek_new` is the parent of
         // `placement.pohunek_new[].x`, so C6 accepts the item key.
         let extra = [
             (
@@ -1631,7 +1484,7 @@ mod tests {
                 "required",
             ),
         ];
-        let (derived, required, rows, landing_end) = c6_rows_origin(&extra, "placement-future-v1");
+        let (derived, required, rows, landing_end) = c6_rows(&extra);
         let find = |path: &str| {
             rows.iter()
                 .find(|row| row.path == path)
@@ -1643,24 +1496,22 @@ mod tests {
             ancestors("placement.pohunek_new[].x").contains(&"placement.pohunek_new".to_owned()),
             "the array row is an ancestor of its item keys"
         );
-        let (features, gates) = future_tables();
-        let tables = FeatureTables {
-            features: &features,
-            gates: &gates,
-        };
         assert_eq!(
-            guard_violation(&tables, &derived, &required, &rows, landing_end),
+            guard_violation(&derived, &required, &rows, landing_end),
             None
         );
     }
 
     #[test]
-    fn c6_released_parent_feature_refuses_required_key() {
-        // Bypass (1): the parent table was appended after the landing block
-        // by an earlier, already released change (`placement-v1`, since
-        // `0.40.0`). Inside one tree the rows are byte-identical to the
-        // legitimate new-array pattern, so only the released parent
-        // feature separates them: C6 refuses and names that feature.
+    fn c6_released_parent_feature_passes_the_in_tree_side() {
+        // R1u, in-tree side: a required key under a parent an earlier
+        // change appended after the landing block (here named by the
+        // released `placement-v1`) passes the in-tree guard, because the
+        // in-tree rule reads no version. That shape is the bypass
+        // `cargo xtask snapshot-append-only` must refuse against the
+        // merge base (scenario `c6_parent_from_an_earlier_change_fails`
+        // in the xtask snapshot_append_only tests); this test pins that
+        // the daemon side stays green and reads no `since`.
         let extra = [
             (
                 derived_row(Kind::Runtime, "placement.pohunek_new", "array"),
@@ -1676,17 +1527,10 @@ mod tests {
             ),
         ];
         let (derived, required, rows, landing_end) = c6_rows(&extra);
-        let violation = guard_violation(
-            &FeatureTables::PRODUCTION,
-            &derived,
-            &required,
-            &rows,
-            landing_end,
-        )
-        .expect("C6 must refuse a required key under a released parent feature");
-        assert!(violation.starts_with("C6:"), "{violation}");
-        assert!(violation.contains("placement-v1"), "{violation}");
-        assert!(violation.contains("already released"), "{violation}");
+        assert_eq!(
+            guard_violation(&derived, &required, &rows, landing_end),
+            None
+        );
     }
 
     #[test]
@@ -1709,14 +1553,8 @@ mod tests {
             .find(|row| row.path == "placement.pohunek_new[].x")
             .expect("required row");
         assert_eq!(req.status, "required");
-        let violation = guard_violation(
-            &FeatureTables::PRODUCTION,
-            &derived,
-            &required,
-            &rows,
-            landing_end,
-        )
-        .expect("C6 must refuse a required item key with no new array parent");
+        let violation = guard_violation(&derived, &required, &rows, landing_end)
+            .expect("C6 must refuse a required item key with no new array parent");
         assert!(violation.starts_with("C6:"), "{violation}");
     }
 
@@ -1755,14 +1593,8 @@ mod tests {
             .find(|row| row.path == "placement.pohunek_req")
             .expect("required row");
         assert_eq!(req.status, "required");
-        let violation = guard_violation(
-            &FeatureTables::PRODUCTION,
-            &derived,
-            &required,
-            &rows,
-            landing_end,
-        )
-        .expect("C6 must refuse a re-stated landing parent");
+        let violation = guard_violation(&derived, &required, &rows, landing_end)
+            .expect("C6 must refuse a re-stated landing parent");
         assert!(violation.starts_with("C6:"), "{violation}");
     }
 
@@ -1794,14 +1626,8 @@ mod tests {
             .find(|row| row.path == "placement.pohunek_req")
             .expect("required row");
         assert_eq!(req.status, "required");
-        let violation = guard_violation(
-            &FeatureTables::PRODUCTION,
-            &derived,
-            &required,
-            &rows,
-            landing_end,
-        )
-        .expect("C6 must refuse a new shape identity on a landing path");
+        let violation = guard_violation(&derived, &required, &rows, landing_end)
+            .expect("C6 must refuse a new shape identity on a landing path");
         assert!(violation.starts_with("C6:"), "{violation}");
     }
 
@@ -1883,14 +1709,8 @@ mod tests {
                 .find(|row| row.path == "placement.pohunek_req")
                 .expect("required row");
             assert_eq!(req.status, "required", "{name}");
-            let violation = guard_violation(
-                &FeatureTables::PRODUCTION,
-                &derived,
-                &required,
-                &rows,
-                landing_end,
-            )
-            .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
+            let violation = guard_violation(&derived, &required, &rows, landing_end)
+                .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
             assert!(violation.starts_with("C6:"), "{name}: {violation}");
         }
     }
@@ -1925,14 +1745,8 @@ mod tests {
                 .find(|row| row.path == "placement.pohunek_req" && row.kind == Kind::Runtime)
                 .expect("required row");
             assert_eq!(req.status, "required", "{name}");
-            let violation = guard_violation(
-                &FeatureTables::PRODUCTION,
-                &derived,
-                &required,
-                &rows,
-                landing_end,
-            )
-            .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
+            let violation = guard_violation(&derived, &required, &rows, landing_end)
+                .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
             assert!(violation.starts_with("C6:"), "{name}: {violation}");
         }
     }
@@ -1963,14 +1777,8 @@ mod tests {
                     row.origin = "placement-v1".to_owned();
                 }
             }
-            let violation = guard_violation(
-                &FeatureTables::PRODUCTION,
-                &derived,
-                &required,
-                &rows,
-                landing_end,
-            )
-            .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
+            let violation = guard_violation(&derived, &required, &rows, landing_end)
+                .unwrap_or_else(|| panic!("{name}: C6 must stay red"));
             assert!(violation.starts_with("C6:"), "{name}: {violation}");
         }
     }
