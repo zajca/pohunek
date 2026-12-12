@@ -505,6 +505,26 @@ fn registry_resolves_installed_runtimes_and_reports_missing_ones() {
 }
 
 #[test]
+fn the_official_core_packages_that_use_the_gate_load() {
+    // The core Pi, Claude and Codex packages declare `authority_from` (Pi and
+    // Claude also set `below_authority`) and list `program-status-gate-v1`,
+    // so the gate in `manifest_covered` accepts them as shipped.
+    for runtime in ["pi", "claude", "codex"] {
+        let (descriptor, detect) = super::fixture::official_package_sources(runtime);
+        let manifest = Manifest::parse_str(detect).expect("the detection manifest parses");
+        RuntimeDefinition::from_toml(
+            descriptor,
+            |package| DefinitionOrigin::Package {
+                package,
+                digest: PackageDigest::parse(DIGEST).expect("valid digest"),
+            },
+            |_name| Ok(Arc::new(manifest)),
+        )
+        .unwrap_or_else(|error| panic!("{runtime} still loads: {error:?}"));
+    }
+}
+
+#[test]
 fn inventory_is_ordered_and_complete() {
     let inventory = served_registry().inventory();
     let ids: Vec<_> = inventory

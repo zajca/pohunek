@@ -39,6 +39,13 @@ pub(super) const COMPOSER_ABSENT_FEATURE: &str = "detect-composer-absent-v1";
 /// cannot see; [`manifest_covered`] enforces it.
 pub(super) const PROGRAM_STATUS_STALENESS_FEATURE: &str = "program-status-staleness-v1";
 
+/// The feature that owns the detection manifest key `[program_status]
+/// authority_from` and the rule key `below_authority`.
+///
+/// The keys live in the detection manifest, which the descriptor gate rows
+/// cannot see; [`manifest_covered`] enforces it.
+pub(super) const PROGRAM_STATUS_GATE_FEATURE: &str = "program-status-gate-v1";
+
 /// The feature that owns the detection manifest rule key `skip_state_update`.
 ///
 /// The key lives in the detection manifest, which the descriptor gate rows
@@ -167,7 +174,7 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         since: "0.40.0",
     },
     RuntimeFeature {
-        id: "program-status-gate-v1",
+        id: PROGRAM_STATUS_GATE_FEATURE,
         since: "0.41.0",
     },
     RuntimeFeature {
@@ -390,6 +397,8 @@ pub(super) const MANIFEST_COVERED_KEYS: &[(&str, &str)] = &[
         PROGRAM_STATUS_STALENESS_FEATURE,
         "program_status.stale_after_ms",
     ),
+    (PROGRAM_STATUS_GATE_FEATURE, "program_status.authority_from"),
+    (PROGRAM_STATUS_GATE_FEATURE, "rules[].below_authority"),
     (SKIP_STATE_FEATURE, "rules[].skip_state_update"),
 ];
 
@@ -503,8 +512,10 @@ pub(super) fn check_gates(
 /// [`DefinitionError::FeatureNotRequired`] naming `detect_manifest` when the
 /// manifest uses `composer_absent` and `requires` lacks its feature, or when
 /// the manifest declares `[program_status] stale_after_ms` and `requires`
-/// lacks the staleness feature, or when a rule sets `skip_state_update` and
-/// `requires` lacks the skip-state feature.
+/// lacks the staleness feature, or when the manifest declares
+/// `[program_status] authority_from` or a rule sets `below_authority` and
+/// `requires` lacks the program-status gate feature, or when a rule sets
+/// `skip_state_update` and `requires` lacks the skip-state feature.
 pub(super) fn manifest_covered(
     descriptor: &Table,
     manifest: Arc<Manifest>,
@@ -524,6 +535,16 @@ pub(super) fn manifest_covered(
         return Err(DefinitionError::FeatureNotRequired {
             key: "detect_manifest",
             feature: PROGRAM_STATUS_STALENESS_FEATURE,
+        });
+    }
+    let uses_authority_gate = manifest.uses_below_authority()
+        || manifest
+            .program_status()
+            .is_some_and(|program_status| program_status.authority_from().is_some());
+    if uses_authority_gate && !requires.contains(&PROGRAM_STATUS_GATE_FEATURE) {
+        return Err(DefinitionError::FeatureNotRequired {
+            key: "detect_manifest",
+            feature: PROGRAM_STATUS_GATE_FEATURE,
         });
     }
     if manifest.uses_skip_state() && !requires.contains(&SKIP_STATE_FEATURE) {

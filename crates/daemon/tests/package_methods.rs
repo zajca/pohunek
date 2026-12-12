@@ -2049,6 +2049,114 @@ async fn a_manifest_with_composer_absent_installs_only_with_its_feature() {
     servers.stop().await;
 }
 
+const AUTHORITY_GATE_MANIFEST: &str = r#"[program_status]
+app = "fixture"
+answer_probe = true
+authority_from = "1.2.0"
+
+[[rules]]
+id = "working"
+state = "working"
+priority = 100
+region = "whole_recent"
+contains = "working on it"
+below_authority = true
+"#;
+
+const AUTHORITY_FROM_ONLY_MANIFEST: &str = r#"[program_status]
+app = "fixture"
+answer_probe = true
+authority_from = "1.2.0"
+
+[[rules]]
+id = "working"
+state = "working"
+priority = 100
+region = "whole_recent"
+contains = "working on it"
+"#;
+
+#[tokio::test]
+async fn a_manifest_with_authority_from_installs_only_with_its_feature() {
+    let servers = spawn_servers("pkg-authority-gate").await;
+    let mut local = connect_unix(&servers.socket).await;
+    let program = probe_program(&servers.plugins, "probe-authority", "fixture 1.4.13");
+
+    // The gate keys belong to the feature: without it the package is refused
+    // the way a core that does not know the feature refuses it. The rule key
+    // alone (its manifest also declares `authority_from`, as the parser
+    // requires) and `authority_from` alone are each refused.
+    for (name, manifest) in [
+        ("authority-no-requires", AUTHORITY_GATE_MANIFEST),
+        ("authority-from-no-requires", AUTHORITY_FROM_ONLY_MANIFEST),
+    ] {
+        let (_digest, result) = install_with_manifest(
+            &mut local,
+            &servers.plugins,
+            name,
+            &probed_descriptor(&program, "1.0.0", "semver-line-v1", ("1.0.0", "2.0.0"), ""),
+            manifest,
+            false,
+        )
+        .await;
+        assert_eq!(
+            result.expect_err("the gate keys need their feature").code,
+            "runtime_feature_unsupported",
+            "{name}"
+        );
+    }
+    let listed: PackageListResult = call(&mut local, method::PACKAGE_LIST, Value::Null).await;
+    assert!(
+        listed.packages.is_empty(),
+        "a refused descriptor records nothing"
+    );
+
+    let (_digest, result) = install_with_manifest(
+        &mut local,
+        &servers.plugins,
+        "authority-requires",
+        &probed_descriptor(
+            &program,
+            "1.0.1",
+            "semver-line-v1",
+            ("1.0.0", "2.0.0"),
+            "\"program-status-gate-v1\"",
+        ),
+        AUTHORITY_GATE_MANIFEST,
+        false,
+    )
+    .await;
+    result.expect("the descriptor that requires the feature installs");
+
+    // A published-shape manifest (a `[program_status]` table with no gate
+    // keys) installs without the feature, as it did before the gate was
+    // enforced.
+    let plain_program_status = r#"[program_status]
+app = "fixture"
+answer_probe = true
+
+[[rules]]
+id = "working"
+state = "working"
+priority = 100
+region = "whole_recent"
+contains = "working on it"
+"#;
+    let (_digest, result) = install_with_manifest(
+        &mut local,
+        &servers.plugins,
+        "authority-plain",
+        &probed_descriptor(&program, "1.0.2", "semver-line-v1", ("1.0.0", "2.0.0"), ""),
+        plain_program_status,
+        false,
+    )
+    .await;
+    result.expect("a manifest without the gate keys installs without the feature");
+
+    drop(local);
+    servers.stop().await;
+}
+
 /// A question dialog that replaces the composer, and the composer itself.
 const COMPOSER_SCREEN_MANIFEST: &str = r#"[[rules]]
 id = "question"

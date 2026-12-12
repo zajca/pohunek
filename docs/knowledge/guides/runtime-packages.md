@@ -1694,7 +1694,12 @@ stale_after_ms = 30000   # optional 1..=3600000, milliseconds
 or above it, as probed by the launch's `version_probe`; below it, or with the
 release unknown, the worker answers no probe, records are ignored and the
 screen decides. Without the key the records are authoritative for every
-release.
+release. The feature `program-status-gate-v1` owns the key and the rule key
+`below_authority`: a package whose detection manifest declares either one
+without listing the feature in `requires` is refused with
+`runtime_feature_unsupported` naming `detect_manifest` (the same refusal an
+older core gives a package that lists the feature), and a manifest without
+both keys installs without the feature.
 
 `stale_after_ms` bounds how long a held record may disagree with the screen
 before the screen decides: a `blocked` record over an idle or working screen
@@ -1708,7 +1713,8 @@ program text never travels in them. Only the manifests that need it
 declare the key; the feature `program-status-staleness-v1` owns it, so a
 package that declares it must require the feature.
 
-A rule may set `below_authority = true` (only with `authority_from`): it serves
+A rule may set `below_authority = true` (only with `authority_from`, and only
+in a package that lists `program-status-gate-v1`): it serves
 releases below the gate and is skipped for activity while the gate is open and a record is held, so
 the record decides working and idle there; with no record held the rule applies as without the gate. Dialog and blocked rules never set
 it. Input readiness still evaluates the rule, so a prompt box that releases the

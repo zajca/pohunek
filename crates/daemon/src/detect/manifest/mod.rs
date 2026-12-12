@@ -29,6 +29,10 @@ pub(crate) use parser::RawManifest;
 use parser::{MAX_MATCHERS, MAX_MATCHER_BYTES};
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent compiled manifest facts; a state machine would not model them better"
+)]
 pub struct Manifest {
     rules: Vec<Rule>,
     process: Option<ProcessMatchers>,
@@ -42,6 +46,8 @@ pub struct Manifest {
     uses_composer_fact: bool,
     /// Whether any rule sets `skip_state_update`.
     uses_skip_state: bool,
+    /// Whether any rule sets `below_authority`.
+    uses_below_authority: bool,
     /// Where the source came from, for diagnostics. A parse reports
     /// [`ManifestOrigin::Package`]; the other loaders mark theirs.
     origin: ManifestOrigin,
@@ -124,6 +130,7 @@ impl Manifest {
 
         let uses_composer_fact = rules.iter().any(|rule| rule.gate.uses_composer_fact());
         let uses_skip_state = rules.iter().any(|rule| rule.skip_state_update);
+        let uses_below_authority = rules.iter().any(|rule| rule.below_authority);
 
         Ok(Self {
             rules,
@@ -133,6 +140,7 @@ impl Manifest {
             latches_working: true,
             uses_composer_fact,
             uses_skip_state,
+            uses_below_authority,
             origin: ManifestOrigin::Package,
         })
     }
@@ -280,6 +288,13 @@ impl Manifest {
     #[must_use]
     pub fn uses_skip_state(&self) -> bool {
         self.uses_skip_state
+    }
+
+    /// Whether a rule sets `below_authority`, which a package must declare
+    /// through the `program-status-gate-v1` runtime feature.
+    #[must_use]
+    pub fn uses_below_authority(&self) -> bool {
+        self.uses_below_authority
     }
 
     #[must_use]
