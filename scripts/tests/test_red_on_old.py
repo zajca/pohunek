@@ -218,26 +218,56 @@ class RedOldPassingNew(RedOnOldScenarios):
         self.assertEqual(old_env, f"{REAPER_VAR}={old_cwd}/target/debug/pohunek-test-reaper")
         self.assertNotIn("/caller/reaper", "\n".join(runs))
 
-    def test_each_tree_builds_the_daemon_with_the_test_util_feature(self):
-        # Daemon scenarios spawn a test daemon: built without `test-util` the
-        # binary carries none of the seams (the test-host view, the session
-        # registry) and the scenario fails on them instead of the behaviour
-        # under test. Each tree's build must therefore request the feature.
+    def test_each_tree_builds_the_spawned_binaries_with_the_test_util_feature(self):
+        # Scenarios spawn test binaries: built without `test-util` they carry
+        # none of the seams (the test-host view, the session registry) and the
+        # scenario fails on them instead of the behaviour under test. Each
+        # tree's build of every spawned binary that has the feature must
+        # therefore request it, as `scripts/affected` does.
         self.fix()
         result = self.red_on_old(
-            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-daemon",
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "pohunek-cli",
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.calls.read_text().splitlines()
-        builds = [
-            call for call in calls
-            if "build -p pohunek-daemon --bin pohunekd" in call
-        ]
-        self.assertEqual(len(builds), 2, calls)
-        for build in builds:
-            self.assertIn("--features test-util", build, calls)
-        self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
-        self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+        for package, binary in (
+            ("pohunek-daemon", "pohunekd"),
+            ("pohunek-cli", "pohunek"),
+            ("pohunek-session-worker", "pohunek-sessiond"),
+        ):
+            builds = [
+                call for call in calls
+                if f"build -p {package} --bin {binary}" in call
+            ]
+            self.assertEqual(len(builds), 2, (package, calls))
+            for build in builds:
+                self.assertIn("--features test-util", build, calls)
+            self.assertTrue(any(call.startswith(str(self.repo)) for call in builds), calls)
+            self.assertTrue(any("red-on-old-" in call for call in builds), calls)
+
+    def test_a_relative_cargo_target_dir_is_absolutized_for_the_reaper_env(self):
+        # A relative `$CARGO_TARGET_DIR` is relative to each tree's cwd, so
+        # the reaper path handed to `TestEnv` must be absolute: the old tree
+        # cannot resolve a path relative to the new tree's directory.
+        self.fix()
+        result = self.red_on_old(
+            "--rows", "R1", "--scenario", "R1=test(red)", "--package", "demo",
+            environment={"CARGO_TARGET_DIR": "rel-target"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text().splitlines()
+        runs = [call for call in calls if f" nextest {REAPER_VAR}=" in call]
+        self.assertEqual(len(runs), 2, calls)
+        new_run = [call for call in runs if call.startswith(str(self.repo))]
+        old_run = [call for call in runs if "red-on-old-" in call]
+        self.assertEqual(new_run, [f"{self.repo} nextest {REAPER_VAR}={self.repo}/rel-target/debug/pohunek-test-reaper"])
+        self.assertEqual(len(old_run), 1, calls)
+        # The old tree builds into its own scratch target; its env must be
+        # absolute and inside that tree, never the new tree's relative path.
+        old_cwd, _, old_env = old_run[0].partition(" nextest ")
+        self.assertTrue(old_cwd.startswith(str(self.scratch)), calls)
+        self.assertEqual(old_env, f"{REAPER_VAR}={old_cwd}/target/debug/pohunek-test-reaper")
+        self.assertNotIn("rel-target", old_env)
 
     def test_the_report_is_found_when_nextest_stores_it_under_the_workspace_target(self):
         self.fix()

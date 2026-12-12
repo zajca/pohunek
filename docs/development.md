@@ -648,9 +648,11 @@ worktree) and on the new code (see the `pr-handoff` skill). Each tree
 builds the test reaper (`pohunek-test-reaper`) alongside the binaries its
 scenarios start and points `POHUNEK_REAPER_BIN` at that tree's own build,
 so a `TestEnv` scenario on the old tree fails for the behaviour under test,
-not for a missing reaper. `pohunekd` is built with the `test-util` feature,
-the test-daemon seams its integration scenarios drive; a plain build would
-overwrite them and fail the scenario on the missing seams.
+not for a missing reaper. The spawned binaries (`pohunekd`, `pohunek`,
+`pohunek-sessiond`) are built with the `test-util` feature, the test seams
+their integration scenarios drive; a plain build would overwrite them and
+fail the scenario on the missing seams. Every build the script runs is for
+the host target only (no `--target` triple).
 
 Routine loops (cargo-nextest profiles live in `.config/nextest.toml`; see the
 [verification guide](../.agents/instructions/verification.md) for watcher and
