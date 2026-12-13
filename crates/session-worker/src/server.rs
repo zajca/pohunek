@@ -53,10 +53,19 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{event, Level};
 
+/// Capacity of the channel a finished launch-claim retry signals on.
+///
+/// One slot is the whole protocol: the accept loop spawns the next retry only
+/// after the signal of the previous one is received, so the channel never
+/// holds more than one completion and the send never waits.
+const RETRY_DONE_CHANNEL_CAPACITY: usize = 1;
+
 mod forwarded_identity;
 mod hook_dispatch;
 mod hook_peer;
 mod launch_claim;
+mod retry_done;
+use retry_done::RetryDoneGuard;
 
 #[cfg(test)]
 use hook_dispatch::serve_identity_hook_with_probe;
@@ -501,6 +510,18 @@ impl Server {
             starting_gate: Mutex::new(None),
             #[cfg(feature = "test-util")]
             terminal_commit_hold: watch::channel(CommitHold::Off).0,
+            #[cfg(test)]
+            launch_retry_gate: Mutex::new(None),
+            #[cfg(test)]
+            launch_retry_panic: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            launch_retry_persist_fail: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            launch_retry_spawn_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            launch_retry_verify_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            accepted_count: std::sync::atomic::AtomicU64::new(0),
         });
         Ok(Self {
             listener,
@@ -524,6 +545,37 @@ impl Server {
         }
     }
 
+    /// Spawns one launch-claim retry as a tracked task of this server.
+    ///
+    /// The task ends with the server (`terminate` cancels it, exactly like a
+    /// connection handler) and its guard signals `done` when the retry ends,
+    /// so the accept loop never starts a second retry over the same claims
+    /// while one is still running. A failed retry commit is logged here.
+    fn spawn_launch_retry(&self, done: tokio::sync::mpsc::Sender<()>) {
+        #[cfg(test)]
+        self.shared
+            .launch_retry_spawn_count
+            .fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::clone(&self.shared);
+        // The guard is built before the task exists, so its `Drop` signals
+        // the loop even when the task is cancelled before its first poll.
+        // Moving it into the body keeps exactly one signal per retry, on
+        // every exit path: normal end, error, panic and cancellation.
+        let done_guard = RetryDoneGuard::new(done);
+        self.shared.spawn_task(async move {
+            let _done = done_guard;
+            let result = retry_launch_claims(&shared, |claim| {
+                verify_launch_claim_with_gate(Arc::clone(&shared), claim.clone())
+            })
+            .await;
+            if let Err(error) = result {
+                event!(name: "worker.launch_identity.retry.failed", Level::ERROR,
+                    error.type = "journal", error.message = %error,
+                    "launch identity retry commit failed: {{error.message}}");
+            }
+        });
+    }
+
     /// Serves connections until terminal acknowledgement or retention expiry.
     ///
     /// # Errors
@@ -534,21 +586,45 @@ impl Server {
         let deadline = tokio::time::sleep(self.shared.config.initialize_deadline);
         tokio::pin!(deadline);
         let mut initialized = self.shared.initialized_tx.subscribe();
+        // The launch-claim retry runs as its own task, so a slow verification
+        // never stops the accept loop from answering a new connection. The
+        // loop below owns the ticks: a tick that lands while a retry is still
+        // running is held until that retry ends, so two retries never run at
+        // once for the same claims. The retry task holds the state lock only
+        // inside `retry_launch_claims`.
+        let (retry_done_tx, mut retry_done) =
+            tokio::sync::mpsc::channel::<()>(RETRY_DONE_CHANNEL_CAPACITY);
         let mut launch_retry =
             tokio::time::interval(self.shared.config.launch_claim_retry_interval);
         launch_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let stopped_retry_drain = self.shared.config.launch_retry_drain_timeout;
+        // One running retry at a time: a tick that lands while a retry runs
+        // stays pending (the interval above delays it, it does not burst),
+        // and the retry's completion signal clears the flag before the next
+        // tick is taken. Nothing is queued behind the state lock.
+        let mut retry_running = false;
 
         loop {
             tokio::select! {
-                () = self.shared.shutdown.cancelled() => return Ok(()),
-                _ = launch_retry.tick() => {
-                    if let Err(error) = retry_launch_claims(&self.shared, |claim| {
-                        verify_launch_claim(Arc::clone(&self.shared), claim.clone())
-                    }).await {
-                        event!(name: "worker.launch_identity.retry.failed", Level::ERROR,
-                            error.type = "journal", error.message = %error,
-                            "launch identity retry commit failed: {{error.message}}");
+                () = self.shared.shutdown.cancelled() => {
+                    if retry_running
+                        && tokio::time::timeout(stopped_retry_drain, retry_done.recv())
+                            .await
+                            .is_err()
+                    {
+                        event!(name: "worker.launch_identity.retry.drain_timeout", Level::WARN,
+                            error.type = "drain_timeout",
+                            error.message = %format!("launch retry did not finish within {stopped_retry_drain:?} of shutdown"),
+                            "launch identity retry outlived the shutdown drain; terminate ends it: {{error.message}}");
                     }
+                    return Ok(());
+                }
+                _ = launch_retry.tick(), if !retry_running => {
+                    retry_running = true;
+                    self.spawn_launch_retry(retry_done_tx.clone());
+                }
+                Some(()) = retry_done.recv(), if retry_running => {
+                    retry_running = false;
                 }
                 result = initialized.changed(), if !*initialized.borrow() => {
                     if result.is_err() {
@@ -566,6 +642,10 @@ impl Server {
                         path: self.shared.socket_path.clone(),
                         source,
                     })?;
+                    #[cfg(test)]
+                    self.shared
+                        .accepted_count
+                        .fetch_add(1, Ordering::Relaxed);
                     let shared = Arc::clone(&self.shared);
                     self.shared.spawn_task(async move {
                         let served = match shared.config.control_socket_buffer_bytes {
@@ -723,10 +803,56 @@ struct Shared {
     /// Pauses `initialize` between the `Starting` commit and the child spawn.
     #[cfg(test)]
     starting_gate: Mutex<Option<StartingGate>>,
+    /// Holds one launch-claim retry inside its verification, for the accept
+    /// loop scenario. The retry waits on `proceed` after signalling
+    /// `reached`; the gate is taken by the first retry that verifies a claim.
+    #[cfg(test)]
+    launch_retry_gate: Mutex<Option<LaunchRetryGate>>,
+    /// Makes the next retry panic inside its verification, for the
+    /// panicking-retry scenario: it is taken by the first retry that
+    /// verifies a claim, after which later retries run normally.
+    #[cfg(test)]
+    launch_retry_panic: std::sync::atomic::AtomicBool,
+    /// Makes the next retry fail its journal persist, for the failed-persist
+    /// scenario: it is taken by the first retry that persists, after which
+    /// later retries persist normally.
+    #[cfg(test)]
+    launch_retry_persist_fail: std::sync::atomic::AtomicBool,
+    /// Retries the accept loop has spawned, for the one-retry-at-a-time
+    /// scenario: it counts at spawn time, before the retry can queue on the
+    /// state lock, so a second spawn is visible even while the first retry
+    /// is still gated.
+    #[cfg(test)]
+    launch_retry_spawn_count: std::sync::atomic::AtomicU64,
+    /// Verifications the retry path has started, for the panicking-retry
+    /// scenario: it counts the panicking attempt and every later one, so
+    /// the scenario observes the next retry running again.
+    #[cfg(test)]
+    launch_retry_verify_count: std::sync::atomic::AtomicU64,
+    /// Connections the accept loop has taken so far, for the accept-loop
+    /// scenario: it observes an accept while a retry is gated, which the
+    /// client side of a socket cannot distinguish from the listen backlog.
+    #[cfg(test)]
+    accepted_count: std::sync::atomic::AtomicU64,
     /// Where a test-held terminal journal commit is; see
     /// [`ServerHandle::hold_terminal_commit`].
     #[cfg(feature = "test-util")]
     terminal_commit_hold: watch::Sender<CommitHold>,
+}
+
+/// Pause point that holds one launch-claim retry inside its verification.
+///
+/// The retry signals `reached` and waits on `proceed` before it verifies, so
+/// the accept loop scenario observes the retry in progress deterministically,
+/// with no real-time wait. With `fail_after_gate` the gated verification
+/// fails instead of verifying, so the claim stays pending for the next retry
+/// and the scenario can hold a second retry at a second gate.
+#[cfg(test)]
+#[derive(Debug)]
+struct LaunchRetryGate {
+    reached: tokio::sync::oneshot::Sender<()>,
+    proceed: tokio::sync::oneshot::Receiver<()>,
+    fail_after_gate: bool,
 }
 
 /// Test-only pause point that makes the transient `Starting` phase observable.
@@ -5630,6 +5756,43 @@ fn launch_rule(
     }
 }
 
+/// Verifies one claim for the background retry, pausing at the test gate
+/// first when one is installed.
+///
+/// Production compiles to a plain [`verify_launch_claim`]; the gate exists so
+/// the accept-loop scenario can hold a retry in progress deterministically.
+fn verify_launch_claim_with_gate(shared: Arc<Shared>, claim: PendingLaunchClaim) -> Verification {
+    #[cfg(test)]
+    {
+        shared
+            .launch_retry_verify_count
+            .fetch_add(1, Ordering::SeqCst);
+        if shared.launch_retry_panic.swap(false, Ordering::SeqCst) {
+            return Box::pin(async move {
+                panic!("launch retry panic hook");
+            });
+        }
+        let gate = shared
+            .launch_retry_gate
+            .lock()
+            .expect("launch retry gate lock")
+            .take();
+        if let Some(gate) = gate {
+            return Box::pin(async move {
+                let _ = gate.reached.send(());
+                let _ = gate.proceed.await;
+                if gate.fail_after_gate {
+                    return Err(crate::WorkerError::Protocol(
+                        "launch retry gate hook".to_owned(),
+                    ));
+                }
+                verify_launch_claim(shared, claim).await
+            });
+        }
+    }
+    verify_launch_claim(shared, claim)
+}
+
 async fn retry_launch_claims(
     shared: &Shared,
     mut verify: impl FnMut(&PendingLaunchClaim) -> Verification,
@@ -5659,6 +5822,15 @@ async fn retry_launch_claims(
         journal.updated_at = timestamp();
         // All journal writers share this lock: a stale output/terminal snapshot
         // cannot overwrite ownership or a subsequently verified launch identity.
+        #[cfg(test)]
+        if shared
+            .launch_retry_persist_fail
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(crate::WorkerError::Protocol(
+                "launch retry persist hook".to_owned(),
+            ));
+        }
         persist(shared.journal.clone(), journal.clone()).await?;
         state.journal = journal;
         if let (true, Some(worker_instance_id)) =
@@ -7861,6 +8033,7 @@ mod tests {
 
     mod controller_cleanup;
     mod forwarded_identity;
+    mod launch_retry_off_accept;
     #[cfg(target_os = "linux")]
     mod placement_escape;
     mod prompt_accepted;
@@ -8239,82 +8412,6 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn deferred_launch_ack_owns_durable_original_claim_and_retry_commits_before_event() {
-        let (server, pty, _directory) = launch_claim_fixture().await;
-        let mut bytes = Vec::new();
-        super::serve_identity_hook_with_probe(
-            std::sync::Arc::clone(&server.shared),
-            &mut super::ControlWriter::new(&mut bytes),
-            launch_report(&pty, 1, "original"),
-            &subject_peer(&pty),
-            |_| {
-                decided(Err(crate::WorkerError::Protocol(
-                    "transient observation error".into(),
-                )))
-            },
-        )
-        .await
-        .unwrap();
-        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            response,
-            serde_json::json!({"ok": true, "launch_identity_accepted": false, "launch_identity_status": "pending"})
-        );
-        let owned = server.shared.journal.load().unwrap();
-        assert_eq!(
-            owned.pending_launch_claims[0].identity.native_reference,
-            "original"
-        );
-        assert!(owned.launch_identity.is_none());
-
-        bytes.clear();
-        super::serve_identity_hook_with_probe(
-            std::sync::Arc::clone(&server.shared),
-            &mut super::ControlWriter::new(&mut bytes),
-            launch_report(&pty, 2, "continuation"),
-            &subject_peer(&pty),
-            |_| panic!("later report cannot replace pending claim"),
-        )
-        .await
-        .unwrap();
-        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(response["launch_identity_status"], "rejected");
-        let mut events = server.shared.events.subscribe();
-        super::retry_launch_claims(&server.shared, |claim| {
-            assert_eq!(claim.identity.native_reference, "original");
-            decided(Ok(true))
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            events.try_recv().unwrap().kind,
-            EventKind::IdentityChanged { .. }
-        ));
-        let committed = server.shared.journal.load().unwrap();
-        assert_eq!(
-            committed.launch_identity.unwrap().native_reference,
-            "original"
-        );
-        assert_eq!(
-            committed
-                .active_identity
-                .unwrap()
-                .native_reference
-                .as_deref(),
-            Some("continuation")
-        );
-        assert!(committed.pending_launch_claims.is_empty());
-        pty.stop(
-            "test-cleanup",
-            server.shared.config.stop_grace,
-            server.shared.config.kill_reap_deadline,
-        )
-        .await
-        .unwrap();
-        drop(server);
-    }
-
     /// Sends one hook claim for the fixture's own process and returns whether
     /// the worker accepted it.
     async fn send_hook(
@@ -8355,107 +8452,6 @@ mod tests {
             "subagent_id": format!("child-{sequence}"), "parent_id": null,
             "agent_type": agent_type,
         })
-    }
-
-    #[tokio::test]
-    async fn identity_reports_are_admitted_for_every_provider_of_the_identity_schema() {
-        let (server, pty, _directory) = launch_claim_fixture().await;
-        server.shared.state.lock().await.hook_schema = protocol::hook_schema("identity-v1");
-        for (sequence, provider) in
-            (1_u64..).zip(["shell", "codex", "claude", "hermes", "muse", "cline"])
-        {
-            let claim = serde_json::json!({
-                "type": "identity_report", "provider": provider, "sequence": sequence,
-                "expires_at": expiry(), "reference_kind": "id", "native_reference": "ref",
-            });
-            assert!(send_hook(&server, &pty, claim).await, "{provider}");
-        }
-        let unknown = serde_json::json!({
-            "type": "identity_report", "provider": "pi", "sequence": 9,
-            "expires_at": expiry(), "reference_kind": null, "native_reference": null,
-        });
-        assert!(!send_hook(&server, &pty, unknown).await);
-        pty.stop(
-            "test-cleanup",
-            server.shared.config.stop_grace,
-            server.shared.config.kill_reap_deadline,
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_subagent_claim_never_becomes_the_launch_reference() {
-        let (server, pty, _directory) = launch_claim_fixture().await;
-        server.shared.state.lock().await.hook_schema =
-            protocol::hook_schema("identity-subagent-v1");
-        assert!(send_hook(&server, &pty, subagent_start_claim(1, Some("Explore"))).await);
-        let state = server.shared.state.lock().await;
-        assert!(state.journal.launch_identity.is_none());
-        assert!(state.journal.native_reference_claim.is_none());
-        assert!(state.journal.pending_launch_claims.is_empty());
-        drop(state);
-        pty.stop(
-            "test-cleanup",
-            server.shared.config.stop_grace,
-            server.shared.config.kill_reap_deadline,
-        )
-        .await
-        .unwrap();
-    }
-
-    /// A `SubagentStart` claim whose `agent_type` holds a bidirectional
-    /// override, a line separator or a control character is refused and leaves
-    /// the journal untouched; a plain type is admitted.
-    #[tokio::test]
-    async fn a_subagent_start_with_a_hidden_or_separator_agent_type_is_refused() {
-        let (server, pty, _directory) = launch_claim_fixture().await;
-        server.shared.state.lock().await.hook_schema =
-            protocol::hook_schema("identity-subagent-v1");
-        let before = server.shared.state.lock().await.journal.clone();
-        for (sequence, hostile) in
-            (1_u64..).zip(["Explore\u{202E}evil", "two\u{2028}lines", "tab\tbed", ""])
-        {
-            assert!(
-                !send_hook(&server, &pty, subagent_start_claim(sequence, Some(hostile))).await,
-                "{hostile:?}"
-            );
-        }
-        assert_eq!(server.shared.state.lock().await.journal, before);
-        assert!(send_hook(&server, &pty, subagent_start_claim(9, Some("Explore"))).await);
-        pty.stop(
-            "test-cleanup",
-            server.shared.config.stop_grace,
-            server.shared.config.kill_reap_deadline,
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_repeated_identical_launch_report_is_accepted_without_a_new_claim() {
-        let (server, pty, _directory) = launch_claim_fixture().await;
-        assert!(send_hook(&server, &pty, launch_report(&pty, 1, "same")).await);
-        let accepted = server
-            .shared
-            .state
-            .lock()
-            .await
-            .journal
-            .launch_identity
-            .clone();
-        assert!(send_hook(&server, &pty, launch_report(&pty, 2, "same")).await);
-        let state = server.shared.state.lock().await;
-        assert_eq!(state.journal.launch_identity, accepted);
-        assert!(state.journal.pending_launch_claims.is_empty());
-        drop(state);
-        pty.stop(
-            "test-cleanup",
-            server.shared.config.stop_grace,
-            server.shared.config.kill_reap_deadline,
-        )
-        .await
-        .unwrap();
     }
 
     #[tokio::test]

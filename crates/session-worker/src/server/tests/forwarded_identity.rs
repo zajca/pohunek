@@ -14,11 +14,12 @@ use pohunek_worker_protocol::{
 
 use super::{
     controller_connection, expiry, launch_claim_fixture, launch_claim_fixture_running, send_hook,
-    Connection,
+    subagent_start_claim, Connection,
 };
 use crate::server::{handle_request, Server};
 use crate::PtyOwner;
 use pohunek_platform::process::{HostInspector, ProcessInspector};
+use pohunek_worker_protocol as protocol;
 
 fn scope(lease_id: &LeaseId) -> RuntimeScope {
     RuntimeScope {
@@ -678,4 +679,77 @@ async fn a_release_is_refused_once_the_runtime_is_not_running() {
         "the refused release kept the claim"
     );
     stop(&server, &pty).await;
+}
+
+#[tokio::test]
+async fn a_subagent_claim_never_becomes_the_launch_reference() {
+    let (server, pty, _directory) = launch_claim_fixture().await;
+    server.shared.state.lock().await.hook_schema = protocol::hook_schema("identity-subagent-v1");
+    assert!(send_hook(&server, &pty, subagent_start_claim(1, Some("Explore"))).await);
+    let state = server.shared.state.lock().await;
+    assert!(state.journal.launch_identity.is_none());
+    assert!(state.journal.native_reference_claim.is_none());
+    assert!(state.journal.pending_launch_claims.is_empty());
+    drop(state);
+    pty.stop(
+        "test-cleanup",
+        server.shared.config.stop_grace,
+        server.shared.config.kill_reap_deadline,
+    )
+    .await
+    .unwrap();
+}
+
+/// A `SubagentStart` claim whose `agent_type` holds a bidirectional
+/// override, a line separator or a control character is refused and leaves
+/// the journal untouched; a plain type is admitted.
+#[tokio::test]
+async fn a_subagent_start_with_a_hidden_or_separator_agent_type_is_refused() {
+    let (server, pty, _directory) = launch_claim_fixture().await;
+    server.shared.state.lock().await.hook_schema = protocol::hook_schema("identity-subagent-v1");
+    let before = server.shared.state.lock().await.journal.clone();
+    for (sequence, hostile) in
+        (1_u64..).zip(["Explore\u{202E}evil", "two\u{2028}lines", "tab\tbed", ""])
+    {
+        assert!(
+            !send_hook(&server, &pty, subagent_start_claim(sequence, Some(hostile))).await,
+            "{hostile:?}"
+        );
+    }
+    assert_eq!(server.shared.state.lock().await.journal, before);
+    assert!(send_hook(&server, &pty, subagent_start_claim(9, Some("Explore"))).await);
+    pty.stop(
+        "test-cleanup",
+        server.shared.config.stop_grace,
+        server.shared.config.kill_reap_deadline,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn identity_reports_are_admitted_for_every_provider_of_the_identity_schema() {
+    let (server, pty, _directory) = launch_claim_fixture().await;
+    server.shared.state.lock().await.hook_schema = protocol::hook_schema("identity-v1");
+    for (sequence, provider) in
+        (1_u64..).zip(["shell", "codex", "claude", "hermes", "muse", "cline"])
+    {
+        let claim = serde_json::json!({
+            "type": "identity_report", "provider": provider, "sequence": sequence,
+            "expires_at": expiry(), "reference_kind": "id", "native_reference": "ref",
+        });
+        assert!(send_hook(&server, &pty, claim).await, "{provider}");
+    }
+    let unknown = serde_json::json!({
+        "type": "identity_report", "provider": "pi", "sequence": 9,
+        "expires_at": expiry(), "reference_kind": null, "native_reference": null,
+    });
+    assert!(!send_hook(&server, &pty, unknown).await);
+    pty.stop(
+        "test-cleanup",
+        server.shared.config.stop_grace,
+        server.shared.config.kill_reap_deadline,
+    )
+    .await
+    .unwrap();
 }

@@ -54,5 +54,5 @@ crates/protocol/tests/roundtrip.rs 7178
 crates/service-config/src/lib.rs 4472
 crates/service-config/tests/service_config.rs 3686
 crates/session-worker/src/pty.rs 5341
-crates/session-worker/src/server.rs 11350
+crates/session-worker/src/server.rs 11346
 crates/xtask/src/hermes.rs 7476

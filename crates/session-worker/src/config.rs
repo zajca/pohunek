@@ -54,6 +54,13 @@ pub(crate) const DEFAULT_MAX_SNAPSHOT_COLUMNS: u16 = 512;
 pub(crate) const DEFAULT_MAX_SNAPSHOT_BYTES: usize = DEFAULT_CONTROL_LINE_BYTES;
 /// Retry cadence for durable launch claims while their hook lease remains valid.
 const DEFAULT_LAUNCH_CLAIM_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Default shutdown drain for an in-flight launch-claim retry.
+///
+/// One retry interval is the bound because a retry that started just before
+/// shutdown is still on the same cadence as the loop that waits for it: the
+/// drain gives that retry one interval to finish and persist under the state
+/// lock, and past it the task ends through `terminate` instead.
+const DEFAULT_LAUNCH_RETRY_DRAIN_TIMEOUT: Duration = DEFAULT_LAUNCH_CLAIM_RETRY_INTERVAL;
 /// Bounds deferred claims from concurrent provider descendants.
 const DEFAULT_PENDING_LAUNCH_CLAIMS: usize = 16;
 /// Default bound on the live processes, besides the PTY root and the launch
@@ -205,6 +212,10 @@ pub struct WorkerConfig {
     pub max_snapshot_bytes: usize,
     /// Interval between retries of unverified launch claims.
     pub launch_claim_retry_interval: Duration,
+    /// How long the accept loop waits for an in-flight launch-claim retry to
+    /// finish after shutdown starts, before it stops waiting and logs the
+    /// overdue retry; the retry task itself ends through `terminate`.
+    pub launch_retry_drain_timeout: Duration,
     /// Maximum retained unverified launch claims.
     pub pending_launch_claims: usize,
     /// Maximum live reporting processes, besides the PTY root and the launch
@@ -249,6 +260,7 @@ impl WorkerConfig {
             max_snapshot_columns: DEFAULT_MAX_SNAPSHOT_COLUMNS,
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             launch_claim_retry_interval: DEFAULT_LAUNCH_CLAIM_RETRY_INTERVAL,
+            launch_retry_drain_timeout: DEFAULT_LAUNCH_RETRY_DRAIN_TIMEOUT,
             pending_launch_claims: DEFAULT_PENDING_LAUNCH_CLAIMS,
             identity_reporters: DEFAULT_IDENTITY_REPORTERS,
             notification_forward_timeout: DEFAULT_NOTIFICATION_FORWARD_TIMEOUT,
@@ -280,6 +292,10 @@ impl WorkerConfig {
         validate_duration(
             "launch_claim_retry_interval",
             self.launch_claim_retry_interval,
+        )?;
+        validate_duration(
+            "launch_retry_drain_timeout",
+            self.launch_retry_drain_timeout,
         )?;
         validate_count(
             "pending_launch_claims",
@@ -469,6 +485,11 @@ mod tests {
                 "zero launch claim retry interval",
                 with(|c| c.launch_claim_retry_interval = Duration::ZERO),
                 zero("launch_claim_retry_interval"),
+            ),
+            (
+                "zero launch retry drain timeout",
+                with(|c| c.launch_retry_drain_timeout = Duration::ZERO),
+                zero("launch_retry_drain_timeout"),
             ),
             (
                 "zero notification forward timeout",
