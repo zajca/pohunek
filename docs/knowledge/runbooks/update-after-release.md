@@ -42,8 +42,9 @@ Protocol 4 spelled the worker instance identifier `worker_instance_id` where
 protocol 3 spelled it `runtime_id`; protocol 5 accepts only the current spelling
 and no adapter translates the old one. Do not downgrade one peer independently.
 
-Managed Codex and Claude hook assets carry
-`POHUNEK_INTEGRATION_VERSION=18`. `pohunek service upgrade` reinstalls the
+Managed Codex and Claude hook assets carry the current
+`EXPECTED_INTEGRATION_VERSION` (`crates/protocol/src/integration.rs`,
+`POHUNEK_INTEGRATION_VERSION=21` at the time of writing). `pohunek service upgrade` reinstalls the
 ones it lists and reports each result; follow "Managed hook assets after an
 upgrade" below for every other install. An older hook still sends the old
 key, which the daemon rejects, so its native-identity reports are lost until the
