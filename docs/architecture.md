@@ -541,9 +541,14 @@ that the registry writes nothing: a store write through it is refused with
 `registry_shut_down` and logged at ERROR with its location. Once its tasks
 stopped, `DaemonShutdown::run` hands the worker controller leases the registry
 still holds back to the next daemon: it asks each live worker to release the
-lease and waits for the answer, bounded by the same `shutdown_timeout`, and logs
-a worker that is gone, slow or refusing and leaves it to the next daemon's
-startup reconciliation. A worker releases its lease when its control connection
+lease and waits for the answer, and logs a worker that is gone, slow or refusing
+and leaves it to the next daemon's startup reconciliation. The handoff shares
+one bound with the registry phase instead of starting a fresh `shutdown_timeout`:
+both run inside the `shutdown_timeout` budget measured from the start of the
+registry phase, so the handoff gets only what a slow registry shutdown left of
+it, and a phase that used the budget up skips the handoff with a warning. Two
+separate budgets would let those phases take up to twice `registry_shutdown_ms`
+and overrun the margin `fitted_shutdown` reserved inside the exit timeout. A worker releases its lease when its control connection
 ends, but a stopping daemon keeps those connections while it drains, so the
 explicit release is what lets a daemon starting in that window adopt the live
 worker at once instead of retrying `ControllerBusy` for its

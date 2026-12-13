@@ -17,9 +17,9 @@ use tracing::{debug, info, warn};
 use super::{RuntimeHandle, SessionRegistry};
 
 impl SessionRegistry {
-    /// Releases the controller lease of every live worker this registry holds,
-    /// bounded by [`SessionRegistryConfig::shutdown_timeout`], and returns how
-    /// many workers acknowledged the release.
+    /// Releases the controller lease of every live worker this registry holds
+    /// before `deadline`, and returns how many workers acknowledged the
+    /// release.
     ///
     /// A worker gives up its lease when the control connection ends, and a
     /// stopping daemon cannot rely on that alone: a runtime watcher that
@@ -32,10 +32,14 @@ impl SessionRegistry {
     ///
     /// [`DaemonShutdown::run`] calls this after [`Self::shutdown`] returned,
     /// which is what keeps a stopped runtime watcher from reconnecting and
-    /// taking the lease back. The worker closes the control connection when it
-    /// answers the release, so the handles this registry holds are unusable
-    /// afterwards: only a daemon that hands its workers to a successor calls
-    /// this, and it does so once nothing else uses them.
+    /// taking the lease back. `deadline` is the bound the registry phase itself
+    /// ran under, so the two phases stay inside one `shutdown_timeout` budget:
+    /// a handoff that started a fresh budget could overrun the envelope the exit
+    /// timeout reserves for the whole shutdown. A registry phase that used the
+    /// budget up skips the handoff and says so. The worker closes the control
+    /// connection when it answers the release, so the handles this registry
+    /// holds are unusable afterwards: only a daemon that hands its workers to a
+    /// successor calls this, and it does so once nothing else uses them.
     ///
     /// A worker that is gone, slow, or refuses its release is logged and left
     /// to the next daemon's startup reconciliation, which adopts it by the
@@ -43,10 +47,7 @@ impl SessionRegistry {
     /// registry writes nothing to the store here.
     ///
     /// [`DaemonShutdown::run`]: crate::shutdown::DaemonShutdown::run
-    /// [`SessionRegistryConfig::shutdown_timeout`]: crate::session::SessionRegistryConfig::shutdown_timeout
-    pub async fn hand_off_worker_controllers(&self) -> usize {
-        let timeout = self.inner.config.shutdown_timeout;
-        let deadline = tokio::time::Instant::now() + timeout;
+    pub async fn hand_off_worker_controllers(&self, deadline: tokio::time::Instant) -> usize {
         let workers = self
             .inner
             .sessions
@@ -58,6 +59,17 @@ impl SessionRegistry {
                 RuntimeHandle::Unavailable(_) => None,
             })
             .collect::<Vec<_>>();
+        if workers.is_empty() {
+            debug!("no live worker holds a controller lease to hand over");
+            return 0;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warn!(
+                workers = workers.len(),
+                "skipping the worker controller handoff: the registry phase used the whole shutdown budget, so the next daemon adopts these workers by reconciliation"
+            );
+            return 0;
+        }
         let mut released = 0;
         for (id, worker) in workers {
             match tokio::time::timeout_at(deadline, worker.release_controller()).await {
@@ -76,8 +88,7 @@ impl SessionRegistry {
                 Err(_) => {
                     warn!(
                         session_id = %id.0,
-                        timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                        "worker did not answer the controller release in time; the next daemon adopts it by reconciliation"
+                        "worker did not answer the controller release before the shutdown deadline; the next daemon adopts it by reconciliation"
                     );
                     break;
                 }

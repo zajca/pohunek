@@ -20,7 +20,11 @@ use super::*;
 /// Far below the connect deadline the scenario allows, so a daemon that has to
 /// wait for the previous controller lease to lapse fails the restart instead of
 /// only taking longer; a handed-off worker is adopted in well under a second
-/// (#2675).
+/// (#2675). Measured at 47-60 ms over 16 sightings under the CI profile's
+/// test-thread count, which leaves the bound about eighty times the observed
+/// cost and keeps it under half the 10 s `worker_connect_deadline` a restart
+/// without the release has to wait out, so a load spike cannot turn a missing
+/// release into a pass.
 const RESTART_ADOPTION_BOUND: Duration = Duration::from_secs(5);
 
 /// A restart after the dialog was answered but before the prompt box
@@ -119,8 +123,8 @@ async fn claude_kept_session_restart_after_answer_drops_the_deferred_prompt() {
     } = first;
     let _ = first_shutdown.send(());
     let _ = first_handle.await;
-    // The production stop path: `pohunekd` stops its drivers and then its
-    // registry, which stops the runtime watchers and hands the worker
+    // The production stop path: `pohunekd` stops its drivers, then its
+    // registry (the runtime watchers end with it), and then hands the worker
     // controller lease back, so no watcher outlives it to re-acquire the lease
     // once the next daemon opens the same store and worker home (#2675).
     let report = pohunek_daemon::shutdown::DaemonShutdown::default()
@@ -311,8 +315,8 @@ async fn claude_kept_session_restart_drops_the_deferred_prompt() {
     } = first;
     let _ = first_shutdown.send(());
     let _ = first_handle.await;
-    // The production stop path: `pohunekd` stops its drivers and then its
-    // registry, which stops the runtime watchers and hands the worker
+    // The production stop path: `pohunekd` stops its drivers, then its
+    // registry (the runtime watchers end with it), and then hands the worker
     // controller lease back, so no watcher outlives it to re-acquire the lease
     // once the next daemon opens the same store and worker home (#2675).
     let report = pohunek_daemon::shutdown::DaemonShutdown::default()

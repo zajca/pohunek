@@ -437,18 +437,27 @@ impl DaemonShutdown {
             not_awaited,
         });
 
+        // The registry phase and the worker controller handoff that follows it
+        // share one bound: a fresh budget for the handoff would let the two
+        // take up to twice `registry_shutdown` and overrun the envelope
+        // `fitted_shutdown` reserved inside the exit timeout, which a service
+        // manager answers with a hard kill while the event logs still flush.
+        let registry_deadline = tokio::time::Instant::now() + plan.registry_shutdown;
         let registry = sessions.shutdown().await;
         let quiescent = registry.is_quiescent();
         let still_running = registry.still_running;
         // The worker controller handoff (#2675) follows the registry phase: a
         // worker whose lease stays held would make the next daemon retry
-        // `ControllerBusy` for its whole connect deadline. A task that outlived
-        // the registry bound can still be a runtime watcher in the middle of a
-        // reconnect, and a worker that took the lease back after a handoff would
-        // refuse the next daemon again, so those leases stay with that daemon's
-        // startup reconciliation instead.
+        // `ControllerBusy` for its whole connect deadline. It gets whatever the
+        // registry phase left of the shared bound. A task that outlived that
+        // bound can still be a runtime watcher in the middle of a reconnect,
+        // and a worker that took the lease back after a handoff would refuse the
+        // next daemon again, so those leases stay with that daemon's startup
+        // reconciliation instead.
         let released_controllers = if quiescent {
-            sessions.hand_off_worker_controllers().await
+            sessions
+                .hand_off_worker_controllers(registry_deadline)
+                .await
         } else {
             warn!(
                 tasks = ?still_running,

@@ -3,14 +3,17 @@
 - `DaemonShutdown::run` now hands the controller leases back after the registry
   phase: once `SessionRegistry::shutdown` reports quiescent background work, it
   calls the new `SessionRegistry::hand_off_worker_controllers`, which asks every
-  live `RuntimeHandle::Worker` for a `ControllerReleased` answer, bounded by
-  `shutdown_timeout`, and reports the count as
-  `DaemonShutdownReport::released_controllers`. The release is worker state, not
-  a store write, so the "shutdown writes nothing more" contract holds. A worker
-  that is gone, slow or refusing is logged and left to the next daemon's startup
-  reconciliation; a registry shutdown whose tracked work outlived the deadline
-  skips the handoff, because a watcher still running could reconnect and take
-  the lease back.
+  live `RuntimeHandle::Worker` for a `ControllerReleased` answer and reports the
+  count as `DaemonShutdownReport::released_controllers`. The registry phase and
+  the handoff share one `shutdown_timeout` budget measured from the start of the
+  phase, so a slow registry shutdown leaves the handoff only the remainder and a
+  phase that used the budget up skips the handoff with a warning: two budgets
+  would let them take up to twice `registry_shutdown_ms` and overrun the margin
+  the exit timeout reserves. The release is worker state, not a store write, so
+  the "shutdown writes nothing more" contract holds. A worker that is gone, slow
+  or refusing is logged and left to the next daemon's startup reconciliation; a
+  registry shutdown whose tracked work outlived the deadline skips the handoff,
+  because a watcher still running could reconnect and take the lease back.
 - The handoff stays out of `SessionRegistry::shutdown` on purpose: the worker
   closes the control connection when it answers the release, so a caller that
   keeps a worker handle across a registry shutdown loses it. The in-crate restart
@@ -36,6 +39,8 @@
   `released_controllers == 1`, and bound the restarted daemon's startup with
   `RESTART_ADOPTION_BOUND` (5 s): a daemon that has to wait out a held lease now
   fails the scenario instead of passing about 30 s later at the
-  `worker_connect_deadline` the two scenarios used to allow.
+  `worker_connect_deadline` the two scenarios used to allow. The adoption itself
+  measured 47-60 ms over 16 sightings, so the bound is headroom, not a slow path,
+  and it stays under half the 10 s deadline the missing release has to wait out.
 - `docs/architecture.md` and `docs/runbooks/durable-session-workers.md`
   describe the handoff and what a stalled `reconnecting` restart means.

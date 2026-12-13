@@ -1041,10 +1041,9 @@ async fn serve_official_runtimes_over(
 }
 
 /// A served [`SessionRegistry`] the test still owns: stopping the server
-/// ends the accept loop, while `SessionRegistry::shutdown` on the registry
-/// stops its runtime watchers and hands the worker controller leases back to
-/// the next daemon. Field moves are banned so restarts drop the whole value
-/// at once.
+/// ends the accept loop, while `DaemonShutdown::run` on the registry stops its
+/// runtime watchers and hands the worker controller leases back to the next
+/// daemon. Field moves are banned so restarts drop the whole value at once.
 struct ServedRegistry {
     registry: SessionRegistry,
     shutdown: oneshot::Sender<()>,
