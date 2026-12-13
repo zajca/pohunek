@@ -4891,16 +4891,11 @@ mod tests {
             .expect("cleanup");
     }
 
-    /// Input larger than the kernel's PTY queues is written in full.
+    /// Input larger than the kernel's PTY queues is written in full, drained by the child
+    /// with `dd bs=1` (exact, unlike a BSD `head -c` block over-read, #2694).
     #[tokio::test]
     async fn input_beyond_the_pty_queue_waits_for_room() {
-        // `dd bs=1` counts the bytes it reads exactly, while a BSD `head -c`
-        // reads a whole block and drops what it was not asked for, so the
-        // child would consume fewer bytes than the test wrote (issue #2694).
-        let script = format!(
-            "stty raw -echo && printf ready && \
-             dd bs=1 count={OVERSIZED_INPUT_BYTES} 2>/dev/null >/dev/null"
-        );
+        let script = format!("stty raw -echo && printf ready && dd bs=1 count={OVERSIZED_INPUT_BYTES} 2>/dev/null >/dev/null");
         let cwd = crate::test_support::child_cwd();
         let pty = spawn(shell(&script, cwd.path()));
         let mut output = pty.subscribe_output(None).expect("subscribe");

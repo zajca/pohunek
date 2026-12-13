@@ -8605,11 +8605,9 @@ const DRAIN_PAYLOAD_BYTES: usize = 128 * 1024;
 /// without the program reading any of it.
 const DRAIN_CLIENT_SEND_BUFFER_BYTES: usize = 256 * 1024;
 
-/// Starts a session whose program puts the terminal in raw mode, prints
-/// `READY`, waits for a line on a fifo and then copies `DRAIN_PAYLOAD_BYTES`
-/// of its input to a file. The copy counts bytes exactly with `dd bs=1`: a BSD
-/// `head -c` reads a whole block and would drop the bytes behind the count
-/// (issue #2694). Returns the fifo and the file.
+/// Starts a session whose program puts the terminal in raw mode, prints `READY` and copies
+/// `DRAIN_PAYLOAD_BYTES` of its input to a file after the fifo opens, counting exactly with
+/// `dd bs=1` rather than the BSD `head -c` block over-read (#2694). Returns the fifo and file.
 async fn spawn_gated_reader(
     socket: &TestSocket,
 ) -> (
