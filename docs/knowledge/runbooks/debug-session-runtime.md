@@ -115,17 +115,20 @@ has `action` `prompt-submit` (see the hook failure trace below), and a hook
 asset older than integration version 15 registers no `UserPromptSubmit` hook, so
 `pohunek integration status --agent claude` reports it `outdated`; reinstall it.
 
-The worker logs one `worker.identity.answered` INFO event per private
-`identity_report`, from the parsed request to the written response, with
-`identity.accepted`, `identity.delivered` (whether the response write
-succeeded) and the durations `identity.lock_wait_us` (wait for the worker
-state), `identity.persist_us` (the durable journal writes, fsync included) and
-`identity.answer_us` (the whole answer). Compare `identity.answer_us` with the
-reporter's own `elapsed_ms` for the same send (`Reporter.worker_sends` of the
-Hermes hook reporter): a report that missed the hook deadline (0.25 s by
-default, 1.0 s at most) while `identity.answer_us` is small never reached the
-worker's handler in time, and one with a large `identity.persist_us` waited on
-the journal write. The event carries no claim payload or native reference.
+For a private `identity_report` that reaches the timed answer path, the
+worker logs `worker.identity.answered` INFO with `identity.accepted`,
+`identity.delivered` (whether the response write succeeded) and the durations
+`identity.lock_wait_us` (wait for the worker state), `identity.persist_us`
+(the durable journal writes, fsync included) and `identity.answer_us` (the
+whole answer, from the parsed request to the written response). A report the
+peer attestation refuses before the lock takes the generic refusal and logs
+only `worker.identity.rejected`, with no `worker.identity.answered` line.
+Compare `identity.answer_us` with the reporter's own `elapsed_ms` for the
+same send (`Reporter.worker_sends` of the Hermes hook reporter): a report
+that missed the hook deadline (0.25 s by default, 1.0 s at most) while
+`identity.answer_us` is small never reached the worker's handler in time,
+and one with a large `identity.persist_us` waited on the journal write. The
+event carries no claim payload or native reference.
 
 At every Claude main-turn end the state hook sends the worker a snapshot of
 Claude's running background tasks. The worker logs one
@@ -217,7 +220,7 @@ release. When a turn that listed tasks is missing from the background, look
 for one of these events in the log, or for a Claude main turn that never
 ended, because the snapshot is sent at the end of each turn.
 
-When a Claude main turn ends without a `snapshot.applied` event, check in this
+When a Claude main turn ends without a `worker.subagent.snapshot.applied` event, check in this
 order: a `worker.identity.rejected` warning with `identity.operation`
 `subagent_snapshot` (the worker refused the snapshot, for example a task list
 over a bound); the hook-side cases in which no snapshot is sent (a missing or
@@ -229,9 +232,17 @@ reports it `outdated`; reinstall it); and a session worker started by a release
 without the snapshot claim, which refuses it.
 
 A claim, snapshot or identity report that never reached the worker log (no
-`claim.ignored`, `claim.refused`, `snapshot.applied`, `identity.answered` or
-`identity.rejected` line) was dropped by the state hook itself, which always exits 0 so it never
-breaks the provider. The hook records why in the hook failure trace,
+worker outcome line for it: for an identity report, `worker.identity.rejected`
+when the worker refused it or `worker.identity.answered` when it reached the
+timed answer path; for a subagent snapshot,
+`worker.subagent.snapshot.applied` when admitted or
+`worker.identity.rejected` when refused; for a subagent start or stop,
+`worker.subagent.claim.ignored` or `worker.subagent.claim.refused` when the
+claim changed nothing, with no line when it applied; for prompt acceptance,
+`worker.prompt_accepted` when applied or `worker.identity.rejected` when
+refused) was dropped by the state hook itself, which always exits 0 so it
+never breaks the
+provider. The hook records why in the hook failure trace,
 `~/.local/state/pohunek/logs/pohunek-hooks.jsonl` (the pohunek log directory;
 the worker passes the path to every managed child as `POHUNEK_HOOK_TRACE_PATH`
 and the rotation size as `POHUNEK_HOOK_TRACE_MAX_BYTES`). One file serves

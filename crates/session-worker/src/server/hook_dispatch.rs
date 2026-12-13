@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWrite;
 use tracing::{event, Level};
 
-use super::hook_peer::{attest_hook_reporter, hook_claim_valid};
+use super::hook_peer::{attest_hook_reporter, hook_claim_valid, JournaledReporter};
 use super::launch_claim::verify_launch_claim;
 use pohunek_worker_protocol::{
     is_task_text, is_valid_agent_type, ControlWriter, EventKind, HookAction,
@@ -29,8 +29,8 @@ use super::{
     log_subagent_outcome, native_reference_admitted, persist, reject_identity,
     report_background_clear, reported_start_identity, reporter_exited, root_report_from_root,
     start_subagent, stop_subagent, subagent_mark, timestamp, unix_ms, valid_identity_expiry,
-    PromptAcceptedClaim, Reporter, Shared, StopPolicy, SubagentClaim, SubagentOutcome,
-    SubagentReason, AGENT_CHANGED, MAX_SUBAGENT_ID_BYTES,
+    PromptAcceptedClaim, Shared, StopPolicy, SubagentClaim, SubagentOutcome, SubagentReason,
+    AGENT_CHANGED, MAX_SUBAGENT_ID_BYTES,
 };
 use crate::background;
 use crate::identity::{PeerContext, RejectReason};
@@ -250,13 +250,7 @@ where
                     return write_refusal(writer).await;
                 }
             };
-            let attested = match attest_hook_reporter(
-                peer,
-                Reporter {
-                    pid,
-                    start_identity,
-                },
-            ) {
+            let attested = match attest_hook_reporter(peer, pid, start_identity) {
                 Ok(attested) => attested,
                 Err(reason) => {
                     reject_identity(&shared, "identity_report", reason, peer);
@@ -306,11 +300,13 @@ where
                     ancestry,
                     &attested,
                     root_identity.pid,
-                ) && root_report_from_root(&shared, peer, pid, &root_identity);
-                let reporting = Reporter {
-                    pid,
-                    start_identity,
-                };
+                ) && root_report_from_root(
+                    &shared,
+                    peer,
+                    attested.subject().pid(),
+                    &root_identity,
+                );
+                let reporting = JournaledReporter::from(attested.subject());
                 let sequence_valid = identity_sequence_is_fresh(
                     &state.journal,
                     &state.identity_marks,
@@ -357,8 +353,8 @@ where
                     .then(|| {
                         report_background_clear(
                             &state.journal,
-                            pid,
-                            start_identity,
+                            reporting.pid(),
+                            reporting.start_identity(),
                             sequence,
                             session_source.as_deref(),
                             false,
@@ -377,9 +373,9 @@ where
                 let admitted = if process_valid && sequence_valid && (room || beyond_bound) {
                     let mut journal = state.journal.clone();
                     let process = ChildIdentity {
-                        pid,
+                        pid: reporting.pid(),
                         process_group: root_identity.process_group,
-                        start_identity: start_identity.to_string(),
+                        start_identity: reporting.start_identity().to_string(),
                     };
                     journal.record_active_identity(ActiveIdentity {
                         provider: provider.clone(),
@@ -402,8 +398,8 @@ where
                         .or_else(|| {
                             report_background_clear(
                                 &journal,
-                                pid,
-                                start_identity,
+                                reporting.pid(),
+                                reporting.start_identity(),
                                 sequence,
                                 session_source.as_deref(),
                                 true,
@@ -532,13 +528,7 @@ where
                     return write_refusal(writer).await;
                 }
             };
-            let attested = match attest_hook_reporter(
-                peer,
-                Reporter {
-                    pid,
-                    start_identity,
-                },
-            ) {
+            let attested = match attest_hook_reporter(peer, pid, start_identity) {
                 Ok(attested) => attested,
                 Err(reason) => {
                     reject_identity(&shared, "identity_release", reason, peer);
@@ -574,7 +564,13 @@ where
                     ancestry,
                     &attested,
                     root_identity.pid,
-                ) && root_report_from_root(&shared, peer, pid, &root_identity);
+                ) && root_report_from_root(
+                    &shared,
+                    peer,
+                    attested.subject().pid(),
+                    &root_identity,
+                );
+                let reporting = JournaledReporter::from(attested.subject());
                 // A `/clear` ends the session and starts it again in the same
                 // process, so only the other reasons end the snapshot's owner.
                 let owner_released = process_valid
@@ -585,12 +581,9 @@ where
                         .background_owner
                         .as_ref()
                         .is_some_and(|owner| {
-                            owner.pid == pid && owner.start_identity == start_identity.to_string()
+                            owner.pid == reporting.pid()
+                                && owner.start_identity == reporting.start_identity().to_string()
                         });
-                let reporting = Reporter {
-                    pid,
-                    start_identity,
-                };
                 let pinned = identity_pins(&root_identity, state.journal.launch_identity.as_ref());
                 let fresh = process_valid
                     && identity_sequence_is_fresh(
@@ -671,13 +664,7 @@ where
             agent_type,
         } => {
             let occurred_at_ms = unix_ms();
-            let attested = match attest_hook_reporter(
-                peer,
-                Reporter {
-                    pid,
-                    start_identity,
-                },
-            ) {
+            let attested = match attest_hook_reporter(peer, pid, start_identity) {
                 Ok(attested) => attested,
                 Err(reason) => {
                     reject_identity(&shared, "subagent_start", reason, peer);
@@ -760,10 +747,7 @@ where
                     state.subagent_evidence.record_start(
                         &provider,
                         &subagent_id,
-                        Reporter {
-                            pid,
-                            start_identity,
-                        },
+                        JournaledReporter::from(attested.subject()),
                     );
                 }
                 if outcome == SubagentOutcome::Applied {
@@ -789,13 +773,7 @@ where
             outcome,
         } => {
             let occurred_at_ms = unix_ms();
-            let attested = match attest_hook_reporter(
-                peer,
-                Reporter {
-                    pid,
-                    start_identity,
-                },
-            ) {
+            let attested = match attest_hook_reporter(peer, pid, start_identity) {
                 Ok(attested) => attested,
                 Err(reason) => {
                     reject_identity(&shared, "subagent_stop", reason, peer);
@@ -883,13 +861,7 @@ where
             }
         }
         HookRequest::SubagentSnapshot(snapshot) => {
-            let attested = match attest_hook_reporter(
-                peer,
-                Reporter {
-                    pid: snapshot.pid,
-                    start_identity: snapshot.start_identity,
-                },
-            ) {
+            let attested = match attest_hook_reporter(peer, snapshot.pid, snapshot.start_identity) {
                 Ok(attested) => attested,
                 Err(reason) => {
                     reject_identity(&shared, "subagent_snapshot", reason, peer);
@@ -921,13 +893,7 @@ where
                     return write_refusal(writer).await;
                 }
             };
-            let attested = match attest_hook_reporter(
-                peer,
-                Reporter {
-                    pid,
-                    start_identity,
-                },
-            ) {
+            let attested = match attest_hook_reporter(peer, pid, start_identity) {
                 Ok(attested) => attested,
                 Err(reason) => {
                     reject_identity(&shared, "prompt_accepted", reason, peer);
@@ -940,10 +906,6 @@ where
                 PromptAcceptedClaim {
                     worker_instance_id: &worker_instance_id,
                     provider: &provider,
-                    reporter: Reporter {
-                        pid,
-                        start_identity,
-                    },
                     sequence,
                     expires_at: &expires_at,
                 },
@@ -967,13 +929,7 @@ where
             sequence,
             params,
         } => {
-            let attested = match attest_hook_reporter(
-                peer,
-                Reporter {
-                    pid,
-                    start_identity,
-                },
-            ) {
+            let attested = match attest_hook_reporter(peer, pid, start_identity) {
                 Ok(attested) => attested,
                 Err(reason) => {
                     reject_identity(&shared, "notification_create", reason, peer);
