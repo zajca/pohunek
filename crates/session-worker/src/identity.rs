@@ -38,7 +38,7 @@
 //! liveness check would refuse honest reporters that exit during the lock
 //! wait without stopping a connector that hands its descriptor off and stays
 //! alive. Control connections and data streams keep their per-decision
-//! recheck unchanged.
+//! recheck.
 //!
 //! Silence counts too. A leased connection that stops speaking is re-checked on
 //! a timer, because the lease is exclusive: a descriptor inherited from a

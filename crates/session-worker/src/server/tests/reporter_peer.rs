@@ -46,23 +46,37 @@ async fn descendant_identity(pty: &crate::PtyOwner) -> OsProcessIdentity {
     .await
 }
 
-/// Kills `pid` and waits until the inspector no longer sees it running.
+/// Kills the process named by `subject` and waits until it is gone for the
+/// validator: its pid no longer resolves, or resolves to a different start.
 ///
-/// A zombie counts as not running, so no reap is needed; the PTY root reaps
-/// its own children.
-async fn kill_until_not_running(pid: u32) {
+/// Not-running is not enough. A zombie still reports its original start and
+/// its parent, so `validate_hook_process` (start match plus ancestry walk)
+/// still accepts it until the parent reaps it; on Darwin a process inside
+/// `exit` is likewise not running yet still resolves. The poll uses the same
+/// `HostInspector::identity` the validator reads through `process_start`, so
+/// the wait ends exactly when the under-lock check must refuse. Ancestry
+/// cannot outlive the identity: once the pid is gone the walk fails too.
+async fn kill_until_gone(subject: OsProcessIdentity) {
+    kill_process(subject.pid);
+    wait_gone(subject).await;
+}
+
+fn kill_process(pid: u32) {
     let _ = rustix::process::kill_process(
         rustix::process::Pid::from_raw(i32::try_from(pid).expect("pid fits in i32"))
             .expect("pid is positive"),
         rustix::process::Signal::KILL,
     );
+}
+
+/// Waits until `subject` no longer resolves to its original start.
+async fn wait_gone(subject: OsProcessIdentity) {
     let inspector = HostInspector::new();
-    pohunek_test_support::wait::wait_until("the killed process to stop running", || async {
-        match inspector.identity(pid) {
-            Ok(Some(identity)) => !inspector.is_running(identity).unwrap_or(false),
-            _ => true,
+    pohunek_test_support::wait::wait_until("the subject to be gone", || async {
+        match inspector.identity(subject.pid) {
+            Ok(Some(identity)) if identity.start_identity == subject.start_identity => None,
+            _ => Some(()),
         }
-        .then_some(())
     })
     .await;
 }
@@ -160,7 +174,10 @@ async fn a_descendant_reporters_report_is_applied_when_it_exits_under_the_lock()
         &peer,
     );
     assert_pending_on_lock(&mut serving).await;
-    kill_until_not_running(descendant.pid).await;
+    // The reporter is the descendant itself; killing it is enough because
+    // the proof was taken before the lock and is never re-read live.
+    kill_process(descendant.pid);
+    wait_gone(descendant).await;
     drop(held);
     complete_under_guard(serving).await;
     drop(guard);
@@ -326,7 +343,7 @@ async fn a_report_whose_subject_is_replaced_under_the_lock_is_refused() {
     claim2["sequence"] = serde_json::json!(2);
     let mut serving = locked_hook_report(&server, &mut writer, claim2, &peer);
     assert_pending_on_lock(&mut serving).await;
-    kill_until_not_running(descendant.pid).await;
+    kill_until_gone(descendant).await;
     drop(held);
     complete_under_guard(serving).await;
     drop(guard);

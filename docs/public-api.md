@@ -1814,9 +1814,10 @@ relocating_settings = [                          # optional; refused at launch
   reference must name the runtime itself, never a nested process, carry the
   declared reference kind and be newer than the last worker report accepted for
   the runtime generation. The worker verifies the reporting peer once it has
-  read the report, before it waits for session state, so a report whose
-  reporter exits after the read is still applied; a reporter that exits or is
-  replaced before the read is refused. Because the peer check comes first, a
+  read the report, before it waits for session state, so a reporter that
+  exits after the read keeps its report unless it is itself the named process
+  and has been reaped by then; a reporter that exits (or, on macOS, closes its
+  connection) or is replaced before the read is refused. Because the peer check comes first, a
   report whose connecting peer is outside the named process's subtree is
   logged as `peer_outside_subject` even when its runtime generation also does
   not match; a peer inside the subtree still gets the generation verdict

@@ -17,9 +17,11 @@
   wait loses honest reporters without stopping a connector that hands its
   descriptor off and stays alive.
 - Consequence 2: the reported process is still guarded under the lock. If
-  the reported `(pid, start_identity)` exits or is replaced during the wait,
-  `validate_hook_process` refuses with `reported_process_invalid` (case
-  N3, with a positive control). The pid-reuse window is closed by the
+  the reported `(pid, start_identity)` exits and is reaped, or is replaced,
+  during the wait, `validate_hook_process` refuses with
+  `reported_process_invalid` (case N3, with a positive control). An exited
+  but unreaped subject still resolves and passes, which includes the PTY
+  root the worker keeps unreaped. The pid-reuse window is closed by the
   `(pid, start_identity)` pair, never by the pid alone.
 - Consequence 3: on Darwin the closed-client case is settled by the
   attestation, not by `reverify` on a closed socket: a live reporter that
@@ -29,10 +31,14 @@
   journal nothing (cases N1/N2; A1-A3 pin the same refusal before the lock
   for `prompt_accepted`, `subagent_start` and `notification_create`).
 - `docs/public-api.md` now states the read-time verification: a reporter
-  that exits before the read is refused, one that exits after the read is
-  applied. The shipped reporters still wait for the answer up to the
-  announced retry deadline (#2882); that wait is about the worker's slow
-  answer, not about keeping the reporter alive for a recheck.
+  that exits before the read is refused; one that exits after the read keeps
+  its report unless it is itself the named process and has been reaped. The
+  shipped reporters still wait for the answer up to the announced retry
+  deadline (#2882); that wait is about the worker's slow answer, not about
+  keeping the reporter alive for a recheck. A peer-refused `identity_report`
+  no longer logs `worker.identity.answered`: it returns through the generic
+  refusal before the timed answer path, so the refusal itself is the only
+  record. No contract promised one answered event per report.
 - Reason order follows the move: peer reasons (`peer_outside_subject`,
   `peer_exited`, `reported_process_invalid` from the start pin) are logged
   before the under-lock schema, runtime-generation (`runtime_mismatch`) and

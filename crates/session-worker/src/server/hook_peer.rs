@@ -51,9 +51,9 @@ impl AttestedReporter {
 /// # Errors
 ///
 /// Returns the stable rejection reason the caller logs once. A walk failure
-/// and a wrong start both map to [`RejectReason::ReportedProcessInvalid`], as
-/// the ruling pins; a peer outside the subject's subtree maps to
-/// [`RejectReason::PeerOutsideSubject`].
+/// and a wrong start both map to [`RejectReason::ReportedProcessInvalid`],
+/// the existing code for a subject that no longer resolves; a peer outside
+/// the subject's subtree maps to [`RejectReason::PeerOutsideSubject`].
 pub(super) fn attest_hook_reporter(
     peer: &PeerContext,
     subject: Reporter,
