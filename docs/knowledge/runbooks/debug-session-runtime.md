@@ -232,17 +232,23 @@ reports it `outdated`; reinstall it); and a session worker started by a release
 without the snapshot claim, which refuses it.
 
 A claim, snapshot or identity report that never reached the worker log (no
-worker outcome line for it: for an identity report, `worker.identity.rejected`
+worker outcome line for it, and for a subagent start or stop no phase change
+in the journal either: for an identity report, `worker.identity.rejected`
 when the worker refused it or `worker.identity.answered` when it reached the
 timed answer path; for a subagent snapshot,
 `worker.subagent.snapshot.applied` when admitted or
 `worker.identity.rejected` when refused; for a subagent start or stop,
 `worker.subagent.claim.ignored` or `worker.subagent.claim.refused` when the
-claim changed nothing, with no line when it applied; for prompt acceptance,
+claim changed nothing, `worker.identity.rejected` with `identity.operation`
+`subagent_start` or `subagent_stop` when the peer attestation, the hook
+schema admissibility or `hook_claim_valid` refused it, and no line when it
+applied; for prompt acceptance,
 `worker.prompt_accepted` when applied or `worker.identity.rejected` when
 refused) was dropped by the state hook itself, which always exits 0 so it
-never breaks the
-provider. The hook records why in the hook failure trace,
+never breaks the provider. An applied start or stop leaves no line because
+its outcome is the row it changed: read the child's phase with
+`pohunek session inspect <target>` before reading the missing line as a dropped
+claim. The hook records why in the hook failure trace,
 `~/.local/state/pohunek/logs/pohunek-hooks.jsonl` (the pohunek log directory;
 the worker passes the path to every managed child as `POHUNEK_HOOK_TRACE_PATH`
 and the rotation size as `POHUNEK_HOOK_TRACE_MAX_BYTES`). One file serves
