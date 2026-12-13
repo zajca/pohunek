@@ -34410,8 +34410,8 @@ fn managed_search_results_are_never_logged() {
 #[tokio::test]
 async fn managed_search_skips_a_worker_that_predates_output_search() {
     // N-1: the session's worker is handed to a controller negotiated below the
-    // search version, exactly like a worker of the previous shipped release,
-    // and the search reports a `search_unsupported` skip instead of failing.
+    // search version, exactly like a v0.45-era worker (window 7..=8), and the
+    // search reports a `search_unsupported` skip instead of failing.
     let registry = SessionRegistry::new(SessionRegistryConfig {
         shell_command: ShellCommand::new("/bin/sh", ["-c", "printf 'needle here\\n'; sleep 30"]),
         // The default stop grace is fine: the program exits on SIGTERM at once.
