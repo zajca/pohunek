@@ -329,7 +329,8 @@ async fn a_previous_version_controller_gets_search_unsupported() {
     }
     let served = Served::start().await;
     // Negotiate at version nine, below the search version, exactly like a
-    // worker of the previous shipped release.
+    // v0.45-era worker (window 7..=8) or any worker below the search
+    // version; the window minimum is 8, so version 9 still negotiates.
     let worker = Worker::connect_with_range(
         &served.socket,
         SESSION_ID,
