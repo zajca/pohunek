@@ -27,6 +27,19 @@
 //! handed on afterwards still issuing input and still receiving PTY bytes under
 //! the original peer's authority.
 //!
+//! A hook connection is the one-shot exception to that rule. It carries
+//! exactly one request, so its single authority decision -- may the
+//! already-read bytes speak for the reported process? -- is taken once, after
+//! that request is read and before the worker waits for session state. The
+//! result binds the reported process's `(pid, start_identity)`, a pair that is
+//! safe against pid reuse, so later state-dependent checks consume the proof
+//! without reading the peer live again. Liveness of the peer after the read
+//! is not part of the decision: the peer controls its own lifetime, so a later
+//! liveness check would refuse honest reporters that exit during the lock
+//! wait without stopping a connector that hands its descriptor off and stays
+//! alive. Control connections and data streams keep their per-decision
+//! recheck.
+//!
 //! Silence counts too. A leased connection that stops speaking is re-checked on
 //! a timer, because the lease is exclusive: a descriptor inherited from a
 //! daemon that has since exited would otherwise hold it until the process dies,
@@ -220,7 +233,8 @@ impl PeerContext {
 
     /// Re-reads the kernel answer and requires the peer to be unchanged.
     ///
-    /// Call this before every decision that grants authority. It fails when the
+    /// Call this before every decision that grants authority; for a one-shot
+    /// hook request that is once, after the request is read. It fails when the
     /// socket now reports a different peer, and when the captured process has
     /// exited or been replaced by a reused identifier.
     ///
@@ -259,15 +273,31 @@ impl PeerContext {
     /// recheck is meaningful.
     #[cfg(test)]
     pub(crate) fn for_test_live(identity: OsProcessIdentity) -> Self {
-        let (accepted, client) =
-            std::os::unix::net::UnixStream::pair().expect("test Unix socket pair");
+        let (context, client) = Self::for_test_live_with_client(identity);
         // The peer end stays open so the kernel keeps attesting the pair.
         std::mem::forget(client);
-        Self {
-            binding: peer::Binding::capture(&accepted).expect("test peer binding"),
-            identity,
-            recheck_process: true,
-        }
+        context
+    }
+
+    /// Builds a live test context and returns the client end with it.
+    ///
+    /// Dropping the returned end closes the client side of the pair, which is
+    /// how a scenario proves whether revalidation still needs the connection
+    /// open after the request was read.
+    #[cfg(test)]
+    pub(crate) fn for_test_live_with_client(
+        identity: OsProcessIdentity,
+    ) -> (Self, std::os::unix::net::UnixStream) {
+        let (accepted, client) =
+            std::os::unix::net::UnixStream::pair().expect("test Unix socket pair");
+        (
+            Self {
+                binding: peer::Binding::capture(&accepted).expect("test peer binding"),
+                identity,
+                recheck_process: true,
+            },
+            client,
+        )
     }
 }
 

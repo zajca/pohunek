@@ -2874,7 +2874,7 @@ async fn assert_private_hook_diagnostics(fixture: &Fixture, id: &str, pid: u64, 
     assert!(!evidence.contains(reference), "native reference leaked");
     assert!(!evidence.contains(PROMPT), "prompt leaked");
     assert!(
-        evidence.contains("reason=runtime_mismatch"),
+        evidence.contains("reason=peer_outside_subject"),
         "the worker logged the rejection reason: {evidence}"
     );
 }

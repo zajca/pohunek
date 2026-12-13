@@ -1861,7 +1861,9 @@ of the launch process, and a descendant's report naming the launch process
 counts as that process's report; every process in the agent's PTY subtree runs
 as the owner, so this rule attributes reports and does not authenticate them.
 Under every schema the worker refuses a report from a process that is neither
-the process it names nor a descendant of it (`peer_outside_subject`). The rule
+the process it names nor a descendant of it (`peer_outside_subject`). This check
+runs once the worker has read the report, before it waits for session state,
+and binds the named process by PID and start identity. The rule
 requires the entrypoint's shebang interpreter to run the script itself. An
 interpreter that re-executes another image, such as a macOS framework Python
 stub or an `xcrun` shim like `/usr/bin/python3`, leaves the session without a
