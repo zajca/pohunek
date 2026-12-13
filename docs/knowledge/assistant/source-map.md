@@ -684,7 +684,7 @@ Runtime package archive format:
 - `crates/package/src/layout.rs` — package root names, modes and bounds.
 - `crates/daemon/src/agent/host/package.rs` — package-backed runtime loading and pin resolution.
 - `crates/daemon/src/agent/host/handle.rs` — runtime host snapshot, reload and launch verification.
-- `crates/package/src/version_probe.rs` — the `semver-v1` and `semver-line-v1` data-driven version probe policy (probe argv, `[min, below)` release range, the `line` output template and the out-of-range or unparseable refusal), shared by the daemon launch gate and the CLI Hermes integration gate.
+- `crates/package/src/version_probe.rs` — the `semver-v1`, `semver-line-v1`, `semver-revision-line-v1` and `semver-prerelease-line-v1` data-driven version probe policy (probe argv, `[min, below)` release range, the `line` output template with its release, revision and pre-release tokens, and the out-of-range or unparseable refusal), shared by the daemon launch gate and the CLI Hermes integration gate.
 - `crates/daemon/src/packages/retention.rs` — retention-checked uninstall; `crates/daemon/src/session/package_pins.rs` — the digests live sessions pin and the adopted-session refresh after a reload.
 - `crates/package/src/hash.rs` — SHA-256 helpers.
 - `crates/package/src/directory.rs` — directory-to-archive builder behind `plugin link` and `cargo xtask package build`.
@@ -722,12 +722,13 @@ Runtime package archive format:
 - `compat/pi/screens/` — screens captured from a real Pi that the manifest test classifies; `overlays/` holds the dialog, login and selector screens.
 - `scripts/pi-detect-regex` — generates the Pi frame, dialog and overlay regexes and checks their line classes.
 - `crates/cli-daemon-tests/tests/pi_package.rs` — pure package tests and the opt-in real-Pi tests.
-- `runtime-packages/codex/runtime.toml` — Codex runtime descriptor (hook native reference, `semver-line-v1` version probe).
+- `runtime-packages/codex/runtime.toml` — Codex runtime descriptor (hook native reference, `semver-prerelease-line-v1` version probe).
 - `runtime-packages/codex/detect.toml` — Codex detection manifest, equal to the v0.34.2 built-in one; the daemon compiles no Codex in, so this package is the only source of `codex`.
 - `compat/codex/compatibility-lock.json` — pinned Codex release and supported range.
 - `compat/codex/screens/` — screens and terminal titles captured from a real Codex that the manifest test classifies.
 - `compat/codex/builtin-v0.34/` — golden copies of the built-in Codex descriptor and detection manifest of release 0.34.2.
-- `crates/cli-daemon-tests/tests/codex_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `codex`, its integration and an unpinned `base = "codex"` profile refused with the install hint until the package is installed), and the opt-in real-Codex tests.
+- `crates/cli-daemon-tests/tests/codex_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens), catalog-installed package launch tests, the clean-host scenarios (bare `codex`, its integration and an unpinned `base = "codex"` profile refused with the install hint until the package is installed), and the opt-in real-Codex tests.
+- `crates/cli-daemon-tests/tests/codex_version_probe.rs` — the supported range against the compatibility lock and what the version probe reads from a Codex banner.
 - `crates/cli/tests/support/responses_stub.rs` — loopback Responses-API stub used instead of a model provider.
 - `runtime-packages/claude/runtime.toml` — Claude Code runtime descriptor (hook native reference, resume argv, `semver-line-v1` version probe).
 - `runtime-packages/claude/bin/claude-accounts` — the Claude account tool (`add`, `list`, `check-logs`, `version`), run by `pohunek plugin run pohunek.runtime.claude accounts`.

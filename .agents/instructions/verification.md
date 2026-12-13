@@ -689,11 +689,13 @@ Moving the supported Pi range means changing the descriptor's `min`/`below`
 and the lock together; the pure test fails when they differ.
 
 The Codex runtime package source (`runtime-packages/codex`, lock and captured
-screens in `compat/codex/`) has the same shape in
-`crates/cli-daemon-tests/tests/codex_package.rs`: always-running descriptor and manifest
-parity with the frozen v0.34.2 goldens in `compat/codex/builtin-v0.34/`, the
-supported range against the lock, and the manifest on real screens, plus
-`#[ignore]`d tests that drive a real `codex`
+screens in `compat/codex/`) has always-running tests in
+`crates/cli-daemon-tests/tests/codex_package.rs` (descriptor and manifest parity
+with the frozen v0.34.2 goldens in `compat/codex/builtin-v0.34/` and the
+manifest on real screens) and in
+`crates/cli-daemon-tests/tests/codex_version_probe.rs` (the supported range
+against the lock and what the version probe reads from the banner);
+`codex_package.rs` also holds `#[ignore]`d tests that drive a real `codex`
 with a loopback Responses stub and a fresh `CODEX_HOME`. The daemon-backed
 tests install the built archive through a signed catalog with a throwaway key
 and trust anchor, so the real-Codex tests launch through the installed package

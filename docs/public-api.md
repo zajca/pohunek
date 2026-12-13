@@ -1902,19 +1902,21 @@ wraps the release in fixed text. It additionally requires `line`, a literal
 template `PREFIX{version}SUFFIX` with an optional trailing ` {annotation}`
 (`{version}` exactly once; 1 to 128 printable ASCII bytes; no other braces; no
 leading or trailing space; the prefix must not end in a digit or `.`, the
-suffix must not start with a digit, `.`, `-` or `+`; at least one literal
-character next to `{version}`). The official runtimes read as
+suffix must not start with a letter, a digit, `.`, `-` or `+` (a letter would
+join the pre-release token); at least one literal character next to
+`{version}`). The official runtimes read as
 `codex-cli {version}` (`codex-cli 0.160.0`), `{version} (Claude Code)`
 (`2.1.309 (Claude Code)`) and `Hermes Agent v{version} {annotation}`
 (`Hermes Agent v0.20.0 (2026.8.3)`). The trimmed first output line (at most
 256 bytes) must match the whole template; later lines are ignored. The
 template is literal text, not a pattern, and is matched without backtracking.
-`line` is rejected unless the parser is `semver-line-v1` and is required by it;
-an invalid template is rejected when the package is validated, naming
-`runtime.version_probe.line`. Pre-release and build suffixes
-(`0.160.0-rc.1`) never match: a pre-release cannot be ordered against
-`[min, below)`, so such a runtime is unsupported; a runtime that reports one
-declares `semver-prerelease-line-v1` below.
+`line` is accepted only by the three line parsers (`semver-line-v1`,
+`semver-revision-line-v1` and `semver-prerelease-line-v1`) and each of them
+requires it; an invalid template is rejected when the package is validated,
+naming `runtime.version_probe.line`. Under `semver-line-v1` a pre-release and
+build suffix (`0.160.0-rc.1`) never matches: this grammar reads a bare
+`MAJOR.MINOR.PATCH`, so such a runtime is unsupported; a runtime that reports
+one declares `semver-prerelease-line-v1` below.
 
 `semver-revision-line-v1` (runtime feature `version-probe-revision-v1`, so the
 descriptor lists it in `requires`) reads the same `line` templates but its
@@ -1937,8 +1939,12 @@ release token of `MAJOR.MINOR.PATCH` optionally followed by a semver
 The suffix orders by ordinary semver precedence, so a pre-release sorts before
 the release it leads to and the range keeps its meaning: `min` and `below` are
 releases, `0.164.0-alpha.1` is below `min = "0.164.0"`, `0.171.0-alpha.13.2`
-lies inside `[0.164.0, 1.0.0)`, and `1.0.0-alpha.1` is outside it because
-`1.0.0` is. The range is never widened for a pre-release of an older release.
+lies inside `[0.164.0, 1.0.0)`, and `1.0.0-alpha.1` is outside it. Excluding the
+whole pre-release line of `below` is a deliberate range rule, not an accident
+of pre-release precedence: `below` is the first unsupported release, so a
+pre-release is compared with it by the release it leads to, and every
+pre-release that leads to `below` is unsupported like `below` itself. The range
+is never widened for a pre-release of an older release.
 A pre-release refused only because it precedes `min` is refused with a message
 that names the suffix and the release it leads to (`reports version
 0.164.0-alpha.1, a pre-release of 0.164.0 that sorts below its runtime's

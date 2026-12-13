@@ -6,10 +6,47 @@
 
 #![cfg(unix)]
 
-use pohunek_daemon::agent::host::HandlerId;
-use pohunek_daemon::agent::host::ProbeVersion;
+use package::{build_archive, read_archive, Limits};
+use pohunek_daemon::agent::host::{
+    definition_from_archive, DefinitionError, HandlerId, PackageRejection, ProbeVersion,
+    RuntimeDefinition,
+};
 
-use super::codex_package::{installed_definition, locked_release, read_lock, PACKAGE_ID};
+use super::codex_package::{
+    built_archive, installed_definition, locked_release, read_lock, PACKAGE_ID,
+};
+
+/// The descriptor file inside the package archive.
+const DESCRIPTOR_FILE: &str = "runtime.toml";
+
+/// The definition `plugin install` derives from the package directory after
+/// `edit` rewrites its descriptor text.
+///
+/// The archive is rebuilt from the edited descriptor, so the install parser
+/// sees exactly the bytes an installed package would carry.
+fn installed_definition_with_descriptor(
+    edit: impl FnOnce(&str) -> String,
+) -> Result<RuntimeDefinition, DefinitionError> {
+    let (bytes, _) = built_archive();
+    let archive = read_archive(&bytes, &Limits::DEFAULT).expect("the archive reads");
+    let mut entries = archive.entries().to_vec();
+    let descriptor = entries
+        .iter_mut()
+        .find(|entry| entry.path == DESCRIPTOR_FILE)
+        .expect("the package carries a runtime descriptor");
+    let text = std::str::from_utf8(&descriptor.contents).expect("the descriptor is UTF-8");
+    let edited_text = edit(text);
+    descriptor.contents = edited_text.into_bytes();
+    let edited = build_archive(&entries, &Limits::DEFAULT).expect("the edited archive builds");
+    let archive = read_archive(&edited, &Limits::DEFAULT).expect("the edited archive reads");
+    match definition_from_archive(archive.entries(), archive.digest()) {
+        // Only the descriptor text changed, so any other rejection is a bug in
+        // the helper rather than the behaviour under test.
+        Err(PackageRejection::Descriptor(error)) => Err(error),
+        Err(other) => panic!("the edited package is rejected before its descriptor: {other}"),
+        Ok(definition) => Ok(definition),
+    }
+}
 
 #[test]
 fn the_supported_range_equals_the_compatibility_lock() {
@@ -70,6 +107,34 @@ fn the_supported_range_equals_the_compatibility_lock() {
         format!("{next_major}.0.0"),
         "the range runs from the verified minimum to the next major release"
     );
+}
+
+#[test]
+fn a_letter_leading_suffix_is_refused_as_a_line_template() {
+    // Were the template accepted, the pre-release token's greedy scan would
+    // read `codex-cli 0.164.0x` as `0.164.0` but swallow the letter that ends a
+    // pre-release (`codex-cli 0.164.0-alpha.13.2x`), leaving that banner
+    // unparseable. The install parser therefore refuses the template.
+    let Err(error) = installed_definition_with_descriptor(|descriptor| {
+        let edited = descriptor.replace("codex-cli {version}", "codex-cli {version}x");
+        assert_ne!(
+            edited, descriptor,
+            "the descriptor declares the banner template"
+        );
+        edited
+    }) else {
+        panic!("a letter directly after the placeholder must be refused")
+    };
+    match error {
+        DefinitionError::Field { field, reason } => {
+            assert_eq!(field, "runtime.version_probe.line");
+            assert_eq!(
+                reason,
+                "the text after {version} must not start with a letter, a digit, '.', '-' or '+'"
+            );
+        }
+        other => panic!("the install parser names the field, got {other:?}"),
+    }
 }
 
 #[test]

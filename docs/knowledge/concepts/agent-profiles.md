@@ -92,6 +92,7 @@ probe: the lookup starts in `/` and reads the owner's global/system
 selection, while the launch may run the project's release. A runtime package can declare its own supported range with a data-driven probe
 (`version_probe = { parser = "semver-v1", args, min, below }`, or `semver-line-v1` with an extra
 `line` template such as `codex-cli {version}` for a banner that wraps the release, or
+`semver-prerelease-line-v1` for a semver pre-release such as `0.171.0-alpha.13.2`, or
 `semver-revision-line-v1` for a `1.4.13-R2` release); the daemon applies the
 same sandboxed, bounded probe and the same `version`/`supported`/`agent_runtime_unsupported`
 behavior to it, with only `PATH` inherited so interpreter scripts resolve (the Pi
