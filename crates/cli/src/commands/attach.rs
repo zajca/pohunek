@@ -65,7 +65,7 @@ use self::requests::{
 };
 use self::resume::{
     finish_kept_terminal, keeps_terminal_across_reconnect, restore_terminal_output_modes,
-    resume_allowed_for_terminal, FramedResume,
+    resume_allowed_for_terminal, FramedResume, RepaintModes,
 };
 use self::status::{
     load_initial_status_snapshot, recv_status_update, shutdown_status_updates,
@@ -682,11 +682,7 @@ where
 
     let mut stream_input = PendingStreamInput::default();
     let mut framed_decoder = framed.then(FramedDecoder::new);
-    // The kept terminal's modes are reset once per repaint: a repaint arrives
-    // as several frames over several reads, and a reset between them would
-    // switch off the modes its first frames just set. A complete repaint or a
-    // `Gap` arms the reset for the next repaint of the stream.
-    let mut repaint_reset = false;
+    let mut repaint_modes = RepaintModes::new(kept_terminal);
     // A raw stream carries no repaint, so a terminal the previous stream kept
     // still has that stream's modes set. Reset them before the first raw byte
     // so the shell never inherits them. (#2536 R20)
@@ -776,14 +772,14 @@ where
                     let args = (&control.target, &mut terminal);
                     if framed_decoder.is_some() {
                         let events = feed_framed_events(input, &mut framed_decoder, framed_resume)?;
-                        // A repaint on a kept terminal means the daemon seeded
-                        // from a snapshot. The seed never switches mouse, focus
-                        // or the alternate screen off, so reset the modes of the previous stream before the
-                        // repaint (see `repaint_reset`).
+                        // A repaint means the daemon seeded from a snapshot.
+                        // The seed never switches mouse, focus or the alternate
+                        // screen off, so the modes the terminal carries are
+                        // reset in front of it (see `RepaintModes`).
                         for event in events {
                             match event {
                                 FramedEvent::Runtime(_) => {}
-                                FramedEvent::Gap => repaint_reset = false,
+                                FramedEvent::Gap => repaint_modes.gap(),
                                 FramedEvent::Exit => {
                                     // The runtime ended. The daemon closes the
                                     // stream after this frame, so settle it like
@@ -815,6 +811,7 @@ where
                                     if let Some(next) = next {
                                         framed_resume.last_offset = Some(next);
                                     }
+                                    repaint_modes.output_applied();
                                     if let Some(end) = handle_socket_output(
                                         &payload,
                                         &mut stdout,
@@ -853,13 +850,7 @@ where
                                         // Cut inside the repaint: no resume point.
                                         framed_resume.last_offset = None;
                                     }
-                                    if kept_terminal && !repaint_reset {
-                                        restore_terminal_output_modes(&mut stdout).await?;
-                                    }
-                                    // Stay disarmed until the repaint is
-                                    // complete; the next repaint (after a
-                                    // `Gap`) resets again.
-                                    repaint_reset = !complete;
+                                    repaint_modes.repaint(&mut stdout, complete).await?;
                                     if let Some(modal) = modal.as_mut() {
                                         // A repaint redraws the screen from
                                         // scratch, so the shadow grid restarts

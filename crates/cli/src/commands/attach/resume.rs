@@ -103,3 +103,62 @@ where
     writer.flush().await?;
     Ok(())
 }
+
+/// Arming state of the mode reset that belongs in front of a repaint.
+///
+/// A repaint carries a screen, not modes: it switches keypad, cursor keys and
+/// bracketed paste on by itself, changes the mouse protocol only when it
+/// differs from the default, and enters the alternate screen but never leaves
+/// it. A mode the stream turned off inside a range a `Gap` dropped therefore
+/// stays on, so the reset goes in front of the repaint. Only in front of its
+/// first fragment: a repaint arrives as several frames over several reads and a
+/// reset between them would switch off the modes its first frames just set.
+#[derive(Debug)]
+pub(super) struct RepaintModes {
+    /// The terminal may carry modes this stream's output set.
+    at_risk: bool,
+    /// A reset already precedes the fragment of the repaint in flight.
+    reset_issued: bool,
+}
+
+impl RepaintModes {
+    /// Starts the bookkeeping of one stream. Only a terminal the previous
+    /// stream kept carries modes before this stream wrote its first byte.
+    pub(super) fn new(kept_terminal: bool) -> Self {
+        Self {
+            at_risk: kept_terminal,
+            reset_issued: false,
+        }
+    }
+
+    /// Bytes applied to the terminal may have set modes.
+    pub(super) fn output_applied(&mut self) {
+        self.at_risk = true;
+    }
+
+    /// The stream dropped a range; the off-switches it held are gone, so the
+    /// repaint that follows resets again.
+    pub(super) fn gap(&mut self) {
+        self.reset_issued = false;
+    }
+
+    /// Writes the reset in front of a repaint fragment when the repaint needs
+    /// one; `complete` tells whether the fragment ends the repaint.
+    pub(super) async fn repaint<W>(
+        &mut self,
+        writer: &mut W,
+        complete: bool,
+    ) -> Result<(), CliError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        if self.at_risk && !self.reset_issued {
+            restore_terminal_output_modes(writer).await?;
+        }
+        // The repaint's own frames set modes as well, and a complete one lets
+        // the next repaint of the stream reset again.
+        self.at_risk = true;
+        self.reset_issued = !complete;
+        Ok(())
+    }
+}

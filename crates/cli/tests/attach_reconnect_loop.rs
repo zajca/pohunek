@@ -18,6 +18,9 @@
 //!   modes between the streams (R19, partly: the overlay restore, the grid
 //!   against `session.screen` and the absence of repaint bytes are not
 //!   asserted);
+//! - a repaint after a `Gap` on a stream that already wrote bytes is preceded
+//!   by the mode cleanup, also on a stream whose terminal was not kept
+//!   (#2728 D1);
 //! - a daemon that answers no framing keeps the attach on the raw stream, and a
 //!   resumed attach that turns raw resets the terminal modes before its first
 //!   byte (R23, LOW 13).
@@ -179,6 +182,33 @@ mod frames {
 
     /// A complete snapshot frame whose repaint payload is `payload`.
     pub(super) fn snapshot(watermark: u64, payload: &[u8]) -> Vec<u8> {
+        repaint(watermark, None, payload)
+    }
+
+    /// One fragment of a repaint payload of `total` bytes, the first of which
+    /// sits at `offset` within the repaint.
+    pub(super) fn snapshot_fragment(
+        watermark: u64,
+        offset: u64,
+        total: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        repaint(
+            watermark,
+            Some(protocol::AttachRepaintFragment {
+                offset,
+                total_bytes: total,
+            }),
+            payload,
+        )
+    }
+
+    /// A snapshot frame carrying `payload` as `fragment` of one repaint.
+    fn repaint(
+        watermark: u64,
+        fragment: Option<protocol::AttachRepaintFragment>,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let snapshot = protocol::AttachSnapshot {
             watermark: protocol::OutputOffset::new(watermark),
             dimensions: protocol::TerminalDimensions::new(80, 24).expect("dimensions"),
@@ -197,7 +227,7 @@ mod frames {
         protocol::AttachStreamFrame::with_payload(
             protocol::AttachStreamFrameKind::Snapshot {
                 snapshot: Box::new(snapshot),
-                fragment: None,
+                fragment,
             },
             payload,
         )
@@ -1069,6 +1099,112 @@ fn a_small_terminal_reattach_resets_the_kept_modes_before_the_repaint() {
     assert!(
         find(&outcome.output[first..repaint], MODE_CLEANUP).is_some(),
         "the kept terminal's modes are reset before the repaint: {}",
+        outcome.text()
+    );
+}
+
+/// A `Gap` dropped the output that turned a mode off, so the repaint after it
+/// would leave that mode on: the mode cleanup precedes the repaint, also on a
+/// stream whose terminal was not kept, while a stream that wrote no byte yet
+/// keeps the terminal's modes as they are. (#2728 D1)
+#[test]
+fn a_gap_repaint_on_a_stream_that_wrote_output_resets_the_modes_first() {
+    let scenario = Scenario::start(
+        vec![
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(0, b"\x1b[?1000hLIVE"),
+            ])
+            .held(vec![
+                frames::gap(13, 90),
+                frames::snapshot(100, b"\x1b[2J\x1b[HREPAINT"),
+            ]),
+            StreamScript::framed(vec![frames::runtime("worker-b", 1)]),
+        ],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"LIVE", "the first stream's bytes on the terminal");
+    scenario.release(0);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    assert_eq!(
+        resume_of(&outcome.attaches[0]),
+        None,
+        "the stream starts without a resume point, so the terminal was not kept"
+    );
+    let live = outcome.position(b"LIVE").expect("the live output");
+    let repaint = outcome.position(b"REPAINT").expect("the repaint bytes");
+    assert!(
+        find(&outcome.output[..live], MODE_CLEANUP).is_none(),
+        "a stream that wrote no byte yet keeps the terminal's modes: {}",
+        outcome.text()
+    );
+    let resets = outcome.output[live..repaint]
+        .windows(MODE_CLEANUP.len())
+        .filter(|window| *window == MODE_CLEANUP)
+        .count();
+    assert_eq!(
+        resets,
+        1,
+        "the gap repaint is preceded by one mode cleanup: {}",
+        outcome.text()
+    );
+}
+
+/// The cleanup of a gap repaint sits in front of its first fragment only: a
+/// reset between the fragments would switch off the modes the first one set.
+/// (#2728 D1)
+#[test]
+fn a_gap_repaint_split_over_fragments_resets_the_modes_once() {
+    let scenario = Scenario::start(
+        vec![
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(0, b"\x1b[?1000hSPLIT-ME"),
+            ])
+            .held(vec![
+                frames::gap(15, 90),
+                frames::snapshot_fragment(100, 0, 20, b"FIRST-HALF"),
+                frames::snapshot_fragment(100, 10, 20, b"SECOND-HLF"),
+            ]),
+            StreamScript::framed(vec![frames::runtime("worker-b", 1)]),
+        ],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"SPLIT-ME", "the first stream's bytes on the terminal");
+    scenario.release(0);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    let live = outcome.position(b"SPLIT-ME").expect("the live output");
+    let first = outcome.position(b"FIRST-HALF").expect("the first fragment");
+    let repaint = outcome
+        .position(b"SECOND-HLF")
+        .expect("the last repaint fragment");
+    let resets = outcome.output[live..repaint]
+        .windows(MODE_CLEANUP.len())
+        .filter(|window| *window == MODE_CLEANUP)
+        .count();
+    assert_eq!(
+        resets,
+        1,
+        "one cleanup in front of the first fragment: {}",
+        outcome.text()
+    );
+    assert!(
+        find(&outcome.output[live..first], MODE_CLEANUP).is_some(),
+        "the cleanup precedes the first fragment: {}",
         outcome.text()
     );
 }
