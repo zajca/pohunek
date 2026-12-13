@@ -150,6 +150,10 @@ pub struct DaemonShutdownReport {
     pub phases: Vec<PhaseReport>,
     /// Set when the phase bounds were shortened to fit the exit timeout.
     pub shortened: Option<ShutdownShortfall>,
+    /// Worker controller leases the stopping daemon handed back, so the next
+    /// daemon over the same worker home adopts those workers at once instead of
+    /// retrying `ControllerBusy` for its connect deadline (#2675).
+    pub released_controllers: usize,
 }
 
 impl DaemonShutdownReport {
@@ -434,9 +438,27 @@ impl DaemonShutdown {
         });
 
         let registry = sessions.shutdown().await;
+        let quiescent = registry.is_quiescent();
+        let still_running = registry.still_running;
+        // The worker controller handoff (#2675) follows the registry phase: a
+        // worker whose lease stays held would make the next daemon retry
+        // `ControllerBusy` for its whole connect deadline. A task that outlived
+        // the registry bound can still be a runtime watcher in the middle of a
+        // reconnect, and a worker that took the lease back after a handoff would
+        // refuse the next daemon again, so those leases stay with that daemon's
+        // startup reconciliation instead.
+        let released_controllers = if quiescent {
+            sessions.hand_off_worker_controllers().await
+        } else {
+            warn!(
+                tasks = ?still_running,
+                "skipping the worker controller handoff: registry background work outlived the shutdown deadline and could re-acquire a lease"
+            );
+            0
+        };
         phases.push(PhaseReport {
             phase: ShutdownPhase::Registry,
-            still_running: registry.still_running,
+            still_running,
             not_awaited: Vec::new(),
         });
 
@@ -450,6 +472,7 @@ impl DaemonShutdown {
         let report = DaemonShutdownReport {
             phases,
             shortened: plan.shortfall,
+            released_controllers,
         };
         if let Some(shortfall) = &report.shortened {
             warn!(%shortfall, "daemon shutdown ran with shortened phase bounds");

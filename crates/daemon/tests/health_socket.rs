@@ -43,6 +43,8 @@ mod project_cwd;
 mod readable_host;
 #[path = "health_socket/required_hooks.rs"]
 mod required_hooks;
+#[path = "health_socket/restart_adoption.rs"]
+mod restart_adoption;
 #[path = "health_socket/retention_selector.rs"]
 mod retention_selector;
 #[path = "support/root_reporter.rs"]
@@ -775,7 +777,13 @@ fn worker_backed_registry_in(
     // Short, because the worker nests its control socket below it.
     let worker_home_dir =
         pohunek_test_support::tempdir_with_prefix("pw-h-").expect("create the worker home");
-    let registry = registry_in_worker_home(socket, config, environment, worker_home_dir.path());
+    let registry = registry_in_worker_home(
+        socket,
+        config,
+        environment,
+        worker_home_dir.path(),
+        &Arc::new(SubprocessWorkerLauncher::new()),
+    );
     (registry, worker_home_dir)
 }
 
@@ -783,11 +791,16 @@ fn worker_backed_registry_in(
 /// survives a server restart so the next daemon can discover the live
 /// worker (a keep restart-drop test holds the guard while both servers run
 /// in turn).
+///
+/// `supervisor` owns the worker processes: a daemon stops serving without
+/// stopping them, exactly as the production supervisor outlives one daemon, so
+/// a restart test passes the same supervisor to both servers.
 fn registry_in_worker_home(
     socket: &std::path::Path,
     mut config: SessionRegistryConfig,
     environment: EnvironmentSource,
     worker_home: &std::path::Path,
+    supervisor: &Arc<SubprocessWorkerLauncher>,
 ) -> SessionRegistry {
     let worker_environment = SubprocessWorkerEnvironment {
         runtime_home: worker_home.join("runtime"),
@@ -806,7 +819,7 @@ fn registry_in_worker_home(
             .supervision(worker_binary())
             .with_environment_source(environment),
     );
-    let launcher = Arc::new(SubprocessWorkerLauncher::new());
+    let launcher = Arc::clone(supervisor);
     let inspector = Arc::new(readable_host::ReadableHost::new());
     if config.plugins_dir.is_some() {
         SessionRegistry::new_production_with_inspector(config, launcher, inspector)
@@ -941,6 +954,10 @@ async fn serve_official_runtimes(
 /// The registry stays caller-owned (`ServedRegistry`): the server task only
 /// serves it, so a restart can shut the serving registry down (releasing
 /// the worker controller lease) before the next daemon reconciles.
+///
+/// The worker supervisor lives no longer than this registry, so a test that
+/// restarts over a live worker calls [`serve_official_runtimes_over`] with one
+/// supervisor instead.
 #[allow(
     clippy::too_many_arguments,
     reason = "test helper mirrors serve_official_runtimes plus the worker home"
@@ -954,6 +971,42 @@ async fn serve_official_runtimes_at(
     worker_home: &std::path::Path,
     worker_home_guard: Option<tempfile::TempDir>,
 ) -> ServedRegistry {
+    // Boxed so the callee's large future does not push every caller's test body
+    // over the `large_futures` lint: a restart test calls
+    // [`serve_official_runtimes_over`] directly, so it pays the size once.
+    Box::pin(serve_official_runtimes_over(
+        socket,
+        version,
+        config,
+        environment,
+        install,
+        worker_home,
+        worker_home_guard,
+        &Arc::new(SubprocessWorkerLauncher::new()),
+    ))
+    .await
+}
+
+/// [`serve_official_runtimes_at`] whose worker supervisor is caller-owned.
+///
+/// A restart test passes the same supervisor to the daemon it stops and to the
+/// one that starts over the same worker home. That is what production does: the
+/// supervisor (systemd units) outlives one daemon process, so a handed-off
+/// worker keeps running under its supervised job and the next daemon adopts it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors serve_official_runtimes plus the worker home and its supervisor"
+)]
+async fn serve_official_runtimes_over(
+    socket: &std::path::Path,
+    version: &str,
+    config: SessionRegistryConfig,
+    environment: EnvironmentSource,
+    install: bool,
+    worker_home: &std::path::Path,
+    worker_home_guard: Option<tempfile::TempDir>,
+    supervisor: &Arc<SubprocessWorkerLauncher>,
+) -> ServedRegistry {
     let dir = socket.parent().expect("test socket has an isolated parent");
     let catalog = official_runtimes::OfficialCatalog::new();
     let config = catalog.configure(config, dir.join("plugins"));
@@ -961,7 +1014,7 @@ async fn serve_official_runtimes_at(
         .event_log_dir
         .clone()
         .map(|dir| (dir, config.event_retention));
-    let registry = registry_in_worker_home(socket, config, environment, worker_home);
+    let registry = registry_in_worker_home(socket, config, environment, worker_home, supervisor);
     if install {
         catalog.install(&registry, dir).await;
     } else {
@@ -988,9 +1041,10 @@ async fn serve_official_runtimes_at(
 }
 
 /// A served [`SessionRegistry`] the test still owns: stopping the server
-/// ends the accept loop, while dropping the registry closes the worker
-/// connections (releasing the controller lease). Field moves are banned
-/// so restarts drop the whole value at once.
+/// ends the accept loop, while `SessionRegistry::shutdown` on the registry
+/// stops its runtime watchers and hands the worker controller leases back to
+/// the next daemon. Field moves are banned so restarts drop the whole value
+/// at once.
 struct ServedRegistry {
     registry: SessionRegistry,
     shutdown: oneshot::Sender<()>,
@@ -5248,146 +5302,6 @@ async fn claude_kept_session_answered_dialog_alone_delivers_nothing() {
     let _ = handle.await;
 }
 
-/// A restart after the dialog was answered but before the prompt box
-/// rendered drops the deferred text like any pending prompt and keeps the
-/// running record: the restarted daemon holds no prompt text.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the restart scenario owns both daemons and their shutdown inline"
-)]
-#[tokio::test]
-async fn claude_kept_session_restart_after_answer_drops_the_deferred_prompt() {
-    let socket = temp_socket("claude-keep-answered-restart");
-    let agents_dir = socket.dir.join("agents");
-    std::fs::create_dir(&agents_dir).expect("create isolated agent profiles");
-    let log = socket.dir.join("stub.log");
-    let gate = socket.dir.join("gate");
-    let script = socket.dir.join("claude-keep-answered-restart.py");
-    write_claude_trust_stub_no_box(&script, &log, &gate);
-    write_claude_profile(&agents_dir, "claudekeepansweredrestart", &script);
-    let config = || SessionRegistryConfig {
-        agents_dir: Some(agents_dir.clone()),
-        store_path: Some(socket.dir.join("metadata.jsonl")),
-        host_state_dir: Some(socket.dir.join("host-state")),
-        initial_input_startup_grace: CODEX_POPUP_GRACE,
-        #[cfg(feature = "test-util")]
-        detection_startup_grace: Some(std::time::Duration::ZERO),
-        // timing-allowed: #2406 the restart must outlast the worker lease.
-        worker_connect_deadline: std::time::Duration::from_secs(30),
-        ..support::hermetic_registry_config()
-    };
-    let worker_home_guard = pohunek_test_support::tempdir_with_prefix("pw-kar-")
-        .expect("create the restart worker home");
-    let worker_home = worker_home_guard.path().to_path_buf();
-    let mut first_config = config();
-    let first_hold = arm_readiness_deadline_hold(&mut first_config);
-    let first = serve_official_runtimes_at(
-        &socket,
-        "0.0.0",
-        first_config,
-        support::hermetic_environment_source(),
-        true,
-        &worker_home,
-        None,
-    )
-    .await;
-    let mut subscriber = connect(&socket).await;
-    let subscribe_req = Request::make(
-        "subscribe-claude-keep-answered-restart",
-        method::SUBSCRIBE,
-        Value::Null,
-    );
-    assert!(exchange(&mut subscriber, &subscribe_req).await.is_ok());
-    let mut control = connect(&socket).await;
-    let mut params = session_params(&socket);
-    "claudekeepansweredrestart".clone_into(&mut params.agent);
-    params.input = Some("hello Claude".to_owned());
-    let create =
-        tokio::spawn(async move { create_session_with_params(&mut control, params).await });
-    let published = wait_for_any_agent_state_event(
-        &mut subscriber,
-        AgentActivity::Blocked,
-        StateSource::Screen,
-    )
-    .await;
-    assert_eq!(published.payload()["activity"], Value::from("blocked"));
-    // The verdict landed with no deadline running; release the hold so the
-    // held grace keeps the session while the dialog holds the screen.
-    first_hold.release();
-    let created: SessionNewResult = serde_json::from_value(ok_payload(
-        tokio::time::timeout(HANG_GUARD, create)
-            .await
-            .expect("the kept create answers before the hang guard")
-            .expect("create task joins"),
-    ))
-    .expect("kept claude session info");
-    assert_eq!(
-        created
-            .session
-            .initial_input
-            .as_ref()
-            .map(|initial| initial.state),
-        Some(protocol::SessionInitialInputState::Pending)
-    );
-    std::fs::write(&gate, b"go").expect("open the gate");
-    read_file_until(&log, b"gate").await;
-    drop(subscriber);
-    let ServedRegistry {
-        registry: first_registry,
-        shutdown: first_shutdown,
-        handle: first_handle,
-        ..
-    } = first;
-    let _ = first_shutdown.send(());
-    let _ = first_handle.await;
-    drop(first_registry);
-    let second = serve_official_runtimes_at(
-        &socket,
-        "0.0.0",
-        config(),
-        support::hermetic_environment_source(),
-        false,
-        &worker_home,
-        None,
-    )
-    .await;
-    let mut control = connect(&socket).await;
-    let shown = inspect_session(&mut control, &created.session.id).await;
-    assert_eq!(
-        shown
-            .initial_input
-            .as_ref()
-            .map(|initial| (initial.state, initial.reason)),
-        Some((
-            protocol::SessionInitialInputState::Dropped,
-            Some(protocol::SessionInitialInputDrop::DaemonRestart)
-        )),
-        "restart records the discard reason: {shown:?}"
-    );
-    assert_eq!(
-        shown.state,
-        SessionState::Running,
-        "the session runs on without its deferred prompt: {shown:?}"
-    );
-    let steps = String::from_utf8(std::fs::read(&log).expect("read the stub log"))
-        .expect("the stub log is text");
-    assert!(
-        !steps.contains("hello Claude"),
-        "the dropped prompt never reaches the agent: {steps:?}"
-    );
-
-    drop(control);
-    let ServedRegistry {
-        registry: second_registry,
-        shutdown: second_shutdown,
-        handle: second_handle,
-        ..
-    } = second;
-    let _ = second_shutdown.send(());
-    let _ = second_handle.await;
-    drop(second_registry);
-}
-
 /// A restart with no worker left drops the deferred text but keeps the
 /// record: the kept create committed, so the dead worker is not an
 /// uncommitted create and reconciliation never compensates it away.
@@ -5737,174 +5651,6 @@ async fn claude_kept_session_stop_discards_the_deferred_prompt() {
 
     let _ = shutdown.send(());
     let _ = handle.await;
-}
-
-/// A daemon restart while a kept create holds its prompt in
-/// memory drops the deferred text (it was never persisted) and records
-/// `dropped(daemon_restart)`; the session runs on without it.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the restart scenario owns both daemons and their shutdown inline"
-)]
-#[tokio::test]
-async fn claude_kept_session_restart_drops_the_deferred_prompt() {
-    let socket = temp_socket("claude-keep-restart");
-    let agents_dir = socket.dir.join("agents");
-    std::fs::create_dir(&agents_dir).expect("create isolated agent profiles");
-    let log = socket.dir.join("stub.log");
-    let gate = socket.dir.join("gate");
-    let script = socket.dir.join("claude-keep-restart.py");
-    write_claude_trust_stub(&script, &log, &gate);
-    write_claude_profile(&agents_dir, "claudekeeprestart", &script);
-    let config = || SessionRegistryConfig {
-        agents_dir: Some(agents_dir.clone()),
-        store_path: Some(socket.dir.join("metadata.jsonl")),
-        host_state_dir: Some(socket.dir.join("host-state")),
-        initial_input_startup_grace: CODEX_POPUP_GRACE,
-        #[cfg(feature = "test-util")]
-        detection_startup_grace: Some(std::time::Duration::ZERO),
-        // timing-allowed: #2406 the restart must outlast the worker lease.
-        worker_connect_deadline: std::time::Duration::from_secs(30),
-        ..support::hermetic_registry_config()
-    };
-    // A caller-owned worker home: it survives the restart below so the new
-    // daemon discovers the live worker instead of losing the session.
-    let worker_home_guard = pohunek_test_support::tempdir_with_prefix("pw-kr-")
-        .expect("create the restart worker home");
-    let worker_home = worker_home_guard.path().to_path_buf();
-    let mut first_config = config();
-    let first_hold = arm_readiness_deadline_hold(&mut first_config);
-    let first = serve_official_runtimes_at(
-        &socket,
-        "0.0.0",
-        first_config,
-        support::hermetic_environment_source(),
-        true,
-        &worker_home,
-        None,
-    )
-    .await;
-    let mut subscriber = connect(&socket).await;
-    let subscribe_req = Request::make(
-        "subscribe-claude-keep-restart",
-        method::SUBSCRIBE,
-        Value::Null,
-    );
-    assert!(exchange(&mut subscriber, &subscribe_req).await.is_ok());
-    let mut control = connect(&socket).await;
-    let mut params = session_params(&socket);
-    "claudekeeprestart".clone_into(&mut params.agent);
-    params.input = Some("hello Claude".to_owned());
-    let create =
-        tokio::spawn(async move { create_session_with_params(&mut control, params).await });
-    let published = wait_for_any_agent_state_event(
-        &mut subscriber,
-        AgentActivity::Blocked,
-        StateSource::Screen,
-    )
-    .await;
-    assert_eq!(published.payload()["activity"], Value::from("blocked"));
-    // The verdict landed with no deadline running; release the hold so the
-    // held grace expires while the dialog still holds the screen, and the
-    // call returns the kept session instead of `session_input_not_ready`.
-    first_hold.release();
-    let created: SessionNewResult = serde_json::from_value(ok_payload(
-        tokio::time::timeout(HANG_GUARD, create)
-            .await
-            .expect("the kept create answers before the hang guard")
-            .expect("create task joins"),
-    ))
-    .expect("kept claude session info");
-    assert_eq!(
-        created
-            .session
-            .initial_input
-            .as_ref()
-            .map(|initial| initial.state),
-        Some(protocol::SessionInitialInputState::Pending),
-        "the kept session reports a pending initial_input: {created:?}"
-    );
-    // The keep persists the deferred marker before `session.new` returns,
-    // but assert the durable line carries it: the restart must adopt the
-    // deferred marker, never a still-delivering one.
-    wait_until("the deferred marker to reach the durable store", || {
-        let path = socket.dir.join("metadata.jsonl");
-        let id = created.session.id.0.clone();
-        async move {
-            let text = std::fs::read_to_string(&path).expect("read the durable store");
-            text.lines()
-                .any(|line| line.contains(&id) && line.contains("initial_input_deferred"))
-                .then_some(())
-        }
-    })
-    .await;
-    // The registry stays caller-owned while the server task only serves
-    // it, so the restart below shuts the serving registry down (closing
-    // its worker connection and releasing the controller lease) before
-    // the new daemon reconciles: the production stop path.
-    drop(subscriber);
-    let ServedRegistry {
-        registry: first_registry,
-        shutdown: first_shutdown,
-        handle: first_handle,
-        ..
-    } = first;
-    let _ = first_shutdown.send(());
-    let _ = first_handle.await;
-    // Only dropping the last serving handle closes the daemon side of the
-    // worker control connection; `registry.shutdown()` alone stops tasks
-    // but leaves connections open. The worker then still answers
-    // `ControllerBusy` until its 5s lease recheck notices the quiet peer;
-    // discovery already waits that window out (`connect_discovered_worker`
-    // retries `ControllerBusy` until `worker_connect_deadline`), so the
-    // restart below reconciles at once and adopts the live worker.
-    drop(first_registry);
-    let second = serve_official_runtimes_at(
-        &socket,
-        "0.0.0",
-        config(),
-        support::hermetic_environment_source(),
-        false,
-        &worker_home,
-        None,
-    )
-    .await;
-    let mut control = connect(&socket).await;
-    let shown = inspect_session(&mut control, &created.session.id).await;
-    assert_eq!(
-        shown
-            .initial_input
-            .as_ref()
-            .map(|initial| (initial.state, initial.reason)),
-        Some((
-            protocol::SessionInitialInputState::Dropped,
-            Some(protocol::SessionInitialInputDrop::DaemonRestart)
-        )),
-        "restart records the discard reason: {shown:?}"
-    );
-    assert_eq!(
-        shown.state,
-        SessionState::Running,
-        "the session runs on without its deferred prompt: {shown:?}"
-    );
-
-    let steps = String::from_utf8(std::fs::read(&log).expect("read the stub log"))
-        .expect("the stub log is text");
-    assert!(
-        !steps.contains("hello Claude"),
-        "the dropped prompt never reaches the agent: {steps:?}"
-    );
-
-    drop(control);
-    let ServedRegistry {
-        registry: second_registry,
-        shutdown: second_shutdown,
-        handle: second_handle,
-        ..
-    } = second;
-    let _ = second_shutdown.send(());
-    let _ = second_handle.await;
-    drop(second_registry);
 }
 
 /// Waits for an `agent_state` event with `activity` from `source` and returns

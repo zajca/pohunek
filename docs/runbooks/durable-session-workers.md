@@ -104,6 +104,15 @@ runtime id, root child PID, worker generation, and worker PID must be
 unchanged. An existing attach socket closes during restart; reconnecting attach
 clients open a new public stream to the same runtime.
 
+A daemon that stops hands the controller lease of every live worker back before
+it exits, so the restarted daemon adopts those workers at once instead of waiting
+out `worker_connect_deadline` for a lease that is still held. Sessions that sit in
+`reconnecting` for about that long after a restart therefore mean one of two
+things: the daemon that stopped is older than this release and holds leases it
+never releases, or a worker did not answer its release. The stopping daemon logs
+such a session with `worker kept its controller lease`, and the next one adopts
+it by reconciliation once it gives up waiting.
+
 An attach whose program does not read its input (a paste waits) continues when
 the program reads, and ends earlier when the client closes a Unix socket
 connection completely, when the session stops or when the lease is released.
