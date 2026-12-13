@@ -1816,7 +1816,11 @@ relocating_settings = [                          # optional; refused at launch
   the runtime generation. The worker verifies the reporting peer once it has
   read the report, before it waits for session state, so a report whose
   reporter exits after the read is still applied; a reporter that exits or is
-  replaced before the read is refused. The shipped reporters nevertheless
+  replaced before the read is refused. Because the peer check comes first, a
+  report whose connecting peer is outside the named process's subtree is
+  logged as `peer_outside_subject` even when its runtime generation also does
+  not match; a peer inside the subtree still gets the generation verdict
+  (`runtime_mismatch`). The wire answer is the same generic refusal either way. The shipped reporters nevertheless
   wait for the answer on the connection they sent the report on, up to the
   announced retry deadline, because the worker is slow to answer and the
   socket timeout must not turn a queued report into a lost one; they never

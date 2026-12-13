@@ -33,3 +33,13 @@
   applied. The shipped reporters still wait for the answer up to the
   announced retry deadline (#2882); that wait is about the worker's slow
   answer, not about keeping the reporter alive for a recheck.
+- Reason order follows the move: peer reasons (`peer_outside_subject`,
+  `peer_exited`, `reported_process_invalid` from the start pin) are logged
+  before the under-lock schema, runtime-generation (`runtime_mismatch`) and
+  phase reasons. An operator therefore sees the peer verdict first when both
+  the peer binding and the generation fail; the generation verdict is unchanged
+  whenever the peer attests. The wire answer stays the generic refusal, so no
+  new oracle appears. The Codex package diagnostics scenario
+  (`assert_private_hook_diagnostics`) connects from the test process, which is
+  outside the reported process's subtree, so its first failure is now the peer
+  verdict; its leak checks are unchanged.
