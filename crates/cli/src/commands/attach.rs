@@ -850,14 +850,15 @@ where
                                         // Cut inside the repaint: no resume point.
                                         framed_resume.last_offset = None;
                                     }
-                                    if let Some(modal) = modal.as_mut() {
-                                        // A repaint redraws the screen from
-                                        // scratch, so the shadow grid restarts
-                                        // with it (a carried grid from a resumed
-                                        // reconnect would otherwise be stale).
-                                        let (cols, rows) = dimensions;
-                                        modal.compositor = Compositor::new(cols, rows);
-                                        modal.pending_output.clear();
+                                    if repaint_modes.starts_repaint() {
+                                        if let Some(modal) = modal.as_mut() {
+                                            // A repaint redraws the screen from
+                                            // scratch; a continuation fragment
+                                            // carries the rest of it.
+                                            let (cols, rows) = dimensions;
+                                            modal.compositor = Compositor::new(cols, rows);
+                                            modal.pending_output.clear();
+                                        }
                                     }
                                     // An open menu sends the reset to its buffer.
                                     repaint_modes

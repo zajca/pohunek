@@ -120,6 +120,8 @@ pub(super) struct RepaintModes {
     at_risk: bool,
     /// A reset already precedes the fragment of the repaint in flight.
     reset_issued: bool,
+    /// A fragment of the repaint in flight already arrived.
+    in_repaint: bool,
 }
 
 impl RepaintModes {
@@ -129,7 +131,17 @@ impl RepaintModes {
         Self {
             at_risk: kept_terminal,
             reset_issued: false,
+            in_repaint: false,
         }
+    }
+
+    /// Whether the next fragment opens a repaint instead of continuing one.
+    ///
+    /// A repaint redraws the screen from scratch, so the shadow grid restarts
+    /// with its first fragment; a continuation fragment carries the rest of the
+    /// same screen and must not throw away what the first one applied.
+    pub(super) fn starts_repaint(&self) -> bool {
+        !self.in_repaint
     }
 
     /// Bytes applied to the terminal may have set modes.
@@ -171,6 +183,7 @@ impl RepaintModes {
         // the next repaint of the stream reset again.
         self.at_risk = true;
         self.reset_issued = !complete;
+        self.in_repaint = !complete;
         Ok(())
     }
 }

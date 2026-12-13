@@ -1320,6 +1320,66 @@ fn a_gap_repaint_under_the_open_menu_keeps_the_cleanup_for_the_close() {
     );
 }
 
+/// A gap repaint that arrives in two fragments under the open menu keeps the
+/// buffered reset and both fragments: the close replays the whole screen the
+/// repaint built, not just the fragment that arrived last. (D1, menu path)
+#[test]
+fn a_gap_repaint_split_under_the_open_menu_keeps_both_fragments() {
+    let mut scenario = Scenario::start(
+        vec![StreamScript::framed(vec![
+            frames::runtime("worker-a", 3),
+            frames::output(0, b"\x1b[?1000h\x1b[?1004hMENU-LIVE"),
+        ])
+        .held(Vec::new())],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"MENU-LIVE", "the first stream's bytes on the terminal");
+    scenario.type_bytes(&[MENU_KEY]);
+    scenario.wait_for_output(b"Kill session", "the attach menu");
+
+    // The repaint arrives in two fragments while the dialog is up: the first
+    // half is already buffered when the continuation fragment lands.
+    scenario.write_held(
+        0,
+        vec![
+            frames::gap(33, 90),
+            frames::snapshot_fragment(100, 0, 20, b"FIRST-HALF"),
+            frames::snapshot_fragment(100, 10, 20, b"SECOND-HLF"),
+        ],
+    );
+    scenario.paint_until(b"SECOND-HLF", "the dialog to paint the buffered repaint");
+    let before = scenario.taken();
+    let painted = count(&before, b"SECOND-HLF");
+    assert!(
+        find(&before, MODE_CLEANUP).is_none(),
+        "the cleanup waits for the close instead of landing under the dialog: {}",
+        String::from_utf8_lossy(&before)
+    );
+
+    scenario.type_bytes(MENU_CLOSE);
+    scenario.wait_for_replay(painted, b"SECOND-HLF");
+    // The runtime ends here, so the attach hands the terminal on and owes the
+    // exit a cleanup of its own; it lands after the replay.
+    scenario.write_held(0, vec![frames::exit()]);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    // The first cleanup is the replayed reset, and the close replays both
+    // fragments behind it instead of dropping the one an earlier continuation
+    // fragment had already buffered.
+    let cleanup = find(&outcome.output, MODE_CLEANUP).expect("the mode cleanup");
+    assert!(
+        outcome.output[cleanup + MODE_CLEANUP.len()..].starts_with(b"FIRST-HALFSECOND-HLF"),
+        "the cleanup precedes both fragments it replays: {}",
+        outcome.text()
+    );
+}
+
 /// A daemon that echoes no framing keeps the attach on the raw stream and the
 /// reconnect as it always was: no resume point is presented. (R23)
 #[test]
