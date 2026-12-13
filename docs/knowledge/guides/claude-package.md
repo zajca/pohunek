@@ -211,8 +211,10 @@ applies only to a turn the daemon still holds: a report that names no live turn
 sets no condition and leaves its turn signal alone. The hook
 never reads `error_details` or `last_assistant_message`, so the provider's text
 and key material never reach the daemon, a log or the wire. This is integration
-asset version 18: `pohunek service upgrade`, or `integration install` on a home
-with installed hooks, refreshes an older reporter.
+integration asset version 18 (`EXPECTED_INTEGRATION_VERSION` in
+`crates/protocol/src/integration.rs` is the current value): `pohunek service
+upgrade`, or `integration install` on a home with installed hooks, refreshes
+an older reporter.
 
 `pohunek integration install --agent claude` writes no hooks for this handler
 and reports success; with `--skill` it installs only the agent skill. `status`
