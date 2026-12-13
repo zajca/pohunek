@@ -1176,7 +1176,11 @@ fn an_expired_attach_token_is_not_a_rights_refusal() {
 
     // The daemon's default attach token TTL is 10 s, so waiting past it leaves
     // the token expired but still in the pending map when the prelude arrives.
+    // The TTL is wall-clock inside the spawned daemon, which a paused clock
+    // cannot move, and no seam shortens it for this scenario, so the wait for
+    // the behaviour under test cannot be avoided or made virtual here.
     let expired = mint_token(&scenario, &w2);
+    // timing-allowed: #2809 waits out the spawned daemon's 10 s attach token ttl
     std::thread::sleep(std::time::Duration::from_secs(12));
 
     let reply = session_exchange(&scenario, &w1, &attach_prelude(&expired));
