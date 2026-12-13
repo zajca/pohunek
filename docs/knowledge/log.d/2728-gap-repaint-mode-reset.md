@@ -14,12 +14,17 @@
   writes the cleanup in front of a repaint fragment and keeps it out of the
   rest. Only the first fragment of a multi-fragment repaint gets the reset,
   because a reset between the fragments would switch off the modes the first
-  one just set.
-- `crates/cli/tests/attach_reconnect_loop.rs` pins both halves:
+  one just set. An open attach menu owns the screen the repaint paints, so the
+  cleanup joins the buffer the menu replays at its close instead of going to
+  the terminal under the dialog.
+- `crates/cli/tests/attach_reconnect_loop.rs` pins all three halves:
   `a_gap_repaint_on_a_stream_that_wrote_output_resets_the_modes_first` asserts
   one cleanup between the live output and the repaint bytes on a stream
-  without a resume point and none before that output, and
+  without a resume point and none before that output,
   `a_gap_repaint_split_over_fragments_resets_the_modes_once` asserts one
-  cleanup in front of the first fragment of a two-fragment repaint. Both fail
-  on the code before the fix: the first sees no cleanup at all and the second
-  sees none either.
+  cleanup in front of the first fragment of a two-fragment repaint, and
+  `a_gap_repaint_under_the_open_menu_keeps_the_cleanup_for_the_close` asserts
+  the user sees no cleanup while the dialog is up and one in front of the
+  repaint the close replays. All three fail on the code before the fix: the
+  first two see no cleanup at all, and the third fails the no-cleanup-under-the-dialog
+  assertion (with the widening in place) or the close assertion (without it).

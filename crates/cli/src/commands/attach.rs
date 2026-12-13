@@ -850,7 +850,6 @@ where
                                         // Cut inside the repaint: no resume point.
                                         framed_resume.last_offset = None;
                                     }
-                                    repaint_modes.repaint(&mut stdout, complete).await?;
                                     if let Some(modal) = modal.as_mut() {
                                         // A repaint redraws the screen from
                                         // scratch, so the shadow grid restarts
@@ -860,6 +859,10 @@ where
                                         modal.compositor = Compositor::new(cols, rows);
                                         modal.pending_output.clear();
                                     }
+                                    // An open menu sends the reset to its buffer.
+                                    repaint_modes
+                                        .repaint(&mut modal, &mut stdout, complete)
+                                        .await?;
                                     if let Some(end) = handle_socket_output(
                                         &payload,
                                         &mut stdout,

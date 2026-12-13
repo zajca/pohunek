@@ -21,6 +21,8 @@
 //! - a repaint after a `Gap` on a stream that already wrote bytes is preceded
 //!   by the mode cleanup, also on a stream whose terminal was not kept
 //!   (#2728 D1);
+//! - the cleanup of such a repaint joins the buffer of an open menu and reaches
+//!   the terminal only when the menu closes (#2728 D1, menu path);
 //! - a daemon that answers no framing keeps the attach on the raw stream, and a
 //!   resumed attach that turns raw resets the terminal modes before its first
 //!   byte (R23, LOW 13).
@@ -59,6 +61,15 @@ const TERMINAL_COLS: u16 = 80;
 
 /// Byte that opens the attach menu (Ctrl-\).
 const MENU_KEY: u8 = 0x1c;
+
+/// Legacy up arrow: a dialog key that repaints the menu.
+const MENU_UP: &[u8] = b"\x1b[A";
+
+/// Legacy down arrow: a dialog key that repaints the menu.
+const MENU_DOWN: &[u8] = b"\x1b[B";
+
+/// Legacy escape: closes the open menu.
+const MENU_CLOSE: &[u8] = b"\x1b";
 
 /// Mode of the runtime and state directories the client expects private.
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -349,6 +360,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// How often `needle` sits in `haystack`.
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
 /// A running attach client with its fixture daemon.
 struct Scenario {
     fixture: Arc<Fixture>,
@@ -513,6 +532,42 @@ impl Scenario {
     fn type_bytes(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).expect("type into the pty");
         self.writer.flush().expect("flush the typed bytes");
+    }
+
+    /// A copy of the bytes the terminal has received so far.
+    fn taken(&self) -> Vec<u8> {
+        self.output.lock().expect("output lock").clone()
+    }
+
+    /// Writes `frames` into the still-held stream of attach `number`.
+    fn write_held(&self, number: usize, frames: Vec<Vec<u8>>) {
+        self.wait_for_held(number);
+        let bytes: Vec<u8> = frames.into_iter().flatten().collect();
+        let held = self.fixture.held.lock().expect("held lock");
+        let stream = held[number].as_ref().expect("the held stream is open");
+        (&*stream)
+            .write_all(&bytes)
+            .expect("write into the held stream");
+    }
+
+    /// Types a dialog key until a painted frame carries `marker`. The modal
+    /// paints the bytes it buffered, so the marker in a frame means the modal
+    /// consumed them; alternating arrows keep every press repainting.
+    fn paint_until(&mut self, marker: &[u8], what: &str) {
+        let mut presses = 0;
+        poll_until(what, || {
+            self.type_bytes(if presses % 2 == 0 { MENU_DOWN } else { MENU_UP });
+            presses += 1;
+            find(&self.taken(), marker).map(|_| ())
+        });
+    }
+
+    /// Waits until the closed menu replayed what it buffered: the terminal
+    /// then holds the payload once more than the painted frames did.
+    fn wait_for_replay(&self, painted: usize, payload: &[u8]) {
+        poll_until("the menu close to replay its buffer", || {
+            (count(&self.taken(), payload) > painted).then_some(())
+        });
     }
 
     /// Holds the `session.stop` reply until [`Self::open_stop_gate`].
@@ -1205,6 +1260,62 @@ fn a_gap_repaint_split_over_fragments_resets_the_modes_once() {
     assert!(
         find(&outcome.output[live..first], MODE_CLEANUP).is_some(),
         "the cleanup precedes the first fragment: {}",
+        outcome.text()
+    );
+}
+
+/// An open menu paints its own screen and buffers the stream it shadows, so the
+/// cleanup of a gap repaint waits for the close instead of landing on the
+/// terminal under the dialog. (#2728 D1, menu path)
+#[test]
+fn a_gap_repaint_under_the_open_menu_keeps_the_cleanup_for_the_close() {
+    let mut scenario = Scenario::start(
+        vec![StreamScript::framed(vec![
+            frames::runtime("worker-a", 3),
+            frames::output(0, b"\x1b[?1000h\x1b[?1004hMENU-LIVE"),
+        ])
+        .held(Vec::new())],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"MENU-LIVE", "the first stream's bytes on the terminal");
+    scenario.type_bytes(&[MENU_KEY]);
+    scenario.wait_for_output(b"Kill session", "the attach menu");
+
+    // The repaint arrives while the dialog is up, after a `Gap` dropped the
+    // output that had set the modes the terminal still carries.
+    scenario.write_held(
+        0,
+        vec![frames::gap(33, 90), frames::snapshot(100, b"MODAL-REPAINT")],
+    );
+    scenario.paint_until(b"MODAL-REPAINT", "the dialog to paint the buffered repaint");
+    let before = scenario.taken();
+    let painted = count(&before, b"MODAL-REPAINT");
+    assert!(
+        find(&before, MODE_CLEANUP).is_none(),
+        "the cleanup waits for the close instead of landing under the dialog: {}",
+        String::from_utf8_lossy(&before)
+    );
+
+    // Closing the menu replays the buffer, the cleanup ahead of the payload.
+    scenario.type_bytes(MENU_CLOSE);
+    scenario.wait_for_replay(painted, b"MODAL-REPAINT");
+    // The runtime ends here, so the attach hands the terminal on and owes the
+    // exit a cleanup of its own; it lands after the replay.
+    scenario.write_held(0, vec![frames::exit()]);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    // The first cleanup belongs to the replay: the dialog held none, and the
+    // cleanup the attach owes the exit lands after the payload.
+    let cleanup = find(&outcome.output, MODE_CLEANUP).expect("the mode cleanup");
+    assert!(
+        outcome.output[cleanup + MODE_CLEANUP.len()..].starts_with(b"MODAL-REPAINT"),
+        "the cleanup precedes the repaint it replays: {}",
         outcome.text()
     );
 }

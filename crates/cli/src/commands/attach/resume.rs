@@ -2,6 +2,7 @@
 
 // Rust guideline compliant 2026-12-07
 
+use super::menu::ModalState;
 use super::MIN_ROWS_FOR_MENU;
 use crate::error::CliError;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -144,8 +145,13 @@ impl RepaintModes {
 
     /// Writes the reset in front of a repaint fragment when the repaint needs
     /// one; `complete` tells whether the fragment ends the repaint.
+    ///
+    /// An open menu paints its own screen and buffers the fragment for replay
+    /// at `close_modal`, so the reset joins that buffer ahead of the payload
+    /// instead of landing on the terminal under the dialog.
     pub(super) async fn repaint<W>(
         &mut self,
+        modal: &mut Option<ModalState>,
         writer: &mut W,
         complete: bool,
     ) -> Result<(), CliError>
@@ -153,7 +159,13 @@ impl RepaintModes {
         W: AsyncWrite + Unpin,
     {
         if self.at_risk && !self.reset_issued {
-            restore_terminal_output_modes(writer).await?;
+            if let Some(modal) = modal.as_mut().filter(|modal| modal.active) {
+                modal
+                    .pending_output
+                    .extend_from_slice(ATTACH_TERMINAL_MODE_CLEANUP);
+            } else {
+                restore_terminal_output_modes(writer).await?;
+            }
         }
         // The repaint's own frames set modes as well, and a complete one lets
         // the next repaint of the stream reset again.
