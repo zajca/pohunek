@@ -139,14 +139,11 @@ fn admit_report(
         .ok_or(IdentityRejectReason::PhaseNotRunning)?
         .identity()
         .clone();
-    let reporting = Reporter {
-        pid: report.process.pid,
-        start_identity: report.process.start_identity,
-    };
+    let reporting = Reporter::journaled(report.process.pid, report.process.start_identity);
     if validate_hook_process(
         schema.ancestry,
-        reporting.pid,
-        reporting.start_identity,
+        reporting.pid(),
+        reporting.start_identity(),
         root.pid,
     )
     .is_err()
@@ -214,9 +211,9 @@ async fn commit_report(
     journal.record_active_identity(ActiveIdentity {
         provider: report.provider.clone(),
         process: ChildIdentity {
-            pid: reporting.pid,
+            pid: reporting.pid(),
             process_group: root.process_group,
-            start_identity: reporting.start_identity.to_string(),
+            start_identity: reporting.start_identity().to_string(),
         },
         sequence: report.sequence,
         expires_at: report.expires_at.clone(),
@@ -230,8 +227,8 @@ async fn commit_report(
     // the previous owner, on the worker's own clock.
     let background_cleared = report_background_clear(
         &journal,
-        reporting.pid,
-        reporting.start_identity,
+        reporting.pid(),
+        reporting.start_identity(),
         report.sequence,
         None,
         true,
@@ -277,10 +274,7 @@ async fn commit_release(
         return Ok(reject(IdentityRejectReason::PhaseNotRunning));
     };
     let root = pty.identity().clone();
-    let reporting = Reporter {
-        pid: release.process.pid,
-        start_identity: release.process.start_identity,
-    };
+    let reporting = Reporter::journaled(release.process.pid, release.process.start_identity);
     // The journaled owner was validated against the PTY tree when it reported,
     // and a release that names its exact pid and start identity may outlive the
     // process; any other subject must still be a live member of the tree.
@@ -294,8 +288,8 @@ async fn commit_release(
     if !names_the_owner
         && validate_hook_process(
             schema.ancestry,
-            reporting.pid,
-            reporting.start_identity,
+            reporting.pid(),
+            reporting.start_identity(),
             root.pid,
         )
         .is_err()

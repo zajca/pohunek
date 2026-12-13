@@ -15,9 +15,51 @@
 
 use pohunek_worker_protocol::AncestryMatcher;
 
-use super::{is_descendant, process_start, validate_hook_process, Reporter, Shared};
+use super::{is_descendant, process_start, validate_hook_process, Shared};
 use crate::identity::{PeerContext, RejectReason};
+use crate::journal::ChildIdentity;
 use crate::WorkerError;
+
+/// The agent process that reported a hook claim.
+///
+/// The fields stay private to this module: the peer attestation in
+/// [`attest_hook_reporter`] and the crate-internal reconstructions in
+/// `super` are the only ways to build one. A hook arm therefore cannot
+/// authorize a report from wire fields; it consumes the [`Reporter`] the
+/// attested peer vouched for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reporter {
+    pid: u32,
+    start_identity: u64,
+}
+
+impl Reporter {
+    /// The journaled process paired with the start identity it reported.
+    ///
+    /// Only the parent module's journaled-state reconstructions use this:
+    /// forwarded claims, identity pins and marks. A hook arm never does.
+    pub(super) const fn journaled(pid: u32, start_identity: u64) -> Self {
+        Self {
+            pid,
+            start_identity,
+        }
+    }
+
+    /// Process id of the reporting process.
+    pub(super) const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Kernel start identity of the reporting process.
+    pub(super) const fn start_identity(&self) -> u64 {
+        self.start_identity
+    }
+
+    /// Whether the journaled `process` is this reporter.
+    pub(super) fn is_process(&self, process: &ChildIdentity) -> bool {
+        process.pid == self.pid && process.start_identity == self.start_identity.to_string()
+    }
+}
 
 /// Proof that the kernel peer was attested for the reported process.
 ///
@@ -56,19 +98,23 @@ impl AttestedReporter {
 /// the subject's subtree maps to [`RejectReason::PeerOutsideSubject`].
 pub(super) fn attest_hook_reporter(
     peer: &PeerContext,
-    subject: Reporter,
+    pid: u32,
+    start_identity: u64,
 ) -> Result<AttestedReporter, RejectReason> {
     peer.reverify()?;
-    if !peer_vouches_for(peer, subject.pid)
-        .map_err(|_error| RejectReason::ReportedProcessInvalid)?
-    {
+    if !peer_vouches_for(peer, pid).map_err(|_error| RejectReason::ReportedProcessInvalid)? {
         return Err(RejectReason::PeerOutsideSubject);
     }
-    if process_start(subject.pid).ok() != Some(subject.start_identity) {
+    if process_start(pid).ok() != Some(start_identity) {
         return Err(RejectReason::ReportedProcessInvalid);
     }
     peer.reverify()?;
-    Ok(AttestedReporter { subject })
+    Ok(AttestedReporter {
+        subject: Reporter {
+            pid,
+            start_identity,
+        },
+    })
 }
 
 /// Returns whether the connecting peer may speak for the reported process.
@@ -116,7 +162,7 @@ pub(super) fn hook_claim_valid(
     root_pid: u32,
 ) -> bool {
     let subject = attested.subject();
-    if validate_hook_process(ancestry, subject.pid, subject.start_identity, root_pid).is_err() {
+    if validate_hook_process(ancestry, subject.pid(), subject.start_identity(), root_pid).is_err() {
         super::reject_identity(
             shared,
             operation,

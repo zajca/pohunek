@@ -61,7 +61,7 @@ mod launch_claim;
 #[cfg(test)]
 use hook_dispatch::serve_identity_hook_with_probe;
 use hook_dispatch::{serve_identity_hook, SnapshotRequest, SnapshotTask};
-use hook_peer::{hook_claim_valid, AttestedReporter};
+use hook_peer::{hook_claim_valid, AttestedReporter, Reporter};
 
 use launch_claim::verify_launch_claim;
 #[cfg(test)]
@@ -1443,20 +1443,21 @@ async fn inspect_request(
 /// Clears the background snapshot once its owner process is provably gone or
 /// replaced.
 ///
-/// A killed agent sends no release, and a release can fail to reach the worker,
-/// so the owner's exit is checked here, from the inspect the daemon polls. The
+/// A killed agent sends no release, and a release may not reach the worker, so
+/// the owner's exit is checked here, from the inspect the daemon polls. The
 /// owner counts as running only when `is_running` confirms its pid still names
 /// a live process with the stored start identity. That rejects a zombie, which
 /// has exited but is not reaped (the worker is not a subreaper, so a grandchild
-/// can stay one), and a pid reused by another process. A missing process is not
-/// running. A read error, or a start identity that cannot be parsed, keeps the
-/// snapshot, because the owner may still be alive.
+/// can stay one), and a pid reused by another process. A missing process is
+/// not running. A read error, or a start identity that cannot be parsed, keeps
+/// the snapshot, because the owner may still be alive.
 ///
-/// The exit does not raise the sequence mark. A late claim from the dead owner
-/// is already refused by `hook_claim_valid`, which requires the reporting
-/// process to be alive with its start identity. Raising the mark would also
-/// refuse a new owner's Stop whose hook read its clock just before this
-/// inspect. The clear is persisted before the inspect answers.
+/// The exit does not raise the sequence mark. Under the lock,
+/// [`hook_claim_valid`] consumes the attested subject and validates it with
+/// `validate_hook_process` (start identity plus managed-tree ancestry); a
+/// dead owner claim fails there. Raising the mark would also refuse a new
+/// owner's Stop whose hook read its clock just before this inspect. The clear
+/// is persisted before the inspect answers.
 async fn clear_exited_owner(shared: &Shared, state: &mut State) -> Result<(), ControlError> {
     let Some(owner) = state.journal.background_owner.clone() else {
         return Ok(());
@@ -4662,7 +4663,6 @@ fn reported_start_identity(
 struct PromptAcceptedClaim<'a> {
     worker_instance_id: &'a str,
     provider: &'a str,
-    reporter: Reporter,
     /// Monotonic time the hook started at.
     sequence: u64,
     expires_at: &'a str,
@@ -4716,7 +4716,7 @@ async fn apply_prompt_accepted(
                 schema.ancestry,
                 attested,
                 root.pid,
-            ) && root_report_from_root(shared, peer, claim.reporter.pid, &root)
+            ) && root_report_from_root(shared, peer, attested.subject().pid(), &root)
         })
     });
     if !process_valid {
@@ -4724,7 +4724,7 @@ async fn apply_prompt_accepted(
     }
     let rejection = match state.journal.launch_identity.as_ref() {
         None => Some(RejectReason::LaunchIdentityPending),
-        Some(launch) if !is_reporter(&launch.process, claim.reporter) => {
+        Some(launch) if !attested.subject().is_process(&launch.process) => {
             Some(RejectReason::PromptReporterNotLaunch)
         }
         Some(_)
@@ -4819,12 +4819,10 @@ async fn apply_subagent_snapshot(
     }
     admitted_subagent_rule(admitted)?;
     let candidates = background_candidates(shared, &request);
+    let claimed = attested.subject();
     let claim = SnapshotClaim {
         provider: &request.provider,
-        reporter: Reporter {
-            pid: request.pid,
-            start_identity: request.start_identity,
-        },
+        reporter: claimed,
         sequence: request.sequence,
         tasks: &request.tasks,
     };
@@ -5828,13 +5826,6 @@ impl OrphanStops {
     }
 }
 
-/// The agent process that reported a hook claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Reporter {
-    pid: u32,
-    start_identity: u64,
-}
-
 /// Newest accepted identity claim or release sequence of each reporting
 /// process that may still report.
 ///
@@ -5919,10 +5910,10 @@ fn identity_pins(root: &ProcessIdentity, launch: Option<&LaunchIdentity>) -> Vec
     .into_iter()
     .flatten()
     .filter_map(|(pid, start_identity)| {
-        start_identity.parse().ok().map(|start_identity| Reporter {
-            pid,
-            start_identity,
-        })
+        start_identity
+            .parse()
+            .ok()
+            .map(|start_identity| Reporter::journaled(pid, start_identity))
     })
     .collect()
 }
@@ -5966,8 +5957,8 @@ fn admit_reporter(
 /// as alive, so an uncertain answer keeps the mark.
 fn reporter_exited(reporter: Reporter) -> bool {
     let identity = OsProcessIdentity {
-        pid: reporter.pid,
-        start_identity: StartIdentity::new(reporter.start_identity),
+        pid: reporter.pid(),
+        start_identity: StartIdentity::new(reporter.start_identity()),
     };
     match HostInspector::new().is_running(identity) {
         Ok(running) => !running,
@@ -6633,7 +6624,7 @@ fn identity_sequence_is_fresh(
 
 /// Whether the journaled `process` is the process `reporter`.
 fn is_reporter(process: &ChildIdentity, reporter: Reporter) -> bool {
-    process.pid == reporter.pid && process.start_identity == reporter.start_identity.to_string()
+    reporter.is_process(process)
 }
 
 fn valid_identity_expiry(value: &str) -> bool {
@@ -9091,10 +9082,7 @@ mod tests {
         });
 
         let marks = IdentityMarks::default();
-        let released = Reporter {
-            pid: 11,
-            start_identity: 110,
-        };
+        let released = Reporter::journaled(11, 110);
         assert!(!identity_sequence_is_fresh(&journal, &marks, released, 7));
         assert!(!identity_sequence_is_fresh(&journal, &marks, released, 8));
         assert!(identity_sequence_is_fresh(&journal, &marks, released, 9));
