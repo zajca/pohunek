@@ -12,6 +12,8 @@ use protocol::{method, Request, Response};
 use tracing::info;
 
 use super::handler::{ControlTransport, DaemonState};
+use protocol::SessionId;
+
 use crate::session::rights::CallerClass;
 
 /// Tracing target of every audit entry, so a log filter can select them.
@@ -147,6 +149,37 @@ pub(crate) fn record_rights_refusal(
         outcome = "refused",
         reason = %reason,
         request_id = %request_id,
+        "session right refused"
+    );
+}
+
+/// Writes the audit entry of a refused attach-stream redemption.
+///
+/// The prelude carries no request, so the entry names the redeeming
+/// connection's class and session and the token's session, with the refusal
+/// reason and no request id. The stream id itself is never logged.
+pub(crate) fn record_attach_refusal(
+    caller: Caller,
+    class: &CallerClass,
+    session: &SessionId,
+    reason: &str,
+) {
+    let peer = match caller {
+        Caller::Local { pid, uid } => format!("pid={pid} uid={uid}"),
+        Caller::Remote(addr) => addr.to_string(),
+        Caller::LocalUnattested => "unattested".to_owned(),
+    };
+    let caller_session = class.session().map(|id| bounded(&id.0)).unwrap_or_default();
+    let target = bounded(&session.0);
+    info!(
+        target: AUDIT_TARGET,
+        caller_class = %class.label(),
+        caller_session = %caller_session,
+        peer = %peer,
+        kind = %ATTACH_STREAM_KIND,
+        session = %target,
+        outcome = "refused",
+        reason = %reason,
         "session right refused"
     );
 }

@@ -23,7 +23,9 @@ mod official_runtimes;
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use background_host::Host;
@@ -834,5 +836,354 @@ fn an_owner_equivalent_manager_still_honours_its_spawn_list() {
     scenario.host.stop_session(&shell);
     let resume = scenario.inside(&lead, &format!("session resume {shell} --json"));
     assert_denied(&resume, "spawn_profile_not_allowed");
+    scenario.finish();
+}
+
+/// A tiny socket driver run inside a session PTY: it sends one prebuilt
+/// request line to the daemon socket and prints what came back.
+const SOCKET_DRIVER: &str = r#"
+import socket, sys
+
+socket_path, line_path = sys.argv[1], sys.argv[2]
+with open(line_path) as handle:
+    line = handle.readline()
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+sock.connect(socket_path)
+sock.sendall(line.encode())
+buf = b""
+try:
+    while b"\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+except socket.timeout:
+    # An accepted attach prelude answers nothing: the connection becomes the
+    # raw attach stream, and the first bytes are screen, not a reply.
+    pass
+sock.close()
+sys.stdout.buffer.write(buf)
+"#;
+
+fn daemon_socket(scenario: &Scenario) -> PathBuf {
+    scenario.host.env.runtime_dir().join("pohunek/daemon.sock")
+}
+
+/// The protocol version range every request in this module declares.
+fn version_range() -> Value {
+    serde_json::json!({
+        "minimum": protocol::MIN_PROTOCOL_VERSION,
+        "maximum": protocol::PROTOCOL_VERSION,
+    })
+}
+
+/// One `session.attach` mint request for `session_id`.
+fn attach_request(session_id: &str) -> String {
+    serde_json::json!({
+        "v": version_range(),
+        "id": "rights-mint",
+        "method": protocol::method::SESSION_ATTACH,
+        "params": {"session_id": session_id},
+    })
+    .to_string()
+}
+
+/// One `session.detach` request for `stream_id`. Every detach here carries the
+/// same request id, so two replies can be compared byte for byte.
+fn detach_request(stream_id: &str) -> String {
+    serde_json::json!({
+        "v": version_range(),
+        "id": "rights-detach",
+        "method": protocol::method::SESSION_DETACH,
+        "params": {"stream_id": stream_id},
+    })
+    .to_string()
+}
+
+/// One raw attach prelude for `stream_id`.
+fn attach_prelude(stream_id: &str) -> String {
+    serde_json::json!({"attach": stream_id}).to_string()
+}
+
+/// Sends one request line from the test process, which the daemon sees as the
+/// owner, and returns the parsed reply.
+fn owner_request(scenario: &Scenario, line: &str) -> Value {
+    use std::io::BufRead as _;
+    let mut stream = UnixStream::connect(daemon_socket(scenario)).expect("connect to the daemon");
+    writeln!(stream, "{line}").expect("send the control line");
+    let mut reply = String::new();
+    std::io::BufReader::new(stream)
+        .read_line(&mut reply)
+        .expect("read the control reply");
+    serde_json::from_str(&reply).unwrap_or_else(|err| panic!("reply is not JSON ({err}): {reply}"))
+}
+
+/// Mints one attach token for `session_id` from the owner (the test process).
+fn mint_token(scenario: &Scenario, session_id: &str) -> String {
+    let reply = owner_request(scenario, &attach_request(session_id));
+    reply["ok"]["stream_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("mint reply for {session_id} carries no stream id: {reply}"))
+        .to_owned()
+}
+
+/// Redeems `stream_id` from the test process (the owner) and holds the raw
+/// stream open: dropping the returned stream ends the attach.
+fn owner_redeem(scenario: &Scenario, stream_id: &str) -> UnixStream {
+    let mut stream = UnixStream::connect(daemon_socket(scenario)).expect("connect to the daemon");
+    writeln!(stream, "{}", attach_prelude(stream_id)).expect("send the attach prelude");
+    stream
+}
+
+/// Sends `line` over a real socket from inside `session` and returns what the
+/// driver read: the reply line, or the first screen bytes of an accepted
+/// attach.
+///
+/// The driver is not the `pohunek` CLI, so `inside` (which prefixes the CLI)
+/// cannot run it; the line goes through `send` with a `run:` prefix instead,
+/// which the agent executes in a child shell inside the session PTY tree.
+fn session_exchange(scenario: &Scenario, session: &str, line: &str) -> String {
+    let driver = scenario.results.join("socket-driver.py");
+    fs::write(&driver, SOCKET_DRIVER).expect("write the socket driver");
+    let number = scenario.next_result.get();
+    scenario.next_result.set(number + 1);
+    let line_file = scenario.results.join(format!("{number}.line"));
+    fs::write(&line_file, format!("{line}\n")).expect("write the driver request line");
+    let result = scenario.results.join(format!("{number}.txt"));
+    let command = format!(
+        "python3 {} {} {} >{} 2>&1; echo rc=$? >>{}",
+        driver.display(),
+        daemon_socket(scenario).display(),
+        line_file.display(),
+        result.display(),
+        result.display()
+    );
+    scenario.send(session, &format!("run:{command}"));
+    let (code, output) = read_result(&result);
+    assert_eq!(code, 0, "the socket driver failed: {output}");
+    output
+}
+
+fn assert_stream_listed(scenario: &Scenario, session: &str, stream_id: &str) {
+    poll_until("the stream to be listed", || {
+        scenario.state(session)["attach_ownership"]["clients"]
+            .as_array()
+            .is_some_and(|clients| clients.iter().any(|c| c["stream_id"] == stream_id))
+            .then_some(())
+    });
+}
+
+/// Rows 1, 2, 3, 4, 5, 6, 7 and 17 of #2809: `session.detach` is
+/// rights-checked against the stream's session, a refused detach is
+/// indistinguishable from an unknown stream and leaves the stream live, and a
+/// caller inside the tree (or the owner) still detaches.
+#[test]
+fn a_session_cannot_detach_a_stream_outside_its_tree() {
+    let scenario = Scenario::start();
+    let manager = scenario.spawn(AGENT_PROFILE, "manager", None);
+    let w1 = scenario.spawn(AGENT_PROFILE, "worker-one", Some(&manager));
+    let w2 = scenario.spawn(AGENT_PROFILE, "worker-two", Some(&manager));
+
+    // Row 17: the stream a session sees in inspect carries the real id.
+    let sibling = mint_token(&scenario, &w2);
+    let held_sibling = owner_redeem(&scenario, &sibling);
+    assert_stream_listed(&scenario, &w2, &sibling);
+
+    // Row 1: a sibling's stream is refused, and it must stay live.
+    let refused = session_exchange(&scenario, &w1, &detach_request(&sibling));
+    assert!(refused.contains("\"detached\":false"), "{refused}");
+    assert_stream_listed(&scenario, &w2, &sibling);
+    // Row 2: an unknown id answers exactly the same line, so the refusal
+    // reveals nothing about which ids exist.
+    let unknown = session_exchange(
+        &scenario,
+        &w1,
+        &detach_request("a-00000000000000000000000000000000"),
+    );
+    assert_eq!(refused, unknown);
+    assert_stream_listed(&scenario, &w2, &sibling);
+
+    // Row 3: a descendant's stream detaches from its ancestor.
+    let w1a = scenario.spawn(AGENT_PROFILE, "worker-one-child", Some(&w1));
+    let child = mint_token(&scenario, &w1a);
+    let held_child = owner_redeem(&scenario, &child);
+    assert_stream_listed(&scenario, &w1a, &child);
+    let child_detached = session_exchange(&scenario, &w1, &detach_request(&child));
+    assert!(
+        child_detached.contains("\"detached\":true"),
+        "{child_detached}"
+    );
+    drop(held_child);
+
+    // Row 4: a session detaches its own stream (the detach self exception).
+    let own = mint_token(&scenario, &w1);
+    let held_own = owner_redeem(&scenario, &own);
+    assert_stream_listed(&scenario, &w1, &own);
+    let own_detached = session_exchange(&scenario, &w1, &detach_request(&own));
+    assert!(own_detached.contains("\"detached\":true"), "{own_detached}");
+    drop(held_own);
+
+    // Row 5: an ancestor detaches a descendant's stream.
+    let descendant = mint_token(&scenario, &w1);
+    let held_descendant = owner_redeem(&scenario, &descendant);
+    assert_stream_listed(&scenario, &w1, &descendant);
+    let manager_detached = session_exchange(&scenario, &manager, &detach_request(&descendant));
+    assert!(
+        manager_detached.contains("\"detached\":true"),
+        "{manager_detached}"
+    );
+    drop(held_descendant);
+
+    // Row 6: the owner detaches any stream it can name.
+    let owner_stream = mint_token(&scenario, &w2);
+    let held_owner = owner_redeem(&scenario, &owner_stream);
+    assert_stream_listed(&scenario, &w2, &owner_stream);
+    let owner_detached = owner_request(&scenario, &detach_request(&owner_stream));
+    assert_eq!(owner_detached["ok"]["detached"], Value::Bool(true));
+    drop(held_owner);
+
+    // Row 7: a session cannot detach its parent's stream either; a parent is
+    // input-only, so the stream survives the attempt.
+    let parent = mint_token(&scenario, &manager);
+    let held_parent = owner_redeem(&scenario, &parent);
+    assert_stream_listed(&scenario, &manager, &parent);
+    let parent_refused = session_exchange(&scenario, &w1, &detach_request(&parent));
+    assert!(
+        parent_refused.contains("\"detached\":false"),
+        "{parent_refused}"
+    );
+    assert_stream_listed(&scenario, &manager, &parent);
+    drop(held_parent);
+
+    // Both refusals are audited under their own kind, and no audit line
+    // carries a stream id.
+    poll_until("the audit lines of the refused detaches", || {
+        (scenario
+            .refusals()
+            .iter()
+            .filter(|line| line.contains("session.detach"))
+            .count()
+            >= 2)
+            .then_some(())
+    });
+    let lines = scenario.refusals();
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("not_descendant") && !line.contains(&sibling)),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains(&parent) && !line.contains(&child)),
+        "{lines:?}"
+    );
+    drop(held_sibling);
+    scenario.finish();
+}
+
+/// Rows 9, 10, 11, 12, 13 and 14 of #2809: the attach prelude is
+/// rights-checked against the token's session, a refused redeem answers
+/// `session_right_denied` without consuming the token, and a redeemer inside
+/// the tree (or the owner) still opens the stream.
+#[test]
+fn a_session_cannot_redeem_an_attach_token_outside_its_tree() {
+    let scenario = Scenario::start();
+    let manager = scenario.spawn(AGENT_PROFILE, "manager", None);
+    let w1 = scenario.spawn(AGENT_PROFILE, "worker-one", Some(&manager));
+    let w2 = scenario.spawn(AGENT_PROFILE, "worker-two", Some(&manager));
+
+    // Row 9: a sibling's token is refused, typed, with the denial reason.
+    let sibling = mint_token(&scenario, &w2);
+    let refused = session_exchange(&scenario, &w1, &attach_prelude(&sibling));
+    assert!(refused.contains("session_right_denied"), "{refused}");
+    assert!(refused.contains("reason=not_descendant"), "{refused}");
+    // Row 10: the token survived the refusal, so the owner can redeem it.
+    let held = owner_redeem(&scenario, &sibling);
+    assert_stream_listed(&scenario, &w2, &sibling);
+    drop(held);
+    // The owner's redeem consumed the one-shot token.
+    let spent = owner_request(&scenario, &attach_prelude(&sibling));
+    assert_eq!(spent["err"]["code"], "attach_not_found");
+
+    // Row 11: a descendant's token opens from its ancestor.
+    let w1a = scenario.spawn(AGENT_PROFILE, "worker-one-child", Some(&w1));
+    let child = mint_token(&scenario, &w1a);
+    let child_opened = session_exchange(&scenario, &w1, &attach_prelude(&child));
+    assert!(!child_opened.contains("\"err\""), "{child_opened}");
+
+    // Row 12: a session's own token opens from inside itself (the attach self
+    // exemption).
+    let own = mint_token(&scenario, &w1);
+    let own_opened = session_exchange(&scenario, &w1, &attach_prelude(&own));
+    assert!(!own_opened.contains("\"err\""), "{own_opened}");
+
+    // Row 13: an unknown token keeps the existing typed refusal.
+    let not_found = session_exchange(
+        &scenario,
+        &w1,
+        &attach_prelude("a-00000000000000000000000000000000"),
+    );
+    assert!(not_found.contains("attach_not_found"), "{not_found}");
+
+    // Row 14: a parent's token is refused like a sibling's, and survives.
+    let parent = mint_token(&scenario, &manager);
+    let parent_refused = session_exchange(&scenario, &w1, &attach_prelude(&parent));
+    assert!(
+        parent_refused.contains("session_right_denied"),
+        "{parent_refused}"
+    );
+    let held_parent = owner_redeem(&scenario, &parent);
+    assert_stream_listed(&scenario, &manager, &parent);
+    drop(held_parent);
+
+    // Both refusals are audited as refused attach streams, and no audit line
+    // carries a stream id.
+    poll_until("the audit lines of the refused redeems", || {
+        (scenario
+            .refusals()
+            .iter()
+            .filter(|line| line.contains("attach.stream"))
+            .count()
+            >= 2)
+            .then_some(())
+    });
+    let lines = scenario.refusals();
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("not_descendant") && !line.contains(&sibling)),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains(&parent)),
+        "{lines:?}"
+    );
+    scenario.finish();
+}
+
+/// Row 15 of #2809: minted stream ids carry OS entropy, not a counter, so a
+/// caller that saw one id cannot predict or enumerate the next.
+#[test]
+fn minted_attach_stream_ids_are_unguessable() {
+    let scenario = Scenario::start();
+    let session = scenario.spawn(AGENT_PROFILE, "worker", None);
+
+    let ids: Vec<String> = (0..4).map(|_| mint_token(&scenario, &session)).collect();
+    for id in &ids {
+        let hex = id
+            .strip_prefix("a-")
+            .unwrap_or_else(|| panic!("{id} carries no a- prefix"));
+        assert_eq!(hex.len(), 32, "{id}");
+        assert!(
+            hex.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{id}"
+        );
+    }
+    let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
     scenario.finish();
 }

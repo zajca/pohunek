@@ -12,6 +12,21 @@ use crate::runtime::DataStream;
 /// The label is echoed by `session.inspect`, so it is bounded and printable.
 const MAX_CLIENT_LABEL_BYTES: usize = 64;
 
+/// Random bytes in a minted attach stream id.
+///
+/// Stream ids are bearer handles: `session.inspect` lists them to any caller
+/// that can inspect, so predicting one must not be possible from an earlier
+/// id. 128 bits of OS randomness hex-encoded (32 chars) keeps the id within
+/// the worker `StreamId` alphabet and length limit while making a guess
+/// infeasible; the rights checks on detach and redeem are the second layer.
+const STREAM_ID_RANDOM_BYTES: usize = 16;
+
+/// Draws tried for a fresh stream id before minting fails closed.
+///
+/// A collision with a live pending id needs a 128-bit repeat; the bound only
+/// keeps a broken entropy source from looping forever.
+const STREAM_ID_MAX_DRAWS: usize = 4;
+
 fn runtime_is_lost(entry: &super::SessionEntry) -> bool {
     entry
         .info
@@ -322,11 +337,17 @@ impl SessionRegistry {
         if same_origin_session && same_worker {
             return Err(attach_self_feedback(id));
         }
-        let stream_id = format!(
-            "a-{}",
-            self.inner.next_stream_id.fetch_add(1, Ordering::Relaxed)
-        );
         let ownership = params.ownership.unwrap_or_default();
+        let mut pending_attaches = self.inner.pending_attaches.lock().await;
+        let mut stream_id = None;
+        for _ in 0..STREAM_ID_MAX_DRAWS {
+            let candidate = random_stream_id()?;
+            if !pending_attaches.contains_key(&candidate) {
+                stream_id = Some(candidate);
+                break;
+            }
+        }
+        let stream_id = stream_id.ok_or_else(stream_id_unavailable)?;
         let is_owner =
             self.resolve_ownership(id, &stream_id, ownership, params.client_label.clone());
         let pending = PendingAttach {
@@ -339,7 +360,6 @@ impl SessionRegistry {
             requested: ownership,
             expires_at: tokio::time::Instant::now() + self.inner.config.attach_token_ttl,
         };
-        let mut pending_attaches = self.inner.pending_attaches.lock().await;
         pending_attaches.insert(stream_id.clone(), pending);
         Ok(protocol::SessionAttachResult {
             stream_id,
@@ -526,6 +546,20 @@ impl SessionRegistry {
             role_sent,
             cancel,
         })
+    }
+
+    /// The session a pending (not yet redeemed) token names, without
+    /// consuming it.
+    ///
+    /// The redeem path peeks with this before redeeming so a refused redeem
+    /// leaves the token live for its legitimate redeemer within the TTL.
+    pub async fn pending_attach_session_id(&self, stream_id: &str) -> Option<SessionId> {
+        self.inner
+            .pending_attaches
+            .lock()
+            .await
+            .get(stream_id)
+            .map(|pending| pending.session_id.clone())
     }
 
     /// The session an attach stream belongs to, while the stream is pending or active.
@@ -1076,6 +1110,38 @@ fn attach_self_feedback(id: &SessionId) -> ProtocolError {
             "run the attach from a different terminal (one not already inside this session)"
                 .to_owned(),
         ),
+    )
+}
+
+/// A fresh unguessable stream id, or a typed error when the OS entropy
+/// source fails. Minting never falls back to a counter: a predictable id
+/// would undo the rights checks even though they stay in place.
+fn random_stream_id() -> Result<String, ProtocolError> {
+    let mut bytes = [0_u8; STREAM_ID_RANDOM_BYTES];
+    getrandom::getrandom(&mut bytes).map_err(|err| {
+        ProtocolError::new(
+            ErrorClass::Daemon,
+            "attach_stream_id_unavailable",
+            format!("could not generate an attach stream id: {err}"),
+            None,
+        )
+    })?;
+    let mut id = String::with_capacity(2 + STREAM_ID_RANDOM_BYTES * 2);
+    id.push_str("a-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        // Writing to a `String` cannot fail.
+        let _ = write!(id, "{byte:02x}");
+    }
+    Ok(id)
+}
+
+fn stream_id_unavailable() -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        "attach_stream_id_unavailable",
+        "could not generate a unique attach stream id",
+        None,
     )
 }
 
