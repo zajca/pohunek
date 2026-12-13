@@ -350,7 +350,9 @@ async fn a_report_whose_subject_is_replaced_under_the_lock_is_refused() {
 }
 
 /// M2: a live reporter that closes its connection during the lock wait
-/// keeps its report, on both operating systems.
+/// keeps its report, on both operating systems. On Linux the old code
+/// already kept it (its reverify tolerates a closed client), so this row
+/// is red on old code on macOS only; the Linux leg pins the new behaviour.
 #[tokio::test]
 async fn a_live_reporter_that_closed_its_connection_under_the_lock_keeps_its_report() {
     let (server, pty, _directory) = launch_claim_fixture_running(DESCENDANT_SCRIPT).await;
