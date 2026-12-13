@@ -13,6 +13,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use pohunek_test_support::time::{AutoAdvanceInhibitor, TIMER_TICK};
 use pohunek_worker_protocol::{
     ControlMessage, DaemonId, EventKind, RequestKind, ResponseKind, CURRENT_VERSION,
 };
@@ -23,10 +24,26 @@ use super::{
 };
 use crate::server::{ControlReader, ControlRequest, ControlWriter, LaunchRetryGate, RequestId};
 
-/// Retry interval for the off-accept scenarios: one real millisecond. The
-/// gate, not the clock, holds a retry in progress; the interval only makes
-/// ticks arrive while the gate is held.
+/// Retry interval for the off-accept scenarios: one millisecond. The gate, not
+/// the clock, holds a retry in progress; the interval only makes the accept
+/// loop's ticks arrive while the gate is held. A scenario that needs an elapsed
+/// tick pauses the clock and advances it instead of waiting for a real one.
 const RETRY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Virtual shutdown drain budget of the overdue-retry scenario.
+///
+/// Short so that the drain expires within its advances; the paused clock, not
+/// this value, keeps the scenario from waiting.
+const DRAIN_BUDGET: Duration = Duration::from_millis(10);
+
+/// Number of whole-interval advances the tick-barrier scenario makes.
+///
+/// Two: the first expires the interval, the second leaves room for the accept
+/// loop to be polled after it; both happen while the retry is gated.
+const TICK_ADVANCES: u32 = 2;
+
+/// Upper bound on the advances that expire the shutdown drain of one scenario.
+const DRAIN_ADVANCES: u32 = 4;
 
 /// Seeds one pending claim that the accept loop's retry verifies, through the
 /// hook handler with a transient observation error.
@@ -370,11 +387,10 @@ async fn a_tick_during_a_retry_starts_no_second_retry() {
             // state lock inside its verification.
             reached_rx.await.expect("retry reaches the gate");
             assert_eq!(shared.launch_retry_spawn_count.load(Ordering::SeqCst), 1);
-            // The retry is gated, so ticks keep landing (the interval is
-            // one millisecond of real time) and the accept loop keeps
-            // running. Taking a new connection proves the loop is polling
-            // through those ticks, and the spawn count must stay at one:
-            // a tick during a retry is held, not queued behind the lock.
+            // The retry is gated, so the accept loop keeps polling and takes
+            // a new connection. The client side of a socket cannot tell a
+            // taken connection from the listen backlog, so the accept is
+            // observed where it happens.
             let stream = tokio::net::UnixStream::connect(&socket_path)
                 .await
                 .expect("connect to the worker socket");
@@ -397,8 +413,20 @@ async fn a_tick_during_a_retry_starts_no_second_retry() {
                 || async { (shared.accepted_count.load(Ordering::Relaxed) > 0).then_some(()) },
             )
             .await;
+            // The count below proves one retry at a time only if a tick
+            // elapses while the retry is still gated. The clock is paused
+            // from here and only this test advances it, so the interval
+            // elapses under the gate instead of waiting on a real tick the
+            // scheduler may never deliver in time.
+            let inhibitor = AutoAdvanceInhibitor::new();
+            tokio::time::pause();
+            for _ in 0..TICK_ADVANCES {
+                tokio::time::advance(RETRY_INTERVAL + TIMER_TICK).await;
+            }
             assert_eq!(shared.launch_retry_spawn_count.load(Ordering::SeqCst), 1);
             assert_eq!(shared.launch_retry_verify_count.load(Ordering::SeqCst), 1);
+            inhibitor.release().await;
+            tokio::time::resume();
             drop(read_half);
             drop(writer);
             // Releasing the gate ends the first retry with a verification
@@ -434,25 +462,35 @@ async fn a_retry_in_progress_at_shutdown_ends_with_the_server() {
         async {
             let mut config = crate::WorkerConfig::new();
             config.launch_claim_retry_interval = RETRY_INTERVAL;
-            config.launch_retry_drain_timeout = Duration::from_millis(10);
+            config.launch_retry_drain_timeout = DRAIN_BUDGET;
             let (server, pty, _directory) = launch_claim_fixture_with("read -r line", config).await;
             seed_pending_claim(&server, &pty).await;
             let shared = std::sync::Arc::clone(&server.shared);
             let (capture, guard) = capture_warnings();
             let handle = server.handle();
             // The failing gate holds the retry inside its verification, with
-            // the state lock taken and no blocking-pool work behind it. The
-            // drain budget is real time here: the gated verification never
-            // finishes, so the budget always expires.
+            // the state lock taken and no blocking-pool work behind it, so the
+            // retry never finishes while the gate is held.
             let (reached_rx, proceed_tx) = install_failing_gate(&shared);
             let serving = tokio::spawn(async move { server.serve().await });
             reached_rx.await.expect("retry reaches the gate");
             assert_eq!(shared.launch_retry_spawn_count.load(Ordering::SeqCst), 1);
-            // Shutdown starts while the retry is still gated. When the drain
-            // budget expires, `serve` returns and logs the overdue retry;
-            // `terminate` then ends the held verification, so it can never
-            // complete or persist after stop.
+            // Shutdown starts while the retry is still gated. The drain budget
+            // runs on the paused clock, which only this test advances: the
+            // scenario asserts the budget expires, so it never waits for a
+            // real deadline that a loaded runner could miss.
+            let inhibitor = AutoAdvanceInhibitor::new();
+            tokio::time::pause();
             shared.shutdown.cancel();
+            let mut advances = 0;
+            while !serving.is_finished() {
+                assert!(
+                    advances < DRAIN_ADVANCES,
+                    "serve returns once the shutdown drain budget expires"
+                );
+                tokio::time::advance(DRAIN_BUDGET + TIMER_TICK).await;
+                advances += 1;
+            }
             serving
                 .await
                 .expect("serve task")
@@ -464,9 +502,14 @@ async fn a_retry_in_progress_at_shutdown_ends_with_the_server() {
                 "an overdue drain is logged: {output}"
             );
             drop(guard);
-            // `terminate` cancels the tracked retry task; the gated verify
-            // future is dropped with it and the journal still holds the
-            // pending claim.
+            inhibitor.release().await;
+            tokio::time::resume();
+            // `serve` has returned while the retry is still gated, which is the
+            // state in which `pohunek-sessiond` ends the retry by dropping the
+            // runtime that holds it. This process keeps the runtime, so the
+            // server handle is what ends the retry here: `terminate` cancels
+            // the tracked task, the gated verify future is dropped with it and
+            // the journal still holds the pending claim.
             handle.terminate().await;
             assert!(proceed_tx.is_closed(), "the gated verify future is dropped");
             let state = shared.state.lock().await;
@@ -502,7 +545,17 @@ async fn a_failed_retry_persist_is_logged_and_the_next_retry_still_runs() {
             shared
                 .launch_retry_persist_fail
                 .store(true, Ordering::SeqCst);
+            // The gate holds that retry inside its verification, after it
+            // counted and before it persists.
+            let (reached_rx, proceed_tx) = install_gate(&shared);
             let serving = tokio::spawn(async move { server.serve().await });
+            reached_rx.await.expect("retry reaches the gate");
+            // The count when the failure is logged. It cannot change between
+            // this read and that log: the accept loop starts the next retry
+            // only after this one signals completion, which follows the log
+            // line.
+            let counted_at_failure = shared.launch_retry_verify_count.load(Ordering::SeqCst);
+            proceed_tx.send(()).expect("release the gate");
             pohunek_test_support::wait::wait_until(
                 "the failed retry persist to be logged",
                 || async {
@@ -518,11 +571,16 @@ async fn a_failed_retry_persist_is_logged_and_the_next_retry_still_runs() {
                 "the failure is the journal persist error: {output}"
             );
             drop(guard);
-            // A later tick retries the same claim and persists normally.
+            // The next retry verifies the same claim again. The scenario
+            // reads the count of this run and waits for an increment past it
+            // instead of asserting an absolute number: the count at the
+            // failure covers every verification the retry path made so far,
+            // which is not a number the failure log reports.
             pohunek_test_support::wait::wait_until(
                 "a later retry to verify the claim again",
                 || async {
-                    (shared.launch_retry_verify_count.load(Ordering::SeqCst) >= 2).then_some(())
+                    (shared.launch_retry_verify_count.load(Ordering::SeqCst) > counted_at_failure)
+                        .then_some(())
                 },
             )
             .await;

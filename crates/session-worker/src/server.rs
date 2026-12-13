@@ -615,7 +615,7 @@ impl Server {
                         event!(name: "worker.launch_identity.retry.drain_timeout", Level::WARN,
                             error.type = "drain_timeout",
                             error.message = %format!("launch retry did not finish within {stopped_retry_drain:?} of shutdown"),
-                            "launch identity retry outlived the shutdown drain; terminate ends it: {{error.message}}");
+                            "launch identity retry outlived the shutdown drain; the worker process ends it by dropping the runtime that holds it: {{error.message}}");
                     }
                     return Ok(());
                 }
@@ -1580,13 +1580,13 @@ async fn inspect_request(
 /// not running. A read error, or a start identity that cannot be parsed, keeps
 /// the snapshot, because the owner may still be alive.
 ///
-/// The exit does not raise the sequence mark. Under the lock,
-/// [`hook_claim_valid`] consumes the attested subject of a later hook claim
-/// and validates it with `validate_hook_process` (start identity plus
-/// managed-tree ancestry); a dead owner's claim fails there, because its
-/// attested start identity no longer matches the live process. Raising the
-/// mark would also refuse a new owner's Stop whose hook read its clock just
-/// before this inspect. The clear is persisted before the inspect answers.
+/// The exit does not raise the sequence mark. The owner's later claim fails
+/// instead before the lock, in [`attest_hook_reporter`], when the peer cannot
+/// be attested, or under it, in `validate_hook_process` via
+/// [`hook_claim_valid`], when the start identity or managed ancestry is gone —
+/// the case of an owner that died while the claim waited for this lock.
+/// Raising the mark would also refuse a new owner's Stop whose hook read its
+/// clock just before this inspect. The clear is persisted before the answer.
 async fn clear_exited_owner(shared: &Shared, state: &mut State) -> Result<(), ControlError> {
     let Some(owner) = state.journal.background_owner.clone() else {
         return Ok(());
@@ -4948,10 +4948,9 @@ async fn apply_subagent_snapshot(
     }
     admitted_subagent_rule(admitted)?;
     let candidates = background_candidates(shared, &request);
-    let claimed = JournaledReporter::from(attested.subject());
     let claim = SnapshotClaim {
         provider: &request.provider,
-        reporter: claimed,
+        reporter: JournaledReporter::from(attested.subject()),
         sequence: request.sequence,
         tasks: &request.tasks,
     };
@@ -4967,7 +4966,7 @@ async fn apply_subagent_snapshot(
     // The background snapshot is replaced only by the active agent's report,
     // only in sequence order, and only within the item bound. Each refusal is
     // logged with its reason and leaves the stored snapshot untouched.
-    let applied = apply_background(shared, &mut journal, &request, candidates, occurred_at_ms);
+    let applied = apply_background(shared, &mut journal, claim, candidates, occurred_at_ms);
     let background_changed = applied.is_some();
 
     if reconciled || background_changed {
@@ -5064,37 +5063,38 @@ fn report_background_clear(
     }
 }
 
-/// Replaces the background snapshot of `journal` with the one `request` reports.
+/// Replaces the background snapshot of `journal` with the one `claim` reports.
 ///
-/// The snapshot belongs to the process that reported it, so any admitted
-/// report replaces the stored one: it must be newer than the applied mark and
-/// within [`BACKGROUND_MAX_ITEMS`]. A refusal is logged with its reason and
-/// leaves `journal` untouched. On success the sequence mark moves to
-/// `request.sequence`, the reporter becomes the owner, and the returned tuple
-/// holds the new revision, the item count and the kind summary. An item keeps
-/// its `first_seen_ms` only when the same process reported it before.
+/// The snapshot belongs to the reported process, so any admitted report
+/// replaces the stored one: it must be newer than the applied mark and within
+/// [`BACKGROUND_MAX_ITEMS`]. A refusal is logged with its reason and leaves
+/// `journal` untouched. On success the mark moves to `claim.sequence` and the
+/// attested reporter, never the wire request's copy of the pair, becomes the
+/// owner; the returned tuple holds the new revision, the item count and the
+/// kind summary. An item keeps its `first_seen_ms` from the same process.
 fn apply_background(
     shared: &Shared,
     journal: &mut JournalRecord,
-    request: &SnapshotRequest,
+    claim: SnapshotClaim<'_>,
     candidates: Vec<Candidate>,
     occurred_at_ms: u64,
 ) -> Option<(u64, usize, String)> {
     // `active_identity.expires_at` is not checked here: it bounds a claim's
     // retries, while the snapshot belongs to the process that reported it.
-    let refusal = if request.sequence <= journal.background_sequence {
+    let refusal = if claim.sequence <= journal.background_sequence {
         Some("stale_sequence")
-    } else if request.tasks.len() > BACKGROUND_MAX_ITEMS {
+    } else if claim.tasks.len() > BACKGROUND_MAX_ITEMS {
         Some("too_many_items")
     } else {
         None
     };
     if let Some(reason) = refusal {
-        log_background_ignored(shared, reason, request.sequence, request.tasks.len());
+        log_background_ignored(shared, reason, claim.sequence, claim.tasks.len());
         return None;
     }
+    let reporter = claim.reporter;
     let same_owner = journal.background_owner.as_ref().is_some_and(|owner| {
-        owner.pid == request.pid && owner.start_identity == request.start_identity.to_string()
+        owner.pid == reporter.pid() && owner.start_identity == reporter.start_identity().to_string()
     });
     let previous = if same_owner {
         journal.background.as_ref()
@@ -5103,10 +5103,10 @@ fn apply_background(
     };
     let items = background::build_items(candidates, previous, occurred_at_ms);
     journal.background_revision = journal.background_revision.saturating_add(1);
-    journal.background_sequence = background::clamp_mark(request.sequence);
+    journal.background_sequence = background::clamp_mark(claim.sequence);
     journal.background_owner = Some(BackgroundOwner {
-        pid: request.pid,
-        start_identity: request.start_identity.to_string(),
+        pid: reporter.pid(),
+        start_identity: reporter.start_identity().to_string(),
     });
     let kinds = background::kind_summary(&items);
     let applied = (journal.background_revision, items.len(), kinds);
