@@ -139,7 +139,7 @@ spelling of an earlier version is accepted any more.
 Notification hooks deliver through the worker socket when
 `POHUNEK_WORKER_SOCKET_PATH` is set and fall back to the daemon socket otherwise;
 the worker's `notification_create` and `prompt_accepted` hook requests are additive to the private
-worker protocol, so a worker that predates them simply refuses them. Managed hook assets carry `POHUNEK_INTEGRATION_VERSION=20` and send the `{minimum, maximum}` range of the protocol their session launched with; installed hooks of an earlier version keep working unchanged on protocol 5 sessions.
+worker protocol, so a worker that predates them simply refuses them. Managed hook assets carry `POHUNEK_INTEGRATION_VERSION=21` and send the `{minimum, maximum}` range of the protocol their session launched with; installed hooks of an earlier version keep working unchanged on protocol 5 sessions.
 
 Clients should call `daemon.health` after opening a control connection to learn
 the daemon build version and protocol version, but `daemon.health` is not a
@@ -4041,7 +4041,7 @@ reporting after a daemon upgrade to protocol 5 (its hooks announce `4..=4` and
 are refused) until it is relaunched. `pid` is the OS process id for the active nested agent. When present, the daemon
 binds the active claim to that process and clears the claim when procwatch sees
 the process exit. The shipped integration state hooks use
-`POHUNEK_INTEGRATION_VERSION=20`, run their interpreter in isolated mode (`-I`,
+`POHUNEK_INTEGRATION_VERSION=21`, run their interpreter in isolated mode (`-I`,
 so the session working directory never shadows the standard library), read the
 worker instance from `POHUNEK_WORKER_INSTANCE_ID`, read
 provider JSON through a bounded direct pipe without staging it on disk, and send the hook process's parent PID on
@@ -4730,9 +4730,17 @@ Reason codes, with their `detail` values:
 - `worker_unreachable`: connecting to the worker socket failed (`detail` is
   the errno name);
 - `worker_timeout`: the worker did not accept or answer within the report
-  budget. For the identity report and the Claude release that budget is the
-  announced retry deadline when the daemon announced a retry policy, and the
-  0.5 s socket timeout otherwise; the daemon fallback keeps 0.5 s;
+  budget. Per action, the budget is the remaining announced retry deadline
+  when the daemon announced a retry policy (and the 0.5 s socket timeout
+  otherwise, with no resend) for the identity report, the Claude release and
+  the async Codex `model-request-pre`/`model-request-post` claims, because
+  those hooks block nothing while a report whose reporter has exited is
+  refused by the worker; the synchronous claims (Codex and Claude
+  `subagent-start`/`subagent-stop`, Claude `prompt-submit`, the Claude
+  turn-end snapshot and its identity repeat) keep the 0.5 s socket bound
+  even with a policy, because they block the provider's next step and a
+  multi-second wait under load would add visible latency; the daemon
+  fallback keeps 0.5 s;
 - `worker_closed`: no usable answer line; `detail` is an errno name, `empty`
   or `malformed`;
 - `worker_refused`: the worker answered without `ok: true`;

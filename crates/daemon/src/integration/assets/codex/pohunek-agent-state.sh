@@ -3,7 +3,7 @@
 # managed by pohunek; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # POHUNEK_INTEGRATION_ID=@POHUNEK_AGENT_ID@
-# POHUNEK_INTEGRATION_VERSION=20
+# POHUNEK_INTEGRATION_VERSION=21
 #
 # Session and subagent lifecycle hook: report active-agent identity, capture the
 # native session id for direct-session resume, and journal sanitized child state.
@@ -429,6 +429,13 @@ def worker_wait_timeout():
     return max(SOCKET_TIMEOUT_SECS, retry[0] - (time.monotonic() - invocation_start))
 
 
+# Socket bound for a synchronous subagent claim: SubagentStart/Stop are
+# awaited by the provider, so waiting out a retry deadline would add
+# seconds of visible latency when the worker is busy. The claim is sent
+# once and never resent.
+SYNC_SOCKET_TIMEOUT_SECS = SOCKET_TIMEOUT_SECS
+
+
 def send_worker(request, timeout=SOCKET_TIMEOUT_SECS):
     answer = exchange(worker_socket_path, request, "worker", timeout)
     if answer is None:
@@ -469,7 +476,7 @@ def send_worker_identity():
     return send_worker(request, worker_wait_timeout())
 
 
-def send_worker_subagent(request_type, outcome="completed"):
+def send_worker_subagent(request_type, outcome="completed", timeout=SYNC_SOCKET_TIMEOUT_SECS):
     problem = worker_route_problem()
     if problem is not None:
         trace(*problem)
@@ -497,7 +504,7 @@ def send_worker_subagent(request_type, outcome="completed"):
         request["parent_id"] = parent_id if isinstance(parent_id, str) else None
     else:
         request["outcome"] = outcome
-    send_worker(request)
+    send_worker(request, timeout)
 
 
 def send_request(method, params, suffix):
@@ -602,10 +609,15 @@ if action in (ACTION_MODEL_REQUEST_PRE, ACTION_MODEL_REQUEST_POST):
     # `agent_id` is the root's and is not a subagent claim, so it leaves no trace.
     if input_problem is None and not hook_input.get("agent_id"):
         raise SystemExit(0)
+    # Both model-request events are registered async, so this hook blocks
+    # nothing: it waits on the same connection for the worker's answer up to
+    # the remaining announced retry deadline and never resends.
     if action == ACTION_MODEL_REQUEST_PRE:
-        send_worker_subagent("subagent_start")
+        send_worker_subagent("subagent_start", timeout=worker_wait_timeout())
     elif hook_input.get("status") in MODEL_REQUEST_ENDED:
-        send_worker_subagent("subagent_stop", hook_input["status"])
+        send_worker_subagent(
+            "subagent_stop", hook_input["status"], timeout=worker_wait_timeout()
+        )
     raise SystemExit(0)
 
 def once(build):

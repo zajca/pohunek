@@ -3,7 +3,7 @@
 # managed by pohunek; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # POHUNEK_INTEGRATION_ID=@POHUNEK_AGENT_ID@
-# POHUNEK_INTEGRATION_VERSION=20
+# POHUNEK_INTEGRATION_VERSION=21
 #
 # Session and subagent lifecycle hook: report active-agent identity, capture the
 # agent's native session id for direct-session resume, release active-agent
@@ -774,6 +774,13 @@ def worker_wait_timeout():
     return max(SOCKET_TIMEOUT_SECS, retry[0] - (time.monotonic() - invocation_start))
 
 
+# Socket bound for a synchronous worker claim: SubagentStart/Stop, the
+# prompt-submit report and the turn-end snapshot are awaited by the
+# provider, so waiting out a retry deadline would add seconds of visible
+# latency when the worker is busy. Each claim is sent once, never resent.
+SYNC_SOCKET_TIMEOUT_SECS = SOCKET_TIMEOUT_SECS
+
+
 def send_worker(request, timeout=SOCKET_TIMEOUT_SECS):
     answer = exchange(worker_socket_path, request, "worker", timeout)
     if answer is None:
@@ -811,7 +818,9 @@ def send_worker_hook(request_type, timeout=SOCKET_TIMEOUT_SECS):
             "native_reference": native_reference if reference_kind in ("id", "path") else None,
         })
         # The worker reads the source only to clear a background snapshot on
-        # startup or resume; the key is absent for any other value.
+        # startup or resume; the key is absent for any other value. The
+        # turn-end repeat of this report keeps the synchronous bound, so a
+        # Stop hook never waits out the deadline at every turn end.
         source = hook_input.get("source")
         if isinstance(source, str) and source in SESSION_SOURCES:
             request["session_source"] = source
@@ -825,7 +834,7 @@ def send_worker_hook(request_type, timeout=SOCKET_TIMEOUT_SECS):
     return send_worker(request, timeout)
 
 
-def send_worker_subagent(request_type):
+def send_worker_subagent(request_type, timeout=SYNC_SOCKET_TIMEOUT_SECS):
     problem = worker_route_problem()
     if problem is not None:
         trace(*problem)
@@ -853,7 +862,7 @@ def send_worker_subagent(request_type):
         request["parent_id"] = parent_id if isinstance(parent_id, str) else None
     else:
         request["outcome"] = "completed"
-    send_worker(request)
+    send_worker(request, timeout)
 
 
 def send_worker_snapshot(tasks):
@@ -869,7 +878,7 @@ def send_worker_snapshot(tasks):
         "start_identity": start_identity,
         "sequence": sequence,
         "tasks": tasks,
-    })
+    }, SYNC_SOCKET_TIMEOUT_SECS)
 
 
 def send_worker_prompt():
@@ -892,7 +901,7 @@ def send_worker_prompt():
         "expires_at": (
             datetime.now(timezone.utc) + timedelta(seconds=IDENTITY_TTL_SECS)
         ).isoformat().replace("+00:00", "Z"),
-    })
+    }, SYNC_SOCKET_TIMEOUT_SECS)
 
 
 def send_request(method, params, suffix):
@@ -992,10 +1001,10 @@ if action == ACTION_STOP:
     # ordered by `sequence`, and it recovers a SessionStart report that was lost
     # because the agent killed that hook. The worker is the only route.
     if native_session_id:
-        # The repeat keeps the socket timeout: it is the backstop for a lost
-        # SessionStart report, and a Stop hook must not wait out the budget at
-        # every turn end.
-        send_worker_hook("identity_report")
+        # The repeat keeps the synchronous bound: it is the backstop for a
+        # lost SessionStart report, and a Stop hook must not wait out the
+        # deadline at every turn end.
+        send_worker_hook("identity_report", SYNC_SOCKET_TIMEOUT_SECS)
     if input_problem is not None:
         trace(*input_problem)
         raise SystemExit(0)
