@@ -3111,7 +3111,7 @@ async fn an_attached_client_keeps_receiving_output_while_its_large_paste_waits_f
          head -c {PENDING_OUTPUT_BYTES} /dev/zero | tr '\\0' y; \
          printf '\\n%s\\n' '{pending}'; \
          while [ ! -e '{drain_gate}' ]; do sleep 0.05; done; \
-         head -c {LARGE_PASTE_BYTES} >/dev/null; \
+         dd bs=1 count={LARGE_PASTE_BYTES} 2>/dev/null >/dev/null; \
          printf '%s\\n' '{drained}'; sleep 30",
         output_gate = output_gate.display(),
         drain_gate = drain_gate.display(),
@@ -8607,7 +8607,9 @@ const DRAIN_CLIENT_SEND_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Starts a session whose program puts the terminal in raw mode, prints
 /// `READY`, waits for a line on a fifo and then copies `DRAIN_PAYLOAD_BYTES`
-/// of its input to a file. Returns the fifo and the file.
+/// of its input to a file. The copy counts bytes exactly with `dd bs=1`: a BSD
+/// `head -c` reads a whole block and would drop the bytes behind the count
+/// (issue #2694). Returns the fifo and the file.
 async fn spawn_gated_reader(
     socket: &TestSocket,
 ) -> (
@@ -8624,7 +8626,7 @@ async fn spawn_gated_reader(
         .expect("run mkfifo");
     assert!(made.success(), "create the gate fifo");
     let script = format!(
-        "stty raw -echo; printf 'READY\\n'; read _ < \"$1\"; head -c {DRAIN_PAYLOAD_BYTES} > \"$2\""
+        "stty raw -echo; printf 'READY\\n'; read _ < \"$1\"; dd bs=1 count={DRAIN_PAYLOAD_BYTES} 2>/dev/null > \"$2\""
     );
     let config = SessionRegistryConfig {
         shell_command: ShellCommand::new(

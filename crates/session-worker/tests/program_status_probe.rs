@@ -104,7 +104,7 @@ fn dump(output: &str, number: usize) -> String {
 /// Shell fragment that reads `count` bytes and prints them as `DUMP<n>:<hex>:END<n>`.
 fn read_dump(number: usize, count: usize) -> String {
     format!(
-        "printf 'DUMP{number}:'; head -c {count} | od -An -v -tx1 | tr -d ' \\n'; printf ':END{number}\\n'; "
+        "printf 'DUMP{number}:'; dd bs=1 count={count} 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'; printf ':END{number}\\n'; "
     )
 }
 
@@ -140,7 +140,7 @@ async fn a_probe_split_across_reads_is_answered() {
     // The second half is printed only after the test saw the first half in the
     // output, so it reaches the worker in a later read.
     let script = format!(
-        "stty raw -echo; printf '\\033]7501'; head -c 1 >/dev/null; \
+        "stty raw -echo; printf '\\033]7501'; dd bs=1 count=1 2>/dev/null >/dev/null; \
          printf ';?\\033\\\\'; {}",
         read_dump(1, REPLY_BYTES)
     );
@@ -242,7 +242,7 @@ async fn a_probe_reply_lands_while_a_paced_plan_delay_runs() {
     // inside its delay and holds no input lock, so each probe is answered at
     // once and the dumps complete without the plan finishing.
     let script = format!(
-        "stty raw -echo; head -c 1 >/dev/null; printf '{PROBE_ST}'; printf P1; {dump1} \
+        "stty raw -echo; dd bs=1 count=1 2>/dev/null >/dev/null; printf '{PROBE_ST}'; printf P1; {dump1} \
          printf 'x{PROBE_ST}P2'; {dump2}",
         dump1 = read_dump(1, REPLY_BYTES),
         dump2 = read_dump(2, 1)
@@ -294,7 +294,7 @@ async fn a_probe_reply_stuck_behind_a_full_pty_never_blocks_output() {
     let script = format!(
         "stty raw echo; printf READY; while [ ! -e '{gate}' ]; do :; done; \
          stty -echo; printf '{PROBE_ST}'; printf P1; \
-         printf 'DUMP1:'; head -c {total} | tr -d z | od -An -v -tx1 | tr -d ' \\n'; printf ':END1\\n'",
+         printf 'DUMP1:'; dd bs=1 count={total} 2>/dev/null | tr -d z | od -An -v -tx1 | tr -d ' \\n'; printf ':END1\\n'",
         gate = gate.display(),
         total = STUCK_WRITE_BYTES + REPLY_BYTES
     );
@@ -360,7 +360,7 @@ async fn first_byte_after_a_refused_probe(script_head: &str, foreground: &[Proce
     let cwd = tempdir().expect("temp dir");
     let script = format!(
         "{script_head}stty -echo raw; printf '{PROBE_ST}'; printf READY; \
-         first=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); printf 'FIRST:%s:ENDFIRST' \"$first\""
+         first=$(dd bs=1 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'); printf 'FIRST:%s:ENDFIRST' \"$first\""
     );
     let pty = spawn_listing(&script, cwd.path(), false, foreground);
 

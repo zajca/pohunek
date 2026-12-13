@@ -4894,8 +4894,13 @@ mod tests {
     /// Input larger than the kernel's PTY queues is written in full.
     #[tokio::test]
     async fn input_beyond_the_pty_queue_waits_for_room() {
-        let script =
-            format!("stty raw -echo && printf ready && head -c {OVERSIZED_INPUT_BYTES} >/dev/null");
+        // `dd bs=1` counts the bytes it reads exactly, while a BSD `head -c`
+        // reads a whole block and drops what it was not asked for, so the
+        // child would consume fewer bytes than the test wrote (issue #2694).
+        let script = format!(
+            "stty raw -echo && printf ready && \
+             dd bs=1 count={OVERSIZED_INPUT_BYTES} 2>/dev/null >/dev/null"
+        );
         let cwd = crate::test_support::child_cwd();
         let pty = spawn(shell(&script, cwd.path()));
         let mut output = pty.subscribe_output(None).expect("subscribe");

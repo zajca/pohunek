@@ -79,7 +79,7 @@ printf '  ? for shortcuts'
 emit() {{ if [ "$mode" = records ]; then printf '\033]7501;state=%s:app={APP}\033\\' "$1"; fi; }}
 emit idle
 if [ "$mode" = typed ]; then
-  head -c 2 | od -An -v -tx1 | tr -d ' \n' > "$dir/typed.hex"
+  dd bs=1 count=2 2>/dev/null | od -An -v -tx1 | tr -d ' \n' > "$dir/typed.hex"
   exec sleep 600
 fi
 exec 3<> "$dir/cmd"
@@ -91,15 +91,15 @@ run() {{
     d) emit done ;;
     b) printf '\033]7501;state=blocked:app={APP}:kind=permission\033\\' ;;
     s) if [ "$mode" = records ]; then printf '\033]7501;state=working:app={APP}\033\\\033]7501;state=done:app={APP}\033\\'; fi ;;
-    t) emit working; head -c 1 <&3 > /dev/null; emit done ;;
+    t) emit working; dd bs=1 count=1 2>/dev/null <&3 > /dev/null; emit done ;;
     q) exit 0 ;;
   esac
 }}
 while :; do
   if [ "$source" = fifo ]; then
-    run "$(head -c 1 <&3)"
+    run "$(dd bs=1 count=1 2>/dev/null <&3)"
   else
-    c=$(head -c 1)
+    c=$(dd bs=1 count=1 2>/dev/null)
     if [ "$c" = "$cr" ]; then
       run "$(printf '%s' "$pending" | tr -d '\033' | sed 's/\[20[01]~//g' | cut -c1)"
       pending=

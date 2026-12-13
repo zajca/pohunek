@@ -10066,7 +10066,7 @@ mod tests {
         config.answer_program_status_probe = true;
         let script = format!(
             "stty raw -echo; printf '\\033]7501;?\\033\\\\'; printf ARMED; printf 'DUMP:'; \
-             head -c {count} | od -An -v -tx1 | tr -d ' \\n'; printf ':END'; cat >/dev/null"
+             dd bs=1 count={count} 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'; printf ':END'; cat >/dev/null"
         );
         let pty = super::spawn_pty(
             crate::Command {

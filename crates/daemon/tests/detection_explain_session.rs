@@ -72,7 +72,7 @@ fn arm(byte: char, lines: &[&str]) -> String {
 /// first and may answer the package's version probe.
 fn screen_script(prelude: &str, arms: &str) -> String {
     format!(
-        "#!/bin/sh\n{prelude}exec 3<> \"$1/cmd\"\nprintf 'ready\\r\\n'\nwhile :; do\n  c=$(head -c 1 <&3)\n  case \"$c\" in\n{arms}  esac\ndone\n"
+        "#!/bin/sh\n{prelude}exec 3<> \"$1/cmd\"\nprintf 'ready\\r\\n'\nwhile :; do\n  c=$(dd bs=1 count=1 2>/dev/null <&3)\n  case \"$c\" in\n{arms}  esac\ndone\n"
     )
 }
 
