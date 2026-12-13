@@ -2049,6 +2049,11 @@ fn resolve_recovery_note(
 /// a profile file. A malformed manifest fails the profile closed (`invalid_profile`)
 /// rather than panicking the daemon; an empty-rule manifest is accepted (it parses
 /// fine and simply disables detection).
+///
+/// The refusal names the parse failure's kind, numbers and, for a TOML error,
+/// its line and column, through `ManifestError::diagnostic`. The error's own
+/// `Display` is never used: it quotes the offending source line, which carries
+/// the manifest's rule ids and matcher values.
 fn resolve_manifest(
     name: &str,
     dir: &Path,
@@ -2058,8 +2063,12 @@ fn resolve_manifest(
         return Ok(None);
     };
     let content = read_manifest_text(name, dir, manifest_name)?;
-    let manifest = Manifest::parse_str(&content)
-        .map_err(|err| invalid_profile(name, &format!("manifest '{manifest_name}': {err}")))?;
+    let manifest = Manifest::parse_str(&content).map_err(|err| {
+        invalid_profile(
+            name,
+            &format!("manifest '{manifest_name}': {}", err.diagnostic(&content)),
+        )
+    })?;
     Ok(Some(ManifestSource {
         manifest,
         text: content,

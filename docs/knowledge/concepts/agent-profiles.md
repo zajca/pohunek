@@ -22,8 +22,10 @@ host override manifests through the same bounded, contained loader used at
 launch. A configured profile's valid override takes precedence over its base
 runtime manifest; an empty override is valid and disables detection. A missing
 or malformed referenced override fails its profile check, while an invalid
-unreferenced override is a warning. Doctor details never include manifest
-contents or host paths.
+unreferenced override is a warning. A launch through a profile whose override
+manifest does not parse is refused with `invalid_profile`, which names the
+failure's line and column. Neither a doctor detail nor a refusal quotes a host
+override's contents or its host path.
 
 The assistant should run on a capable coding-agent runtime. The design ranking
 prefers a user-defined `pohunek-assistant` profile when available, then `codex`,
