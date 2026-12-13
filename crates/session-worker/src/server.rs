@@ -61,7 +61,9 @@ mod launch_claim;
 #[cfg(test)]
 use hook_dispatch::serve_identity_hook_with_probe;
 use hook_dispatch::{serve_identity_hook, SnapshotRequest, SnapshotTask};
-use hook_peer::{hook_claim_valid, AttestedReporter, Reporter};
+use hook_peer::{
+    hook_claim_valid, identity_pins, reporter_exited, AttestedReporter, JournaledReporter,
+};
 
 use launch_claim::verify_launch_claim;
 #[cfg(test)]
@@ -1453,11 +1455,12 @@ async fn inspect_request(
 /// the snapshot, because the owner may still be alive.
 ///
 /// The exit does not raise the sequence mark. Under the lock,
-/// [`hook_claim_valid`] consumes the attested subject and validates it with
-/// `validate_hook_process` (start identity plus managed-tree ancestry); a
-/// dead owner claim fails there. Raising the mark would also refuse a new
-/// owner's Stop whose hook read its clock just before this inspect. The clear
-/// is persisted before the inspect answers.
+/// [`hook_claim_valid`] consumes the attested subject of a later hook claim
+/// and validates it with `validate_hook_process` (start identity plus
+/// managed-tree ancestry); a dead owner's claim fails there, because its
+/// attested start identity no longer matches the live process. Raising the
+/// mark would also refuse a new owner's Stop whose hook read its clock just
+/// before this inspect. The clear is persisted before the inspect answers.
 async fn clear_exited_owner(shared: &Shared, state: &mut State) -> Result<(), ControlError> {
     let Some(owner) = state.journal.background_owner.clone() else {
         return Ok(());
@@ -4819,7 +4822,7 @@ async fn apply_subagent_snapshot(
     }
     admitted_subagent_rule(admitted)?;
     let candidates = background_candidates(shared, &request);
-    let claimed = attested.subject();
+    let claimed = JournaledReporter::from(attested.subject());
     let claim = SnapshotClaim {
         provider: &request.provider,
         reporter: claimed,
@@ -5843,12 +5846,12 @@ impl OrphanStops {
 #[derive(Debug, Default)]
 struct IdentityMarks {
     /// `(reporter, newest accepted sequence)`.
-    marks: Vec<(Reporter, u64)>,
+    marks: Vec<(JournaledReporter, u64)>,
 }
 
 impl IdentityMarks {
     /// Newest accepted sequence of `reporter`, if it has a mark.
-    fn get(&self, reporter: Reporter) -> Option<u64> {
+    fn get(&self, reporter: JournaledReporter) -> Option<u64> {
         self.marks
             .iter()
             .find(|(process, _)| *process == reporter)
@@ -5856,7 +5859,7 @@ impl IdentityMarks {
     }
 
     /// Number of marks of processes `pinned` does not name.
-    fn unpinned(&self, pinned: &[Reporter]) -> usize {
+    fn unpinned(&self, pinned: &[JournaledReporter]) -> usize {
         self.marks
             .iter()
             .filter(|(process, _)| !pinned.contains(process))
@@ -5868,10 +5871,10 @@ impl IdentityMarks {
     /// is reached.
     fn make_room(
         &mut self,
-        reporter: Reporter,
-        pinned: &[Reporter],
+        reporter: JournaledReporter,
+        pinned: &[JournaledReporter],
         capacity: usize,
-        exited: impl Fn(Reporter) -> bool,
+        exited: impl Fn(JournaledReporter) -> bool,
     ) -> bool {
         if pinned.contains(&reporter) || self.get(reporter).is_some() {
             return true;
@@ -5888,7 +5891,7 @@ impl IdentityMarks {
     ///
     /// Callers admit `reporter` with [`Self::make_room`] first, so the bound
     /// holds.
-    fn record(&mut self, reporter: Reporter, sequence: u64) {
+    fn record(&mut self, reporter: JournaledReporter, sequence: u64) {
         match self
             .marks
             .iter_mut()
@@ -5898,24 +5901,6 @@ impl IdentityMarks {
             None => self.marks.push((reporter, sequence)),
         }
     }
-}
-
-/// The processes whose identity marks are pinned: the PTY root and, once
-/// established, the launch process.
-fn identity_pins(root: &ProcessIdentity, launch: Option<&LaunchIdentity>) -> Vec<Reporter> {
-    [
-        Some((root.pid, root.start_identity.as_str())),
-        launch.map(|launch| (launch.process.pid, launch.process.start_identity.as_str())),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|(pid, start_identity)| {
-        start_identity
-            .parse()
-            .ok()
-            .map(|start_identity| Reporter::journaled(pid, start_identity))
-    })
-    .collect()
 }
 
 /// Whether `reporter` may be given an identity mark, logging a refusal of
@@ -5929,8 +5914,8 @@ fn admit_reporter(
     shared: &Shared,
     operation: &'static str,
     marks: &mut IdentityMarks,
-    reporter: Reporter,
-    pinned: &[Reporter],
+    reporter: JournaledReporter,
+    pinned: &[JournaledReporter],
     peer: &PeerContext,
 ) -> bool {
     let admitted = marks.make_room(
@@ -5950,22 +5935,6 @@ fn admit_reporter(
     admitted
 }
 
-/// Whether `reporter` has exited, or its pid names a different process.
-///
-/// An exited process its parent has not reaped yet keeps its identity but
-/// can never report again, so it counts as exited. A failed inspection counts
-/// as alive, so an uncertain answer keeps the mark.
-fn reporter_exited(reporter: Reporter) -> bool {
-    let identity = OsProcessIdentity {
-        pid: reporter.pid(),
-        start_identity: StartIdentity::new(reporter.start_identity()),
-    };
-    match HostInspector::new().is_running(identity) {
-        Ok(running) => !running,
-        Err(_error) => false,
-    }
-}
-
 /// Unjournaled evidence about one journaled subagent.
 #[derive(Debug)]
 struct SubagentWitness {
@@ -5973,7 +5942,7 @@ struct SubagentWitness {
     id: String,
     /// Process whose start claim opened, reopened, or advanced the current
     /// run.
-    reporter: Reporter,
+    reporter: JournaledReporter,
     /// Greatest sequence of a snapshot that listed the subagent.
     listed_at: Option<u64>,
 }
@@ -5994,7 +5963,7 @@ struct SubagentWitness {
 struct SubagentEvidence {
     entries: Vec<SubagentWitness>,
     /// `(provider, reporter, sequence)`, least recently reporting first.
-    snapshots: VecDeque<(String, Reporter, u64)>,
+    snapshots: VecDeque<(String, JournaledReporter, u64)>,
 }
 
 impl SubagentEvidence {
@@ -6007,7 +5976,7 @@ impl SubagentEvidence {
 
     /// Records `reporter` as the process whose start opened, reopened, or
     /// advanced the subagent's current run.
-    fn record_start(&mut self, provider: &str, id: &str, reporter: Reporter) {
+    fn record_start(&mut self, provider: &str, id: &str, reporter: JournaledReporter) {
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -6044,7 +6013,7 @@ impl SubagentEvidence {
 
     /// Greatest snapshot sequence `reporter` reported for `provider`, if
     /// remembered.
-    fn last_snapshot(&self, provider: &str, reporter: Reporter) -> Option<u64> {
+    fn last_snapshot(&self, provider: &str, reporter: JournaledReporter) -> Option<u64> {
         self.snapshots
             .iter()
             .find(|(known, process, _)| known == provider && *process == reporter)
@@ -6055,7 +6024,7 @@ impl SubagentEvidence {
     ///
     /// The reporter becomes the most recent one; the least recent is
     /// forgotten beyond [`SNAPSHOT_REPORTER_CAPACITY`].
-    fn record_snapshot(&mut self, provider: &str, reporter: Reporter, sequence: u64) {
+    fn record_snapshot(&mut self, provider: &str, reporter: JournaledReporter, sequence: u64) {
         let position = self
             .snapshots
             .iter()
@@ -6085,7 +6054,7 @@ impl SubagentEvidence {
 #[derive(Debug, Clone, Copy)]
 struct SnapshotClaim<'a> {
     provider: &'a str,
-    reporter: Reporter,
+    reporter: JournaledReporter,
     sequence: u64,
     tasks: &'a [SnapshotTask],
 }
@@ -6592,7 +6561,7 @@ const fn wire_subagent_phase(phase: JournalSubagentPhase) -> WireSubagentPhase {
 fn identity_sequence_is_fresh(
     journal: &JournalRecord,
     marks: &IdentityMarks,
-    reporter: Reporter,
+    reporter: JournaledReporter,
     sequence: u64,
 ) -> bool {
     let journaled = [
@@ -6623,7 +6592,7 @@ fn identity_sequence_is_fresh(
 }
 
 /// Whether the journaled `process` is the process `reporter`.
-fn is_reporter(process: &ChildIdentity, reporter: Reporter) -> bool {
+fn is_reporter(process: &ChildIdentity, reporter: JournaledReporter) -> bool {
     reporter.is_process(process)
 }
 
@@ -7908,8 +7877,9 @@ mod tests {
         validate_observation_request, validate_terminal_snapshot_dimensions,
         validate_terminal_snapshot_response, write_data_error, write_observation_page,
         write_output_chunks, write_runtime_output_event, write_terminal_chunks, Connection,
-        ControlInputId, DataGrant, IdentityMarks, ObservationGrant, ObservationWaitOutcome,
-        PrefixStream, Reporter, TokenState, WireTerminalSnapshot, ATTACH_INPUT_PREFIX,
+        ControlInputId, DataGrant, IdentityMarks, JournaledReporter, ObservationGrant,
+        ObservationWaitOutcome, PrefixStream, TokenState, WireTerminalSnapshot,
+        ATTACH_INPUT_PREFIX,
     };
     use pohunek_platform::logging::config;
     use pohunek_worker_protocol::{
@@ -9082,7 +9052,7 @@ mod tests {
         });
 
         let marks = IdentityMarks::default();
-        let released = Reporter::journaled(11, 110);
+        let released = JournaledReporter::new(11, 110);
         assert!(!identity_sequence_is_fresh(&journal, &marks, released, 7));
         assert!(!identity_sequence_is_fresh(&journal, &marks, released, 8));
         assert!(identity_sequence_is_fresh(&journal, &marks, released, 9));

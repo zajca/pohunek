@@ -15,20 +15,26 @@
 
 use pohunek_worker_protocol::AncestryMatcher;
 
-use super::{is_descendant, process_start, validate_hook_process, Shared};
+use pohunek_platform::process::{
+    HostInspector as PlatformHostInspector, ProcessIdentity as PlatformProcessIdentity,
+    ProcessInspector as PlatformProcessInspector,
+};
+
+use super::{is_descendant, process_start, validate_hook_process, LaunchIdentity, Shared};
 use crate::identity::{PeerContext, RejectReason};
 use crate::journal::ChildIdentity;
-use crate::WorkerError;
+use crate::{ProcessIdentity, WorkerError};
 
-/// The agent process that reported a hook claim.
+/// The agent process a kernel peer was attested for.
 ///
-/// The fields stay private to this module: [`attest_hook_reporter`] is the
-/// way hook arms get one, from the attested peer. The journaled-state
-/// reconstructions in `super` build one with [`Reporter::journaled`];
-/// `journaled` is visible to every module under `super`, hook dispatch
-/// included, so nothing stops a hook arm from calling it -- hook arms do
-/// not, by convention. A hook arm consumes the [`Reporter`] the attested
-/// peer vouched for.
+/// This type is built in this module only, by [`attest_hook_reporter`],
+/// after the peer checks pass; the fields stay private and there is no
+/// other constructor in the crate, so no code outside the attestation can
+/// produce a `Reporter` from a reported pid and start identity. Hook
+/// authorization consumes a `Reporter` only as the subject of an
+/// [`AttestedReporter`] proof. Reconstructions of journaled state use the
+/// separate [`JournaledReporter`] type, which the authorization paths do
+/// not accept and which cannot be converted back into a `Reporter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Reporter {
     pid: u32,
@@ -36,19 +42,6 @@ pub(super) struct Reporter {
 }
 
 impl Reporter {
-    /// The journaled process paired with the start identity it reported.
-    ///
-    /// The parent module's journaled-state reconstructions use this:
-    /// forwarded claims, identity pins and marks. It is visible to every
-    /// module under `super`, hook dispatch included; hook arms do not call
-    /// it, by convention only -- the compiler does not enforce that.
-    pub(super) const fn journaled(pid: u32, start_identity: u64) -> Self {
-        Self {
-            pid,
-            start_identity,
-        }
-    }
-
     /// Process id of the reporting process.
     pub(super) const fn pid(&self) -> u32 {
         self.pid
@@ -62,6 +55,57 @@ impl Reporter {
     /// Whether the journaled `process` is this reporter.
     pub(super) fn is_process(&self, process: &ChildIdentity) -> bool {
         process.pid == self.pid && process.start_identity == self.start_identity.to_string()
+    }
+}
+
+/// A process reconstructed from journaled or forwarded state, not attested.
+///
+/// Forwarded daemon claims, identity pins and marks, and stored subagent
+/// evidence name their process with this type. It is deliberately not a
+/// `Reporter`: no hook authorization path accepts it, and there is no
+/// conversion from it back to `Reporter` or [`AttestedReporter`], so
+/// journaled state alone can never authorize a hook claim. The one-way
+/// conversion from an attested `Reporter` exists so that, after
+/// attestation, a hook path can store its subject in the marks and
+/// evidence keyed by this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct JournaledReporter {
+    pid: u32,
+    start_identity: u64,
+}
+
+impl JournaledReporter {
+    /// The process identified by this pid and start identity pair.
+    pub(super) const fn new(pid: u32, start_identity: u64) -> Self {
+        Self {
+            pid,
+            start_identity,
+        }
+    }
+
+    /// Process id of the journaled process.
+    pub(super) const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Kernel start identity of the journaled process.
+    pub(super) const fn start_identity(&self) -> u64 {
+        self.start_identity
+    }
+
+    /// Whether the journaled `process` is this reporter.
+    pub(super) fn is_process(&self, process: &ChildIdentity) -> bool {
+        process.pid == self.pid && process.start_identity == self.start_identity.to_string()
+    }
+}
+
+impl From<Reporter> for JournaledReporter {
+    /// The journaled form of an attested reporter, for marks and evidence.
+    fn from(reporter: Reporter) -> Self {
+        Self {
+            pid: reporter.pid,
+            start_identity: reporter.start_identity,
+        }
     }
 }
 
@@ -176,4 +220,41 @@ pub(super) fn hook_claim_valid(
         return false;
     }
     true
+}
+
+/// The processes whose identity marks are pinned: the PTY root and, once
+/// established, the launch process.
+pub(super) fn identity_pins(
+    root: &ProcessIdentity,
+    launch: Option<&LaunchIdentity>,
+) -> Vec<JournaledReporter> {
+    [
+        Some((root.pid, root.start_identity.as_str())),
+        launch.map(|launch| (launch.process.pid, launch.process.start_identity.as_str())),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|(pid, start_identity)| {
+        start_identity
+            .parse()
+            .ok()
+            .map(|start_identity| JournaledReporter::new(pid, start_identity))
+    })
+    .collect()
+}
+
+/// Whether `reporter` has exited, or its pid names a different process.
+///
+/// An exited process its parent has not reaped yet keeps its identity but
+/// can never report again, so it counts as exited. A failed inspection counts
+/// as alive, so an uncertain answer keeps the mark.
+pub(super) fn reporter_exited(reporter: JournaledReporter) -> bool {
+    let identity = PlatformProcessIdentity {
+        pid: reporter.pid(),
+        start_identity: pohunek_platform::process::StartIdentity::new(reporter.start_identity()),
+    };
+    match PlatformHostInspector::new().is_running(identity) {
+        Ok(running) => !running,
+        Err(_error) => false,
+    }
 }

@@ -20,7 +20,7 @@ use super::{
     identity_sequence_is_fresh, is_reporter, log_background_cleared, persist,
     report_background_clear, timestamp, valid_identity_expiry, validate_hook_process,
     validate_scope, ActiveIdentity, ChildIdentity, Connection, ControlCode, ControlError,
-    HookAction, JournalRecord, RejectReason, ReleasedIdentity, Reporter, ResponseKind,
+    HookAction, JournalRecord, JournaledReporter, RejectReason, ReleasedIdentity, ResponseKind,
     RuntimeScope, Shared, State, WireRuntimePhase, AGENT_CHANGED,
 };
 
@@ -90,7 +90,7 @@ fn admit_report(
     connection: &Connection,
     state: &mut State,
     report: &ForwardedActiveReport,
-) -> Result<Reporter, IdentityRejectReason> {
+) -> Result<JournaledReporter, IdentityRejectReason> {
     const OPERATION: &str = "forwarded_identity_report";
     if state.phase != WireRuntimePhase::Running {
         return Err(refuse(
@@ -139,7 +139,7 @@ fn admit_report(
         .ok_or(IdentityRejectReason::PhaseNotRunning)?
         .identity()
         .clone();
-    let reporting = Reporter::journaled(report.process.pid, report.process.start_identity);
+    let reporting = JournaledReporter::new(report.process.pid, report.process.start_identity);
     if validate_hook_process(
         schema.ancestry,
         reporting.pid(),
@@ -199,7 +199,7 @@ async fn commit_report(
     shared: &Shared,
     state: &mut State,
     report: &ForwardedActiveReport,
-    reporting: Reporter,
+    reporting: JournaledReporter,
 ) -> Result<ActiveIdentityOutcome, ControlError> {
     let root = state
         .pty
@@ -274,7 +274,7 @@ async fn commit_release(
         return Ok(reject(IdentityRejectReason::PhaseNotRunning));
     };
     let root = pty.identity().clone();
-    let reporting = Reporter::journaled(release.process.pid, release.process.start_identity);
+    let reporting = JournaledReporter::new(release.process.pid, release.process.start_identity);
     // The journaled owner was validated against the PTY tree when it reported,
     // and a release that names its exact pid and start identity may outlive the
     // process; any other subject must still be a live member of the tree.

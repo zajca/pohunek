@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWrite;
 use tracing::{event, Level};
 
-use super::hook_peer::{attest_hook_reporter, hook_claim_valid};
+use super::hook_peer::{attest_hook_reporter, hook_claim_valid, JournaledReporter};
 use super::launch_claim::verify_launch_claim;
 use pohunek_worker_protocol::{
     is_task_text, is_valid_agent_type, ControlWriter, EventKind, HookAction,
@@ -300,8 +300,13 @@ where
                     ancestry,
                     &attested,
                     root_identity.pid,
-                ) && root_report_from_root(&shared, peer, pid, &root_identity);
-                let reporting = attested.subject();
+                ) && root_report_from_root(
+                    &shared,
+                    peer,
+                    attested.subject().pid(),
+                    &root_identity,
+                );
+                let reporting = JournaledReporter::from(attested.subject());
                 let sequence_valid = identity_sequence_is_fresh(
                     &state.journal,
                     &state.identity_marks,
@@ -348,8 +353,8 @@ where
                     .then(|| {
                         report_background_clear(
                             &state.journal,
-                            pid,
-                            start_identity,
+                            reporting.pid(),
+                            reporting.start_identity(),
                             sequence,
                             session_source.as_deref(),
                             false,
@@ -368,9 +373,9 @@ where
                 let admitted = if process_valid && sequence_valid && (room || beyond_bound) {
                     let mut journal = state.journal.clone();
                     let process = ChildIdentity {
-                        pid,
+                        pid: reporting.pid(),
                         process_group: root_identity.process_group,
-                        start_identity: start_identity.to_string(),
+                        start_identity: reporting.start_identity().to_string(),
                     };
                     journal.record_active_identity(ActiveIdentity {
                         provider: provider.clone(),
@@ -393,8 +398,8 @@ where
                         .or_else(|| {
                             report_background_clear(
                                 &journal,
-                                pid,
-                                start_identity,
+                                reporting.pid(),
+                                reporting.start_identity(),
                                 sequence,
                                 session_source.as_deref(),
                                 true,
@@ -559,7 +564,13 @@ where
                     ancestry,
                     &attested,
                     root_identity.pid,
-                ) && root_report_from_root(&shared, peer, pid, &root_identity);
+                ) && root_report_from_root(
+                    &shared,
+                    peer,
+                    attested.subject().pid(),
+                    &root_identity,
+                );
+                let reporting = JournaledReporter::from(attested.subject());
                 // A `/clear` ends the session and starts it again in the same
                 // process, so only the other reasons end the snapshot's owner.
                 let owner_released = process_valid
@@ -570,9 +581,9 @@ where
                         .background_owner
                         .as_ref()
                         .is_some_and(|owner| {
-                            owner.pid == pid && owner.start_identity == start_identity.to_string()
+                            owner.pid == reporting.pid()
+                                && owner.start_identity == reporting.start_identity().to_string()
                         });
-                let reporting = attested.subject();
                 let pinned = identity_pins(&root_identity, state.journal.launch_identity.as_ref());
                 let fresh = process_valid
                     && identity_sequence_is_fresh(
@@ -736,7 +747,7 @@ where
                     state.subagent_evidence.record_start(
                         &provider,
                         &subagent_id,
-                        attested.subject(),
+                        JournaledReporter::from(attested.subject()),
                     );
                 }
                 if outcome == SubagentOutcome::Applied {
