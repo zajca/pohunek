@@ -552,13 +552,20 @@ impl SessionRegistry {
     /// consuming it.
     ///
     /// The redeem path peeks with this before redeeming so a refused redeem
-    /// leaves the token live for its legitimate redeemer within the TTL.
+    /// leaves the token live for its legitimate redeemer within the TTL. An
+    /// expired token is not a pending token: it is pruned (which releases its
+    /// ownership claim) and reported as absent, so the redeem answers the typed
+    /// `attach_not_found`/`attach_expired` instead of turning expiry into a
+    /// rights decision on a stream that no longer exists.
     pub async fn pending_attach_session_id(&self, stream_id: &str) -> Option<SessionId> {
+        self.prune_expired_pending_attaches().await;
+        let now = tokio::time::Instant::now();
         self.inner
             .pending_attaches
             .lock()
             .await
             .get(stream_id)
+            .filter(|pending| pending.expires_at > now)
             .map(|pending| pending.session_id.clone())
     }
 

@@ -349,8 +349,10 @@ pub(crate) async fn dispatch_control_line(
             // Redeem runs the same target rule mint ran, on the redeeming
             // connection's class, against the pending token's session. The
             // lookup only peeks: a refused redeem leaves the token live for
-            // its legitimate redeemer within the TTL. An unknown or expired
-            // id passes through to the existing typed refusal in redeem.
+            // its legitimate redeemer within the TTL. It also prunes expired
+            // tokens, so an unknown or expired id passes through to the
+            // existing typed refusal in redeem rather than becoming a rights
+            // decision.
             if let Some(session_id) = state.sessions.pending_attach_session_id(stream_id).await {
                 let class = caller_class(state).await;
                 if let Err(denial) = state

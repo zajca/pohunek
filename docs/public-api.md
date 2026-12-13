@@ -5734,7 +5734,9 @@ Attach stream rules:
   parsed or guessed. Entropy failure refuses the mint with typed
   `attach_stream_id_unavailable`. The redeem connection is rights-checked
   against the stream's session like `session.attach`; a denied redeem returns
-  `session_right_denied` and does not consume the stream.
+  `session_right_denied` and does not consume the stream. An expired token is
+  not a pending stream: it answers the typed `attach_not_found` or
+  `attach_expired` and is never a rights refusal.
 - If redemption fails, the daemon replies with a normal error response on the
   second connection and does not switch to raw byte mode.
 - After successful redemption, bytes are opaque. Clients must not assume UTF-8.

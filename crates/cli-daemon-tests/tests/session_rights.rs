@@ -1164,6 +1164,32 @@ fn a_session_cannot_redeem_an_attach_token_outside_its_tree() {
     scenario.finish();
 }
 
+/// Row 18 of #2809, the expired half of row 13: an expired token is not a
+/// pending stream, so an out-of-tree caller gets the typed token error and
+/// never a rights refusal that would treat the dead id as a live one.
+#[test]
+fn an_expired_attach_token_is_not_a_rights_refusal() {
+    let scenario = Scenario::start();
+    let manager = scenario.spawn(AGENT_PROFILE, "manager", None);
+    let w1 = scenario.spawn(AGENT_PROFILE, "worker-one", Some(&manager));
+    let w2 = scenario.spawn(AGENT_PROFILE, "worker-two", Some(&manager));
+
+    // The daemon's default attach token TTL is 10 s, so waiting past it leaves
+    // the token expired but still in the pending map when the prelude arrives.
+    let expired = mint_token(&scenario, &w2);
+    std::thread::sleep(std::time::Duration::from_secs(12));
+
+    let reply = session_exchange(&scenario, &w1, &attach_prelude(&expired));
+    assert!(
+        reply.contains("attach_not_found") || reply.contains("attach_expired"),
+        "{reply}"
+    );
+    assert!(!reply.contains("session_right_denied"), "{reply}");
+    let lines = scenario.refusals();
+    assert!(lines.is_empty(), "{lines:?}");
+    scenario.finish();
+}
+
 /// Row 15 of #2809: minted stream ids carry OS entropy, not a counter, so a
 /// caller that saw one id cannot predict or enumerate the next.
 #[test]

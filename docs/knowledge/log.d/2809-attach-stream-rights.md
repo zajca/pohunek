@@ -18,6 +18,11 @@
   refuses the mint with `attach_stream_id_unavailable`. The protocol
   version stays 5, so older daemons and clients interoperate: an
   older daemon still mints sequential ids and skips these checks.
+- The redeem pre-check treats an expired token as absent: it prunes
+  expired tokens (releasing their ownership claim) before the rights
+  check, so an expired id answers the typed
+  `attach_not_found`/`attach_expired` and is never turned into a
+  `session_right_denied` refusal of a stream that no longer exists.
 - A pending-token detach (`session.detach` with a minted but not yet
   redeemed stream id) stays rights-checked in the same way; it is not
   a separate exempt path. See the attach stream section of
