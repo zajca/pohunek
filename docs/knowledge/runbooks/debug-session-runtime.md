@@ -220,7 +220,7 @@ release. When a turn that listed tasks is missing from the background, look
 for one of these events in the log, or for a Claude main turn that never
 ended, because the snapshot is sent at the end of each turn.
 
-When a Claude main turn ends without a `snapshot.applied` event, check in this
+When a Claude main turn ends without a `worker.subagent.snapshot.applied` event, check in this
 order: a `worker.identity.rejected` warning with `identity.operation`
 `subagent_snapshot` (the worker refused the snapshot, for example a task list
 over a bound); the hook-side cases in which no snapshot is sent (a missing or

@@ -6,11 +6,12 @@
   reverify / ancestry / start-pin / reverify sequence. All seven hook arms
   (`identity_report`, `identity_release`, `subagent_start`,
   `subagent_stop`, `subagent_snapshot`, `prompt_accepted`,
-  `notification_create`) consume `attested.subject()`; no arm builds a
-  `Reporter` from wire fields, so a future arm cannot authorize on the
-  reported pid and start alone. `apply_prompt_accepted` and
-  `apply_subagent_snapshot` read the subject from the proof they already
-  receive.
+  `notification_create`) consume `attested.subject()`; no arm calls
+  `Reporter::journaled` to authorize a report from wire fields. That is a
+  convention, not a compiler guarantee: `journaled` is visible to every
+  module under `server`, hook dispatch included. `apply_prompt_accepted`
+  and `apply_subagent_snapshot` read the subject from the proof they
+  already receive.
 - The only remaining constructions are crate-internal reconstructions of
   journaled state (`Reporter::journaled`): the forwarded daemon claims in
   `server/forwarded_identity.rs` (the lease-authenticated daemon peer, not

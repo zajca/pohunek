@@ -22,11 +22,13 @@ use crate::WorkerError;
 
 /// The agent process that reported a hook claim.
 ///
-/// The fields stay private to this module: the peer attestation in
-/// [`attest_hook_reporter`] and the crate-internal reconstructions in
-/// `super` are the only ways to build one. A hook arm therefore cannot
-/// authorize a report from wire fields; it consumes the [`Reporter`] the
-/// attested peer vouched for.
+/// The fields stay private to this module: [`attest_hook_reporter`] is the
+/// way hook arms get one, from the attested peer. The journaled-state
+/// reconstructions in `super` build one with [`Reporter::journaled`];
+/// `journaled` is visible to every module under `super`, hook dispatch
+/// included, so nothing stops a hook arm from calling it -- hook arms do
+/// not, by convention. A hook arm consumes the [`Reporter`] the attested
+/// peer vouched for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Reporter {
     pid: u32,
@@ -36,8 +38,10 @@ pub(super) struct Reporter {
 impl Reporter {
     /// The journaled process paired with the start identity it reported.
     ///
-    /// Only the parent module's journaled-state reconstructions use this:
-    /// forwarded claims, identity pins and marks. A hook arm never does.
+    /// The parent module's journaled-state reconstructions use this:
+    /// forwarded claims, identity pins and marks. It is visible to every
+    /// module under `super`, hook dispatch included; hook arms do not call
+    /// it, by convention only -- the compiler does not enforce that.
     pub(super) const fn journaled(pid: u32, start_identity: u64) -> Self {
         Self {
             pid,
