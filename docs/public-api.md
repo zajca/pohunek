@@ -5317,6 +5317,7 @@ The daemon then writes these events:
 | `background_state` | `{session_id: SessionId, background: SessionBackground \| null, runtime?: SessionRuntimeIdentity}` | The session's background-task snapshot changed. `background: null` clears it: the runtime ended, or the reporting Claude process exited, released its session (except for `/clear`) or started or resumed one, or another agent process started a session. Current daemons emit `runtime`; clients accept the event only when its runtime id and generation match the current session snapshot, the same rule as `subagent_state`. `session.list` and `session.inspect` seed the snapshot through `SessionInfo.background` after reconnect. |
 | `attach_opened` | `{session_id: SessionId, stream_id: string}` | A pending attach token was redeemed and a raw stream opened. |
 | `attach_closed` | `{session_id: SessionId, stream_id: string}` | A raw attach stream ended or was detached. |
+| `attach_ownership` | `{session_id: SessionId, ownership: SessionAttachOwnership}` | The attach roles of a session changed: a claim moved the role, a claim was released, an owner's grace lapsed or was restored, or a client was listed or unlisted. `ownership` is the same shape `session.inspect` reports, so a connected client finds its own entry by `stream_id` and follows its role without reconnecting. A daemon that predates the event never emits it, and a client falls back to the role its `session.inspect` reported. |
 | `notification_created` | `{record: NotificationRecord}` | A durable notification record was created. |
 | `notification_updated` | `{record: NotificationRecord}` | A notification record changed lifecycle status, was upgraded by higher-priority source dedupe, or was acknowledged by resolve/supersede processing. |
 | `notification_deleted` | `{notification_id: NotificationId}` | A notification record was logically deleted. |
@@ -5831,7 +5832,10 @@ Exactly one attached client owns the session's PTY geometry and input:
   role but is not listed, and the `owner` entry never carries a `stream_id`,
   because a token redeems by its id alone), or its stream ended (a reconnect
   mints a new id). A daemon without the field omits it from every entry, and
-  the client keeps its fallback. The lapse and any promotion
+  the client keeps its fallback. Every ownership change is also published as
+  `attach_ownership`, so a client that stays connected follows its role -- a
+  claim, a displacement, or a promotion after a lapsed grace -- without waiting
+  for a session event or reconnecting. The lapse and any promotion
   happen at the deadline on the daemon's own timer, not on the next ownership
   read, so the worker's owner count changes before a later query is answered.
 - A disconnected owner reserves its role only while another client stays
@@ -5872,10 +5876,12 @@ Exactly one attached client owns the session's PTY geometry and input:
   `attach_ownership = "viewer"` in `attach.conf` keep the viewer role.
 - `session.claim_ownership` moves the role to a stream that is already
   attached, and `o  Take ownership` in the attach menu sends it, so a viewer
-  becomes the owner without detaching and re-attaching. Several simultaneous
-  owners are not offered: the worker keeps exactly one owner per session, so
-  every terminal query (DA1, DSR 5, CPR) is answered once and one terminal
-  drives the PTY geometry.
+  becomes the owner without detaching and re-attaching. A session may claim a
+  stream of its own session the way it may detach one: the rights rule refuses
+  a stream outside the caller's tree, not the stream the caller already drives.
+  Several simultaneous owners are not offered: the worker keeps exactly one
+  owner per session, so every terminal query (DA1, DSR 5, CPR) is answered once
+  and one terminal drives the PTY geometry.
 
 ### Framed attach stream (#2536)
 

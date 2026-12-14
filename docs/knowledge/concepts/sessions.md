@@ -26,7 +26,10 @@ takes the session by default (the `last_wins` policy of `service.toml`), so a
 terminal opened after another device forgot to detach is not left a viewer with
 the wrong geometry; `pohunek attach --viewer` watches deliberately without
 claiming anything, and `o  Take ownership` in the `Ctrl-\` attach menu promotes
-the terminal that is already attached. An automatic reconnect after a network
+the terminal that is already attached. The daemon publishes every role change as
+an `attach_ownership` event, so an attached terminal's `role:` header follows a
+claim, a displacement, or a promotion without reconnecting. An automatic
+reconnect after a network
 drop never takes the role back, so a waking laptop does not steal a session a
 terminal took on purpose. A disconnected owner's grace lapses on the daemon's own
 timer at the deadline, so a connected

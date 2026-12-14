@@ -22,3 +22,15 @@
   `pohunek attach --viewer` watches a session without claiming it and conflicts
   with `--take`. `pohunek session inspect` shows an `attach_ownership` row.
   See [sessions](concepts/sessions.md) and `docs/public-api.md`.
+- The new `attach_ownership` event carries the same view `session.inspect`
+  reports, and the daemon publishes it whenever a role moves: a claim, a
+  release, a lapsed or restored grace, a client listed or unlisted. Session
+  events cannot carry the view, because a `SessionInfo` in a `session_updated`
+  event names no attach ownership; a connected client therefore follows its
+  own role -- a promotion after a grace lapse, a displacement by another
+  client's claim -- from the event instead of reconnecting. The CLI keeps the
+  menu header's `role:` row on the same event.
+- The self-target refusal of the session rights rule exempts
+  `session.claim_ownership` the way it exempts `session.detach`: a session that
+  runs its own attach client may claim that stream, while a stream outside its
+  tree stays refused and answers the unknown-id `is_owner: false` line.

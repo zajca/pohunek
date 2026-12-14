@@ -1115,7 +1115,11 @@ while a reconnect always asks for `auto` and never takes the role back. An
 attached viewer takes the role later without reconnecting through
 `session.claim_ownership`, which promotes its stream in `state.clients` in place
 and settles the chain below it the way a `take` does (#2661, #2664); the client
-then reports its own size, which the daemon accepts from the owner only.
+then reports its own size, which the daemon accepts from the owner only. Every
+role change is published as the `attach_ownership` event with the same view
+`session.inspect` reports, so a connected client's role header follows a claim,
+a displacement, or a grace-lapse promotion without reconnecting; session events
+cannot carry it, because a `SessionInfo` in a session event names no attach view.
 Several simultaneous owners are not a mode: the worker keeps exactly one owner,
 so every terminal query is answered once and one terminal drives the PTY. A
 disconnected owner keeps the session reserved for a

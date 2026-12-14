@@ -8,6 +8,9 @@ viewer whose resize the daemon refuses; set `[attach] ownership = "sticky"` in
 session deliberately without claiming it, and an attached viewer takes the
 session without reconnecting through the new `o  Take ownership` entry of the
 `Ctrl-\` attach menu, which shows the role this terminal holds in its header.
-`pohunek session inspect` reports the owner under `attach_ownership`. An
+`pohunek session inspect` reports the owner under `attach_ownership`, and the
+daemon publishes every role change as the new `attach_ownership` event, so an
+attached terminal's role header follows a claim, a displacement or a promotion
+without reconnecting. An
 automatic reconnect after a network drop still never takes the role back.
 ([#2911](https://github.com/zajca/pohunek/issues/2911))
