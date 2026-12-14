@@ -4,6 +4,7 @@
 
 use crate::error::CliError;
 use crate::paths::Paths;
+use protocol::AttachOwnership;
 use std::path::Path;
 use std::time::Duration;
 
@@ -242,6 +243,10 @@ pub(super) struct AttachConfig {
     /// records are invisible to a terminal that does not implement the
     /// protocol, so the off switch exists for terminals that misbehave.
     pub(super) program_status: bool,
+    /// Role the attach asks for, overriding the daemon's `[attach] ownership`
+    /// policy (#2911). `None` lets the host policy decide, so a laptop that
+    /// attaches to hosts with different policies follows each of them.
+    pub(super) attach_ownership: Option<AttachOwnership>,
 }
 
 impl AttachConfig {
@@ -250,6 +255,7 @@ impl AttachConfig {
             reconnect: AttachReconnectConfig::default(),
             liveness: AttachLivenessConfig::default(),
             program_status: true,
+            attach_ownership: None,
         }
     }
 
@@ -302,6 +308,14 @@ impl AttachConfig {
                     config.program_status =
                         parse_switch("attach_program_status", value.trim(), &path, number + 1)?;
                 }
+                "attach_ownership" => {
+                    config.attach_ownership = Some(parse_attach_ownership(
+                        "attach_ownership",
+                        value.trim(),
+                        &path,
+                        number + 1,
+                    )?);
+                }
                 "attach_liveness_interval_seconds" => {
                     config.liveness.interval = parse_nonnegative_duration_seconds(
                         "attach_liveness_interval_seconds",
@@ -344,6 +358,27 @@ fn parse_switch(key: &str, value: &str, path: &Path, number: usize) -> Result<bo
         "false" => Ok(false),
         _ => Err(config_error(format!(
             "{}:{number}: {key} must be true or false, not {value:?}",
+            path.display()
+        ))),
+    }
+}
+
+/// Parses the ownership role `attach.conf` may name.
+///
+/// Only the three wire names are accepted, so a typo fails fast instead of
+/// silently keeping the daemon's policy.
+fn parse_attach_ownership(
+    key: &str,
+    value: &str,
+    path: &Path,
+    number: usize,
+) -> Result<AttachOwnership, CliError> {
+    match value {
+        "auto" => Ok(AttachOwnership::Auto),
+        "take" => Ok(AttachOwnership::Take),
+        "viewer" => Ok(AttachOwnership::Viewer),
+        _ => Err(config_error(format!(
+            "{}:{number}: {key} must be auto, take or viewer, not {value:?}",
             path.display()
         ))),
     }

@@ -173,6 +173,10 @@ static EVENTS: &[EventDescriptor] = &[
         description: "A client attached to a session's PTY stream.",
     },
     EventDescriptor {
+        wire_name: "attach_ownership",
+        description: "A session's attach roles changed.",
+    },
+    EventDescriptor {
         wire_name: "notification_created",
         description: "A durable notification record was created.",
     },

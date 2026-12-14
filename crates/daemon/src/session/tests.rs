@@ -58,6 +58,7 @@ use super::{
 };
 use crate::events::{EventOrigin, ProducedEvent};
 
+mod attach_ownership;
 mod claude_launch_hook;
 mod cline_hook;
 mod codex_launch_hook;
@@ -7418,103 +7419,6 @@ async fn attach_tokens_are_one_shot_and_expired_tokens_are_pruned() {
     assert!(stopped.stopped);
 }
 
-/// An explicit owner drives the session: the first `auto` attach owns it, a
-/// later `auto` attach is a viewer, and `take` reassigns ownership. The inspect
-/// view lists the owner and every attached client. (#2533)
-#[tokio::test]
-async fn attach_ownership_first_auto_wins_and_take_reassigns() {
-    let registry = SessionRegistry::new(SessionRegistryConfig {
-        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        ..SessionRegistryConfig::default()
-    });
-    let created = registry.create(params()).await.expect("create session");
-
-    let owner = registry
-        .attach(&attach_params(&created.id))
-        .await
-        .expect("owner attach token");
-    assert_eq!(owner.is_owner, Some(true), "the first auto attach owns");
-    let redeemed_owner = registry
-        .redeem_attach(&owner.stream_id)
-        .await
-        .expect("redeem owner");
-    assert!(redeemed_owner.is_owner);
-
-    let viewer = registry
-        .attach(&attach_params(&created.id))
-        .await
-        .expect("viewer token");
-    assert_eq!(
-        viewer.is_owner,
-        Some(false),
-        "a later auto attach is a viewer"
-    );
-    let explicit_viewer = {
-        let mut params = attach_params(&created.id);
-        params.ownership = Some(protocol::AttachOwnership::Viewer);
-        registry
-            .attach(&params)
-            .await
-            .expect("explicit viewer token")
-    };
-    assert_eq!(explicit_viewer.is_owner, Some(false));
-
-    let info = registry.inspect(&created.id).await.expect("inspect");
-    let ownership = info.attach_ownership.expect("ownership view");
-    assert!(
-        ownership.owner.is_some(),
-        "the inspect view names the current owner"
-    );
-    assert_eq!(
-        ownership.clients.len(),
-        1,
-        "only redeemed streams are listed as connected; minted-but-unredeemed tokens are not (#2533 review LOW)"
-    );
-    assert_eq!(
-        ownership
-            .clients
-            .iter()
-            .filter(|client| client.owner)
-            .count(),
-        1,
-        "exactly one client is the owner"
-    );
-    // Once the viewer tokens redeem, they join the client list.
-    registry
-        .redeem_attach(&viewer.stream_id)
-        .await
-        .expect("redeem viewer");
-    registry
-        .redeem_attach(&explicit_viewer.stream_id)
-        .await
-        .expect("redeem explicit viewer");
-    let info = registry.inspect(&created.id).await.expect("inspect");
-    assert_eq!(
-        info.attach_ownership.expect("ownership view").clients.len(),
-        3,
-        "every redeemed client is listed"
-    );
-
-    let take = {
-        let mut params = attach_params(&created.id);
-        params.ownership = Some(protocol::AttachOwnership::Take);
-        registry.attach(&params).await.expect("take token")
-    };
-    assert_eq!(take.is_owner, Some(true), "take always claims");
-    assert!(
-        !registry.is_attach_owner(&created.id, &owner.stream_id),
-        "the replaced owner loses ownership"
-    );
-    assert!(registry.is_attach_owner(&created.id, &take.stream_id));
-
-    registry
-        .finish_attach(&redeemed_owner.stream_id, None)
-        .await;
-    registry.finish_attach(&take.stream_id, None).await;
-    let stopped = registry.stop(&created.id).await.expect("stop session");
-    assert!(stopped.stopped);
-}
-
 /// A resume point naming another worker life is dropped at mint: the attach
 /// still succeeds and replays the snapshot instead of the stale offset, and a
 /// resume point for the live worker life reaches the worker. (#2536)
@@ -7932,73 +7836,6 @@ async fn attach_grace_lapse_promotes_the_oldest_connected_viewer() {
         .await
         .expect("stop session");
 
-    registry.stop(&created.id).await.expect("stop session");
-}
-
-/// Ownership map entries are pruned when their last client releases and when
-/// the session is removed, so the map does not grow with attached sessions.
-/// (#2536 R28, review LOW)
-#[tokio::test]
-async fn attach_ownership_entries_are_pruned() {
-    let registry = SessionRegistry::new(SessionRegistryConfig {
-        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
-        // timing-allowed: #2536 the lapse-then-prune path is the behaviour proven
-        attach_owner_grace: Duration::ZERO,
-        ..SessionRegistryConfig::default()
-    });
-    let created = registry.create(params()).await.expect("create session");
-    let owner = registry
-        .attach(&attach_params(&created.id))
-        .await
-        .expect("owner token");
-    let redeemed = registry
-        .redeem_attach(&owner.stream_id)
-        .await
-        .expect("redeem owner");
-    assert!(
-        registry
-            .inner
-            .attach_ownership
-            .lock()
-            .expect("ownership mutex")
-            .contains_key(&created.id),
-        "an attached session has an ownership entry"
-    );
-    registry.finish_attach(&redeemed.stream_id, None).await;
-    // The owner is still reserved at release; the timer (or the next ownership
-    // read) lapses it (zero grace) and prunes the now-empty entry.
-    let _ = registry.inspect(&created.id).await;
-    assert!(
-        !registry
-            .inner
-            .attach_ownership
-            .lock()
-            .expect("ownership mutex")
-            .contains_key(&created.id),
-        "the entry is pruned once its last client released and the owner lapsed"
-    );
-
-    // A removed session drops its entry entirely.
-    let created2 = registry.create(params()).await.expect("create session");
-    let owner2 = registry
-        .attach(&attach_params(&created2.id))
-        .await
-        .expect("owner token");
-    let redeemed2 = registry
-        .redeem_attach(&owner2.stream_id)
-        .await
-        .expect("redeem owner");
-    registry.remove(&created2.id).await.expect("remove session");
-    assert!(
-        !registry
-            .inner
-            .attach_ownership
-            .lock()
-            .expect("ownership mutex")
-            .contains_key(&created2.id),
-        "the entry is dropped on session removal"
-    );
-    drop(redeemed2);
     registry.stop(&created.id).await.expect("stop session");
 }
 

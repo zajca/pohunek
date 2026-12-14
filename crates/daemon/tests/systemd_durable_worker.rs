@@ -1038,6 +1038,7 @@ impl Fixture {
             memory_bounds: configured_memory_bounds(),
             memory_watch: pohunek_service_config::DEFAULT_MEMORY_WATCH,
             loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
+            attach_ownership: pohunek_service_config::DEFAULT_ATTACH_OWNERSHIP,
             recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
             open_files: OPEN_FILES,
         })

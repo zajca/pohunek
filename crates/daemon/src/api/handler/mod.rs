@@ -529,12 +529,17 @@ async fn handle_negotiated(
 
     if let Some(target) = rights_target(request, state).await {
         let class = caller_class(state).await;
-        // Detaching the stream of the caller's own session is legitimate (a
-        // session detaching its own attach client); the self-target refusal
-        // in the rights rule guards other mutations, not this one.
-        let own_detach =
-            request.method() == method::SESSION_DETACH && class.session() == Some(&target);
-        if !own_detach {
+        // Addressing the attach streams of the caller's own session is
+        // legitimate: a session detaching its own attach client and a session
+        // driving one of them as the owner are both about its own input. The
+        // self-target refusal in the rights rule guards other mutations, not
+        // these; a stream of another session keeps the full check.
+        let own_stream = class.session() == Some(&target)
+            && matches!(
+                request.method(),
+                method::SESSION_DETACH | method::SESSION_CLAIM_OWNERSHIP
+            );
+        if !own_stream {
             if let Err(denial) = state
                 .sessions
                 .check_session_right(&class, request.method(), &target.0)
@@ -549,6 +554,12 @@ async fn handle_negotiated(
                         detached: false,
                         error: None,
                     };
+                    return util::ok_value(request, &result);
+                }
+                if request.method() == method::SESSION_CLAIM_OWNERSHIP {
+                    // The same unknown-stream shape as a refused claim: a
+                    // denial must not tell a caller which stream ids exist.
+                    let result = protocol::SessionClaimOwnershipResult { is_owner: false };
                     return util::ok_value(request, &result);
                 }
                 return Response::err(selected_version, request.id(), denial.error())
@@ -633,6 +644,9 @@ async fn handle_negotiated(
         }
         method::SESSION_ATTACH => session::handle_session_attach(request, &state.sessions).await,
         method::SESSION_DETACH => session::handle_session_detach(request, &state.sessions).await,
+        method::SESSION_CLAIM_OWNERSHIP => {
+            session::handle_session_claim_ownership(request, &state.sessions).await
+        }
         method::SESSION_RESIZE => session::handle_session_resize(request, &state.sessions).await,
         method::SESSION_SET_METADATA => {
             session::handle_session_set_metadata(request, &state.sessions).await
@@ -926,10 +940,11 @@ fn owner_only_method(name: &str) -> bool {
 
 /// The session a request addresses for the rights check: every self-target
 /// guarded method, `session.attach`, which opens an input stream, and
-/// `session.detach`, which addresses the session its stream belongs to.
+/// `session.detach` and `session.claim_ownership`, which address the session
+/// their stream belongs to.
 ///
-/// An unknown detach stream resolves to no target, so no check runs and the
-/// detach stays the existing no-op: a refused detach must stay
+/// An unknown stream resolves to no target, so no check runs and the method
+/// stays the existing no-op: a refused detach or claim must stay
 /// indistinguishable from an unknown one (see the call site).
 async fn rights_target(request: &Request, state: &DaemonState) -> Option<protocol::SessionId> {
     if request.method() == method::SESSION_ATTACH {
@@ -943,6 +958,13 @@ async fn rights_target(request: &Request, state: &DaemonState) -> Option<protoco
         let params =
             serde_json::from_value::<protocol::SessionDetachParams>(request.params().clone())
                 .ok()?;
+        return state.sessions.attach_session_id(&params.stream_id).await;
+    }
+    if request.method() == method::SESSION_CLAIM_OWNERSHIP {
+        let params = serde_json::from_value::<protocol::SessionClaimOwnershipParams>(
+            request.params().clone(),
+        )
+        .ok()?;
         return state.sessions.attach_session_id(&params.stream_id).await;
     }
     mutation_target(request).map(|id| protocol::SessionId(id.to_owned()))

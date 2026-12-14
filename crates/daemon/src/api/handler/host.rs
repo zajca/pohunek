@@ -73,6 +73,7 @@ pub(super) async fn handle_host_inspect(
         capabilities.package_index_apply_supported = capabilities.package_install_index_supported;
         capabilities.host_hooks = Some(crate::worktree::host_hook_scripts(sessions.config_dir()));
         capabilities.subscribe_heartbeat = Some(heartbeat_capability(sessions));
+        capabilities.attach_default_ownership = Some(sessions.attach_default_ownership());
         return ok_value(request, &capabilities);
     }
     let sessions = sessions.clone();
@@ -96,6 +97,7 @@ pub(super) async fn handle_host_inspect(
             capabilities.host_hooks =
                 Some(crate::worktree::host_hook_scripts(sessions.config_dir()));
             capabilities.subscribe_heartbeat = Some(heartbeat_capability(&sessions));
+            capabilities.attach_default_ownership = Some(sessions.attach_default_ownership());
             Ok(capabilities)
         },
         "host_inspect_task_panicked",

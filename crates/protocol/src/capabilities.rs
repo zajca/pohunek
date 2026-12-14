@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{version::ProtocolVersion, AgentOption, RuntimeRef};
+use crate::{version::ProtocolVersion, AgentOption, AttachOwnership, RuntimeRef};
 
 /// Who an agent profile is shown to: the pickers a profile appears in.
 ///
@@ -427,6 +427,32 @@ pub struct HostCapabilities {
     /// wire.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub integration_agent_skill_supported: bool,
+    /// Whether the daemon serves `session.claim_ownership`, which promotes an
+    /// already connected attach stream to the session owner.
+    ///
+    /// A daemon that predates the method omits it, which decodes as `false`;
+    /// it would answer `method_not_found`. `false` is likewise omitted on the
+    /// wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_claim_ownership_supported: bool,
+    /// The role the host recommends a client asks for when it attaches to a
+    /// session for the first time, from the `[attach] ownership` policy of the
+    /// daemon's `service.toml`.
+    ///
+    /// [`AttachOwnership::Take`] under the `last_wins` policy and
+    /// [`AttachOwnership::Auto`] under `sticky`; [`AttachOwnership::Viewer`] is
+    /// never reported, because the policy says nothing about a client that
+    /// asked to stay a viewer. An automatic reconnect keeps
+    /// [`AttachOwnership::Auto`](crate::AttachOwnership::Auto) whatever the
+    /// policy: a waking client must not take the role back from a terminal that
+    /// took it on purpose.
+    ///
+    /// A daemon that predates the field omits it, which decodes as `None`: the
+    /// client keeps the historical `auto` instead of taking a role the host
+    /// never asked for. `None` is likewise omitted on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub attach_default_ownership: Option<AttachOwnership>,
     /// Which lifecycle events have a host-global hook script
     /// (`<config_dir>/hooks/<event>`) that would run when the event fires now.
     /// It names no path and no content. Read at the time of the answer: a

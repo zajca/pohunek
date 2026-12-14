@@ -3144,6 +3144,22 @@ fn has_worktree_drift(info: &SessionInfo) -> bool {
         .is_some_and(|worktree_path| !info.cwd.starts_with(worktree_path))
 }
 
+/// The ownership row: the current owner's label and how many clients are
+/// attached to the session, as the daemon reported the view.
+fn attach_ownership_label(ownership: Option<&protocol::SessionAttachOwnership>) -> String {
+    let Some(ownership) = ownership else {
+        return "<none>".to_owned();
+    };
+    let clients = ownership.clients.len();
+    match ownership.owner.as_ref() {
+        Some(owner) => format!(
+            "{} ({clients} attached)",
+            owner.client_label.as_deref().unwrap_or("<unlabelled>")
+        ),
+        None => format!("none ({clients} attached)"),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one row per inspect field keeps the listing order readable"
@@ -3163,6 +3179,10 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         ("rows", info.rows.to_string()),
         ("state", state_label(info.state).to_owned()),
         ("condition", info.condition().as_str().to_owned()),
+        (
+            "attach_ownership",
+            attach_ownership_label(info.attach_ownership.as_ref()),
+        ),
         ("activity", activity_label_option(info.activity).to_owned()),
         (
             "blocked_kind",
@@ -4378,6 +4398,8 @@ mod tests {
         assert!(inspect.contains("subagent [codex:child-done]: agent completed started "));
     }
 
+    mod inspect;
+
     /// Whether the rendered field/value table contains a `field value` row,
     /// tolerant of the column width (which the longest field name sets).
     fn has_row(output: &str, field: &str, value: &str) -> bool {
@@ -4385,164 +4407,6 @@ mod tests {
             let mut parts = line.split_whitespace();
             parts.next() == Some(field) && parts.next() == Some(value) && parts.next().is_none()
         })
-    }
-
-    #[test]
-    fn renders_inspect_field_value_table() {
-        let output = render_inspect_human(&running_session("s-42"));
-
-        assert!(has_row(&output, "FIELD", "VALUE"));
-        assert!(has_row(&output, "id", "s-42"));
-        assert!(has_row(&output, "external", "no"));
-        assert!(has_row(&output, "read_only", "no"));
-        assert!(has_row(&output, "agent", "shell"));
-        assert!(has_row(&output, "state", "running"));
-        assert!(has_row(&output, "activity", "-"));
-        assert!(has_row(&output, "state_source", "process"));
-        assert!(has_row(&output, "native_session_id", "<none>"));
-        assert!(has_row(&output, "native_binding", "no"));
-        assert!(has_row(&output, "exit_code", "<none>"));
-        assert!(has_row(&output, "repo", "<none>"));
-        assert!(has_row(&output, "branch", "<none>"));
-        assert!(has_row(&output, "worktree_path", "<none>"));
-        assert!(has_row(&output, "warnings", "-"));
-    }
-
-    #[test]
-    fn renders_external_read_only_in_inspect_table() {
-        let mut session = running_session("ext-42");
-        session.external = Some(true);
-
-        let output = render_inspect_human(&session);
-
-        assert!(has_row(&output, "external", "yes"));
-        assert!(has_row(&output, "read_only", "yes"));
-    }
-
-    #[test]
-    fn renders_native_session_id_and_binding_when_captured() {
-        let mut session = running_session("s-42");
-        session.native_session_id = Some("native-abc".to_owned());
-
-        let output = render_inspect_human(&session);
-
-        assert!(has_row(&output, "native_session_id", "native-abc"));
-        assert!(has_row(&output, "native_binding", "yes"));
-    }
-
-    #[test]
-    fn terminal_session_still_shows_captured_native_binding() {
-        for state in [
-            SessionState::Stopped,
-            SessionState::Done,
-            SessionState::Failed,
-        ] {
-            let mut session = running_session("s-42");
-            session.native_session_id = Some("native-abc".to_owned());
-            session.state = state;
-
-            let output = render_inspect_human(&session);
-
-            assert!(
-                has_row(&output, "native_session_id", "native-abc"),
-                "native id stays visible in state {state:?}: {output}"
-            );
-            assert!(
-                has_row(&output, "native_binding", "yes"),
-                "the native binding remains visible in state {state:?}: {output}"
-            );
-        }
-    }
-
-    #[test]
-    fn renders_active_agent_fields_in_session_inspect_table() {
-        let mut session = running_session("s-42");
-        session.active_agent = Some("codex".to_owned());
-        session.active_agent_base = Some(protocol::RuntimeRef::codex());
-        session.active_agent_pid = Some(9001);
-        session.active_agent_session_id = Some("codex-native".to_owned());
-        session.active_agent_session_path = Some("/work/codex/session.json".to_owned());
-
-        let output = render_inspect_human(&session);
-
-        assert!(has_row(&output, "agent", "shell"));
-        assert!(has_row(&output, "active_agent", "codex"));
-        assert!(has_row(&output, "active_base", "codex"));
-        assert!(has_row(&output, "active_pid", "9001"));
-        assert!(has_row(&output, "active_native_session_id", "codex-native"));
-        assert!(has_row(
-            &output,
-            "active_native_session_path",
-            "/work/codex/session.json"
-        ));
-        assert!(has_row(&output, "native_session_id", "<none>"));
-    }
-
-    #[test]
-    fn list_spells_out_the_recovery_hint_of_a_native_recovery_warning() {
-        let mut session = running_session("s-lost");
-        session.warnings = vec![SessionWarning {
-            kind: SessionWarningKind::NativeRecovery,
-            message: "native recovery is unavailable: start a new session".to_owned(),
-            detail: Some("native session id: native-1".to_owned()),
-        }];
-        let clean = running_session("s-clean");
-
-        let output = render_list_human(&[session, clean]);
-
-        assert!(
-            output.contains(
-                "warning [native_recovery] s-lost: native recovery is unavailable: start a new session"
-            ),
-            "list must carry the recovery hint: {output}"
-        );
-        assert!(!output.contains("s-clean:"), "{output}");
-    }
-
-    #[test]
-    fn renders_worktree_fields_and_warning_detail_in_inspect() {
-        let mut session = running_session("s-42");
-        session.repo = Some(PathBuf::from("/workspace/project"));
-        session.branch = Some("feature/login".to_owned());
-        session.worktree_path = Some(PathBuf::from("/data/worktrees/s-42-project-feature-login"));
-        session.cwd = session.worktree_path.clone().expect("worktree path");
-        session.warnings = vec![SessionWarning {
-            kind: SessionWarningKind::BaseBranchFallback,
-            message: "Requested base branch \"release\" not found; used \"main\".".to_owned(),
-            detail: Some("git rev-parse failed".to_owned()),
-        }];
-
-        let output = render_inspect_human(&session);
-
-        assert!(has_row(&output, "repo", "/workspace/project"));
-        assert!(has_row(&output, "branch", "feature/login"));
-        assert!(has_row(
-            &output,
-            "worktree_path",
-            "/data/worktrees/s-42-project-feature-login"
-        ));
-        assert!(has_row(&output, "warnings", "1"));
-        assert!(
-            output.contains("warning [base_branch_fallback]:"),
-            "inspect must detail the warning: {output}"
-        );
-        assert!(
-            output.contains("detail: git rev-parse failed"),
-            "inspect must show warning detail: {output}"
-        );
-    }
-
-    #[test]
-    fn renders_cwd_source_and_worktree_drift_in_inspect() {
-        let mut session = running_session("s-42");
-        session.cwd_source = Some(protocol::CwdSource::Osc7);
-        session.worktree_path = Some(PathBuf::from("/data/worktrees/s-42-project-feature-login"));
-        session.cwd = PathBuf::from("/workspace/project");
-
-        let output = render_inspect_human(&session);
-
-        assert!(has_row(&output, "cwd_source", "osc7"));
-        assert!(has_row(&output, "worktree_drift", "yes"));
     }
 
     #[test]

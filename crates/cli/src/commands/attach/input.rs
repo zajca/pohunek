@@ -217,6 +217,7 @@ where
                 generation: ctx.menu.generation,
                 control: ctx.control,
                 modal: ctx.modal.as_ref(),
+                stream_id: ctx.stream_id,
             },
         );
         return Ok(None);

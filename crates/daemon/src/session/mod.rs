@@ -517,6 +517,11 @@ pub struct SessionRegistryConfig {
     pub attach_token_ttl: Duration,
     /// How long a disconnected attach owner keeps ownership before it lapses.
     pub attach_owner_grace: Duration,
+    /// Role a new attach asks for when the client names none, from `[attach]
+    /// ownership`; [`SessionRegistry::attach_default_ownership`] reports it and
+    /// the registry never applies it, because a request that asks for `auto`
+    /// cannot be told apart from an automatic reconnect.
+    pub attach_ownership: pohunek_service_config::AttachOwnershipPolicy,
     /// How long a failed attach outcome remains available to `session.detach`.
     pub attach_result_ttl: Duration,
     /// Maximum failed attach outcomes retained for one-shot retrieval.
@@ -850,6 +855,7 @@ impl Default for SessionRegistryConfig {
             worker_input_stop_wait: pohunek_service_config::DEFAULT_WORKER_INPUT_STOP_WAIT,
             attach_token_ttl: DEFAULT_ATTACH_TOKEN_TTL,
             attach_owner_grace: DEFAULT_ATTACH_OWNER_GRACE,
+            attach_ownership: pohunek_service_config::DEFAULT_ATTACH_OWNERSHIP,
             attach_result_ttl: DEFAULT_ATTACH_RESULT_TTL,
             attach_result_capacity: DEFAULT_ATTACH_RESULT_CAPACITY,
             output_history_limit_bytes: DEFAULT_OUTPUT_HISTORY_LIMIT_BYTES,
@@ -3132,10 +3138,7 @@ impl SessionRegistry {
         Self::build(config, Some(launcher), inspector, None)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one struct literal initializes every registry field, including the test holds"
-    )]
+    #[expect(clippy::too_many_lines, reason = "one literal initializes every field")]
     fn build(
         config: SessionRegistryConfig,
         launcher: Option<Arc<dyn WorkerLauncher>>,
@@ -10059,10 +10062,7 @@ fn validate_new_params(params: &SessionNewParams) -> Result<(), ProtocolError> {
 /// # Errors
 ///
 /// Returns `bad_request` for an invalid session name.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one struct literal initializes every field of the intent record"
-)]
+#[expect(clippy::too_many_lines, reason = "one literal initializes every field")]
 fn create_intent_record(
     id: &SessionId,
     params: &SessionNewParams,

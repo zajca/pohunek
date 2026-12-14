@@ -7,13 +7,13 @@
 
 use protocol::{
     ErrorClass, ProtocolError, Request, Response, SessionAdoptParams, SessionAttachParams,
-    SessionDetachParams, SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams,
-    SessionListParams, SessionLossGroupsParams, SessionNewParams, SessionNewResult,
-    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveTreeParams,
-    SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams,
-    SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
-    SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionWaitParams,
-    SessionWaitTurnParams,
+    SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
+    SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
+    SessionLossGroupsParams, SessionNewParams, SessionNewResult, SessionOutputParams,
+    SessionReadParams, SessionReleaseAgentParams, SessionRemoveTreeParams, SessionRenameParams,
+    SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
+    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
+    SessionSearchParams, SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
 };
 
 use super::audit;
@@ -348,6 +348,20 @@ pub(super) async fn handle_session_detach(
         Err(err) => return error_value(request, err),
     };
     let result = sessions.detach(&params.stream_id).await;
+    ok_value(request, &result)
+}
+
+pub(super) async fn handle_session_claim_ownership(
+    request: &Request,
+    sessions: &SessionRegistry,
+) -> Response {
+    let params = match parse_params::<SessionClaimOwnershipParams>(request) {
+        Ok(params) => params,
+        Err(err) => return error_value(request, err),
+    };
+    let result = SessionClaimOwnershipResult {
+        is_owner: sessions.claim_stream_ownership(&params.stream_id).await,
+    };
     ok_value(request, &result)
 }
 

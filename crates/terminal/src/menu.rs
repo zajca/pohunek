@@ -7,7 +7,7 @@ use crate::{OverlayFrame, OverlayLine};
 /// Root-menu row selected when the modal opens or walks back.
 const ROOT_DEFAULT_SELECTED: usize = 0;
 /// Number of actions shown in the attach session menu.
-const ROOT_ITEM_COUNT: usize = 5;
+const ROOT_ITEM_COUNT: usize = 6;
 /// Root row for killing the current session.
 const ROOT_KILL_INDEX: usize = 0;
 /// Root row for stopping the current session and evicting it from the registry.
@@ -18,6 +18,8 @@ const ROOT_DETACH_INDEX: usize = 2;
 const ROOT_NEW_SESSION_INDEX: usize = 3;
 /// Root row for renaming the current session.
 const ROOT_RENAME_INDEX: usize = 4;
+/// Root row for taking the session's ownership from this attach.
+const ROOT_CLAIM_OWNERSHIP_INDEX: usize = 5;
 /// Cursor row of the rename input, relative to the first body line.
 const RENAME_INPUT_CURSOR_ROW: u16 = 0;
 /// Visible prompt before the editable rename buffer.
@@ -142,6 +144,11 @@ pub enum MenuOutcome {
         /// New display name, or `None` when cleared.
         name: Option<String>,
     },
+    /// Ownership of the session was claimed for this attach.
+    ClaimedOwnership {
+        /// Whether the daemon reports this attach as the owner now.
+        is_owner: bool,
+    },
 }
 
 /// Side effects requested by a state transition.
@@ -157,6 +164,8 @@ pub enum MenuEffect {
     RunNewSession,
     /// Send `session.rename`.
     RunRename(String),
+    /// Send `session.claim_ownership` for the attached stream.
+    RunClaimOwnership,
     /// Close and clear the compositor overlay.
     Close,
 }
@@ -209,6 +218,10 @@ fn root_step(selected: usize, key: MenuKey) -> (MenuState, Vec<MenuEffect>) {
                 buffer: String::new(),
             },
             Vec::new(),
+        ),
+        MenuKey::Byte(b'o') => (
+            busy("Taking ownership"),
+            vec![MenuEffect::RunClaimOwnership],
         ),
         MenuKey::Enter => run_selected(selected),
         MenuKey::Esc => (MenuState::Closed, vec![MenuEffect::Close]),
@@ -281,6 +294,10 @@ fn run_selected(selected: usize) -> (MenuState, Vec<MenuEffect>) {
             },
             Vec::new(),
         ),
+        ROOT_CLAIM_OWNERSHIP_INDEX => (
+            busy("Taking ownership"),
+            vec![MenuEffect::RunClaimOwnership],
+        ),
         _ => (MenuState::open_root(), Vec::new()),
     }
 }
@@ -317,6 +334,10 @@ fn outcome_message(outcome: MenuOutcome) -> String {
         MenuOutcome::NewSession { id } => format!("New session created: {id}"),
         MenuOutcome::Renamed { name: Some(name) } => format!("Session renamed: {name}"),
         MenuOutcome::Renamed { name: None } => "Session name cleared".to_owned(),
+        MenuOutcome::ClaimedOwnership { is_owner: true } => "Session ownership taken".to_owned(),
+        MenuOutcome::ClaimedOwnership { is_owner: false } => {
+            "Session ownership not granted".to_owned()
+        }
     }
 }
 
@@ -351,6 +372,7 @@ fn root_overlay(selected: usize) -> OverlayFrame {
                 selected == ROOT_NEW_SESSION_INDEX,
             ),
             overlay_line("r  Rename session", selected == ROOT_RENAME_INDEX),
+            overlay_line("o  Take ownership", selected == ROOT_CLAIM_OWNERSHIP_INDEX),
         ],
         footer: Some("Enter select  Esc close".to_owned()),
         cursor: None,

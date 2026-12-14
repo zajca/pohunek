@@ -129,10 +129,39 @@ where
     }
     // The resize is attributed to this attach stream, so the daemon applies it
     // only when this client owns the session and refuses it otherwise.
+    send_terminal_resize(client, target, stream_id, dimensions).await;
+    Ok(())
+}
+
+/// Sends `dimensions` for `stream_id`, attributed to that stream.
+async fn send_terminal_resize(
+    client: &mut Client,
+    target: &Target,
+    stream_id: &str,
+    dimensions: TerminalDimensions,
+) {
+    let cols = dimensions.cols();
+    let rows = dimensions.rows();
     if let Ok(request) = build_resize_request(target, cols, rows, Some(stream_id)) {
         let _ = client.request(&request).await;
     }
-    Ok(())
+}
+
+/// Tells the daemon this terminal's size after the stream took the session.
+///
+/// [`apply_terminal_resize`] also resizes the shadow grid, which needs the modal
+/// closed; a claim keeps the dialog (and its new `role:` row) on screen, so only
+/// the daemon PTY is told, with the request attributed to the stream that now
+/// owns it (#2911).
+pub(super) async fn push_owned_terminal_resize(
+    client: &mut Client,
+    target: &Target,
+    stream_id: &str,
+) {
+    let Some(dimensions) = current_terminal_dimensions() else {
+        return;
+    };
+    send_terminal_resize(client, target, stream_id, dimensions).await;
 }
 
 pub(super) fn current_terminal_dimensions() -> Option<TerminalDimensions> {

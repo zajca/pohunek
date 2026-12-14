@@ -539,6 +539,7 @@ const ROWS: &[Row] = &[
     row!(AssistantMaterializeParams, Lenient, LENIENT_PARAMS),
     row!(AssistantMaterializeResult, Lenient, LENIENT_RESULT),
     row!(AttachEvent, Lenient, LENIENT_EVENT),
+    row!(AttachOwnershipEvent, Lenient, LENIENT_EVENT),
     row!(BackgroundStateEvent, Lenient, LENIENT_EVENT),
     row!(CommandRunResult, Lenient, LENIENT_RESULT),
     row!(DaemonDoctorResult, Lenient, LENIENT_RESULT),
@@ -601,6 +602,8 @@ const ROWS: &[Row] = &[
         Probe::Key(empty_document),
         IDENTITY
     ),
+    row!(SessionClaimOwnershipParams, Lenient, LENIENT_PARAMS),
+    row!(SessionClaimOwnershipResult, Lenient, LENIENT_RESULT),
     row!(SessionDetachParams, Lenient, LENIENT_PARAMS),
     row!(SessionDetachResult, Lenient, LENIENT_RESULT),
     row!(SessionDiffParams, Lenient, LENIENT_PARAMS),

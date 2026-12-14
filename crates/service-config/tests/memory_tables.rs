@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pohunek_service_config::{ConfigError, MemoryBound, DEFAULT_MEMORY_WATCH};
 
-use crate::service_config::{replace, Fixture, GOLDEN};
+use crate::support::{replace, Fixture, GOLDEN};
 
 /// Appends `table` (a complete table with its header) to the golden file, before `[limits]`.
 fn with_table(table: &str) -> String {

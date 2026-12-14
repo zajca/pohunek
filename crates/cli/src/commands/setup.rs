@@ -55,6 +55,13 @@ pub(crate) const ATTACH_CONF: &str = "# pohunek attach configuration.
 # to the attach's own terminal. Set to false for a terminal that renders the
 # records wrongly.
 #attach_program_status=true
+
+# Attach ownership: the role this terminal asks for on its first attach,
+# through `attach_ownership=auto|take|viewer`. `auto` owns the session only
+# when nobody else does, `take` claims it even when another client holds it,
+# and `viewer` never claims it. Leave the key unset to follow the host's
+# `[attach] ownership` policy. An automatic reconnect after a network drop
+# never takes the role back.
 ";
 
 /// Default `prompts/issue.tmpl`. May only reference the variables

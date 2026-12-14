@@ -393,6 +393,8 @@ fn capabilities(request_id_supported: bool, pin_supported: bool) -> HostCapabili
         runtime_api: None,
         runtime_features: Vec::new(),
         session_new_skip_repo_hooks_supported: false,
+        session_claim_ownership_supported: false,
+        attach_default_ownership: None,
     }
 }
 

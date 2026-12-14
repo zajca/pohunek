@@ -522,6 +522,8 @@ mod tests {
             runtime_api: None,
             runtime_features: Vec::new(),
             session_new_skip_repo_hooks_supported: false,
+            session_claim_ownership_supported: false,
+            attach_default_ownership: None,
         };
         let output = render_capabilities_human("host-b", &caps);
         assert!(output.contains("host host-b capabilities"));
@@ -597,6 +599,8 @@ mod tests {
             runtime_api: None,
             runtime_features: Vec::new(),
             session_new_skip_repo_hooks_supported: false,
+            session_claim_ownership_supported: false,
+            attach_default_ownership: None,
         };
         let output = render_capabilities_human("host-b", &caps);
         assert!(output
