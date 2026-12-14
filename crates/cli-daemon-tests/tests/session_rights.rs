@@ -901,6 +901,18 @@ fn detach_request(stream_id: &str) -> String {
     .to_string()
 }
 
+/// One `session.claim_ownership` request for `stream_id`. Every claim here
+/// carries the same request id, so two replies can be compared byte for byte.
+fn claim_request(stream_id: &str) -> String {
+    serde_json::json!({
+        "v": version_range(),
+        "id": "rights-claim",
+        "method": protocol::method::SESSION_CLAIM_OWNERSHIP,
+        "params": {"stream_id": stream_id},
+    })
+    .to_string()
+}
+
 /// One raw attach prelude for `stream_id`.
 fn attach_prelude(stream_id: &str) -> String {
     serde_json::json!({"attach": stream_id}).to_string()
@@ -1081,6 +1093,43 @@ fn a_session_cannot_detach_a_stream_outside_its_tree() {
         "{lines:?}"
     );
     drop(held_sibling);
+    scenario.finish();
+}
+
+/// The self-target exception covers `session.claim_ownership` the way it covers
+/// `session.detach`: a session that runs its own attach client can make that
+/// stream the owner, while a sibling claiming the same stream is refused and
+/// the refusal is shaped exactly like the unknown-id answer. (#2911, review
+/// finding `claim-rights-not-own-detach-mirror`)
+#[test]
+fn a_session_claims_ownership_of_its_own_stream() {
+    let scenario = Scenario::start();
+    let manager = scenario.spawn(AGENT_PROFILE, "manager", None);
+    let w1 = scenario.spawn(AGENT_PROFILE, "worker-one", Some(&manager));
+    let w2 = scenario.spawn(AGENT_PROFILE, "worker-two", Some(&manager));
+
+    let stream = mint_token(&scenario, &w1);
+    let held = owner_redeem(&scenario, &stream);
+    assert_stream_listed(&scenario, &w1, &stream);
+
+    // A sibling cannot claim the stream, and the refusal reveals nothing about
+    // which stream ids exist.
+    let refused = session_exchange(&scenario, &w2, &claim_request(&stream));
+    assert!(refused.contains("\"is_owner\":false"), "{refused}");
+    let unknown = session_exchange(
+        &scenario,
+        &w2,
+        &claim_request("a-00000000000000000000000000000000"),
+    );
+    assert_eq!(refused, unknown);
+    assert_stream_listed(&scenario, &w1, &stream);
+
+    // The session drives its own attach stream, so it may claim it.
+    let own = session_exchange(&scenario, &w1, &claim_request(&stream));
+    assert!(own.contains("\"is_owner\":true"), "{own}");
+    assert_stream_listed(&scenario, &w1, &stream);
+
+    drop(held);
     scenario.finish();
 }
 

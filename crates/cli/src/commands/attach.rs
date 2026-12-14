@@ -1099,7 +1099,7 @@ mod tests {
     use super::menu::{
         build_menu_new_session_request, handle_menu_input_chunk,
         handle_menu_input_chunk_with_decoder, open_modal, spawn_menu_task, MenuInputDecoder,
-        MenuTask, MenuTaskAction, MenuTaskArgs, FIRST_MENU_GENERATION,
+        MenuTask, MenuTaskAction, MenuTaskArgs, CLAIM_UNSUPPORTED, FIRST_MENU_GENERATION,
     };
     use super::reconnect::{
         reconnect_attempt_delay, reconnect_decision_from_state, AttachReconnectPermit,
@@ -3573,6 +3573,8 @@ mod tests {
         assert_eq!(state, MenuState::ConfirmRemove);
     }
 
+    mod claim;
+    mod ownership_status;
     mod termination;
 
     fn removed_outcome() -> MenuOutcome {
@@ -3818,55 +3820,5 @@ mod tests {
         let state = modal.as_ref().expect("modal state");
         assert!(!state.active);
         assert!(state.pending_output.is_empty());
-    }
-
-    #[test]
-    fn attach_status_snapshot_updates_from_inspect_and_event_payloads() {
-        let mut snapshot = AttachStatusSnapshot::unknown("local", "s-42");
-
-        snapshot.update_from_session_value(&json!({
-            "id": "s-42",
-            "name": "review branch",
-            "agent": "claude",
-            "active_agent": "codex",
-            "state": "running",
-            "activity": "working",
-            "project_id": "p-abc123",
-            "project_label": "ui"
-        }));
-        assert!(
-            render_dialog_header(&snapshot).contains(&"project: ui".to_owned()),
-            "header should include the project label"
-        );
-        assert_eq!(snapshot.agent, "claude->codex");
-        assert_eq!(snapshot.state, "running");
-        assert_eq!(snapshot.activity, "working");
-
-        snapshot.update_from_event_value(&json!({
-            "event": "agent_state",
-            "session_id": "s-42",
-            "activity": "blocked"
-        }));
-        assert_eq!(snapshot.activity, "blocked");
-
-        snapshot.update_from_event_value(&json!({
-            "event": "session_updated",
-            "session": {
-                "id": "s-42",
-                "agent": "shell",
-                "active_agent": "claude",
-                "state": "done"
-            }
-        }));
-        assert_eq!(snapshot.agent, "shell->claude");
-        assert_eq!(snapshot.state, "done");
-        assert_eq!(snapshot.activity, "blocked");
-
-        snapshot.update_from_event_value(&json!({
-            "event": "agent_state",
-            "session_id": "s-99",
-            "activity": "idle"
-        }));
-        assert_eq!(snapshot.activity, "blocked");
     }
 }

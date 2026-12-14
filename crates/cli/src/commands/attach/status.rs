@@ -139,17 +139,8 @@ impl AttachStatusSnapshot {
         // The role follows the daemon's ownership view, so a claim by this stream
         // or by another one shows up on the next status update. A value without
         // a view (an event rather than an inspect) keeps the shown role.
-        let ownership = value.get("attach_ownership").and_then(|ownership| {
-            protocol::tolerant::from_value::<SessionAttachOwnership>(ownership.clone()).ok()
-        });
-        if let Some(ownership) = ownership {
-            self.role = ownership
-                .clients
-                .iter()
-                .find(|client| client.stream_id.as_deref() == Some(self.stream_id.as_str()))
-                .map_or(AttachRole::Unknown, |client| {
-                    AttachRole::from_owner(Some(client.owner))
-                });
+        if let Some(ownership) = value.get("attach_ownership") {
+            self.apply_ownership_view(ownership);
         }
         // A session value also lists a bounded history of finished subagents;
         // only running ones, or ones this attach already reports, become
@@ -166,6 +157,27 @@ impl AttachStatusSnapshot {
                 .collect();
             self.subagents = subagents;
         }
+    }
+
+    /// Applies one ownership view to the shown role: the entry that names this
+    /// attach's stream decides whether the header reads `owner` or `viewer`.
+    ///
+    /// A view without this stream's entry leaves the role unknown rather than
+    /// stale, and a view a newer daemon shapes differently is dropped, so an
+    /// unreadable view never fabricates a role.
+    fn apply_ownership_view(&mut self, ownership: &serde_json::Value) {
+        let Ok(ownership) =
+            protocol::tolerant::from_value::<SessionAttachOwnership>(ownership.clone())
+        else {
+            return;
+        };
+        self.role = ownership
+            .clients
+            .iter()
+            .find(|client| client.stream_id.as_deref() == Some(self.stream_id.as_str()))
+            .map_or(AttachRole::Unknown, |client| {
+                AttachRole::from_owner(Some(client.owner))
+            });
     }
 
     /// Restores the agent activity of `before`: an update whose activity
@@ -234,6 +246,19 @@ impl AttachStatusSnapshot {
                     if fresh {
                         self.subagents.insert(subagent.id.clone(), subagent.status);
                     }
+                }
+            }
+            Some(event::ATTACH_OWNERSHIP) => {
+                if value.get("session_id").and_then(serde_json::Value::as_str)
+                    != Some(self.id.as_str())
+                {
+                    return;
+                }
+                // A claim, a displacement or the promotion after a lapsed grace
+                // moves a role between clients that stay connected, so the
+                // header follows the event instead of a reconnect.
+                if let Some(ownership) = value.get("ownership") {
+                    self.apply_ownership_view(ownership);
                 }
             }
             Some(event::SESSION_CREATED | event::SESSION_UPDATED | event::SESSION_STOPPED) => {

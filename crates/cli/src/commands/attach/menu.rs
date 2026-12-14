@@ -16,9 +16,9 @@ use crate::error::CliError;
 use crate::target::Target;
 use pohunek_terminal::{step, Compositor, MenuEffect, MenuEvent, MenuKey, MenuOutcome, MenuState};
 use protocol::{
-    method, Request, SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionId,
-    SessionInfo, SessionNewParams, SessionNewResult, SessionRemoveResult, SessionRenameParams,
-    SessionRenameResult,
+    method, HostInspectParams, Request, SessionClaimOwnershipParams, SessionClaimOwnershipResult,
+    SessionId, SessionInfo, SessionNewParams, SessionNewResult, SessionRemoveResult,
+    SessionRenameParams, SessionRenameResult,
 };
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -924,11 +924,29 @@ async fn send_menu_new_session(
     Ok(protocol::tolerant::from_value(value)?)
 }
 
+/// Whether the daemon behind `client` offers `session.claim_ownership`.
+///
+/// The menu checks the capability before it sends the method, so a daemon that
+/// predates the method reports a typed refusal in the dialog instead of an
+/// unknown-method error. (#2911, review LOW)
+async fn claim_ownership_supported(client: &mut Client) -> Result<bool, CliError> {
+    let capabilities = client
+        .host_inspect_with(HostInspectParams {
+            skip_runtime_probes: Some(true),
+        })
+        .await?;
+    Ok(capabilities.session_claim_ownership_supported)
+}
+
+/// The dialog's refusal when the daemon predates `session.claim_ownership`.
+pub(super) const CLAIM_UNSUPPORTED: &str =
+    "this daemon predates session.claim_ownership; update the host to take ownership";
+
 /// Asks the daemon to make this attach stream the owner of its session.
 ///
-/// A daemon that predates the method answers `method_not_found`, and one that
-/// no longer holds the stream answers `is_owner: false`: both leave the dialog a
-/// viewer and report through the menu outcome.
+/// The caller checks the capability first. A daemon that no longer holds the
+/// stream answers `is_owner: false`, which leaves the dialog a viewer and
+/// reports through the menu outcome.
 async fn send_menu_claim_ownership(
     client: &mut Client,
     stream_id: &str,
@@ -997,6 +1015,12 @@ pub(super) fn spawn_menu_task(
                 })
             }
             MenuTaskArgs::ClaimOwnership { stream_id } => {
+                if !claim_ownership_supported(&mut client)
+                    .await
+                    .map_err(|err| err.to_string())?
+                {
+                    return Err(CLAIM_UNSUPPORTED.to_owned());
+                }
                 let claimed = send_menu_claim_ownership(&mut client, &stream_id)
                     .await
                     .map_err(|err| err.to_string())?;
