@@ -4398,7 +4398,6 @@ mod tests {
         assert!(inspect.contains("subagent [codex:child-done]: agent completed started "));
     }
 
-    #[path = "inspect.rs"]
     mod inspect;
 
     /// Whether the rendered field/value table contains a `field value` row,

@@ -3573,7 +3573,6 @@ mod tests {
         assert_eq!(state, MenuState::ConfirmRemove);
     }
 
-    #[path = "termination.rs"]
     mod termination;
 
     fn removed_outcome() -> MenuOutcome {
