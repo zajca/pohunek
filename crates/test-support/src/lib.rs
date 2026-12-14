@@ -1003,18 +1003,22 @@ mod tests {
                 .expect("start the holder"),
         );
         let pid = holder.0.id();
-        let comm =
-            std::fs::read_to_string(format!("/proc/{pid}/comm")).expect("read the process name");
-        // The holding test runs on its own thread once the image has started
-        // libtest; an image that exited instead (a multicall binary rejecting
-        // the name, a binary without the declaration) never gets one.
-        crate::wait::poll_until("the holder runs the holding test", || {
+        // `spawn` returns before the child has execed, and until `execve` replaces
+        // it `/proc/<pid>/comm` carries the name of the thread that spawned the
+        // child, so the name is read only once the holding test proves the image
+        // has started. The holding test runs on its own thread once the image has
+        // started libtest; an image that exited instead (a multicall binary
+        // rejecting the name, a binary without the declaration) never gets one.
+        let comm = crate::wait::poll_until("the holder runs the holding test", || {
             let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
-            tasks
+            let holds = tasks
                 .filter_map(Result::ok)
                 .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
-                .any(|name| name.trim() == HOLD_THREAD)
-                .then_some(())
+                .any(|name| name.trim() == HOLD_THREAD);
+            if !holds {
+                return None;
+            }
+            std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
         });
         holder.0.kill().expect("kill the holder");
         let status = holder.0.wait().expect("reap the holder");
