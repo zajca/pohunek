@@ -227,6 +227,8 @@ export type { SessionAttachResult } from "./SessionAttachResult";
 export type { SessionBackground } from "./SessionBackground";
 export type { SessionCapabilities } from "./SessionCapabilities";
 export type { SessionCapabilityRefusals } from "./SessionCapabilityRefusals";
+export type { SessionClaimOwnershipParams } from "./SessionClaimOwnershipParams";
+export type { SessionClaimOwnershipResult } from "./SessionClaimOwnershipResult";
 export type { SessionDetachParams } from "./SessionDetachParams";
 export type { SessionDetachResult } from "./SessionDetachResult";
 export type { SessionDetectionParams } from "./SessionDetectionParams";

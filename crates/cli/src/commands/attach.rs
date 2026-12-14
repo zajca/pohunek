@@ -21,6 +21,7 @@ mod config;
 mod framed;
 mod input;
 mod menu;
+mod ownership;
 mod program_status;
 mod reconnect;
 mod requests;
@@ -33,7 +34,7 @@ mod terminal;
 use std::time::{Duration, Instant};
 
 use pohunek_terminal::{Compositor, MenuState};
-use protocol::{SessionAttachResult, SessionId, TerminalDimensions};
+use protocol::{AttachOwnership, SessionAttachResult, SessionId, TerminalDimensions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time;
 
@@ -53,6 +54,7 @@ use self::menu::{
     close_modal, handle_menu_task_result, handle_status_update, menu_may_paint, paint_modal,
     settle_stream_close, wait_for_menu_task, MenuRuntime, ModalState, MAX_MODAL_BUFFER_BYTES,
 };
+use self::ownership::{resolve_attach_ownership, stream_ownership};
 use self::reconnect::{
     apply_attach_keepalive, attach_transport_loss, confirm_session_ended, is_session_ended_refusal,
     next_reconnect_call, reconnect_decision_from_error, reconnect_or_finish,
@@ -105,6 +107,7 @@ pub(crate) async fn run_attach(
     paths: &Paths,
     target: &Target,
     take: bool,
+    viewer: bool,
 ) -> Result<(), CliError> {
     // The mode cleanup a stream that kept the terminal owes. It survives the
     // small-terminal reset of the resume memory below, so a window that shrank
@@ -112,7 +115,7 @@ pub(crate) async fn run_attach(
     // loop writes it exactly once here. (#2536 R19/R20/R21, review findings 5
     // and 12)
     let mut cleanup_owed = false;
-    let result = run_attach_loop(host, paths, target, take, &mut cleanup_owed).await;
+    let result = run_attach_loop(host, paths, target, take, viewer, &mut cleanup_owed).await;
     if cleanup_owed {
         finish_kept_terminal();
     }
@@ -124,6 +127,7 @@ async fn run_attach_loop(
     paths: &Paths,
     target: &Target,
     take: bool,
+    viewer: bool,
     cleanup_owed: &mut bool,
 ) -> Result<(), CliError> {
     // Every connection of this attach, retries and menu actions included, goes
@@ -136,6 +140,9 @@ async fn run_attach_loop(
     // different daemon that reuses the same session-id string.
     let (origin_session_id, origin_daemon_id, origin_worker_id) = self_feedback_origin();
     let attach_config = AttachConfig::load(paths)?;
+    // The role this attach asks for, resolved once: the flags win over
+    // `attach.conf`, which wins over the daemon's `[attach] ownership` policy.
+    let ownership = resolve_attach_ownership(host, paths, take, viewer, &attach_config).await?;
     // Program-status emitter of the whole attach: reconnects carry it over, so
     // a resumed stream re-reports the mapped state instead of downgrading a
     // `done` record to `idle` (#2625). The records are terminal control
@@ -192,7 +199,7 @@ async fn run_attach_loop(
             origin_session_id.clone(),
             origin_daemon_id.clone(),
             origin_worker_id.clone(),
-            take && first_attach,
+            stream_ownership(first_attach, ownership),
             attach_config.liveness,
             &mut framed_resume,
             &mut shadow_compositor,
@@ -326,7 +333,7 @@ async fn run_attach_once(
     origin_session_id: Option<SessionId>,
     origin_daemon_id: Option<String>,
     origin_worker_id: Option<String>,
-    take: bool,
+    ownership: Option<AttachOwnership>,
     liveness: AttachLivenessConfig,
     framed_resume: &mut FramedResume,
     shadow_compositor: &mut Option<Compositor>,
@@ -346,7 +353,7 @@ async fn run_attach_once(
         origin_session_id,
         origin_daemon_id,
         origin_worker_id,
-        take.then_some(protocol::AttachOwnership::Take),
+        ownership,
         Some(attach_client_label()),
         Some(protocol::AttachStreamFormat::Framed),
         resume_point,
@@ -474,7 +481,8 @@ where
         terminal_size(libc::STDOUT_FILENO).filter(|&(_, rows)| rows >= MIN_ROWS_FOR_MENU);
     let (modal, status_updates) = if menu_size.is_some() || program_status.is_enabled() {
         let snapshot =
-            load_initial_status_snapshot(&mut client, host.label(), &target.session_id).await;
+            load_initial_status_snapshot(&mut client, host.label(), &target.session_id, stream_id)
+                .await;
         // Best-effort live status updates keep the transient modal current. A
         // dropped subscription leaves the last snapshot available without
         // interrupting raw terminal passthrough.
@@ -2363,6 +2371,7 @@ mod tests {
                 max_attempts,
             },
             liveness: AttachLivenessConfig::default(),
+            attach_ownership: None,
             program_status: false,
         }
     }
@@ -3564,341 +3573,14 @@ mod tests {
         assert_eq!(state, MenuState::ConfirmRemove);
     }
 
+    #[path = "termination.rs"]
+    mod termination;
+
     fn removed_outcome() -> MenuOutcome {
         MenuOutcome::Removed {
             worktrees_removed: 1,
             worktrees_failed: 2,
         }
-    }
-
-    #[tokio::test]
-    async fn successful_remove_ends_the_attach_as_removed() {
-        let mut menu_task = Some(placeholder_menu_task(
-            FIRST_MENU_GENERATION,
-            MenuTaskAction::Remove,
-        ));
-        let mut menu_state = Some(MenuState::open_root());
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let end = handle_menu_task_result(
-            Some(MenuTaskResult {
-                generation: FIRST_MENU_GENERATION,
-                action: MenuTaskAction::Remove,
-                outcome: Ok(removed_outcome()),
-            }),
-            &target,
-            &mut menu_task,
-            &mut menu_state,
-            &mut None,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .await
-        .expect("handle task result");
-
-        assert_eq!(
-            end,
-            Some(AttachStreamEnd::SessionRemoved {
-                worktrees_failed: 2
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_remove_is_shown_in_the_dialog_and_keeps_the_attach() {
-        let mut menu_task = Some(placeholder_menu_task(
-            FIRST_MENU_GENERATION,
-            MenuTaskAction::Remove,
-        ));
-        let mut menu_state = Some(MenuState::Busy {
-            label: "Terminating and deleting session".to_owned(),
-        });
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let end = handle_menu_task_result(
-            Some(MenuTaskResult {
-                generation: FIRST_MENU_GENERATION,
-                action: MenuTaskAction::Remove,
-                outcome: Err("unconfirmed cleanup".to_owned()),
-            }),
-            &target,
-            &mut menu_task,
-            &mut menu_state,
-            &mut None,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .await
-        .expect("handle task result");
-
-        assert_eq!(end, None);
-        assert_eq!(
-            menu_state,
-            Some(MenuState::Result {
-                message: "Error: unconfirmed cleanup".to_owned()
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn stream_close_during_remove_settles_to_removed_instead_of_reconnecting() {
-        let mut menu = MenuRuntime::new(true);
-        menu.task = Some(MenuTask {
-            generation: FIRST_MENU_GENERATION,
-            action: MenuTaskAction::Remove,
-            handle: tokio::spawn(async { Ok(removed_outcome()) }),
-        });
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let end = settle_stream_close(
-            AttachStreamEnd::StreamClosed,
-            &target,
-            &mut menu,
-            &mut None,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .await
-        .expect("settle");
-
-        assert_eq!(
-            end,
-            AttachStreamEnd::SessionRemoved {
-                worktrees_failed: 2
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn stream_close_during_a_failed_remove_reports_the_failure() {
-        let mut menu = MenuRuntime::new(true);
-        menu.task = Some(MenuTask {
-            generation: FIRST_MENU_GENERATION,
-            action: MenuTaskAction::Remove,
-            handle: tokio::spawn(async { Err("cleanup unconfirmed".to_owned()) }),
-        });
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let err = settle_stream_close(
-            AttachStreamEnd::StreamClosed,
-            &target,
-            &mut menu,
-            &mut None,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .await
-        .expect_err("a failed termination must not look like an ordinary close");
-
-        let text = err.to_string();
-        assert!(
-            text.contains("remove failed") && text.contains("cleanup unconfirmed"),
-            "{text}"
-        );
-        assert!(menu.task.is_none());
-    }
-
-    #[tokio::test]
-    async fn stream_close_without_a_terminating_task_stays_a_stream_loss() {
-        let mut menu = MenuRuntime::new(true);
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let end = settle_stream_close(
-            AttachStreamEnd::StreamClosed,
-            &target,
-            &mut menu,
-            &mut None,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .await
-        .expect("settle");
-
-        assert_eq!(end, AttachStreamEnd::StreamClosed);
-    }
-
-    #[tokio::test]
-    async fn menu_task_result_from_abandoned_generation_resolves_reopened_busy() {
-        let old_generation = FIRST_MENU_GENERATION;
-        let mut menu_task = Some(placeholder_menu_task(
-            old_generation,
-            MenuTaskAction::NewSession,
-        ));
-        let mut menu_state = Some(MenuState::Busy {
-            label: "Starting session".to_owned(),
-        });
-        let mut modal = None;
-        let mut terminal = None;
-        let mut stdout = Vec::new();
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let end = handle_menu_task_result(
-            Some(MenuTaskResult {
-                generation: old_generation,
-                action: MenuTaskAction::NewSession,
-                outcome: Ok(MenuOutcome::NewSession {
-                    id: "s-created".to_owned(),
-                }),
-            }),
-            &target,
-            &mut menu_task,
-            &mut menu_state,
-            &mut modal,
-            &mut terminal,
-            &mut stdout,
-        )
-        .await
-        .expect("handle task result");
-
-        assert_eq!(end, None);
-        assert_eq!(
-            menu_state,
-            Some(MenuState::Result {
-                message: "New session created: s-created".to_owned()
-            })
-        );
-        assert!(
-            menu_task.is_none(),
-            "completed menu task must clear the slot"
-        );
-    }
-
-    #[tokio::test]
-    async fn closed_menu_task_failure_keeps_modal_closed_and_clears_task() {
-        let generation = FIRST_MENU_GENERATION;
-        let mut menu_task = Some(placeholder_menu_task(generation, MenuTaskAction::Rename));
-        let mut menu_state = Some(MenuState::Closed);
-        let mut modal = None;
-        let mut terminal = None;
-        let mut stdout = Vec::new();
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let end = handle_menu_task_result(
-            Some(MenuTaskResult {
-                generation,
-                action: MenuTaskAction::Rename,
-                outcome: Err("rename failed".to_owned()),
-            }),
-            &target,
-            &mut menu_task,
-            &mut menu_state,
-            &mut modal,
-            &mut terminal,
-            &mut stdout,
-        )
-        .await
-        .expect("handle task result");
-
-        assert_eq!(end, None);
-        assert_eq!(menu_state, Some(MenuState::Closed));
-        assert!(
-            menu_task.is_none(),
-            "failed abandoned task must clear the slot"
-        );
-    }
-
-    #[tokio::test]
-    async fn dismissed_termination_failure_is_shown_again_in_the_dialog() {
-        for action in [MenuTaskAction::Kill, MenuTaskAction::Remove] {
-            let mut menu_task = Some(placeholder_menu_task(FIRST_MENU_GENERATION, action));
-            let mut menu_state = Some(MenuState::Closed);
-            let target: Target = "host-a/s-42".parse().expect("target");
-
-            let end = handle_menu_task_result(
-                Some(MenuTaskResult {
-                    generation: FIRST_MENU_GENERATION,
-                    action,
-                    outcome: Err("refused".to_owned()),
-                }),
-                &target,
-                &mut menu_task,
-                &mut menu_state,
-                &mut None,
-                &mut None,
-                &mut Vec::new(),
-            )
-            .await
-            .expect("handle task result");
-
-            assert_eq!(end, None);
-            assert_eq!(
-                menu_state,
-                Some(MenuState::Result {
-                    message: "Error: refused".to_owned()
-                }),
-                "{action:?}"
-            );
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stream_close_with_an_unanswered_remove_reports_the_unknown_outcome() {
-        let mut menu = MenuRuntime::new(true);
-        menu.task = Some(MenuTask {
-            generation: FIRST_MENU_GENERATION,
-            action: MenuTaskAction::Remove,
-            handle: tokio::spawn(std::future::pending()),
-        });
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let err = settle_stream_close(
-            AttachStreamEnd::StreamClosed,
-            &target,
-            &mut menu,
-            &mut None,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .await
-        .expect_err("an unanswered remove must not look like an ordinary close");
-
-        let text = err.to_string();
-        assert!(
-            text.contains("remove failed") && text.contains("no reply"),
-            "{text}"
-        );
-        assert!(menu.task.is_none());
-    }
-
-    #[tokio::test]
-    async fn menu_task_result_surfaces_when_modal_is_open_but_not_busy() {
-        let generation = FIRST_MENU_GENERATION;
-        let mut menu_task = Some(placeholder_menu_task(generation, MenuTaskAction::Rename));
-        let mut menu_state = Some(MenuState::open_root());
-        let mut modal = None;
-        let mut terminal = None;
-        let mut stdout = Vec::new();
-        let target: Target = "host-a/s-42".parse().expect("target");
-
-        let end = handle_menu_task_result(
-            Some(MenuTaskResult {
-                generation,
-                action: MenuTaskAction::Rename,
-                outcome: Ok(MenuOutcome::Renamed {
-                    name: Some("renamed".to_owned()),
-                }),
-            }),
-            &target,
-            &mut menu_task,
-            &mut menu_state,
-            &mut modal,
-            &mut terminal,
-            &mut stdout,
-        )
-        .await
-        .expect("handle task result");
-
-        assert_eq!(end, None);
-        assert_eq!(
-            menu_state,
-            Some(MenuState::Result {
-                message: "Session renamed: renamed".to_owned()
-            })
-        );
-        assert!(
-            menu_task.is_none(),
-            "completed menu task must clear the slot"
-        );
     }
 
     #[test]

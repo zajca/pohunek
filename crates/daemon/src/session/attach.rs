@@ -582,6 +582,18 @@ impl SessionRegistry {
             .map(|pending| pending.session_id.clone())
     }
 
+    /// Claim ownership of the session an attached stream belongs to.
+    ///
+    /// `false` for a stream that is not an active attach of a live session: the
+    /// caller cannot tell an unknown stream from a refused claim, so a guessed
+    /// id reveals nothing.
+    pub async fn claim_stream_ownership(&self, stream_id: &str) -> bool {
+        let Some(session_id) = self.attach_session_id(stream_id).await else {
+            return false;
+        };
+        self.claim_ownership(&session_id, stream_id)
+    }
+
     /// Cancel an active raw attach stream. Unknown streams are a no-op.
     pub async fn detach(&self, stream_id: &str) -> protocol::SessionDetachResult {
         let cancel = {
@@ -694,6 +706,85 @@ impl SessionRegistry {
             })
             .collect();
         Some(protocol::SessionAttachOwnership { owner, clients })
+    }
+
+    /// The role a first attach should ask for, as `host.inspect` reports it.
+    ///
+    /// The registry never applies the policy itself: a request that asks for
+    /// `auto` is the same whether the terminal opened for the first time or
+    /// woke from a network drop, so only the client knows which one it is. It
+    /// reads this role once and asks for it on the attach the operator started.
+    #[must_use]
+    pub fn attach_default_ownership(&self) -> protocol::AttachOwnership {
+        match self.inner.config.attach_ownership {
+            pohunek_service_config::AttachOwnershipPolicy::LastWins => {
+                protocol::AttachOwnership::Take
+            }
+            pohunek_service_config::AttachOwnershipPolicy::Sticky => {
+                protocol::AttachOwnership::Auto
+            }
+        }
+    }
+
+    /// Make an already redeemed attach stream the owner of its session.
+    ///
+    /// The promotion twin of [`Self::resolve_ownership`]: the role moves to a
+    /// stream the daemon already holds, so the client keeps its connection, its
+    /// output history and its screen instead of detaching and attaching again to
+    /// take the session. A stream that is not an active attach of `session_id`
+    /// answers `false`, exactly like a refused claim, so a caller cannot
+    /// enumerate stream ids by trying them.
+    ///
+    /// The displaced owner is kept the same way a `take` keeps it, and the chain
+    /// is settled under the claimer: a redeemed owner is one no later release can
+    /// restore, so the entries below it are dropped here for the same reason
+    /// (#2661, #2664).
+    pub(super) fn claim_ownership(&self, session_id: &SessionId, stream_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        let grace = self.inner.config.attach_owner_grace;
+        let since_ms = now_ms();
+        let mut map = self.lock_ownership();
+        let Some(state) = map.get_mut(session_id) else {
+            return false;
+        };
+        expire_lapsed_owner(state, now, grace);
+        let Some(record) = state.clients.get(stream_id).cloned() else {
+            return false;
+        };
+        let already_owner = state.owner_gone_at.is_none()
+            && state
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.stream_id == stream_id);
+        if !already_owner {
+            if let Some(previous) = state.owner.take() {
+                let gone_at = state.owner_gone_at.take();
+                state.displaced_owners.push(DisplacedOwner {
+                    owner: previous,
+                    gone_at,
+                });
+                debug!(
+                    session_id = %session_id.0,
+                    stream_id,
+                    "attach ownership claimed"
+                );
+            }
+            state.owner_gone_at = None;
+            state.owner = Some(AttachOwner {
+                stream_id: stream_id.to_owned(),
+                client_label: record.client_label,
+                since_ms,
+            });
+        }
+        state.settle_chain_below_redeemed_owner();
+        if let Some(record) = state.clients.get_mut(stream_id) {
+            // The client asked for the role by claiming it, so a later lapse of
+            // its own grace may promote it again instead of skipping it as a
+            // client that attached as a viewer.
+            record.requested = protocol::AttachOwnership::Take;
+        }
+        state.publish_owner();
+        true
     }
 
     /// Resolve ownership for a freshly minted token.

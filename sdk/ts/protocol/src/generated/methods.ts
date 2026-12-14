@@ -69,6 +69,8 @@ import type {
   SessionAdoptResult,
   SessionAttachParams,
   SessionAttachResult,
+  SessionClaimOwnershipParams,
+  SessionClaimOwnershipResult,
   SessionDetachParams,
   SessionDetachResult,
   SessionDetectionParams,
@@ -162,6 +164,7 @@ export interface Methods {
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
   "session.adopt": { params: SessionAdoptParams; output: SessionAdoptResult };
   "session.attach": { params: SessionAttachParams; output: SessionAttachResult };
+  "session.claim_ownership": { params: SessionClaimOwnershipParams; output: SessionClaimOwnershipResult };
   "session.detach": { params: SessionDetachParams; output: SessionDetachResult };
   "session.detection": { params: SessionDetectionParams; output: SessionDetectionResult };
   "session.diff": { params: SessionDiffParams; output: SessionDiffResult };
@@ -233,6 +236,7 @@ export const METHOD_NAMES = [
   "project.show",
   "session.adopt",
   "session.attach",
+  "session.claim_ownership",
   "session.detach",
   "session.detection",
   "session.diff",

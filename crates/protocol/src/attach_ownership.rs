@@ -1,4 +1,5 @@
-//! Attach ownership view of a `session.inspect` response.
+//! Attach ownership wire shapes: who owns a session's attach, and how another
+//! attached client asks to become the owner.
 
 use serde::{Deserialize, Serialize};
 
@@ -40,3 +41,37 @@ pub struct SessionAttachClient {
     #[cfg_attr(feature = "ts", ts(optional))]
     pub stream_id: Option<String>,
 }
+
+/// Parameters for `session.claim_ownership`.
+///
+/// A client whose attach stream is connected as a viewer asks the daemon to
+/// make that stream the owner, so its input and its terminal geometry drive the
+/// PTY without tearing the stream down and attaching again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "SessionClaimOwnershipParams.ts")
+)]
+pub struct SessionClaimOwnershipParams {
+    /// Active attach stream that should become the owner.
+    pub stream_id: String,
+}
+
+/// Result returned by `session.claim_ownership`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "SessionClaimOwnershipResult.ts")
+)]
+pub struct SessionClaimOwnershipResult {
+    /// Whether `stream_id` owns the session after the claim.
+    ///
+    /// A stream that is not an active attach of any session reports `false`,
+    /// shaped exactly like a refused claim on purpose: the answer never tells a
+    /// caller whether a stream id it guessed exists.
+    pub is_owner: bool,
+}
+
+// Rust guideline compliant 2026-12-14

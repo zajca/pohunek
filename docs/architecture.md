@@ -1104,7 +1104,21 @@ attach to one session, and exactly one of them is the explicit attach owner
 (#2533): the owner's geometry drives the PTY and only the owner's raw input is
 written, while viewers are acknowledged and dropped; a viewer's resize is
 refused with `not_attach_owner`. Ownership is requested per attach (`auto`,
-`take`, `viewer`). A disconnected owner keeps the session reserved for a
+`take`, `viewer`), and the host's `[attach] ownership` policy names the role the
+first attach asks for: `last_wins` (the default) has the newest attach take the
+session, so a window another device left attached cannot leave a new terminal a
+viewer with refused geometry, while `sticky` keeps the 0.46 behaviour. The
+registry never applies the policy itself: the daemon cannot tell an automatic
+reconnect from a fresh attach, so it reports the recommended role in
+`host.inspect` and the client asks for it on the attach the operator started,
+while a reconnect always asks for `auto` and never takes the role back. An
+attached viewer takes the role later without reconnecting through
+`session.claim_ownership`, which promotes its stream in `state.clients` in place
+and settles the chain below it the way a `take` does (#2661, #2664); the client
+then reports its own size, which the daemon accepts from the owner only.
+Several simultaneous owners are not a mode: the worker keeps exactly one owner,
+so every terminal query is answered once and one terminal drives the PTY. A
+disconnected owner keeps the session reserved for a
 configurable grace period while another client stays attached; when it was the
 only attached client, the next attach re-claims at once, so a single-client
 reconnect behaves exactly as before.

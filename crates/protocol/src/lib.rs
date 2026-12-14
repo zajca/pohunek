@@ -64,7 +64,10 @@ pub use assistant::{
     ASSISTANT_CONTEXT_PACKAGE_ID,
 };
 #[doc(inline)]
-pub use attach_ownership::{SessionAttachClient, SessionAttachOwnership};
+pub use attach_ownership::{
+    SessionAttachClient, SessionAttachOwnership, SessionClaimOwnershipParams,
+    SessionClaimOwnershipResult,
+};
 #[doc(inline)]
 pub use attach_stream::{
     AttachFrameError, AttachRepaintFragment, AttachSnapshot, AttachStreamFrame,

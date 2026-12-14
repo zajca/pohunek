@@ -2,13 +2,14 @@
 
 // Rust guideline compliant 2026-12-07
 
+use super::ownership::AttachRole;
 use super::program_status::SubagentStatus;
 use crate::client::{Client, PinnedHost};
 use crate::commands::{request_id, request_with_params};
 use crate::paths::Paths;
 use protocol::{
-    event, method, AgentActivity, AgentErrorCondition, BlockedKind, Request, SessionId,
-    SubagentLifecycle, SubagentRevision,
+    event, method, AgentActivity, AgentErrorCondition, BlockedKind, Request,
+    SessionAttachOwnership, SessionId, SubagentLifecycle, SubagentRevision,
 };
 use std::collections::BTreeMap;
 use tokio::sync::{mpsc, oneshot};
@@ -39,6 +40,12 @@ pub(super) struct AttachStatusSnapshot {
     pub(super) runtime_id: Option<String>,
     /// Whether the session lifecycle ended (`stopped`, `done` or `failed`).
     pub(super) ended: bool,
+    /// Attach stream id of this client, which the ownership view names; empty
+    /// until [`load_initial_status_snapshot`] knows the stream.
+    pub(super) stream_id: String,
+    /// Role this stream holds in the live ownership view, as the dialog header
+    /// shows it.
+    pub(super) role: AttachRole,
     /// Current subagent child records, by provider-native id.
     pub(super) subagents: BTreeMap<String, SubagentStatus>,
 }
@@ -59,6 +66,8 @@ impl AttachStatusSnapshot {
             agent_error: None,
             runtime_id: None,
             ended: false,
+            stream_id: String::new(),
+            role: AttachRole::Unknown,
             subagents: BTreeMap::new(),
         }
     }
@@ -127,6 +136,21 @@ impl AttachStatusSnapshot {
             .map(str::to_owned)
             .or(self.runtime_id.take());
         self.ended = matches!(self.state.as_str(), "stopped" | "done" | "failed");
+        // The role follows the daemon's ownership view, so a claim by this stream
+        // or by another one shows up on the next status update. A value without
+        // a view (an event rather than an inspect) keeps the shown role.
+        let ownership = value.get("attach_ownership").and_then(|ownership| {
+            protocol::tolerant::from_value::<SessionAttachOwnership>(ownership.clone()).ok()
+        });
+        if let Some(ownership) = ownership {
+            self.role = ownership
+                .clients
+                .iter()
+                .find(|client| client.stream_id.as_deref() == Some(self.stream_id.as_str()))
+                .map_or(AttachRole::Unknown, |client| {
+                    AttachRole::from_owner(Some(client.owner))
+                });
+        }
         // A session value also lists a bounded history of finished subagents;
         // only running ones, or ones this attach already reports, become
         // children, so an attach never shows old results as fresh `done`.
@@ -285,8 +309,10 @@ pub(super) async fn load_initial_status_snapshot(
     client: &mut Client,
     host: &str,
     session_id: &str,
+    stream_id: &str,
 ) -> AttachStatusSnapshot {
     let mut snapshot = AttachStatusSnapshot::unknown(&status_host_label(host), session_id);
+    snapshot.stream_id = stream_id.to_owned();
     let Ok(request) =
         request_with_params(method::SESSION_INSPECT, &SessionId(session_id.to_owned()))
     else {
@@ -313,6 +339,9 @@ pub(super) fn render_dialog_header(snapshot: &AttachStatusSnapshot) -> Vec<Strin
     ];
     if let Some(branch) = snapshot.branch.as_deref() {
         rows.push(format!("branch: {branch}"));
+    }
+    if let Some(role) = snapshot.role.label() {
+        rows.push(format!("role: {role}"));
     }
     rows.push(
         [

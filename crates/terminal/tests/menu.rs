@@ -27,13 +27,15 @@ const ROOT_REMOVE: &str = "t  Terminate and delete session";
 const ROOT_DETACH: &str = "d  Detach";
 const ROOT_NEW_SESSION: &str = "n  New session in this worktree";
 const ROOT_RENAME: &str = "r  Rename session";
+const ROOT_CLAIM: &str = "o  Take ownership";
 /// Root rows in display order.
-const ROOT_ROWS: [&str; 5] = [
+const ROOT_ROWS: [&str; 6] = [
     ROOT_KILL,
     ROOT_REMOVE,
     ROOT_DETACH,
     ROOT_NEW_SESSION,
     ROOT_RENAME,
+    ROOT_CLAIM,
 ];
 
 /// One attached client: the compositor plus the physical terminal it drives.
@@ -316,14 +318,38 @@ fn rename_input_is_bounded_and_the_composed_result_reports_failure() {
     );
     assert!(effects.is_empty());
     assert_rename_cursor(terminal.show(&hotkey_input), "");
-    let (last_row, effects) = step(MenuState::open_root(), MenuEvent::Key(MenuKey::Up));
-    assert_eq!(last_row, MenuState::Root { selected: 4 });
+    let (claim_row, effects) = step(MenuState::open_root(), MenuEvent::Key(MenuKey::Up));
+    assert_eq!(claim_row, MenuState::Root { selected: 5 });
     assert!(effects.is_empty());
     assert_eq!(
-        highlighted_root_rows(terminal.show(&last_row)),
+        highlighted_root_rows(terminal.show(&claim_row)),
+        [ROOT_CLAIM]
+    );
+    let (claiming, effects) = step(claim_row.clone(), MenuEvent::Key(MenuKey::Enter));
+    assert_eq!(effects, vec![MenuEffect::RunClaimOwnership]);
+    assert!(terminal
+        .show(&claiming)
+        .contents()
+        .contains("Taking ownership"));
+    let (claimed, effects) = step(
+        claiming,
+        MenuEvent::RpcDone(MenuOutcome::ClaimedOwnership { is_owner: true }),
+    );
+    assert!(effects.is_empty());
+    assert!(terminal
+        .show(&claimed)
+        .contents()
+        .contains("Session ownership taken"));
+    // Walking up from the claim row reaches the rename row, whose Enter opens
+    // the input instead of sending a request.
+    let (rename_row, effects) = step(claim_row, MenuEvent::Key(MenuKey::Up));
+    assert_eq!(rename_row, MenuState::Root { selected: 4 });
+    assert!(effects.is_empty());
+    assert_eq!(
+        highlighted_root_rows(terminal.show(&rename_row)),
         [ROOT_RENAME]
     );
-    let (mut input, effects) = step(last_row, MenuEvent::Key(MenuKey::Enter));
+    let (mut input, effects) = step(rename_row, MenuEvent::Key(MenuKey::Enter));
     assert!(effects.is_empty());
     let screen = terminal.show(&input);
     let contents = screen.contents();

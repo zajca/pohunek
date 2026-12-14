@@ -3,11 +3,12 @@
 // Rust guideline compliant 2026-12-07
 
 use super::buffered_output::{BufferedOutput, OUTPUT_QUEUE_BYTES};
+use super::ownership::AttachRole;
 use super::reconnect::AttachStreamEnd;
 use super::requests::build_inspect_request;
 use super::shortcut::arrow_event;
 use super::status::{render_dialog_header, AttachStatusSnapshot};
-use super::terminal::{flush_output_before_restore, RawTerminal};
+use super::terminal::{flush_output_before_restore, push_owned_terminal_resize, RawTerminal};
 use super::AttachControlContext;
 use crate::client::Client;
 use crate::commands::request_with_params;
@@ -15,8 +16,9 @@ use crate::error::CliError;
 use crate::target::Target;
 use pohunek_terminal::{step, Compositor, MenuEffect, MenuEvent, MenuKey, MenuOutcome, MenuState};
 use protocol::{
-    method, Request, SessionId, SessionInfo, SessionNewParams, SessionNewResult,
-    SessionRemoveResult, SessionRenameParams, SessionRenameResult,
+    method, Request, SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionId,
+    SessionInfo, SessionNewParams, SessionNewResult, SessionRemoveResult, SessionRenameParams,
+    SessionRenameResult,
 };
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -153,6 +155,7 @@ pub(super) enum MenuTaskAction {
     Remove,
     NewSession,
     Rename,
+    ClaimOwnership,
 }
 
 impl MenuTaskAction {
@@ -162,6 +165,7 @@ impl MenuTaskAction {
             Self::Remove => "remove",
             Self::NewSession => "new_session",
             Self::Rename => "rename",
+            Self::ClaimOwnership => "claim_ownership",
         }
     }
 }
@@ -187,6 +191,8 @@ pub(super) struct MenuEffectContext<'a> {
     pub(super) generation: u64,
     pub(super) control: &'a AttachControlContext,
     pub(super) modal: Option<&'a ModalState>,
+    /// Attach stream this terminal watches; a claim promotes it in place.
+    pub(super) stream_id: &'a str,
 }
 
 pub(super) fn build_menu_new_session_request(
@@ -701,6 +707,7 @@ pub(super) fn handle_menu_effects(effects: Vec<MenuEffect>, ctx: MenuEffectConte
         generation,
         control,
         modal,
+        stream_id,
     } = ctx;
     for effect in effects {
         match effect {
@@ -742,6 +749,18 @@ pub(super) fn handle_menu_effects(effects: Vec<MenuEffect>, ctx: MenuEffectConte
                         MenuTaskAction::Rename,
                         control,
                         MenuTaskArgs::Rename { name },
+                    ));
+                }
+            }
+            MenuEffect::RunClaimOwnership => {
+                if menu_task.is_none() {
+                    *menu_task = Some(spawn_menu_task(
+                        generation,
+                        MenuTaskAction::ClaimOwnership,
+                        control,
+                        MenuTaskArgs::ClaimOwnership {
+                            stream_id: stream_id.to_owned(),
+                        },
                     ));
                 }
             }
@@ -787,6 +806,21 @@ where
                 }));
             }
             _ => {}
+        }
+    }
+
+    // The claim task already pushed this terminal's size to the PTY it now
+    // owns; the header follows the role the task reported.
+    let claimed_ownership = matches!(
+        (&result.action, &result.outcome),
+        (
+            MenuTaskAction::ClaimOwnership,
+            Ok(MenuOutcome::ClaimedOwnership { is_owner: true })
+        )
+    );
+    if claimed_ownership {
+        if let Some(modal) = modal.as_mut() {
+            modal.snapshot.role = AttachRole::Owner;
         }
     }
 
@@ -859,7 +893,7 @@ fn log_abandoned_menu_task_result(target: &Target, result: &MenuTaskResult) {
                 "abandoned attach menu task renamed the session"
             );
         }
-        Ok(MenuOutcome::Killed) => {}
+        Ok(MenuOutcome::Killed | MenuOutcome::ClaimedOwnership { .. }) => {}
         Ok(MenuOutcome::Removed {
             worktrees_removed,
             worktrees_failed,
@@ -886,6 +920,25 @@ async fn send_menu_new_session(
     let value = client.request(&inspect).await?;
     let source: SessionInfo = protocol::tolerant::from_value(value)?;
     let request = build_menu_new_session_request(target, &source, cols, rows)?;
+    let value = client.request(&request).await?;
+    Ok(protocol::tolerant::from_value(value)?)
+}
+
+/// Asks the daemon to make this attach stream the owner of its session.
+///
+/// A daemon that predates the method answers `method_not_found`, and one that
+/// no longer holds the stream answers `is_owner: false`: both leave the dialog a
+/// viewer and report through the menu outcome.
+async fn send_menu_claim_ownership(
+    client: &mut Client,
+    stream_id: &str,
+) -> Result<SessionClaimOwnershipResult, CliError> {
+    let request = request_with_params(
+        method::SESSION_CLAIM_OWNERSHIP,
+        &SessionClaimOwnershipParams {
+            stream_id: stream_id.to_owned(),
+        },
+    )?;
     let value = client.request(&request).await?;
     Ok(protocol::tolerant::from_value(value)?)
 }
@@ -943,6 +996,19 @@ pub(super) fn spawn_menu_task(
                     name: renamed.session.name,
                 })
             }
+            MenuTaskArgs::ClaimOwnership { stream_id } => {
+                let claimed = send_menu_claim_ownership(&mut client, &stream_id)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if claimed.is_owner {
+                    // The stream drives the PTY now, so it reports the size of
+                    // the terminal that just took the session (#2911).
+                    push_owned_terminal_resize(&mut client, &control.target, &stream_id).await;
+                }
+                Ok(MenuOutcome::ClaimedOwnership {
+                    is_owner: claimed.is_owner,
+                })
+            }
         }
     });
     MenuTask {
@@ -958,6 +1024,7 @@ pub(super) enum MenuTaskArgs {
     Remove,
     NewSession { cols: u16, rows: u16 },
     Rename { name: String },
+    ClaimOwnership { stream_id: String },
 }
 
 async fn send_stop(client: &mut Client, target: &Target) -> Result<(), CliError> {

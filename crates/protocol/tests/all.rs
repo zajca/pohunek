@@ -5,10 +5,14 @@
 
 #[path = "assistant_listing.rs"]
 mod assistant_listing;
+#[path = "claim_ownership.rs"]
+mod claim_ownership;
 #[path = "detection_explain.rs"]
 mod detection_explain;
 #[path = "field_policy.rs"]
 mod field_policy;
+#[path = "host_capabilities.rs"]
+mod host_capabilities;
 #[path = "host_record_previous.rs"]
 mod host_record_previous;
 #[path = "package_setup_wire.rs"]

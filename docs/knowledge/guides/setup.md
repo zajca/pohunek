@@ -137,6 +137,17 @@ invalid or repeated entry makes the configuration load fail with the named key a
 position. An absent table or an empty list trusts no repository, which is also the state of
 a daemon started without `service.toml`. The installer omits the table while the list is
 empty, and a previous release reports it as an unknown table.
+The optional `[attach] ownership = "last_wins"` key is the role a client asks
+for on its first attach of a session (see [sessions](../concepts/sessions.md)):
+`last_wins`, the default, has the newest attach take the session from the client
+that holds it, and `sticky` has it ask for `auto`, so it owns the session only
+when nobody else does. Any other value, or a non-string, makes the daemon refuse
+startup with the named configuration error. An automatic reconnect after a
+network drop always asks for `auto`, whatever the policy, so a waking client
+never takes the role back from a terminal that took it on purpose. The installer
+omits the table while the value equals its default, a daemon started without
+`service.toml` uses `last_wins`, and a previous release reports the table as an
+unknown table and keeps it.
 `namespace.session_tmp_root` is the directory below which each session's private
 `TMPDIR` lives (`<root>/<store key>/<session id>`). A fresh install and an upgrade of
 a schema-7 file record `<cache_dir>/session-tmp` explicitly, so nothing moves until you
@@ -388,8 +399,9 @@ changed while the preview was shown stops the run before any change.
 The subcommands are:
 
 - `pohunek setup config` writes a default `attach.conf` (the `pohunek attach`
-  reconnect settings, the remote liveness bounds and the
-  `attach_program_status` switch for its OSC 7501 records, every key commented
+  reconnect settings, the remote liveness bounds, the
+  `attach_program_status` switch for its OSC 7501 records and the
+  `attach_ownership` role for the first attach, every key commented
   at its default) and the
   `prompts/issue.tmpl` and `prompts/pr.tmpl` templates the daemon resolves for
   project actions. Existing files are never overwritten unless `--force` is

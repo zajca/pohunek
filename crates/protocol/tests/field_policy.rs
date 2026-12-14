@@ -601,6 +601,8 @@ const ROWS: &[Row] = &[
         Probe::Key(empty_document),
         IDENTITY
     ),
+    row!(SessionClaimOwnershipParams, Lenient, LENIENT_PARAMS),
+    row!(SessionClaimOwnershipResult, Lenient, LENIENT_RESULT),
     row!(SessionDetachParams, Lenient, LENIENT_PARAMS),
     row!(SessionDetachResult, Lenient, LENIENT_RESULT),
     row!(SessionDiffParams, Lenient, LENIENT_PARAMS),

@@ -27,19 +27,20 @@ use crate::{
     ProjectListParams, ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams,
     ProjectRemoveResult, ProjectRenameParams, ProjectShowParams, ProjectShowResult,
     SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
-    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
-    SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams,
-    SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult,
-    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
-    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
-    SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
-    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
-    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
-    SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams,
-    SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult,
-    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
-    SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
+    SessionDetachResult, SessionDetectionParams, SessionDetectionResult, SessionDiffParams,
+    SessionDiffResult, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
+    SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult, SessionNewParams,
+    SessionNewResult, SessionOutputParams, SessionOutputResult, SessionReadParams,
+    SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
+    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
+    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
+    SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
+    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
+    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
+    SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
+    WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -252,6 +253,15 @@ method_table!(
     SessionAttachResult,
     "SessionAttachParams",
     "SessionAttachResult";
+
+    /// Claim ownership of an attached stream.
+    SessionClaimOwnership,
+    SESSION_CLAIM_OWNERSHIP,
+    "session.claim_ownership",
+    SessionClaimOwnershipParams,
+    SessionClaimOwnershipResult,
+    "SessionClaimOwnershipParams",
+    "SessionClaimOwnershipResult";
 
     /// Detach an active attach stream.
     SessionDetach,

@@ -21,8 +21,15 @@ Exactly one attached client owns a session's PTY size and input; other attached
 clients are viewers whose input is dropped and whose resize is refused. The
 owner and the attached clients are visible on `pohunek session inspect`
 (`attach_ownership`); a client recognises its own entry by the `stream_id` its
-attach returned. A viewer attach prints a notice in the CLI. A disconnected
-owner's grace lapses on the daemon's own timer at the deadline, so a connected
+attach returned. A viewer attach prints a notice in the CLI. The newest attach
+takes the session by default (the `last_wins` policy of `service.toml`), so a
+terminal opened after another device forgot to detach is not left a viewer with
+the wrong geometry; `pohunek attach --viewer` watches deliberately without
+claiming anything, and `o  Take ownership` in the `Ctrl-\` attach menu promotes
+the terminal that is already attached. An automatic reconnect after a network
+drop never takes the role back, so a waking laptop does not steal a session a
+terminal took on purpose. A disconnected owner's grace lapses on the daemon's own
+timer at the deadline, so a connected
 `auto` client is promoted and the worker learns the role before a later
 terminal query is answered. A reattach
 after a short outage replays only the missing output instead of repainting
@@ -1416,6 +1423,12 @@ default):
   to answer before the attach stream fails and the attach reconnects (default
   30; at least twice the interval, a whole number of seconds of at most 32767,
   at most 127 keepalive probes, and `0` turns the detection off).
+- `attach_ownership` is the role this terminal asks for on its first attach of a
+  session (`auto`, `take` or `viewer`); any other value is refused with a
+  diagnostic naming the key, the value and the accepted set. The key wins over
+  the host's `[attach] ownership` policy, and an absent key follows it. It is
+  read once per attach: an automatic reconnect repeats `viewer` and asks for
+  `auto` otherwise, never for `take`.
 
 The liveness bounds cover the overlay (TCP) transport only: the local
 unix-socket attach has no kernel keepalive, and a reset or a broken pipe there
