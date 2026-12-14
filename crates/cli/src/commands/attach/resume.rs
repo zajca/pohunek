@@ -151,8 +151,13 @@ impl RepaintModes {
 
     /// The stream dropped a range; the off-switches it held are gone, so the
     /// repaint that follows resets again.
+    ///
+    /// A `Gap` also ends the repaint in flight: the worker abandons the
+    /// snapshot it was yielding and starts a new one, so the fragment that
+    /// follows opens a repaint instead of continuing the abandoned one.
     pub(super) fn gap(&mut self) {
         self.reset_issued = false;
+        self.in_repaint = false;
     }
 
     /// Writes the reset in front of a repaint fragment when the repaint needs

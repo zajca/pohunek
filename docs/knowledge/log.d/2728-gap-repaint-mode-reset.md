@@ -19,8 +19,11 @@
   the terminal under the dialog, and only the first fragment restarts the
   shadow grid and clears that buffer: a continuation fragment carries the rest
   of the same screen, so clearing there would drop the reset and the fragments
-  before it.
-- `crates/cli/tests/attach_reconnect_loop.rs` pins all four halves:
+  before it. A `Gap` ends the repaint in flight as well: the worker abandons
+  the snapshot it was yielding and starts a new one, so the fragment that
+  follows opens a repaint again and restarts the shadow grid and the buffer
+  rather than continuing the abandoned repaint.
+- `crates/cli/tests/attach_reconnect_loop.rs` pins all five halves:
   `a_gap_repaint_on_a_stream_that_wrote_output_resets_the_modes_first` asserts
   one cleanup between the live output and the repaint bytes on a stream
   without a resume point and none before that output,
@@ -31,6 +34,11 @@
   repaint the close replays, and
   `a_gap_repaint_split_under_the_open_menu_keeps_both_fragments` asserts the
   close replays both fragments of a two-fragment gap repaint behind that
-  cleanup. All four fail on the code before the fix: the first two see no
-  cleanup at all, and the last two fail the no-cleanup-under-the-dialog
-  assertion (with the widening in place) or the close assertion (without it).
+  cleanup, and
+  `a_gap_mid_repaint_under_the_open_menu_replays_the_replacement_repaint`
+  asserts a `Gap` in the middle of a repaint leaves the buffer with the
+  replacement repaint alone, behind one cleanup. All five fail on the code
+  before the fix: the first two see no cleanup at all, the next two fail the
+  no-cleanup-under-the-dialog assertion (with the widening in place) or the
+  close assertion (without it), and the last one replays the fragment the gap
+  abandoned ahead of the replacement.
