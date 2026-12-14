@@ -542,7 +542,13 @@ that the registry writes nothing: a store write through it is refused with
 stopped, `DaemonShutdown::run` hands the worker controller leases the registry
 still holds back to the next daemon: it asks each live worker to release the
 lease and waits for the answer, and logs a worker that is gone, slow or refusing
-and leaves it to the next daemon's startup reconciliation. The handoff shares
+and leaves it to the next daemon's startup reconciliation. The asks run
+together, not one after the other: a worker that never answers would otherwise
+hold up the workers behind it in the queue and keep their leases until the
+process dropped them, and the sequential round trips would sum against the
+shared bound instead of overlapping in it. Every worker is asked, the answers
+are counted one by one, and each worker that refuses or does not answer before
+the deadline is named in its own warning. The handoff shares
 one bound with the registry phase instead of starting a fresh `shutdown_timeout`:
 both run inside the `shutdown_timeout` budget measured from the start of the
 registry phase, so the handoff gets only what a slow registry shutdown left of

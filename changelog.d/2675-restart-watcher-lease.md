@@ -7,6 +7,8 @@ restart used to keep the lease held by a runtime watcher the stopping daemon lef
 behind, and the new daemon retried `ControllerBusy` for its whole
 `worker_connect_deadline` (10 s by default) before it settled on the record
 alone: sessions stayed `reconnecting` for that long and two restart scenarios
-spent the deadline on every run. A worker that is gone, slow or refuses its
-release is logged and left to the new daemon's startup reconciliation.
+spent the deadline on every run. The release asks run together, so one worker
+that never answers does not hold up the releases of the other workers. A worker
+that is gone, slow or refuses its release is logged and left to the new daemon's
+startup reconciliation.
 ([#2675](https://github.com/zajca/pohunek/issues/2675))

@@ -14,6 +14,16 @@
   or refusing is logged and left to the next daemon's startup reconciliation; a
   registry shutdown whose tracked work outlived the deadline skips the handoff,
   because a watcher still running could reconnect and take the lease back.
+- The handoff asks the workers concurrently (`futures::future::join_all` over
+  per-worker `tokio::time::timeout_at`). The sequential form it replaced broke
+  out of the loop on the first worker that did not answer before the deadline,
+  so one wedged worker starved the healthy siblings behind it: they kept their
+  leases until the process dropped them and the next daemon retried
+  `ControllerBusy` for exactly the workers the handoff exists to free. The unit
+  tests in `crates/daemon/src/session/handoff.rs` cover that case (a wedged
+  worker and a refusing worker next to a healthy one: all three are asked, only
+  the acknowledging one counts) and the skip path (a spent budget asks no
+  worker at all).
 - The handoff stays out of `SessionRegistry::shutdown` on purpose: the worker
   closes the control connection when it answers the release, so a caller that
   keeps a worker handle across a registry shutdown loses it. The in-crate restart
@@ -31,7 +41,7 @@
   never showed in `pohunek session inspect`.
 - `crates/daemon/tests/health_socket/restart_adoption.rs` (moved out of
   `crates/daemon/tests/health_socket.rs`, which is back under the file-size
-  ratchet at 10798 lines): the two live restart scenarios share one
+  ratchet at 10797 lines): the two live restart scenarios share one
   `SubprocessWorkerLauncher` across both daemons, as a service manager outlives
   a daemon process, keep the stopped registry alive while the next daemon
   starts, and stop the first daemon through the real `DaemonShutdown::run`, so
