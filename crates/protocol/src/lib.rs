@@ -65,7 +65,7 @@ pub use assistant::{
 };
 #[doc(inline)]
 pub use attach_ownership::{
-    SessionAttachClient, SessionAttachOwnership, SessionClaimOwnershipParams,
+    AttachOwnershipEvent, SessionAttachClient, SessionAttachOwnership, SessionClaimOwnershipParams,
     SessionClaimOwnershipResult,
 };
 #[doc(inline)]
@@ -327,6 +327,7 @@ pub mod event {
         BACKGROUND_STATE, "background_state", crate::BackgroundStateEvent, "BackgroundStateEvent";
         ATTACH_OPENED, "attach_opened", crate::AttachEvent, "AttachEvent";
         ATTACH_CLOSED, "attach_closed", crate::AttachEvent, "AttachEvent";
+        ATTACH_OWNERSHIP, "attach_ownership", crate::AttachOwnershipEvent, "AttachOwnershipEvent";
         NOTIFICATION_CREATED, "notification_created", crate::NotificationCreatedEvent, "NotificationCreatedEvent";
         NOTIFICATION_UPDATED, "notification_updated", crate::NotificationUpdatedEvent, "NotificationUpdatedEvent";
         NOTIFICATION_DELETED, "notification_deleted", crate::NotificationDeletedEvent, "NotificationDeletedEvent";

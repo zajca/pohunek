@@ -34,6 +34,7 @@ export const MAX_SESSION_TURN_CURSOR_BYTES = 256 as const;
 export const EVENT_AGENT_STATE = "agent_state" as const;
 export const EVENT_ATTACH_CLOSED = "attach_closed" as const;
 export const EVENT_ATTACH_OPENED = "attach_opened" as const;
+export const EVENT_ATTACH_OWNERSHIP = "attach_ownership" as const;
 export const EVENT_BACKGROUND_STATE = "background_state" as const;
 export const EVENT_HEARTBEAT = "heartbeat" as const;
 export const EVENT_NOTIFICATION_CREATED = "notification_created" as const;
@@ -55,6 +56,7 @@ export const EVENT_NAMES = [
   EVENT_AGENT_STATE,
   EVENT_ATTACH_CLOSED,
   EVENT_ATTACH_OPENED,
+  EVENT_ATTACH_OWNERSHIP,
   EVENT_BACKGROUND_STATE,
   EVENT_HEARTBEAT,
   EVENT_NOTIFICATION_CREATED,

@@ -3,6 +3,7 @@
 import type {
   AgentStateEvent,
   AttachEvent,
+  AttachOwnershipEvent,
   BackgroundStateEvent,
   HeartbeatEvent,
   NotificationCreatedEvent,
@@ -20,6 +21,7 @@ export type ProtocolEvent =
   | ({ v: ProtocolVersion; event: "agent_state"; id?: string } & AgentStateEvent)
   | ({ v: ProtocolVersion; event: "attach_closed"; id?: string } & AttachEvent)
   | ({ v: ProtocolVersion; event: "attach_opened"; id?: string } & AttachEvent)
+  | ({ v: ProtocolVersion; event: "attach_ownership"; id?: string } & AttachOwnershipEvent)
   | ({ v: ProtocolVersion; event: "background_state"; id?: string } & BackgroundStateEvent)
   | ({ v: ProtocolVersion; event: "heartbeat"; id?: string } & HeartbeatEvent)
   | ({ v: ProtocolVersion; event: "notification_created"; id?: string } & NotificationCreatedEvent)

@@ -399,3 +399,162 @@ async fn attach_ownership_entries_are_pruned() {
     drop(redeemed2);
     registry.stop(&created.id).await.expect("stop session");
 }
+
+/// Awaits the next `attach_ownership` event of `session_id` and returns the
+/// ownership view it carries.
+async fn next_ownership_event(
+    events: &mut tokio::sync::broadcast::Receiver<Arc<Event>>,
+    session_id: &SessionId,
+) -> protocol::SessionAttachOwnership {
+    guard("an attach_ownership event", async {
+        loop {
+            let event = events
+                .recv()
+                .await
+                .expect("the event receiver keeps up with the registry");
+            if event.event() != protocol::event::ATTACH_OWNERSHIP {
+                continue;
+            }
+            let payload: protocol::AttachOwnershipEvent =
+                serde_json::from_value(event.payload().clone()).expect("ownership payload");
+            if payload.session_id == *session_id {
+                return payload.ownership;
+            }
+        }
+    })
+    .await
+}
+
+/// Waits for the ownership view that makes `stream_id` the owner, if one is on
+/// its way: the release of the previous owner and the lapse of its grace each
+/// publish a view, so the promotion is the event that names the new owner.
+async fn next_ownership_event_owned_by(
+    events: &mut tokio::sync::broadcast::Receiver<Arc<Event>>,
+    session_id: &SessionId,
+    stream_id: &str,
+) -> protocol::SessionAttachOwnership {
+    guard("the promotion to be announced", async {
+        loop {
+            let ownership = next_ownership_event(events, session_id).await;
+            if ownership.clients.iter().any(|client| {
+                client.stream_id.as_deref() == Some(stream_id) && client.owner && client.connected
+            }) {
+                return ownership;
+            }
+        }
+    })
+    .await
+}
+
+/// Every ownership change reaches subscribers as one `attach_ownership` event:
+/// the claim announces the claimer as the owner and the displaced owner as a
+/// still-connected viewer, so a live header follows both roles without a
+/// reconnect. (#2911, review finding `role-header-not-live`)
+#[tokio::test]
+async fn a_claim_announces_the_new_roles_to_subscribers() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-owner".to_owned());
+        let token = registry.attach(&params).await.expect("owner token");
+        registry
+            .redeem_attach(&token.stream_id)
+            .await
+            .expect("redeem owner")
+    };
+    let viewer = {
+        let mut params = attach_params(&created.id);
+        params.ownership = Some(protocol::AttachOwnership::Viewer);
+        params.client_label = Some("cli-viewer".to_owned());
+        let token = registry.attach(&params).await.expect("viewer token");
+        registry
+            .redeem_attach(&token.stream_id)
+            .await
+            .expect("redeem viewer")
+    };
+    let mut events = registry.subscribe();
+
+    assert!(
+        registry.claim_stream_ownership(&viewer.stream_id).await,
+        "the attached viewer claims the role"
+    );
+    let ownership = next_ownership_event(&mut events, &created.id).await;
+    let claimer = ownership
+        .clients
+        .iter()
+        .find(|client| client.stream_id.as_deref() == Some(viewer.stream_id.as_str()))
+        .expect("the claimer stays listed");
+    assert!(claimer.owner, "the event names the claimer as the owner");
+    assert!(claimer.connected, "the claimer is still connected");
+    let displaced = ownership
+        .clients
+        .iter()
+        .find(|client| client.stream_id.as_deref() == Some(owner.stream_id.as_str()))
+        .expect("the displaced owner stays listed");
+    assert!(
+        !displaced.owner,
+        "the displaced owner reads as a viewer, its input dropped"
+    );
+    assert!(displaced.connected, "the claim does not end its stream");
+
+    registry.finish_attach(&viewer.stream_id, None).await;
+    registry.finish_attach(&owner.stream_id, None).await;
+    registry.stop(&created.id).await.expect("stop session");
+}
+
+/// When a disconnected owner's grace lapses, the promotion of the remaining
+/// client is published, so its header shows `owner` without reconnecting.
+/// (#2911, review finding `role-header-not-live`)
+#[tokio::test]
+async fn a_grace_lapse_announces_the_promoted_viewer() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: ShellCommand::new("/bin/sh", ["-c", "sleep 30"]),
+        // timing-allowed: #2911 the lapse the timer publishes is the behaviour
+        // under test, and a zero grace makes its deadline immediate
+        attach_owner_grace: Duration::ZERO,
+        ..SessionRegistryConfig::default()
+    });
+    let created = registry.create(params()).await.expect("create session");
+    let owner = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-owner".to_owned());
+        let token = registry.attach(&params).await.expect("owner token");
+        registry
+            .redeem_attach(&token.stream_id)
+            .await
+            .expect("redeem owner")
+    };
+    let viewer = {
+        let mut params = attach_params(&created.id);
+        params.client_label = Some("cli-viewer".to_owned());
+        let token = registry.attach(&params).await.expect("viewer token");
+        assert_eq!(
+            token.is_owner,
+            Some(false),
+            "a second attach is a viewer while the owner holds the role"
+        );
+        registry
+            .redeem_attach(&token.stream_id)
+            .await
+            .expect("redeem viewer")
+    };
+    let mut events = registry.subscribe();
+
+    registry.finish_attach(&owner.stream_id, None).await;
+    let ownership =
+        next_ownership_event_owned_by(&mut events, &created.id, &viewer.stream_id).await;
+    let promoted = ownership
+        .clients
+        .iter()
+        .find(|client| client.stream_id.as_deref() == Some(viewer.stream_id.as_str()))
+        .expect("the promoted client stays listed");
+    assert!(promoted.owner, "the lapse promotes the connected client");
+    assert!(promoted.connected, "the promotion needs no reconnect");
+
+    registry.finish_attach(&viewer.stream_id, None).await;
+    registry.stop(&created.id).await.expect("stop session");
+}

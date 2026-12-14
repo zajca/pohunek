@@ -529,12 +529,17 @@ async fn handle_negotiated(
 
     if let Some(target) = rights_target(request, state).await {
         let class = caller_class(state).await;
-        // Detaching the stream of the caller's own session is legitimate (a
-        // session detaching its own attach client); the self-target refusal
-        // in the rights rule guards other mutations, not this one.
-        let own_detach =
-            request.method() == method::SESSION_DETACH && class.session() == Some(&target);
-        if !own_detach {
+        // Addressing the attach streams of the caller's own session is
+        // legitimate: a session detaching its own attach client and a session
+        // driving one of them as the owner are both about its own input. The
+        // self-target refusal in the rights rule guards other mutations, not
+        // these; a stream of another session keeps the full check.
+        let own_stream = class.session() == Some(&target)
+            && matches!(
+                request.method(),
+                method::SESSION_DETACH | method::SESSION_CLAIM_OWNERSHIP
+            );
+        if !own_stream {
             if let Err(denial) = state
                 .sessions
                 .check_session_right(&class, request.method(), &target.0)

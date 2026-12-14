@@ -148,6 +148,43 @@ impl OwnershipState {
             .owner_watch
             .send(self.owner.as_ref().map(|owner| owner.stream_id.clone()));
     }
+
+    /// The ownership view `session.inspect` reports and `attach_ownership`
+    /// carries, built from the state under the lock.
+    fn view(&self) -> protocol::SessionAttachOwnership {
+        let owner_stream = self.owner.as_ref().map(|owner| owner.stream_id.clone());
+        let owner = owner_stream
+            .as_ref()
+            .map(|_| protocol::SessionAttachClient {
+                client_label: self
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.client_label.clone()),
+                since_ms: self.owner.as_ref().map_or(0, |owner| owner.since_ms),
+                owner: true,
+                connected: self.owner_gone_at.is_none(),
+                // The owner can be a minted token that has not redeemed yet;
+                // exposing its id would let a caller redeem it.
+                stream_id: None,
+            });
+        let clients = self
+            .clients
+            .iter()
+            .map(|(stream_id, record)| protocol::SessionAttachClient {
+                client_label: record.client_label.clone(),
+                since_ms: record.since_ms,
+                owner: owner_stream.as_deref() == Some(stream_id.as_str()),
+                connected: true,
+                stream_id: Some(stream_id.clone()),
+            })
+            .collect();
+        protocol::SessionAttachOwnership { owner, clients }
+    }
+
+    /// Whether the state holds nothing an attach could follow any more.
+    fn is_empty(&self) -> bool {
+        self.owner.is_none() && self.clients.is_empty() && self.displaced_owners.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -650,13 +687,16 @@ impl SessionRegistry {
         let Some(state) = map.get_mut(session_id) else {
             return false;
         };
-        expire_lapsed_owner(state, now, grace);
+        if expire_lapsed_owner(state, now, grace) {
+            // The input path reads ownership, and a deadline it meets before the
+            // reservation timer runs would otherwise never be announced.
+            self.publish_ownership(session_id, state);
+        }
         let is_owner = state
             .owner
             .as_ref()
             .is_some_and(|owner| owner.stream_id == stream_id);
-        let empty =
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty();
+        let empty = state.is_empty();
         if empty {
             map.remove(session_id);
         }
@@ -672,40 +712,17 @@ impl SessionRegistry {
         let grace = self.inner.config.attach_owner_grace;
         let mut map = self.lock_ownership();
         let state = map.get_mut(session_id)?;
-        expire_lapsed_owner(state, now, grace);
-        let empty =
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty();
+        if expire_lapsed_owner(state, now, grace) {
+            // A read can meet a deadline its timer has not reached yet, so the
+            // promotion it makes is announced here too.
+            self.publish_ownership(session_id, state);
+        }
+        let empty = state.is_empty();
         if empty {
             map.remove(session_id);
             return None;
         }
-        let owner_stream = state.owner.as_ref().map(|owner| owner.stream_id.clone());
-        let owner = owner_stream
-            .as_ref()
-            .map(|_| protocol::SessionAttachClient {
-                client_label: state
-                    .owner
-                    .as_ref()
-                    .and_then(|owner| owner.client_label.clone()),
-                since_ms: state.owner.as_ref().map_or(0, |owner| owner.since_ms),
-                owner: true,
-                connected: state.owner_gone_at.is_none(),
-                // The owner can be a minted token that has not redeemed yet;
-                // exposing its id would let a caller redeem it.
-                stream_id: None,
-            });
-        let clients = state
-            .clients
-            .iter()
-            .map(|(stream_id, record)| protocol::SessionAttachClient {
-                client_label: record.client_label.clone(),
-                since_ms: record.since_ms,
-                owner: owner_stream.as_deref() == Some(stream_id.as_str()),
-                connected: true,
-                stream_id: Some(stream_id.clone()),
-            })
-            .collect();
-        Some(protocol::SessionAttachOwnership { owner, clients })
+        Some(state.view())
     }
 
     /// The role a first attach should ask for, as `host.inspect` reports it.
@@ -747,8 +764,12 @@ impl SessionRegistry {
         let Some(state) = map.get_mut(session_id) else {
             return false;
         };
-        expire_lapsed_owner(state, now, grace);
+        let lapsed = expire_lapsed_owner(state, now, grace);
         let Some(record) = state.clients.get(stream_id).cloned() else {
+            if lapsed {
+                // The claim changed nothing, but the lapse it met did.
+                self.publish_ownership(session_id, state);
+            }
             return false;
         };
         let already_owner = state.owner_gone_at.is_none()
@@ -783,7 +804,7 @@ impl SessionRegistry {
             // client that attached as a viewer.
             record.requested = protocol::AttachOwnership::Take;
         }
-        state.publish_owner();
+        self.publish_ownership(session_id, state);
         true
     }
 
@@ -860,7 +881,7 @@ impl SessionRegistry {
                 since_ms,
             });
         }
-        state.publish_owner();
+        self.publish_ownership(session_id, state);
         wants_owner
     }
 
@@ -914,8 +935,8 @@ impl SessionRegistry {
                     .displaced_owners
                     .retain(|displaced| displaced.owner.stream_id != stream_id);
             }
-            state.publish_owner();
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty()
+            self.publish_ownership(session_id, state);
+            state.is_empty()
         } else {
             false
         };
@@ -957,8 +978,8 @@ impl SessionRegistry {
                 // the role as a phantom nobody can disconnect.
                 displaced.gone_at = Some(now);
             }
-            state.publish_owner();
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty()
+            self.publish_ownership(session_id, state);
+            state.is_empty()
         } else {
             false
         };
@@ -1011,10 +1032,10 @@ impl SessionRegistry {
                 .as_ref()
                 .is_some_and(|owner| owner.stream_id == stream_id)
                 && state.owner_gone_at == Some(gone_at);
-            if same_reservation {
-                expire_lapsed_owner(state, now, grace);
+            if same_reservation && expire_lapsed_owner(state, now, grace) {
+                self.publish_ownership(session_id, state);
             }
-            state.owner.is_none() && state.clients.is_empty() && state.displaced_owners.is_empty()
+            state.is_empty()
         } else {
             false
         };
@@ -1126,6 +1147,24 @@ impl SessionRegistry {
         );
         self.publish(event);
     }
+
+    /// Announces the ownership state of `session_id` after it moved.
+    ///
+    /// The attach bridges follow the owner through the watch, and subscribers
+    /// learn every role through an `attach_ownership` event: a live header then
+    /// shows a claim, a displacement or the promotion after a lapsed grace
+    /// without waiting for an unrelated session event or a reconnect. (#2911)
+    fn publish_ownership(&self, session_id: &SessionId, state: &OwnershipState) {
+        state.publish_owner();
+        let event = crate::events::event(
+            event::ATTACH_OWNERSHIP,
+            event_payload(protocol::AttachOwnershipEvent {
+                session_id: session_id.clone(),
+                ownership: state.view(),
+            }),
+        );
+        self.publish(event);
+    }
 }
 
 fn prune_attach_failures(
@@ -1139,7 +1178,7 @@ fn prune_attach_failures(
 /// Clear an owner whose grace period after disconnect has passed.
 ///
 /// The reservation timer calls this at the deadline, so the ownership change is
-/// published then instead of whenever a later read happens to look. A read whose
+/// announced then instead of whenever a later read happens to look. A read whose
 /// `now` is past the deadline calls it too, as a backstop for a timer that has
 /// not run yet.
 ///
@@ -1147,11 +1186,14 @@ fn prune_attach_failures(
 /// first-registered connected one that did not attach as an explicit viewer is
 /// promoted to owner, so the session does not sit ownerless while a client
 /// that asked for the role is attached.
+///
+/// Returns whether the grace lapsed: the caller announces the new roles, since
+/// a promotion moves the role of a client that stays connected.
 fn expire_lapsed_owner(
     state: &mut OwnershipState,
     now: tokio::time::Instant,
     grace: std::time::Duration,
-) {
+) -> bool {
     if state.owner.is_some()
         && state
             .owner_gone_at
@@ -1178,8 +1220,9 @@ fn expire_lapsed_owner(
                 since_ms: record.since_ms,
             });
         }
-        state.publish_owner();
+        return true;
     }
+    false
 }
 
 /// Wall-clock milliseconds since the Unix epoch, for the inspect view.

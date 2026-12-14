@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::SessionId;
+
 /// Attach ownership view attached to a `session.inspect` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -40,6 +42,23 @@ pub struct SessionAttachClient {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub stream_id: Option<String>,
+}
+
+/// Payload for `attach_ownership`.
+///
+/// Published when the owner role of a session moves between clients that are
+/// already connected: an in-place claim, a displacement by a `take`, a restored
+/// displaced owner, or a promotion after the owner's grace lapsed. The view is
+/// the same shape `session.inspect` reports, so a live client finds its own
+/// entry by its attach `stream_id` and follows its role without reconnecting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AttachOwnershipEvent.ts"))]
+pub struct AttachOwnershipEvent {
+    /// Session whose attach roles moved.
+    pub session_id: SessionId,
+    /// Every client attached to the session after the change, owner included.
+    pub ownership: SessionAttachOwnership,
 }
 
 /// Parameters for `session.claim_ownership`.
