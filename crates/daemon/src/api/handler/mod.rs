@@ -345,7 +345,34 @@ pub(crate) async fn dispatch_control_line(
     let error_version = connection_version.unwrap_or(PROTOCOL_VERSION);
     let request = match line {
         ControlLine::Request(request) => request,
-        ControlLine::Attach(stream_id) => return Dispatch::Attach(stream_id.clone()),
+        ControlLine::Attach(stream_id) => {
+            // Redeem runs the same target rule mint ran, on the redeeming
+            // connection's class, against the pending token's session. The
+            // lookup only peeks: a refused redeem leaves the token live for
+            // its legitimate redeemer within the TTL. It also prunes expired
+            // tokens, so an unknown or expired id passes through to the
+            // existing typed refusal in redeem rather than becoming a rights
+            // decision.
+            if let Some(session_id) = state.sessions.pending_attach_session_id(stream_id).await {
+                let class = caller_class(state).await;
+                if let Err(denial) = state
+                    .sessions
+                    .check_session_right(&class, method::SESSION_ATTACH, &session_id.0)
+                    .await
+                {
+                    audit::record_attach_refusal(
+                        audit::Caller::of(state),
+                        &class,
+                        &session_id,
+                        denial.code(),
+                    );
+                    let resp = Response::err(error_version, stream_id.clone(), denial.error())
+                        .expect("validated stream ids satisfy response validation");
+                    return Dispatch::Reply(serialize_response(&resp));
+                }
+            }
+            return Dispatch::Attach(stream_id.clone());
+        }
         ControlLine::Empty => {
             // Tolerate blank keep-alive lines; reply with a framing error tied
             // to a synthetic id so the client still gets a parseable line.
@@ -500,16 +527,33 @@ async fn handle_negotiated(
         }
     }
 
-    if let Some(target) = rights_target(request) {
+    if let Some(target) = rights_target(request, state).await {
         let class = caller_class(state).await;
-        if let Err(denial) = state
-            .sessions
-            .check_session_right(&class, request.method(), target)
-            .await
-        {
-            audit::record_rights_refusal(request, state, &class, target, denial.code());
-            return Response::err(selected_version, request.id(), denial.error())
-                .expect("deserialized request ids satisfy response validation");
+        // Detaching the stream of the caller's own session is legitimate (a
+        // session detaching its own attach client); the self-target refusal
+        // in the rights rule guards other mutations, not this one.
+        let own_detach =
+            request.method() == method::SESSION_DETACH && class.session() == Some(&target);
+        if !own_detach {
+            if let Err(denial) = state
+                .sessions
+                .check_session_right(&class, request.method(), &target.0)
+                .await
+            {
+                audit::record_rights_refusal(request, state, &class, &target.0, denial.code());
+                if request.method() == method::SESSION_DETACH {
+                    // Answer the unknown-stream shape, not the typed error: an
+                    // error here would let a caller enumerate which stream ids
+                    // exist by trying them. The refusal still lands in audit.
+                    let result = protocol::SessionDetachResult {
+                        detached: false,
+                        error: None,
+                    };
+                    return util::ok_value(request, &result);
+                }
+                return Response::err(selected_version, request.id(), denial.error())
+                    .expect("deserialized request ids satisfy response validation");
+            }
         }
     }
 
@@ -881,15 +925,27 @@ fn owner_only_method(name: &str) -> bool {
 }
 
 /// The session a request addresses for the rights check: every self-target
-/// guarded method, and `session.attach`, which opens an input stream.
-fn rights_target(request: &Request) -> Option<&str> {
+/// guarded method, `session.attach`, which opens an input stream, and
+/// `session.detach`, which addresses the session its stream belongs to.
+///
+/// An unknown detach stream resolves to no target, so no check runs and the
+/// detach stays the existing no-op: a refused detach must stay
+/// indistinguishable from an unknown one (see the call site).
+async fn rights_target(request: &Request, state: &DaemonState) -> Option<protocol::SessionId> {
     if request.method() == method::SESSION_ATTACH {
         return request
             .params()
             .get("session_id")
-            .and_then(serde_json::Value::as_str);
+            .and_then(serde_json::Value::as_str)
+            .map(|id| protocol::SessionId(id.to_owned()));
     }
-    mutation_target(request)
+    if request.method() == method::SESSION_DETACH {
+        let params =
+            serde_json::from_value::<protocol::SessionDetachParams>(request.params().clone())
+                .ok()?;
+        return state.sessions.attach_session_id(&params.stream_id).await;
+    }
+    mutation_target(request).map(|id| protocol::SessionId(id.to_owned()))
 }
 
 /// The rights class of the caller of the connection `state` serves.

@@ -2743,7 +2743,10 @@ that remain are cheap, free-by-default, or inherited:
   class decides the rights of `session.stop`, `session.resume`,
   `session.remove`, `session.remove_accepting_unconfirmed`,
   `session.remove_tree`, `session.rename`, `session.set_metadata`,
-  `session.input`, `session.resize`, `session.attach` and
+  `session.input`, `session.resize`, `session.attach`, `session.detach` (against
+  the stream's session; a denied detach returns the unknown-stream
+  `detached: false` shape), the redeem of a minted attach stream (against its
+  session, `session_right_denied`, token not consumed) and
   `session.retention.sweep`. Read methods,
   `session.new` and `session.adopt` have their own rules below; every other
   non-session method is not checked.

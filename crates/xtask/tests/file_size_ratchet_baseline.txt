@@ -10,7 +10,7 @@
 # raised: crates/cli/src/commands/session.rs 5170 #424 the resume command parses --no-recovery-note and its test covers the opt-out
 # raised: crates/cli/src/lib.rs 3370 #424 the resume preflight carries the note opt-out into the request
 # raised: crates/cli/src/service/engine_tests.rs 13440 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439
-# raised: crates/daemon/src/session/mod.rs 11759 #424 the resume path threads the note plan, the caller opt-out and the follow-up input, and the session record keeps the note live-only
+# raised: crates/daemon/src/session/mod.rs 11757 #424 the resume path threads the note plan, the caller opt-out and the follow-up input, and the session record keeps the note live-only; #2809 removes the sequential stream id counter
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3468 #423 the startup pass opens its loss group
 # raised: crates/daemon/src/session/reconcile/tests.rs 19249 #424 the prepared-recovery literal carries the lost snapshot
@@ -36,7 +36,7 @@ crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8607
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
-crates/daemon/src/session/mod.rs 11759
+crates/daemon/src/session/mod.rs 11757
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3468
 crates/daemon/src/session/reconcile/tests.rs 19249

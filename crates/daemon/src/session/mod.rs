@@ -965,7 +965,6 @@ struct SessionRegistryInner {
     /// Per-session attach ownership: current owner and attached clients.
     /// In-memory only; a daemon restart forgets every attach.
     attach_ownership: std::sync::Mutex<HashMap<SessionId, attach::OwnershipState>>,
-    next_stream_id: AtomicU64,
     next_write_id: AtomicU64,
     next_resize_sequence: AtomicU64,
     /// Number of active bounded observation waits across all sessions.
@@ -3213,7 +3212,6 @@ impl SessionRegistry {
                 active_attaches: Mutex::new(HashMap::new()),
                 recent_attach_failures: Mutex::new(VecDeque::new()),
                 attach_ownership: std::sync::Mutex::new(HashMap::new()),
-                next_stream_id: AtomicU64::new(1),
                 next_write_id: AtomicU64::new(1),
                 prompt_wake: tokio::sync::watch::channel(0).0,
                 next_resize_sequence: AtomicU64::new(1),
