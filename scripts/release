@@ -34,11 +34,12 @@
 #   --check-forward-port TAG
 #                Verify, without the network, that the main ref carries the
 #                release TAG: its workspace version is not below TAG, its
-#                docs/knowledge/log.md has the "## X.Y.Z" section and the
-#                log.d fragments TAG's release commit folded are gone. A
-#                release cut from a branch other than main runs it after
-#                tagging and exits non-zero until main carries the release.
-#                POHUNEK_MAIN_REF names the ref (default origin/main).
+#                docs/knowledge/log.md has the "## X.Y.Z" section, the
+#                log.d fragments TAG's release commit folded are gone, and its
+#                spike workspace's lock records that ref's own workspace
+#                version. A release cut from a branch other than main runs it
+#                after tagging and exits non-zero until main carries the
+#                release. POHUNEK_MAIN_REF names the ref (default origin/main).
 
 set -eu
 
@@ -61,6 +62,7 @@ manifest="$repo_root/Cargo.toml"
 # root lock refresh never reaches it; the release refreshes the two path crates
 # it pins (issue #2764).
 spike_manifest="spikes/libghostty-vt/Cargo.toml"
+spike_lock="spikes/libghostty-vt/Cargo.lock"
 spike_lock_packages="-p pohunek-terminal -p pohunek-terminal-ghostty-sys"
 release_branch="${POHUNEK_RELEASE_BRANCH:-main}"
 
@@ -125,15 +127,38 @@ pohunek_version_at_least() {
   [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]
 }
 
+# The version a Cargo.lock read from stdin records for package $1 (empty when
+# the lock records none).
+pohunek_lock_version() {
+  awk -v want="$1" '
+    /^\[\[package\]\]/ { name = ""; next }
+    /^name[[:space:]]*=/ {
+      name = $0
+      sub(/^name[[:space:]]*=[[:space:]]*"/, "", name)
+      sub(/".*$/, "", name)
+      next
+    }
+    /^version[[:space:]]*=/ && name == want {
+      version = $0
+      sub(/^version[[:space:]]*=[[:space:]]*"/, "", version)
+      sub(/".*$/, "", version)
+      print version
+      exit
+    }
+  '
+}
+
 # Fails unless the main ref carries release tag $1: a workspace version that is
 # not below the tag (the runtime catalog sequence derives from it), the
-# docs/knowledge/log.md section of the release, and no log.d fragment the
-# release commit folded. Local refs only; a release cut from a maintenance
-# branch leaves all three on that branch until a human forward-ports them.
+# docs/knowledge/log.md section of the release, no log.d fragment the release
+# commit folded, and a spike workspace lock that records that ref's workspace
+# version. Local refs only; a release cut from a maintenance branch leaves all
+# four on that branch until a human forward-ports them.
 pohunek_check_forward_port() {
   cfp_tag="$1"
   cfp_ref="${POHUNEK_MAIN_REF:-origin/main}"
   cfp_version="${cfp_tag#v}"
+  cfp_spike_refresh="cargo update --manifest-path $spike_manifest $spike_lock_packages"
   git -C "$repo_root" rev-parse -q --verify "refs/tags/$cfp_tag" >/dev/null ||
     pohunek_fail "tag $cfp_tag does not exist locally; fetch it with 'git fetch origin tag $cfp_tag'"
   git -C "$repo_root" rev-parse -q --verify "$cfp_ref^{commit}" >/dev/null ||
@@ -142,11 +167,41 @@ pohunek_check_forward_port() {
   cfp_steps=""
   cfp_main_version="$(git -C "$repo_root" show "$cfp_ref:Cargo.toml" | pohunek_manifest_version)"
   [ -n "$cfp_main_version" ] || pohunek_fail "could not read the workspace version of $cfp_ref"
+  # The measurement spike is a standalone workspace with a lock of its own, so
+  # `cargo update --workspace` never reaches it and a version bump leaves its
+  # lock one version behind. The `docs` job of ci.yml resolves that lock with
+  # `--locked` (issue #2764), so a stale one fails main after the forward-port,
+  # which a release cut off main never saw (issue #2770).
+  cfp_spike_present=false
+  cfp_spike_lock_text=""
+  if git -C "$repo_root" cat-file -e "$cfp_ref:$spike_lock" 2>/dev/null; then
+    cfp_spike_present=true
+    cfp_spike_lock_text="$(git -C "$repo_root" show "$cfp_ref:$spike_lock")"
+  fi
   if ! pohunek_version_at_least "$cfp_main_version" "$cfp_version"; then
     cfp_problems="$cfp_problems
   - $cfp_ref is at workspace version $cfp_main_version, below $cfp_version: bump Cargo.toml and Cargo.lock to $cfp_version"
     cfp_steps="$cfp_steps
   - set only the version of [workspace.package] in Cargo.toml to $cfp_version and run cargo update --workspace --offline (never check out the tag's Cargo.toml or Cargo.lock: that reverts what main gained since the branch was cut)"
+    if [ "$cfp_spike_present" = true ]; then
+      cfp_steps="$cfp_steps
+  - refresh the spike workspace's lock right after that update, which never reaches it: $cfp_spike_refresh"
+    fi
+  fi
+  if [ "$cfp_spike_present" = true ]; then
+    for cfp_word in $spike_lock_packages; do
+      case "$cfp_word" in -p) continue ;; esac
+      cfp_recorded="$(printf '%s\n' "$cfp_spike_lock_text" | pohunek_lock_version "$cfp_word")"
+      [ -n "$cfp_recorded" ] || continue
+      if pohunek_version_at_least "$cfp_recorded" "$cfp_main_version"; then
+        continue
+      fi
+      cfp_problems="$cfp_problems
+  - $cfp_ref is at workspace version $cfp_main_version, but its $spike_lock records $cfp_word $cfp_recorded, which the docs job of ci.yml refuses with --locked: the spike lock is stale"
+      cfp_steps="$cfp_steps
+  - run $cfp_spike_refresh so the spike lock records $cfp_main_version (the workspace update never reaches the spike's own workspace)"
+      break
+    done
   fi
   if ! git -C "$repo_root" show "$cfp_ref:docs/knowledge/log.md" 2>/dev/null | grep -qxF "## $cfp_version"; then
     cfp_problems="$cfp_problems
@@ -173,7 +228,11 @@ pohunek_check_forward_port() {
     printf 'pohunek: on a branch off %s, do only what is missing:%s\n  - merge that to main, fetch, then rerun scripts/release --check-forward-port %s\n' "$cfp_ref" "$cfp_steps" "$cfp_tag" >&2
     exit 1
   fi
-  pohunek_info "forward-port check: $cfp_ref carries $cfp_tag (version $cfp_main_version, log section, no folded fragments)"
+  cfp_summary_spike=""
+  if [ "$cfp_spike_present" = true ]; then
+    cfp_summary_spike=", spike lock current"
+  fi
+  pohunek_info "forward-port check: $cfp_ref carries $cfp_tag (version $cfp_main_version, log section, no folded fragments$cfp_summary_spike)"
 }
 
 if [ -n "$check_tag" ]; then
@@ -473,7 +532,7 @@ pohunek_restore_release_edits() {
   [ "$release_edits_pending" = true ] || return 0
   unrestored=""
   rm -f "$manifest.tmp" || unrestored=" Cargo.toml.tmp"
-  for path in Cargo.toml Cargo.lock spikes/libghostty-vt/Cargo.lock docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
+  for path in Cargo.toml Cargo.lock "$spike_lock" docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
     git -C "$repo_root" cat-file -e "HEAD:$path" 2>/dev/null || continue
     git -C "$repo_root" restore --source=HEAD --staged --worktree -- "$path" || unrestored="$unrestored $path"
   done
@@ -523,8 +582,8 @@ else
   pohunek_require_folded_candidate "$repo_root"
 
   git -C "$repo_root" add Cargo.toml Cargo.lock
-  if git -C "$repo_root" cat-file -e "HEAD:spikes/libghostty-vt/Cargo.lock" 2>/dev/null; then
-    git -C "$repo_root" add -- spikes/libghostty-vt/Cargo.lock
+  if git -C "$repo_root" cat-file -e "HEAD:$spike_lock" 2>/dev/null; then
+    git -C "$repo_root" add -- "$spike_lock"
   fi
   for path in docs/knowledge/log.md docs/knowledge/log.d CHANGELOG.md changelog.d packaging/official-plugins.lock.json; do
     if git -C "$repo_root" cat-file -e "HEAD:$path" 2>/dev/null; then
