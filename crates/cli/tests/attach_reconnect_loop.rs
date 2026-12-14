@@ -18,6 +18,11 @@
 //!   modes between the streams (R19, partly: the overlay restore, the grid
 //!   against `session.screen` and the absence of repaint bytes are not
 //!   asserted);
+//! - a repaint after a `Gap` on a stream that already wrote bytes is preceded
+//!   by the mode cleanup, also on a stream whose terminal was not kept
+//!   (#2728 D1);
+//! - the cleanup of such a repaint joins the buffer of an open menu and reaches
+//!   the terminal only when the menu closes (#2728 D1, menu path);
 //! - a daemon that answers no framing keeps the attach on the raw stream, and a
 //!   resumed attach that turns raw resets the terminal modes before its first
 //!   byte (R23, LOW 13).
@@ -56,6 +61,15 @@ const TERMINAL_COLS: u16 = 80;
 
 /// Byte that opens the attach menu (Ctrl-\).
 const MENU_KEY: u8 = 0x1c;
+
+/// Legacy up arrow: a dialog key that repaints the menu.
+const MENU_UP: &[u8] = b"\x1b[A";
+
+/// Legacy down arrow: a dialog key that repaints the menu.
+const MENU_DOWN: &[u8] = b"\x1b[B";
+
+/// Legacy escape: closes the open menu.
+const MENU_CLOSE: &[u8] = b"\x1b";
 
 /// Mode of the runtime and state directories the client expects private.
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -179,6 +193,33 @@ mod frames {
 
     /// A complete snapshot frame whose repaint payload is `payload`.
     pub(super) fn snapshot(watermark: u64, payload: &[u8]) -> Vec<u8> {
+        repaint(watermark, None, payload)
+    }
+
+    /// One fragment of a repaint payload of `total` bytes, the first of which
+    /// sits at `offset` within the repaint.
+    pub(super) fn snapshot_fragment(
+        watermark: u64,
+        offset: u64,
+        total: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        repaint(
+            watermark,
+            Some(protocol::AttachRepaintFragment {
+                offset,
+                total_bytes: total,
+            }),
+            payload,
+        )
+    }
+
+    /// A snapshot frame carrying `payload` as `fragment` of one repaint.
+    fn repaint(
+        watermark: u64,
+        fragment: Option<protocol::AttachRepaintFragment>,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let snapshot = protocol::AttachSnapshot {
             watermark: protocol::OutputOffset::new(watermark),
             dimensions: protocol::TerminalDimensions::new(80, 24).expect("dimensions"),
@@ -197,7 +238,7 @@ mod frames {
         protocol::AttachStreamFrame::with_payload(
             protocol::AttachStreamFrameKind::Snapshot {
                 snapshot: Box::new(snapshot),
-                fragment: None,
+                fragment,
             },
             payload,
         )
@@ -317,6 +358,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// How often `needle` sits in `haystack`.
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
 }
 
 /// A running attach client with its fixture daemon.
@@ -483,6 +532,47 @@ impl Scenario {
     fn type_bytes(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).expect("type into the pty");
         self.writer.flush().expect("flush the typed bytes");
+    }
+
+    /// A copy of the bytes the terminal has received so far.
+    fn taken(&self) -> Vec<u8> {
+        self.output.lock().expect("output lock").clone()
+    }
+
+    /// Writes `frames` into the still-held stream of attach `number`.
+    fn write_held(&self, number: usize, frames: Vec<Vec<u8>>) {
+        self.wait_for_held(number);
+        let bytes: Vec<u8> = frames.into_iter().flatten().collect();
+        let held = self.fixture.held.lock().expect("held lock");
+        let stream = held[number].as_ref().expect("the held stream is open");
+        (&*stream)
+            .write_all(&bytes)
+            .expect("write into the held stream");
+    }
+
+    /// Types a dialog key until a painted frame carries `marker`. The modal
+    /// paints the bytes it buffered, so the marker in a frame means the modal
+    /// consumed them; alternating arrows keep every press repainting.
+    fn paint_until(&mut self, marker: &[u8], what: &str) {
+        let mut presses = 0;
+        poll_until(what, || {
+            self.type_bytes(if presses % 2 == 0 { MENU_DOWN } else { MENU_UP });
+            presses += 1;
+            find(&self.taken(), marker).map(|_| ())
+        });
+    }
+
+    /// Waits until the closed menu replayed what it buffered.
+    ///
+    /// The replay carries the mode cleanup that belongs in front of a gap
+    /// repaint, and the dialog held none: the cleanup reaches the terminal
+    /// only when the close replays the buffer. Waiting for it therefore pins
+    /// the replay itself, while counting the payload would also answer for a
+    /// repaint an arrow key painted again in the meantime.
+    fn wait_for_replay(&self) {
+        poll_until("the menu close to replay its buffer", || {
+            find(&self.taken(), MODE_CLEANUP).map(|_| ())
+        });
     }
 
     /// Holds the `session.stop` reply until [`Self::open_stop_gate`].
@@ -1069,6 +1159,303 @@ fn a_small_terminal_reattach_resets_the_kept_modes_before_the_repaint() {
     assert!(
         find(&outcome.output[first..repaint], MODE_CLEANUP).is_some(),
         "the kept terminal's modes are reset before the repaint: {}",
+        outcome.text()
+    );
+}
+
+/// A `Gap` dropped the output that turned a mode off, so the repaint after it
+/// would leave that mode on: the mode cleanup precedes the repaint, also on a
+/// stream whose terminal was not kept, while a stream that wrote no byte yet
+/// keeps the terminal's modes as they are. (#2728 D1)
+#[test]
+fn a_gap_repaint_on_a_stream_that_wrote_output_resets_the_modes_first() {
+    let scenario = Scenario::start(
+        vec![
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(0, b"\x1b[?1000hLIVE"),
+            ])
+            .held(vec![
+                frames::gap(13, 90),
+                frames::snapshot(100, b"\x1b[2J\x1b[HREPAINT"),
+            ]),
+            StreamScript::framed(vec![frames::runtime("worker-b", 1)]),
+        ],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"LIVE", "the first stream's bytes on the terminal");
+    scenario.release(0);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    assert_eq!(
+        resume_of(&outcome.attaches[0]),
+        None,
+        "the stream starts without a resume point, so the terminal was not kept"
+    );
+    let live = outcome.position(b"LIVE").expect("the live output");
+    let repaint = outcome.position(b"REPAINT").expect("the repaint bytes");
+    assert!(
+        find(&outcome.output[..live], MODE_CLEANUP).is_none(),
+        "a stream that wrote no byte yet keeps the terminal's modes: {}",
+        outcome.text()
+    );
+    let resets = outcome.output[live..repaint]
+        .windows(MODE_CLEANUP.len())
+        .filter(|window| *window == MODE_CLEANUP)
+        .count();
+    assert_eq!(
+        resets,
+        1,
+        "the gap repaint is preceded by one mode cleanup: {}",
+        outcome.text()
+    );
+}
+
+/// The cleanup of a gap repaint sits in front of its first fragment only: a
+/// reset between the fragments would switch off the modes the first one set.
+/// (#2728 D1)
+#[test]
+fn a_gap_repaint_split_over_fragments_resets_the_modes_once() {
+    let scenario = Scenario::start(
+        vec![
+            StreamScript::framed(vec![
+                frames::runtime("worker-a", 3),
+                frames::output(0, b"\x1b[?1000hSPLIT-ME"),
+            ])
+            .held(vec![
+                frames::gap(15, 90),
+                frames::snapshot_fragment(100, 0, 20, b"FIRST-HALF"),
+                frames::snapshot_fragment(100, 10, 20, b"SECOND-HLF"),
+            ]),
+            StreamScript::framed(vec![frames::runtime("worker-b", 1)]),
+        ],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"SPLIT-ME", "the first stream's bytes on the terminal");
+    scenario.release(0);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    let live = outcome.position(b"SPLIT-ME").expect("the live output");
+    let first = outcome.position(b"FIRST-HALF").expect("the first fragment");
+    let repaint = outcome
+        .position(b"SECOND-HLF")
+        .expect("the last repaint fragment");
+    let resets = outcome.output[live..repaint]
+        .windows(MODE_CLEANUP.len())
+        .filter(|window| *window == MODE_CLEANUP)
+        .count();
+    assert_eq!(
+        resets,
+        1,
+        "one cleanup in front of the first fragment: {}",
+        outcome.text()
+    );
+    assert!(
+        find(&outcome.output[live..first], MODE_CLEANUP).is_some(),
+        "the cleanup precedes the first fragment: {}",
+        outcome.text()
+    );
+}
+
+/// An open menu paints its own screen and buffers the stream it shadows, so the
+/// cleanup of a gap repaint waits for the close instead of landing on the
+/// terminal under the dialog. (#2728 D1, menu path)
+#[test]
+fn a_gap_repaint_under_the_open_menu_keeps_the_cleanup_for_the_close() {
+    let mut scenario = Scenario::start(
+        vec![StreamScript::framed(vec![
+            frames::runtime("worker-a", 3),
+            frames::output(0, b"\x1b[?1000h\x1b[?1004hMENU-LIVE"),
+        ])
+        .held(Vec::new())],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"MENU-LIVE", "the first stream's bytes on the terminal");
+    scenario.type_bytes(&[MENU_KEY]);
+    scenario.wait_for_output(b"Kill session", "the attach menu");
+
+    // The repaint arrives while the dialog is up, after a `Gap` dropped the
+    // output that had set the modes the terminal still carries.
+    scenario.write_held(
+        0,
+        vec![frames::gap(33, 90), frames::snapshot(100, b"MODAL-REPAINT")],
+    );
+    scenario.paint_until(b"MODAL-REPAINT", "the dialog to paint the buffered repaint");
+    let before = scenario.taken();
+    assert!(
+        find(&before, MODE_CLEANUP).is_none(),
+        "the cleanup waits for the close instead of landing under the dialog: {}",
+        String::from_utf8_lossy(&before)
+    );
+
+    // Closing the menu replays the buffer, the cleanup ahead of the payload.
+    scenario.type_bytes(MENU_CLOSE);
+    scenario.wait_for_replay();
+    // The runtime ends here, so the attach hands the terminal on and owes the
+    // exit a cleanup of its own; it lands after the replay.
+    scenario.write_held(0, vec![frames::exit()]);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    // The first cleanup belongs to the replay: the dialog held none, and the
+    // cleanup the attach owes the exit lands after the payload.
+    let cleanup = find(&outcome.output, MODE_CLEANUP).expect("the mode cleanup");
+    assert!(
+        outcome.output[cleanup + MODE_CLEANUP.len()..].starts_with(b"MODAL-REPAINT"),
+        "the cleanup precedes the repaint it replays: {}",
+        outcome.text()
+    );
+}
+
+/// A gap repaint that arrives in two fragments under the open menu keeps the
+/// buffered reset and both fragments: the close replays the whole screen the
+/// repaint built, not just the fragment that arrived last. (D1, menu path)
+#[test]
+fn a_gap_repaint_split_under_the_open_menu_keeps_both_fragments() {
+    let mut scenario = Scenario::start(
+        vec![StreamScript::framed(vec![
+            frames::runtime("worker-a", 3),
+            frames::output(0, b"\x1b[?1000h\x1b[?1004hMENU-LIVE"),
+        ])
+        .held(Vec::new())],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"MENU-LIVE", "the first stream's bytes on the terminal");
+    scenario.type_bytes(&[MENU_KEY]);
+    scenario.wait_for_output(b"Kill session", "the attach menu");
+
+    // The repaint arrives in two fragments while the dialog is up: the first
+    // half is already buffered when the continuation fragment lands.
+    scenario.write_held(
+        0,
+        vec![
+            frames::gap(33, 90),
+            frames::snapshot_fragment(100, 0, 20, b"FIRST-HALF"),
+            frames::snapshot_fragment(100, 10, 20, b"SECOND-HLF"),
+        ],
+    );
+    scenario.paint_until(b"SECOND-HLF", "the dialog to paint the buffered repaint");
+    let before = scenario.taken();
+    assert!(
+        find(&before, MODE_CLEANUP).is_none(),
+        "the cleanup waits for the close instead of landing under the dialog: {}",
+        String::from_utf8_lossy(&before)
+    );
+
+    scenario.type_bytes(MENU_CLOSE);
+    scenario.wait_for_replay();
+    // The runtime ends here, so the attach hands the terminal on and owes the
+    // exit a cleanup of its own; it lands after the replay.
+    scenario.write_held(0, vec![frames::exit()]);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    // The first cleanup is the replayed reset, and the close replays both
+    // fragments behind it instead of dropping the one an earlier continuation
+    // fragment had already buffered.
+    let cleanup = find(&outcome.output, MODE_CLEANUP).expect("the mode cleanup");
+    assert!(
+        outcome.output[cleanup + MODE_CLEANUP.len()..].starts_with(b"FIRST-HALFSECOND-HLF"),
+        "the cleanup precedes both fragments it replays: {}",
+        outcome.text()
+    );
+}
+
+/// A `Gap` that arrives in the middle of a repaint ends that repaint: the
+/// worker abandons the snapshot it was yielding and starts a new one, so the
+/// fragment that follows opens a repaint again. Under the open menu the
+/// abandoned fragment and its cleanup leave the buffer, and the close replays
+/// the replacement repaint alone, behind one cleanup. (#2728 D1, menu path)
+#[test]
+fn a_gap_mid_repaint_under_the_open_menu_replays_the_replacement_repaint() {
+    let mut scenario = Scenario::start(
+        vec![StreamScript::framed(vec![
+            frames::runtime("worker-a", 3),
+            frames::output(0, b"\x1b[?1000h\x1b[?1004hMENU-LIVE"),
+        ])
+        .held(Vec::new())],
+        TALL_ROWS,
+        false,
+    );
+    scenario.wait_for_output(b"MENU-LIVE", "the first stream's bytes on the terminal");
+    scenario.type_bytes(&[MENU_KEY]);
+    scenario.wait_for_output(b"Kill session", "the attach menu");
+
+    // The first repaint starts, then a gap drops the range it belongs to: the
+    // worker starts a new snapshot, whose fragments replace the abandoned one.
+    scenario.write_held(
+        0,
+        vec![
+            frames::gap(33, 90),
+            frames::snapshot_fragment(100, 0, 20, b"ABANDONED"),
+            frames::gap(200, 260),
+            frames::snapshot_fragment(300, 0, 20, b"REPLACED-"),
+            frames::snapshot_fragment(300, 9, 20, b"REPLACEMENT"),
+        ],
+    );
+    scenario.paint_until(
+        b"REPLACEMENT",
+        "the dialog to paint the replacement repaint",
+    );
+    let before = scenario.taken();
+    assert!(
+        find(&before, MODE_CLEANUP).is_none(),
+        "the cleanup waits for the close instead of landing under the dialog: {}",
+        String::from_utf8_lossy(&before)
+    );
+
+    scenario.type_bytes(MENU_CLOSE);
+    scenario.wait_for_replay();
+    // The runtime ends here, so the attach hands the terminal on and owes the
+    // exit a cleanup of its own; it lands after the replay.
+    scenario.write_held(0, vec![frames::exit()]);
+    let outcome = scenario.finish();
+
+    assert!(
+        outcome.success,
+        "the attach ends cleanly: {}",
+        outcome.text()
+    );
+    // The first cleanup is the replayed reset, and the replay carries the
+    // replacement repaint alone: the fragment the gap abandoned is gone.
+    let cleanup = find(&outcome.output, MODE_CLEANUP).expect("the mode cleanup");
+    let replay = &outcome.output[cleanup + MODE_CLEANUP.len()..];
+    assert!(
+        replay.starts_with(b"REPLACED-REPLACEMENT"),
+        "the cleanup precedes the replacement repaint: {}",
+        outcome.text()
+    );
+    assert!(
+        find(replay, b"ABANDONED").is_none(),
+        "the repaint the gap abandoned does not replay: {}",
+        outcome.text()
+    );
+    assert_eq!(
+        count(&outcome.output, MODE_CLEANUP),
+        2,
+        "the replay carries one cleanup and the exit owes the other: {}",
         outcome.text()
     );
 }
