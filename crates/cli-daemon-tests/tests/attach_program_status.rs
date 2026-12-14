@@ -432,7 +432,9 @@ async fn no_program_status_record_reaches_the_session_input() {
 
     // Start a recorder inside the session: raw mode, sixteen bytes, hex dump.
     // The echoed line proves the shell read the whole command, so the bytes
-    // typed next can only be read by the recorder.
+    // typed next can only be read by the recorder. `dd bs=1` reads exactly the
+    // typed bytes; a BSD `head -c` reads a whole block and drops the rest
+    // (issue #2694).
     let input_path: PathBuf = harness.env.cwd().join("pty-input.hex");
     let input_marker = input_path.display().to_string();
     let (code, sent) = harness
@@ -441,7 +443,7 @@ async fn no_program_status_record_reaches_the_session_input() {
             "input",
             &id,
             &format!(
-                "stty raw -echo; head -c {RECORDER_INPUT_BYTES} | od -An -v -tx1 | \
+                "stty raw -echo; dd bs=1 count={RECORDER_INPUT_BYTES} 2>/dev/null | od -An -v -tx1 | \
                  tr -d ' \\n' > {input_marker}; stty sane # rec-arm"
             ),
         ])

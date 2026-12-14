@@ -115,10 +115,10 @@ emit_error() {{
 }}
 if [ "$mode" = reply ]; then
   printf '\033]7501;?\033\\'
-  head -c 10 | od -An -v -tx1 | tr -d ' \n' > "$dir/reply.hex"
+  dd bs=1 count=10 2>/dev/null | od -An -v -tx1 | tr -d ' \n' > "$dir/reply.hex"
   if [ "$source" = fifo ]; then
     stty min 0 time 10
-    head -c 10 | od -An -v -tx1 | tr -d ' \n' > "$dir/extra.hex"
+    dd bs=1 count=10 2>/dev/null | od -An -v -tx1 | tr -d ' \n' > "$dir/extra.hex"
     stty min 1 time 0
   fi
 fi
@@ -145,15 +145,15 @@ run() {{
     q) emit_error labelled_credential ;;
     n) emit_error labelled_overloaded ;;
     j) emit_error compaction ;;
-    t) draw {working}; emit working; head -c 1 <&3 > /dev/null; draw {idle}; emit done ;;
+    t) draw {working}; emit working; dd bs=1 count=1 2>/dev/null <&3 > /dev/null; draw {idle}; emit done ;;
     l) if [ "$mode" = reply ]; then printf '\033]7501;state=clear\033\\'; fi ;;
   esac
 }}
 while :; do
   if [ "$source" = fifo ]; then
-    run "$(head -c 1 <&3)"
+    run "$(dd bs=1 count=1 2>/dev/null <&3)"
   else
-    c=$(head -c 1)
+    c=$(dd bs=1 count=1 2>/dev/null)
     if [ "$c" = "$cr" ]; then
       run "$(printf '%s' "$pending" | tr -d '\033[~0-9')"; pending=
     else pending=$pending$c; fi

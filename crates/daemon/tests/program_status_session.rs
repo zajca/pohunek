@@ -141,7 +141,7 @@ mode=$1; dir=$2; source=$3
 stty raw -echo
 printf '\033]7501;?\033\\'
 if [ "$mode" = reply ]; then
-  head -c 10 | od -An -v -tx1 | tr -d ' \n' > "$dir/reply.hex"
+  dd bs=1 count=10 2>/dev/null | od -An -v -tx1 | tr -d ' \n' > "$dir/reply.hex"
 fi
 emit() {{ printf '\033]7501;state=%s:app={APP}\033\\' "$1"; }}
 box() {{
@@ -151,10 +151,10 @@ box() {{
   printf '  ? for shortcuts'
 }}
 if [ "$mode" = late ]; then
-  head -c 10 | od -An -v -tx1 | tr -d ' \n' > "$dir/reply.hex"
+  dd bs=1 count=10 2>/dev/null | od -An -v -tx1 | tr -d ' \n' > "$dir/reply.hex"
   late_cr=$(printf '\r')
   while :; do
-    c=$(head -c 1)
+    c=$(dd bs=1 count=1 2>/dev/null)
     if [ "$c" = "$late_cr" ]; then break; fi
   done
   printf 'SYNC\r\n'
@@ -165,7 +165,7 @@ fi
 if [ "$mode" = screen ]; then
   exec 3<> "$dir/cmd"
   while :; do
-    c=$(head -c 1 <&3)
+    c=$(dd bs=1 count=1 2>/dev/null <&3)
     printf '\033[2J\033[H'
     case "$c" in
       s) printf '✻ Billowing… (1…\r\n' ;;
@@ -179,7 +179,7 @@ if [ "$mode" = screen ]; then
 fi
 if [ "$mode" = reply ]; then emit idle; fi
 if [ "$mode" = silent ] || [ "$mode" = recording ]; then
-  head -c 2 | od -An -v -tx1 | tr -d ' \n' > "$dir/typed.hex"
+  dd bs=1 count=2 2>/dev/null | od -An -v -tx1 | tr -d ' \n' > "$dir/typed.hex"
   if [ "$mode" = recording ]; then
     emit working
     printf 'SYNC\r\n'
@@ -209,7 +209,7 @@ run() {{
     e) show '' '' ;;
     Z) printf '\033[2J\033[H────────────────────────────────────────\r\n❯ \r\n────────────────────────────────────────\r\n  ? for shortcuts' ;;
     Y) emit idle; printf '\033[2J\033[H'; box ;;
-    t) emit working; head -c 1 <&3 > /dev/null; emit done ;;
+    t) emit working; dd bs=1 count=1 2>/dev/null <&3 > /dev/null; emit done ;;
     c) printf '\033]7501;state=working:app={APP}:id=a460128b96cbca53d:title=U3R1YiBiYWNrZ3JvdW5kIGFnZW50\033\\' ;;
     x) printf '\033]7501;state=clear:id=a460128b96cbca53d\033\\' ;;
     C) printf '\033]7501;state=clear:app={APP}\033\\' ;;
@@ -226,9 +226,9 @@ run() {{
 }}
 while :; do
   if [ "$source" = fifo ]; then
-    run "$(head -c 1 <&3)"
+    run "$(dd bs=1 count=1 2>/dev/null <&3)"
   else
-    c=$(head -c 1)
+    c=$(dd bs=1 count=1 2>/dev/null)
     if [ "$c" = "$cr" ]; then run "$pending"; pending=; else pending=$c; fi
   fi
 done
@@ -1329,11 +1329,11 @@ const NESTED_PROBER: &str = r#"
 stty raw -echo
 printf '\033]7501;?\033\\'
 : > "$2/probed"
-head -c "$1" | od -An -v -tx1 | tr -d ' \n' > "$2/first.hex"
+dd bs=1 count="$1" 2>/dev/null | od -An -v -tx1 | tr -d ' \n' > "$2/first.hex"
 emit() { printf '\033]7501;state=%s:app=claude-code\033\\' "$1"; }
 emit idle
 while :; do
-  c=$(head -c 1)
+  c=$(dd bs=1 count=1 2>/dev/null)
   case "$c" in
     g) emit working ;;
     b) emit 'blocked:kind=permission' ;;
@@ -1380,7 +1380,7 @@ async fn a_claude_session_whose_manifest_does_not_opt_in_is_never_answered() {
         &program,
         format!(
             "#!/bin/sh\n{}stty raw -echo\nprintf '\\033]7501;?\\033\\\\'\n: > \"$1/probed\"\n\
-             head -c 1 | od -An -v -tx1 | tr -d ' \\n' > \"$1/first.hex\"\nsleep 600\n",
+             dd bs=1 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \\n' > \"$1/first.hex\"\nsleep 600\n",
             official_runtimes::sh_version_answer("claude")
         ),
     )

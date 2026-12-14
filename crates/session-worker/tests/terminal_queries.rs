@@ -105,14 +105,19 @@ fn read_dump(number: usize, count: usize) -> String {
 }
 
 /// Shell fragment that dumps input as hex until the sentinel byte `S`
-/// (0x53) the test writes, printed as `DUMP<n>:<hex>:END<n>`. Plain `head`
-/// runs in the shell's own process group and can read the PTY; `timeout`
-/// would move it to a background group and SIGTTIN would stop it before it
-/// reads anything, making the dump vacuously empty.
+/// (0x53) the test writes, printed as `DUMP<n>:<hex>:END<n>`.
+///
+/// `dd bs=1 count=1` reads exactly one byte, while `head -c 1` is not
+/// portable: the BSD `head` on macOS reads a whole block and drops every byte
+/// it was not asked for, so the dump loses the bytes behind the first one and
+/// the sentinel never arrives (issues #2639, #2694). Plain `dd` runs in the
+/// shell's own process group and can read the PTY; `timeout` would move it to
+/// a background group and SIGTTIN would stop it before it reads anything,
+/// making the dump vacuously empty.
 fn dump_until_sentinel(number: usize) -> String {
     format!(
         "printf 'DUMP{number}:'; dump=''; while :; do \
-         b=$(head -c 1 | od -An -v -tx1 | tr -d ' \\n'); \
+         b=$(dd bs=1 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'); \
          [ -z \"$b\" ] && break; [ \"$b\" = \"53\" ] && break; dump=\"$dump$b\"; done; \
          printf '%s:END{number}\\n' \"$dump\"; "
     )
@@ -172,9 +177,9 @@ async fn a_query_split_across_two_writes_is_answered_once() {
     // one further byte, which must be the sentinel the test sends — a
     // duplicate reply would be read instead of it.
     let script = format!(
-        "stty raw -echo; printf '\\033['; head -c 1 >/dev/null; printf 'c'; \
-         printf 'DUMP1:'; head -c {ATTRIBUTES_BYTES} | od -An -v -tx1 | tr -d ' \\n'; \
-         printf ':GOT'; head -c 1 | od -An -v -tx1 | tr -d ' \\n'; printf ':END1\\n'",
+        "stty raw -echo; printf '\\033['; dd bs=1 count=1 2>/dev/null >/dev/null; printf 'c'; \
+         printf 'DUMP1:'; dd bs=1 count={ATTRIBUTES_BYTES} 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'; \
+         printf ':GOT'; dd bs=1 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'; printf ':END1\\n'",
     );
     let pty = spawn(&script, cwd.path(), false);
 
@@ -284,7 +289,7 @@ async fn no_query_is_answered_while_a_client_is_attached() {
     // dump ends at the sentinel byte the test writes after the queries are
     // out; a worker reply would land in it.
     let script = format!(
-        "stty raw -echo; printf READY; head -c 1 >/dev/null; printf '{QUERIES}'; {}",
+        "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null >/dev/null; printf '{QUERIES}'; {}",
         dump_until_sentinel(1),
     );
     let pty = spawn(&script, cwd.path(), false);
@@ -310,7 +315,7 @@ async fn no_query_is_answered_while_a_client_is_attached() {
 async fn queries_are_answered_again_once_the_last_client_detaches() {
     let cwd = tempdir().expect("temp dir");
     let script = format!(
-        "stty raw -echo; printf READY; head -c 1 >/dev/null; printf '{QUERIES}'; {}",
+        "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null >/dev/null; printf '{QUERIES}'; {}",
         read_dump(1, ATTRIBUTES_BYTES),
     );
     let pty = spawn(&script, cwd.path(), false);
