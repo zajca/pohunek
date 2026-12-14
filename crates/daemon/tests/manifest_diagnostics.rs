@@ -1,12 +1,13 @@
 //! Manifest parse failures are described by kind, never by manifest text.
 //!
 //! The doctor scenario reads `daemon.doctor` through the control socket of a
-//! daemon whose profile overrides name manifests that do not parse. The
-//! package scenarios hand descriptor archives whose `detect.toml` does not
-//! parse to `descriptor_from_archive`, the function `package.install` validates
-//! with, and read the refusal.
+//! daemon whose profile overrides name manifests that do not parse. The launch
+//! scenario sends `session.new` for those profiles and reads the `invalid_profile`
+//! refusal. The package scenarios hand descriptor archives whose `detect.toml`
+//! does not parse to `descriptor_from_archive`, the function `package.install`
+//! validates with, and read the refusal.
 
-// Rust guideline compliant 2026-12-10
+// Rust guideline compliant 2026-12-13
 
 #![cfg(target_os = "linux")]
 
@@ -148,8 +149,13 @@ async fn connect(socket: &Path) -> Framed<UnixStream, LinesCodec> {
     Framed::new(stream, LinesCodec::new())
 }
 
-/// Sends one request and returns the `result` of its successful response.
-async fn call(framed: &mut Framed<UnixStream, LinesCodec>, method: &str, params: Value) -> Value {
+/// Sends one request and returns its whole response, so an error reply stays
+/// readable.
+async fn request(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    method: &str,
+    params: Value,
+) -> Response {
     let request = Request::new("manifest-diagnostics", method, params).expect("valid request");
     framed
         .send(serde_json::to_string(&request).expect("serialize request"))
@@ -160,8 +166,13 @@ async fn call(framed: &mut Framed<UnixStream, LinesCodec>, method: &str, params:
         .await
         .expect("a response line")
         .expect("response framing");
-    let response: Response = serde_json::from_str(&line).expect("parse response");
-    response
+    serde_json::from_str(&line).expect("parse response")
+}
+
+/// Sends one request and returns the `result` of its successful response.
+async fn call(framed: &mut Framed<UnixStream, LinesCodec>, method: &str, params: Value) -> Value {
+    request(framed, method, params)
+        .await
         .into_result()
         .unwrap_or_else(|error| panic!("expected ok, got error: {error}"))
 }
@@ -290,6 +301,76 @@ async fn doctor_names_each_manifest_failure_kind_without_the_manifest_text() {
     for canary in [ID_CANARY, VALUE_CANARY, KEY_CANARY] {
         assert!(!rendered.contains(canary), "{rendered}");
     }
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+/// The `invalid_profile` refusal of `session.new` of `agent` with its working
+/// directory `cwd`.
+async fn launch_refusal(
+    client: &mut Framed<UnixStream, LinesCodec>,
+    agent: &str,
+    cwd: &Path,
+) -> protocol::ProtocolError {
+    let params = serde_json::json!({
+        "agent": agent,
+        "cwd": cwd,
+        "cols": 80,
+        "rows": 24,
+    });
+    let error = request(client, method::SESSION_NEW, params)
+        .await
+        .into_result()
+        .expect_err("a broken override manifest refuses the launch");
+    assert_eq!(error.code, "invalid_profile", "{agent}: {error:?}");
+    error
+}
+
+/// A launch whose profile names an override manifest that does not parse is
+/// refused with the position of the failure, and the refusal quotes neither
+/// the source line nor a value from it.
+#[tokio::test]
+async fn a_launch_with_a_broken_override_manifest_names_the_line_and_no_manifest_text() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let root = pohunek_test_support::tempdir_with_prefix("ph-manifest-launch-")
+        .expect("create the fixture root");
+    let agents = write_broken_override_fixture(root.path());
+    let cwd = root.path().join("session-cwd");
+    std::fs::create_dir(&cwd).expect("create the session directory");
+    let config = SessionRegistryConfig {
+        agents_dir: Some(agents),
+        shell_command: support::hermetic_shell(),
+        host_state_dir: Some(root.path().join("host-state")),
+        ..SessionRegistryConfig::default()
+    };
+    let registry = SessionRegistry::new_with_launcher_and_inspector(
+        config,
+        Arc::new(SubprocessWorkerLauncher::new()),
+        Arc::new(HostInspector::new()),
+    );
+    let (socket, shutdown, handle) = serve_control(registry, root.path()).await;
+    let mut client = connect(&socket).await;
+
+    for (agent, cause, canary) in [
+        ("toml-broken-override", "TOML error at line 2", ID_CANARY),
+        ("wrong-type-override", "TOML error at line", VALUE_CANARY),
+    ] {
+        let error = launch_refusal(&mut client, agent, &cwd).await;
+        let message = error.msg;
+        assert!(message.contains(cause), "{agent}: {message}");
+        assert!(!message.contains(canary), "{agent}: {message}");
+        assert!(!message.contains("[[rules]]"), "{agent}: {message}");
+    }
+    let sessions: Vec<Value> =
+        serde_json::from_value(call(&mut client, method::SESSION_LIST, Value::Null).await)
+            .expect("session list");
+    assert!(
+        sessions.is_empty(),
+        "a refused launch creates no session: {sessions:?}"
+    );
 
     let _ = shutdown.send(());
     let _ = handle.await;
