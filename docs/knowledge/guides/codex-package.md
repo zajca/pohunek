@@ -561,10 +561,13 @@ absence of egress).
   those bytes through a real PTY, require refusal/rollback with zero task
   bytes while held (with and without a stale title), then explicitly dismiss
   the dialog and require exactly one delivery after fresh idle evidence.
-  It requires the
-  supported range to equal `compat/codex/compatibility-lock.json`, reads the
-  version banner, runs the title, screen and process rules, and asserts the
+  It runs the title, screen and process rules, and asserts the
   `--sha256` install refusal above.
+- `crates/cli-daemon-tests/tests/codex_version_probe.rs` always runs next to
+  it: it requires the supported range to equal
+  `compat/codex/compatibility-lock.json` and reads the version banner, and
+  nothing else. A package descriptor whose `line` template puts a letter
+  directly after `{version}` is refused when the install parser validates it.
 - The daemon-backed tests install the built archive through `pohunek plugin
   install --catalog`, the way a host with a catalog trust anchor does: the test
   process generates a throwaway signing key, gives the daemon an anchor that

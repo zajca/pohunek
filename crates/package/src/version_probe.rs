@@ -529,8 +529,13 @@ pub enum LineTemplateError {
     /// The literal text before `{version}` ends in a digit or dot.
     #[error("the text before {{version}} must not end in a digit or `.`")]
     PrefixBoundary,
-    /// The literal text after `{version}` starts with a digit, `.`, `-` or `+`.
-    #[error("the text after {{version}} must not start with a digit, `.`, `-` or `+`")]
+    /// The literal text after `{version}` starts with an ASCII letter, a digit,
+    /// `.`, `-` or `+`.
+    ///
+    /// A leading letter is part of the pre-release token, whose scan is greedy:
+    /// `v{version}x` reads `v1.0.0x` as `1.0.0` but cannot read
+    /// `v1.0.0-rc.1x`, because the token then swallows the suffix's letter.
+    #[error("the text after {{version}} must not start with a letter, a digit, `.`, `-` or `+`")]
     SuffixBoundary,
     /// No literal text surrounds the release, so any line would match.
     #[error("must hold literal text next to {{version}}")]
@@ -549,7 +554,7 @@ impl LineTemplateError {
             Self::EdgeSpace => "must not start or end with a space",
             Self::PrefixBoundary => "the text before {version} must not end in a digit or '.'",
             Self::SuffixBoundary => {
-                "the text after {version} must not start with a digit, '.', '-' or '+'"
+                "the text after {version} must not start with a letter, a digit, '.', '-' or '+'"
             }
             Self::Unanchored => "must hold literal text next to {version}",
         }
@@ -623,7 +628,9 @@ impl LineTemplate {
         if prefix.ends_with(|c: char| c.is_ascii_digit() || c == '.') {
             return Err(LineTemplateError::PrefixBoundary);
         }
-        if suffix.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) {
+        if suffix.starts_with(|c: char| {
+            c.is_ascii_alphabetic() || c.is_ascii_digit() || matches!(c, '.' | '-' | '+')
+        }) {
             return Err(LineTemplateError::SuffixBoundary);
         }
         if prefix.is_empty() && suffix.is_empty() {

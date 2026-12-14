@@ -126,7 +126,7 @@ fn package_dir() -> PathBuf {
 }
 
 /// The canonical archive of the package directory and its digest.
-fn built_archive() -> (Vec<u8>, PackageDigest) {
+pub(super) fn built_archive() -> (Vec<u8>, PackageDigest) {
     let bytes = build_directory_archive(&package_dir(), &Limits::DEFAULT)
         .expect("the package directory builds");
     let digest = read_archive(&bytes, &Limits::DEFAULT)

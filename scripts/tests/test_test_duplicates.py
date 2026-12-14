@@ -197,7 +197,10 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
     MODULE_CASES = {
         "pi_package": "the_supported_range_equals_the_compatibility_lock",
         "claude_package": "the_supported_range_equals_the_compatibility_lock",
-        "codex_package": "the_supported_range_equals_the_compatibility_lock",
+        # The Codex range and banner tests moved to `codex_version_probe.rs`,
+        # which the package job does not select, so the overlap is pinned to a
+        # test that stayed beside the descriptor parity in `codex_package.rs`.
+        "codex_package": "the_package_descriptor_file_equals_the_builtin_descriptor_file",
         "hermes_package": "the_signed_hermes_package_is_selected_and_failed_installs_preserve_it",
     }
     IGNORED_CASES = {

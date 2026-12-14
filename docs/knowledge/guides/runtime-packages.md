@@ -1467,6 +1467,9 @@ profile over it is unavailable. Pick the parser by what
   `line = "{version} (Claude Code)"` for `2.1.309 (Claude Code)`,
   `line = "Hermes Agent v{version} {annotation}"` for
   `Hermes Agent v0.20.0 (2026.8.3)`.
+- `semver-prerelease-line-v1` with a `line` template when the release carries a
+  semver pre-release, such as a build channel (`codex-cli 0.171.0-alpha.13.2`);
+  `min` and `below` stay releases.
 
 The template is literal text, not a regular expression, and an invalid or
 over-broad one (no literal next to `{version}`, an unknown placeholder, a
