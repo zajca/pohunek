@@ -43,7 +43,7 @@ crates/daemon/src/session/reconcile/tests.rs 19249
 crates/daemon/src/session/tests.rs 34469
 crates/daemon/src/worktree/tests.rs 3342
 crates/daemon/tests/ensure_runtimes.rs 7636
-crates/daemon/tests/health_socket.rs 11052
+crates/daemon/tests/health_socket.rs 10797
 crates/daemon/tests/package_methods.rs 6902
 crates/daemon/tests/program_status_session.rs 3436
 crates/daemon/tests/remote_tcp.rs 3627

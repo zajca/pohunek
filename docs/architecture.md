@@ -538,7 +538,32 @@ new background tasks, cancels the per-session tokens, aborts the work that has n
 cancellation of its own, and waits, bounded by `shutdown_timeout` (`deadlines.registry_shutdown_ms`), until nothing
 tracked is left; tasks still running at the deadline are named in the log. After
 that the registry writes nothing: a store write through it is refused with
-`registry_shut_down` and logged at ERROR with its location. The worker seals its
+`registry_shut_down` and logged at ERROR with its location. Once its tasks
+stopped, `DaemonShutdown::run` hands the worker controller leases the registry
+still holds back to the next daemon: it asks each live worker to release the
+lease and waits for the answer, and logs a worker that is gone, slow or refusing
+and leaves it to the next daemon's startup reconciliation. The asks run
+together, not one after the other: a worker that never answers would otherwise
+hold up the workers behind it in the queue and keep their leases until the
+process dropped them, and the sequential round trips would sum against the
+shared bound instead of overlapping in it. Every worker is asked, the answers
+are counted one by one, and each worker that refuses or does not answer before
+the deadline is named in its own warning. The handoff shares
+one bound with the registry phase instead of starting a fresh `shutdown_timeout`:
+both run inside the `shutdown_timeout` budget measured from the start of the
+registry phase, so the handoff gets only what a slow registry shutdown left of
+it, and a phase that used the budget up skips the handoff with a warning. Two
+separate budgets would let those phases take up to twice `registry_shutdown_ms`
+and overrun the margin `fitted_shutdown` reserved inside the exit timeout. A worker releases its lease when its control connection
+ends, but a stopping daemon keeps those connections while it drains, so the
+explicit release is what lets a daemon starting in that window adopt the live
+worker at once instead of retrying `ControllerBusy` for its
+`worker_connect_deadline`. A registry shutdown whose tracked work outlived the
+deadline skips the handoff, because a watcher still running could reconnect and
+take the lease back. The release is worker state and not a session record, so
+the handoff writes nothing to the store, and the worker closes the released
+control connection, so only a stopping daemon hands its workers over. The worker
+seals its
 journal in the same spirit (the directory of a session is deleted only after
 its record, or by the startup collection of record-less sessions whose workers
 are gone and whose journals are older than `[worker_journals] max_age_days`;

@@ -151,6 +151,7 @@ mod detector;
 use detector::DetectionSnapshot;
 mod diff;
 mod forward;
+mod handoff;
 mod hooks;
 mod input;
 mod journal_gc;
@@ -3646,9 +3647,8 @@ impl SessionRegistry {
     /// `registry_shut_down` (and aborts the process in test builds, where it is
     /// always a defect). The external session observer and its watcher are
     /// stopped and awaited concurrently, within the same deadline. A task that outlived the deadline is
-    /// named in the report and logged. Daemon shutdown calls it after the tasks that drive
-    /// the registry from outside have stopped; a test calls it before it opens
-    /// the next registry over the same store.
+    /// named in the report and logged. Daemon shutdown calls it, then hands the worker controller leases
+    /// over; a test calls it and leaves them to the registry it opens next.
     pub async fn shutdown(&self) -> ShutdownReport {
         self.begin_daemon_shutdown();
         self.drain_creates().await;
