@@ -1,4 +1,0 @@
----
-kind: fixed
----
-`scripts/red-on-old` now builds every binary a scenario can start (the test reaper `pohunek-test-reaper`, `pohunekd`, `pohunek` and `pohunek-sessiond`, the spawned ones with the `test-util` feature) for each tree it runs, whatever package the scenario runs in, and points `POHUNEK_REAPER_BIN` and the spawned-binary overrides (`POHUNEK_DAEMON_BIN`, `POHUNEK_WORKER_BIN`, `POHUNEK_CLI_BIN`) at that tree's own builds — overriding any value the caller exported. A scenario on the old tree no longer fails for the missing reaper, a binary the tree never built, a leaked caller binary, or the missing test seams instead of the behaviour under test, so its row no longer shows a false red. A failed binary build now prints the tree and the failed `cargo build` command to stderr instead of a bare BUILD FAIL. ([#2869](https://github.com/zajca/pohunek/issues/2869), [#2878](https://github.com/zajca/pohunek/issues/2878))

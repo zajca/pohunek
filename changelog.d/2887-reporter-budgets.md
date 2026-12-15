@@ -1,4 +1,0 @@
----
-kind: fixed
----
-The managed hook reporters now give each worker-route action an explicit budget. The async Codex `model-request-pre`/`model-request-post` claims wait for the worker's answer on the connection they sent on, up to the remaining announced retry deadline, so a late answer under worker load no longer loses the claim. The synchronous claims (subagent start/stop, Claude `prompt-submit`, the Claude turn-end snapshot and its identity repeat) keep the 0.5 s socket bound by name, because they block the provider's next step and must not add seconds of latency under load. `EXPECTED_INTEGRATION_VERSION` and `POHUNEK_INTEGRATION_VERSION` go 20 to 21 for every managed asset, so installed copies read as outdated until the next `pohunek integration install`. ([#2887](https://github.com/zajca/pohunek/issues/2887))

@@ -5,6 +5,949 @@ Each change records its entry as its own fragment under `log.d/`, named
 `## Unreleased` sections, and `scripts/release` files them under the release
 heading. Entries are newest first.
 
+## 0.47.0
+
+### 2026-12-14, attach ownership default and in-attach claim, #2911
+
+- A client's first attach asks for the role the daemon recommends in
+  `host.inspect` as `attach_default_ownership`: `"take"` under the
+  `last_wins` policy of the new `[attach] ownership` key of `service.toml`, and
+  `"auto"` under `sticky`. `last_wins` is the default, so the newest attach
+  takes the session and a terminal opened after a forgotten attach elsewhere is
+  not left a viewer with refused geometry. The daemon never applies the policy
+  itself, because it cannot tell an automatic reconnect from a fresh attach: a
+  reconnect always asks for `auto` and never takes the role back, and the
+  installed `attach.conf` may pin `attach_ownership` for one terminal.
+- `session.claim_ownership` (`SessionClaimOwnershipParams { stream_id }`,
+  `SessionClaimOwnershipResult { is_owner }`) promotes an already redeemed
+  attach stream in place: the role moves in `state.clients`, the settled
+  chain below the claimer is dropped the way a redeemed `take` drops it, and no
+  undisplaced token or displaced-owner entry appears (#2661, #2664). An unknown
+  stream and a refused claim both answer `is_owner: false`, so a guessed stream
+  id reveals nothing. Capability: `session_claim_ownership_supported`.
+- The attach menu grows `o  Take ownership` (the role in the header reads
+  `owner` or `viewer`), and the client sends its size right after a successful
+  claim, because a stream's resize is accepted only while it owns the session.
+  `pohunek attach --viewer` watches a session without claiming it and conflicts
+  with `--take`. `pohunek session inspect` shows an `attach_ownership` row.
+  See [sessions](concepts/sessions.md) and `docs/public-api.md`.
+- The new `attach_ownership` event carries the same view `session.inspect`
+  reports, and the daemon publishes it whenever a role moves: a claim, a
+  release, a lapsed or restored grace, a client listed or unlisted. Session
+  events cannot carry the view, because a `SessionInfo` in a `session_updated`
+  event names no attach ownership; a connected client therefore follows its
+  own role -- a promotion after a grace lapse, a displacement by another
+  client's claim -- from the event instead of reconnecting. The CLI keeps the
+  menu header's `role:` row on the same event.
+- The self-target refusal of the session rights rule exempts
+  `session.claim_ownership` the way it exempts `session.detach`: a session that
+  runs its own attach client may claim that stream, while a stream outside its
+  tree stays refused and answers the unknown-id `is_owner: false` line.
+
+### 2026-12-13, worker controller handoff on daemon shutdown, #2675
+
+- `DaemonShutdown::run` now hands the controller leases back after the registry
+  phase: once `SessionRegistry::shutdown` reports quiescent background work, it
+  calls the new `SessionRegistry::hand_off_worker_controllers`, which asks every
+  live `RuntimeHandle::Worker` for a `ControllerReleased` answer and reports the
+  count as `DaemonShutdownReport::released_controllers`. The registry phase and
+  the handoff share one `shutdown_timeout` budget measured from the start of the
+  phase, so a slow registry shutdown leaves the handoff only the remainder and a
+  phase that used the budget up skips the handoff with a warning: two budgets
+  would let them take up to twice `registry_shutdown_ms` and overrun the margin
+  the exit timeout reserves. The release is worker state, not a store write, so
+  the "shutdown writes nothing more" contract holds. A worker that is gone, slow
+  or refusing is logged and left to the next daemon's startup reconciliation; a
+  registry shutdown whose tracked work outlived the deadline skips the handoff,
+  because a watcher still running could reconnect and take the lease back.
+- The handoff asks the workers concurrently (`futures::future::join_all` over
+  per-worker `tokio::time::timeout_at`). The sequential form it replaced broke
+  out of the loop on the first worker that did not answer before the deadline,
+  so one wedged worker starved the healthy siblings behind it: they kept their
+  leases until the process dropped them and the next daemon retried
+  `ControllerBusy` for exactly the workers the handoff exists to free. The unit
+  tests in `crates/daemon/src/session/handoff.rs` cover that case (a wedged
+  worker and a refusing worker next to a healthy one: all three are asked, only
+  the acknowledging one counts) and the skip path (a spent budget asks no
+  worker at all).
+- The handoff stays out of `SessionRegistry::shutdown` on purpose: the worker
+  closes the control connection when it answers the release, so a caller that
+  keeps a worker handle across a registry shutdown loses it. The in-crate restart
+  fixtures (`crates/daemon/src/session/tests/native_supersede.rs`,
+  `crates/daemon/src/session/package_scenarios/test_fixture.rs`) do exactly that
+  to steer a worker while no daemon runs, and releasing from the registry broke
+  16 of those scenarios; the documented contract there is that shutdown stops the
+  watchers and its owner hands the workers over.
+- The stale connection came from `spawn_worker_exit_watcher`, a cooperative task
+  holding a `SessionRegistry` clone that outlives `drop(registry)`: its
+  reconnect branch stopped only on the daemon shutdown token, and the worker's
+  lease recheck verified the still-running peer, so the lease never lapsed. A
+  daemon starting in that window retried `ControllerBusy` until
+  `worker_connect_deadline` and then settled on the record alone, so the stall
+  never showed in `pohunek session inspect`.
+- `crates/daemon/tests/health_socket/restart_adoption.rs` (moved out of
+  `crates/daemon/tests/health_socket.rs`, which is back under the file-size
+  ratchet at 10797 lines): the two live restart scenarios share one
+  `SubprocessWorkerLauncher` across both daemons, as a service manager outlives
+  a daemon process, keep the stopped registry alive while the next daemon
+  starts, and stop the first daemon through the real `DaemonShutdown::run`, so
+  only the handoff frees the lease. They assert the quiescent report and
+  `released_controllers == 1`, and bound the restarted daemon's startup with
+  `RESTART_ADOPTION_BOUND` (5 s): a daemon that has to wait out a held lease now
+  fails the scenario instead of passing about 30 s later at the
+  `worker_connect_deadline` the two scenarios used to allow. The adoption itself
+  measured 47-60 ms over 16 sightings, so the bound is headroom, not a slow path,
+  and it stays under half the 10 s deadline the missing release has to wait out.
+- `docs/architecture.md` and `docs/runbooks/durable-session-workers.md`
+  describe the handoff and what a stalled `reconnecting` restart means.
+
+### 2026-12-13, version-probe line templates, #2703
+
+- A `line` template must not put a letter directly after `{version}`: a
+  descriptor that declares one is refused when the package is validated,
+  naming `runtime.version_probe.line`. Before, the pre-release token's greedy
+  scan read `v1.0.0x` as `1.0.0` with the template `v{version}x` but could not
+  read `v1.0.0-rc.1x` at all, so one template answered two banners differently.
+  No shipped package declared such a template, and the descriptor's
+  `version_probe` section in `docs/public-api.md` states the rule.
+- The same section now says `line` is accepted by all three line parsers
+  (`semver-line-v1`, `semver-revision-line-v1` and `semver-prerelease-line-v1`),
+  not only by `semver-line-v1`, and states the exclusion of `below`'s
+  pre-release line as a deliberate range rule, not as a consequence of
+  pre-release precedence.
+- [Agent profiles](concepts/agent-profiles.md) and
+  [Declaring a version probe](guides/runtime-packages.md#declaring-a-version-probe)
+  list `semver-prerelease-line-v1` when choosing a parser.
+- [The Codex package guide](guides/codex-package.md) and the verification
+  instructions name `crates/cli-daemon-tests/tests/codex_version_probe.rs` for
+  the supported-range and banner tests, which no longer live in
+  `codex_package.rs`.
+
+### 2026-12-13, gap repaint mode reset on a stream that wrote bytes, #2728
+
+- A repaint that follows a `Gap` is now preceded by the terminal mode cleanup
+  even when the attach did not keep the terminal from a previous stream. The
+  cleanup used to be gated on the kept terminal ([#2715](https://github.com/zajca/pohunek/issues/2715)),
+  so a first attach whose stream set a mode and then lost the matching
+  off-switch inside the dropped range kept that mode on: mouse tracking, focus
+  reporting and the alternate screen a TUI quit left behind. Any output the
+  client applied to the terminal now arms the cleanup, so it covers the
+  session's own bytes and not only a terminal a previous stream handed over.
+- `RepaintModes` in `crates/cli/src/commands/attach/resume.rs` owns the arming
+  state: the construct takes the kept terminal, `output_applied` arms it, `gap`
+  disarms the reset again (the off-switches it held are gone) and `repaint`
+  writes the cleanup in front of a repaint fragment and keeps it out of the
+  rest. Only the first fragment of a multi-fragment repaint gets the reset,
+  because a reset between the fragments would switch off the modes the first
+  one just set. An open attach menu owns the screen the repaint paints, so the
+  cleanup joins the buffer the menu replays at its close instead of going to
+  the terminal under the dialog, and only the first fragment restarts the
+  shadow grid and clears that buffer: a continuation fragment carries the rest
+  of the same screen, so clearing there would drop the reset and the fragments
+  before it. A `Gap` ends the repaint in flight as well: the worker abandons
+  the snapshot it was yielding and starts a new one, so the fragment that
+  follows opens a repaint again and restarts the shadow grid and the buffer
+  rather than continuing the abandoned repaint.
+- `crates/cli/tests/attach_reconnect_loop.rs` pins all five halves:
+  `a_gap_repaint_on_a_stream_that_wrote_output_resets_the_modes_first` asserts
+  one cleanup between the live output and the repaint bytes on a stream
+  without a resume point and none before that output,
+  `a_gap_repaint_split_over_fragments_resets_the_modes_once` asserts one
+  cleanup in front of the first fragment of a two-fragment repaint, and
+  `a_gap_repaint_under_the_open_menu_keeps_the_cleanup_for_the_close` asserts
+  the user sees no cleanup while the dialog is up and one in front of the
+  repaint the close replays, and
+  `a_gap_repaint_split_under_the_open_menu_keeps_both_fragments` asserts the
+  close replays both fragments of a two-fragment gap repaint behind that
+  cleanup, and
+  `a_gap_mid_repaint_under_the_open_menu_replays_the_replacement_repaint`
+  asserts a `Gap` in the middle of a repaint leaves the buffer with the
+  replacement repaint alone, behind one cleanup. All five fail on the code
+  before the fix: the first two see no cleanup at all, the next two fail the
+  no-cleanup-under-the-dialog assertion (with the widening in place) or the
+  close assertion (without it), and the last one replays the fragment the gap
+  abandoned ahead of the replacement.
+
+### 2026-12-13, attach stream rights, #2809
+
+- `session.detach` and the attach-stream redeem now run the per-session
+  rights check against the stream's (or token's) session, like
+  `session.attach`. Detach is looked up from the stream id, so the
+  session is only known when the stream is pending or active; an
+  unknown id keeps the historical `detached: false` no-op.
+- A denied detach returns the identical unknown-stream shape and
+  leaves the stream live, so a denied caller cannot enumerate stream
+  ids; the refusal is still audited. A denied redeem returns typed
+  `session_right_denied` and does not consume the token, so a
+  legitimate redeemer inside its TTL still succeeds. Both refusals are
+  audited on `audit.session_change` as `outcome=refused` with the
+  denial `reason` (the redeem under `kind=attach.stream`, the detach
+  under `kind=session.detach`); stream ids are never logged.
+- Minted stream ids are `a-` plus 32 lowercase hex digits from the
+  operating-system entropy source, never a counter; entropy failure
+  refuses the mint with `attach_stream_id_unavailable`. The protocol
+  version stays 5, so older daemons and clients interoperate: an
+  older daemon still mints sequential ids and skips these checks.
+- The redeem pre-check treats an expired token as absent: it prunes
+  expired tokens (releasing their ownership claim) before the rights
+  check, so an expired id answers the typed
+  `attach_not_found`/`attach_expired` and is never turned into a
+  `session_right_denied` refusal of a stream that no longer exists.
+- A pending-token detach (`session.detach` with a minted but not yet
+  redeemed stream id) stays rights-checked in the same way; it is not
+  a separate exempt path. See the attach stream section of
+  `docs/public-api.md`.
+
+### 2026-12-13, override manifest refusals name a position, #2811
+
+- A launch through a host profile whose override detection manifest does not
+  parse is refused with `invalid_profile`, which names the failure kind and, for
+  a TOML error, its line and column, as `daemon.doctor` reports it. The refusal
+  carries no TOML parser message, because that message echoes the offending
+  manifest line with its rule id and matcher values. See
+  [Agent profiles](concepts/agent-profiles.md).
+
+### 2026-12-13, launch-claim retry off the accept loop, #2886
+
+The session worker's launch-claim retry runs as its own task beside the accept
+loop, so a slow deferred verification no longer stops the worker from accepting
+a new connection. The retry still holds the session state lock for its whole run
+and persists under it exactly as before; a request that needs the state lock waits
+for the retry to finish, but the connection itself is accepted and its handler
+runs. If a retry task ends abnormally, the accept loop clears its running
+flag on the same path and the next tick retries again. See [Sessions](concepts/sessions.md) for the pending launch claim and its
+retry.
+
+### 2026-12-13, integration version names its source, #2894
+
+- The update-after-release runbook and the Claude package guide no longer
+  state a hard-coded integration asset version as the current one. Both name
+  `EXPECTED_INTEGRATION_VERSION` (`crates/protocol/src/integration.rs`) as the
+  source of the current value; the runbook keeps the value at the time of
+  writing for an operator reading it offline. The public API likewise names
+  the constant instead of repeating its number in the two places that
+  described the shipped hooks. Historical entries (this log, the changelog
+  history) keep the numbers of the releases they describe.
+
+### 2026-12-13, reporter derived from the attestation proof, #2898
+
+- `Reporter` moves from `server.rs` into `server/hook_peer.rs` with private
+  fields and no constructor outside that module. `attest_hook_reporter`
+  takes the wire `(pid, start_identity)` primitives and builds the
+  `Reporter` inside the peer module, after the reverify / ancestry /
+  start-pin / reverify sequence; it is the only place a `Reporter` is
+  constructed. All seven hook arms (`identity_report`,
+  `identity_release`, `subagent_start`, `subagent_stop`,
+  `subagent_snapshot`, `prompt_accepted`, `notification_create`) consume
+  `attested.subject()`; `apply_prompt_accepted` and
+  `apply_subagent_snapshot` read the subject from the proof they already
+  receive. The hook authorization paths accept only `AttestedReporter`,
+  so a `Reporter` cannot be obtained from wire fields alone.
+- Journaled-state reconstructions use a separate `JournaledReporter`
+  type: the forwarded daemon claims in `server/forwarded_identity.rs`
+  (the lease-authenticated daemon peer, not a hook peer), `identity_pins`,
+  identity marks, subagent evidence, and one unit test. No hook
+  authorization path accepts a `JournaledReporter`, and there is no
+  conversion back to `Reporter` or `AttestedReporter`; the only
+  conversion is the one-way `Reporter -> JournaledReporter` used after
+  attestation to store the subject in marks and evidence.
+- No behaviour change: the reporter scenarios R1, N1-N3, M2 and A1-A3 stay
+  green; accepted and refused reports, rejection reasons and log events
+  are unchanged. No protocol, worker-protocol, integration, schema or
+  journal change.
+- The `clear_exited_owner` doc in `server.rs` now states the read-time
+  verification: under the lock the attested subject is validated by
+  `validate_hook_process`, so a late claim from a dead owner fails there.
+  The session-runtime runbook states that a peer-refused `identity_report`
+  logs only `worker.identity.rejected`, with no
+  `worker.identity.answered` line.
+
+### 2026-12-13, reporter follow-ups from the #2899 review, #2901
+
+- `apply_background` in `server.rs` takes the snapshot's `SnapshotClaim` and
+  reads the sequence, the task count and the owner pair from it. The claim's
+  reporter is the attested subject of the peer proof, so the same-owner check
+  and the persisted `background_owner` name the process the worker verified,
+  never the wire request's copy of the pair. No behaviour change: the wire
+  pid and start identity the attestation binds are the same values, so
+  `reporter_peer` and the subagent scenarios stay green, and no protocol,
+  worker-protocol, journal or schema change is involved.
+- The `clear_exited_owner` doc names both refusal points of a later claim from
+  the exited owner: `attest_hook_reporter` refuses it before the state lock
+  when the peer cannot be attested, and `validate_hook_process`, reached
+  through `hook_claim_valid` under the lock, refuses the owner that died while
+  its claim waited for the lock.
+- `docs/knowledge/runbooks/debug-session-runtime.md`: the list of worker
+  outcome lines now names `worker.identity.rejected` with `identity.operation`
+  `subagent_start` or `subagent_stop` for a claim refused by the peer
+  attestation, the hook schema admissibility or `hook_claim_valid`, and states
+  that an applied start or stop legitimately writes no line because its
+  outcome is the subagent row in `session inspect`.
+- `config.rs` and the `worker.launch_identity.retry.drain_timeout` message
+  describe the production end of an overdue retry: `pohunek-sessiond` drops
+  the runtime that holds the retry task when `serve` returns, and
+  `ServerHandle::terminate` is the in-process test launcher's path.
+- `crates/session-worker/src/server/tests/launch_retry_off_accept.rs`: the
+  tick scenario pauses the clock, holds the auto-advance inhibitor and
+  advances past one retry interval while the retry is gated, so the
+  one-retry-at-a-time count has a barrier instead of hoping a real tick lands;
+  the shutdown-drain scenario runs `launch_retry_drain_timeout` on the paused
+  clock instead of waiting out a real 10 ms budget; the failed-persist
+  scenario counts the verifications of its own run at the gate and waits for
+  a later increment instead of an absolute `>= 2`.
+
+### 2026-12-12, the loader enforces the program-status authority gate, #2829
+
+- `manifest_covered` now enforces `program-status-gate-v1`: a detection
+  manifest that declares `[program_status] authority_from` or a rule with
+  `below_authority = true` needs the feature in the descriptor's `requires`
+  (an explicit `below_authority = false` is the same as absent),
+  otherwise the package is refused with `runtime_feature_unsupported`
+  naming `detect_manifest`. Before this change the feature owned the two
+  keys only in the registry and the admission floor rules (ruling R3), so a
+  package could use them without listing the feature and an older core
+  never saw the refusal. The Phase 1 inventory of the signed plugin index
+  (13 entries, digests verified) found no published archive using either
+  key, so the enforcement breaks no published plugin; the core Pi, Claude
+  and Codex packages already list the feature and still load. The two
+  `manifest-key` rows of `fixtures/floor-rules.txt` stay: a 0.40.x core
+  faults a manifest holding the keys as unknown fields before it can read
+  `requires`, so admission must still raise such an entry's floor to
+  0.41.0. The descriptor-keys snapshot gains the two rows under the
+  feature as appends after the landing block (latest row wins); the
+  landing rows stay `baseline` because the snapshot is append-only. See
+  [Declaring program status](guides/runtime-packages.md#declaring-program-status).
+
+### 2026-12-12, plugins stay forward compatible, #2835
+
+- A plugin release stays installable on later core releases of the same
+  major: its index entry's `core` range runs from the computed floor to
+  the next major (`>=<floor>, <1.0.0` while core is 0.x), never to the
+  next minor: at a major core release a new plugin release is required
+  (the range never admits the new major), and a same-major core release
+  by itself requires no plugin release.
+  The release skill now makes the assistant plugin release conditional:
+  it is required when the runtime API (`SUPPORTED_RUNTIME_API` or a
+  required runtime feature), the descriptor/bundle schema
+  (`SUPPORTED_SCHEMA`, the context descriptor shape, or the context
+  reader's expected bundle shape), or the protocol
+  (`PROTOCOL_VERSION`/`MIN_PROTOCOL_VERSION`, for runtime plugins)
+  changes, each with its detecting check, and at a major bump (detected
+  from the release bump); otherwise it is optional, decided at release
+  with the decision recorded (step 9 of the release skill); moving the index
+  `CORE_TAG` and admitting a new assistant release are optional
+  release-time steps. See
+  [Compatibility declaration](guides/plugin-repositories.md#compatibility-declaration)
+  and
+  [Choosing the core floor of an index entry](guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry).
+  Scenarios `s7`/`s8` in `crates/cli/tests/assistant_setup_install.rs`
+  prove the forward range installs on a later core minor and that a
+  one-minor-capped entry is refused with the not-listed recovery
+  (#2835). `scripts/release` now also diffs the plugin-facing
+  `SUPPORTED_SCHEMA` and `SUPPORTED_RUNTIME_API`
+  (`compat_constants`), so a release that changes either aborts until
+  the notes name it, with a regression scenario in
+  `scripts/tests/test_release_compat_check.py` (#2835). The installed
+  package version is no longer tied to the core version in the CLI:
+  `pohunek assistant` warns only when the index lists a newer package
+  for this core, and `service upgrade` reports an already-current
+  package as current instead of `not_published`. A frozen published-shape
+  bundle fixture in `crates/knowledge/tests/` is read with the current
+  reader, so a reader change that breaks published bundles goes red
+  (#2835).
+
+### 2026-12-12, compiled handler/parser id domains snapshot-guarded and `since` checked against the release record, #2840, #2851
+
+- `host::descriptor_keys` derives one `variant:<id>` identity per compiled
+  id at `integration.handler` (the union of the handlers its hook schemas
+  drive, the set `is_known_hook_handler` accepts), `transcripts.parser`
+  (every compiled `TranscriptParser`) and `runtime.version_probe.parser`
+  (the four compiled semver parsers). The ids are validated strings, not
+  serde enums, so no recorder drive could see the domain: a new id without
+  a `Value` gate and its row now fires C1, a removed id fires C2, and a
+  gated id's row naming a feature without a covering `Value` gate fires
+  C5. Only the six ungated ids that predate the guard
+  (`BASELINE_VARIANT_IDS`: `hermes-hook-v1`, `codex-hook-v1`,
+  `claude-hook-v1`, `jsonl-head-v1`, `semver-v1`, `semver-line-v1`) may
+  name `baseline` after the landing marker; a new compiled id needs a
+  `Value` gate and a feature row, and every other post-marker `baseline`
+  row is refused (C5).
+- `cargo xtask snapshot-append-only` refuses a `features.txt` row a change
+  appends whose `since` is not strictly greater than the highest released
+  `v*` tag. Every `v<semver>` tag in the local repository counts,
+  including a maintenance tag not on `main`; tags are read from local git
+  and the check fails closed (a usage error) when none is present. The
+  CI step fetches tags explicitly before running it. `plugin
+  features-check` was verified first: it checks `requires` membership
+  against the registry and does not compare `since` with tags.
+
+### 2026-12-12, Bun 1.4 pin and SDK URL installs, #2849
+
+- The repository Bun pin is 1.4.5 (`.bun-version`, the root `packageManager`
+  and `@types/bun`, and every `bun-version:` in `ci.yml`, `release.yml` and
+  `release-build.yml`, cache keys included). The SDK workspace gates run under
+  it, including the pack contract's consumer install at Bun's default network
+  concurrency.
+- URL installs of the TypeScript SDK release assets need Bun 1.4.0 or later.
+  Both `@pohunek/sdk` and `@pohunek/testkit` depend on `@pohunek/protocol`
+  through its release-asset URL, and Bun before 1.4.0 can fail such an install
+  with `@pohunek/protocol@<url> failed to resolve` when one parent tarball
+  arrives late, although the server answers every tarball with 200. On an
+  older Bun, `bun install --network-concurrency=1` resolves the tarballs
+  sequentially and avoids the failure. See `docs/public-api.md` (TypeScript
+  SDK Surface) and the `@pohunek/sdk` README.
+- The pack contract's slow-first-response scenario is the regression guard: it
+  delays the first tarball response by 500 ms and installs at default
+  concurrency, the shape consumers run.
+
+### 2026-12-12, assistant content floor at admission, #2853
+
+- The `core-floor` admission stage computes a context entry's floor from
+  the minor of its `[source] built_with` (never below 0.42.0) instead of
+  the fixed first context core, and refuses, under `predicate=core-floor`,
+  a context entry whose package version tracks a different minor or whose
+  range admits the next major after `built_with`. A context bundle is
+  markdown content written for one core minor; its signed range now says
+  so, and the package version's major.minor equals `built_with`'s so a
+  client that sees only the installed version knows which core minor the
+  bundle describes. Selection is unchanged (highest admitted), so a host
+  gets the bundle built for its core minor or the nearest older one.
+  Runtime entries are unaffected: their computed floor still ignores
+  `built_with`.
+- The assistant release procedure records that the entry range starts at
+  the released core tag's minor (`>=X.Y.0, <1.0.0` while core is 0.x), so
+  the index admission's `CORE_TAG` move to the released tag runs before
+  every assistant admission; a core release without a plugin release
+  still keeps selecting the newest older bundle.
+
+See [Choosing the core floor of an index entry](guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry)
+and [Admission through the index](guides/plugin-repositories.md#admission-through-the-index).
+
+### 2026-12-12, the launch note answered by the serving daemon, #2853
+
+- The assistant launch note no longer reads a stored index copy on the
+  launching host: `assistant.materialize` carries an additive `listed`
+  field the serving daemon answers from its own verified stored signed
+  index copy, on its own core version and platform — the version it lists
+  for this core, or the cause none could be listed (`no_stored_index`,
+  `expired`, `unverified`, `not_listed`, `not_listed_for_core`,
+  `not_listed_for_platform`). A remote launch is answered about the
+  remote host's daemon, and the note's selection is the same highest
+  admitted generation the installer picks, so an older host is never
+  pointed at a generation built for a newer core. When the bundle's own
+  `major.minor` names a newer core minor than the serving daemon's, the
+  note names the bundle's core against the daemon's and still runs the
+  bundle. The launch itself opens no network connection.
+  Scenarios `n2_*`, `n3_*`, `n4_*` and `n5_*` in
+  `crates/cli/tests/assistant_setup_install.rs` and
+  `crates/cli/tests/plugin_index_n2_install.rs` prove the generation
+  selection on both boundaries, the expired-cause answer, the newer-core
+  note naming both cores, and that a CLI-side stored copy is never
+  consulted. See [Host setup](guides/setup.md) ("Host setup" in
+  `docs/cli.md`).
+
+### 2026-12-12, doctor package_revoked downgrade hint, #2862
+
+- When `pohunek doctor` fails the `plugin_index` check with `package_revoked`
+  for the selected version and the stored verified index admits only lower
+  versions for this host's core and platform, the detail names
+  `pohunek plugin install <id>@<highest admitted> --yes` followed by
+  `pohunek plugin select <id> --version <highest admitted>` (by digest
+  when that digest is already installed) and notes that
+  `pohunek plugin update` does not downgrade. An admitted equal or higher
+  version names install by id and select by version (by digest when the
+  admitted digest is already installed), and an empty admitted
+  set names uninstalling the delisted version (#2866). The admitted predicate is the plugin
+  index selection predicate (`IndexEntry::supports`) with the daemon's own
+  version reduced to its release triple, so a pre-release daemon matches
+  release ranges the same way `plugin install <id>` picks a version. Nothing is
+  fetched, installed or selected by doctor; the named commands run the usual
+  consent (install repeats with `--yes`) and selection rules.
+
+### 2026-12-12, doctor package_revoked hint for admitted equal/higher and empty sets, #2866
+
+- When `pohunek doctor` fails the `plugin_index` check with `package_revoked`
+  for the selected version and the stored verified index admits a higher
+  version for this host's core and platform, the detail names
+  `pohunek plugin install <id> --yes` followed by
+  `pohunek plugin select <id> --version <highest admitted>`, never
+  `pohunek plugin update <id>` (which takes an archive path and a trust
+  flag and does not parse). When that admitted digest is already
+  installed, the select names the digest, because selecting by version
+  is refused as ambiguous whenever another digest of the same version is
+  installed. When the admitted version is installed under an older
+  digest the index no longer admits (the index republished that
+  version), either the higher or the lower branch first names
+  `pohunek plugin uninstall <id> --digest <older digest> --yes`, because
+  the install is refused with `package_identity_installed` while that
+  digest stays installed. When the highest admitted version equals the
+  selected one under another digest, the detail names
+  `pohunek plugin uninstall <id> --digest <delisted digest> --yes` first,
+  then the same install and select, because the registry refuses a second
+  digest of an installed id and version (`package_identity_installed`).
+  A detail naming uninstalling a delisted digest adds that the profile
+  pin or the session using it must be removed first, because uninstall is
+  refused while referenced.
+  When the verified index admits no version for this host, the detail says
+  so and names `pohunek plugin uninstall <id> --version <delisted version>
+  --yes`, or selecting another installed admitted version by its digest
+  when one exists. The lower-only branch of #2862 keeps its install and
+  the referenced clause and now also selects by digest when the admitted
+  digest is installed. Nothing is
+  fetched, installed, selected or uninstalled by doctor; the named
+  commands run the usual consent and selection rules.
+
+### 2026-12-12, worker query replies serialized against immediate fragment steps, #2881
+
+- Worker-originated terminal replies (answers to cursor-position and similar
+  queries) take a reply gate that a control plan holds between two fragments
+  that follow each other without a delay, so a reply never lands between a
+  body fragment and the fragment that follows it immediately. A program gated
+  on the typed body of a single-plan input therefore reads the submit Enter
+  where it belongs instead of the first byte of the reply. The gate is free
+  during a fragment's `delay_after`, where a probe reply must still land
+  while the plan pauses. Inputs for runtimes with a configured submit delay
+  are written by the daemon as two separate one-fragment plans (body, delay,
+  Enter) so the agent activity can be re-checked before Enter; a reply can
+  still land in that gap, and that behaviour is unchanged.
+- The attach-query scenario fixture is a single Python process that owns the
+  terminal, discards until the gate byte and then until CR, reads exactly six
+  reply bytes, and stays alive holding the terminal. The raw-stream marker
+  reader now preserves bytes coalesced after a marker for the next read.
+
+### 2026-12-12, hook reporter waits for the worker answer, #2882
+
+- The Codex `session` action, the Claude `session` action and the Claude
+  `release` action wait for the worker's answer on the connection they sent
+  the report on, up to the remaining announced retry deadline (never less
+  than the 0.5 s socket timeout), when the daemon announced a retry policy.
+  Without a policy the 0.5 s bound stands, the daemon fallback keeps 0.5 s,
+  and the Claude `stop` repeat of the identity report keeps 0.5 s. The
+  report is never resent: a worker-route timeout still traces
+  `worker_timeout` and falls back. No wire, worker-protocol, environment or
+  journal change.
+- Why: the worker rechecks the reporting process when it processes the
+  report, so a reporter that exits after a 0.5 s timeout loses its report
+  permanently (no native reference reaches the daemon). Waiting keeps the
+  reporter alive until the worker decides; the worker still refuses a
+  report whose reporter exited, as the worker-boundary scenarios pin.
+- `EXPECTED_INTEGRATION_VERSION` and `POHUNEK_INTEGRATION_VERSION` go 19 to
+  20 for every managed asset. Sessions launched after the upgrade get the
+  new bytes without a reinstall; running sessions keep the script they
+  launched with, and copies in a config home read as outdated until
+  `pohunek integration install` runs.
+
+### 2026-12-12, hook peer authorized before the state lock, #2885
+
+- All seven one-shot hook arms (`identity_report`, `identity_release`,
+  `subagent_start`, `subagent_stop`, `subagent_snapshot`, `prompt_accepted`,
+  `notification_create`) attest the connecting peer after the request bytes
+  are read and before `shared.state.lock().await`: `reverify`, the ancestry
+  walk (`peer_vouches_for`), a pin of the reported `(pid, start_identity)`,
+  and a trailing `reverify`. The step returns the typed `AttestedReporter`
+  proof; under-lock code consumes it and runs only the state-dependent
+  `validate_hook_process` (plus `root_report_from_root` where it already
+  ran). Control and data streams keep their per-decision recheck. No
+  protocol, worker-protocol, integration, schema or journal change.
+- Consequence 1: a PTY-descendant reporter that exits during the lock wait
+  keeps a report naming the PTY root (case R1; red on the old code with
+  `peer_exited`). The reporter's liveness after the read is not part of the
+  decision, because the peer controls its own lifetime: a recheck after the
+  wait loses honest reporters without stopping a connector that hands its
+  descriptor off and stays alive.
+- Consequence 2: the reported process is still guarded under the lock. If
+  the reported `(pid, start_identity)` exits and is reaped, or is replaced,
+  during the wait, `validate_hook_process` refuses with
+  `reported_process_invalid` (case N3, with a positive control). An exited
+  but unreaped subject still resolves and passes, which includes the PTY
+  root the worker keeps unreaped. The pid-reuse window is closed by the
+  `(pid, start_identity)` pair, never by the pid alone.
+- Consequence 3: on Darwin the closed-client case is settled by the
+  attestation, not by `reverify` on a closed socket: a live reporter that
+  drops its client end during the wait keeps its report on both operating
+  systems (case M2). A foreign live peer and an exited/replaced peer are
+  refused before the lock with `peer_outside_subject` / `peer_exited` and
+  journal nothing (cases N1/N2; A1-A3 pin the same refusal before the lock
+  for `prompt_accepted`, `subagent_start` and `notification_create`).
+- `docs/public-api.md` now states the read-time verification: a reporter
+  that exits before the read is refused; one that exits after the read keeps
+  its report unless it is itself the named process and has been reaped. The
+  shipped reporters still wait for the answer up to the announced retry
+  deadline (#2882); that wait is about the worker's slow answer, not about
+  keeping the reporter alive for a recheck. A peer-refused `identity_report`
+  no longer logs `worker.identity.answered`: it returns through the generic
+  refusal before the timed answer path, so the refusal itself is the only
+  record. No contract promised one answered event per report.
+- Reason order follows the move: peer reasons (`peer_outside_subject`,
+  `peer_exited`, `reported_process_invalid` from the start pin) are logged
+  before the under-lock schema, runtime-generation (`runtime_mismatch`) and
+  phase reasons. An operator therefore sees the peer verdict first when both
+  the peer binding and the generation fail; the generation verdict is unchanged
+  whenever the peer attests. The wire answer stays the generic refusal, so no
+  new oracle appears. The Codex package diagnostics scenario
+  (`assert_private_hook_diagnostics`) connects from the test process, which is
+  outside the reported process's subtree, so its first failure is now the peer
+  verdict; its leak checks are unchanged.
+
+### 2026-12-12, per-action reporter budgets, #2887
+
+- The async Codex `model-request-pre`/`model-request-post` actions now wait
+  for the worker's answer on the connection they sent the claim on, up to
+  the remaining announced retry deadline (never less than the 0.5 s socket
+  timeout), when the daemon announced a retry policy. Without a policy the
+  0.5 s bound stands. The claim is never resent.
+- The synchronous worker claims keep the 0.5 s socket bound by a named
+  constant: Codex and Claude `subagent-start`/`subagent-stop`, Claude
+  `prompt-submit`, the Claude turn-end snapshot and its identity repeat.
+  They block the provider's next step, so waiting out the deadline would
+  add seconds of visible latency under load. A late answer for these
+  actions is still lost until #2885 makes the worker authorize the hook
+  peer before waiting for its state lock.
+- `EXPECTED_INTEGRATION_VERSION` and `POHUNEK_INTEGRATION_VERSION` go 20 to
+  21 for every managed asset. Sessions launched after the upgrade get the
+  new bytes without a reinstall; running sessions keep the script they
+  launched with, and copies in a config home read as outdated until
+  `pohunek integration install` runs. No wire, worker-protocol,
+  environment or journal change.
+
+### 2026-12-11, internal crate split, #2759
+
+- Two internal crates now sit below `pohunek-daemon` and neither depends back
+  on it: `pohunek-native-session` (`crates/native-session/`) holds the native
+  session reference vocabulary, launch templates, and reference strategies;
+  `pohunek-daemon-store` (`crates/daemon-store/`) holds the JSON-lines
+  metadata store — session resume, worktree, and project records with
+  startup schema migration. The daemon re-exports both at their historical
+  paths (`pohunek_daemon::agent::…`, `pohunek_daemon::store::…`), so no call
+  site changes.
+- Daemon-owned policy stays in the daemon. `InputRules` never moved: its
+  conversions to and from the persisted `StoredInputRules` now live in the
+  daemon beside `InputRules` (`from_stored`, `with_stored_framing`); the
+  store keeps `StoredInputRules` as plain data. `LaunchPin` and
+  `ProfileRevision` moved to the store crate as plain data, and a
+  `RuntimeDefinition` records its pin through `launch_pin()`; the keyed
+  profile-revision MAC machinery stays in `agent/host/source.rs`.
+  `project_id` moved with the store. The store holds its own frozen legacy
+  runtime-id set (`LEGACY_BASE_RUNTIME_IDS`), pinned against the daemon's
+  `RESERVED_RUNTIME_IDS` by a daemon test.
+- The store's startup migration returns its own `StartupMigrationError`;
+  the daemon maps it onto `DaemonError::StoreSchema` / `StoreMigration`,
+  preserving the error text. Fault injection is behind the store crate's
+  `test-util` feature, enabled only from the daemon's dev-dependencies.
+- No persisted change: every store fixture and shape snapshot is a byte
+  rename, `STORE_SCHEMA_VERSION` is untouched, and there is no protocol
+  change. Editing `crates/daemon-store/src/schema.rs` now rebuilds only the
+  store crate's test target instead of the whole daemon test target.
+
+### 2026-12-11, supported upstream ranges run to the next major, #2825
+
+- The plugin-authoring guides state the range rule for every new plugin:
+  a descriptor's `version_probe` range runs to the next major release of
+  `min` (`below` is that major, never the next minor), and an official
+  package always declares `below`, because an omitted `below` would admit a
+  new upstream major without a package release reviewing it. See
+  [Declaring a version probe](guides/runtime-packages.md#declaring-a-version-probe)
+  and the same rule in
+  [Plugin repositories](guides/plugin-repositories.md#compatibility-declaration);
+  the public API's version-probe section states it for the descriptor shape.
+- The guides also state how to choose an index entry's `core` floor: the
+  highest of the required runtime features' `since` versions, the first core
+  accepting the descriptor's `runtime_api`, and the first core whose
+  descriptor schema parses the descriptor (the `[fork]` table is required
+  by cores 0.40.x and optional from 0.41.0). `built_with` is never the
+  floor: it names the core tag the archive was rebuilt with at admission,
+  and copying it excludes older cores that load the package. See
+  [Choosing the core floor of an index entry](guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry);
+  proving the floor at admission is #2829.
+- `packaging/official-plugins.lock.json` is synced to the signed official
+  index release `index-1796988460`: the lock now admits vibe 0.2.0
+  (sha256:e624d29436885a444db9f4a758d399fe2a08812e9b052fe9ce29f0e92c791bd6),
+  agy 0.1.1, cline 0.2.1, muse 0.2.1 and opencode 0.1.0, so `plugin
+  lock-check` is clean and a fresh install resolves the current revision
+  of every official plugin.
+
+### 2026-12-11, admission proves the core floor, #2829
+
+- `cargo xtask index check-entry --stage core-floor --archive <FILE>` proves
+  an added entry's core floor against its archive. The stage verifies the
+  archive against the entry's digest before parsing, then computes the
+  floor as the highest of the first index core (0.42.0 for a context entry),
+  the `since` of every feature in the descriptor's `requires`, the first
+  core accepting the descriptor's `runtime_api`, and every row of the new
+  daemon snapshot `crates/daemon/src/agent/host/fixtures/floor-rules.txt`
+  whose condition the descriptor or its detection manifest meets. A range
+  that admits a core below the computed floor is refused with
+  `predicate=core-floor`; a floor above the computed one passes and prints
+  both `lower_bound=` and `computed_floor=`, so a floor copied from
+  `built_with` (the agy 0.1.1 case) or below the true minimum (the vibe
+  0.2.0 `[fork]` case) is visible at admission instead of silent. The three
+  initial floor rules all raise the floor to 0.41.0: the `[fork]` table
+  0.40.x required, a non-bool `native_reference.assign_fork`, and the
+  detection-manifest `authority_from` / rule `below_authority` keys. See
+  [Choosing the core floor of an index entry](guides/runtime-packages.md#choosing-the-core-floor-of-an-index-entry).
+
+### 2026-12-11, descriptor key set snapshot-guarded, #2829
+
+- A daemon test (`host::descriptor_keys`, test-only) derives the key set
+  every descriptor and detection-manifest `Raw*` type accepts by driving
+  them through a recording `serde::Deserializer` and compares it with the
+  append-only snapshot
+  `crates/daemon/src/agent/host/fixtures/descriptor-keys.txt`: one row per
+  key path with its document kind, value shape, requiredness and owning
+  feature, plus a `variant:` row for every serde enum variant. Requiredness
+  is decided inside the recorder by withhold drives (omitting one field at
+  a time), cycles are cut by struct name, and no maximal fixture files are
+  involved. The snapshot enforces C1-C7: every derived identity has a row,
+  every row is derived, the latest row's status matches the derived status,
+  flips to `required` are forbidden and relaxations need a `Missing` gate,
+  an origin needs a covering gate, a new required key needs a newly gated
+  optional parent table (a new identity, not a re-stated landing row; an
+  array of tables is the parent of its item keys), and `FEATURE_REQUIRED_KEYS` paths stay `optional`
+  at the serde level. The guard runs only under `#[cfg(test)]` and never
+  refuses a published descriptor at load (#2835). See
+  [Runtime packages](guides/runtime-packages.md) and
+  [Plugin repositories](guides/plugin-repositories.md).
+
+### 2026-12-11, daemon fixture snapshots append-only against the merge base, #2839
+
+- `cargo xtask snapshot-append-only` runs in the `docs` CI job beside the
+  file-size ratchet with the same per-event merge base: the body of
+  `features.txt`, `floor-rules.txt` and `descriptor-keys.txt` — the raw
+  lines from the first data line to the last non-empty line — must be
+  exactly the merge-base body, so a row edited, moved, inserted above or
+  deleted together with its source fails although the in-tree snapshot
+  guards compare only the edited tree. Comment lines before the first
+  data line and blank lines after the body may change; every other line,
+  comments included, is body.
+- Rule C6 of the descriptor key-set guard is decided against the merge
+  base by the same check: every appended `required` row needs an
+  optional ancestor row appended in the same change, of the same kind
+  and origin, at a path the merge base holds no row for. A parent table
+  an earlier change appended after the landing block therefore no
+  longer satisfies a new required key. The in-tree guard keeps the
+  structural necessary condition only and reads no version, so appends
+  never turn it red for rows already in the tree. The guard stays
+  test-only and never refuses a published descriptor at load (#2835).
+  See [Runtime packages](guides/runtime-packages.md).
+
+### 2026-12-10, session.detection explain and manifest diagnostics, #59
+
+- `session.detection` returns an optional `explain` section (additive on
+  protocol 5; no new request parameter, an older daemon sends none). It names
+  the manifest in use (`origin` `package`, `profile_override` or `builtin`, the
+  SHA-256 `digest` of its source and the `rule_count`), the `outcome`
+  (`rule_matched`, `rule_suppressed`, `no_rule_matched`, `no_manifest`,
+  `detection_disabled`), the `winner` with its priority, region, state and
+  flags, the `suppression` reason when the winner did not decide the state
+  (`skip_state_update`, `program_status_record`), the debounced `pending`
+  candidate and one `rules` entry per rule with its outcome (`won`,
+  `outranked`, `no_match`, `region_absent`, `composer_fact_unknown`,
+  `needs_held_record`, `authority_open`). It holds rule ids, regions, numbers
+  and enums only; a rule id is cut at 256 bytes. `pohunek session detection`
+  prints it as an `explain:` block and `--json` passes it through; the
+  TypeScript SDK has a `sessionDetection` method and generated types for it.
+  See `docs/public-api.md` and the
+  [session debugging runbook](runbooks/debug-session-runtime.md).
+- A manifest that does not parse is now diagnosable: the package install and
+  load refusal and the `daemon.doctor` checks for an override or an embedded
+  manifest name the kind of failure, and the line and column of a TOML error (never the parser's message, which can quote a value or an unknown key). The text
+  quotes no manifest content (no rule ids, patterns or source lines), because
+  the doctor must never echo owner-authored manifest text; it is cut at 512
+  bytes.
+
+### 2026-12-10, detection manifest skip_state_update, #61
+
+- A detection manifest rule may set `skip_state_update = true` for a viewer
+  overlay. The rule is chosen by priority and hides the lower-priority rules,
+  but while it wins the detector publishes nothing: the previous state, a
+  pending candidate and the evidence age stay as they are, the bytes are not a
+  process fallback, the staleness clock does not run and the winner is no idle
+  evidence for `manifest_idle` input readiness. A held OSC 7501 record still
+  publishes its own state. The key cannot be combined with `visible_blocker` or
+  `overrides_program_status` (`ConflictingRuleFlags`), and a package that uses
+  it lists the runtime feature `detect-skip-state-v1` (since 0.47.0), which the
+  host checks against the manifest the descriptor names. See
+  [runtime packages](guides/runtime-packages.md) and the arbitration table in
+  `docs/architecture.md`.
+- `visible_working` and `visible_idle` are not added: `overrides_program_status`
+  with a plain rule and a flagged copy already covers an authoritative visible
+  working or idle state.
+
+### 2026-12-10, loss groups and recover, #423
+
+- A lost session now records when the daemon committed the loss
+  (`runtime.loss_detected_at`) and the incident it belongs to
+  (`runtime.loss_group`, an `lg-` id). The losses of one daemon-start reconcile
+  pass share a group; live losses share the open group while each is detected
+  within `[recovery] loss_group_window_ms` (default 120000 ms) of the group's
+  latest member. Both fields clear when the runtime leaves `lost`; a loss
+  recorded before them is listed as ungrouped. See
+  [debug a session runtime](runbooks/debug-session-runtime.md) and
+  [setup](guides/setup.md).
+- New read-only `session.loss_groups` lists the groups, and with `preflight`
+  runs the checks of `session.resume` for each member, reporting
+  `would_recover` or `not_recoverable` with the reason a resume would return.
+  Host capability `session_loss_groups_supported` advertises it.
+- New `pohunek session lost` lists the groups; `pohunek session recover`
+  (`--group`, `--latest`, `--since` or session targets, with `--dry-run`)
+  resumes the recoverable members one at a time through `session resume`. The
+  operator procedure is in the durable session workers runbook, section
+  "Recover a host-wide loss".
+- Store schema 23 adds the two optional fields with a no-op migration from 22.
+  No protocol bump; the method is additive.
+
+### 2026-12-10, crash-recovery note, #424
+
+- A session resumed after the host lost its runtime now receives one
+  crash-recovery note, so the agent continues the interrupted work instead of
+  asking what happened. The note is rendered from a closed variable set
+  (`${session_id}`, `${session_name}`, `${loss_detected_at}`, `${lost_at}`,
+  `${cause}`, `${cause_code}`, `${last_activity_at}`, `${recovered_at}`) and
+  never from transcript content or environment values.
+
+  ```toml
+  [recovery_note]
+  mode = "submit"        # off | prefill | submit; submit is the default
+  template = "…"         # optional; core's one-line default when absent
+  ready_grace_ms = 5000  # optional; how long to wait for an editable prompt
+  ```
+
+- `[recovery_note]` is read from `service.toml` and from an agent profile. A
+  profile's table overrides the host in either direction, key by key, and is
+  excluded from the profile revision, so editing it never causes
+  `agent_profile_changed`. A preset may carry one too; it layers over its
+  parent's.
+- A caller that resumes the session itself opts out for that call:
+  `recovery_note: false` on `session.resume`, or `--no-recovery-note` on
+  `pohunek session resume` and `pohunek session recover`.
+- The delivery never blocks or fails a resume. `session.resume` answers with
+  `SessionInfo.recovery_note` as `pending` (or `disabled`), and the delivery
+  settles afterwards as `prefilled`, `submitted`, `blocked` (the agent showed a
+  dialog such as a trust prompt), `not_ready` (no editable prompt within the
+  grace), `template_invalid` (an unknown variable; nothing is written and
+  `pohunek doctor` reports the name for the host table and for every installed
+  profile template), `refused` (the render holds a control byte, or a
+  multi-line note on a runtime without bracketed paste), or `failed`. A
+  template that can never render says `template_invalid` in the answer itself,
+  because no delivery is started for it. The state is live-only: it is never
+  stored, and a daemon restart ends it.
+- A delivery belongs to the runtime generation it started for. A resumed
+  runtime that is lost again and replaced neither receives the older note nor
+  loses the state its own delivery settled, so two generations never fight over
+  one session's note.
+- The note is delivered only when the runtime being replaced was `lost`. A
+  session resumed after a clean exit gets none, and `recovery_note` stays
+  absent.
+- `pohunek session recover` waits, per member, until the note left `pending`
+  (bounded by the client's own 60 s budget) before it resumes the next member,
+  so two agents are never typing a note at once. `recover_sessions` in the Rust
+  client and `recoverSessions` in the TypeScript SDK take the same opt-out.
+- No protocol bump and no store schema change: `recovery_note` on
+  `SessionResumeParams` and `SessionInfo` is additive, and the note never
+  reaches the durable record.
+- See [sessions](concepts/sessions.md), [agent profiles]
+  (concepts/agent-profiles.md), [setup](guides/setup.md) and the "Recover a
+  host-wide loss" section of the durable-session-workers runbook.
+
+### 2026-12-10, memory pressure watching and session bounds, #425
+
+- `service.toml` takes two optional tables: `[memory_bounds]` sets the systemd
+  `MemoryHigh`, `MemoryMax` and `MemorySwapMax` of each worker unit and of the
+  session slice (Linux only), and `[memory_watch]` tunes the daemon's
+  memory-pressure watcher. No schema bump; both are described in
+  [the setup guide](guides/setup.md). Worker bounds reach new worker
+  generations only, and the slice bounds apply at each daemon start.
+- The daemon raises one `system` notification when the host enters a memory
+  pressure level, with the dedupe key `memory_pressure:warning` or
+  `memory_pressure:critical`. Only the daemon creates these keys, and they are
+  not session attention. The record names the signals crossed, Shmem held by
+  tmpfs, and the top sessions by id and agent kind.
+- `pohunek doctor` and `daemon.doctor` gain `memory_bounds` and
+  `memory_pressure`. On macOS nothing is sampled and no launchd memory bound
+  is enforced.
+- The durability boundary is stated in full: sessions survive closing a
+  terminal and a daemon restart, crash or upgrade. They end as `lost` with
+  `runtime_lost` on logout, reboot, a worker failure, or the end of the user
+  service manager, see [debug a session runtime](runbooks/debug-session-runtime.md)
+  and [the architecture concept](concepts/architecture.md).
+
+### 2026-12-10, overlays, #1113
+
+- One host can run NetBird and Tailscale together. `providers` in
+  `overlays.toml` takes a non-empty list of known ids, each at most once (an
+  empty list, an unknown id and a repeated id are
+  `overlay_configuration_invalid`), and `[netbird]` static peers are accepted
+  whenever `netbird` is listed. See
+  [Run NetBird and Tailscale together](guides/tailscale.md#run-netbird-and-tailscale-together).
+- On Linux with both ids, `pohunek doctor` and `daemon.doctor` report one
+  `overlay_coexistence` warning: the Tailscale client drops `100.64.0.0/10`
+  traffic that is not Tailscale's, which stops NetBird traffic until the rule is
+  removed (`disable-linux-cgnat-drop-rule` node attribute or
+  `--netfilter-mode=nodivert`). macOS never reports it.
+- `overlay_host_ambiguous` for a name on two overlays offers `<overlay>:<name>`
+  for each overlay that matched exactly one peer, before the `peer~` and `fqdn~`
+  forms.
+- `pohunek host list` and `host discover` print NAME, OVERLAY, FQDN, ROUTE,
+  STATUS and VERSION and keep the rows of one machine on two overlays adjacent,
+  unmerged. A failed overlay is named on stderr and a listing that left an
+  overlay out is never cached as complete. `pohunek-client` adds
+  `discover_hosts_report` and `collect_resolution_notes`.
+- An address that both overlays report is withheld from discovery
+  (`reason = address_ambiguous`) and refused for a bare name or
+  `<overlay>:<selector>` with `overlay_host_ambiguous`.
+
+### 2026-12-10, attach client stream id in session.inspect, #2792
+
+- `session.inspect` → `attach_ownership.clients[]` entries carry `stream_id`,
+  the id the client's `session.attach` returned. A client recognises itself by
+  matching it against its latest attach and reads `owner` there; a reconnect
+  mints a new id, so the match always uses the latest attach.
+- The `owner` entry has no `stream_id`: the owner can be a `take` token that has
+  not redeemed yet, and a token redeems by its id alone. An unredeemed token is
+  not in `clients` either. A daemon without the field omits it, and the client
+  keeps its fallback. See [sessions](concepts/sessions.md).
+
+### 2026-12-09, plugin index on core v0.46.1 with the tier scope, #2468
+
+- The index repository's `CORE_TAG` is `v0.46.1` (it was `v0.45.0`), and its
+  wrapper passes the tier to the core: `scripts/sign-build` gives its tier to
+  both `index build` calls as `--scope`, `attach-verified` passes
+  `--scope verified` to `index attach` and `index verify`, and `verify-live`
+  passes the scope of the tier it re-queries
+  (`pohunekd/pohunek-plugin-index` pull request 30, merged as `5b739241f`).
+  The two had to land together: at `v0.45.0` `index build` has no `--scope`
+  argument at all, and at `v0.46.1` the three commands default to `official`
+  and `index build` refuses a verified key record built as `official`
+  (`crates/xtask/src/plugin_index/build.rs:223`).
+- From core `v0.46.0` on, the index builds the core's `xtask` with
+  `cargo build --locked -p xtask --no-default-features`. `xtask` enables the
+  `libghostty` feature by default since that release, the feature links the
+  prebuilt library named by `LIBGHOSTTY_VT_DIR`, and a fresh core checkout has
+  none, so the plain build fails. The index repository's daily `reprove` run,
+  which builds the newest core release rather than `CORE_TAG`, failed on it
+  once, on 2026-12-08 when that release was `v0.46.0`; the same build would
+  have stopped `sign`, `admission` and step 5 of `scripts/admit` on any 0.46
+  `CORE_TAG`. All ten build sites carry the flag (`sign.yml`, `admission.yml`,
+  `reprove.yml`, `scripts/sign-build`, `scripts/admit`); at `v0.45.0` it
+  changes nothing, the binary is byte-identical.
+- The official chain did not change. For the same tree and sequence the
+  `v0.46.1` `xtask` writes the same unsigned documents and the same signed
+  messages as `v0.45.0`, byte for byte, and the signature of the published
+  `index-1796739998` attaches to the `v0.46.1` build and reproduces the
+  published files. The merge published `index-1796783778`, the first index
+  built by the `v0.46.1` `xtask`.
+- The verified tier is still inert: no `keys/verified.record.json` is
+  committed and `index-sign-verified` holds no secret. With `CORE_TAG` and the
+  scope flag in place, that owner half is all it waits for. The verified chain
+  has run only as far as `index build` with a throwaway key record; no verified
+  signature has been attached, published or re-verified yet. The second tier
+  directory stays in #1619.
+- [The key ceremony runbook](runbooks/plugin-index-keys.md) and
+  [plugin repositories](guides/plugin-repositories.md) state the current
+  `CORE_TAG`, the scope arguments and the `--no-default-features` build, and
+  step 9b of the release skill says what a `CORE_TAG` pull request must show
+  before the owner's GO.
+
 ## 0.46.1
 
 ### 2026-12-08, upgrade test follows the Claude hook delivery, #2776
