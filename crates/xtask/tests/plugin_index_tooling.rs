@@ -2304,6 +2304,45 @@ fn check_floor_context_refuses_an_unparsable_built_with_tag() {
 }
 
 #[test]
+fn check_floor_refuses_a_range_without_a_lower_bound() {
+    let tooling = Tooling::new();
+    // Row (d) of the #2829 contract table: a range with no lower bound
+    // names no floor, so the stage refuses it with the same
+    // `core-lower-bound` predicate as `core-range` instead of comparing a
+    // computed floor against the 0.0.0 sentinel. Both entry kinds carry
+    // the guard: a runtime range is refused before its archive is read,
+    // a context range before its content floor is judged.
+    let (archive, digest) = floor_archive(&tooling, "unbounded.tar.zst", true, None, None);
+    for core in ["<1.0", "0.*", "<=0.46.1"] {
+        let text = floor_entry(&digest, core);
+        let (code, stdout, stderr) = tooling.check_floor(&text, &archive, "0.46.1");
+        assert_eq!(code, Some(1), "{core}: {stderr}");
+        assert!(stdout.is_empty(), "{core}: {stdout}");
+        assert!(
+            stderr.contains("predicate=core-lower-bound"),
+            "{core}: {stderr}"
+        );
+        assert!(
+            stderr.contains("below the first index core 0.40.0"),
+            "{core}: {stderr}"
+        );
+    }
+    // A context entry's first reading core is 0.42.0, the first schema-2
+    // release: a range that admits anything below it is refused the same
+    // way, before the built_with content floor is reached.
+    let missing = tooling.path("no-archive-unbounded.tar.zst");
+    let text = context_floor_entry("0.46.2", "<1.0", "v0.46.1", '8');
+    let (code, stdout, stderr) = tooling.check_floor(&text, &missing, "0.46.1");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("predicate=core-lower-bound"), "{stderr}");
+    assert!(
+        stderr.contains("below the first index core 0.42.0"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn check_entry_judges_the_core_range_by_its_lower_bound() {
     let tooling = Tooling::new();
     let accepted = [
