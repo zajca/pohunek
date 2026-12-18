@@ -731,6 +731,21 @@ fn core_floor(
         ));
     }
     let lower = lower_bound_of(&requirement);
+    // The range must not admit a core below the first core that reads the
+    // entry's kind, or the stage would compare a computed floor against a
+    // bound the `core-range` stage already refuses: a range with no lower
+    // bound names no floor at all, so it must not pass as `lower_bound=0.0.0`.
+    let first = if added.kind() == IndexEntryKind::Context {
+        FIRST_CONTEXT_INDEX_CORE
+    } else {
+        FIRST_INDEX_CORE
+    };
+    if lower < first {
+        return Err(refuse(
+            Predicate::CoreLowerBound,
+            format!("core range admits {lower}, below the first index core {first}"),
+        ));
+    }
     if added.kind() == IndexEntryKind::Context {
         return context_core_floor(added, &requirement, &lower);
     }

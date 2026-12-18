@@ -234,7 +234,14 @@ first core accepting the descriptor's `runtime_api`, and every row of
 descriptor or manifest meets. An entry whose range admits a core below
 that computed floor is refused with `predicate=core-floor`; a floor above
 the computed one passes and prints both bounds, so the gap is visible
-instead of silent. The check is the necessary conditions recorded as data,
+instead of silent. A range with no lower bound at all (`<1.0`, `0.*`) is
+refused before that comparison with `predicate=core-lower-bound`, the
+same first-index-core guard the `core-range` stage applies, so the stage
+never compares a computed floor against a bound the range does not state.
+Because the snapshot spells each schema shape without emulating an older
+loader, the `[fork]` case is also proven against the v0.40.0 definition
+loader from an extracted `v0.40.0` tree: it refuses the descriptor without
+the table and accepts the 0.40-shaped one. The check is the necessary conditions recorded as data,
 not the floor core's loader: semantic validation changes between cores
 (template bounds, value ranges, cross-field rules) are not emulated, and
 the pinned core's prove step stays the only real loader that runs.
