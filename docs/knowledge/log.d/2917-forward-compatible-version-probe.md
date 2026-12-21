@@ -15,7 +15,8 @@
 - A runtime package can deny exact known-broken releases with
   `runtime.version_probe.deny`, gated by the `version-probe-deny-list-v1`
   runtime feature; a denied release is refused wherever it stands with
-  an `agent_runtime_version_denied` error. `below` is now documented as
+  an `agent_runtime_unsupported` error (the wire code; the constructor is
+  `agent_runtime_version_denied`). `below` is now documented as
   the highest tested release rather than a hard future-release refusal
   bound; the declared range itself is unchanged and widened deliberately
   once the new release is verified. See

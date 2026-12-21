@@ -10207,12 +10207,6 @@ fn unfinished_compensation_message(msg: &str, id: &SessionId) -> String {
     )
 }
 
-/// Appends each failing create hook's stderr tail to its `hook` warning in the
-/// `session.new` result.
-///
-/// `info` is the caller's copy: the stored session, `session.list`, and the logs
-/// keep the warning without the tail, which bounds what every listing carries.
-///
 /// The one warning a launch on a forward-compatible untested release
 /// carries (#2917): the probed release is newer than the declared range, so
 /// it launches untested. `None` for an in-range release or no probe.
@@ -10231,6 +10225,11 @@ fn untested_version_warning(
     })
 }
 
+/// Appends each failing create hook's stderr tail to its `hook` warning in the
+/// `session.new` result.
+///
+/// `info` is the caller's copy: the stored session, `session.list`, and the logs
+/// keep the warning without the tail, which bounds what every listing carries.
 fn with_hook_stderr_tails(mut info: SessionInfo, tails: Vec<HookStderrTail>) -> SessionInfo {
     for tail in tails {
         let Some(warning) = info.warnings.get_mut(tail.warning) else {

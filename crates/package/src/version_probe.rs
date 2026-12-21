@@ -1144,14 +1144,18 @@ impl VersionProbePolicy {
     /// `below` in the same major as `min`, so a newer minor or patch of the
     /// same major launches untested instead of being refused (#2917).
     ///
-    /// A pre-release of `below` is not forward-compatible: its release is the
-    /// boundary itself, which `supports` already excludes. A release in a
-    /// different major than `min` is refused, as is every release below
-    /// `min` (the caller checks `supports` first; an in-range release of a
-    /// bounded range already fails the `version >= below` test). A denied
-    /// release is never forward-compatible. For a range whose `min` major is
-    /// 0 (codex, hermes), `below = 1.0.0` has no forward-compatible class:
-    /// `1.0.0` itself is a different major than `min` and stays refused.
+    /// The comparison uses the full version, revision included, so a
+    /// revision boundary works: with `below = 1.4.13-R2.1` the release
+    /// `1.4.13-R2.1` itself is forward-compatible, and with
+    /// `below = 1.4.13-R3` a release such as `1.4.13-R5` is too. A
+    /// pre-release of `below` sorts below `below`, so it stays refused, as
+    /// `supports` already excludes it. A release in a different major than
+    /// `min` is refused, as is every release below `min` (the caller checks
+    /// `supports` first; an in-range release of a bounded range already
+    /// fails the `version >= below` test). A denied release is never
+    /// forward-compatible. For a range whose `min` major is 0 (codex,
+    /// hermes), `below = 1.0.0` has no forward-compatible class: `1.0.0`
+    /// itself is a different major than `min` and stays refused.
     #[must_use]
     pub fn is_forward_compatible(&self, version: &ProbeVersion) -> bool {
         if self.denies(version) {
@@ -1160,9 +1164,7 @@ impl VersionProbePolicy {
         let Some(below) = &self.below else {
             return false;
         };
-        version.major() == self.min.major()
-            && (version.release() > *below
-                || (version.release() == *below && version.prerelease().is_none()))
+        version.major() == self.min.major() && *version >= *below
     }
 
     /// Classifies a parsed release against this policy: supported inside the
@@ -1361,6 +1363,47 @@ mod tests {
         assert!(matches!(
             open.assess(ProbeVersion::parse("0.9.9").expect("version")),
             VersionAssessment::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_revision_at_or_past_the_bound_is_forward_compatible() {
+        // A revision bound compares the full version, revision included: a
+        // release at or past `below` only by its revision is forward-
+        // compatible, never refused (#2917 review round 2).
+        let revision = VersionProbePolicy::with_revision_line_template(
+            vec!["--version".to_owned()],
+            "1.4.13-R2",
+            "1.4.13-R2.1",
+            "fixture {version}",
+        )
+        .expect("policy");
+        for text in ["1.4.13-R2.1", "1.4.13-R3"] {
+            let assessment = revision.assess_output(&format!("fixture {text}"));
+            assert!(
+                matches!(assessment, VersionAssessment::Untested { .. }),
+                "{text}: {assessment:?}"
+            );
+            assert!(assessment.accepts(), "{text}");
+        }
+        assert!(matches!(
+            revision.assess_output("fixture 1.4.13-R2.0"),
+            VersionAssessment::Supported(_)
+        ));
+        let revision_r3 = VersionProbePolicy::with_revision_line_template(
+            vec!["--version".to_owned()],
+            "1.4.13",
+            "1.4.13-R3",
+            "fixture {version}",
+        )
+        .expect("policy");
+        assert!(matches!(
+            revision_r3.assess_output("fixture 1.4.13-R5"),
+            VersionAssessment::Untested { .. }
+        ));
+        assert!(matches!(
+            revision_r3.assess_output("fixture 1.4.13-R2"),
+            VersionAssessment::Supported(_)
         ));
     }
 

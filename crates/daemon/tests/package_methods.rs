@@ -1666,6 +1666,7 @@ async fn the_revision_parser_installs_only_with_its_feature_and_a_line_template(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one exhaustive revision matrix")]
 async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
     let servers = spawn_servers("pkg-revision-read").await;
     let mut local = connect_unix(&servers.socket).await;
@@ -1691,6 +1692,7 @@ async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
         // `version_untested`; `supported` stays false and the launch gate
         // skips the refusal assertion below via the untested flag.
         reads("1.4.13-R2.1", "1.4.13-R2", "1.4.13-R2.1", false),
+        reads("1.4.13-R5", "1.4.13", "1.4.13-R3", false),
         reads("1.4.13-R2.1", "1.4.13-R2", "1.4.13-R3", true),
         reads("1.4.13-R2.0", "1.4.13-R2", "1.4.13-R2.1", true),
     ];
@@ -1745,8 +1747,34 @@ async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
         // The launch gate refuses exactly what the inventory reports as
         // unsupported; a supported runtime is not launched here. A
         // forward-compatible untested release (#2917) reports
-        // `version_untested` and is launched, so it skips the refusal.
-        if !supported && !runtime.version_untested {
+        // `version_untested` and actually launches, carrying exactly one
+        // untested warning.
+        if !supported && runtime.version_untested {
+            let id = start_session(&mut local, RUNTIME, &cwd).await;
+            let Value::Array(list) = call(&mut local, method::SESSION_LIST, Value::Null).await
+            else {
+                panic!("session.list answers an array");
+            };
+            let info = list
+                .iter()
+                .find(|entry| entry["id"] == serde_json::to_value(&id).expect("id value"))
+                .expect("the launched session is listed");
+            let warnings = info["warnings"]
+                .as_array()
+                .expect("the session carries warnings");
+            let untested: Vec<&Value> = warnings
+                .iter()
+                .filter(|warning| warning["kind"] == "runtime_version_untested")
+                .collect();
+            assert_eq!(untested.len(), 1, "{printed}: {warnings:?}");
+            let stop: protocol::SessionStopResult = call(
+                &mut local,
+                method::SESSION_STOP,
+                serde_json::to_value(id.clone()).expect("id"),
+            )
+            .await;
+            let _ = stop;
+        } else if !supported {
             let error = refused_launch(&mut local, &cwd).await;
             assert_eq!(error.code, "agent_runtime_unsupported", "{printed}");
             let expected = if version.is_some() {
