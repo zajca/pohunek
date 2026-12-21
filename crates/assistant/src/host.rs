@@ -225,7 +225,7 @@ impl HostConfig {
 #[must_use]
 pub fn runtime_is_launchable(runtime: &AgentRuntime) -> bool {
     runtime.available
-        && runtime.supported != Some(false)
+        && (runtime.supported != Some(false) || runtime.version_untested)
         && !matches!(runtime.agent_base.as_ref(), Some(RuntimeRef::Historical(_)))
 }
 

@@ -241,6 +241,10 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         id: "detect-skip-state-v1",
         since: "0.47.0",
     },
+    RuntimeFeature {
+        id: "version-probe-deny-list-v1",
+        since: "0.47.0",
+    },
 ];
 
 /// The ids of [`RUNTIME_FEATURES`], in registry order: what `host.inspect`
@@ -375,6 +379,10 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
     FeatureGate {
         feature: "transcripts-cline-session-v1",
         rule: GateRule::Value("transcripts.parser", CLINE_SESSION_PARSER_ID),
+    },
+    FeatureGate {
+        feature: "version-probe-deny-list-v1",
+        rule: GateRule::Key("runtime.version_probe.deny"),
     },
 ];
 

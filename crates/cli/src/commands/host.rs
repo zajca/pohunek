@@ -335,9 +335,11 @@ fn render_capabilities_human(host: &str, caps: &HostCapabilities) -> String {
             .audience
             .map(|audience| format!(" audience={audience}"))
             .unwrap_or_default();
+        // A forward-compatible release shows as untested, not refused (#2917).
+        let untested = if rt.version_untested { " untested" } else { "" };
         let _ = writeln!(
             output,
-            "    {:<8} available={:<5} supported={supported:<5} version={version} path={path}{home}{label}{audience}",
+            "    {:<8} available={:<5} supported={supported:<5} version={version} path={path}{home}{label}{audience}{untested}",
             rt.agent, rt.available,
         );
     }
@@ -485,6 +487,7 @@ mod tests {
                     path: None,
                     version: None,
                     supported: None,
+                    version_untested: false,
                     config_home_id: None,
                     display_name: None,
                     audience: None,
@@ -497,6 +500,7 @@ mod tests {
                     path: Some("/usr/bin/claude".to_owned()),
                     version: None,
                     supported: None,
+                    version_untested: false,
                     config_home_id: None,
                     display_name: None,
                     audience: None,
@@ -509,6 +513,7 @@ mod tests {
                     path: Some("/usr/bin/hermes".to_owned()),
                     version: Some("0.20.0".to_owned()),
                     supported: Some(true),
+                    version_untested: false,
                     config_home_id: None,
                     display_name: None,
                     audience: None,
@@ -555,6 +560,7 @@ mod tests {
                 path: Some("/usr/bin/claude".to_owned()),
                 version: None,
                 supported: None,
+                version_untested: false,
                 config_home_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
                 display_name: None,
                 audience: None,

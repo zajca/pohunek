@@ -21,8 +21,8 @@ use tracing::debug;
 
 use crate::agent::host::{
     is_data_driven, runtime_feature_ids, LaunchProgram, ProbeVersion, RuntimeDefinition,
-    RuntimeRegistry, Spawn, VersionProbePolicy, VersionRefusal, RESERVED_RUNTIME_IDS,
-    SUPPORTED_RUNTIME_API,
+    RuntimeRegistry, Spawn, VersionAssessment, VersionProbePolicy, VersionRefusal,
+    RESERVED_RUNTIME_IDS, SUPPORTED_RUNTIME_API,
 };
 use crate::agent::profile::options;
 use crate::agent::{which_executable, ProfileRegistry, ResolvedAgent, ValidatedLaunchProgram};
@@ -244,6 +244,7 @@ fn host_capabilities_for(
                     path: None,
                     version: None,
                     supported: None,
+                    version_untested: false,
                     config_home_id: None,
                     display_name: None,
                     audience: None,
@@ -345,12 +346,20 @@ fn apply_probe_outputs(
         let parsed = output
             .as_deref()
             .and_then(|output| VersionProbe(&probe.policy).read_version(output));
-        let supported = parsed
-            .as_ref()
-            .is_some_and(|version| probe.policy.supports(version));
         let entry = &mut runtimes[probe.index];
         entry.version = parsed.as_ref().map(ToString::to_string);
-        entry.supported = Some(supported);
+        entry.supported = Some(
+            parsed
+                .as_ref()
+                .is_some_and(|version| probe.policy.supports(version)),
+        );
+        // A forward-compatible newer release is outside the declared range
+        // (`supported: Some(false)`) but launches untested (#2917); mark it so
+        // clients can tell it from a refused release. A denied release reads
+        // neither supported nor untested.
+        entry.version_untested = parsed.as_ref().is_some_and(|version| {
+            !probe.policy.supports(version) && probe.policy.is_forward_compatible(version)
+        });
         versions[probe.index] = parsed;
     }
     versions
@@ -496,6 +505,7 @@ fn unavailable_runtime(agent: &str, agent_base: RuntimeRef) -> AgentRuntime {
         path: None,
         version: None,
         supported: None,
+        version_untested: false,
         config_home_id: None,
         display_name: None,
         audience: None,
@@ -553,6 +563,7 @@ fn probe_runtime(
             path: Some(path.display().to_string()),
             version: None,
             supported: None,
+            version_untested: false,
             config_home_id: None,
             display_name: None,
             audience: None,
@@ -565,6 +576,7 @@ fn probe_runtime(
             path: None,
             version: None,
             supported: None,
+            version_untested: false,
             config_home_id: None,
             display_name: None,
             audience: None,
@@ -598,6 +610,7 @@ fn plan_versioned_runtime(
                 path: None,
                 version: None,
                 supported: None,
+                version_untested: false,
                 config_home_id: None,
                 display_name: None,
                 audience: None,
@@ -635,6 +648,7 @@ fn plan_versioned_runtime(
                 path: Some(program.as_path().display().to_string()),
                 version: None,
                 supported: Some(false),
+                version_untested: false,
                 config_home_id: None,
                 display_name: None,
                 audience: None,
@@ -663,6 +677,7 @@ fn plan_versioned_runtime(
             path: Some(program.as_path().display().to_string()),
             version: None,
             supported: Some(false),
+            version_untested: false,
             config_home_id: None,
             display_name: None,
             audience: None,
@@ -824,6 +839,9 @@ pub(crate) fn unsupported_version_error(refusal: VersionRefusal) -> ProtocolErro
                 &range.min,
             )
         }
+        VersionRefusal::Denied(range) => {
+            ProtocolError::agent_runtime_version_denied(&range.version)
+        }
     }
 }
 
@@ -963,10 +981,20 @@ fn validate_definition_launch_detailed_with_clock(
         now,
     );
     match outcome {
-        ProbeOutcome::Output(output) => policy
-            .check_output(&output)
-            .map(|version| Some(program.with_version(version)))
-            .map_err(LaunchValidationFailure::Refused),
+        // A forward-compatible newer release launches untested (#2917): the
+        // version is recorded and the declared range rides along so the
+        // launch warns once; true refusals keep the existing error.
+        ProbeOutcome::Output(output) => match policy.assess_output(&output) {
+            VersionAssessment::Supported(version) => Ok(Some(program.with_version(version))),
+            VersionAssessment::Untested {
+                version,
+                min,
+                below,
+            } => Ok(Some(
+                program.with_version(version).with_untested((min, below)),
+            )),
+            VersionAssessment::Refused(refusal) => Err(LaunchValidationFailure::Refused(refusal)),
+        },
         ProbeOutcome::TimedOut if shortened_budget => Err(LaunchValidationFailure::ProbeTimedOut),
         ProbeOutcome::TimedOut => Err(LaunchValidationFailure::ProbeDeadline),
         ProbeOutcome::Failed | ProbeOutcome::Unavailable => {
@@ -1933,8 +1961,8 @@ strategy = "none"
         assert_eq!(validated.as_path(), tool.canonicalize().expect("canonical"));
 
         for (output, version) in [
-            ("1.1.0", Some("1.1.0")),
             ("0.99.0", Some("0.99.0")),
+            ("2.0.0", Some("2.0.0")),
             ("pi 1.0.2", None),
             ("1.0.2-beta", None),
             ("", None),
@@ -1950,6 +1978,7 @@ strategy = "none"
             assert!(runtime.available, "{output:?}");
             assert_eq!(runtime.version.as_deref(), version, "{output:?}");
             assert_eq!(runtime.supported, Some(false), "{output:?}");
+            assert!(!runtime.version_untested, "{output:?}");
             // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
             let error = validate_definition_launch(
                 &definition,
@@ -1992,6 +2021,41 @@ strategy = "none"
         );
         assert!(!missing.available);
         assert_eq!(missing.supported, None);
+    }
+
+    #[test]
+    fn a_boundary_release_in_the_minimums_major_launches_untested() {
+        let dir = temp_agents_dir();
+        let tool = dir.join("tool");
+        let binary = tool.display().to_string();
+        let definition = probed_definition(SEMVER_PROBE);
+
+        // A release at `below` in the same major as `min` launches untested
+        // (#2917): `supported` stays false, `version_untested` marks it.
+        write_test_executable(&tool, "#!/bin/sh\necho 1.1.0\n");
+        let untested = probe_versioned_runtime(
+            "tool",
+            RuntimeRef::from_wire("tool"),
+            &binary,
+            &definition,
+            &probe_env(&process_base(), process_path().as_deref()),
+        );
+        assert_eq!(untested.version.as_deref(), Some("1.1.0"));
+        assert_eq!(untested.supported, Some(false));
+        assert!(untested.version_untested, "1.1.0 launches untested");
+        // timing-allowed: #499 pre-existing carrier call site (daaf6049a); the probe budget only bounds a hung fake agent
+        let validated = validate_definition_launch(
+            &definition,
+            Spawn::Program(&binary),
+            &probe_env(&process_base(), process_path().as_deref()),
+        )
+        .expect("a forward-compatible release launches")
+        .expect("the probed executable is pinned");
+        assert_eq!(validated.as_path(), tool.canonicalize().expect("canonical"));
+        assert!(
+            validated.untested_range().is_some(),
+            "the untested launch records its range"
+        );
     }
 
     /// Two interpreter directories whose `interp` shim prints a release inside

@@ -50,6 +50,7 @@ fn runtime(
         path: None,
         version: None,
         supported,
+        version_untested: false,
         config_home_id: None,
         display_name: None,
         audience: None,

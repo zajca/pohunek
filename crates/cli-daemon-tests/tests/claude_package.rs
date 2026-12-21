@@ -4894,7 +4894,11 @@ async fn the_package_version_probe_refuses_an_unsupported_claude_and_starts_the_
     let unsupported = [
         banner_of("2.1.308"),
         banner_of("2.1.300"),
+        // A different major than `min` (2) is refused (#2917). `below` is
+        // 3.0.0, the highest tested release, so 3.0.0 itself is already a
+        // different major than `min` and is refused here too.
         banner_of("3.0.0"),
+        banner_of("4.0.0"),
         format!("{release}-rc.1 (Claude Code)"),
         format!("Claude Code {release}"),
         "unreadable".to_owned(),

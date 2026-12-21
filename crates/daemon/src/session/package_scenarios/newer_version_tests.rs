@@ -700,13 +700,29 @@ async fn a_profile_still_pinned_to_the_launched_version_keeps_the_session_on_it(
     install(&session.fixture, &CLAUDE, &new, CLAUDE.new_version, 6).await;
 
     let restarted = restart(&session.fixture).await;
-    let refused = restarted
+    // The agent release is past the older range's `below` but in the same
+    // major as its `min`, so the older version adopts the session untested
+    // (#2917) instead of refusing it: the profile stays on its digest and
+    // the resumed session warns once.
+    let resumed = restarted
         .registry
         .resume_with(&session.id, ProfileChange::Refuse)
         .await
-        .expect_err("the older version's probe refuses the agent");
-    assert_eq!(refused.code, "agent_runtime_unsupported", "{refused:?}");
+        .expect("the older version resumes the session untested");
     assert_eq!(pinned_digest(&session.store_path, &session.id), old.digest);
+    assert!(
+        resumed.warnings.iter().any(|warning| {
+            warning.kind == protocol::SessionWarningKind::RuntimeVersionUntested
+                && warning.message.contains(CLAUDE.only_new)
+        }),
+        "{:?}",
+        resumed.warnings
+    );
+    restarted
+        .registry
+        .stop(&session.id)
+        .await
+        .expect("stop the untested resumed session");
 
     // Within the older range the session resumes on its own digest.
     CLAUDE.write_agent(&session.agent, CLAUDE.in_both);
@@ -2017,9 +2033,9 @@ async fn a_stopped_session_on_a_revoked_digest_is_already_not_resumable_in_the_p
 }
 
 /// The recovery preflight judges each lost member by the package version it
-/// is pinned to: after the agent moved past the older range, the member of the
-/// older local package would not recover while the member of the newer local
-/// package of the same runtime would.
+/// is pinned to: after the agent moved past the older range, both members
+/// recover now — the older member untested, because the release sits in the
+/// same major as the older range's `min` (#2917).
 #[tokio::test]
 async fn the_recovery_preflight_judges_members_of_two_package_versions_apart() {
     let older = PI.older();
@@ -2117,9 +2133,12 @@ async fn the_recovery_preflight_judges_members_of_two_package_versions_apart() {
             .map(|member| member.outcome)
             .expect("the member is listed")
     };
+    // The older member's range ends at the agent release, but the release is
+    // in the same major as its `min`, so the preflight judges it recoverable
+    // untested (#2917) rather than not recoverable.
     assert_eq!(
         outcome_of(&members[0]),
-        protocol::RecoveryOutcome::NotRecoverable
+        protocol::RecoveryOutcome::WouldRecover
     );
     assert_eq!(
         outcome_of(&members[1]),

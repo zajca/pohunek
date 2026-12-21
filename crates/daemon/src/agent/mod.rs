@@ -89,6 +89,10 @@ pub(crate) struct ValidatedLaunchProgram {
     /// shim link the launch execs. `None` for a program without a version
     /// probe.
     version: Option<ProbeVersion>,
+    /// The forward-compatible-but-untested assessment, when the launch probe
+    /// accepted a release newer than the declared range (#2917): carries the
+    /// declared `[min, below)` so the launch can warn once per launch.
+    version_untested: Option<(ProbeVersion, ProbeVersion)>,
 }
 
 impl ValidatedLaunchProgram {
@@ -103,6 +107,7 @@ impl ValidatedLaunchProgram {
         (candidate.is_absolute() && candidate.to_str().is_some()).then_some(Self {
             path: candidate,
             version: None,
+            version_untested: None,
         })
     }
 
@@ -126,6 +131,20 @@ impl ValidatedLaunchProgram {
     /// The release the launch probe read, when the program is probed.
     pub(crate) fn version(&self) -> Option<&ProbeVersion> {
         self.version.as_ref()
+    }
+
+    /// Records that the probed release is forward-compatible but untested
+    /// (#2917): `range` is the declared `[min, below)` it launched beyond.
+    #[must_use]
+    pub(crate) fn with_untested(mut self, range: (ProbeVersion, ProbeVersion)) -> Self {
+        self.version_untested = Some(range);
+        self
+    }
+
+    /// The declared `[min, below)` when the probed release launched as
+    /// untested, else `None`.
+    pub(crate) fn untested_range(&self) -> Option<&(ProbeVersion, ProbeVersion)> {
+        self.version_untested.as_ref()
     }
 
     fn as_launch_str(&self) -> &str {

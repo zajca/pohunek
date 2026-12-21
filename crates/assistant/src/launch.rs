@@ -553,7 +553,8 @@ fn explicit_agent_is_allowed(capabilities: &HostCapabilities, agent: &str) -> bo
     };
     // A refused version policy or a historical base is decided by the host's
     // report; every other case stays with the daemon's own launch checks.
-    runtime.supported != Some(false)
+    // A forward-compatible untested release launches (#2917).
+    (runtime.supported != Some(false) || runtime.version_untested)
         && !matches!(runtime.agent_base.as_ref(), Some(RuntimeRef::Historical(_)))
 }
 

@@ -672,6 +672,26 @@ impl ProtocolError {
         )
     }
 
+    /// `agent_runtime_unsupported` for an executable whose probe reported an
+    /// exact release its runtime package denies as known broken
+    /// (`runtime.version_probe.deny`).
+    ///
+    /// The argument is the normalized denied release; raw probe output never
+    /// reaches the error.
+    #[must_use]
+    pub fn agent_runtime_version_denied(version: &impl std::fmt::Display) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "agent_runtime_unsupported",
+            format!(
+                "the selected agent executable reports version {version}, which its runtime package denies as a known-broken release"
+            ),
+            Some(
+                "install another supported release, or update the runtime package".to_owned(),
+            ),
+        )
+    }
+
     /// `agent_runtime_unsupported` for an executable whose probe succeeded
     /// but printed no release in the format its runtime declares.
     #[must_use]

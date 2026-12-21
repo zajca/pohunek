@@ -569,13 +569,14 @@ impl HermesRunner {
     ///
     /// `policy` is the package descriptor's `version_probe`; the output is read
     /// with the grammar the daemon's launch gate applies, so this gate accepts
-    /// exactly the releases a Hermes launch accepts.
+    /// exactly the releases a Hermes launch accepts, including a
+    /// forward-compatible newer release in the same major (#2917).
     ///
     /// # Errors
     ///
     /// Returns [`Error::UnsupportedHermes`] when the first output line does not
-    /// follow the declared grammar or the release lies outside the declared
-    /// range.
+    /// follow the declared grammar or the release is refused (below the
+    /// declared minimum or a different major).
     pub(crate) fn verify_version(
         &self,
         target: &ResolvedTarget,
@@ -584,10 +585,14 @@ impl HermesRunner {
         let output = self.run(target, FixedCommand::Version)?;
         // Decoded as the daemon's probe decodes it, so bytes after the first
         // line never decide the verdict.
-        policy
-            .check_output(&String::from_utf8_lossy(&output.stdout))
-            .map(|_release| ())
-            .map_err(|_refusal| Error::UnsupportedHermes)
+        if policy
+            .assess_output(&String::from_utf8_lossy(&output.stdout))
+            .accepts()
+        {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedHermes)
+        }
     }
 
     /// Reads exactly one valid Pohunek entry from Hermes's JSON plugin list.

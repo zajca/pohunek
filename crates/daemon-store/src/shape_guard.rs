@@ -83,6 +83,7 @@ const SHAPE_SNAPSHOTS: &[(u32, &str)] = &[
     (21, include_str!("fixtures/shape/schema-21.txt")),
     (22, include_str!("fixtures/shape/schema-22.txt")),
     (23, include_str!("fixtures/shape/schema-23.txt")),
+    (24, include_str!("fixtures/shape/schema-24.txt")),
 ];
 
 /// A profile revision: 64 lowercase hex digits.
@@ -774,7 +775,7 @@ fn persisted_enums() -> Vec<EnumEntry> {
         own("session.info.warnings[].kind"),
         unit_values!(
             SessionWarningKind: Fetch, BaseBranchFallback, SetupScript, Hook, NativeRecovery,
-            BranchAheadOfRemote; skip Unknown
+            BranchAheadOfRemote, RuntimeVersionUntested; skip Unknown
         ),
     );
     add(

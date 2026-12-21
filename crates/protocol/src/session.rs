@@ -3557,6 +3557,11 @@ pub enum SessionWarningKind {
     /// is ahead of `origin/<branch>`, so commits not on the remote are in the
     /// worktree. The `detail` names both heads.
     BranchAheadOfRemote,
+    /// The launched runtime release is newer than its package declares but
+    /// forward-compatible (at or beyond `below`, in the same major as
+    /// `min`), so it launches untested (#2917). The `message` names the
+    /// probed release and the declared `[min, below)` range.
+    RuntimeVersionUntested,
     /// A kind this build does not know, sent by a newer daemon. Decoding a
     /// [`SessionInfo`] drops warnings of this kind, and serializing it fails,
     /// so it never reaches a display or a re-emitted document.

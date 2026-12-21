@@ -33,6 +33,7 @@ fn capabilities() -> Value {
             path: None,
             version: None,
             supported: None,
+            version_untested: false,
             config_home_id: None,
             display_name: None,
             audience: None,
