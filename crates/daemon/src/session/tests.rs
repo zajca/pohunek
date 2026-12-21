@@ -27561,8 +27561,34 @@ async fn a_probed_package_runtime_is_revalidated_before_every_launch_kind() {
     wait_for_file_contains(&marker, "--session-id\n").await;
     assert_eq!(launches(&marker), 1);
 
-    // A release outside the range is refused before anything starts.
+    // A release at `below` in the same major as `min` launches untested
+    // (#2917): create re-runs the probe and warns once instead of refusing.
     fs::write(&version_file, "1.1.0\n").expect("write the newer version");
+    let untested = registry
+        .create(SessionNewParams {
+            agent: "pi".to_owned(),
+            cwd: Some(dir.clone()),
+            ..params()
+        })
+        .await
+        .expect("create re-runs the probe and launches untested");
+    assert!(
+        untested.warnings.iter().any(|warning| {
+            warning.kind == protocol::SessionWarningKind::RuntimeVersionUntested
+                && warning.message.contains("1.1.0")
+        }),
+        "{:?}",
+        untested.warnings
+    );
+    assert_eq!(launches(&marker), 2, "the untested create launched");
+    registry
+        .stop(&untested.id)
+        .await
+        .expect("stop the untested session");
+
+    // A release of a different major than `min` is refused before anything
+    // starts, on create and on resume alike.
+    fs::write(&version_file, "2.0.0\n").expect("write the other-major version");
     let refused = registry
         .create(SessionNewParams {
             agent: "pi".to_owned(),
@@ -27583,7 +27609,7 @@ async fn a_probed_package_runtime_is_revalidated_before_every_launch_kind() {
         .await
         .expect_err("resume re-runs the probe");
     assert_eq!(refused.code, "agent_runtime_unsupported");
-    assert_eq!(launches(&marker), 1, "nothing was launched");
+    assert_eq!(launches(&marker), 2, "nothing else was launched");
 }
 
 /// The durable recovery binding of `id`, as a restarted daemon reads it.

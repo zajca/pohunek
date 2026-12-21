@@ -1132,9 +1132,14 @@ impl SessionRegistry {
         // binding without a snapshot program falls back to the base kind's
         // compiled spec.
         let id = SessionId(binding.session_id.clone());
-        let outdated_hooks = self
+        let mut outdated_hooks = self
             .outdated_relaunch_warnings(&binding, &relaunch, &relaunch.search_path)
             .await;
+        // A forward-compatible untested release warns on resume too (#2917).
+        if let Some(warning) = super::untested_version_warning(relaunch.validated_program.as_ref())
+        {
+            outdated_hooks.push(warning);
+        }
 
         // A legacy binding carries no snapshot program; fall back to the base kind's
         // default so it still relaunches. `program`/`input_rules` are frozen
@@ -1206,7 +1211,7 @@ impl SessionRegistry {
             cols: binding.cols,
             rows: binding.rows,
             env_extra,
-            validated_program,
+            validated_program: validated_program.clone(),
             search_path: search_path.to_os_string(),
             worker_file: inputs.worker_file,
         };

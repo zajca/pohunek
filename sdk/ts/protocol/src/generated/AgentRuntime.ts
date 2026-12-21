@@ -41,6 +41,19 @@ export type AgentRuntime = {
    */
   supported?: boolean;
   /**
+   * Whether the detected version is forward-compatible but untested: at or
+   * beyond the declared upper bound in the same major, so this daemon
+   * launches it and marks it untested (#2917).
+   *
+   * Only `true` travels on the wire; absent means the version is inside the
+   * declared range or refused. A forward-compatible entry still reports
+   * `supported: Some(false)` (outside the declared range); clients that
+   * treat `Some(false)` alone as not launchable get the previous refusal
+   * with an older daemon or client, and treat `version_untested: true` as
+   * launchable and untested.
+   */
+  version_untested?: boolean;
+  /**
    * Opaque, non-secret identifier of the config home a launch of this entry
    * gives its agent, for grouping entries that share an account.
    *

@@ -17,7 +17,7 @@ const SCHEMA_18_FINISHED: &str =
 const SCHEMA_18_LOST: &str =
     include_str!("../../daemon-store/src/fixtures/schema-18/metadata.jsonl");
 const CURRENT_SCHEMA: &str =
-    include_str!("../../daemon-store/src/fixtures/schema-23/metadata.jsonl");
+    include_str!("../../daemon-store/src/fixtures/schema-24/metadata.jsonl");
 
 /// The last update of the schema-18 finished fixture.
 const FINISHED_UPDATED_AT: &str = "2026-10-13T13:53:30.947477438Z";

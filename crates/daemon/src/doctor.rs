@@ -414,6 +414,18 @@ fn configured_profile_result(
                 Cow::Owned(version_refusal_detail("The configured executable", refusal)),
             );
         }
+        Err(RuntimeFailure::Untested {
+            version,
+            min,
+            below,
+        }) => {
+            return (
+                DoctorStatus::Warn,
+                Cow::Owned(format!(
+                    "The configured executable reports version {version}, a forward-compatible release newer than its runtime's declared range [{min}, {below}); it launches untested."
+                )),
+            );
+        }
         Err(RuntimeFailure::Version) => (
             DoctorStatus::Fail,
             "The configured executable's version probe failed; repair the profile or runtime installation. If the configured program is a wrapper, it must answer the runtime package's version-probe arguments without the profile's fixed arguments.",
@@ -457,6 +469,10 @@ fn version_refusal_detail(subject: &str, refusal: VersionRefusal) -> String {
             range.version,
             range.version.release(),
             range.min
+        ),
+        VersionRefusal::Denied(range) => format!(
+            "{subject} reports version {}, which its runtime package denies as a known-broken release; install another supported release or update the runtime package.",
+            range.version
         ),
     }
 }
@@ -504,6 +520,18 @@ fn optional_runtime_result(
             return (
                 DoctorStatus::Fail,
                 Cow::Owned(version_refusal_detail("The optional provider", refusal)),
+            );
+        }
+        Err(RuntimeFailure::Untested {
+            version,
+            min,
+            below,
+        }) => {
+            return (
+                DoctorStatus::Warn,
+                Cow::Owned(format!(
+                    "The optional provider reports version {version}, a forward-compatible release newer than its runtime's declared range [{min}, {below}); it launches untested."
+                )),
             );
         }
         Err(RuntimeFailure::Version) => (
@@ -771,6 +799,13 @@ enum RuntimeFailure {
     ExecutableRefused(String),
     /// The probe ran and its output names no supported release.
     Refused(VersionRefusal),
+    /// The probe read a forward-compatible newer release: it launches
+    /// untested, so ready with a warning (#2917).
+    Untested {
+        version: String,
+        min: String,
+        below: String,
+    },
     /// The probe failed or its parser is not compiled in.
     Version,
     /// The probe ran to its full deadline without exiting.
@@ -783,6 +818,15 @@ enum RuntimeFailure {
 
 /// Validate a profile using the same package and provider-version gates as launch.
 fn profile_runtime_check(
+    profiles: &crate::agent::ProfileRegistry,
+    agent: &crate::agent::ResolvedAgent,
+    base_env: &pohunek_worker_protocol::BaseEnv,
+    probes: DoctorProbes<'_>,
+) -> Result<(), RuntimeFailure> {
+    profile_runtime_probe(profiles, agent, base_env, probes)
+}
+
+fn profile_runtime_probe(
     profiles: &crate::agent::ProfileRegistry,
     agent: &crate::agent::ResolvedAgent,
     base_env: &pohunek_worker_protocol::BaseEnv,
@@ -816,7 +860,7 @@ fn profile_runtime_check(
     }
     let environment =
         crate::agent::host::ProbeEnvironment::for_launch(base_env, profile_env, probes.search_path);
-    crate::agent::host::validate_launch_runtime_with_timeout_detailed(
+    let validated = crate::agent::host::validate_launch_runtime_with_timeout_detailed(
         &agent.definition,
         agent.spawn(),
         &environment,
@@ -842,6 +886,18 @@ fn profile_runtime_check(
         }
         crate::capabilities::LaunchValidationFailure::Unsupported => RuntimeFailure::Version,
     })?;
+    // A forward-compatible release launches untested (#2917): ready, warned.
+    if let Some((min, below)) = validated.as_ref().and_then(|p| p.untested_range()) {
+        let version = validated
+            .as_ref()
+            .and_then(|p| p.version())
+            .map_or_else(String::new, ToString::to_string);
+        return Err(RuntimeFailure::Untested {
+            version,
+            min: min.to_string(),
+            below: below.to_string(),
+        });
+    }
     Ok(())
 }
 

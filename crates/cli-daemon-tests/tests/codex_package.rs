@@ -3290,10 +3290,17 @@ async fn the_package_version_probe_refuses_an_unsupported_codex_and_starts_the_s
             0,
             ProbeVerdict::OutOfRange("0.159.9"),
         ),
+        // A different major than `min` (0) is refused (#2917); 1.0.0 is a
+        // different major than `min` too, so it stays refused here.
         (
             "codex-cli 1.0.0".to_owned(),
             0,
             ProbeVerdict::OutOfRange("1.0.0"),
+        ),
+        (
+            "codex-cli 2.0.0".to_owned(),
+            0,
+            ProbeVerdict::OutOfRange("2.0.0"),
         ),
         // The whole pre-release line of the first unsupported release is
         // outside the range, because the release it leads to is (#2674).
@@ -3841,7 +3848,7 @@ async fn a_wrapper_that_cannot_answer_the_version_probe_is_refused_with_wrapper_
     let release = locked_release();
 
     let target = write_fake_codex(&root, "wrapper-target", &format!("codex-cli {release}"));
-    let ahead = write_fake_codex(&root, "wrapper-ahead", "codex-cli 1.0.0");
+    let ahead = write_fake_codex(&root, "wrapper-ahead", "codex-cli 2.0.0");
     let banner = write_direnv_wrapper(&root, "banner", &target, false);
     let failing = write_bridge_wrapper(&root, "failing", &target, false);
     let ranging = write_direnv_wrapper(&root, "ranging", &ahead, true);
@@ -3872,7 +3879,7 @@ async fn a_wrapper_that_cannot_answer_the_version_probe_is_refused_with_wrapper_
     for (profile, verdict) in [
         ("wrapper-dispatch-banner", ProbeVerdict::Unparseable),
         ("wrapper-bridge-nonzero", ProbeVerdict::Failed),
-        ("wrapper-dispatch-range", ProbeVerdict::OutOfRange("1.0.0")),
+        ("wrapper-dispatch-range", ProbeVerdict::OutOfRange("2.0.0")),
     ] {
         let entry = fixture.inventory_entry(profile).await;
         assert_eq!(entry["supported"], false, "{entry}");
@@ -3916,7 +3923,7 @@ async fn a_wrapper_that_cannot_answer_the_version_probe_is_refused_with_wrapper_
         ("agent_profile_wrapper-bridge-nonzero", ProbeVerdict::Failed),
         (
             "agent_profile_wrapper-dispatch-range",
-            ProbeVerdict::OutOfRange("1.0.0"),
+            ProbeVerdict::OutOfRange("2.0.0"),
         ),
     ] {
         let check = doctor["ok"]["checks"]

@@ -494,9 +494,17 @@ their absence means that no version policy applies. The daemon builds the
 inventory from its runtime registry: a runtime whose definition names a
 version-probe parser reports a policy, and a present runtime with a policy
 always reports `supported` as `true` or `false`. Clients derive launchability
-from the entry alone: `available` and `supported != false`; an entry with no
-`supported` has no policy, and no runtime name or `agent_base` is special-cased.
-An unavailable runtime with a policy omits both fields.
+from the entry alone: `available` and (`supported != false` or
+`version_untested`); an entry with no `supported` has no policy, and no
+runtime name or `agent_base` is special-cased. An unavailable runtime with a
+policy omits both fields.
+
+Optional `version_untested` (only `true` travels) marks a forward-compatible
+release (#2917): at or beyond the declared `below` but in the same major as
+`min`, so the daemon launches it untested while `supported` stays `false`
+(outside the declared range). The session carries a
+`runtime_version_untested` warning naming the probed release and the declared
+range. A client or daemon that predates the field keeps the previous refusal.
 
 Optional `config_home_id` on a `runtimes` entry is an opaque, non-secret
 identifier of the config home a launch of that entry gives its agent, so a
@@ -1892,7 +1900,17 @@ refused with `runtime_feature_unsupported`, and a core that predates the feature
 refuses the package for the same reason before it reads the probe. A release
 below `min` is refused with a message that names the minimum (`reports version
 0.9.9, below its runtime's supported minimum 1.0.0`) and the same `recover` hint
-as a closed range. The daemon
+as a closed range. A release at or beyond `below` in the same major as
+`min` is forward-compatible (#2917): the daemon launches it untested, the
+inventory entry carries `version_untested: true` while `supported` stays
+`false`, and the launched session carries one `runtime_version_untested`
+warning naming the probed release and the declared range. Below `min`, a
+different major than `min`, a pre-release of `below`, and every other probe
+failure stay refused. `below` means the highest tested release, not the
+highest allowed one. A runtime package can mark exact known-broken releases
+in `version_probe.deny` (runtime feature `version-probe-deny-list-v1`): a
+denied release is refused wherever it stands, and the refusal names the
+deny list. The daemon
 compiles only the data-driven `semver-v1`, `semver-line-v1`,
 `semver-revision-line-v1` and `semver-prerelease-line-v1` parsers; a
 descriptor that names any other parser id still parses, but its runtime reports
@@ -2394,7 +2412,10 @@ Important fields:
   kept, so a later upgrade does not show it again. `kind` is
   `fetch`, `base_branch_fallback`, `setup_script` or `hook` for worktree setup,
   and `branch_ahead_of_remote` for a `branch_source: "remote"` session whose
-  local branch is ahead of `origin` (`detail` is `local=<commit> remote=<commit>`).
+  local branch is ahead of `origin` (`detail` is `local=<commit> remote=<commit>`),
+  and `runtime_version_untested` for a launch on a forward-compatible release
+  newer than the declared range (#2917; `message` names the probed release and
+  the declared `[min, below)` range).
   `session.list` (not the stored record) adds a `hook`-kind warning to a
   session launched from a package digest that a recorded catalog revoked; its
   `detail` is `package_revoked digest=<digest>`. The session keeps running and stays controllable, but cannot be
@@ -2549,7 +2570,7 @@ running inside a session on the same host. `plugin profile migrate` and
 its frozen revision over the migration pin (the `package` and `digest` keys), so
 it resumes without the decision; any other rewrite of the text needs the decision
 once for the existing sessions of that profile. The optional `profile_revision` field of a
-resume binding (store schema 3 and later; the current store schema is 23) is
+resume binding (store schema 3 and later; the current store schema is 24) is
 absent for sessions without a profile and for bindings written by schema 2.
 
 For a profile that declares `[options]`, the revision covers the launch the

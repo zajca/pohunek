@@ -9,4 +9,10 @@
  * decides whether to intervene.
  */
 export type SessionWarningKind =
-  "fetch" | "base_branch_fallback" | "setup_script" | "hook" | "native_recovery" | "branch_ahead_of_remote";
+  | "fetch"
+  | "base_branch_fallback"
+  | "setup_script"
+  | "hook"
+  | "native_recovery"
+  | "branch_ahead_of_remote"
+  | "runtime_version_untested";

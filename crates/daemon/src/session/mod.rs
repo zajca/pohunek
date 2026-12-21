@@ -5104,6 +5104,11 @@ impl SessionRegistry {
                         )
                         .await,
                     );
+                    // A forward-compatible untested release warns once at
+                    // launch (#2917) and still launches.
+                    if let Some(warning) = untested_version_warning(validated_program.as_ref()) {
+                        target.warnings.push(warning);
+                    }
                     let trusted_args = self
                         .trusted_checkout_args(
                             &resolved.definition,
@@ -10200,6 +10205,24 @@ fn unfinished_compensation_message(msg: &str, id: &SessionId) -> String {
          and stays listed as create_compensation_pending while the daemon retries the removal",
         id.0
     )
+}
+
+/// The one warning a launch on a forward-compatible untested release
+/// carries (#2917): the probed release is newer than the declared range, so
+/// it launches untested. `None` for an in-range release or no probe.
+fn untested_version_warning(
+    program: Option<&crate::agent::ValidatedLaunchProgram>,
+) -> Option<SessionWarning> {
+    let program = program?;
+    let (min, below) = program.untested_range()?;
+    let version = program.version()?;
+    Some(SessionWarning {
+        kind: protocol::SessionWarningKind::RuntimeVersionUntested,
+        message: format!(
+            "runtime version {version} is newer than the declared range [{min}, {below}) and launches untested"
+        ),
+        detail: None,
+    })
 }
 
 /// Appends each failing create hook's stderr tail to its `hook` warning in the

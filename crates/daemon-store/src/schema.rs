@@ -142,6 +142,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         from: 22,
         apply: migrate_v22_to_v23,
     },
+    Migration {
+        from: 23,
+        apply: migrate_v23_to_v24,
+    },
 ];
 
 /// Schema the [`legacy_binding`] step upgrades from.
@@ -350,6 +354,13 @@ fn migrate_v21_to_v22(_record: &mut Map<String, Value>) {}
 /// recorded detection time or group, and a rewrite never invents one. The step
 /// changes nothing.
 fn migrate_v22_to_v23(_record: &mut Map<String, Value>) {}
+
+/// Schema 23 to 24: a session warning may carry the `runtime_version_untested`
+/// kind (#2917).
+///
+/// A warning recorded under schema 23 never carries the kind; it reads as it
+/// always did. The step changes nothing.
+fn migrate_v23_to_v24(_record: &mut Map<String, Value>) {}
 
 /// Removes the fork keys from one native launch spec.
 #[expect(

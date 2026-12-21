@@ -1,0 +1,4 @@
+---
+kind: fixed
+---
+A runtime version probe now launches a release at or beyond its declared `below` (the highest tested release) but in the same major as its declared minimum, instead of refusing every launch until the runtime package is republished. The launch is marked untested (`AgentRuntime.version_untested`, with `supported` still `false`), carries one `runtime_version_untested` session warning naming the probed release and the declared range, and `pohunek doctor` reports it as a warning. A runtime package can also deny exact known-broken releases (`version_probe.deny`, runtime feature `version-probe-deny-list-v1`); a denied release is refused wherever it stands. Releases below the declared minimum, a different major, a pre-release of the boundary, and unparseable output stay refused. ([#2917](https://github.com/zajca/pohunek/issues/2917))

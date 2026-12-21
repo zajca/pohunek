@@ -1666,6 +1666,7 @@ async fn the_revision_parser_installs_only_with_its_feature_and_a_line_template(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one exhaustive revision matrix")]
 async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
     let servers = spawn_servers("pkg-revision-read").await;
     let mut local = connect_unix(&servers.socket).await;
@@ -1686,7 +1687,12 @@ async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
         reads("1.4.13", "1.4.13-R0", "2.0.0", true),
         reads("1.4.13-R0", "1.4.13", "2.0.0", true),
         reads("1.4.13", "1.4.13-R1", "2.0.0", false),
+        // The boundary itself, in the minimum's major:
+        // forward-compatible, so it launches untested (#2917) and reports
+        // `version_untested`; `supported` stays false and the launch gate
+        // skips the refusal assertion below via the untested flag.
         reads("1.4.13-R2.1", "1.4.13-R2", "1.4.13-R2.1", false),
+        reads("1.4.13-R5", "1.4.13", "1.4.13-R3", false),
         reads("1.4.13-R2.1", "1.4.13-R2", "1.4.13-R3", true),
         reads("1.4.13-R2.0", "1.4.13-R2", "1.4.13-R2.1", true),
     ];
@@ -1739,8 +1745,36 @@ async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
         );
 
         // The launch gate refuses exactly what the inventory reports as
-        // unsupported; a supported runtime is not launched here.
-        if !supported {
+        // unsupported; a supported runtime is not launched here. A
+        // forward-compatible untested release (#2917) reports
+        // `version_untested` and actually launches, carrying exactly one
+        // untested warning.
+        if !supported && runtime.version_untested {
+            let id = start_session(&mut local, RUNTIME, &cwd).await;
+            let Value::Array(list) = call(&mut local, method::SESSION_LIST, Value::Null).await
+            else {
+                panic!("session.list answers an array");
+            };
+            let info = list
+                .iter()
+                .find(|entry| entry["id"] == serde_json::to_value(&id).expect("id value"))
+                .expect("the launched session is listed");
+            let warnings = info["warnings"]
+                .as_array()
+                .expect("the session carries warnings");
+            let untested: Vec<&Value> = warnings
+                .iter()
+                .filter(|warning| warning["kind"] == "runtime_version_untested")
+                .collect();
+            assert_eq!(untested.len(), 1, "{printed}: {warnings:?}");
+            let stop: protocol::SessionStopResult = call(
+                &mut local,
+                method::SESSION_STOP,
+                serde_json::to_value(id.clone()).expect("id"),
+            )
+            .await;
+            let _ = stop;
+        } else if !supported {
             let error = refused_launch(&mut local, &cwd).await;
             assert_eq!(error.code, "agent_runtime_unsupported", "{printed}");
             let expected = if version.is_some() {
@@ -1768,6 +1802,130 @@ async fn revision_versions_are_read_by_inspect_and_the_launch_gate() {
 
     drop(local);
     servers.stop().await;
+}
+
+#[tokio::test]
+async fn a_newer_minor_in_the_minimums_major_launches_untested_and_warns() {
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let servers = spawn_servers("pkg-forward-compat").await;
+    let mut local = connect_unix(&servers.socket).await;
+    let cwd = servers
+        .plugins
+        .parent()
+        .expect("the socket directory")
+        .to_path_buf();
+    let program = probe_program(&servers.plugins, "probe-forward", "fixture 1.6.1");
+    let descriptor =
+        probed_descriptor(&program, "0.1.0", "semver-line-v1", ("1.5.13", "1.6.0"), "");
+    let (_digest, result) =
+        install_descriptor(&mut local, &servers.plugins, "forward", &descriptor, false).await;
+    result.unwrap_or_else(|error| panic!("the descriptor installs: {error:?}"));
+
+    let runtime = inspected_runtime(&mut local).await;
+    assert_eq!(runtime.version.as_deref(), Some("1.6.1"));
+    assert_eq!(runtime.supported, Some(false));
+    assert!(runtime.version_untested, "1.6.1 launches untested (#2917)");
+
+    // The session launches on the newer minor and carries the untested
+    // warning, exactly once.
+    let id = start_session(&mut local, RUNTIME, &cwd).await;
+    let Value::Array(list) = call(&mut local, method::SESSION_LIST, Value::Null).await else {
+        panic!("session.list answers an array");
+    };
+    let info = list
+        .iter()
+        .find(|entry| entry["id"] == serde_json::to_value(&id).expect("id value"))
+        .expect("the launched session is listed");
+    let warnings = info["warnings"]
+        .as_array()
+        .expect("the session carries warnings");
+    let untested: Vec<&Value> = warnings
+        .iter()
+        .filter(|warning| warning["kind"] == "runtime_version_untested")
+        .collect();
+    assert_eq!(untested.len(), 1, "{warnings:?}");
+    assert!(
+        untested[0]["message"]
+            .as_str()
+            .expect("the warning message")
+            .contains("1.6.1"),
+        "{warnings:?}"
+    );
+    let stop: protocol::SessionStopResult = call(
+        &mut local,
+        method::SESSION_STOP,
+        serde_json::to_value(id.clone()).expect("id"),
+    )
+    .await;
+    let _ = stop;
+
+    // Below the declared minimum (and a different major) stay refused.
+    for (name, printed, version) in [
+        ("probe-old", "fixture 1.5.12", "0.2.0"),
+        ("probe-major", "fixture 2.0.0", "0.3.0"),
+    ] {
+        let program = probe_program(&servers.plugins, name, printed);
+        let descriptor =
+            probed_descriptor(&program, version, "semver-line-v1", ("1.5.13", "1.6.0"), "");
+        let (_digest, result) =
+            install_descriptor(&mut local, &servers.plugins, name, &descriptor, false).await;
+        result.unwrap_or_else(|error| panic!("{printed} installs: {error:?}"));
+        let runtime = inspected_runtime(&mut local).await;
+        assert!(!runtime.version_untested, "{printed}");
+        let error = refused_launch(&mut local, &cwd).await;
+        assert_eq!(error.code, "agent_runtime_unsupported", "{printed}");
+    }
+}
+
+#[tokio::test]
+async fn a_deny_listed_release_is_refused_wherever_it_stands() {
+    // A release the package denies by exact version is refused wherever it
+    // stands (#2917): deny-listed 1.6.1 (forward class) and 1.5.13 (inside
+    // the range) both refuse, naming the deny list.
+    if !pohunek_test_support::process_env::in_own_process() {
+        return;
+    }
+    let servers = spawn_servers("pkg-deny-list").await;
+    let mut local = connect_unix(&servers.socket).await;
+    let cwd = servers
+        .plugins
+        .parent()
+        .expect("the socket directory")
+        .to_path_buf();
+    let denied = |program: &Path, version: &str| {
+        probed_descriptor(
+            program,
+            version,
+            "semver-line-v1",
+            ("1.5.13", "1.6.0"),
+            "\"version-probe-deny-list-v1\"",
+        )
+        .replace(
+            "below = \"1.6.0\"",
+            "below = \"1.6.0\", deny = [\"1.6.1\", \"1.5.13\"]",
+        )
+    };
+    for (name, printed, version) in [
+        ("probe-deny-forward", "fixture 1.6.1", "0.4.0"),
+        ("probe-deny-inside", "fixture 1.5.13", "0.5.0"),
+    ] {
+        let program = probe_program(&servers.plugins, name, printed);
+        let descriptor = denied(&program, version);
+        let (_digest, result) =
+            install_descriptor(&mut local, &servers.plugins, name, &descriptor, false).await;
+        result.unwrap_or_else(|error| panic!("{printed} installs: {error:?}"));
+        let runtime = inspected_runtime(&mut local).await;
+        assert_eq!(runtime.supported, Some(false), "{printed}");
+        assert!(!runtime.version_untested, "{printed}");
+        let error = refused_launch(&mut local, &cwd).await;
+        assert_eq!(error.code, "agent_runtime_unsupported", "{printed}");
+        assert!(
+            error.msg.contains("denies as a known-broken release"),
+            "{printed}: {error:?}"
+        );
+    }
 }
 
 const PRERELEASE_PARSER: &str = "semver-prerelease-line-v1";
@@ -2382,10 +2540,37 @@ async fn the_revision_parser_takes_an_open_range_and_a_closed_range_with_the_fea
         Some(false),
         "2.0.0 is the first release outside"
     );
+    // 2.0.0 is a different major than `min` (1), so it is refused (#2917):
+    // the forward-compatible class of `[1.0.0, 2.0.0)` is empty, because
+    // `below` is already the next major.
+    assert!(!runtime.version_untested, "2.0.0 is refused");
     let error = refused_launch(&mut local, &cwd).await;
     assert!(
         error.msg.contains(
             "reports version 2.0.0, outside its runtime's supported range [1.0.0, 2.0.0)"
+        ),
+        "{error:?}"
+    );
+    let program = probe_program(&servers.plugins, "probe-closed-3", "fixture 3.0.0");
+    let (_digest, result) = install_descriptor(
+        &mut local,
+        &servers.plugins,
+        "closed-with-feature-3",
+        &probed_descriptor(
+            &program,
+            "1.1.1",
+            "semver-line-v1",
+            ("1.0.0", "2.0.0"),
+            OPEN_RANGE_FEATURE,
+        ),
+        false,
+    )
+    .await;
+    result.expect("the different-major descriptor installs");
+    let error = refused_launch(&mut local, &cwd).await;
+    assert!(
+        error.msg.contains(
+            "reports version 3.0.0, outside its runtime's supported range [1.0.0, 2.0.0)"
         ),
         "{error:?}"
     );
