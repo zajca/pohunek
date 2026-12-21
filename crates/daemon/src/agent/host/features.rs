@@ -243,7 +243,7 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
     },
     RuntimeFeature {
         id: "version-probe-deny-list-v1",
-        since: "0.47.0",
+        since: "0.48.0",
     },
 ];
 
