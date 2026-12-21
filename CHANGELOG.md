@@ -2,6 +2,13 @@
 
 User-facing changes of pohunek.
 
+## 0.48.0 - 2026-12-21
+
+### Fixed
+
+- `cargo xtask index check-entry --stage core-floor` now refuses a core range with no lower bound (`<1.0`, `0.*`, `<=0.46.1`) with `predicate=core-lower-bound` for runtime and context entries alike, before comparing the computed floor, instead of reporting the compared bound as `0.0.0` under `core-floor`. `core-range` is unchanged. ([#2829](https://github.com/zajca/pohunek/issues/2829))
+- A runtime version probe now launches a release at or beyond its declared `below` (the highest tested release) but in the same major as its declared minimum, instead of refusing every launch until the runtime package is republished. The launch is marked untested (`AgentRuntime.version_untested`, with `supported` still `false`), carries one `runtime_version_untested` session warning naming the probed release and the declared range, and `pohunek doctor` reports it as a warning. A runtime package can also deny exact known-broken releases (`version_probe.deny`, runtime feature `version-probe-deny-list-v1`); a denied release is refused wherever it stands. Releases below the declared minimum, a different major, a pre-release of the boundary, and unparseable output stay refused. ([#2917](https://github.com/zajca/pohunek/issues/2917))
+
 ## 0.47.0 - 2026-12-15
 
 ### Added

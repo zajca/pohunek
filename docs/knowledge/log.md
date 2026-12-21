@@ -5,6 +5,54 @@ Each change records its entry as its own fragment under `log.d/`, named
 `## Unreleased` sections, and `scripts/release` files them under the release
 heading. Entries are newest first.
 
+## 0.48.0
+
+### 2026-12-21, forward-compatible runtime version probe launches untested, #2917
+
+- A probed agent release at or beyond its declared `below` bound ("highest
+  tested") but in the same major as the declared minimum now launches
+  instead of being refused. `host.inspect` reports it with
+  `supported: false` and `version_untested: true`
+  (`AgentRuntime.version_untested`, only `true` travels on the wire), and
+  the launched session carries exactly one `runtime_version_untested`
+  session warning naming the probed release and the declared range.
+  `pohunek doctor` reports the release as a warning instead of failing,
+  and upgrade preflight treats it as supported. Below the declared
+  minimum, a different major than the minimum, and a pre-release of
+  `below` stay refused. The persisted warning kind bumps the store
+  schema to 24 with a no-op migration.
+- A runtime package can deny exact known-broken releases with
+  `runtime.version_probe.deny`, gated by the `version-probe-deny-list-v1`
+  runtime feature; a denied release is refused wherever it stands with
+  an `agent_runtime_unsupported` error (the wire code; the constructor is
+  `agent_runtime_version_denied`). `below` is now documented as
+  the highest tested release rather than a hard future-release refusal
+  bound; the declared range itself is unchanged and widened deliberately
+  once the new release is verified. See
+  [runtime packages](guides/runtime-packages.md) and
+  `docs/public-api.md`.
+
+### 2026-12-18, admission refuses a core range with no lower bound, #2829
+
+- `cargo xtask index check-entry --stage core-floor` refuses a core range
+  that has no lower bound (`<1.0`, `0.*`, `<=0.46.1`) with
+  `predicate=core-lower-bound`, for runtime and context entries alike,
+  before comparing the computed floor. The stage previously reported the
+  compared bound as `0.0.0` under `predicate=core-floor` (or, when the
+  computed floor was reachable only through that same sentinel, misattributed
+  the refusal to the first-index-core guard of `core-range`), so the error a
+  range without a stated floor produced named the wrong predicate. The guard
+  mirrors the first-index-core rule of the `core-range` stage (0.40.0 for a
+  runtime entry, 0.42.0 for a context entry); `core-range` is unchanged.
+- The `[fork]` floor case is now also proven against the real loader: the
+  scenario builds a vibe-shape descriptor (no `[fork]` table) and a
+  0.40-shaped control, feeds both through `definition_from_archive` of a
+  checked-out `v0.40.0` tree, and observes the 0.40.x loader refuse the first
+  (`descriptor_invalid`: the required `[fork]` table is missing) and accept
+  the second. The scenario is manual evidence (a checkout build cannot be a
+  CI scenario); the CI-portable behaviour stays the `core-floor` refusal at
+  `predicate=core-floor` with the computed floor 0.41.0.
+
 ## 0.47.0
 
 ### 2026-12-14, attach ownership default and in-attach claim, #2911
