@@ -13,7 +13,8 @@
 
 use protocol::{method, ProtocolError, Request, Response, SessionId};
 
-use super::{audit, caller_class, DaemonState};
+use super::integration::PROFILE_LOCAL_ONLY_CODE;
+use super::{audit, caller_class, ControlTransport, DaemonState};
 use crate::session::rights::CallerClass;
 use crate::session::RemovalError;
 
@@ -33,6 +34,8 @@ pub(super) enum CallerRule {
     SpawnAttested,
     /// The owner and the owner's shells.
     OwnerOnly,
+    /// The owner on the local control socket, outside every session tree.
+    OwnerTerminal,
     /// Changes state of the host beyond one session: refused to a session whose
     /// profile limits its rights.
     HostMutating,
@@ -95,6 +98,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_CREATE_PRESET
         | method::PACKAGE_REMOVE_PROFILE
         | method::PACKAGE_SETUP_RESOLVE => CallerRule::OwnerOnly,
+        method::PROJECT_ALLOW_HOOKS | method::PROJECT_REVOKE_HOOKS => CallerRule::OwnerTerminal,
         method::PACKAGE_INSTALL
         | method::PACKAGE_LINK
         | method::PACKAGE_SET_ENABLED
@@ -120,24 +124,52 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
 
 /// Refuses a caller the rule does not admit, with its audit line.
 ///
-/// Only [`CallerRule::OwnerOnly`] and [`CallerRule::HostMutating`] are decided
-/// here; the other rules need the request's target.
+/// Only [`CallerRule::OwnerOnly`], [`CallerRule::OwnerTerminal`] and
+/// [`CallerRule::HostMutating`] are decided here; the other rules need the
+/// request's target.
 ///
 /// # Errors
 ///
-/// Returns the `session_right_denied` response of a refused request.
+/// Returns the `session_right_denied` response of a refused request, or
+/// `local_only_method` for an [`CallerRule::OwnerTerminal`] method on a
+/// remote connection.
 pub(super) async fn check_caller(
     rule: CallerRule,
     request: &Request,
     state: &DaemonState,
     selected_version: protocol::ProtocolVersion,
 ) -> Result<(), Response> {
-    if !matches!(rule, CallerRule::OwnerOnly | CallerRule::HostMutating) {
+    if !matches!(
+        rule,
+        CallerRule::OwnerOnly | CallerRule::OwnerTerminal | CallerRule::HostMutating
+    ) {
         return Ok(());
     }
     let class = caller_class(state).await;
+    // A remote caller has no process to place, so it classifies as the owner.
+    if rule == CallerRule::OwnerTerminal && state.transport == ControlTransport::Remote {
+        let target = requested_session(request);
+        audit::record_rights_refusal(request, state, &class, target, PROFILE_LOCAL_ONLY_CODE);
+        return Err(Response::err(
+            selected_version,
+            request.id(),
+            ProtocolError::new(
+                protocol::ErrorClass::Daemon,
+                PROFILE_LOCAL_ONLY_CODE,
+                "this method is served on the local control socket only",
+                Some("run the command on the host that runs the daemon".to_owned()),
+            ),
+        )
+        .expect("deserialized request ids satisfy response validation"));
+    }
     let reason = match &class {
-        CallerClass::Owner | CallerClass::OwnerShell(_) => None,
+        CallerClass::Owner => None,
+        CallerClass::OwnerShell(_) | CallerClass::Session(_)
+            if rule == CallerRule::OwnerTerminal =>
+        {
+            Some("owner_terminal_only")
+        }
+        CallerClass::OwnerShell(_) => None,
         CallerClass::Session(_) if rule == CallerRule::OwnerOnly => Some("owner_only"),
         CallerClass::Session(caller) => match state.sessions.session_profile_rights(caller).await {
             None => Some("unknown_caller"),

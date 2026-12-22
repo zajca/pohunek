@@ -17,6 +17,7 @@ use protocol::{
 };
 
 use super::caller_rule::tree_of;
+use super::project_hooks;
 use super::util::{error_value, ok_value, ok_value_bounded, parse_optional_params, parse_params};
 use super::{ControlTransport, DaemonState};
 use crate::session::{
@@ -28,6 +29,7 @@ pub(super) async fn handle_session_new(
     request: &Request,
     sessions: &SessionRegistry,
     spawned_by: Option<protocol::SpawnedBy>,
+    caller: &CallerClass,
 ) -> Response {
     let params = match parse_params::<SessionNewParams>(request) {
         Ok(params) => params,
@@ -39,7 +41,12 @@ pub(super) async fn handle_session_new(
     // older daemon that silently ignored `input` (which returns no flag).
     let requested_input = params.input.is_some();
     match sessions.create_outcome_spawned_by(params, spawned_by).await {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
+            // A session's own start neither shows the notice nor uses it up,
+            // so the owner still sees it.
+            if !matches!(caller, CallerClass::Session(_)) {
+                project_hooks::add_off_notice(sessions, &mut outcome.session).await;
+            }
             let result = SessionNewResult {
                 session: outcome.session,
                 applied_input: requested_input.then_some(true),
