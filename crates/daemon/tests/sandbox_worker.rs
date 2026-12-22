@@ -386,11 +386,15 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
     let id = InstanceId::new(session).expect("instance id");
     assert_eq!(host.provider.reap(&id).expect("reap"), ReapOutcome::Gone);
 
-    // A template that does nothing on this processor: the launch is refused
-    // with its reason, and no program runs.
+    println!("own template: {}", guest_report(&host, session).2);
+
+    // Intel's template leaves SVM visible on AMD, which makes it a template
+    // that does nothing there. AMD's clears the bit of both vendors, so no
+    // processor of another vendor has such a template.
     let record = host.provider.state_directory.join("setup.json");
     let applied = std::fs::read_to_string(&record).expect("setup record");
-    let other = if applied.contains("\"vendor\":\"amd\"") {
+    let amd = applied.contains("\"vendor\":\"amd\"");
+    let other = if amd {
         applied.replace("\"vendor\":\"amd\"", "\"vendor\":\"intel\"")
     } else {
         applied.replace("\"vendor\":\"intel\"", "\"vendor\":\"amd\"")
@@ -400,17 +404,69 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
     std::fs::write(&record, other).expect("replace the template");
     let (mut process, worker, _root) = host.worker(session).await;
     let request = initialize(&worker, session, "echo ran", launch).await;
-    let refused = worker.initialize(request).await.expect_err("refused");
-    assert!(
-        matches!(
-            &refused,
-            WorkerError::Rejected {
-                code: ControlCode::SandboxNotApplied,
-                ..
-            }
-        ),
-        "{refused}"
-    );
-    assert_ne!(exit_code(&worker).await, Some(0));
+    let answer = worker.initialize(request).await;
+    let (vmx, svm, seen) = guest_report(&host, session);
+    println!("the other vendor's template: {seen}");
+    if amd {
+        let refused = answer.expect_err("refused");
+        assert!(
+            matches!(
+                &refused,
+                WorkerError::Rejected {
+                    code: ControlCode::SandboxNotApplied,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        assert!(svm, "{seen}");
+        assert_ne!(exit_code(&worker).await, Some(0));
+    } else {
+        answer.expect("the template is effective here");
+        assert!(!vmx && !svm, "a guest that was let on: {seen}");
+        eprintln!(
+            "SKIPPED the refused launch of a_killed_worker_leaves_no_process_and_a_refused_launch_no_session \
+             on {}: its template that does nothing is Intel's on an AMD processor",
+            processor()
+        );
+    }
     process.kill().await.expect("end the worker");
+}
+
+/// Whether the guest of `session` reported VMX and SVM, and the line that says
+/// so with the registers, from what the supervisor recorded.
+fn guest_report(host: &Host, session: &str) -> (bool, bool, String) {
+    let file = host
+        .provider
+        .state_directory
+        .join("instances")
+        .join(session)
+        .join("gate.json");
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).expect("the gate record"))
+            .expect("a JSON record");
+    let register = |name: &str| record[name].as_u64().expect("a register");
+    let (leaf_1, leaf_8000_0001) = (register("leaf_1_ecx"), register("leaf_8000_0001_ecx"));
+    let vmx = leaf_1 & (1 << 5) != 0;
+    let svm = leaf_8000_0001 & (1 << 2) != 0;
+    let line = format!(
+        "the guest reported VMX={} SVM={} (CPUID.1:ECX={leaf_1:#010x}, \
+         CPUID.80000001H:ECX={leaf_8000_0001:#010x})",
+        u8::from(vmx),
+        u8::from(svm)
+    );
+    (vmx, svm, line)
+}
+
+/// The vendor and model of this computer's processor, as the kernel names them.
+fn processor() -> String {
+    let info = std::fs::read_to_string("/proc/cpuinfo").expect("read the processor");
+    ["vendor_id", "model name"]
+        .map(|key| {
+            info.lines()
+                .find(|line| line.starts_with(key))
+                .and_then(|line| line.split_once(':'))
+                .map_or("an unnamed processor", |(_, value)| value.trim())
+        })
+        .join(" ")
 }

@@ -11,7 +11,11 @@ A file the launch opened and checked reaches the jail bound by its descriptor
 (bubblewrap with `--ro-bind-fd`), and otherwise bound by its path under
 directories only the owner can write, with the jail held until the file seen
 inside has the same device and inode. The provider's readiness names which of
-the two it uses.
+the two it uses. Ubuntu 24.04 uses the descriptor since its security update of
+bubblewrap 0.9.0.
+
+The supervisor records the processor bits the guest reported in the instance's
+`gate.json`.
 
 Where bubblewrap cannot create a user namespace the provider reports the reason
 and a remedy; with `kernel.apparmor_restrict_unprivileged_userns=1` the remedy

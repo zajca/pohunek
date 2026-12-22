@@ -13,7 +13,7 @@ fn exchange(sent: CpuReport) -> (Result<(), String>, Answer) {
     let (mut host, mut guest) = UnixStream::pair().expect("socket pair");
     std::thread::scope(|scope| {
         let guest = scope.spawn(move || report(&mut guest, sent).expect("guest report"));
-        let verdict = judge(&mut host).expect("host judgement");
+        let verdict = judge(&mut host, &mut None).expect("host judgement");
         (verdict, guest.join().expect("guest thread"))
     })
 }
@@ -63,7 +63,10 @@ fn anything_but_a_whole_report_stops_the_machine() {
     for frame in [wrong_magic, trailing, [0xff; REPORT_BYTES]] {
         let (mut host, mut guest) = UnixStream::pair().expect("socket pair");
         guest.write_all(&frame).expect("send");
-        assert!(judge(&mut host).expect("judged").is_err(), "{frame:?}");
+        assert!(
+            judge(&mut host, &mut None).expect("judged").is_err(),
+            "{frame:?}"
+        );
         let mut answer = [9];
         guest.read_exact(&mut answer).expect("answer");
         assert_eq!(answer, [0], "{frame:?}");
@@ -73,5 +76,5 @@ fn anything_but_a_whole_report_stops_the_machine() {
     let (mut host, mut guest) = UnixStream::pair().expect("socket pair");
     guest.write_all(&valid[..REPORT_BYTES - 1]).expect("send");
     drop(guest);
-    judge(&mut host).expect_err("a short report is an error");
+    judge(&mut host, &mut None).expect_err("a short report is an error");
 }

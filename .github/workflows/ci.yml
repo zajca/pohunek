@@ -2241,13 +2241,14 @@ jobs:
       contents: read
 
   # The sandbox scenarios that boot a machine (#2929), on a runner with KVM, with
-  # the distribution's bubblewrap 0.9 and the pinned files of
-  # scripts/sandbox-vm.pin.toml. Here a scenario that cannot run fails.
+  # the distribution's bubblewrap, which binds an opened file, and the pinned
+  # files of scripts/sandbox-vm.pin.toml. Among them is an older bubblewrap for
+  # the path-bound jail scenarios. Here a scenario that cannot run fails.
   sandbox-vm:
     name: sandbox VM scenarios
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.sandbox_vm == 'true') }}
-    runs-on: ubuntu-24.04 # the AppArmor restriction and bubblewrap 0.9 of this release
+    runs-on: ubuntu-24.04 # the AppArmor restriction of this release
     timeout-minutes: 60
     permissions:
       contents: read
@@ -2266,6 +2267,10 @@ jobs:
           grep -m1 '^vendor_id' /proc/cpuinfo
           grep -m1 '^model name' /proc/cpuinfo
           uname -r
+          for module in kvm_intel kvm_amd; do
+            nested="/sys/module/$module/parameters/nested"
+            if [ -r "$nested" ]; then echo "$module nested=$(cat "$nested")"; fi
+          done
 
       # The rule GitHub documents for KVM on its Linux runners.
       - name: Give the runner user access to KVM
@@ -2329,8 +2334,8 @@ jobs:
           item: sandbox-vm
           version: pins
           sha256: ${{ hashFiles('scripts/sandbox-vm.pin.toml') }}
-      # The files go into a directory only this user can write, which the jails
-      # of a bubblewrap that binds by path require.
+      # The files go into a directory only this user can write, which a jail that
+      # binds by path requires.
       - name: Put the pinned machine files in place
         id: infra-2
         env:
@@ -2386,6 +2391,7 @@ jobs:
             echo "POHUNEK_SANDBOX_ROOTFS=$files/rootfs-x86_64.ext4"
             echo "POHUNEK_SANDBOX_GUEST=$files/pohunek-sandbox-guest"
             echo "POHUNEK_SANDBOX_SUPERVISOR=$files/pohunek-sandbox"
+            echo "POHUNEK_SANDBOX_OLD_BWRAP=$files/bwrap-without-bind-fd"
           } >> "$GITHUB_ENV"
           namei -l "$files" "${TMPDIR:-/tmp}" "$PWD/target"
 
@@ -2402,6 +2408,24 @@ jobs:
           set -euo pipefail
           sudo install -m 0644 crates/sandbox/apparmor/bwrap /etc/apparmor.d/bwrap
           sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      # For the tests only: the older bubblewrap of the jail scenarios may make
+      # a user namespace too, under a profile for exactly its path.
+      - name: Allow the older bubblewrap of the jail scenarios
+        run: |
+          set -euo pipefail
+          old="$RUNNER_TEMP/sandbox-vm/bwrap-without-bind-fd"
+          sudo tee /etc/apparmor.d/pohunek-ci-old-bwrap <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile pohunek-ci-old-bwrap $old flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/pohunek-ci-old-bwrap
+          for bwrap in /usr/bin/bwrap "$old"; do
+            echo "$bwrap: $("$bwrap" --version), options that bind or wait:"
+            "$bwrap" --help | grep -E -- '--[a-z-]*bind|--block-fd|--disable-userns'
+          done
       # No JUnit report is uploaded: the other test jobs run these tests too, as
       # skips, and the same-OS duplicate check reads reports.
       - name: Run the sandbox scenarios

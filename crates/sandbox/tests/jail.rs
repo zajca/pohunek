@@ -5,7 +5,7 @@
 //! and says so; `POHUNEK_SANDBOX_E2E=1` turns the skip into a failure.
 //!
 //! `POHUNEK_SANDBOX_OLD_BWRAP` names a bubblewrap without `--ro-bind-fd`, such
-//! as 0.9.0, so that the path-bound way of giving a jail an opened file runs
+//! as an unpatched 0.9.0, so that the path-bound way of giving a jail an opened file runs
 //! too.
 
 use std::ffi::OsString;
@@ -125,25 +125,24 @@ fn reported<'a>(output: &'a str, name: &str) -> &'a str {
 
 /// The bubblewraps to run: the host's, and an older one when one is named.
 ///
-/// A host whose own bubblewrap binds by path has no way to bind an opened file.
+/// A run that requires every scenario must have both ways of binding.
 fn bubblewraps(work: &Path) -> Vec<Bubblewrap> {
     let mut all: Vec<Bubblewrap> = bubblewrap(work).into_iter().collect();
-    let path_bound_host = all
-        .iter()
-        .any(|bwrap| bwrap.binding() == BindMethod::CheckedPath);
-    if path_bound_host {
-        eprintln!("SKIPPED the opened-file way: this host's bubblewrap has none");
-    }
     if let Some(named) = std::env::var_os(OLD_BWRAP) {
         let old = Bubblewrap::at(PathBuf::from(named)).expect("the older bubblewrap");
         assert_eq!(old.binding(), BindMethod::CheckedPath, "{OLD_BWRAP}");
         all.push(old);
-    } else if !path_bound_host {
+    }
+    for way in [BindMethod::OpenedFile, BindMethod::CheckedPath] {
+        if all.iter().any(|bwrap| bwrap.binding() == way) {
+            continue;
+        }
         assert!(
             std::env::var_os(REQUIRE).is_none(),
-            "this host must run both ways of binding: {OLD_BWRAP} names no older bubblewrap"
+            "this host must run both ways of binding: none of its bubblewraps binds by {way:?}; \
+             {OLD_BWRAP} names one without --ro-bind-fd"
         );
-        eprintln!("SKIPPED the path-bound way: {OLD_BWRAP} names no older bubblewrap");
+        eprintln!("SKIPPED the {way:?} way: no bubblewrap of this run binds so");
     }
     all
 }

@@ -386,11 +386,14 @@ The jobs form one graph:
   runner with KVM. A pull request runs it when its diff selects the
   `sandbox_vm` paths filter; pushes, schedules and dispatches always run it. It
   boots the files `scripts/sandbox-vm.pin.toml` pins, uses the distribution's
-  bubblewrap, first requires the provider to report the image's `AppArmor`
+  bubblewrap for the machines, first requires the provider to report the image's `AppArmor`
   restriction, then loads `crates/sandbox/apparmor/bwrap` and runs every
   scenario with `POHUNEK_SANDBOX_E2E=1`, so a scenario that cannot run fails.
-  The runner's bubblewrap binds by path only; the way that binds an opened file
-  is not run there.
+  Ubuntu 24.04 uses the way that binds an opened file: its security update of
+  bubblewrap 0.9.0 has `--ro-bind-fd`. The jail scenarios also run the
+  path-bound way, with the pinned package the release shipped with and an
+  `AppArmor` profile the job writes for that file alone. The machine scenarios
+  do not run path-bound there.
 
 A narrowed pull request therefore starts two test-selection jobs (`test
 selection` and the verdict) and no separate coverage-check job: the check lives

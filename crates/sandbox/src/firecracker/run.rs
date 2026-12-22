@@ -21,7 +21,7 @@ use super::{
 use crate::artifact::{io_error, verify};
 use crate::control::Program;
 use crate::egress;
-use crate::gate::judge;
+use crate::gate::{judge, CpuReport};
 use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
 use crate::relay;
 use crate::{InstanceId, Plan, SandboxError, VsockPort};
@@ -36,6 +36,8 @@ const GATE_POLL: Duration = Duration::from_millis(2);
 const SOCKETS: &str = "s";
 /// Name of the machine's vsock socket in the socket directory.
 const VSOCK: &str = "v";
+/// The processor bits the guest reported, in the instance directory.
+const GATE_RECORD: &str = "gate.json";
 
 /// What the caller of the supervisor decides for one launch.
 #[derive(Debug, Clone)]
@@ -169,7 +171,14 @@ fn run_session(
         .spawn(command)
         .map_err(|source| io_error(bubblewrap.path(), source))?;
 
-    let guest = match pass_gate(&control, &mut machine) {
+    let mut report = None;
+    let passed = pass_gate(&control, &mut machine, &mut report);
+    if let Err(error) = record_report(&directory, report) {
+        let _ = machine.kill();
+        let _ = machine.wait();
+        return Err(error);
+    }
+    let guest = match passed {
         Ok(guest) => guest,
         Err(reason) => {
             // The machine may have ended on its own; either way it is reaped
@@ -299,9 +308,25 @@ fn listen_on(sockets: &Path, port: VsockPort) -> Result<UnixListener, SandboxErr
     Ok(listener)
 }
 
+/// Keeps what the guest reported, for whoever asks why a launch was let on or
+/// not.
+fn record_report(directory: &Path, report: Option<CpuReport>) -> Result<(), SandboxError> {
+    report.map_or(Ok(()), |report| {
+        let seen = serde_json::json!({
+            "leaf_1_ecx": report.leaf_1_ecx,
+            "leaf_8000_0001_ecx": report.leaf_8000_0001_ecx,
+        });
+        write_json(&directory.join(GATE_RECORD), &seen)
+    })
+}
+
 /// Waits for the guest's report and answers it. Returns the control connection,
 /// or why the machine must stop.
-fn pass_gate(control: &UnixListener, machine: &mut Child) -> Result<UnixStream, String> {
+fn pass_gate(
+    control: &UnixListener,
+    machine: &mut Child,
+    seen: &mut Option<CpuReport>,
+) -> Result<UnixStream, String> {
     let deadline = Instant::now() + GATE_DEADLINE;
     let mut guest = accept(control, machine, deadline)?;
     let remaining = deadline
@@ -310,7 +335,7 @@ fn pass_gate(control: &UnixListener, machine: &mut Child) -> Result<UnixStream, 
         .ok_or("the guest reported nothing in time")?;
     let failed = |error: io::Error| format!("the guest's processor report failed: {error}");
     guest.set_read_timeout(Some(remaining)).map_err(failed)?;
-    judge(&mut guest).map_err(failed)??;
+    judge(&mut guest, seen).map_err(failed)??;
     guest.set_read_timeout(None).map_err(failed)?;
     Ok(guest)
 }

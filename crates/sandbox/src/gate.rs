@@ -115,10 +115,14 @@ pub fn report(host: &mut (impl Read + Write), report: CpuReport) -> io::Result<A
 /// # Errors
 ///
 /// Returns the error of the stream, such as the guest closing it early.
-pub fn judge(guest: &mut (impl Read + Write)) -> io::Result<Result<(), String>> {
+pub fn judge(
+    guest: &mut (impl Read + Write),
+    seen: &mut Option<CpuReport>,
+) -> io::Result<Result<(), String>> {
     let mut frame = [0; REPORT_BYTES];
     guest.read_exact(&mut frame)?;
-    let verdict = match CpuReport::decode(&frame) {
+    *seen = CpuReport::decode(&frame);
+    let verdict = match *seen {
         None => Err("the guest sent no processor report".to_owned()),
         Some(report) => match report.visible_virtualization() {
             Some(extension) => Err(format!(

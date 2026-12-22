@@ -18,3 +18,9 @@ sha256 = "95b7d9931c8ee047e1e05d6b7c1c92ff43d2599cfdf484a24b41f02508ffba56"
 url = "https://github.com/pohunekd/sandbox-image/releases/download/image-20261222.2/rootfs-x86_64.ext4.zst"
 sha256 = "7b4cf246b4185532151022bdeaeba376f69767ea29997a40462252de0728c3f1"
 unpacked_sha256 = "1a22b393cfcfd513ed7f4ac154ace632800ab49d2df736403055fed75189114e"
+
+# A bubblewrap without `--ro-bind-fd`, for the path-bound jail scenarios: the
+# package Ubuntu 24.04 was released with. Its updates carry the option.
+[old_bubblewrap]
+url = "https://archive.ubuntu.com/ubuntu/pool/main/b/bubblewrap/bubblewrap_0.9.0-1build1_amd64.deb"
+sha256 = "dde30d1f24da50446d647ed504ec8dc5a714f171974d054c70a589b48ba38b48"

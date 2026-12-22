@@ -4,13 +4,15 @@
 Downloads live in a stash directory, which a cache may restore. A file there is
 used only when its SHA-256 matches its pin, and is downloaded again otherwise.
 The output directory, which must not exist, is made private to its user and gets
-`firecracker`, `cpu-template-helper`, `kernel-x86_64` and `rootfs-x86_64.ext4`.
+`firecracker`, `cpu-template-helper`, `kernel-x86_64`, `rootfs-x86_64.ext4` and
+`bwrap-without-bind-fd`.
 
 Exit status: 0 when every file is in place and verified, 1 otherwise.
 """
 
 import argparse
 import hashlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -80,6 +82,35 @@ def extract(archive, member, target):
     target.chmod(0o755)
 
 
+def package_member(package, name, target):
+    """Writes the file `name` of a Debian package to `target`, executable.
+
+    A package is an `ar` archive whose `data.tar.zst` member holds the files.
+    """
+    with open(package, "rb") as opened:
+        if opened.read(8) != b"!<arch>\n":
+            raise FetchError(f"{package.name} is not an ar archive")
+        while header := opened.read(60):
+            member = header[:16].decode("ascii").strip().rstrip("/")
+            size = int(header[48:58])
+            content = opened.read(size + size % 2)[:size]
+            if member == "data.tar.zst":
+                break
+        else:
+            raise FetchError(f"{package.name} has no data.tar.zst")
+    unpacked = subprocess.run(
+        ["zstd", "--quiet", "--decompress", "--stdout"],
+        input=content, stdout=subprocess.PIPE, check=True,
+    ).stdout
+    with tarfile.open(fileobj=io.BytesIO(unpacked)) as files:
+        source = files.extractfile(name)
+        if source is None:
+            raise FetchError(f"{package.name} has no file {name}")
+        with source, open(target, "xb") as output:
+            shutil.copyfileobj(source, output, CHUNK)
+    target.chmod(0o755)
+
+
 def fetch(pins, stash, out):
     """Puts every pinned file into `out`."""
     stash.mkdir(parents=True, exist_ok=True)
@@ -95,6 +126,10 @@ def fetch(pins, stash, out):
     image = out / "rootfs-x86_64.ext4"
     subprocess.run(["zstd", "--quiet", "--decompress", str(packed), "-o", str(image)], check=True)
     require(image, rootfs["unpacked_sha256"])
+    old = pins["old_bubblewrap"]
+    package_member(
+        stashed(stash, old["url"], old["sha256"]), "./usr/bin/bwrap", out / "bwrap-without-bind-fd"
+    )
 
 
 def main(argv=None):
