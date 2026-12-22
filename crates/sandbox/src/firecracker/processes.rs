@@ -34,9 +34,27 @@ struct Status {
     start: u64,
 }
 
-/// What `/proc` says of `pid`, or `None` when there is no such process.
-fn status(pid: u32) -> Option<Status> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+/// What `/proc` says of `pid`, or `None` when there is no such process. A
+/// status that cannot be read says nothing about the process, so it is an error.
+fn status(pid: u32) -> io::Result<Option<Status>> {
+    let text = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(text) => text,
+        // A process that ends between the open and the read is "no such
+        // process" rather than "not found".
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    parse(&text)
+        .map(Some)
+        .ok_or_else(|| io::Error::other("a process status is not understood"))
+}
+
+fn parse(text: &str) -> Option<Status> {
     // The name in parentheses may hold anything; the fields follow the last one.
     let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
     Some(Status {
@@ -50,7 +68,7 @@ fn status(pid: u32) -> Option<Status> {
 impl Identity {
     /// The process that has `pid` now.
     pub(super) fn of(pid: u32) -> Option<Self> {
-        status(pid).map(|status| Self {
+        status(pid).ok().flatten().map(|status| Self {
             pid,
             start: status.start,
         })
@@ -61,11 +79,11 @@ impl Identity {
     /// The state is the first thread's: it can be a zombie while others still
     /// run and share the files. A zombie with no other thread holds no memory
     /// and no file.
-    fn runs(self) -> bool {
-        status(self.pid).is_some_and(|status| {
+    fn runs(self) -> io::Result<bool> {
+        Ok(status(self.pid)?.is_some_and(|status| {
             status.start == self.start
                 && !(matches!(status.state, 'Z' | 'X') && status.threads <= 1)
-        })
+        }))
     }
 }
 
@@ -81,7 +99,9 @@ fn tree(root: u32) -> io::Result<Vec<Identity>> {
         else {
             continue;
         };
-        let Some(status) = status(pid) else {
+        // Another user's process may be unreadable; none of the tree is, and
+        // `record` requires its root.
+        let Ok(Some(status)) = status(pid) else {
             continue;
         };
         let identity = Identity {
@@ -104,7 +124,13 @@ fn tree(root: u32) -> io::Result<Vec<Identity>> {
 /// Records the processes of the monitor whose jail is `jail`. Called while the
 /// guest waits at the gate, so before it may write a disk.
 pub(super) fn record(directory: &Path, jail: u32) -> io::Result<()> {
-    let processes = serde_json::to_vec(&tree(jail)?)?;
+    let processes = tree(jail)?;
+    // A record without the jail's own process would count a running machine as
+    // ended.
+    if !processes.iter().any(|process| process.pid == jail) {
+        return Err(io::Error::other("the monitor's jail is not running"));
+    }
+    let processes = serde_json::to_vec(&processes)?;
     super::write_private(&directory.join(RECORD), &processes)
 }
 
@@ -117,11 +143,17 @@ pub(super) fn wait(directory: &Path, patience: Duration) -> io::Result<bool> {
         Err(error) => return Err(error),
     };
     let deadline = Instant::now() + patience;
-    while recorded.iter().any(|process| process.runs()) {
+    loop {
+        let mut running = false;
+        for process in &recorded {
+            running |= process.runs()?;
+        }
+        if !running {
+            return Ok(true);
+        }
         if Instant::now() >= deadline {
             return Ok(false);
         }
         thread::sleep(POLL);
     }
-    Ok(true)
 }

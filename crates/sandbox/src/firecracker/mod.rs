@@ -50,6 +50,17 @@ const MKE2FS_LOCATIONS: [&str; 4] = [
 /// Processors and memory of the machine the setup check boots a template for.
 const CHECK_CPUS: u8 = 1;
 const CHECK_MEMORY_MIB: u32 = 512;
+/// What a launch writes into an instance directory, with the instance's
+/// description and lock.
+const RUN_DIRECTORIES: [&str; 2] = ["s", "resolver"];
+const RUN_FILES: [&str; 6] = [
+    "config.json",
+    "cpu.json",
+    "gate.json",
+    "monitor.json",
+    "lock",
+    INSTANCE_RECORD,
+];
 /// The host's file system root.
 const HOST_ROOT: &str = "/";
 
@@ -423,7 +434,8 @@ impl Firecracker {
         })
     }
 
-    /// Ends what a lost worker left of an instance.
+    /// Ends what a lost worker left of an instance, and removes its run
+    /// directory once nothing of it is left. The session disk stays.
     ///
     /// # Errors
     ///
@@ -433,7 +445,10 @@ impl Firecracker {
         let ended =
             instance::end(&directory, None).map_err(|source| io_error(&directory, source))?;
         Ok(match ended {
-            instance::End::Gone => ReapOutcome::Gone,
+            instance::End::Gone => {
+                remove_run_files(&directory).map_err(|source| io_error(&directory, source))?;
+                ReapOutcome::Gone
+            }
             instance::End::Uncertain(reason) => ReapOutcome::Uncertain { reason },
         })
     }
@@ -458,6 +473,25 @@ impl Provider for Firecracker {
 
     fn reap(&self, instance: &InstanceId) -> Result<ReapOutcome, SandboxError> {
         Self::reap(self, instance)
+    }
+}
+
+/// Removes what runs of an instance left in its directory, by name, so a
+/// session disk kept there stays. An emptied directory goes with them.
+fn remove_run_files(directory: &Path) -> io::Result<()> {
+    let gone = |result: io::Result<()>| match result {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    for name in RUN_DIRECTORIES {
+        gone(fs::remove_dir_all(directory.join(name)))?;
+    }
+    for name in RUN_FILES {
+        gone(fs::remove_file(directory.join(name)))?;
+    }
+    match fs::remove_dir(directory) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        other => gone(other),
     }
 }
 
