@@ -2873,8 +2873,8 @@ that remain are cheap, free-by-default, or inherited:
   `Session(X)` caller that targets X itself gets the same code even when the
   request carries no markers, and `session.attach` of X keeps
   `attach_self_feedback`. Every
-  refusal writes a refusal line next to the request line on the
-  `audit.session_change` target, with the
+  refusal writes a refusal line on the `audit.session_change` target, also for
+  a method that has no request line there, with the
   caller class and session, the peer pid and uid, the method, the target, the
   reason and the request id, and never the params, input bytes, names or
   metadata values. `pohunek doctor` reports the `session_rights` check with

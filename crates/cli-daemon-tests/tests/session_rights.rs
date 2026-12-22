@@ -54,8 +54,8 @@ const REFUSAL_LINE: &str = "session right refused";
 const INPUT_MARKER: &str = "RightsMarkerQ9k4";
 
 /// The fake agent. It answers the version probe of the official package, then
-/// runs `run:<command>` lines in a child shell and prints the frame file a
-/// `show:<file>` line names.
+/// runs `run:<command>` lines in a child shell, prints the frame file a
+/// `show:<file>` line names and moves to the directory a `cd:<dir>` line names.
 fn agent_script() -> String {
     format!(
         "#!/bin/sh\n{}set -u\nprintf 'rights-agent ready\\n'\n\
@@ -63,6 +63,7 @@ fn agent_script() -> String {
          case \"$line\" in\n\
          run:*) sh -c \"${{line#run:}}\"; printf 'rights-ran\\n';;\n\
          show:*) cat \"${{line#show:}}\";;\n\
+         cd:*) cd \"${{line#cd:}}\";;\n\
          quit) exit 0;;\n\
          esac\n\
          done\n",
@@ -1609,6 +1610,11 @@ fn a_session_removes_only_the_worktrees_of_its_own_tree() {
     let lead = scenario.spawn(AGENT_PROFILE, "lead", None);
     let (child, child_tree) = spawn_on_branch(&scenario, &repo, "child", Some(&lead));
     let (other, other_tree) = spawn_on_branch(&scenario, &repo, "other", None);
+
+    // The caller's own worktree is in use while its session runs.
+    let reply = session_exchange(&scenario, &child, &worktree_remove_request(&child_tree));
+    assert!(reply.contains("worktree_in_use"), "{reply}");
+    assert!(Path::new(&child_tree).exists(), "the worktree is kept");
     for id in [&child, &other] {
         scenario.host.stop_session(id);
     }
@@ -1636,16 +1642,31 @@ fn a_session_prunes_a_project_only_within_its_own_tree() {
     let repo = repository(&scenario);
     let lead = scenario.spawn(AGENT_PROFILE, "lead", None);
     let (child, child_tree) = spawn_on_branch(&scenario, &repo, "child", Some(&lead));
-    let (other, other_tree) = spawn_on_branch(&scenario, &repo, "other", None);
-    for id in [&child, &other] {
-        scenario.host.stop_session(id);
-    }
     let projects = scenario.host.ok(&["project", "list"]);
     let project = projects[0]["id"]
         .as_str()
         .unwrap_or_else(|| panic!("the repository is a project: {projects}"))
         .to_owned();
     let prune = format!("project rm {project} --prune-worktrees --json");
+
+    // A prune skips the caller's own worktree while its session runs, and
+    // keeps the project for it.
+    let skipped = scenario.inside(&child, &prune);
+    assert_eq!(skipped.0, 0, "{}", skipped.1);
+    let document: Value = serde_json::from_str(&skipped.1).expect("project rm JSON");
+    assert_eq!(document["ok"]["removed"], false, "{document}");
+    assert_eq!(document["ok"]["pruned_worktrees"], 0, "{document}");
+    assert_eq!(
+        document["ok"]["skipped_worktrees"],
+        serde_json::json!([child]),
+        "{document}"
+    );
+    assert!(Path::new(&child_tree).exists(), "the worktree is kept");
+
+    let (other, other_tree) = spawn_on_branch(&scenario, &repo, "other", None);
+    for id in [&child, &other] {
+        scenario.host.stop_session(id);
+    }
     let kept = |trees: &[&String]| {
         for tree in trees {
             assert!(Path::new(tree).exists(), "{tree} is kept");
@@ -1663,12 +1684,11 @@ fn a_session_prunes_a_project_only_within_its_own_tree() {
     // A worktree of the tree that a session outside it uses.
     let owner = owner_request(&scenario, &worktree_remove_request(&other_tree));
     assert_eq!(owner["ok"]["removed"], true, "{owner}");
-    // A stopped session outside the tree that moved into the child's worktree,
-    // which its terminal reports with an OSC 7 directory change.
+    // A stopped session outside the tree whose agent moved into the child's
+    // worktree. The process itself moves, so every process watcher scan reads
+    // the same directory.
     let visitor = scenario.spawn(AGENT_PROFILE, "visitor", None);
-    let frame = scenario.results.join("visitor-cwd.osc");
-    fs::write(&frame, format!("\x1b]7;file://{child_tree}\x07\n")).expect("write the frame");
-    scenario.send(&visitor, &format!("show:{}", frame.display()));
+    scenario.send(&visitor, &format!("cd:{child_tree}"));
     poll_until("the visitor to be associated with the worktree", || {
         (scenario.state(&visitor)["worktree_path"].as_str() == Some(child_tree.as_str()))
             .then_some(())
