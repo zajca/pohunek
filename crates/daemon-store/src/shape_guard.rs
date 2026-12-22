@@ -53,9 +53,9 @@ use super::schema::{MIGRATIONS, STORE_SCHEMA_VERSION};
 use super::{
     ActiveAgentOrigin, BackgroundPolicy, CreateRequest, Custody, DesiredState, LaunchRights,
     MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole, MoveWhen,
-    NativeIdentityOrdering, ProjectRecord, Record, ResumeBinding, RuntimeRecord, SentContent,
-    SessionRecord, SessionTransaction, StoredInputRules, TransactionKind, WorkerProcess,
-    WorktreeBinding, WorktreeStatus,
+    NativeIdentityOrdering, PostCreate, ProjectRecord, Record, ResumeBinding, RuntimeRecord,
+    SentContent, SessionRecord, SessionTransaction, StoredInputRules, TransactionKind,
+    WorkerProcess, WorktreeBinding, WorktreeStatus,
 };
 use pohunek_native_session::{
     ExistenceCheckKind, NameMatch, NativeArg, NativeReferenceProvenance, SessionRefKind,
@@ -383,6 +383,7 @@ fn move_json() -> Value {
         "updated_at": "2026-01-01T00:00:01Z",
         "peer_acknowledged": true,
         "archived": true,
+        "post_create": "pending",
         "schema_version": STORE_SCHEMA_VERSION
     })
 }
@@ -415,11 +416,13 @@ fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
         updated_at: _,
         peer_acknowledged: _,
         archived: _,
+        post_create,
     } = record;
     let _: &MoveRole = role;
     let _: &MoveStep = step;
     let _: &MoveRequester = requested_by;
     let _: &Option<MoveOutcome> = outcome;
+    let _: &Option<PostCreate> = post_create;
     if let Some(MoveRequest {
         when,
         on_background,
@@ -986,6 +989,10 @@ fn persisted_enums() -> Vec<EnumEntry> {
     add(
         own("move.outcome"),
         unit_values!(MoveOutcome: Committed, Revoked),
+    );
+    add(
+        own("move.post_create"),
+        unit_values!(PostCreate: Pending, Started, Failed, Done),
     );
     registry
 }

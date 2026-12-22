@@ -1001,7 +1001,10 @@ impl WorktreeManager {
             search_path,
         );
         // pre-remove fires IN the worktree while it still exists.
-        if binding.path.is_dir() {
+        // A moved worktree that never ran `post-create` has nothing its
+        // remove hooks would undo.
+        let unprepared = self.awaits_post_create(&binding.session_id);
+        if binding.path.is_dir() && !unprepared {
             self.run_remove_hook(
                 HookEvent::PreRemove,
                 &binding.path,
@@ -1027,7 +1030,8 @@ impl WorktreeManager {
         // post-remove fires IN the repository (the worktree is gone). If the
         // repository itself is gone, skip with a warning rather than spawn in a
         // non-existent cwd.
-        if binding.repository.is_dir() {
+        if unprepared {
+        } else if binding.repository.is_dir() {
             self.run_remove_hook(
                 HookEvent::PostRemove,
                 &binding.repository,

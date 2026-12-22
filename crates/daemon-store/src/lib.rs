@@ -96,7 +96,7 @@ pub use launch_pin::LaunchPin;
 pub use legacy_binding::RecoveryOutcome;
 pub use moves::{
     BackgroundPolicy, CommitRefusal, CommitResult, MoveOutcome, MoveRecord, MoveRequest,
-    MoveRequester, MoveRole, MoveWhen, ResolveResult, SentContent,
+    MoveRequester, MoveRole, MoveWhen, PostCreate, ResolveResult, SentContent,
 };
 pub use profile_revision::{ProfileRevision, PROFILE_REVISION_BYTES};
 pub use project_id::project_id;

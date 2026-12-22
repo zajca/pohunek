@@ -87,6 +87,20 @@ pub struct MoveRequest {
     pub deadline_at: Option<String>,
 }
 
+/// Where the `post-create` of a worktree an import made stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostCreate {
+    /// It has not run.
+    Pending,
+    /// It was started; a daemon that finds this did not see it end.
+    Started,
+    /// A required hook did not succeed.
+    Failed,
+    /// It ran.
+    Done,
+}
+
 /// What the source sent, kept for archiving the conversation and for a move
 /// back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +177,10 @@ pub struct MoveRecord {
     /// Whether the conversation the source sent left the runtime's store.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// On a target whose import made a new worktree, where its `post-create`
+    /// stands; absent when it has none to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_create: Option<PostCreate>,
 }
 
 /// Result of [`Store::commit_move`].

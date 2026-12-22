@@ -374,6 +374,7 @@ impl SessionRegistry {
                 updated_at: now.clone(),
                 peer_acknowledged: false,
                 archived: false,
+                post_create: None,
             }),
         }
         // The conversation is back before the session can be resumed.

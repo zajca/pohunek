@@ -85,6 +85,7 @@ fn staged(fixture: &Fixture, move_id: &str, epoch_to: u64) -> MoveRecord {
         updated_at: NOW.to_owned(),
         peer_acknowledged: false,
         archived: false,
+        post_create: None,
     }
 }
 

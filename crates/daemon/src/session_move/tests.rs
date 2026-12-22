@@ -221,6 +221,7 @@ fn incoming(move_id: &str, outcome: Option<MoveOutcome>) -> MoveRecord {
         updated_at: "2026-12-22T00:00:00Z".to_owned(),
         peer_acknowledged: false,
         archived: false,
+        post_create: None,
     }
 }
 

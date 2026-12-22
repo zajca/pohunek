@@ -1,18 +1,23 @@
 //! The repository hook rules for a worktree another host moves here.
 //!
-//! A move runs no hook and carries no permission. The rules of `session.new`
-//! still say which scripts are off here and whether a required one stands in
-//! the way.
+//! A move carries no permission. The rules of `session.new` say which scripts
+//! are off here and whether a required one stands in the way; judging runs
+//! none. A worktree an import made gets its `post-create` after the commit,
+//! by the same rules.
 
 // Rust guideline compliant 2026-06-26
 
 use std::path::Path;
+use std::sync::Arc;
 
 use pohunek_service_config::repo_hooks::{self, Script};
-use protocol::{HandoverHookScript, RepoHookKind};
+use protocol::{HandoverHookScript, ProtocolError, RepoHookKind, SessionWarning};
 
-use super::{host_hook_script, HookEvent, WorktreeManager};
-use crate::store::ProjectRecord;
+use super::{
+    host_hook_script, repo_hook_permission, required_hook_error, run_hook_layers, HookContext,
+    HookEvent, RepoHookLayer, RequiredHookFailure, StderrTails, WorktreeManager,
+};
+use crate::store::{MoveRole, PostCreate, ProjectRecord, WorktreeBinding};
 
 /// What the hook rules of this host say about a moved worktree.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -93,5 +98,77 @@ impl WorktreeManager {
                 .then_some("hook_required_not_allowed"),
             off,
         }
+    }
+}
+
+impl WorktreeManager {
+    /// Runs the `post-create` hooks of a create for `binding`, the worktree a
+    /// move brought. Returns their warnings, and the error of a required hook
+    /// that did not succeed. Blocking.
+    pub(crate) fn run_moved_post_create(
+        &self,
+        binding: &WorktreeBinding,
+        layer: RepoHookLayer,
+        search_path: &crate::runtime::SearchPath,
+    ) -> (Vec<SessionWarning>, Option<ProtocolError>) {
+        let ctx = HookContext {
+            session_id: binding.session_id.clone(),
+            project_id: binding.project_id.clone(),
+            agent: binding.agent.clone(),
+            repo: Some(binding.repository.clone()),
+            worktree: Some(binding.path.clone()),
+            branch: Some(binding.branch.clone()),
+            base_branch: Some(binding.base_branch.clone()),
+            stop_reason: None,
+            activity: None,
+            repo_layer: layer,
+            permissions: Some(Arc::clone(&self.store)),
+            search_path: search_path.clone(),
+        };
+        let mut warnings = Vec::new();
+        let mut tails = Vec::new();
+        let failure = run_hook_layers(
+            HookEvent::PostCreate,
+            &binding.path,
+            &ctx,
+            self.hook_timeout,
+            self.config_dir.as_deref(),
+            &mut warnings,
+            self.hook_stderr.map(|capture| StderrTails {
+                capture,
+                tails: &mut tails,
+            }),
+            self.required_hooks.contains(&HookEvent::PostCreate),
+        );
+        let error = failure.map(|failure| match &failure {
+            RequiredHookFailure::NotAllowed { script, reason } => {
+                repo_hook_permission::required_not_allowed(
+                    HookEvent::PostCreate,
+                    script,
+                    reason,
+                    binding.project_id.as_deref(),
+                    &binding.branch,
+                )
+            }
+            RequiredHookFailure::Failed { .. } => required_hook_error(
+                HookEvent::PostCreate,
+                &failure,
+                tails.last().map(|tail| tail.text.as_str()),
+                (binding.branch.as_str(), None),
+            ),
+        });
+        (warnings, error)
+    }
+
+    /// Whether the worktree the latest incoming move made for `session_id`
+    /// never ran `post-create`.
+    pub(crate) fn awaits_post_create(&self, session_id: &str) -> bool {
+        self.store.load_moves().is_ok_and(|moves| {
+            moves
+                .into_iter()
+                .filter(|record| record.role == MoveRole::Target && record.session_id == session_id)
+                .max_by_key(|record| record.epoch_to)
+                .is_some_and(|record| record.post_create == Some(PostCreate::Pending))
+        })
     }
 }

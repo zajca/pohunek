@@ -64,7 +64,7 @@ pub(super) fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint 
     clippy::too_many_lines,
     reason = "one checkpoint: the source worktree, its conversation and the manifest naming both"
 )]
-fn capture_with(
+pub(super) fn capture_with(
     target: &Target,
     move_id: &str,
     epoch: u64,

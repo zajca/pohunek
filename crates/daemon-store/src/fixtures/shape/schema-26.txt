@@ -21,6 +21,11 @@ move.peer.label
 move.peer.overlay
 move.peer.peer_id
 move.peer_acknowledged
+move.post_create
+move.post_create=done
+move.post_create=failed
+move.post_create=pending
+move.post_create=started
 move.reason
 move.request
 move.request.deadline_at

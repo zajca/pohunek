@@ -467,6 +467,7 @@ impl SessionRegistry {
             updated_at: now,
             peer_acknowledged: false,
             archived: false,
+            post_create: None,
         };
         self.commit_move_step(None, &record).await?;
         Ok(record)
@@ -756,6 +757,7 @@ impl SessionRegistry {
             updated_at: now.clone(),
             peer_acknowledged: false,
             archived: false,
+            post_create: None,
         };
         let resolved = {
             let _persist = self.inner.persist_lock.lock().await;

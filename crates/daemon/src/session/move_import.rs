@@ -47,8 +47,8 @@ use crate::checkpoint::{
 use crate::runtime::environment::effective_variable;
 use crate::store::{
     CommitRefusal, CommitResult, Custody, DesiredState, LaunchCheckout, MoveOutcome, MoveRecord,
-    MoveRole, ResumeBinding, RuntimeRecord, SessionRecord, StoredInputRules, WorktreeBinding,
-    WorktreeStatus, STORE_SCHEMA_VERSION,
+    MoveRole, PostCreate, ResumeBinding, RuntimeRecord, SessionRecord, StoredInputRules,
+    WorktreeBinding, WorktreeStatus, STORE_SCHEMA_VERSION,
 };
 
 /// The file that names every change of an import.
@@ -78,6 +78,8 @@ struct Prepared {
 pub(crate) struct Staged {
     pub(crate) branch: String,
     pub(crate) renamed: bool,
+    /// Whether the import made the worktree, rather than updating a kept one.
+    pub(crate) new_worktree: bool,
 }
 
 fn refused(code: &'static str, message: impl Into<String>) -> ProtocolError {
@@ -387,6 +389,7 @@ impl SessionRegistry {
         // stays even when the write reports a failure.
         let mut record = record;
         record.step = MoveStep::Staged;
+        record.post_create = staged.new_worktree.then_some(PostCreate::Pending);
         record.updated_at = timestamp_now();
         self.write_incoming(record).await?;
         Ok(staged)
@@ -403,6 +406,7 @@ impl SessionRegistry {
             return Ok(Staged {
                 branch: prepared.worktree.branch,
                 renamed: prepared.renamed,
+                new_worktree: false,
             });
         }
         // A committed move keeps no files; the binding names the branch.
@@ -422,6 +426,7 @@ impl SessionRegistry {
                 Ok(Staged {
                     branch: binding.branch,
                     renamed: false,
+                    new_worktree: false,
                 })
             },
         )
@@ -490,6 +495,7 @@ impl SessionRegistry {
         let staged = Staged {
             branch: imported.branch.clone(),
             renamed: imported.renamed,
+            new_worktree: !imported.in_place,
         };
         blocking(move || write_durable(&directory, PREPARED_FILE, &prepared)).await?;
         Ok(staged)
@@ -1037,6 +1043,7 @@ impl SessionRegistry {
             }
             match Box::pin(self.resume(&id)).await {
                 Ok(_) => self.write_step(&id, move_id, MoveStep::Running, None).await,
+                Err(error) if error.code == "session_starting" => Ok(()),
                 Err(error) => {
                     tracing::warn!(
                         session_id = %id.0,

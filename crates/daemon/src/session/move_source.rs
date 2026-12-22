@@ -120,6 +120,16 @@ impl SessionRegistry {
         }
     }
 
+    /// [`Self::drive_move`] unless the move is carried out already.
+    pub(super) fn try_drive_move(&self, move_id: &str) -> Option<DrivenMove> {
+        self.driven()
+            .insert(move_id.to_owned())
+            .then(|| DrivenMove {
+                registry: self.clone(),
+                move_id: move_id.to_owned(),
+            })
+    }
+
     fn is_move_driven(&self, move_id: &str) -> bool {
         self.driven().contains(move_id)
     }

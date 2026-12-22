@@ -22,7 +22,7 @@ use crate::store::{MoveOutcome, MoveRole, Store};
 
 const SOURCE: &str = "h-a";
 
-fn session() -> SessionId {
+pub(super) fn session() -> SessionId {
     SessionId(SESSION.to_owned())
 }
 
@@ -42,7 +42,7 @@ fn overlays(peer_id: &str, address: IpAddr, port: u16) -> OverlayRegistry {
 }
 
 /// Serves `target` to the source, which its overlay lists as `peer-a`.
-async fn serve(target: &Target, stop: &CancellationToken) -> (String, u16) {
+pub(super) async fn serve(target: &Target, stop: &CancellationToken) -> (String, u16) {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(&target.root, fs::Permissions::from_mode(0o700)).expect("private root");
     private(
@@ -66,7 +66,7 @@ async fn serve(target: &Target, stop: &CancellationToken) -> (String, u16) {
 }
 
 /// The driver of `source`, whose `send` list names `host_id` as `peer-b`.
-fn driver(source: &Target, host_id: &str, port: u16) -> Driver {
+pub(super) fn driver(source: &Target, host_id: &str, port: u16) -> Driver {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(&source.root, fs::Permissions::from_mode(0o700)).expect("private root");
     private(
@@ -86,7 +86,7 @@ fn driver(source: &Target, host_id: &str, port: u16) -> Driver {
 
 /// Gives `source` a running session in a worktree of its own, with a
 /// conversation: one an earlier move brought to it.
-async fn with_session(source: &Target) {
+pub(super) async fn with_session(source: &Target) {
     let checkpoint = capture(source, "move-0000", 0);
     send(source, "move-0000", &checkpoint).await;
     stage(source, "move-0000", &checkpoint.digest)
@@ -115,7 +115,7 @@ fn codes(result: &SessionMoveResult) -> Vec<&str> {
 }
 
 /// The step the outgoing move `move_id` ends at.
-async fn ended(source: &Target, move_id: &str) -> MoveStep {
+pub(super) async fn ended(source: &Target, move_id: &str) -> MoveStep {
     wait_until("the move to end", || async {
         let record = record_of(source, move_id);
         assert_eq!(record.role, MoveRole::Source);

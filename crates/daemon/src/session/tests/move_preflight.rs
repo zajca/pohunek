@@ -158,6 +158,45 @@ impl Target {
         Self::configured(tag, JSON_TRUST, |_| {})
     }
 
+    /// A target with a host `post-create` hook that records each run in
+    /// `prepared` and fails while `fail` exists.
+    pub(super) fn with_host_post_create(tag: &str, required: bool) -> Self {
+        let target = Self::configured(tag, JSON_TRUST, |config| {
+            config.config_dir = config
+                .store_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(|root| root.join("config"));
+            if required {
+                config.hook_required = vec![RequiredHook::PostCreate];
+            }
+        });
+        let hooks = target.root.join("config/hooks");
+        fs::create_dir_all(&hooks).expect("hooks dir");
+        write_executable(
+            &hooks.join("post-create"),
+            &format!(
+                "#!/bin/sh\npwd >>'{prepared}'\n[ ! -e '{fail}' ]\n",
+                prepared = target.root.join("prepared").display(),
+                fail = target.root.join("fail").display()
+            ),
+        );
+        target
+    }
+
+    /// Admits the host `host_id`, which the overlay lists as `peer-a`, as a
+    /// source of this one.
+    pub(super) fn admit(&self, host_id: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let list = self.root.join("move.toml");
+        fs::write(
+            &list,
+            format!("[[receive]]\nhost_id = \"{host_id}\"\npeer = \"netbird:peer-a\"\n"),
+        )
+        .expect("write move.toml");
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o600)).expect("private move.toml");
+    }
+
     /// A target whose `hooks.required` lists `post-create`.
     pub(super) fn requiring_post_create(tag: &str) -> Self {
         Self::configured(tag, JSON_TRUST, |config| {

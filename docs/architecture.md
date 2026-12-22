@@ -2638,6 +2638,17 @@ reverted from that journal; a committed one never is. A target revokes a move
 that got no answer for `[move] max_age_days`, durably before it reverts
 anything; a source never gives up on its own.
 
+An import that made a new worktree owes its `post-create`: the host hook, and
+the repository hook only when the project allows it, by the rules of a create.
+It runs after the commit and before the agent first starts, never at
+`handover.stage`, and holds no lock. The move record says whether it is
+`pending`, `started`, `done` or `failed`. A required hook that fails leaves the
+move `start_failed` and the session on the target, and the next resume runs it
+again; one a daemon restart interrupted runs again on that resume and the
+session warns of it. A hook that is not required only warns. A kept worktree
+owes none. Removing a worktree whose `post-create` never ran runs no remove
+hook.
+
 `handover.resolve` and `handover.supersede` are also served, without a listing,
 to the peer the record of that move names, with equal `HostId` and overlay peer
 id: removing a host does not strand the moves already made with it.

@@ -579,6 +579,9 @@ impl SessionRegistry {
         recovery_note: Option<bool>,
     ) -> Result<SessionInfo, ProtocolError> {
         self.ensure_not_external(id).await?;
+        // A moved session whose worktree still owes its `post-create` runs it
+        // before its agent starts.
+        let prepared = self.run_moved_post_create(id).await?;
         // The resume resolves and launches on the `PATH` the manager holds now,
         // and every step of it runs on this one snapshot.
         let search_path = self.refreshed_search_path().await;
@@ -633,6 +636,7 @@ impl SessionRegistry {
                 return Err(error);
             }
         };
+        let info = self.note_moved_post_create(info, prepared).await;
         self.persist_resume_binding(&info.id).await;
         Ok(info)
     }

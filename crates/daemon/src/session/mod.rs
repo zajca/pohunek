@@ -157,6 +157,7 @@ mod detector;
 mod move_archive;
 mod move_departure;
 mod move_import;
+mod move_post_create;
 mod move_preflight;
 pub(crate) use move_preflight::launch_args_digest;
 mod move_record;
