@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-11-15
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use protocol::{ProjectRemoveResult, ProtocolError, SessionId, WorktreeRemoveResult};
@@ -11,7 +11,7 @@ use tracing::warn;
 
 use super::rights::descends_from;
 use super::{runtime_error, SessionRegistry};
-use crate::worktree::{canonical_or_original, PruneRequest, RemoveOne};
+use crate::worktree::{canonical_or_original, PruneRequest, RemovalLimit, RemoveOne};
 
 /// Why a removal did not happen.
 #[derive(Debug)]
@@ -74,20 +74,30 @@ impl SessionRegistry {
             .map_err(RemovalError::unlimited)
     }
 
-    /// The sessions whose worktrees the tree of `caller` may delete: itself and
-    /// its descendants along `spawned_by`. A worktree of the caller's own
-    /// session stays subject to the live-session refusal. A session the
-    /// registry no longer holds is in no tree.
-    async fn removable_by(&self, caller: &SessionId) -> HashSet<String> {
+    /// What the tree of `caller` may delete: the worktrees of itself and its
+    /// descendants along `spawned_by`, unless a session outside that tree records
+    /// one as its `worktree_path`. A worktree of the caller's own session stays subject to the
+    /// live-session refusal. A session the registry no longer holds is in no
+    /// tree.
+    async fn removal_limit(&self, caller: &SessionId) -> RemovalLimit {
         let sessions = self.inner.sessions.read().await;
-        sessions
-            .keys()
-            .filter(|id| {
-                *id == caller
-                    || descends_from(|id| sessions.get(id).map(|entry| &entry.info), id, caller)
-            })
-            .map(|id| id.0.clone())
-            .collect()
+        let mut limit = RemovalLimit::default();
+        let mut outside = HashMap::new();
+        for (id, entry) in sessions.iter() {
+            let in_tree = id == caller
+                || descends_from(|id| sessions.get(id).map(|held| &held.info), id, caller);
+            if in_tree {
+                limit.sessions.insert(id.0.clone());
+            } else if let Some(path) = &entry.info.worktree_path {
+                outside.insert(path.clone(), id.0.clone());
+            }
+        }
+        drop(sessions);
+        limit.held = outside
+            .into_iter()
+            .map(|(path, id)| (canonical_or_original(&path), id))
+            .collect();
+        limit
     }
 
     /// [`Self::remove_project`] for the process tree of `caller`; `None` is the
@@ -120,7 +130,7 @@ impl SessionRegistry {
         };
         let worktree = self.inner.worktree.clone();
         let within = match caller {
-            Some(caller) => Some(self.removable_by(caller).await),
+            Some(caller) => Some(self.removal_limit(caller).await),
             None => None,
         };
         // Gather the worktree paths of LIVE sessions up front (the session map is
@@ -246,30 +256,26 @@ impl SessionRegistry {
             .into());
         };
         let within = match caller {
-            Some(caller) => Some(self.removable_by(caller).await),
+            Some(caller) => Some(self.removal_limit(caller).await),
             None => None,
         };
         let target = canonical_or_original(path);
-        let users: Vec<(String, bool)> = self
-            .list_raw()
-            .await
-            .into_iter()
-            .filter_map(|session| {
-                let used = canonical_or_original(session.worktree_path.as_ref()?) == target;
-                used.then(|| (session.id.0.clone(), session.state.is_terminal()))
-            })
-            .collect();
         // The caller limit is checked first: a refused caller learns nothing
         // about whether the worktree is in use.
-        if let Some(allowed) = &within {
-            if let Some((owner, _)) = users.iter().find(|(id, _)| !allowed.contains(id)) {
-                return Err(RemovalError::Outside(owner.clone()));
-            }
+        if let Some(owner) = within.as_ref().and_then(|limit| limit.held.get(&target)) {
+            return Err(RemovalError::Outside(owner.clone()));
         }
         // Refuse to remove a worktree a live (non-terminal) session still uses —
         // matching the prune's live-session skip, but surfaced as a hard error
         // for a targeted single-worktree removal instead of a silent skip.
-        if users.iter().any(|(_, terminal)| !terminal) {
+        let in_use = self
+            .list_raw()
+            .await
+            .into_iter()
+            .filter(|session| !session.state.is_terminal())
+            .filter_map(|session| session.worktree_path)
+            .any(|worktree_path| canonical_or_original(&worktree_path) == target);
+        if in_use {
             return Err(ProtocolError::worktree_in_use().into());
         }
         let path = path.to_owned();

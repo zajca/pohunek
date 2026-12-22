@@ -2848,7 +2848,7 @@ that remain are cheap, free-by-default, or inherited:
   |---|---|---|
   | Read-only | methods that change nothing | allowed |
   | Session target | session lifecycle, input, resize, metadata and attach methods | descendants, plus input to the parent |
-  | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | records and worktrees of X and its descendants |
+  | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
   | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
   | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
   | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
@@ -2858,7 +2858,8 @@ that remain are cheap, free-by-default, or inherited:
   caller; `Owner` and `OwnerShell` pass them all. A session whose profile sets
   no limit keeps the host-mutating methods. A worktree removal is refused as a
   whole, before anything is deleted, when a session holding one of the affected
-  worktrees is neither X nor its descendant, or is no longer registered.
+  worktrees (as its owner or through its `worktree_path`) is neither X nor its descendant,
+  or the owner is no longer registered.
 
   A `Session(X)` caller may mutate a session only when it is a descendant of
   X along `spawned_by` (children, their children, so `session rm --with-children`

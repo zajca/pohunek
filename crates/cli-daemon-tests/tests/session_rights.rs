@@ -1579,65 +1579,112 @@ fn spawn_on_branch(
     (id, path)
 }
 
-/// `worktree.remove` and a pruning `project.remove` from inside a session
-/// reach only the worktrees of that session's descendants.
+/// One `worktree.remove` request for `path`.
+fn worktree_remove_request(path: &str) -> String {
+    serde_json::json!({
+        "v": version_range(), "id": "rights-worktree",
+        "method": protocol::method::WORKTREE_REMOVE,
+        "params": {"path": path},
+    })
+    .to_string()
+}
+
+/// Asserts that an audit line of `method` names `owner`.
+fn assert_refusal_of(scenario: &Scenario, method: &str, owner: &str) {
+    let audit = scenario.refusals();
+    assert!(
+        audit
+            .iter()
+            .any(|line| line.contains(method) && line.contains(owner)),
+        "{method} names the owning session {owner}: {audit:?}"
+    );
+}
+
+/// `worktree.remove` from inside a session reaches only the worktrees of that
+/// session's descendants.
 #[test]
 fn a_session_removes_only_the_worktrees_of_its_own_tree() {
     let scenario = Scenario::start();
     let repo = repository(&scenario);
     let lead = scenario.spawn(AGENT_PROFILE, "lead", None);
     let (child, child_tree) = spawn_on_branch(&scenario, &repo, "child", Some(&lead));
-    let (second, second_tree) = spawn_on_branch(&scenario, &repo, "second", Some(&lead));
     let (other, other_tree) = spawn_on_branch(&scenario, &repo, "other", None);
-    for id in [&child, &second, &other] {
+    for id in [&child, &other] {
         scenario.host.stop_session(id);
     }
-    let remove = |path: &str| {
-        serde_json::json!({
-            "v": version_range(), "id": "rights-worktree",
-            "method": protocol::method::WORKTREE_REMOVE,
-            "params": {"path": path},
-        })
-        .to_string()
-    };
 
-    let reply = session_exchange(&scenario, &lead, &remove(&other_tree));
+    let reply = session_exchange(&scenario, &lead, &worktree_remove_request(&other_tree));
     assert!(reply.contains("session_right_denied"), "{reply}");
     assert!(reply.contains("reason=not_descendant"), "{reply}");
     assert!(Path::new(&other_tree).exists(), "the worktree is kept");
+    assert_refusal_of(&scenario, "worktree.remove", &other);
 
-    // A prune that would reach one foreign worktree removes none.
+    let reply = session_exchange(&scenario, &lead, &worktree_remove_request(&child_tree));
+    assert!(reply.contains("\"removed\":true"), "{reply}");
+    assert!(!Path::new(&child_tree).exists());
+
+    let owner = owner_request(&scenario, &worktree_remove_request(&other_tree));
+    assert_eq!(owner["ok"]["removed"], true, "{owner}");
+    scenario.finish();
+}
+
+/// A pruning `project.remove` from inside a session removes nothing while one
+/// worktree of the project is owned or used by a session outside its tree.
+#[test]
+fn a_session_prunes_a_project_only_within_its_own_tree() {
+    let scenario = Scenario::start();
+    let repo = repository(&scenario);
+    let lead = scenario.spawn(AGENT_PROFILE, "lead", None);
+    let (child, child_tree) = spawn_on_branch(&scenario, &repo, "child", Some(&lead));
+    let (other, other_tree) = spawn_on_branch(&scenario, &repo, "other", None);
+    for id in [&child, &other] {
+        scenario.host.stop_session(id);
+    }
     let projects = scenario.host.ok(&["project", "list"]);
     let project = projects[0]["id"]
         .as_str()
         .unwrap_or_else(|| panic!("the repository is a project: {projects}"))
         .to_owned();
     let prune = format!("project rm {project} --prune-worktrees --json");
+    let kept = |trees: &[&String]| {
+        for tree in trees {
+            assert!(Path::new(tree).exists(), "{tree} is kept");
+        }
+        let listed = scenario.host.ok(&["project", "list"]);
+        assert_eq!(listed[0]["id"].as_str(), Some(project.as_str()), "{listed}");
+    };
+
+    // A worktree owned outside the tree.
     let refused = scenario.inside(&lead, &prune);
     assert_denied(&refused, "not_descendant");
-    for tree in [&child_tree, &second_tree, &other_tree] {
-        assert!(Path::new(tree).exists(), "{tree} is kept");
-    }
-    let audit = scenario.refusals();
-    for method in ["worktree.remove", "project.remove"] {
-        assert!(
-            audit
-                .iter()
-                .any(|line| line.contains(method) && line.contains(&other)),
-            "{method} names the owning session: {audit:?}"
-        );
-    }
+    kept(&[&child_tree, &other_tree]);
+    assert_refusal_of(&scenario, "project.remove", &other);
 
-    let reply = session_exchange(&scenario, &lead, &remove(&child_tree));
-    assert!(reply.contains("\"removed\":true"), "{reply}");
-    assert!(!Path::new(&child_tree).exists());
-
-    // The owner removes the foreign worktree; what is left is the lead's own
-    // tree, which the lead may prune.
-    let owner = owner_request(&scenario, &remove(&other_tree));
+    // A worktree of the tree that a session outside it uses.
+    let owner = owner_request(&scenario, &worktree_remove_request(&other_tree));
     assert_eq!(owner["ok"]["removed"], true, "{owner}");
+    // A stopped session outside the tree that moved into the child's worktree,
+    // which its terminal reports with an OSC 7 directory change.
+    let visitor = scenario.spawn(AGENT_PROFILE, "visitor", None);
+    let frame = scenario.results.join("visitor-cwd.osc");
+    fs::write(&frame, format!("\x1b]7;file://{child_tree}\x07\n")).expect("write the frame");
+    scenario.send(&visitor, &format!("show:{}", frame.display()));
+    poll_until("the visitor to be associated with the worktree", || {
+        (scenario.state(&visitor)["worktree_path"].as_str() == Some(child_tree.as_str()))
+            .then_some(())
+    });
+    scenario.host.stop_session(&visitor);
+    let refused = scenario.inside(&lead, &prune);
+    assert_denied(&refused, "not_descendant");
+    kept(&[&child_tree]);
+    assert_refusal_of(&scenario, "project.remove", &visitor);
+    let reply = session_exchange(&scenario, &lead, &worktree_remove_request(&child_tree));
+    assert!(reply.contains("reason=not_descendant"), "{reply}");
+
+    // Only the lead's own tree is left.
+    scenario.host.ok(&["session", "rm", &visitor]);
     let pruned = scenario.inside(&lead, &prune);
     assert_eq!(pruned.0, 0, "{}", pruned.1);
-    assert!(!Path::new(&second_tree).exists());
+    assert!(!Path::new(&child_tree).exists());
     scenario.finish();
 }

@@ -1,13 +1,14 @@
 //! Removal of pohunek-owned worktrees on request: `project rm
 //! --prune-worktrees` and `worktree.remove`.
 //!
-//! A removal can be limited to the worktrees of a set of sessions. The check
-//! reads the same bindings the removal deletes, and a binding outside the set
-//! refuses the whole request before anything is deleted.
+//! A removal can be limited to the worktrees of a set of sessions (see
+//! [`RemovalLimit`]). The check reads the same bindings the removal deletes, and
+//! one worktree outside the limit refuses the whole request before anything is
+//! deleted.
 
 // Rust guideline compliant 2026-11-15
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use protocol::{ProtocolError, SessionWarning};
@@ -16,13 +17,23 @@ use tracing::warn;
 use super::{canonical_or_original, store_error, ProjectPrune, WorktreeManager};
 use crate::store::{StoreMutation, WorktreeBinding};
 
+/// Which worktrees a caller's session tree may delete.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RemovalLimit {
+    /// The sessions of the caller's tree.
+    pub(crate) sessions: HashSet<String>,
+    /// The canonical `worktree_path` of each session outside the tree, with
+    /// that session's id.
+    pub(crate) held: HashMap<PathBuf, String>,
+}
+
 /// Which project a prune removes, and whose worktrees it may delete.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PruneRequest<'a> {
     /// The project whose owned worktrees are pruned.
     pub(crate) project_id: &'a str,
-    /// The session ids whose worktrees may be deleted; `None` is any.
-    pub(crate) within: Option<&'a HashSet<String>>,
+    /// What the caller may delete; `None` is any worktree.
+    pub(crate) within: Option<&'a RemovalLimit>,
 }
 
 impl<'a> From<&'a str> for PruneRequest<'a> {
@@ -51,16 +62,20 @@ pub(crate) enum RemoveOne {
     Outside(String),
 }
 
-/// The session of the first binding whose owner `within` does not hold.
-fn outside<'a>(
-    bindings: impl IntoIterator<Item = &'a WorktreeBinding>,
-    within: Option<&HashSet<String>>,
-) -> Option<String> {
-    let allowed = within?;
-    bindings
-        .into_iter()
-        .find(|binding| !allowed.contains(&binding.session_id))
-        .map(|binding| binding.session_id.clone())
+/// The session outside `within` that owns one of the worktrees of `bindings`
+/// or records it as its `worktree_path`.
+fn outside(bindings: &[WorktreeBinding], within: Option<&RemovalLimit>) -> Option<String> {
+    let limit = within?;
+    bindings.iter().find_map(|binding| {
+        if limit.sessions.contains(&binding.session_id) {
+            limit
+                .held
+                .get(&canonical_or_original(&binding.path))
+                .cloned()
+        } else {
+            Some(binding.session_id.clone())
+        }
+    })
 }
 
 impl WorktreeManager {
@@ -72,9 +87,9 @@ impl WorktreeManager {
     /// so the main checkout and any worktree pohunek did not create are never
     /// removed. Returns the count removed and the canonical paths skipped.
     ///
-    /// When [`PruneRequest::within`] is set and any binding of the project,
-    /// skipped or not, belongs to another session, nothing is removed and
-    /// [`ProjectPrune::outside`] names that session.
+    /// When [`PruneRequest::within`] is set and any worktree of the project,
+    /// skipped or not, is owned or used by a session outside it, nothing is
+    /// removed and [`ProjectPrune::outside`] names that session.
     ///
     /// Best-effort by design — a `git worktree remove` failure is logged and the
     /// binding is still dropped so a half-removed tree does not wedge the prune.
@@ -148,7 +163,7 @@ impl WorktreeManager {
     /// responsible for refusing a worktree a live session still uses (this layer
     /// has no view of the session map).
     ///
-    /// When `within` is set and any session that binds the path is not in it,
+    /// When `within` is set and a session outside it binds the path or records it,
     /// the result is [`RemoveOne::Outside`] and nothing is removed.
     ///
     /// # Errors
@@ -159,7 +174,7 @@ impl WorktreeManager {
     pub(crate) fn remove_one(
         &self,
         path: &Path,
-        within: Option<&HashSet<String>>,
+        within: Option<&RemovalLimit>,
         search_path: &crate::runtime::SearchPath,
         warnings: &mut Vec<SessionWarning>,
     ) -> Result<RemoveOne, ProtocolError> {

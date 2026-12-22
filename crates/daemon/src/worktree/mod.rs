@@ -66,7 +66,7 @@ pub(crate) use fetch_ref::check_session_fetch_request;
 use fetch_ref::delete_session_fetched_ref;
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
-pub(crate) use removal::{PruneRequest, RemoveOne};
+pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{
     git_config_count, git_hooks_env_conflict, git_hooks_off_pairs, host_hook_scripts, RepoHookLayer,
