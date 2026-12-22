@@ -21,7 +21,7 @@ use tracing::warn;
 
 use super::peer::{call_error, PeerLinks};
 use crate::governance::{HostGovernanceError, HostGovernanceService};
-use crate::session::{OwnerClaim, PendingNotice, SessionRegistry, UnsettledMove};
+use crate::session::{Owed, OwnerClaim, PendingNotice, SessionRegistry, UnsettledMove};
 use crate::shutdown::{DaemonShutdown, Stage};
 use crate::store::MoveOutcome;
 
@@ -124,13 +124,15 @@ impl Settler {
     async fn resolve(&self, unsettled: &UnsettledMove) -> bool {
         let settled = async {
             let mut peer = self.peers.connect(&unsettled.peer, self.budget()).await?;
+            let ask = |received: bool| HandoverResolveParams {
+                move_id: unsettled.move_id.clone(),
+                session_id: SessionId(unsettled.session_id.clone()),
+                source_host_id: self.host_id.clone(),
+                epoch_to: unsettled.epoch_to,
+                received,
+            };
             let answer = peer
-                .call::<method::HandoverResolve>(HandoverResolveParams {
-                    move_id: unsettled.move_id.clone(),
-                    session_id: SessionId(unsettled.session_id.clone()),
-                    source_host_id: self.host_id.clone(),
-                    epoch_to: unsettled.epoch_to,
-                })
+                .call::<method::HandoverResolve>(ask(unsettled.owed == Owed::Receipt))
                 .await
                 .map_err(call_error)?;
             let Some(outcome) = answer.outcome else {
@@ -140,19 +142,32 @@ impl Settler {
                 HandoverOutcome::Committed => MoveOutcome::Committed,
                 HandoverOutcome::Revoked => MoveOutcome::Revoked,
             };
-            if unsettled.releasing {
-                self.sessions
-                    .resolve_source_move(&unsettled.move_id, outcome)
-                    .await?;
-            } else if outcome == MoveOutcome::Revoked {
-                self.sessions.acknowledge_move(&unsettled.move_id).await?;
-            } else {
-                warn!(
-                    move_id = %unsettled.move_id,
-                    "the target reports a commit this host never sent; take the session back \
-                     on the host that shall keep it"
-                );
-                return Ok(false);
+            match (unsettled.owed, outcome) {
+                (Owed::Outcome, _) => {
+                    self.sessions
+                        .resolve_source_move(&unsettled.move_id, outcome)
+                        .await?;
+                    if outcome == MoveOutcome::Committed {
+                        peer.call::<method::HandoverResolve>(ask(true))
+                            .await
+                            .map_err(call_error)?;
+                        self.sessions.record_receipt(&unsettled.move_id).await?;
+                    }
+                }
+                (Owed::Receipt, MoveOutcome::Committed) => {
+                    self.sessions.record_receipt(&unsettled.move_id).await?;
+                }
+                (Owed::Revocation, MoveOutcome::Revoked) => {
+                    self.sessions.acknowledge_move(&unsettled.move_id).await?;
+                }
+                (Owed::Receipt | Owed::Revocation, _) => {
+                    warn!(
+                        move_id = %unsettled.move_id,
+                        "the target's answer contradicts this host's record; take the session \
+                         back on the host that shall keep it"
+                    );
+                    return Ok(false);
+                }
             }
             Ok::<_, protocol::ProtocolError>(true)
         };

@@ -411,6 +411,20 @@ async fn a_live_idle_agent_is_stopped_and_starts_on_the_target() {
         .expect("a move");
     assert_eq!(ended(&source, &moved).await, MoveStep::Away);
     assert!(!running(&source).await, "the source agent still runs");
+    // The answered commit still owes the target the word that it arrived,
+    // which the settlement carries once the driver let go.
+    source.registry.wait_for_driver(&moved).await;
+    assert!(!record_of(&target, &moved).peer_acknowledged);
+    let settler = Settler::new(
+        source.registry.clone(),
+        PeerLinks::new(overlays("peer-b", IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+        SOURCE.to_owned(),
+    );
+    wait_until("the receipt to arrive", || async {
+        (!Box::pin(settler.pass()).await).then_some(())
+    })
+    .await;
+    assert!(record_of(&target, &moved).peer_acknowledged);
     assert_eq!(started(&target, &moved).await, MoveStep::Running);
     wait_for_file_contains(&target.root.join("resumed"), REFERENCE).await;
     assert!(running(&target).await);
@@ -666,6 +680,8 @@ async fn a_commit_that_loses(lost: Lost, tag: &str) {
             assert!(!running(&source).await, "two agents");
             assert_eq!(launches(&source), 1);
             assert_eq!(launches(&target), 1);
+            assert!(record_of(&source, &moved).peer_acknowledged);
+            assert!(record_of(&target, &moved).peer_acknowledged);
             target.registry.stop(&session()).await.expect("stop");
         }
         Lost::Request => {

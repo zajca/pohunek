@@ -8,9 +8,20 @@ use protocol::{HostRef, MoveStep, ProtocolError, SessionId};
 
 use super::custody::custody_is_of;
 use super::{timestamp_now, SessionRegistry};
-use crate::store::{BackgroundPolicy, MoveRole};
+use crate::store::{BackgroundPolicy, MoveOutcome, MoveRecord, MoveRole};
 
-/// A source move whose target has not answered.
+/// What a source move still needs from its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owed {
+    /// Who owns the session: a commit may have been sent, and custody waits.
+    Outcome,
+    /// That the move given up after content was sent is revoked there.
+    Revocation,
+    /// That the target learns this host recorded its commit.
+    Receipt,
+}
+
+/// A source move whose target has something to answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsettledMove {
     /// The move.
@@ -21,10 +32,15 @@ pub struct UnsettledMove {
     pub peer: HostRef,
     /// Ownership epoch the commit would establish.
     pub epoch_to: u64,
-    /// Whether a commit may have been sent, so custody waits for the answer.
-    /// Otherwise the move was given up after content was sent and the target
-    /// only has to learn that.
-    pub releasing: bool,
+    /// What the target is asked for.
+    pub owed: Owed,
+}
+
+/// Whether the target still has to learn that this host knows of the commit.
+fn owes_receipt(record: &MoveRecord) -> bool {
+    record.outcome == Some(MoveOutcome::Committed)
+        && !record.peer_acknowledged
+        && record.notice_epoch.is_none()
 }
 
 impl SessionRegistry {
@@ -46,19 +62,47 @@ impl SessionRegistry {
                 if self.is_move_driven(&record.move_id) {
                     return None;
                 }
-                let releasing = record.step == MoveStep::Releasing;
-                let given_up = record.step == MoveStep::RolledBack
-                    && record.sent.is_some()
-                    && !record.peer_acknowledged;
-                (releasing || given_up).then_some(UnsettledMove {
+                let owed = match record.step {
+                    MoveStep::Releasing => Owed::Outcome,
+                    MoveStep::RolledBack if record.sent.is_some() && !record.peer_acknowledged => {
+                        Owed::Revocation
+                    }
+                    MoveStep::Away if owes_receipt(&record) => Owed::Receipt,
+                    _ => return None,
+                };
+                Some(UnsettledMove {
                     move_id: record.move_id,
                     session_id: record.session_id,
                     peer: record.peer,
                     epoch_to: record.epoch_to,
-                    releasing,
+                    owed,
                 })
             })
             .collect())
+    }
+
+    /// Records, on either end of the committed move `move_id`, that the other
+    /// end knows of the commit. A record that carries a notice keeps it: its
+    /// delivery is what is acknowledged then.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub async fn record_receipt(&self, move_id: &str) -> Result<(), ProtocolError> {
+        let Some(record) = self.find_move(move_id).await? else {
+            return Ok(());
+        };
+        let _guard = self
+            .lock_lifecycle(&SessionId(record.session_id.clone()))
+            .await;
+        let Some(mut record) = self.find_move(move_id).await? else {
+            return Ok(());
+        };
+        if record.peer_acknowledged || record.notice_epoch.is_some() {
+            return Ok(());
+        }
+        record.peer_acknowledged = true;
+        self.commit_move_step(None, &record).await
     }
 
     /// Removes what a move the settlement ended had staged here.

@@ -22,4 +22,9 @@ export type HandoverResolveParams = {
    * Ownership epoch the commit would establish.
    */
   epoch_to: bigint;
+  /**
+   * The source has recorded that the move committed, so the target may
+   * drop its record of the move once it is old enough.
+   */
+  received?: boolean;
 };

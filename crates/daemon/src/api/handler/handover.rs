@@ -220,6 +220,9 @@ pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonSta
             }
             None => {}
         }
+        if params.received && outcome == Some(HandoverOutcome::Committed) {
+            state.sessions.record_receipt(&params.move_id).await?;
+        }
         Ok(HandoverResolveResult { outcome })
     };
     respond(request, resolved.await)

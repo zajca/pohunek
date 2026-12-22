@@ -69,7 +69,7 @@
 use custody::CustodyUse;
 pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
 pub(crate) use move_departure::{prefix_digest, Departing, Departure, OutgoingPart};
-pub use move_source::UnsettledMove;
+pub use move_source::{Owed, UnsettledMove};
 pub(crate) use move_stream::{content_error, OpenStream, MOVE_STREAM_PREFIX};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;

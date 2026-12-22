@@ -171,5 +171,17 @@ async fn a_releasing_move_waits_for_the_target_and_follows_its_answer() {
     let settler = Settler::new(rig.registry.clone(), links_to(port), SOURCE.to_owned());
     assert!(!settler.pass().await);
     assert_eq!(custody(&rig), (CustodyState::Away, 1));
+    // Each end learns that the other knows of the commit.
+    for (end, path) in [
+        ("source", rig.store_path()),
+        ("target", target.config.path().join("metadata.jsonl")),
+    ] {
+        let recorded = Store::new(path)
+            .load_move("m-1")
+            .expect("moves")
+            .expect("the move");
+        assert!(recorded.peer_acknowledged, "{end}");
+    }
+    assert!(!settler.pass().await, "nothing is asked again");
     stop.cancel();
 }

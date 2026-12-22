@@ -122,6 +122,11 @@ pub struct HandoverResolveParams {
     pub source_host_id: String,
     /// Ownership epoch the commit would establish.
     pub epoch_to: u64,
+    /// The source has recorded that the move committed, so the target may
+    /// drop its record of the move once it is old enough.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub received: bool,
 }
 
 /// Result of `handover.resolve`.

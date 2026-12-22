@@ -664,8 +664,9 @@ impl SessionRegistry {
                 return Err(move_error(format!("move {move_id} is not releasing")));
             }
             let ours = custody_is_of(self.entry_custody(&id).await?.as_ref(), &record);
-            // The answer is the target's own: it knows how the move ended.
-            record.peer_acknowledged = true;
+            // The target knows a revocation, which is its own answer. Of a
+            // commit it still has to learn that this host recorded it.
+            record.peer_acknowledged = outcome == MoveOutcome::Revoked;
             if outcome == MoveOutcome::Revoked {
                 self.commit_rollback(record, "revoked_by_target").await?;
             } else {
