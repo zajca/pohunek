@@ -6291,7 +6291,7 @@ fn error_details_appear_only_on_command_failed_and_stay_forward_compatible() {
 fn notification_project_and_quarantine_enums_are_tolerant_only_on_the_client() {
     use protocol::{
         NotificationSeverity, NotificationStatus, ProjectSource, PromptLayer, ProviderKind,
-        QuarantineReason,
+        QuarantineReason, RepoHookKind,
     };
 
     TolerantEnum {
@@ -6337,6 +6337,15 @@ fn notification_project_and_quarantine_enums_are_tolerant_only_on_the_client() {
         unknown_wire: "unknown",
     }
     .check("ProviderKind");
+    TolerantEnum {
+        known: RepoHookKind::ALL
+            .into_iter()
+            .map(|kind| (kind.as_str(), kind))
+            .collect(),
+        unknown: RepoHookKind::Unknown,
+        unknown_wire: "unknown",
+    }
+    .check("RepoHookKind");
     TolerantEnum {
         known: vec![
             ("in_repo", PromptLayer::InRepo),

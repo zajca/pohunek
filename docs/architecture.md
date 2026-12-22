@@ -3083,7 +3083,7 @@ never `unreachable!()`.
 | `PackageFault`, `PackageSelectionBlockReason`, `PackageInstallStatus` | display | | done |
 | `CommandExposure` | safe | read as the widest exposure (`peers`) wherever it is shown for consent | [#1690](https://github.com/zajca/pohunek/issues/1690) |
 | `PackageFindingKind` | display | the finding is kept, so the doctor exit stays non-zero | done |
-| `NotificationSeverity`, `ProjectSource`, `ProviderKind`, `PromptLayer`, `ConceptType`, `QuarantineReason` | display | `ProviderKind::Unknown` is never the `none` kind; an unknown `ConceptType` decodes as unknown and the launch continues | done |
+| `NotificationSeverity`, `ProjectSource`, `ProviderKind`, `PromptLayer`, `ConceptType`, `QuarantineReason`, `RepoHookKind` | display | `ProviderKind::Unknown` is never the `none` kind; an unknown `ConceptType` decodes as unknown and the launch continues | done |
 | `NotificationStatus` | safe | never matches `--unread` or `--status` filters | done |
 | `NotificationKind` | safe | a record of an unknown kind is listed as `unknown` and never matches `--kind`; the daemon never emits `turn_completed`, `session_finished`, `error` or `system`, which only older records and clients carry | done |
 | `ConceptIntent` | drop | an unknown element is dropped from `intents` | done |

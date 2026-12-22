@@ -146,6 +146,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         from: 23,
         apply: migrate_v23_to_v24,
     },
+    Migration {
+        from: 24,
+        apply: migrate_v24_to_v25,
+    },
 ];
 
 /// Schema the [`legacy_binding`] step upgrades from.
@@ -361,6 +365,13 @@ fn migrate_v22_to_v23(_record: &mut Map<String, Value>) {}
 /// A warning recorded under schema 23 never carries the kind; it reads as it
 /// always did. The step changes nothing.
 fn migrate_v23_to_v24(_record: &mut Map<String, Value>) {}
+
+/// Schema 24 to 25: a project record may hold the owner's repository hook
+/// permission and the set of scripts its last notice announced.
+///
+/// A record written under schema 24 holds neither, so no script of it is
+/// allowed. The step changes nothing.
+fn migrate_v24_to_v25(_record: &mut Map<String, Value>) {}
 
 /// Removes the fork keys from one native launch spec.
 #[expect(
