@@ -7,7 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use pohunek_daemon::sandbox_host::SandboxHostConfig;
+use pohunek_daemon::sandbox_host::{MachineSize, SandboxHost, SandboxHostConfig, Work};
+use pohunek_sandbox::Checkout;
 use protocol::{method, DaemonDoctorResult, DoctorStatus, SandboxSetupState, SandboxStatus};
 use serde_json::json;
 use tokio::net::UnixStream;
@@ -31,6 +32,11 @@ fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostC
         directory: directory.join("sandbox"),
         supervisor,
         guest,
+        machine: MachineSize {
+            cpus: 1,
+            memory_mib: 512,
+            disk_mib: 256,
+        },
     }
 }
 
@@ -56,6 +62,73 @@ async fn a_daemon_without_the_sandbox_or_its_programs_installs_nothing() {
     assert!(what.contains(&absent.display().to_string()), "{what}");
     assert!(status.remedy.is_some() && status.downloads.is_empty());
     assert!(!directory.path().join("sandbox").exists());
+}
+
+/// An instance for a repository: its seed holds the base commit's history and
+/// nothing else of the repository.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn instance_for_a_repository(directory: &Path, config: SandboxHostConfig) {
+    let repository = directory.join("repository");
+    std::fs::create_dir(&repository).expect("create the repository");
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args([
+                "-c",
+                "user.name=Owner",
+                "-c",
+                "user.email=owner@example.invalid",
+            ])
+            .args(arguments)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .expect("text")
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-q", "-b", "other"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+    let elsewhere = git(&["rev-parse", "HEAD"]);
+    let work = Work {
+        repository: repository.clone(),
+        checkout: Checkout {
+            path: "/home/owner/work".to_owned(),
+            commit: base.clone(),
+            branch: "sandbox/scenario".to_owned(),
+            author_name: "Owner".to_owned(),
+            author_email: "owner@example.invalid".to_owned(),
+        },
+    };
+    let host = SandboxHost::new(config);
+    let prepared = host
+        .prepare("s-01PREPARED", &work)
+        .await
+        .expect("prepare an instance");
+    assert_eq!(prepared.launch.instance, "s-01PREPARED");
+    assert_eq!(
+        prepared.launch.arguments.first().map(String::as_str),
+        Some("run")
+    );
+    let seed = directory.join("sandbox/seeds").join(format!("{base}.git"));
+    let has = |object: &str| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&seed)
+            .args(["cat-file", "-e", object])
+            .status()
+            .expect("run git")
+            .success()
+    };
+    assert!(has(&base), "the base commit is in the seed");
+    assert!(!has(&elsewhere), "nothing else is");
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -85,7 +158,7 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
     servers
         .registry
-        .enable_sandbox(config(directory.path(), supervisor, guest));
+        .enable_sandbox(config(directory.path(), supervisor.clone(), guest.clone()));
 
     let fresh: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
     assert_eq!(fresh.state, SandboxSetupState::NotSetUp, "{fresh:?}");
@@ -134,6 +207,9 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     assert_eq!(repeated.state, SandboxSetupState::Ready, "{repeated:?}");
 
     assert_eq!(doctor_sandbox(&mut local).await, Some(DoctorStatus::Ok));
+
+    let files = config(directory.path(), supervisor, guest);
+    instance_for_a_repository(directory.path(), files).await;
 
     // A damaged file is asked for again, and replaced.
     let installed = std::fs::read_dir(directory.path().join("sandbox/images"))

@@ -70,6 +70,11 @@ pub enum Reply {
     },
     /// The operation succeeded.
     Done,
+    /// The instance is written down and can be launched.
+    Prepared {
+        /// The arguments of the supervisor that name it.
+        arguments: Vec<String>,
+    },
     /// Every process of the instance is gone.
     Gone,
     /// Some process of the instance may be left.
@@ -147,7 +152,17 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
         }
         Action::Prepare { plan } => {
             provider.prepare(&plan)?;
-            Reply::Done
+            let launch = provider.launch(&plan.instance)?;
+            let arguments = launch
+                .args
+                .into_iter()
+                .map(std::ffi::OsString::into_string)
+                .collect::<Result<_, _>>()
+                .map_err(|_bytes| SandboxError::Unavailable {
+                    what: "the sandbox directory is not named in UTF-8".to_owned(),
+                    remedy: "Move the data directory".to_owned(),
+                })?;
+            Reply::Prepared { arguments }
         }
         Action::Reap { instance } => match provider.reap(&instance)? {
             ReapOutcome::Gone => Reply::Gone,

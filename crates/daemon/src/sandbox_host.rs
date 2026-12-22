@@ -7,6 +7,7 @@
 // Rust guideline compliant 2026-12-22
 
 mod pins;
+mod seed;
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read as _, Write as _};
@@ -15,9 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply, Request};
-use pohunek_sandbox::{initrd, Artifact, Digest};
+use pohunek_sandbox::{initrd, Artifact, Checkout, Digest, InstanceId, Plan, VsockPort};
+use pohunek_worker_protocol::SandboxLaunch;
 use protocol::{
     DoctorCheck, DoctorStatus, ErrorClass, ProtocolError, SandboxDownload, SandboxFile,
     SandboxSetupState, SandboxStatus, SANDBOX_UNAVAILABLE_CODE,
@@ -30,6 +33,10 @@ use tokio::io::AsyncWriteExt as _;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(600);
 /// Read buffer of a file being installed.
 const COPY_BYTES: usize = 1024 * 1024;
+/// Directory of the seeds, under the sandbox directory.
+const SEEDS: &str = "seeds";
+/// The session disk of an instance, in its directory of the provider.
+const SESSION_DISK: &str = "session.ext4";
 /// Directory of the installed files, under the sandbox directory.
 const IMAGES: &str = "images";
 /// The provider's state directory, under the sandbox directory.
@@ -54,6 +61,37 @@ pub struct SandboxHostConfig {
     pub supervisor: PathBuf,
     /// The statically linked `pohunek-sandbox-guest`.
     pub guest: PathBuf,
+    /// Processors and memory of a session's machine, and the size of its disk.
+    pub machine: MachineSize,
+}
+
+/// What a session's machine is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachineSize {
+    /// Virtual processors.
+    pub cpus: u8,
+    /// Memory in MiB.
+    pub memory_mib: u32,
+    /// Size of the sparse session disk in MiB.
+    pub disk_mib: u32,
+}
+
+/// What a session works on inside its machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    /// The owner's repository.
+    pub repository: PathBuf,
+    /// The clone inside, its base commit and branch and who commits there.
+    pub checkout: Checkout,
+}
+
+/// An instance ready for its worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// What the worker launches.
+    pub launch: SandboxLaunch,
+    /// SHA-256 of the root image it boots.
+    pub image: String,
 }
 
 /// The sandbox of one host.
@@ -124,6 +162,112 @@ impl SandboxHost {
             version: None,
             downloads: missing,
         })
+    }
+
+    /// Writes the seed of `work` and the instance of session `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error for a host that is not ready or a
+    /// file that cannot be written.
+    pub async fn prepare(&self, id: &str, work: &Work) -> Result<Prepared, ProtocolError> {
+        let _turn = self.turn.lock().await;
+        let not_ready = |status: SandboxStatus| {
+            unavailable(
+                status.what.as_deref().unwrap_or("the sandbox is not ready"),
+                status
+                    .remedy
+                    .as_deref()
+                    .unwrap_or("run `pohunek sandbox setup`"),
+            )
+        };
+        let files = self.files().await.map_err(not_ready)?;
+        if !self.absent().is_empty() {
+            return Err(unavailable(
+                "the sandbox is not set up",
+                "run `pohunek sandbox setup`",
+            ));
+        }
+        let failed = |what: String| {
+            unavailable(&what, "run `pohunek sandbox status` to see what is missing")
+        };
+        let instance = InstanceId::new(id).map_err(|error| failed(error.to_string()))?;
+        let seeds = self.config.directory.join(SEEDS);
+        create_private_directory(&seeds).map_err(|error| failed(error.to_string()))?;
+        let commit = &work.checkout.commit;
+        let repository = seed::repository(&seeds, &work.repository, commit)
+            .await
+            .map_err(|error| failed(format!("the seed cannot be built: {error}")))?;
+        let disk = seeds.join(format!("{commit}.ext4"));
+        let request = Action::Seed {
+            repository,
+            disk: disk.clone(),
+        };
+        match self.ask(&files.images, request).await? {
+            Reply::Done => {}
+            reply => return Err(refused(reply)),
+        }
+        let seed = self.hashed(disk).await?;
+        let image = files.images.root_disk.sha256.as_str().to_owned();
+        let size = self.config.machine;
+        let plan = Plan {
+            instance: instance.clone(),
+            kernel: files.images.kernel.clone(),
+            initrd: files.images.initrd.clone(),
+            read_only_disks: vec![files.images.root_disk.clone(), seed],
+            session_disk: self
+                .state_directory()
+                .join("instances")
+                .join(instance.as_str())
+                .join(SESSION_DISK),
+            session_disk_mib: size.disk_mib,
+            checkout: Some(work.checkout.clone()),
+            network: Some(Policy::default()),
+            vsock: vec![
+                VsockPort::Control,
+                VsockPort::Terminal,
+                VsockPort::Hooks,
+                VsockPort::Net,
+            ],
+            cpus: size.cpus,
+            memory_mib: size.memory_mib,
+        };
+        let prepare = Action::Prepare {
+            plan: Box::new(plan),
+        };
+        match self.ask(&files.images, prepare).await? {
+            Reply::Prepared { arguments } => Ok(Prepared {
+                launch: SandboxLaunch {
+                    instance: instance.as_str().to_owned(),
+                    supervisor: self.config.supervisor.clone(),
+                    arguments,
+                },
+                image,
+            }),
+            reply => Err(refused(reply)),
+        }
+    }
+
+    /// The artifact of a file this host wrote, with the digest it has now.
+    async fn hashed(&self, path: PathBuf) -> Result<Artifact, ProtocolError> {
+        let failed = |what: String| unavailable(&what, "remove the seed and try again");
+        tokio::task::spawn_blocking(move || {
+            let mut file = File::open(&path)?;
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0; COPY_BYTES];
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hash.update(&buffer[..read]);
+            }
+            let sha256 = Digest::new(hexadecimal(&hash.finalize())).map_err(io::Error::other)?;
+            Ok::<_, io::Error>(Artifact { path, sha256 })
+        })
+        .await
+        .map_err(|error| failed(error.to_string()))?
+        .map_err(|error| failed(error.to_string()))
     }
 
     /// The `daemon.doctor` check of a host that was set up, or `None` for one
@@ -349,6 +493,20 @@ fn ready(version: String) -> SandboxStatus {
         remedy: None,
         version: Some(version),
         downloads: Vec::new(),
+    }
+}
+
+/// The error of a request the provider did not carry out.
+fn refused(reply: Reply) -> ProtocolError {
+    match stopped(reply) {
+        Ok(status) => unavailable(
+            status.what.as_deref().unwrap_or("the sandbox is not ready"),
+            status
+                .remedy
+                .as_deref()
+                .unwrap_or("run `pohunek sandbox setup`"),
+        ),
+        Err(error) => error,
     }
 }
 

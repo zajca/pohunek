@@ -1146,7 +1146,11 @@ fn the_host_command_checks_sets_up_prepares_and_reaps() {
         let plan = Box::new(plan.clone());
         ask(images, Action::Prepare { plan })
     };
-    assert_eq!(prepare(images, &plan), Reply::Done);
+    let prepared = prepare(images, &plan);
+    assert!(
+        matches!(&prepared, Reply::Prepared { arguments } if arguments.first().is_some_and(|first| first == "run")),
+        "{prepared:?}"
+    );
     assert!(plan.session_disk.is_file(), "the session disk is created");
 
     // A newer guest helper, as an upgrade of the programs installs one.
@@ -1162,7 +1166,8 @@ fn the_host_command_checks_sets_up_prepares_and_reaps() {
         initrd: newer.initrd.clone(),
         ..plan.clone()
     };
-    assert_eq!(prepare(&newer, &moved), Reply::Done);
+    let again = prepare(&newer, &moved);
+    assert!(matches!(again, Reply::Prepared { .. }), "{again:?}");
     let resized = Plan { cpus: 2, ..moved };
     let refused = prepare(&newer, &resized);
     assert!(
