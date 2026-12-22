@@ -16,8 +16,9 @@ use crate::api::{ControlTransport, OverlaySource};
 use crate::governance::HostGovernanceService;
 use crate::session_move::drive::Driver;
 use crate::session_move::peer::PeerLinks;
+use crate::session_move::settle::Settler;
 use crate::session_move::tests::{peer, ScriptedOverlay, CALLER};
-use crate::store::{MoveRole, Store};
+use crate::store::{MoveOutcome, MoveRole, Store};
 
 const SOURCE: &str = "h-a";
 
@@ -174,5 +175,48 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
     let resumed = wait_for_file_contains(&target.root.join("resumed"), REFERENCE).await;
     assert_eq!(resumed.lines().count(), 1, "{resumed}");
     target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// A target that cannot take what arrived: the source owns the session again,
+/// and the target learns that the move is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_the_target_cannot_stage_returns_the_session_to_the_source() {
+    let source = Target::new("drive-refused-source");
+    let target = Target::new("drive-refused-target");
+    let stop = CancellationToken::new();
+    let (host_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    source.registry.stop(&session()).await.expect("stop");
+    // The target already holds a conversation of this id.
+    let held = target.root.join("relocated-home/sessions/elsewhere");
+    fs::create_dir_all(&held).expect("conversation folder");
+    fs::write(held.join(format!("{REFERENCE}.jsonl")), "{}\n").expect("conversation");
+    let driver = driver(&source, &host_id, port);
+
+    let moved = driver
+        .move_session(session(), &host_id, false)
+        .await
+        .expect("move");
+    let move_id = moved.move_id.expect("a move");
+    assert_eq!(ended(&source, &move_id).await, MoveStep::RolledBack);
+    assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
+    assert_eq!(custody(&target), None);
+    assert!(record_of(&source, &move_id).sent.is_some());
+
+    let settler = Settler::new(
+        source.registry.clone(),
+        PeerLinks::new(overlays("peer-b", IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+        SOURCE.to_owned(),
+    );
+    wait_until("the target to hear of the rollback", || async {
+        Box::pin(settler.pass()).await;
+        record_of(&source, &move_id).peer_acknowledged.then_some(())
+    })
+    .await;
+    assert_eq!(
+        record_of(&target, &move_id).outcome,
+        Some(MoveOutcome::Revoked)
+    );
     stop.cancel();
 }

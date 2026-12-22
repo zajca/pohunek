@@ -704,6 +704,13 @@ async fn a_restart_ends_each_persisted_source_step_as_the_table_says() {
             .custody
             .map(|custody| (custody.state, custody.epoch));
         assert_eq!(seen, expected, "{step:?}");
+        let ended = crate::store::Store::new(rig.store_path())
+            .load_move("m-1")
+            .expect("moves")
+            .expect("the move")
+            .step;
+        let unsent = !matches!(step, MoveStep::Releasing | MoveStep::Away);
+        assert_eq!(ended == MoveStep::RolledBack, unsent, "{step:?}");
         if resumed {
             rig.wait_for_launches(launches + 1).await;
         } else {

@@ -878,7 +878,11 @@ impl SessionRegistry {
             return self.discard_incoming(&record.move_id).await;
         }
         match (record.role, record.step) {
-            (MoveRole::Source, MoveStep::Fenced | MoveStep::Captured | MoveStep::Staged) => {
+            // A waiting move had a driver only in the daemon that is gone.
+            (
+                MoveRole::Source,
+                MoveStep::Waiting | MoveStep::Fenced | MoveStep::Captured | MoveStep::Staged,
+            ) => {
                 self.rollback_source_move(&record.move_id, DAEMON_RESTARTED)
                     .await
             }
