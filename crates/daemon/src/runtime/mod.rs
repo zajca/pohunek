@@ -7,6 +7,7 @@
 
 // Rust guideline compliant 2026-09-24
 
+mod answer_deadline;
 mod client;
 pub(crate) mod environment;
 mod launcher;

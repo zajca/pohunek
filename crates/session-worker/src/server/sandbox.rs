@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pohunek_worker_protocol::{
     ControlCode, ControlError, Initialize, SandboxConfirmation, SandboxLaunch,
-    MAX_SANDBOX_CONFIRMATION_BYTES,
+    MAX_SANDBOX_CONFIRMATION_BYTES, SANDBOX_CONFIRM_DEADLINE,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
@@ -29,9 +29,6 @@ const GUEST_GRACE_PERCENT: u64 = 75;
 /// socket, where no jail of the sandbox can reach it. No longer than the
 /// control socket's name.
 const CONFIRM_SOCKET: &str = "sb.sock";
-/// How long a supervisor has to confirm: its guest has 30 seconds to report,
-/// after every file of the machine was checked.
-const CONFIRM_DEADLINE: Duration = Duration::from_secs(90);
 /// Pause between two looks whether the supervisor still runs.
 const CHILD_POLL: Duration = Duration::from_millis(50);
 /// Variable that names the daemon's socket, which no guest is told about.
@@ -194,7 +191,7 @@ pub(super) async fn confirm(
 ) -> Result<(), ControlError> {
     let supervisor = pty.identity().pid;
     let outcome = tokio::time::timeout(
-        CONFIRM_DEADLINE,
+        SANDBOX_CONFIRM_DEADLINE,
         hear(&confirmations, supervisor, || {
             super::process_start(supervisor).is_ok()
         }),
