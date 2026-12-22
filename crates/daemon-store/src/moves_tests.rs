@@ -10,8 +10,9 @@ use protocol::{CustodyState, HostRef, MoveStep};
 
 use super::{
     CommitRefusal, CommitResult, Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole,
-    ResolveResult, SessionRecord, Store, STORE_SCHEMA_VERSION,
+    ResolveResult, SessionRecord, Store, WorktreeBinding, WorktreeStatus, STORE_SCHEMA_VERSION,
 };
+use std::path::PathBuf;
 
 const SCHEMA_24: &str = include_str!("fixtures/schema-24/metadata.jsonl");
 const NOW: &str = "2026-12-22T10:00:00Z";
@@ -86,6 +87,23 @@ fn staged(fixture: &Fixture, move_id: &str, epoch_to: u64) -> MoveRecord {
     }
 }
 
+fn binding(fixture: &Fixture) -> WorktreeBinding {
+    WorktreeBinding {
+        session_id: fixture.imported.session_id.clone(),
+        repository: PathBuf::from("/repo"),
+        branch: "topic".to_owned(),
+        base_branch: "main".to_owned(),
+        branch_slug: "topic".to_owned(),
+        path: PathBuf::from("/worktrees/topic"),
+        agent: "claude".to_owned(),
+        status: WorktreeStatus::Active,
+        project_id: None,
+        skip_repo_hooks: false,
+        created_at: NOW.to_owned(),
+        updated_at: NOW.to_owned(),
+    }
+}
+
 fn owned(fixture: &Fixture, epoch: u64) -> SessionRecord {
     let mut record = fixture.imported.clone();
     record.custody = Some(Box::new(Custody {
@@ -109,7 +127,13 @@ fn a_commit_writes_the_session_and_the_outcome_once() {
 
     let commit = |digest: &str, epoch| {
         store
-            .commit_move("m-1", digest, &owned(&fixture, epoch), NOW)
+            .commit_move(
+                "m-1",
+                digest,
+                &owned(&fixture, epoch),
+                &binding(&fixture),
+                NOW,
+            )
             .expect("commit")
     };
     assert_eq!(
@@ -158,7 +182,7 @@ fn a_commit_writes_the_session_and_the_outcome_once() {
         .expect("stage");
     assert_eq!(
         store
-            .commit_move("m-2", DIGEST, &owned(&fixture, 1), NOW)
+            .commit_move("m-2", DIGEST, &owned(&fixture, 1), &binding(&fixture), NOW)
             .expect("commit"),
         CommitResult::Refused(CommitRefusal::StaleEpoch)
     );
@@ -177,7 +201,7 @@ fn a_late_commit_after_revoked_is_refused_also_after_the_session_is_gone() {
     );
     assert_eq!(
         store
-            .commit_move("m-1", DIGEST, &owned(&fixture, 1), NOW)
+            .commit_move("m-1", DIGEST, &owned(&fixture, 1), &binding(&fixture), NOW)
             .expect("late commit"),
         CommitResult::Settled(MoveOutcome::Revoked)
     );
@@ -198,13 +222,13 @@ fn an_uncertain_write_is_not_settled_and_an_unreadable_line_is_not_absence() {
     store.fail_next_parent_sync_after_rename();
     assert_eq!(
         store
-            .commit_move("m-1", DIGEST, &owned(&fixture, 1), NOW)
+            .commit_move("m-1", DIGEST, &owned(&fixture, 1), &binding(&fixture), NOW)
             .expect("commit"),
         CommitResult::NotSettled
     );
     assert_eq!(
         store
-            .commit_move("m-1", DIGEST, &owned(&fixture, 1), NOW)
+            .commit_move("m-1", DIGEST, &owned(&fixture, 1), &binding(&fixture), NOW)
             .expect("ask again"),
         CommitResult::Settled(MoveOutcome::Committed)
     );

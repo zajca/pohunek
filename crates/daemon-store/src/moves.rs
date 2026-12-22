@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Custody, Entry, MetadataWriteOutcome, Records, SessionRecord, Snapshot, Store, StoreMutation,
+    WorktreeBinding,
 };
 
 /// Which end of a move this host is.
@@ -351,8 +352,8 @@ impl Store {
     }
 
     /// The commit point of a move on the target: writes the session record with
-    /// custody `owner` at the move's epoch and `outcome = committed` in one
-    /// rewrite.
+    /// custody `owner` at the move's epoch, its worktree binding and
+    /// `outcome = committed` in one rewrite.
     ///
     /// The caller holds the session's lifecycle lock and has checked that the
     /// peer may still send here.
@@ -366,6 +367,7 @@ impl Store {
         move_id: &str,
         manifest_digest: &str,
         session: &SessionRecord,
+        worktree: &WorktreeBinding,
         now: &str,
     ) -> io::Result<CommitResult> {
         let _guard = self.lock_writes();
@@ -395,6 +397,7 @@ impl Store {
             return Ok(CommitResult::Refused(CommitRefusal::DigestMismatch));
         }
         let describes = session.session_id == current.session_id
+            && worktree.session_id == current.session_id
             && session.custody.as_ref().is_some_and(|custody| {
                 custody.state == protocol::CustodyState::Owner && custody.epoch == current.epoch_to
             });
@@ -423,6 +426,14 @@ impl Store {
         records
             .resume
             .retain(|entry| entry.record.session_id != session.session_id);
+        // The committed binding precedes the session's other bindings, so a
+        // lookup by session finds the worktree the session runs in.
+        records.worktrees.retain(|entry| {
+            entry.record.session_id != worktree.session_id
+                || entry.record.repository != worktree.repository
+                || entry.record.branch_slug != worktree.branch_slug
+        });
+        records.worktrees.insert(0, Entry::new(worktree.clone()));
         Ok(match self.write_entries(records, &snapshot)? {
             MetadataWriteOutcome::Synced => CommitResult::Committed,
             MetadataWriteOutcome::CommittedDurabilityUncertain(_) => CommitResult::NotSettled,
