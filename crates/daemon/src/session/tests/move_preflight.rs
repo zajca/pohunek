@@ -9,7 +9,11 @@ use crate::agent::host::{
     BuiltinSource, DefinitionError, RuntimeRegistry, RuntimeSource, SourceTrust,
 };
 use crate::detect::generic_shell_manifest;
-use protocol::{HandoverCheckParams, HandoverCheckResult, MoveRequestedBy, PackageDigest};
+use pohunek_service_config::RequiredHook;
+use protocol::{
+    AllowedHook, HandoverCheckParams, HandoverCheckResult, HandoverHookScript, MoveRequestedBy,
+    PackageDigest, RepoHookKind,
+};
 
 #[derive(Debug)]
 struct Source(RuntimeDefinition);
@@ -278,6 +282,8 @@ impl Target {
                 .clone(),
             program_version: None,
             size_bytes: 1,
+            skip_repo_hooks: false,
+            hook_scripts: Vec::new(),
         }
     }
 
@@ -547,6 +553,8 @@ async fn a_move_the_staging_area_or_the_disk_cannot_take_is_blocked() {
     let full = staging
         .check(HandoverCheckParams {
             size_bytes: 2,
+            skip_repo_hooks: false,
+            hook_scripts: Vec::new(),
             ..staging.params()
         })
         .await;
@@ -559,8 +567,84 @@ async fn a_move_the_staging_area_or_the_disk_cannot_take_is_blocked() {
     let huge = disk
         .check(HandoverCheckParams {
             size_bytes: u64::MAX / 2,
+            skip_repo_hooks: false,
+            hook_scripts: Vec::new(),
             ..disk.params()
         })
         .await;
     assert_eq!(blockers(&huge), ["disk_full"], "{huge:?}");
+}
+
+#[tokio::test]
+async fn hook_scripts_of_the_moved_worktree_follow_this_hosts_permission() {
+    let target = Target::configured("preflight-hooks", JSON_TRUST, |config| {
+        config.hook_required = vec![RequiredHook::PostCreate];
+    });
+    let moved = |sha256: &str| HandoverCheckParams {
+        hook_scripts: vec![HandoverHookScript {
+            event: RepoHookKind::PostCreate,
+            sha256: Some(sha256.to_owned()),
+        }],
+        ..target.params()
+    };
+    let script = "a".repeat(64);
+
+    let refused = target.check(moved(&script)).await;
+    assert_eq!(
+        blockers(&refused),
+        ["hook_required_not_allowed"],
+        "{refused:?}"
+    );
+    assert!(
+        warnings(&refused).contains(&"repo_hooks_off"),
+        "{refused:?}"
+    );
+
+    let projects = target.registry.projects().expect("projects");
+    let project = projects.list(&[]).expect("list").remove(0);
+    projects
+        .allow_hooks(
+            &project.id,
+            vec![AllowedHook {
+                event: RepoHookKind::PostCreate,
+                sha256: script.clone(),
+            }],
+        )
+        .expect("allow the script");
+    let allowed = target.check(moved(&script)).await;
+    assert_eq!(blockers(&allowed), Vec::<&str>::new(), "{allowed:?}");
+    assert!(
+        !warnings(&allowed).contains(&"repo_hooks_off"),
+        "{allowed:?}"
+    );
+
+    // Another content of the same script is not what the owner allowed.
+    let changed = target.check(moved(&"b".repeat(64))).await;
+    assert_eq!(
+        blockers(&changed),
+        ["hook_required_not_allowed"],
+        "{changed:?}"
+    );
+
+    // A script the repository of this host holds is judged here.
+    let hooks = target.repo.join(".pohunek/hooks");
+    fs::create_dir_all(&hooks).expect("hooks dir");
+    write_executable(&hooks.join("pre-create"), "#!/bin/sh\n");
+    let own = target.check(moved(&script)).await;
+    assert_eq!(blockers(&own), Vec::<&str>::new(), "{own:?}");
+    assert!(
+        own.warnings
+            .iter()
+            .any(|warning| warning.code == "repo_hooks_off"
+                && warning.detail.ends_with("pre-create")),
+        "{own:?}"
+    );
+
+    let skipped = target
+        .check(HandoverCheckParams {
+            skip_repo_hooks: true,
+            ..target.params()
+        })
+        .await;
+    assert_eq!(blockers(&skipped), ["hook_required_skipped"], "{skipped:?}");
 }

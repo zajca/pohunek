@@ -647,6 +647,7 @@ const ROWS: &[Row] = &[
     row!(MovePeersResult, Lenient, LENIENT_RESULT),
     row!(HandoverCheckParams, Strict, PARAMS_STRICT),
     row!(HandoverCheckResult, Lenient, LENIENT_RESULT),
+    row!(HandoverHookScript, Strict, PARAMS_STRICT),
     row!(MoveFinding, Lenient, LENIENT_RESULT),
     row!(MoveTargetLimits, Lenient, LENIENT_RESULT),
     row!(HandoverResolveParams, Strict, PARAMS_STRICT),

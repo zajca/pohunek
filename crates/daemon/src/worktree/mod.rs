@@ -57,6 +57,7 @@ use crate::time::now_rfc3339;
 mod fetch;
 mod fetch_ref;
 mod git_output;
+mod moved_hooks;
 mod remote;
 mod removal;
 mod repo_hook_permission;

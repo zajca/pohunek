@@ -583,6 +583,8 @@ async fn a_preflight_refuses_a_session_this_host_owns_but_not_one_that_left() {
             .clone(),
         program_version: None,
         size_bytes: 1,
+        skip_repo_hooks: false,
+        hook_scripts: Vec::new(),
     };
     let staging = rig.store_path().with_file_name("moves");
     let blockers = |params: protocol::HandoverCheckParams| {

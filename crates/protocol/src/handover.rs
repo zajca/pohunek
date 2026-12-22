@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{HostRef, LaunchBinding, SessionId};
+use crate::{HostRef, LaunchBinding, RepoHookKind, SessionId};
 
 /// Another host as the allow-list pins it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +336,29 @@ pub struct HandoverCheckParams {
     /// Bytes the move would send.
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub size_bytes: u64,
+    /// The session skips the in-repo hook layer.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub skip_repo_hooks: bool,
+    /// The repository hook scripts of the session's worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<HandoverHookScript>>", optional))]
+    pub hook_scripts: Vec<HandoverHookScript>,
+}
+
+/// One repository hook script of a worktree that would move. It carries no
+/// permission: the target decides from its own project record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverHookScript.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct HandoverHookScript {
+    /// The event the script is for.
+    pub event: RepoHookKind,
+    /// SHA-256 of the script's bytes; absent when the script can never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub sha256: Option<String>,
 }
 
 /// One thing a preflight found. A blocker with a code the reader does not

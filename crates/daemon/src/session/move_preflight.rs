@@ -182,6 +182,9 @@ impl SessionRegistry {
         .await;
         self.check_folder_trust(params, project.as_ref(), &mut findings)
             .await;
+        if let Some(project) = project.as_ref() {
+            self.check_hooks(params, project, &mut findings).await;
+        }
         let repo = project.map(|project| project.repo_root);
         let branch = match repo.as_deref() {
             Some(repo) => {
@@ -260,6 +263,53 @@ impl SessionRegistry {
             blockers.push(("session_owned_here", "this host holds the session"));
         }
         Ok(blockers)
+    }
+
+    /// Which repository hooks of the moved worktree are off here, and whether a
+    /// required one refuses the move before anything stops.
+    async fn check_hooks(
+        &self,
+        params: &HandoverCheckParams,
+        project: &ProjectInfo,
+        findings: &mut Findings,
+    ) {
+        let (Some(manager), Some(projects)) = (self.inner.worktree.clone(), self.projects()) else {
+            return;
+        };
+        let (id, repo_root) = (project.id.clone(), project.repo_root.clone());
+        let (skips, scripts) = (params.skip_repo_hooks, params.hook_scripts.clone());
+        let judged = tokio::task::spawn_blocking(move || {
+            let record = projects.find_by_id(&id).ok().flatten()?;
+            Some(manager.moved_hooks(&record, &repo_root, skips, &scripts))
+        })
+        .await;
+        let Ok(Some(hooks)) = judged else {
+            findings.block("projects_unreadable", "the project record cannot be read");
+            return;
+        };
+        if let Some(code) = hooks.refused {
+            findings.block(
+                code,
+                if code == "hook_required_skipped" {
+                    "hooks.required of this host lists post-create, the session skips the \
+                     repository's hooks and the host has no post-create script"
+                } else {
+                    "hooks.required of this host lists post-create and the repository's script \
+                     is not allowed here; allow it with `pohunek project hooks allow` in a \
+                     checkout that holds it"
+                },
+            );
+        }
+        if !hooks.off.is_empty() {
+            let events: Vec<&str> = hooks.off.iter().map(|event| event.as_str()).collect();
+            findings.warn(
+                "repo_hooks_off",
+                format!(
+                    "repository hooks of this checkout are off on this host: {}",
+                    events.join(", ")
+                ),
+            );
+        }
     }
 
     /// Whether the agent would ask about the session's worktree, which shares

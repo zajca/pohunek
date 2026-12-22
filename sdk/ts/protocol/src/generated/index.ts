@@ -80,6 +80,7 @@ export type { FetchRefRequest } from "./FetchRefRequest";
 export type { FetchedRef } from "./FetchedRef";
 export type { HandoverCheckParams } from "./HandoverCheckParams";
 export type { HandoverCheckResult } from "./HandoverCheckResult";
+export type { HandoverHookScript } from "./HandoverHookScript";
 export type { HandoverOpenParams } from "./HandoverOpenParams";
 export type { HandoverOpenResult } from "./HandoverOpenResult";
 export type { HandoverOutcome } from "./HandoverOutcome";
