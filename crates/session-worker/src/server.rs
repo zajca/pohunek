@@ -3,7 +3,6 @@
 // Rust guideline compliant 2026-10-14
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -14,9 +13,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pohunek_platform::filesystem::{
-    AdvisoryLock, EntryIdentity, EntryKind, FsError, MoveOutcome, StageOutcome, TrustedDir,
-};
 use pohunek_platform::logging::config;
 use pohunek_platform::paths::{self, validate_socket_path, Platform, SocketKind};
 use pohunek_platform::process::{
@@ -65,7 +61,10 @@ mod hook_dispatch;
 mod hook_peer;
 mod launch_claim;
 mod retry_done;
+mod sandbox;
+mod sockets;
 use retry_done::RetryDoneGuard;
+use sockets::{set_socket_buffers, EndpointLease};
 
 #[cfg(test)]
 use hook_dispatch::serve_identity_hook_with_probe;
@@ -210,10 +209,6 @@ const ATTACH_INPUT_PREFIX: &str = "attach-";
 const CHILD_TERM: &str = "xterm-256color";
 /// Package version recorded in the worker journal.
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
-const SOCKET_DIRECTORY_MODE: u32 = 0o700;
-const SOCKET_MODE: u32 = 0o600;
-const SOCKET_LOCK_NAME: &str = ".worker.lock";
-
 /// Fully resolved worker server inputs.
 #[derive(Debug, Clone)]
 pub struct ServerArgs {
@@ -237,112 +232,14 @@ pub struct ServerArgs {
     pub config: WorkerConfig,
 }
 
-/// One bound worker endpoint.
+/// The bound endpoints of one worker.
 #[derive(Debug)]
 pub struct Server {
     listener: UnixListener,
-    _socket_lease: SocketLease,
+    /// Accepts hook reports and nothing else.
+    hook_listener: UnixListener,
+    _endpoint_lease: EndpointLease,
     shared: Arc<Shared>,
-}
-
-#[derive(Debug)]
-struct SocketLease {
-    directory: TrustedDir,
-    _authority: AdvisoryLock,
-    name: OsString,
-    identity: EntryIdentity,
-}
-
-#[derive(Debug)]
-struct PreparedSocket {
-    directory: TrustedDir,
-    authority: AdvisoryLock,
-    name: OsString,
-}
-
-struct PendingSocket<'a> {
-    directory: &'a TrustedDir,
-    name: OsString,
-    identity: EntryIdentity,
-    armed: bool,
-}
-
-impl<'a> PendingSocket<'a> {
-    fn new(directory: &'a TrustedDir, name: OsString, identity: EntryIdentity) -> Self {
-        Self {
-            directory,
-            name,
-            identity,
-            armed: true,
-        }
-    }
-
-    fn published_as(&mut self, name: &std::ffi::OsStr) {
-        self.name = name.to_os_string();
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PendingSocket<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            if let Ok(StageOutcome::Staged(entry)) =
-                self.directory
-                    .stage_random(&self.name, ".pohunek-worker-stale-", self.identity)
-            {
-                let _ = entry.remove();
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod pending_socket_tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use super::*;
-
-    #[test]
-    fn pending_worker_socket_guard_follows_the_published_name() {
-        let temporary =
-            pohunek_test_support::tempdir().expect("create worker socket guard fixture");
-        std::fs::set_permissions(
-            temporary.path(),
-            std::fs::Permissions::from_mode(SOCKET_DIRECTORY_MODE),
-        )
-        .expect("set private fixture mode");
-        let directory = TrustedDir::open_absolute(temporary.path(), SOCKET_DIRECTORY_MODE)
-            .expect("open worker socket guard fixture");
-        let (staged_name, listener, identity) = directory
-            .bind_unix_listener_staged(".s", SOCKET_MODE)
-            .expect("bind staged worker socket");
-        let mut pending = PendingSocket::new(&directory, staged_name.clone(), identity);
-        assert_eq!(
-            directory
-                .move_no_replace(&staged_name, &directory, "worker.sock")
-                .expect("publish worker socket"),
-            MoveOutcome::Moved
-        );
-        pending.published_as(std::ffi::OsStr::new("worker.sock"));
-        drop(listener);
-        drop(pending);
-
-        assert!(!temporary.path().join("worker.sock").exists());
-    }
-}
-
-impl Drop for SocketLease {
-    fn drop(&mut self) {
-        if let Ok(StageOutcome::Staged(entry)) =
-            self.directory
-                .stage_random(&self.name, ".pohunek-worker-stale-", self.identity)
-        {
-            let _ = entry.remove();
-        }
-    }
 }
 
 impl Server {
@@ -373,80 +270,7 @@ impl Server {
             .map_err(|error| WorkerError::Protocol(error.to_string()))?;
         let worker_id = WorkerId::new(&args.worker_id)
             .map_err(|error| WorkerError::Protocol(error.to_string()))?;
-        let prepared_socket = prepare_socket(&args.socket_path, platform).await?;
-        let longest_bind_path = paths::longest_staged_socket_path(prepared_socket.directory.path());
-        validate_socket_path(&longest_bind_path, platform, SocketKind::Worker)?;
-        let (bind_name, std_listener, socket_identity) = prepared_socket
-            .directory
-            .bind_unix_listener_staged(paths::STAGED_SOCKET_PREFIX, SOCKET_MODE)?;
-        let mut pending = PendingSocket::new(
-            &prepared_socket.directory,
-            bind_name.clone(),
-            socket_identity,
-        );
-        let bind_path = prepared_socket.directory.path().join(&bind_name);
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|source| WorkerError::Socket {
-                path: bind_path.clone(),
-                source,
-            })?;
-        let listener =
-            UnixListener::from_std(std_listener).map_err(|source| WorkerError::Socket {
-                path: bind_path.clone(),
-                source,
-            })?;
-        match prepared_socket.directory.move_no_replace(
-            &bind_name,
-            &prepared_socket.directory,
-            &prepared_socket.name,
-        ) {
-            Ok(MoveOutcome::Moved) => pending.published_as(&prepared_socket.name),
-            Err(error @ FsError::CommittedDurabilityUncertain { .. }) => {
-                pending.published_as(&prepared_socket.name);
-                return Err(error.into());
-            }
-            Err(error) => return Err(error.into()),
-            Ok(MoveOutcome::DestinationExists) => {
-                drop(listener);
-                return Err(WorkerError::Socket {
-                    path: args.socket_path.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        "worker socket destination became occupied while binding",
-                    ),
-                });
-            }
-            Ok(_) => {
-                return Err(WorkerError::Filesystem {
-                    path: args.socket_path.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "unsupported worker socket activation outcome",
-                    ),
-                });
-            }
-        }
-        if prepared_socket.directory.entry_identity_with_mode(
-            &prepared_socket.name,
-            EntryKind::Socket,
-            SOCKET_MODE,
-        )? != Some(socket_identity)
-        {
-            drop(listener);
-            return Err(WorkerError::Filesystem {
-                path: args.socket_path.clone(),
-                source: std::io::Error::other("activated worker socket identity changed"),
-            });
-        }
-        pending.disarm();
-        drop(pending);
-        let socket_lease = SocketLease {
-            directory: prepared_socket.directory,
-            _authority: prepared_socket.authority,
-            name: prepared_socket.name,
-            identity: socket_identity,
-        };
+        let endpoints = sockets::bind(&args.socket_path, platform).await?;
 
         let worker_start = process_start(std::process::id())?;
         let boot_identity = HostInspector::new()
@@ -488,6 +312,9 @@ impl Server {
                 start_identity: worker_start,
             },
             socket_path: args.socket_path,
+            hook_socket_path: endpoints.hook_path,
+            sandboxed: std::sync::atomic::AtomicBool::new(false),
+            sandbox_outcome: OnceLock::new(),
             daemon_socket_path: args.daemon_socket_path,
             hook_trace_path: args.hook_trace_path,
             config: args.config,
@@ -524,8 +351,9 @@ impl Server {
             accepted_count: std::sync::atomic::AtomicU64::new(0),
         });
         Ok(Self {
-            listener,
-            _socket_lease: socket_lease,
+            listener: endpoints.control,
+            hook_listener: endpoints.hook,
+            _endpoint_lease: endpoints.lease,
             shared,
         })
     }
@@ -534,6 +362,12 @@ impl Server {
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.shared.socket_path
+    }
+
+    /// Path of the socket that accepts hook reports and nothing else.
+    #[must_use]
+    pub fn hook_socket_path(&self) -> &Path {
+        &self.shared.hook_socket_path
     }
 
     /// A handle that ends the server's tasks, for a supervisor that runs the
@@ -646,38 +480,65 @@ impl Server {
                     self.shared
                         .accepted_count
                         .fetch_add(1, Ordering::Relaxed);
-                    let shared = Arc::clone(&self.shared);
-                    self.shared.spawn_task(async move {
-                        let served = match shared.config.control_socket_buffer_bytes {
-                            Some(bytes) => match set_socket_buffers(&stream, bytes) {
-                                Ok(()) => serve_connection(shared, stream).await,
-                                Err(error) => Err(error),
-                            },
-                            None => serve_connection(shared, stream).await,
-                        };
-                        if let Err(error) = served {
-                            event!(
-                                name: "worker.connection.failed",
-                                Level::WARN,
-                                error.type = "private_protocol",
-                                error.message = %error,
-                                "worker connection failed: {{error.message}}",
-                            );
-                        }
-                    });
+                    self.spawn_connection(stream, Endpoint::Control);
+                }
+                accepted = self.hook_listener.accept() => {
+                    let (stream, _) = accepted.map_err(|source| WorkerError::Socket {
+                        path: self.shared.hook_socket_path.clone(),
+                        source,
+                    })?;
+                    #[cfg(test)]
+                    self.shared
+                        .accepted_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.spawn_connection(stream, Endpoint::Hook);
                 }
             }
         }
     }
+
+    /// Serves one accepted connection in its own task.
+    fn spawn_connection(&self, stream: UnixStream, endpoint: Endpoint) {
+        let shared = Arc::clone(&self.shared);
+        self.shared.spawn_task(async move {
+            let buffers = match shared.config.control_socket_buffer_bytes {
+                Some(bytes) => set_socket_buffers(&stream, bytes),
+                None => Ok(()),
+            };
+            let served = match (buffers, endpoint) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Endpoint::Control) => serve_connection(shared, stream).await,
+                (Ok(()), Endpoint::Hook) => serve_hook_connection(shared, stream).await,
+            };
+            if let Err(error) = served {
+                event!(
+                    name: "worker.connection.failed",
+                    Level::WARN,
+                    worker.endpoint = endpoint.name(),
+                    error.type = "private_protocol",
+                    error.message = %error,
+                    "worker connection failed: {{error.message}}",
+                );
+            }
+        });
+    }
 }
 
-/// Sets the send and receive buffer sizes of one accepted socket.
-fn set_socket_buffers(stream: &UnixStream, bytes: usize) -> Result<(), WorkerError> {
-    nix::sys::socket::setsockopt(stream, nix::sys::socket::sockopt::SndBuf, &bytes)
-        .and_then(|()| {
-            nix::sys::socket::setsockopt(stream, nix::sys::socket::sockopt::RcvBuf, &bytes)
-        })
-        .map_err(|errno| WorkerError::Protocol(format!("socket buffer size was refused: {errno}")))
+/// Which listener accepted a connection.
+#[derive(Debug, Clone, Copy)]
+enum Endpoint {
+    Control,
+    Hook,
+}
+
+impl Endpoint {
+    /// Stable name for logs.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Hook => "hook",
+        }
+    }
 }
 
 /// Ends a running [`Server`] the way the death of its process would.
@@ -777,6 +638,12 @@ struct Shared {
     worker_id: WorkerId,
     worker_process: WireProcessIdentity,
     socket_path: PathBuf,
+    /// Socket the PTY child's hooks report to.
+    hook_socket_path: PathBuf,
+    /// Whether this generation's child is a sandbox supervisor.
+    sandboxed: std::sync::atomic::AtomicBool,
+    /// Whether that supervisor confirmed its launch.
+    sandbox_outcome: OnceLock<Result<(), ControlError>>,
     daemon_socket_path: PathBuf,
     hook_trace_path: PathBuf,
     config: WorkerConfig,
@@ -1189,15 +1056,53 @@ async fn serve_json(
         return Ok(());
     };
 
-    match serde_json::from_value::<ControlMessage>(first.clone()) {
+    match serde_json::from_value::<ControlMessage>(first) {
         Ok(ControlMessage::Request(request)) => {
             serve_control(Arc::clone(&shared), &mut reader, &mut writer, request, peer).await
         }
-        Ok(_) => Err(WorkerError::Protocol(
+        Ok(_) | Err(_) => Err(WorkerError::Protocol(
             "first control message must be a request".to_owned(),
         )),
-        Err(_) => serve_identity_hook(shared, &mut writer, first, &peer).await,
     }
+}
+
+/// Serves the one report of a hook connection.
+///
+/// Nothing but a hook report is parsed here, so a connection to this socket
+/// can neither take the controller lease nor open a data stream.
+async fn serve_hook_connection(
+    shared: Arc<Shared>,
+    mut stream: UnixStream,
+) -> Result<(), WorkerError> {
+    // Bound before the first byte is read, as on the control socket.
+    let peer = PeerContext::capture(&stream)?;
+    let mut prefix = [0_u8; 1];
+    // A connection closed without a byte is a liveness probe, not an error.
+    let read = stream
+        .read(&mut prefix)
+        .await
+        .map_err(|source| WorkerError::Protocol(source.to_string()))?;
+    if read == 0 {
+        return Ok(());
+    }
+    // A report is one JSON object; anything else is refused before a line is
+    // buffered, so a peer that sends no newline holds no buffer open.
+    if prefix[0] != b'{' {
+        return Err(WorkerError::Protocol(
+            "the hook socket accepts a hook report only".to_owned(),
+        ));
+    }
+    let (read_half, write_half) = tokio::io::split(PrefixStream::new(prefix[0], stream));
+    let mut reader = ControlReader::new(read_half);
+    let mut writer = ControlWriter::new(write_half);
+    let Some(report) = reader
+        .read::<serde_json::Value>()
+        .await
+        .map_err(|error| WorkerError::Protocol(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    serve_identity_hook(shared, &mut writer, report, &peer).await
 }
 
 async fn serve_control<R, W>(
@@ -1694,8 +1599,13 @@ async fn initialize_request(
         return Err(identity_mismatch());
     }
     connection.selected_version.ok_or_else(identity_mismatch)?;
+    sandbox::require_capability(
+        &initialize,
+        connection.capabilities.contains(&Capability::Sandbox),
+    )?;
     let hook_schema = resolve_hook_schema(&initialize)?;
     if let Some(initialized) = existing_initialization(shared, &initialize).await? {
+        sandbox::earlier_outcome(shared)?;
         return Ok(initialized);
     }
 
@@ -1711,6 +1621,12 @@ async fn initialize_request(
         state.initialize_transaction = Some(initialize.transaction_id.clone());
         state.worker_instance_id = Some(worker_instance_id.clone());
         state.journal.phase = JournalPhase::Starting;
+        // Journaled before anything is spawned, so a worker that dies leaves
+        // the instance to be ended by name.
+        state.journal.sandbox = sandbox::record(&initialize);
+        shared
+            .sandboxed
+            .store(initialize.sandbox.is_some(), Ordering::Release);
         state.journal.worker_instance_id = Some(worker_instance_id.to_string());
         state.journal.updated_at = timestamp();
         persist_control(shared.journal.clone(), state.journal.clone()).await?;
@@ -1720,6 +1636,7 @@ async fn initialize_request(
 
     freeze_launch_rule(shared, hook_schema, &initialize)?;
     let command = command_from_initialize(shared, &initialize, &worker_instance_id);
+    let (command, confirmations) = sandbox::prepare(shared, &initialize, command)?;
     write_handshake_file(shared, &initialize, &worker_instance_id).await;
     let history_bytes = usize::try_from(initialize.limits.output_history_bytes())
         .map_err(|error| control_error(ControlCode::InvalidRequest, error, false))?;
@@ -1769,7 +1686,10 @@ async fn initialize_request(
         worker_instance_id: worker_instance_id.clone(),
         child_process,
     });
-    spawn_runtime_monitors(Arc::clone(shared), pty, worker_instance_id.clone());
+    spawn_runtime_monitors(Arc::clone(shared), pty.clone(), worker_instance_id.clone());
+    if let Some(confirmations) = confirmations {
+        sandbox::confirm(shared, confirmations, &pty).await?;
+    }
     Ok(ResponseKind::Initialized {
         worker_instance_id,
         child_process,
@@ -5419,6 +5339,11 @@ fn standing_launch_refusal(
 /// speak for it. Refusing the whole report keeps a descendant from setting the
 /// root's launch identity, its native reference, or the claim ordering the
 /// root's own reports must pass.
+///
+/// A sandboxed generation's root is the supervisor, which runs no hook. The
+/// guest's reports come from its relay, and the reporter's admission already
+/// requires a peer below the supervisor, where only the relay's jail is shown
+/// the hook socket.
 fn root_report_from_root(
     shared: &Shared,
     peer: &PeerContext,
@@ -5426,7 +5351,10 @@ fn root_report_from_root(
     root: &ProcessIdentity,
 ) -> bool {
     let rule = shared.launch_rule.get();
-    if pid != root.pid || !rule.is_some_and(LaunchRule::designates_root_alone) {
+    if pid != root.pid
+        || shared.sandboxed.load(Ordering::Acquire)
+        || !rule.is_some_and(LaunchRule::designates_root_alone)
+    {
         return true;
     }
     let peer = peer.identity();
@@ -6938,7 +6866,7 @@ async fn write_handshake_file(
     };
     let session_id = shared.session_id.to_string();
     let instance_id = worker_instance_id.to_string();
-    let socket_path = shared.socket_path.to_string_lossy().into_owned();
+    let socket_path = shared.hook_socket_path.to_string_lossy().into_owned();
     let trace_path = shared.hook_trace_path.to_string_lossy().into_owned();
     let journal_path = shared.journal.path().to_path_buf();
     let reference_kind = initialize.launch.reference_kind.clone();
@@ -7012,7 +6940,9 @@ fn unconditional_session_value(
         "POHUNEK_SESSION_ID" => Some(shared.session_id.to_string()),
         "POHUNEK_WORKER_ID" => Some(shared.worker_id.to_string()),
         "POHUNEK_WORKER_INSTANCE_ID" => Some(worker_instance_id.to_string()),
-        "POHUNEK_WORKER_SOCKET_PATH" => Some(shared.socket_path.to_string_lossy().into_owned()),
+        "POHUNEK_WORKER_SOCKET_PATH" => {
+            Some(shared.hook_socket_path.to_string_lossy().into_owned())
+        }
         "POHUNEK_WORKER_HOOK_PROTOCOL_VERSION" => {
             Some(initialize.hook_protocol_version.to_string())
         }
@@ -7242,6 +7172,9 @@ fn capabilities(version: Version) -> Vec<Capability> {
     if version >= protocol::OUTPUT_SEARCH_VERSION {
         capabilities.push(Capability::OutputSearch);
     }
+    if version >= protocol::SANDBOX_VERSION {
+        capabilities.push(Capability::Sandbox);
+    }
     capabilities
 }
 
@@ -7458,80 +7391,6 @@ fn reject_identity(
         peer.provenance = %peer.provenance(),
         "private identity claim rejected: {{identity.reason}}",
     );
-}
-
-async fn prepare_socket(path: &Path, platform: Platform) -> Result<PreparedSocket, WorkerError> {
-    validate_socket_path(path, platform, SocketKind::Worker)?;
-    let parent = path.parent().ok_or_else(|| WorkerError::Filesystem {
-        path: path.to_path_buf(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket has no parent"),
-    })?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| WorkerError::Filesystem {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket has no filename"),
-        })?
-        .to_os_string();
-    let directory = TrustedDir::open_or_create_absolute(parent, SOCKET_DIRECTORY_MODE)?;
-    let authority = directory.acquire_lock(SOCKET_LOCK_NAME, SOCKET_MODE)?;
-    if let Some(identity) =
-        directory.entry_identity_with_mode(&name, EntryKind::Socket, SOCKET_MODE)?
-    {
-        match UnixStream::connect(path).await {
-            Ok(_) => {
-                return Err(WorkerError::Socket {
-                    path: path.to_path_buf(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        "worker socket already accepts connections",
-                    ),
-                });
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                ) =>
-            {
-                match directory.stage_random(&name, ".pohunek-worker-stale-", identity)? {
-                    StageOutcome::Staged(entry) => {
-                        let _ = entry.remove()?;
-                    }
-                    StageOutcome::Missing | StageOutcome::IdentityChanged => {}
-                    StageOutcome::DestinationExists => {
-                        return Err(WorkerError::Filesystem {
-                            path: path.to_path_buf(),
-                            source: std::io::Error::new(
-                                std::io::ErrorKind::AlreadyExists,
-                                "worker socket cleanup staging name already exists",
-                            ),
-                        });
-                    }
-                    _ => {
-                        return Err(WorkerError::Filesystem {
-                            path: path.to_path_buf(),
-                            source: std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "unsupported worker socket staging outcome",
-                            ),
-                        });
-                    }
-                }
-            }
-            Err(source) => {
-                return Err(WorkerError::Socket {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
-    Ok(PreparedSocket {
-        directory,
-        authority,
-        name,
-    })
 }
 
 fn random_value(prefix: &str) -> Result<String, std::io::Error> {
@@ -8152,7 +8011,10 @@ mod tests {
         ));
         assert!(!worker_socket.exists());
         assert!(!journal.exists());
-        assert!(!directory.path().join(super::SOCKET_LOCK_NAME).exists());
+        assert!(!directory
+            .path()
+            .join(super::sockets::SOCKET_LOCK_NAME)
+            .exists());
     }
 
     async fn launch_claim_fixture() -> (super::Server, crate::PtyOwner, BarrierDirectory) {
@@ -11125,6 +10987,7 @@ mod tests {
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
             input_policy: protocol::InputPolicy::new(500).expect("input policy"),
         }
     }

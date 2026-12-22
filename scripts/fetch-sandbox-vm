@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Puts the files of `scripts/sandbox-vm.pin.toml` in place for the VM scenarios.
+
+Downloads live in a stash directory, which a cache may restore. A file there is
+used only when its SHA-256 matches its pin, and is downloaded again otherwise.
+The output directory, which must not exist, is made private to its user and gets
+`firecracker`, `cpu-template-helper`, `kernel-x86_64`, `rootfs-x86_64.ext4` and
+`bwrap-without-bind-fd`.
+
+Exit status: 0 when every file is in place and verified, 1 otherwise.
+"""
+
+import argparse
+import hashlib
+import io
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tomllib
+
+DEFAULT_PINS = Path(__file__).resolve().with_name("sandbox-vm.pin.toml")
+# Transfer limits of one download: `--retry` only counts attempts that return,
+# so a server that stalls would hang the job without them. The largest file is
+# about 200 MB, which the per-attempt time allows at 0.5 MB/s.
+CURL_LIMITS = (
+    "--retry", "4", "--retry-all-errors", "--retry-max-time", "900",
+    "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "30",
+    "--max-time", "420",
+)
+CHUNK = 1 << 20
+
+
+class FetchError(Exception):
+    """A file that could not be put in place as pinned."""
+
+
+def digest(path):
+    """The SHA-256 of the file at `path`, as hex."""
+    found = hashlib.sha256()
+    with open(path, "rb") as file:
+        while chunk := file.read(CHUNK):
+            found.update(chunk)
+    return found.hexdigest()
+
+
+def require(path, pinned):
+    """Fails when the file at `path` does not have the pinned SHA-256."""
+    found = digest(path)
+    if found != pinned:
+        raise FetchError(f"{path.name} has SHA-256 {found}, not the pinned {pinned}")
+
+
+def stashed(stash, url, pinned):
+    """The verified download of `url`, from the stash or the network."""
+    path = stash / url.rsplit("/", 1)[1]
+    if path.is_file() and digest(path) == pinned:
+        print(f"{path.name}: from the stash")
+        return path
+    partial = path.with_name(path.name + ".partial")
+    subprocess.run(
+        ["curl", "--fail", "--silent", "--show-error", "--location",
+         "--proto", "=https", "--tlsv1.2", *CURL_LIMITS, "--output", str(partial), url],
+        check=True,
+    )
+    require(partial, pinned)
+    os.replace(partial, path)
+    print(f"{path.name}: downloaded")
+    return path
+
+
+def extract(archive, member, target):
+    """Writes the archive member named `member` to `target`, executable."""
+    with tarfile.open(archive) as opened:
+        source = opened.extractfile(member)
+        if source is None:
+            raise FetchError(f"{archive.name} has no file {member}")
+        with source, open(target, "xb") as output:
+            shutil.copyfileobj(source, output, CHUNK)
+    target.chmod(0o755)
+
+
+def package_member(package, name, target):
+    """Writes the file `name` of a Debian package to `target`, executable.
+
+    A package is an `ar` archive whose `data.tar.zst` member holds the files.
+    """
+    with open(package, "rb") as opened:
+        if opened.read(8) != b"!<arch>\n":
+            raise FetchError(f"{package.name} is not an ar archive")
+        while header := opened.read(60):
+            member = header[:16].decode("ascii").strip().rstrip("/")
+            size = int(header[48:58])
+            content = opened.read(size + size % 2)[:size]
+            if member == "data.tar.zst":
+                break
+        else:
+            raise FetchError(f"{package.name} has no data.tar.zst")
+    unpacked = subprocess.run(
+        ["zstd", "--quiet", "--decompress", "--stdout"],
+        input=content, stdout=subprocess.PIPE, check=True,
+    ).stdout
+    with tarfile.open(fileobj=io.BytesIO(unpacked)) as files:
+        source = files.extractfile(name)
+        if source is None:
+            raise FetchError(f"{package.name} has no file {name}")
+        with source, open(target, "xb") as output:
+            shutil.copyfileobj(source, output, CHUNK)
+    target.chmod(0o755)
+
+
+def fetch(pins, stash, out):
+    """Puts every pinned file into `out`."""
+    stash.mkdir(parents=True, exist_ok=True)
+    out.mkdir(mode=0o700)
+    firecracker = pins["firecracker"]
+    archive = stashed(stash, firecracker["url"], firecracker["sha256"])
+    extract(archive, firecracker["monitor_member"], out / "firecracker")
+    extract(archive, firecracker["helper_member"], out / "cpu-template-helper")
+    kernel = pins["kernel"]
+    shutil.copyfile(stashed(stash, kernel["url"], kernel["sha256"]), out / "kernel-x86_64")
+    rootfs = pins["rootfs"]
+    packed = stashed(stash, rootfs["url"], rootfs["sha256"])
+    image = out / "rootfs-x86_64.ext4"
+    subprocess.run(["zstd", "--quiet", "--decompress", str(packed), "-o", str(image)], check=True)
+    require(image, rootfs["unpacked_sha256"])
+    old = pins["old_bubblewrap"]
+    package_member(
+        stashed(stash, old["url"], old["sha256"]), "./usr/bin/bwrap", out / "bwrap-without-bind-fd"
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--stash", type=Path, required=True, help="directory of the downloads")
+    parser.add_argument("--out", type=Path, required=True, help="new directory for the files")
+    parser.add_argument("--pins", type=Path, default=DEFAULT_PINS)
+    arguments = parser.parse_args(argv)
+    try:
+        pins = tomllib.loads(arguments.pins.read_text(encoding="utf-8"))
+        fetch(pins, arguments.stash, arguments.out)
+    except (FetchError, OSError, KeyError, ValueError, tarfile.TarError,
+            subprocess.CalledProcessError) as error:
+        print(f"fetch-sandbox-vm: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

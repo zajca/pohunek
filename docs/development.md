@@ -18,6 +18,7 @@ workspace (rooted at the repository root, spanning `sdk/ts/*`) for the TypeScrip
 | `crates/host-state` | `pohunek-host-state`: owner-private durable host-state filesystem primitives and the strict identity, approval-key and governance record codecs (internal, `publish = false`). |
 | `crates/native-session` | `pohunek-native-session`: native session references, launch templates, and reference strategies and existence checks (internal, `publish = false`). |
 | `crates/daemon-store` | `pohunek-daemon-store`: the JSON-lines metadata store - session resume, worktree, and project records with startup schema migration (internal, `publish = false`). |
+| `crates/sandbox` | `pohunek-sandbox`: the provider contract of sandboxed sessions, the machine plan and the bubblewrap jail of the sandbox's host processes (internal, `publish = false`). |
 | `crates/worker-protocol` | Versioned owner-private daemon-to-worker protocol and framing. |
 | `crates/session-worker` | `pohunek-sessiond`: one durable PTY runtime owner per live session. |
 | `crates/cli` | `pohunek`: every command over the control protocol; its `prompt` module is the shared prompt rendering and `link.*` metadata schema. |
@@ -381,6 +382,18 @@ The jobs form one graph:
   `tests (heavy N/3, PTY + Hermes)` jobs run one part each.
 - Every remaining test, lint, doc and package job runs beside them, and
   `test selection verdict` aggregates the run.
+- `sandbox VM scenarios` boots the sandbox's machines on an `ubuntu-24.04`
+  runner with KVM. A pull request runs it when its diff selects the
+  `sandbox_vm` paths filter; pushes, schedules and dispatches always run it. It
+  boots the files `scripts/sandbox-vm.pin.toml` pins, uses the distribution's
+  bubblewrap for the machines, first requires the provider to report the image's `AppArmor`
+  restriction, then loads `crates/sandbox/apparmor/bwrap` and runs every
+  scenario with `POHUNEK_SANDBOX_E2E=1`, so a scenario that cannot run fails.
+  Ubuntu 24.04 uses the way that binds an opened file: its security update of
+  bubblewrap 0.9.0 has `--ro-bind-fd`. The jail scenarios also run the
+  path-bound way, with the pinned package the release shipped with and an
+  `AppArmor` profile the job writes for that file alone. The machine scenarios
+  do not run path-bound there.
 
 A narrowed pull request therefore starts two test-selection jobs (`test
 selection` and the verdict) and no separate coverage-check job: the check lives

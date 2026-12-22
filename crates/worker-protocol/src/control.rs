@@ -39,6 +39,8 @@ pub enum Capability {
     AttachResume,
     /// Bounded regex search over the retained output ring.
     OutputSearch,
+    /// Launching the session's program in a sandbox.
+    Sandbox,
 }
 
 /// Describes the worker runtime lifecycle.
@@ -835,6 +837,49 @@ pub struct Initialize {
     /// predates the field ignores it and writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_file: Option<PathBuf>,
+    /// The sandbox the program runs in, or absent to run it on the host.
+    ///
+    /// Sent only to a worker that granted [`Capability::Sandbox`]; a peer that
+    /// predates the field ignores it and would run the program on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxLaunch>,
+}
+
+/// Longest line a supervisor writes about its launch.
+pub const MAX_SANDBOX_CONFIRMATION_BYTES: usize = 8 * 1024;
+
+/// What a supervisor tells the worker before the program runs: one JSON line on
+/// the socket named by its `--confirm` argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SandboxConfirmation {
+    /// The files are confirmed, the jail holds and the guest passed the gate.
+    Ready,
+    /// The host cannot run a sandbox.
+    Unavailable {
+        /// What is missing.
+        what: String,
+        /// One step that fixes it.
+        remedy: String,
+    },
+    /// The machine started without a protection it requires, and was stopped.
+    NotApplied {
+        /// The protection that is missing.
+        reason: String,
+    },
+}
+
+/// How a worker starts a sandboxed program: its child is the supervisor, which
+/// gets the program behind `--` and the program's environment as its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxLaunch {
+    /// The sandbox instance, recorded so that a lost worker's can be ended.
+    pub instance: String,
+    /// Absolute path of the supervisor.
+    pub supervisor: PathBuf,
+    /// Arguments that name the prepared instance.
+    pub arguments: Vec<String>,
 }
 
 #[expect(
@@ -858,6 +903,7 @@ impl Debug for Initialize {
             .field("cwd", &"<redacted>")
             .field("dimensions", &self.dimensions)
             .field("environment", &self.environment)
+            .field("sandboxed", &self.sandbox.is_some())
             .field("base_environment", &self.base_environment)
             .field("limits", &self.limits)
             .field("stop_policy", &self.stop_policy)
@@ -1679,6 +1725,10 @@ pub enum ResponseKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlCode {
+    /// The host cannot run the requested sandbox; no program started.
+    SandboxUnavailable,
+    /// The sandbox started without a required protection and was stopped.
+    SandboxNotApplied,
     /// Peers have no common protocol version.
     WorkerProtocolIncompatible,
     /// Another live daemon owns the controller lease.
@@ -1898,6 +1948,7 @@ mod tests {
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
         }
     }
 

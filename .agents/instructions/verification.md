@@ -564,7 +564,9 @@ macOS-built binary.
 
 **Pinned download cache.** Pinned third-party bytes come from
 `.github/actions/pinned-cache` (#2202) first, with the network as the
-retried fallback: mold, zig and uv through their setup actions, nextest and
+retried fallback: mold, zig and uv through their setup actions, the files of
+the sandbox's machines through `scripts/fetch-sandbox-vm` (their pins are
+`scripts/sandbox-vm.pin.toml`), nextest and
 `systemd-oomd` by one step each, and each locked npm tree by a restore step
 before and a save step after its release check. One `actions/cache` entry
 per item is keyed by the OS, the arch and that item's pins (version and

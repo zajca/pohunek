@@ -101,6 +101,8 @@ mod remote_tcp;
 mod resize_after_restart;
 #[path = "runtime_drop_wedged_blocking.rs"]
 mod runtime_drop_wedged_blocking;
+#[path = "sandbox_worker.rs"]
+mod sandbox_worker;
 #[path = "service_config_start.rs"]
 mod service_config_start;
 #[path = "session_owner_death.rs"]

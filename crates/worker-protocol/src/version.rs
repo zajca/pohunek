@@ -16,14 +16,14 @@ use thiserror::Error;
 
 /// Current worker protocol version.
 ///
-/// Version ten adds bounded retained-output search (`SearchOutput`), gated by
-/// the [`OUTPUT_SEARCH_VERSION`] capability grant.
-pub const CURRENT_VERSION: Version = Version(10);
+/// Version eleven adds sandboxed launches (`Initialize::sandbox`), gated by
+/// the [`SANDBOX_VERSION`] capability grant.
+pub const CURRENT_VERSION: Version = Version(11);
 
 /// Oldest worker protocol version this release still adopts.
 ///
 /// Version nine was current only on an unreleased main, so no shipped worker
-/// speaks it. This release therefore spans a three-version window (`8..=10`):
+/// speaks it. This release therefore spans a four-version window (`8..=11`):
 /// the previous shipped release (v0.46.x) already negotiates version ten and
 /// must stay adoptable after an upgrade; version eight stays in the window so
 /// workers started by a v0.45-era release on hosts that skipped v0.46 are
@@ -58,6 +58,13 @@ pub const ATTACH_RESUME_VERSION: Version = Version(9);
 /// A worker selected at this version grants `Capability::OutputSearch`, so a
 /// daemon only sends `SearchOutput` to workers that serve it.
 pub const OUTPUT_SEARCH_VERSION: Version = Version(10);
+
+/// First version that launches a sandboxed session.
+///
+/// A worker selected at this version grants `Capability::Sandbox`. An older
+/// worker ignores the launch field and would start the program unsandboxed, so
+/// a daemon checks the grant before it sends the field.
+pub const SANDBOX_VERSION: Version = Version(11);
 
 /// Versions supported by this crate release.
 pub const SUPPORTED_RANGE: VersionRange = VersionRange {

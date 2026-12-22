@@ -1802,7 +1802,7 @@ async fn identity_reports_are_bound_to_the_process_they_name() {
             &["first", "second"],
         )
         .await;
-    let socket = controller.socket_path().to_path_buf();
+    let socket = pohunek_platform::paths::worker_hook_socket(controller.socket_path());
     let child = controller
         .inspect()
         .await
@@ -2140,6 +2140,7 @@ async fn replacement_registry_preserves_native_recovery_binding() {
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
         })
         .await
         .expect("initialize worker");
@@ -2582,6 +2583,7 @@ async fn replacement_registry_adopts_same_live_hermes_worker() {
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
         })
         .await
         .expect("initialize Hermes worker");
@@ -3621,6 +3623,7 @@ async fn spawn_initialized_worker_with_launch(
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
         })
         .await
         .expect("initialize worker");

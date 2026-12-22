@@ -59,6 +59,7 @@ WIRED_LANES = {
     "release-build.yml:kit-macos",
     "release-build.yml:rehearsal-macos",
     "release.yml:stage-macos",
+    "ci.yml:sandbox-vm",
     "ci.yml:test",
     "ci.yml:darwin-check",
     "ci.yml:build-tests",

@@ -141,6 +141,12 @@ pub enum WorkerError {
         /// Maximum time allowed for the readiness frame.
         timeout: Duration,
     },
+    /// The worker cannot launch a sandboxed session, and was sent nothing.
+    #[error("worker protocol {selected_version} cannot launch a sandboxed session")]
+    SandboxUnsupported {
+        /// Version the connection selected.
+        selected_version: Version,
+    },
     /// The negotiated worker protocol cannot serve terminal observation.
     #[error("worker protocol {selected_version} does not support control-plane observation")]
     ObservationUnsupported {
@@ -944,6 +950,13 @@ impl Worker {
         initialize: Initialize,
     ) -> Result<WorkerInstanceId, WorkerError> {
         let mut inner = self.inner.lock().await;
+        // An older worker ignores the field and would run the program on the
+        // host, so it is not sent the request at all.
+        if initialize.sandbox.is_some() && !inner.capabilities.contains(&Capability::Sandbox) {
+            return Err(WorkerError::SandboxUnsupported {
+                selected_version: inner.selected_version,
+            });
+        }
         let lease_id = inner.lease_id.clone();
         let response = request_locked(
             &mut inner,
@@ -2054,6 +2067,7 @@ fn requested_capabilities(selected_version: Version, advertised: &[Capability]) 
         Capability::SubagentObservation,
         Capability::AttachResume,
         Capability::OutputSearch,
+        Capability::Sandbox,
     ]
     .into_iter()
     .filter(|capability| {
@@ -2064,6 +2078,8 @@ fn requested_capabilities(selected_version: Version, advertised: &[Capability]) 
                 || selected_version >= pohunek_worker_protocol::SUBAGENT_OBSERVATION_VERSION)
             && (*capability != Capability::AttachResume
                 || selected_version >= ATTACH_RESUME_VERSION)
+            && (*capability != Capability::Sandbox
+                || selected_version >= pohunek_worker_protocol::SANDBOX_VERSION)
             && (*capability != Capability::OutputSearch
                 || selected_version >= pohunek_worker_protocol::OUTPUT_SEARCH_VERSION)
             && advertised.contains(capability)
@@ -2596,6 +2612,7 @@ mod tests {
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
         }
     }
 

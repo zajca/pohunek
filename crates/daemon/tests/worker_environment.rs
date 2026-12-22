@@ -242,7 +242,15 @@ impl Fixture {
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
         }
+    }
+
+    fn hook_socket_path(&self) -> String {
+        pohunek_platform::paths::worker_hook_socket(std::path::Path::new(&self.socket_path()))
+            .to_str()
+            .expect("UTF-8 fixture path")
+            .to_owned()
     }
 
     fn socket_path(&self) -> String {
@@ -313,7 +321,7 @@ async fn current_worker_child_gets_only_base_term_profile_and_identity() {
         .await
         .expect("runtime id")
         .to_string();
-    let socket_path = fixture.socket_path();
+    let hook_socket_path = fixture.hook_socket_path();
     let daemon_socket = fixture.root.join("runtime/pohunek/daemon.sock");
     // The shared hook failure trace lives in the pohunek log directory,
     // `$XDG_STATE_HOME/pohunek/logs`.
@@ -359,7 +367,7 @@ async fn current_worker_child_gets_only_base_term_profile_and_identity() {
         ),
         ("POHUNEK_WORKER_HOOK_PROTOCOL_VERSION", "1"),
         ("POHUNEK_WORKER_ID", worker_id.as_str()),
-        ("POHUNEK_WORKER_SOCKET_PATH", socket_path.as_str()),
+        ("POHUNEK_WORKER_SOCKET_PATH", hook_socket_path.as_str()),
     ])
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.to_owned()))

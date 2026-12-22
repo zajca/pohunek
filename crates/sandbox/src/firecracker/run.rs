@@ -1,0 +1,386 @@
+//! The supervisor: starts the machine of one instance, passes the launch gate
+//! and serves its session until the machine ends.
+//!
+//! Of the guest it reads only the fixed-size processor report before the gate.
+
+use crate::deadline::Deadlined;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::session::{self, block_signals, RawTerminal};
+use super::{
+    create_private_directory, jail_error, read_json, vmm, write_file, write_json, Instance,
+    SetupRecord, INSTANCES, INSTANCE_RECORD, SETUP_RECORD,
+};
+use crate::artifact::{io_error, verify};
+use crate::control::Program;
+use crate::egress;
+use crate::egress::resolver::{self, Follower};
+use crate::gate::{judge, CpuReport};
+use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
+use crate::relay;
+use crate::{InstanceId, Plan, SandboxError, VsockPort};
+use pohunek_worker_protocol::{SandboxConfirmation, MAX_SANDBOX_CONFIRMATION_BYTES};
+
+/// How long a guest may take from the start of its machine to its processor
+/// report. A guest boots in under a second; this ends one that hangs.
+const GATE_DEADLINE: Duration = Duration::from_secs(30);
+/// Pause between two looks for the guest's connection.
+const GATE_POLL: Duration = Duration::from_millis(2);
+/// Socket directory, in the instance directory.
+const SOCKETS: &str = "s";
+/// Name of the machine's vsock socket in the socket directory.
+const VSOCK: &str = "v";
+/// Directory of the egress jail's resolver file, in the instance directory.
+const RESOLVER_DIRECTORY: &str = "resolver";
+/// The processor bits the guest reported, in the instance directory.
+const GATE_RECORD: &str = "gate.json";
+
+/// What the caller of the supervisor decides for one launch.
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// What the guest runs; kept in memory only.
+    pub program: Program,
+    /// Where the host takes the guest's hook reports. Its directory is shown to
+    /// the relay.
+    pub hook_socket: Option<PathBuf>,
+    /// How long a stopped program has to exit.
+    pub stop_grace: Duration,
+    /// Socket on which the worker waits to hear whether the launch holds.
+    pub confirm: Option<PathBuf>,
+}
+
+/// Runs the prepared instance `instance` of the state directory `state` until
+/// its machine ends, and returns the exit status of its program.
+///
+/// The calling process's standard streams are the program's terminal, and it
+/// takes over `SIGWINCH`, `SIGTERM`, `SIGINT` and `SIGHUP`. Call it from the
+/// first thread, before any other exists.
+///
+/// # Errors
+///
+/// Returns [`SandboxError::NotApplied`] when the guest sees the processor's
+/// virtualization or reports nothing in time; the machine is then gone before
+/// it mounted a disk. Returns the other [`SandboxError`]s for a host that
+/// cannot run it.
+pub fn run(state: &Path, instance: &InstanceId, session: Session) -> Result<u8, SandboxError> {
+    let mut confirm = session.confirm.clone();
+    let ended = run_session(state, instance, session, &mut confirm);
+    if let (Err(error), Some(socket)) = (&ended, confirm) {
+        // The launch failed before it was confirmed. A worker that does not
+        // hear it sees the supervisor end instead.
+        let _ = tell(&socket, &refusal(error));
+    }
+    ended
+}
+
+/// The confirmation that says why a launch failed.
+fn refusal(error: &SandboxError) -> SandboxConfirmation {
+    match error {
+        SandboxError::NotApplied { reason } => SandboxConfirmation::NotApplied {
+            reason: reason.clone(),
+        },
+        SandboxError::Unavailable { what, remedy } => SandboxConfirmation::Unavailable {
+            what: what.clone(),
+            remedy: remedy.clone(),
+        },
+        other => SandboxConfirmation::Unavailable {
+            what: other.to_string(),
+            remedy: "Set the sandbox up again".to_owned(),
+        },
+    }
+}
+
+fn tell(socket: &Path, confirmation: &SandboxConfirmation) -> io::Result<()> {
+    let mut line = serde_json::to_vec(confirmation)?;
+    line.truncate(MAX_SANDBOX_CONFIRMATION_BYTES - 1);
+    line.push(b'\n');
+    UnixStream::connect(socket)?.write_all(&line)
+}
+
+/// [`run`], which clears `confirm` once the worker was told the launch holds.
+fn run_session(
+    state: &Path,
+    instance: &InstanceId,
+    session: Session,
+    confirm: &mut Option<PathBuf>,
+) -> Result<u8, SandboxError> {
+    let Session {
+        program,
+        hook_socket,
+        stop_grace,
+        ..
+    } = session;
+    program.validate()?;
+    block_signals().map_err(|source| io_error(state, source))?;
+    // Before the machine boots, so that nothing typed meanwhile is echoed or
+    // turned into a signal.
+    let _raw = RawTerminal::enter().map_err(|source| io_error(state, source))?;
+    let directory = state.join(INSTANCES).join(instance.as_str());
+    let prepared: Instance = read_json(&directory.join(INSTANCE_RECORD))?;
+    let record: SetupRecord = read_json(&state.join(SETUP_RECORD))?;
+    let plan = &prepared.plan;
+    plan.validate()?;
+    // Held until this process and every jail it starts are gone.
+    let claim =
+        super::instance::claim(&directory).map_err(|source| io_error(&directory, source))?;
+
+    let (monitor, files) = checked_files(&prepared, &record)?;
+
+    let sockets = directory.join(SOCKETS);
+    let [control, terminal] = listen(&sockets, [VsockPort::Control, VsockPort::Terminal])?;
+    // A port without a listener is reset, so a plan without one carries no
+    // report.
+    let hooks = plan
+        .vsock
+        .contains(&VsockPort::Hooks)
+        .then(|| listen_on(&sockets, VsockPort::Hooks))
+        .transpose()?;
+    let config = directory.join("config.json");
+    let template = directory.join("cpu.json");
+    write_json(&config, &vmm::configuration(plan))?;
+    write_file(&template, record.vendor.template().as_bytes())?;
+
+    let unavailable = |what: String| SandboxError::Unavailable {
+        what,
+        remedy: "Run the sandbox setup".to_owned(),
+    };
+    let bubblewrap = Bubblewrap::discover().map_err(|error| unavailable(error.to_string()))?;
+    let jail = vmm::jail(
+        &monitor,
+        &files,
+        vec![
+            (&config, vmm::CONFIG, Access::ReadOnly),
+            (&template, vmm::TEMPLATE, Access::ReadOnly),
+            vmm::sockets(&sockets),
+        ],
+        &["--no-api", "--config-file", vmm::CONFIG],
+    );
+    let jail = Jail {
+        keep_open: Some(Arc::clone(&claim)),
+        ..jail
+    };
+    let command = jail
+        .command(&bubblewrap)
+        .map_err(|error| jail_error(&error))?;
+    let keeper = JailKeeper::new().map_err(|source| io_error(&directory, source))?;
+    let mut machine = keeper
+        .spawn(command)
+        .map_err(|source| io_error(bubblewrap.path(), source))?;
+
+    let mut report = None;
+    let passed = pass_gate(&directory, &control, &mut machine, &mut report);
+    if let Err(error) = record_report(&directory, report) {
+        let _ = machine.kill();
+        let _ = machine.wait();
+        return Err(error);
+    }
+    let guest = match passed {
+        Ok(guest) => guest,
+        Err(reason) => {
+            // The machine may have ended on its own; either way it is reaped
+            // here.
+            let _ = machine.kill();
+            let _ = machine.wait();
+            return Err(SandboxError::NotApplied { reason });
+        }
+    };
+    // Files, jail and processor are confirmed: the session may count as started.
+    if let Some(socket) = confirm.take() {
+        if let Err(source) = tell(&socket, &SandboxConfirmation::Ready) {
+            let _ = machine.kill();
+            let _ = machine.wait();
+            return Err(io_error(&socket, source));
+        }
+    }
+    // A report has a way to the host only when the plan has the port.
+    let hook_socket = hook_socket.filter(|_| hooks.is_some());
+    let relay = relay::jail(
+        &std::env::current_exe().map_err(|source| io_error(state, source))?,
+        hook_socket.as_deref(),
+    )?;
+    let relay = Jail {
+        keep_open: Some(Arc::clone(&claim)),
+        ..relay
+    }
+    .command(&bubblewrap)
+    .map_err(|error| jail_error(&error))?;
+    // The follower of the resolver file lives as long as the session.
+    let (egress, _resolver) = egress_of(plan, &bubblewrap, &directory, &claim)?.unzip();
+    let guest = session::Guest {
+        control: guest,
+        egress,
+        hooks: hooks.filter(|_| hook_socket.is_some()),
+        relay,
+        keeper: &keeper,
+    };
+    let connect_terminal =
+        |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
+    session::serve(guest, connect_terminal, &mut machine, program, stop_grace)
+        .map_err(|source| io_error(&directory, source))
+}
+
+/// Opens and checks the monitor and every file of the instance's machine.
+fn checked_files(
+    prepared: &Instance,
+    record: &SetupRecord,
+) -> Result<(Arc<OpenedFile>, vmm::MachineFiles), SandboxError> {
+    let plan = &prepared.plan;
+    let (monitor, _) = verify(&prepared.monitor, Some(&record.monitor))?;
+    let (kernel, _) = verify(&plan.kernel, Some(&record.kernel))?;
+    let (initrd, _) = verify(&plan.initrd, Some(&record.initrd))?;
+    let read_only_disks = plan
+        .read_only_disks
+        .iter()
+        .map(|disk| {
+            let stamp = (disk.sha256 == *record.root_disk.sha256()).then_some(&record.root_disk);
+            verify(disk, stamp).map(|(file, _)| file)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let session_disk = OpenedFile::open(&plan.session_disk)
+        .map_err(|source| io_error(&plan.session_disk, source))?;
+    let files = vmm::MachineFiles {
+        kernel,
+        initrd,
+        read_only_disks,
+        session_disk: Some(Arc::new(session_disk)),
+    };
+    Ok((monitor, files))
+}
+
+/// An egress process to start with its guest port, and what renews its
+/// resolver file.
+type Egress = ((JailCommand, UnixListener), Follower);
+
+/// The jail and guest port of the session's egress, when it has a network.
+fn egress_of(
+    plan: &Plan,
+    bubblewrap: &Bubblewrap,
+    directory: &Path,
+    claim: &Arc<File>,
+) -> Result<Option<Egress>, SandboxError> {
+    let Some(policy) = &plan.network else {
+        return Ok(None);
+    };
+    let program = std::env::current_exe().map_err(|source| io_error(directory, source))?;
+    let resolved = directory.join(RESOLVER_DIRECTORY);
+    create_private_directory(&resolved)?;
+    let follower = resolver::follow(resolver::RESOLVER_FILE.into(), resolved.clone())
+        .map_err(|source| io_error(&resolved, source))?;
+    let jail = egress::jail(&program, policy, &resolved)?;
+    let command = Jail {
+        keep_open: Some(Arc::clone(claim)),
+        ..jail
+    }
+    .command(bubblewrap)
+    .map_err(|error| jail_error(&error))?;
+    let listener = listen_on(&directory.join(SOCKETS), VsockPort::Net)?;
+    Ok(Some(((command, listener), follower)))
+}
+
+/// Replaces the socket directory and listens for the guest's `ports`.
+fn listen<const PORTS: usize>(
+    sockets: &Path,
+    ports: [VsockPort; PORTS],
+) -> Result<[UnixListener; PORTS], SandboxError> {
+    match fs::remove_dir_all(sockets) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(io_error(sockets, error))
+        }
+        _ => {}
+    }
+    create_private_directory(sockets)?;
+    let listeners = ports
+        .iter()
+        .map(|&port| listen_on(sockets, port))
+        .collect::<Result<Vec<_>, _>>()?;
+    listeners
+        .try_into()
+        .map_err(|_listeners| io_error(sockets, io::Error::other("a port has no listener")))
+}
+
+/// Listens for the guest's `port` in the socket directory.
+fn listen_on(sockets: &Path, port: VsockPort) -> Result<UnixListener, SandboxError> {
+    let failed = |source| io_error(sockets, source);
+    // Bound through the open directory, so a long state path does not exceed
+    // the length limit of a socket address.
+    let directory = File::open(sockets).map_err(failed)?;
+    let path = PathBuf::from(format!(
+        "/proc/self/fd/{}/{VSOCK}_{}",
+        directory.as_raw_fd(),
+        port.number()
+    ));
+    let listener = UnixListener::bind(&path).map_err(failed)?;
+    listener.set_nonblocking(true).map_err(failed)?;
+    Ok(listener)
+}
+
+/// Keeps what the guest reported, for whoever asks why a launch was let on or
+/// not.
+fn record_report(directory: &Path, report: Option<CpuReport>) -> Result<(), SandboxError> {
+    report.map_or(Ok(()), |report| {
+        let seen = serde_json::json!({
+            "leaf_1_ecx": report.leaf_1_ecx,
+            "leaf_8000_0001_ecx": report.leaf_8000_0001_ecx,
+        });
+        write_json(&directory.join(GATE_RECORD), &seen)
+    })
+}
+
+/// Waits for the guest's report and answers it. Returns the control connection,
+/// or why the machine must stop.
+fn pass_gate(
+    directory: &Path,
+    control: &UnixListener,
+    machine: &mut Child,
+    seen: &mut Option<CpuReport>,
+) -> Result<UnixStream, String> {
+    let deadline = Instant::now() + GATE_DEADLINE;
+    let guest = accept(control, machine, deadline)?;
+    // The monitor runs, and its guest has not been let on yet.
+    super::processes::record(directory, machine.id())
+        .map_err(|error| format!("the monitor's processes could not be recorded: {error}"))?;
+    let failed = |error: io::Error| format!("the guest's processor report failed: {error}");
+    judge(&mut Deadlined::new(&guest, deadline), seen).map_err(failed)??;
+    // The exchange is over; the session that follows has no deadline.
+    guest.set_read_timeout(None).map_err(failed)?;
+    guest.set_write_timeout(None).map_err(failed)?;
+    Ok(guest)
+}
+
+fn accept(
+    control: &UnixListener,
+    machine: &mut Child,
+    deadline: Instant,
+) -> Result<UnixStream, String> {
+    loop {
+        match control.accept() {
+            Ok((guest, _)) => {
+                guest
+                    .set_nonblocking(false)
+                    .map_err(|error| format!("the guest's connection failed: {error}"))?;
+                return Ok(guest);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(format!("the control port failed: {error}")),
+        }
+        match machine.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                return Err(format!("the machine ended before its report: {status}"))
+            }
+            Err(error) => return Err(format!("the machine cannot be watched: {error}")),
+        }
+        if Instant::now() >= deadline {
+            return Err("the guest reported nothing in time".to_owned());
+        }
+        thread::sleep(GATE_POLL);
+    }
+}

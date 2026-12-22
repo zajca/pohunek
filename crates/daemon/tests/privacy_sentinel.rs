@@ -204,7 +204,8 @@ async fn send_worker_identity_hook(
     session_id: &str,
     request: serde_json::Value,
 ) -> bool {
-    let socket = runtime_root.join(session_id).join(WORKER_SOCKET_NAME);
+    let control = runtime_root.join(session_id).join(WORKER_SOCKET_NAME);
+    let socket = pohunek_platform::paths::worker_hook_socket(&control);
     let stream = tokio::net::UnixStream::connect(&socket)
         .await
         .expect("connect worker hook socket");

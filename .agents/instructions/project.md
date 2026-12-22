@@ -23,7 +23,7 @@ rule. The current state of each place is stated separately.
 
 - **Live workers.** Contract and state: the private worker protocol accepts
   `PREVIOUS_VERSION` as well as `CURRENT_VERSION`
-  (`crates/worker-protocol/src/version.rs`, today 8 through 10; version 9 was
+  (`crates/worker-protocol/src/version.rs`, today 8 through 11; version 9 was
   current only on an unreleased main, and the previous shipped release
   (v0.46.x) already speaks version 10, so version 8 stays in the window so a
   daemon update still adopts workers started by a v0.45-era release on hosts

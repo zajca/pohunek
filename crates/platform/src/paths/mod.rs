@@ -44,6 +44,14 @@ const SCHEMA_BACKUP_TEMP_MARKER: &str = "tmp";
 pub const WORKERS_SUBDIR: &str = "workers";
 /// Worker control socket filename.
 pub const WORKER_SOCKET_NAME: &str = "control.sock";
+/// Directory of the hook socket, beside the control socket.
+///
+/// The hook socket is alone in it, so it can be handed to a program that must
+/// not see the control socket. Short, so the hook socket path is never longer
+/// than the control socket path.
+pub const WORKER_HOOK_SUBDIR: &str = "h";
+/// Filename of the socket that accepts hook reports and nothing else.
+pub const WORKER_HOOK_SOCKET_NAME: &str = "hook.sock";
 /// Name prefix of every staged Unix socket bind.
 ///
 /// Daemon and worker listeners bind `<dir>/<prefix><random hex>` and then
@@ -938,6 +946,20 @@ pub fn worker_socket_path(
     let socket = runtime_root.join(session_id).join(WORKER_SOCKET_NAME);
     validate_staged_socket_path(&socket, platform, SocketKind::Worker)?;
     Ok(Some(socket))
+}
+
+/// Returns the hook socket that belongs to the control socket `control`.
+///
+/// The worker publishes it below the directory of its control socket.
+#[must_use]
+pub fn worker_hook_socket(control: &Path) -> PathBuf {
+    // An absolute path without a parent is the root itself; the hook
+    // directory is then created below it.
+    control
+        .parent()
+        .unwrap_or(control)
+        .join(WORKER_HOOK_SUBDIR)
+        .join(WORKER_HOOK_SOCKET_NAME)
 }
 
 /// Resolves the runtime directory (`<XDG_RUNTIME_DIR>/pohunek`, or the macOS

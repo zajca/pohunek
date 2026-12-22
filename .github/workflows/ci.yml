@@ -1441,6 +1441,7 @@ jobs:
       release_rehearsal: ${{ steps.filter.outputs.release_rehearsal }}
       release_gate: ${{ steps.filter.outputs.release_gate }}
       upgrade: ${{ steps.filter.outputs.upgrade }}
+      sandbox_vm: ${{ steps.filter.outputs.sandbox_vm }}
       # Every changed file is on a docs-only path and none on a mapped one.
       docs_only: ${{ steps.filter.outputs.docs_only_paths_count == steps.filter.outputs.docs_only_all_count && steps.filter.outputs.docs_only_mapped_count == '0' }}
     steps:
@@ -1544,6 +1545,7 @@ jobs:
               - 'crates/hostcheck/**'
               - 'crates/host-state/**'
               - 'crates/native-session/**'
+              - 'crates/sandbox/**'
               - 'crates/daemon-store/**'
               - 'crates/netbird/**'
               - 'crates/overlay/**'
@@ -1586,6 +1588,7 @@ jobs:
               - 'crates/hostcheck/tests/**'
               - 'crates/host-state/tests/**'
               - 'crates/native-session/tests/**'
+              - 'crates/sandbox/tests/**'
               - 'crates/daemon-store/tests/**'
               - 'crates/netbird/tests/**'
               - 'crates/overlay/tests/**'
@@ -1787,6 +1790,7 @@ jobs:
               - 'crates/daemon/**'
               - 'crates/host-state/**'
               - 'crates/native-session/**'
+              - 'crates/sandbox/**'
               - 'crates/daemon-store/**'
               - 'crates/session-worker/**'
               - 'crates/worker-protocol/**'
@@ -1804,6 +1808,38 @@ jobs:
               - '.github/actions/setup-rust/**'
               - '.github/actions/setup-mold/**'
               - '.github/actions/setup-zig/**'
+              - '.github/actions/libghostty-vt/**'
+              - '.github/actions/pinned-cache/**'
+            # The VM scenarios of the sandbox (#2929): the crate, the worker and its protocol,
+            # what they link, the daemon's sandbox scenario, and the job's own inputs. A change
+            # elsewhere in the daemon meets them on the push to `main`.
+            sandbox_vm:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.config/nextest.toml'
+              - 'rust-toolchain.toml'
+              - 'crates/sandbox/**'
+              - 'crates/session-worker/**'
+              - 'crates/worker-protocol/**'
+              - 'crates/platform/**'
+              - 'crates/test-support/**'
+              - 'crates/protocol/**'
+              - 'crates/service-config/**'
+              - 'crates/terminal/**'
+              - 'crates/terminal-ghostty-sys/**'
+              - 'crates/daemon/Cargo.toml'
+              - 'crates/daemon/src/runtime/**'
+              - 'crates/daemon/tests/all.rs'
+              - 'crates/daemon/tests/sandbox_worker.rs'
+              - 'scripts/sandbox-vm.pin.toml'
+              - 'scripts/fetch-sandbox-vm'
+              - 'scripts/build-libghostty-vt'
+              - 'scripts/libghostty-vt.pin.toml'
+              - '.github/scripts/ci-retry'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/setup-rust/**'
+              - '.github/actions/setup-mold/**'
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/pinned-cache/**'
             # The docs-only path of a pull request (#2210), decided by counting: `docs_only` is
@@ -2204,6 +2240,209 @@ jobs:
     permissions:
       contents: read
 
+  # The sandbox scenarios that boot a machine (#2929), on a runner with KVM, with
+  # the distribution's bubblewrap, which binds an opened file, and the pinned
+  # files of scripts/sandbox-vm.pin.toml. Among them is an older bubblewrap for
+  # the path-bound jail scenarios. Here a scenario that cannot run fails.
+  sandbox-vm:
+    name: sandbox VM scenarios
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.sandbox_vm == 'true') }}
+    runs-on: ubuntu-24.04 # the AppArmor restriction of this release
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
+    env:
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        id: infra-1
+        with:
+          persist-credentials: false
+
+      - name: Show the processor and kernel
+        run: |
+          set -euo pipefail
+          grep -m1 '^vendor_id' /proc/cpuinfo
+          grep -m1 '^model name' /proc/cpuinfo
+          uname -r
+          for module in kvm_intel kvm_amd; do
+            nested="/sys/module/$module/parameters/nested"
+            if [ -r "$nested" ]; then echo "$module nested=$(cat "$nested")"; fi
+          done
+
+      # The rule GitHub documents for KVM on its Linux runners.
+      - name: Give the runner user access to KVM
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::this runner has no /dev/kvm, so no sandbox scenario can run"
+            exit 1
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::the runner user cannot open /dev/kvm, so no sandbox scenario can run"
+            exit 1
+          fi
+
+      - name: Install bubblewrap
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label apt-bubblewrap \
+            --attempts "${CI_RETRY_ATTEMPTS:?}" \
+            --attempt-timeout "${CI_RETRY_ATTEMPT_TIMEOUT_APT_SECONDS:?}" \
+            --backoff "${CI_RETRY_BACKOFF_SECONDS:?}" -- \
+            sudo sh -c 'apt-get -o Acquire::http::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 install -y bubblewrap'
+          /usr/bin/bwrap --version
+
+      # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
+      - name: Provide libghostty-vt
+        uses: ./.github/actions/libghostty-vt
+        timeout-minutes: 30
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Restore the pinned cargo-nextest
+        uses: ./.github/actions/pinned-cache
+        with:
+          item: nextest
+          version: ${{ env.NEXTEST_VERSION }}
+      - name: Install mold linker
+        uses: ./.github/actions/setup-mold
+        timeout-minutes: 10
+        with:
+          version: ${{ env.MOLD_VERSION }}
+          sha256: ${{ env.MOLD_SHA256 }}
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: linux-bins
+          save-if: false
+
+      - name: Restore the pinned machine files
+        id: machine-files
+        uses: ./.github/actions/pinned-cache
+        with:
+          item: sandbox-vm
+          version: pins
+          sha256: ${{ hashFiles('scripts/sandbox-vm.pin.toml') }}
+      # The files go into a directory only this user can write, which a jail that
+      # binds by path requires.
+      - name: Put the pinned machine files in place
+        id: infra-2
+        env:
+          STASH: ${{ steps.machine-files.outputs.path }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/fetch-sandbox-vm \
+            --stash "$STASH" --out "$RUNNER_TEMP/sandbox-vm"
+      - name: Save the pinned machine files
+        uses: ./.github/actions/pinned-cache
+        with:
+          phase: save
+          key: ${{ steps.machine-files.outputs.key }}
+          path: ${{ steps.machine-files.outputs.path }}
+          hit: ${{ steps.machine-files.outputs.hit }}
+
+      - name: Fetch the dependencies
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label cargo-fetch \
+            --attempts "${CI_RETRY_ATTEMPTS:?}" \
+            --attempt-timeout "${CI_RETRY_ATTEMPT_TIMEOUT_CARGO_SECONDS:?}" \
+            --backoff "${CI_RETRY_BACKOFF_SECONDS:?}" -- \
+            cargo fetch --locked
+
+      # The guest helper is the initrd's `/init` and the supervisor runs alone
+      # in its jails, so both are static.
+      - name: Build the static guest helper and supervisor
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-unknown-linux-musl \
+            -p pohunek-sandbox --bin pohunek-sandbox-guest --bin pohunek-sandbox
+          install -m 0755 target/x86_64-unknown-linux-musl/release/pohunek-sandbox-guest \
+            target/x86_64-unknown-linux-musl/release/pohunek-sandbox "$RUNNER_TEMP/sandbox-vm/"
+      - name: Build the worker and the scenarios
+        run: |
+          set -euo pipefail
+          cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond \
+            -p pohunek-test-support --bin pohunek-test-reaper
+          cargo nextest run --locked -p pohunek-sandbox -p pohunek-daemon --no-run
+
+      - name: Name the machine files
+        run: |
+          set -euo pipefail
+          files="$RUNNER_TEMP/sandbox-vm"
+          {
+            echo "POHUNEK_SANDBOX_E2E=1"
+            echo "POHUNEK_SANDBOX_FIRECRACKER=$files/firecracker"
+            echo "POHUNEK_SANDBOX_CPU_HELPER=$files/cpu-template-helper"
+            echo "POHUNEK_SANDBOX_KERNEL=$files/kernel-x86_64"
+            echo "POHUNEK_SANDBOX_ROOTFS=$files/rootfs-x86_64.ext4"
+            echo "POHUNEK_SANDBOX_GUEST=$files/pohunek-sandbox-guest"
+            echo "POHUNEK_SANDBOX_SUPERVISOR=$files/pohunek-sandbox"
+            echo "POHUNEK_SANDBOX_OLD_BWRAP=$files/bwrap-without-bind-fd"
+          } >> "$GITHUB_ENV"
+          namei -l "$files" "${TMPDIR:-/tmp}" "$PWD/target"
+
+      # The image restricts unprivileged user namespaces and has no profile for
+      # bubblewrap, so the provider must say that and name the profile.
+      - name: Report the restriction of the untouched host
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --profile ci -p pohunek-sandbox --test all \
+            --run-ignored ignored-only \
+            -E 'test(=vm::a_host_that_apparmor_restricts_is_missing_with_the_step_that_fixes_it)'
+      - name: Load the profile the remedy names
+        run: |
+          set -euo pipefail
+          sudo install -m 0644 crates/sandbox/apparmor/bwrap /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      # For the tests only: the older bubblewrap of the jail scenarios may make
+      # a user namespace too, under a profile for exactly its path.
+      - name: Allow the older bubblewrap of the jail scenarios
+        run: |
+          set -euo pipefail
+          old="$RUNNER_TEMP/sandbox-vm/bwrap-without-bind-fd"
+          sudo tee /etc/apparmor.d/pohunek-ci-old-bwrap <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile pohunek-ci-old-bwrap $old flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/pohunek-ci-old-bwrap
+          for bwrap in /usr/bin/bwrap "$old"; do
+            echo "$bwrap: $("$bwrap" --version), options that bind or wait:"
+            "$bwrap" --help | grep -E -- '--[a-z-]*bind|--block-fd|--disable-userns'
+          done
+      # No JUnit report is uploaded: the other test jobs run these tests too, as
+      # skips, and the same-OS duplicate check reads reports.
+      - name: Run the sandbox scenarios
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --profile ci -p pohunek-sandbox -p pohunek-daemon \
+            -E 'package(=pohunek-sandbox) or (package(=pohunek-daemon) and test(/^sandbox_worker::/))'
+      - name: Cancel the run (fail fast)
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/cancel-run
+      - name: Note the infrastructure failure (no cancel)
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
+
   # G3 of #1218: each package's tests run from a tree holding only the files
   # whose change selects that package, so a test that reads a path outside
   # its selector's map fails here every night instead of passing a narrowed
@@ -2327,7 +2566,7 @@ jobs:
   # own, and its producers are `needs` below.
   test-selection-verdict:
     name: test selection verdict
-    needs: [changes, test-selection, build-tests, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk-fast, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, reuse]
+    needs: [changes, test-selection, build-tests, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk-fast, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, sandbox-vm, reuse]
     if: ${{ always() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     # `actions: read` reads other runs' artifacts by run id (the reuse record's
@@ -2446,6 +2685,14 @@ jobs:
           RESULTS: "lane=${{ needs.worker-contracts-arm.result }} selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }}"
         run: |
           echo "::error::the Arm64 Linux lane did not run as the selection requires: $RESULTS"
+          exit 1
+      - name: Fail the sandbox VM job that failed or was skipped without its paths filter
+        if: ${{ needs.sandbox-vm.result != 'success' && !(needs.sandbox-vm.result == 'skipped' && github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.sandbox_vm != 'true') }}
+        shell: bash
+        env:
+          RESULTS: "sandbox-vm=${{ needs.sandbox-vm.result }} changes=${{ needs.changes.result }} sandbox_vm=${{ needs.changes.outputs.sandbox_vm }}"
+        run: |
+          echo "::error::the sandbox VM scenarios did not run as the paths filter requires: $RESULTS"
           exit 1
 
   # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
