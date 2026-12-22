@@ -184,6 +184,75 @@ fn journal(root: &Path) -> Value {
     .expect("journal is JSON")
 }
 
+/// An ordinary session's program: a child, then the root itself, reports for
+/// the root.
+#[cfg(target_os = "linux")]
+const ROOT_AND_CHILD: &str = r#"exec python3 -I -c '
+import datetime, json, os, socket, time
+record = os.environ["RECORD"]
+root = os.getpid()
+with open("/proc/self/stat") as stat:
+    start = int(stat.read().rsplit(")", 1)[1].split()[19])
+
+def report(name, sequence):
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+    claim = {"type": "identity_report", "runtime_id": os.environ["POHUNEK_WORKER_INSTANCE_ID"],
+             "provider": os.environ["PROVIDER"], "pid": root, "start_identity": start,
+             "sequence": sequence, "expires_at": until.isoformat().replace("+00:00", "Z"),
+             "reference_kind": "id", "native_reference": "native-synthetic"}
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.environ["POHUNEK_WORKER_SOCKET_PATH"])
+    s.sendall((json.dumps(claim) + "\n").encode())
+    answer = s.makefile().readline()
+    with open(record + "/" + name + ".part", "w") as out:
+        out.write(answer)
+    os.rename(record + "/" + name + ".part", record + "/" + name)
+
+child = os.fork()
+if child == 0:
+    report("child", 1)
+    os._exit(0)
+os.waitpid(child, 0)
+report("root", 2)
+time.sleep(30)
+'"#;
+
+/// The counterpart of the sandboxed scenario below: without a sandbox, only the
+/// root speaks for itself under both root rules.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_session_still_refuses_a_descendant_speaking_for_its_root() {
+    for (schema, provider) in [("identity-v1", "hermes"), ("identity-prompt-v1", "pi")] {
+        let root = crate::test_support::scoped_dir("ph-ordinary-root-");
+        let (worker, task, _control) = worker(&root).await;
+        let mut launch = initialize(
+            &root,
+            ROOT_AND_CHILD,
+            protocol::PROTOCOL_VERSION.get(),
+            schema,
+        );
+        provider.clone_into(&mut launch.launch.agent);
+        provider.clone_into(&mut launch.launch.agent_base);
+        launch.environment = SecretEnv::new(
+            [
+                ("RECORD".to_owned(), root.display().to_string()),
+                ("PROVIDER".to_owned(), provider.to_owned()),
+            ]
+            .into(),
+        )
+        .expect("environment");
+        worker.initialize(launch).await.expect("initialize");
+
+        for (who, admitted) in [("child", false), ("root", true)] {
+            let answer: Value =
+                serde_json::from_str(&read_when_present(root.join(who)).await).expect("an answer");
+            assert_eq!(answer["ok"], json!(admitted), "{schema} {who}: {answer}");
+        }
+        drop(worker);
+        task.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sandboxed_launch_admits_the_reports_of_every_hook_schema() {
     // The guest's hooks reach the worker through the relay, a child of the
