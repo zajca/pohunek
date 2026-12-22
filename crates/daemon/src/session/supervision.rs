@@ -1494,7 +1494,7 @@ impl SessionRegistry {
         let task_id = id.clone();
         match self
             .spawn_transaction("supervision_retry_pass", async move {
-                registry.retry_supervised_session(&task_id).await
+                Box::pin(registry.retry_supervised_session(&task_id)).await
             })
             .await
         {
@@ -1590,7 +1590,7 @@ impl SessionRegistry {
             // A later lifecycle operation replaced the create intent, so the
             // record is classified from fresh evidence instead.
             Waiting::Compensation | Waiting::Evidence => {
-                !self.reconcile_single_session(record).await
+                !Box::pin(self.reconcile_single_session(record)).await
             }
             Waiting::Retirement => self.retry_terminal_retirement(&record).await,
         }

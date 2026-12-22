@@ -66,6 +66,8 @@
 //! A new lock use follows this order or updates this section in the same
 //! change.
 
+use custody::CustodyUse;
+pub use custody::{ClaimEffect, SourceMoveRequest, SourceProgress};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -147,6 +149,7 @@ mod claim;
 mod conflict_stop;
 use conflict_stop::CommittedStop;
 mod create_request;
+mod custody;
 mod detector;
 use detector::DetectionSnapshot;
 mod diff;
@@ -1046,6 +1049,9 @@ struct SessionRegistryInner {
     /// Serializes create, native recovery, stop, and remove per session, so
     /// one session never runs two lifecycle transactions at once.
     lifecycle_locks: SessionLocks,
+    /// Sessions whose attached terminals may not type, because this host does
+    /// not own them; read by the attach input path, which cannot await.
+    input_fenced: std::sync::Mutex<HashSet<SessionId>>,
     /// Detached create transactions, drained at daemon shutdown.
     creates: CreateTasks,
     /// Sessions whose launch is in flight and whose entry is not installed
@@ -1400,6 +1406,10 @@ struct SessionEntry {
     worker_root: Option<ProcessIdentity>,
     /// What the record said about a worker `worker_root` does not name.
     recorded_worker: RecordedWorker,
+    /// Which host owns the session; `None` while it never moved. Changed only
+    /// through [`SessionRegistry::set_entry_custody`], and carried into every
+    /// record built from this entry.
+    custody: Option<Box<crate::store::Custody>>,
     /// The `[rights]` of the session's profile at launch. A record written
     /// before the field existed has none, and the session takes the profile
     /// file as it reads at its first use.
@@ -2655,11 +2665,15 @@ impl SessionRegistry {
             return;
         };
         record.info.metadata.clone_from(&registered.info.metadata);
+        // A record rebuilt from an earlier snapshot keeps the current custody.
+        record.custody.clone_from(&registered.custody);
         if let Some(recovery) = record.recovery.as_mut() {
             recovery.metadata.clone_from(&registered.info.metadata);
         }
         if let Some(entry) = entry {
             entry.info.metadata.clone_from(&registered.info.metadata);
+            entry.info.custody.clone_from(&registered.info.custody);
+            entry.custody.clone_from(&registered.custody);
         }
     }
 
@@ -2932,6 +2946,7 @@ impl SessionRegistry {
                 // describes the runtime this daemon is delivering into, never
                 // the record of a session that is restored elsewhere.
                 recovery_note: None,
+                custody: None,
                 ..entry.info.clone()
             },
             // A deferred prompt lives in daemon memory only; the durable
@@ -2944,6 +2959,7 @@ impl SessionRegistry {
             create_request: entry.create_request.clone(),
             launch_rights: entry.launch_rights.as_deref().map(ProfileRights::to_record),
             worker_process: entry.worker_root.and_then(worker_process_record),
+            custody: entry.custody.clone(),
         }
     }
 
@@ -3243,6 +3259,7 @@ impl SessionRegistry {
                 boot_identity_blocked: AtomicBool::new(false),
                 packages,
                 lifecycle_locks: SessionLocks::default(),
+                input_fenced: std::sync::Mutex::new(HashSet::new()),
                 creates: CreateTasks::default(),
                 launching: std::sync::Mutex::new(HashMap::new()),
                 background: background::BackgroundTasks::default(),
@@ -3798,7 +3815,7 @@ impl SessionRegistry {
             self.list_raw()
                 .await
                 .into_iter()
-                .filter(|session| !session.state.is_terminal())
+                .filter(custody::holds_worktree)
                 .filter_map(|session| {
                     session
                         .worktree_path
@@ -3912,7 +3929,7 @@ impl SessionRegistry {
             .list_raw()
             .await
             .into_iter()
-            .filter(|session| !session.state.is_terminal())
+            .filter(custody::holds_worktree)
             .filter_map(|session| session.worktree_path)
             .any(|worktree_path| canonical_or_original(&worktree_path) == target);
         if in_use {
@@ -7899,7 +7916,7 @@ impl SessionRegistry {
         what: &str,
         busy_code: &str,
     ) -> Result<(SessionRecord, SessionRecord), ProtocolError> {
-        match self.commit_intent(id, intent, what, busy_code).await? {
+        match Box::pin(self.commit_intent(id, intent, what, busy_code)).await? {
             IntentCommit::Committed { intent, previous } => Ok((*intent, *previous)),
             IntentCommit::Ended(_) => Err(runtime_error(
                 busy_code,
@@ -8028,6 +8045,7 @@ impl SessionRegistry {
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.ensure_not_external_session(id).await?;
         let _guard = self.lock_lifecycle(id).await;
+        self.ensure_custody(id, CustodyUse::Remove).await?;
         let prove_and_remove_conflict = {
             let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
@@ -8986,6 +9004,13 @@ impl SessionRegistry {
                     .get(id)
                     .and_then(|live| live.reference_launch.clone());
             }
+            // A rebuilt entry under unchanged custody keeps the move step
+            // clients were shown.
+            if let Some(live) = sessions.get(id) {
+                if live.custody == entry.custody {
+                    entry.info.custody.clone_from(&live.info.custody);
+                }
+            }
             if entry.deferred_initial_input.is_none() {
                 let recorded = sessions.get(id).and_then(|live| {
                     live.deferred_initial_input
@@ -8996,6 +9021,7 @@ impl SessionRegistry {
                     entry.deferred_initial_input = recorded;
                 }
             }
+            self.note_input_fence(id, entry.custody.as_deref());
             self.set_unpersisted(&id.0, None);
             self.inner.turns.observe_state(id, entry.info.state);
             self.inner.turns.new_generation(id);
@@ -9876,6 +9902,7 @@ fn external_session_info(
         children: None,
         placement: None,
         output_force_closed: false,
+        custody: None,
         metadata: BTreeMap::new(),
         spawned_by: None,
         // An observed process was not started by a `session.new`.
@@ -10144,6 +10171,7 @@ fn create_intent_record(
         children: None,
         placement: None,
         output_force_closed: false,
+        custody: None,
         created_at: created_at.clone(),
         updated_at: created_at,
         ended_at: None,
@@ -10167,6 +10195,7 @@ fn create_intent_record(
         create_request: create_request.cloned().map(Box::new),
         launch_rights: None,
         worker_process: None,
+        custody: None,
         recovery: None,
         runtime: RuntimeRecord {
             state: RuntimeState::Starting,

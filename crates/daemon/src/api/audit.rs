@@ -72,6 +72,7 @@ fn changes_session(method: &str) -> bool {
         method,
         method::SESSION_NEW
             | method::SESSION_ADOPT
+            | method::SESSION_TAKE_BACK
             | method::SESSION_STOP
             | method::SESSION_RESUME
             | method::SESSION_REMOVE

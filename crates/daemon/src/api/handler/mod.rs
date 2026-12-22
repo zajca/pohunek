@@ -628,6 +628,7 @@ async fn handle_negotiated(
                 .expect("deserialized request ids satisfy response validation"),
         },
         method::SESSION_ADOPT => session::handle_session_adopt(request, &state.sessions).await,
+        method::SESSION_TAKE_BACK => session::handle_session_take_back(request, state).await,
         method::SESSION_LIST => session::handle_session_list(request, &state.sessions).await,
         method::SESSION_INSPECT => session::handle_session_inspect(request, &state.sessions).await,
         method::SESSION_STOP => session::handle_session_stop(request, &state.sessions).await,
@@ -930,6 +931,7 @@ fn owner_only_method(name: &str) -> bool {
     matches!(
         name,
         method::SESSION_ADOPT
+            | method::SESSION_TAKE_BACK
             | method::PACKAGE_BIND_PROFILE
             | method::PACKAGE_CREATE_PROFILE
             | method::PACKAGE_CREATE_PRESET
@@ -1015,6 +1017,7 @@ fn mutation_target(request: &Request) -> Option<&str> {
     let nested = matches!(
         request.method(),
         method::SESSION_REMOVE_TREE
+            | method::SESSION_TAKE_BACK
             | method::SESSION_RESIZE
             | method::SESSION_SET_METADATA
             | method::SESSION_RENAME
@@ -1121,6 +1124,7 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            custody: None,
             created_at: "2026-06-23T00:00:00Z".to_owned(),
             updated_at: "2026-06-23T00:00:00Z".to_owned(),
             ended_at: None,

@@ -151,6 +151,8 @@ mod store_schema_21;
 mod store_schema_22;
 #[path = "store_schema_23.rs"]
 mod store_schema_23;
+#[path = "store_schema_24.rs"]
+mod store_schema_24;
 #[path = "store_schema_5.rs"]
 mod store_schema_5;
 #[path = "store_schema_6.rs"]

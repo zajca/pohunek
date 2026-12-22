@@ -13,7 +13,8 @@ use protocol::{
     SessionReadParams, SessionReleaseAgentParams, SessionRemoveTreeParams, SessionRenameParams,
     SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
     SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionSearchParams, SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
+    SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams,
+    SessionWaitTurnParams,
 };
 
 use super::audit;
@@ -74,6 +75,30 @@ pub(super) async fn handle_session_adopt(
         Err(err) => return error_value(request, err),
     };
     match sessions.adopt(&params).await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.take_back`: served on the local control socket only, because it
+/// decides which host owns a session.
+pub(super) async fn handle_session_take_back(request: &Request, state: &DaemonState) -> Response {
+    if state.transport != ControlTransport::Local {
+        return error_value(
+            request,
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "session_take_back_local_only",
+                "taking a session back is served on the local control socket only",
+                Some("run the command on the host that runs the daemon".to_owned()),
+            ),
+        );
+    }
+    let params = match parse_params::<SessionTakeBackParams>(request) {
+        Ok(params) => params,
+        Err(err) => return error_value(request, err),
+    };
+    match state.sessions.take_back(&params).await {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

@@ -64,6 +64,7 @@ mod cline_hook;
 mod codex_launch_hook;
 mod codex_no_daemon;
 mod conflict_cleanup;
+mod custody;
 mod data_root_recovery;
 mod launch_input;
 mod lifecycle_queue;

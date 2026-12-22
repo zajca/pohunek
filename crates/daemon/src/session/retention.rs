@@ -8,6 +8,7 @@
 
 // Rust guideline compliant 2026-09-22
 
+use protocol::CustodyState;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -543,6 +544,15 @@ fn select_subset(
 
 /// Returns the rule that applies to `session` and the timestamp it ages from.
 fn retention_reason(session: &SessionInfo) -> Option<(SessionRetentionReason, &str)> {
+    // A session whose ownership is open, and a superseded copy whose files are
+    // kept, are never pruned unattended.
+    if session
+        .custody
+        .as_ref()
+        .is_some_and(|custody| !matches!(custody.state, CustodyState::Owner | CustodyState::Away))
+    {
+        return None;
+    }
     let runtime = session.runtime.as_ref();
     if let Some(runtime) = runtime.filter(|runtime| runtime.state == RuntimeState::Lost) {
         // A lost runtime ages from the last time the daemon reached it, which
@@ -774,6 +784,7 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            custody: None,
             metadata: BTreeMap::new(),
             created_at: updated_at.clone(),
             updated_at,

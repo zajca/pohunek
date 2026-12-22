@@ -6,6 +6,7 @@
 //! when it would close a loop or touch a tree a `session.remove_tree` cascade
 //! is removing.
 
+use super::custody::{refusal, CustodyUse};
 use protocol::{ProtocolError, SessionAdoptParams, SessionAdoptResult, SessionId, SpawnedBy};
 
 use super::rights::descends_from;
@@ -83,6 +84,14 @@ impl SessionRegistry {
             }
             if !sessions.contains_key(child) {
                 return Err(session_not_found(&child.0));
+            }
+            for id in [child, parent] {
+                if let Some(error) = sessions
+                    .get(id)
+                    .and_then(|entry| refusal(entry.custody.as_deref(), CustodyUse::Relink))
+                {
+                    return Err(error);
+                }
             }
             let lookup = |id: &SessionId| sessions.get(id).map(|entry| &entry.info);
             if descends_from(lookup, parent, child) {

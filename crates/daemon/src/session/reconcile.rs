@@ -1187,9 +1187,15 @@ impl SessionRegistry {
                 {
                     self.schedule_supervision_retry(&id);
                 }
+                // A copy another host owns, or may own, keeps no agent.
+                if let Err(error) = Box::pin(self.stop_forbidden_runtime(&id)).await {
+                    tracing::warn!(session_id = %id.0, error = %error, "the runtime of a moved session could not be stopped");
+                    self.schedule_supervision_retry(&id);
+                }
             }
         }))
         .await;
+        Box::pin(self.settle_moves_at_startup()).await;
         let owners = self
             .complete_session_owners(session_owners, lifecycle.as_ref())
             .await;
@@ -1403,14 +1409,23 @@ impl SessionRegistry {
         let scan = self.session_journals(&record.session_id).await;
         // One re-check waits at most one sweep grace for unreadable-marker
         // processes, whichever of its sweeps meet them.
-        with_settle_window(Box::pin(self.reconcile_logical(
+        let id = SessionId(record.session_id.clone());
+        let retry = with_settle_window(Box::pin(self.reconcile_logical(
             record,
             socket,
             scan.as_ref().map_err(String::as_str),
             lifecycle.as_ref(),
             true,
         )))
-        .await
+        .await;
+        // The retry may have adopted the worker of a copy that keeps no agent.
+        match Box::pin(self.stop_forbidden_runtime(&id)).await {
+            Ok(()) => retry,
+            Err(error) => {
+                tracing::warn!(session_id = %id.0, error = %error, "the runtime of a moved session could not be stopped");
+                true
+            }
+        }
     }
 
     /// Collects the socket evidence of one session from every worker socket.
@@ -1560,7 +1575,7 @@ impl SessionRegistry {
         lifecycle: Option<&Lifecycle<'_>>,
         retry: bool,
     ) -> bool {
-        let mut record = match self.roll_back_undelivered_create(record).await {
+        let mut record = match Box::pin(self.roll_back_undelivered_create(record)).await {
             UndeliveredCreate::Proceed(record) => record,
             UndeliveredCreate::Pending(record) => {
                 Box::pin(self.hold_pending_unpersisted(record, retry)).await;

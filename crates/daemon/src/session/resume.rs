@@ -2,6 +2,7 @@
 
 // Rust guideline compliant 2026-10-12
 
+use super::custody::CustodyUse;
 use super::{
     agent_not_resumable, host, input_rules_for_definition, is_terminal,
     resume_pty_command_from_launch, runtime_error, warn, LaunchOpts, NativeSessionLaunch, Ordering,
@@ -587,6 +588,7 @@ impl SessionRegistry {
         // reference to it. Taken before the lifecycle guard.
         let package_authority = self.inner.packages.hold_launch().await;
         let guard = self.lock_lifecycle(id).await;
+        self.ensure_custody(id, CustodyUse::Launch).await?;
         let PreparedRecovery {
             binding,
             seed,
@@ -1061,6 +1063,7 @@ impl SessionRegistry {
         )?;
         let id = SessionId(binding.session_id.clone());
         let guard = self.lock_lifecycle(&id).await;
+        self.ensure_custody(&id, CustodyUse::Launch).await?;
         let record = self.load_durable_session_record(&id).await?;
         // Only a lost runtime is a crash, so only it earns a recovery note, and
         // the note renders the record of that loss: the resumed session no

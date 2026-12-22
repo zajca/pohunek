@@ -6,6 +6,7 @@
 //! refused node keeps its ancestors, and the named root follows the rules
 //! of `session.remove` exactly once every descendant is gone.
 
+use super::custody::CustodyUse;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
@@ -134,6 +135,9 @@ pub(crate) async fn remove_tree(
         }
         Some(_) => {}
     }
+    registry
+        .ensure_custody(&params.session_id, CustodyUse::Relink)
+        .await?;
 
     let mut finished: BTreeMap<String, SessionTreeOutcome> = BTreeMap::new();
     let mut sessions: Vec<SessionTreeRemoval> = Vec::with_capacity(total);
@@ -301,6 +305,12 @@ async fn remove_descendant(
     if let Some(reason) = live_keep_reason(info, cleanup) {
         return kept_removal(node, reason, None);
     }
+    if let Err(error) = registry
+        .ensure_custody(&node.session_id, CustodyUse::Relink)
+        .await
+    {
+        return refused_removal(node, error);
+    }
     run_removal(registry, node, cleanup).await
 }
 
@@ -424,6 +434,20 @@ fn kept_removal(
         keep_reason: Some(keep_reason),
         hold,
         error: None,
+        removal: None,
+    }
+}
+
+/// Reports a node whose removal is refused, with the error that refused it.
+fn refused_removal(node: &protocol::TreeNode, error: ProtocolError) -> SessionTreeRemoval {
+    SessionTreeRemoval {
+        session_id: node.session_id.clone(),
+        parent: node.parent.clone(),
+        depth: node.depth,
+        outcome: SessionTreeOutcome::Refused,
+        keep_reason: None,
+        hold: None,
+        error: Some(error),
         removal: None,
     }
 }

@@ -3804,6 +3804,7 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            custody: None,
             created_at: "2026-06-17T10:00:00Z".to_owned(),
             updated_at: "2026-06-17T10:01:00Z".to_owned(),
             ended_at: None,

@@ -266,6 +266,7 @@ fn serve_session_and_track(
                                 worktree_path: None,
                                 warnings: Vec::new(),
                                 output_force_closed: false,
+                                custody: None,
                                 metadata: std::collections::BTreeMap::new(),
                                 spawned_by: None,
                                 attention_isolated_by: None,
