@@ -3303,7 +3303,8 @@ nothing else can shadow them:
 - `POHUNEK_WORKER_ID`
 - `POHUNEK_WORKER_INSTANCE_ID` (identifies one worker instance, the PTY
   generation that the public session runtime reports as `worker_instance_id`)
-- `POHUNEK_WORKER_SOCKET_PATH`
+- `POHUNEK_WORKER_SOCKET_PATH` (the session's hook socket, which accepts hook
+  reports and no control request)
 - `POHUNEK_WORKER_HOOK_PROTOCOL_VERSION` (private worker-hook protocol version)
 - `POHUNEK_SOCKET_PATH` for daemon-targeted notification delivery
 - `POHUNEK_PROTOCOL_VERSION` (public daemon RPC protocol version required by

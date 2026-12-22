@@ -1630,6 +1630,7 @@ impl SessionRegistry {
                     })?,
                 placement_owned_helpers: owned_helpers,
                 handshake_file: command.worker_file,
+                sandbox: None,
             })
             .await
             .map_err(|error| match error {

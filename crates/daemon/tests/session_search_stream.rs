@@ -80,6 +80,7 @@ fn initialize(root: &Path, script: &str) -> Initialize {
         placement_check_interval_ms: None,
         placement_owned_helpers: Vec::new(),
         handshake_file: None,
+        sandbox: None,
     }
 }
 

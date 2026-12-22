@@ -1,0 +1,127 @@
+//! Processes told apart by the time they started, which a reused number is
+//! not, and the record of a machine's monitor.
+//!
+//! An exiting process closes its files before the rest of its process namespace
+//! is ended, so a jail's lock can be free while the monitor inside still runs.
+//! The record names the monitor's processes, and they are waited for as well.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// The record of the monitor's processes, in the instance directory.
+const RECORD: &str = "monitor.json";
+/// Pause between two looks at the processes.
+const POLL: Duration = Duration::from_millis(5);
+
+/// One process, named so that another one with its number is not it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Identity {
+    pub(super) pid: u32,
+    /// When it started, in clock ticks since the boot.
+    pub(super) start: u64,
+}
+
+struct Status {
+    state: char,
+    parent: u32,
+    threads: u32,
+    start: u64,
+}
+
+/// What `/proc` says of `pid`, or `None` when there is no such process.
+fn status(pid: u32) -> Option<Status> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name in parentheses may hold anything; the fields follow the last one.
+    let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(Status {
+        state: fields.first()?.chars().next()?,
+        parent: fields.get(1)?.parse().ok()?,
+        threads: fields.get(17)?.parse().ok()?,
+        start: fields.get(19)?.parse().ok()?,
+    })
+}
+
+impl Identity {
+    /// The process that has `pid` now.
+    pub(super) fn of(pid: u32) -> Option<Self> {
+        status(pid).map(|status| Self {
+            pid,
+            start: status.start,
+        })
+    }
+
+    /// Whether this very process has not finished ending.
+    ///
+    /// The state is the first thread's: it can be a zombie while others still
+    /// run and share the files. A zombie with no other thread holds no memory
+    /// and no file.
+    fn runs(self) -> bool {
+        status(self.pid).is_some_and(|status| {
+            status.start == self.start
+                && !(matches!(status.state, 'Z' | 'X') && status.threads <= 1)
+        })
+    }
+}
+
+/// `root` and every process below it.
+fn tree(root: u32) -> io::Result<Vec<Identity>> {
+    let mut children: BTreeMap<u32, Vec<Identity>> = BTreeMap::new();
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let Some(status) = status(pid) else {
+            continue;
+        };
+        let identity = Identity {
+            pid,
+            start: status.start,
+        };
+        if pid == root {
+            found.push(identity);
+        }
+        children.entry(status.parent).or_default().push(identity);
+    }
+    let mut next = 0;
+    while let Some(parent) = found.get(next).map(|identity| identity.pid) {
+        found.extend(children.remove(&parent).unwrap_or_default());
+        next += 1;
+    }
+    Ok(found)
+}
+
+/// Records the processes of the monitor whose jail is `jail`. Called while the
+/// guest waits at the gate, so before it may write a disk.
+pub(super) fn record(directory: &Path, jail: u32) -> io::Result<()> {
+    let processes = serde_json::to_vec(&tree(jail)?)?;
+    super::write_private(&directory.join(RECORD), &processes)
+}
+
+/// Waits for the recorded processes to end, and returns whether they did.
+pub(super) fn wait(directory: &Path, patience: Duration) -> io::Result<bool> {
+    let recorded: Vec<Identity> = match fs::read(directory.join(RECORD)) {
+        Ok(text) => serde_json::from_slice(&text)?,
+        // No guest of this instance was let on.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let deadline = Instant::now() + patience;
+    while recorded.iter().any(|process| process.runs()) {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(POLL);
+    }
+    Ok(true)
+}

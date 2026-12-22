@@ -142,6 +142,29 @@ jobs:
           path: ${{ steps.claude-tree-populate.outputs.path }}
           hit: ${{ steps.claude-tree-populate.outputs.hit }}
 
+      - name: Restore the pinned machine files (populate)
+        id: machine-files-populate
+        uses: ./.github/actions/pinned-cache
+        with:
+          item: sandbox-vm
+          version: pins
+          sha256: ${{ hashFiles('scripts/sandbox-vm.pin.toml') }}
+
+      - name: Put the pinned machine files in place (populate)
+        env:
+          STASH: ${{ steps.machine-files-populate.outputs.path }}
+        run: |
+          python3 -I scripts/fetch-sandbox-vm \
+            --stash "$STASH" --out "$RUNNER_TEMP/sandbox-vm-populate"
+
+      - name: Save the pinned machine files (populate)
+        uses: ./.github/actions/pinned-cache
+        with:
+          phase: save
+          key: ${{ steps.machine-files-populate.outputs.key }}
+          path: ${{ steps.machine-files-populate.outputs.path }}
+          hit: ${{ steps.machine-files-populate.outputs.hit }}
+
       - name: Take the miss-path download hosts offline
         timeout-minutes: 5
         run: |
@@ -152,6 +175,21 @@ jobs:
             --npm-lock compat/codex/npm/package-lock.json \
             --npm-lock compat/claude/npm/package-lock.json \
             $OFFLINE_HOSTS
+
+      - name: Restore the pinned machine files
+        id: machine-files
+        uses: ./.github/actions/pinned-cache
+        with:
+          item: sandbox-vm
+          version: pins
+          sha256: ${{ hashFiles('scripts/sandbox-vm.pin.toml') }}
+
+      - name: Put the pinned machine files in place
+        env:
+          STASH: ${{ steps.machine-files.outputs.path }}
+        run: |
+          python3 -I scripts/fetch-sandbox-vm \
+            --stash "$STASH" --out "$RUNNER_TEMP/sandbox-vm"
 
       - name: Install mold linker
         id: mold
@@ -215,7 +253,7 @@ jobs:
 
       - name: Require a hit for every restore
         env:
-          HITS: mold=${{ steps.mold.outputs.hit }} zig=${{ steps.zig.outputs.hit }} uv=${{ steps.uv.outputs.hit }} nextest=${{ steps.nextest.outputs.hit }} codex=${{ steps.codex-tree.outputs.hit }} claude=${{ steps.claude-tree.outputs.hit }}
+          HITS: mold=${{ steps.mold.outputs.hit }} zig=${{ steps.zig.outputs.hit }} uv=${{ steps.uv.outputs.hit }} nextest=${{ steps.nextest.outputs.hit }} codex=${{ steps.codex-tree.outputs.hit }} claude=${{ steps.claude-tree.outputs.hit }} sandbox-vm=${{ steps.machine-files.outputs.hit }}
         run: |
           set -euo pipefail
           for hit in $HITS; do

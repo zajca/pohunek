@@ -253,7 +253,7 @@ impl Host {
             own.start_identity.to_string(),
             "boot".to_owned(),
             // A v0.45-era worker's protocol window (7..=8); the head
-            // daemon's window (8..=10) must still overlap it at version 8.
+            // daemon's window (8..=11) must still overlap it at version 8.
             (7, 8),
             "2026-09-24T00:00:00Z".to_owned(),
         );

@@ -408,6 +408,24 @@ pub struct WorkerOrigin {
     pub generation: String,
 }
 
+/// The sandbox a generation runs in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxRecord {
+    /// The instance a daemon ends if this worker is lost.
+    pub instance: String,
+    /// What the worker checked of a hook report.
+    pub attestation: Attestation,
+}
+
+/// What a worker can vouch for about who sent a hook report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attestation {
+    /// The report came through the supervisor of the sandbox this worker
+    /// started; which process in the guest sent it is not known.
+    Channel,
+}
+
 /// Durable non-secret worker state.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalRecord {
@@ -519,6 +537,9 @@ pub struct JournalRecord {
     /// initialization. Absent when the runtime has no integration.
     #[serde(default)]
     pub hook_schema: Option<String>,
+    /// The sandbox of a sandboxed generation, absent for one on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxRecord>,
     /// Next raw-output byte offset.
     pub next_output_offset: u64,
     /// Whether a daemon durably imported terminal state.
@@ -567,6 +588,7 @@ impl Debug for JournalRecord {
             .field("background_sequence", &self.background_sequence)
             .field("background_revision", &self.background_revision)
             .field("hook_schema", &self.hook_schema)
+            .field("sandbox", &self.sandbox)
             .field("next_output_offset", &self.next_output_offset)
             .field("terminal_acknowledged", &self.terminal_acknowledged)
             .field("updated_at", &self.updated_at)
@@ -626,6 +648,7 @@ impl JournalRecord {
             background_sequence: 0,
             background_revision: 0,
             hook_schema: None,
+            sandbox: None,
             next_output_offset: 0,
             terminal_acknowledged: false,
             updated_at,

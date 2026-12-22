@@ -1,0 +1,16 @@
+//! Scenarios of the sandbox crate.
+
+#[cfg(target_os = "linux")]
+mod egress;
+mod files;
+mod filter;
+mod gate;
+#[cfg(target_os = "linux")]
+mod jail;
+#[cfg(target_os = "linux")]
+mod netns;
+mod plan;
+#[cfg(target_os = "linux")]
+mod relay;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod vm;

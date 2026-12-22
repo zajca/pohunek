@@ -1,0 +1,305 @@
+//! The machine of one sandbox instance, as the daemon writes it down.
+//!
+//! The plan has no field for a network card, a shared folder, a memory snapshot
+//! or a host device, so a provider cannot be asked for one. Unknown fields are
+//! refused when a plan is read.
+
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::egress::Policy;
+
+/// Most virtual processors a machine is given.
+pub const MAX_CPUS: u8 = 32;
+/// Least memory in MiB with which the guest boots and runs a shell.
+pub const MIN_MEMORY_MIB: u32 = 256;
+/// Most memory in MiB a machine is given.
+pub const MAX_MEMORY_MIB: u32 = 64 * 1024;
+/// Most read-only disks a machine is given: the root image, which is all the
+/// guest mounts.
+const MAX_READ_ONLY_DISKS: usize = 1;
+/// Longest instance id, well inside a file name.
+const MAX_INSTANCE_ID_BYTES: usize = 64;
+/// Length of a SHA-256 digest written in hexadecimal.
+const DIGEST_HEX_BYTES: usize = 64;
+
+/// Identifies one sandbox instance; it names the instance's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct InstanceId(String);
+
+impl InstanceId {
+    /// Checks and wraps an instance id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::InstanceId`] unless `value` is 1 to 64 ASCII
+    /// letters, digits and hyphens that do not start with a hyphen.
+    pub fn new(value: impl Into<String>) -> Result<Self, PlanError> {
+        let value = value.into();
+        let fits = !value.is_empty()
+            && value.len() <= MAX_INSTANCE_ID_BYTES
+            && !value.starts_with('-')
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        if fits {
+            Ok(Self(value))
+        } else {
+            Err(PlanError::InstanceId)
+        }
+    }
+
+    /// The id as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for InstanceId {
+    type Error = PlanError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<InstanceId> for String {
+    fn from(value: InstanceId) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for InstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The SHA-256 of a file, in lowercase hexadecimal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Digest(String);
+
+impl Digest {
+    /// Checks and wraps a digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::Digest`] unless `value` is 64 lowercase
+    /// hexadecimal characters.
+    pub fn new(value: impl Into<String>) -> Result<Self, PlanError> {
+        let value = value.into();
+        let fits = value.len() == DIGEST_HEX_BYTES
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if fits {
+            Ok(Self(value))
+        } else {
+            Err(PlanError::Digest)
+        }
+    }
+
+    /// The digest as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Digest {
+    type Error = PlanError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<Digest> for String {
+    fn from(value: Digest) -> Self {
+        value.0
+    }
+}
+
+/// A host file that is used only while it has this content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    /// Absolute path of the file.
+    pub path: PathBuf,
+    /// Digest it must have.
+    pub sha256: Digest,
+}
+
+/// A host socket the guest reaches over vsock.
+///
+/// A port without a listener on the host is reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VsockPort {
+    /// Lifecycle of the guest program, and the launch gate.
+    Control,
+    /// Terminal bytes.
+    Terminal,
+    /// Hook reports.
+    Hooks,
+    /// Outgoing connections.
+    Net,
+    /// Model requests that carry a login.
+    Login,
+    /// Commits leaving the guest.
+    Git,
+}
+
+impl VsockPort {
+    /// The guest port number.
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        // Above 1023, so no port is one the guest kernel treats as privileged.
+        match self {
+            Self::Control => 1024,
+            Self::Terminal => 1025,
+            Self::Hooks => 1026,
+            Self::Net => 1027,
+            Self::Login => 1028,
+            Self::Git => 1029,
+        }
+    }
+}
+
+/// The machine of one instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    /// The instance this machine belongs to.
+    pub instance: InstanceId,
+    /// Guest kernel.
+    pub kernel: Artifact,
+    /// Guest helper, loaded as the initial ramdisk.
+    pub initrd: Artifact,
+    /// Raw disks the guest reads: the root image first.
+    pub read_only_disks: Vec<Artifact>,
+    /// The one raw disk the guest writes. The host never mounts it.
+    pub session_disk: PathBuf,
+    /// Size in MiB with which the session disk is created.
+    pub session_disk_mib: u32,
+    /// What the guest reaches on the network; without it there is none.
+    pub network: Option<Policy>,
+    /// Ports the guest reaches.
+    pub vsock: Vec<VsockPort>,
+    /// Virtual processors.
+    pub cpus: u8,
+    /// Memory in MiB.
+    pub memory_mib: u32,
+}
+
+impl Plan {
+    /// Checks everything that does not need the host's files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`PlanError`] of the first rule the plan breaks.
+    pub fn validate(&self) -> Result<(), PlanError> {
+        if self.cpus == 0 || self.cpus > MAX_CPUS {
+            return Err(PlanError::Cpus(self.cpus));
+        }
+        if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&self.memory_mib) {
+            return Err(PlanError::Memory(self.memory_mib));
+        }
+        if self.session_disk_mib == 0 {
+            return Err(PlanError::DiskSize);
+        }
+        if self.read_only_disks.is_empty() || self.read_only_disks.len() > MAX_READ_ONLY_DISKS {
+            return Err(PlanError::DiskCount(self.read_only_disks.len()));
+        }
+        let artifacts = [&self.kernel, &self.initrd]
+            .into_iter()
+            .chain(&self.read_only_disks);
+        for artifact in artifacts {
+            check_path(&artifact.path)?;
+            if artifact.path == self.session_disk {
+                return Err(PlanError::SharedDisk);
+            }
+        }
+        check_path(&self.session_disk)?;
+        if !self.vsock.contains(&VsockPort::Control) {
+            return Err(PlanError::NoControlPort);
+        }
+        if !self.vsock.contains(&VsockPort::Terminal) {
+            return Err(PlanError::NoTerminalPort);
+        }
+        if self.network.is_some() != self.vsock.contains(&VsockPort::Net) {
+            return Err(PlanError::NetworkPort);
+        }
+        for (index, port) in self.vsock.iter().enumerate() {
+            if self.vsock[..index].contains(port) {
+                return Err(PlanError::RepeatedPort(*port));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Requires an absolute path that means what it says.
+fn check_path(path: &Path) -> Result<(), PlanError> {
+    let direct = path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    if direct {
+        Ok(())
+    } else {
+        Err(PlanError::Path(path.to_path_buf()))
+    }
+}
+
+/// Why a plan or one of its values is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlanError {
+    /// The instance id cannot name a directory.
+    #[error("instance id must be 1 to 64 ASCII letters, digits and inner hyphens")]
+    InstanceId,
+    /// The digest is not a SHA-256.
+    #[error("digest must be 64 lowercase hexadecimal characters")]
+    Digest,
+    /// A path is relative or walks upwards.
+    #[error("path {} is not a direct absolute path", .0.display())]
+    Path(PathBuf),
+    /// The processor count is out of range.
+    #[error("{0} processors are outside 1 to {MAX_CPUS}")]
+    Cpus(u8),
+    /// The memory size is out of range.
+    #[error("{0} MiB of memory are outside {MIN_MEMORY_MIB} to {MAX_MEMORY_MIB}")]
+    Memory(u32),
+    /// The session disk would hold nothing.
+    #[error("the session disk has no size")]
+    DiskSize,
+    /// No disk, or too many.
+    #[error("{0} read-only disks are outside 1 to {MAX_READ_ONLY_DISKS}")]
+    DiskCount(usize),
+    /// A file the guest only reads is also the disk it writes.
+    #[error("the session disk is also given read-only")]
+    SharedDisk,
+    /// Nothing to run.
+    #[error("the plan names no program")]
+    NoProgram,
+    /// The program could not be sent to the guest.
+    #[error("the program and its environment encode to more than {0} bytes")]
+    ProgramSize(usize),
+    /// The guest could not report or be stopped.
+    #[error("the plan has no control port")]
+    NoControlPort,
+    /// The program would have no terminal.
+    #[error("the plan has no terminal port")]
+    NoTerminalPort,
+    /// A network policy without its port, or the other way round.
+    #[error("the plan needs both a network policy and the net port, or neither")]
+    NetworkPort,
+    /// A port is listed twice.
+    #[error("port {0:?} is listed twice")]
+    RepeatedPort(VsockPort),
+}

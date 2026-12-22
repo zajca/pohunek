@@ -1,0 +1,50 @@
+[package]
+name = "pohunek-sandbox"
+autotests = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sandbox provider contract, machine plan and host jail of sandboxed sessions."
+publish = false
+
+[dependencies]
+# What a supervisor tells the worker about its launch.
+pohunek-worker-protocol.workspace = true
+# Descriptor flags and the kill of a held jail.
+nix = { workspace = true, features = ["signal"] }
+# Terminal modes and sizes of the supervisor and the guest, without `unsafe`.
+rustix = { workspace = true, features = ["fs", "net", "process", "pty", "termios"] }
+serde.workspace = true
+serde_json.workspace = true
+# Digests of the files a launch uses.
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pohunek-test-support = { workspace = true }
+# `tempfile::TempDir` names the guard type that pohunek-test-support returns.
+tempfile.workspace = true
+# Exclusive file locks that prove a jailed process is gone.
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The socket filter of the egress process.
+seccompiler.workspace = true
+# What the guest helper does as the first process of its machine.
+nix = { workspace = true, features = ["mount", "net", "reboot", "socket"] }
+
+[[bin]]
+name = "pohunek-sandbox"
+path = "src/main.rs"
+
+[[bin]]
+name = "pohunek-sandbox-guest"
+path = "src/guest/main.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

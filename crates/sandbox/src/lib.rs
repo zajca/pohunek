@@ -1,0 +1,35 @@
+//! Sandboxed sessions: the provider contract, the machine plan and the jail
+//! every host process of a sandbox runs in.
+//!
+//! A sandbox runs a session's program in a virtual machine with no network
+//! card and no shared folder. Providers are compiled in: the provider is the
+//! security boundary, so there is no plugin interface for it.
+
+// Rust guideline compliant 2026-12-22
+
+#![forbid(unsafe_code)]
+
+mod artifact;
+mod contract;
+pub mod control;
+mod deadline;
+pub mod egress;
+pub mod filter;
+pub mod firecracker;
+pub mod gate;
+mod handoff;
+mod host;
+pub mod initrd;
+pub mod jail;
+mod plan;
+pub mod relay;
+
+pub use artifact::{verify, Stamp};
+pub use contract::{
+    LaunchCommand, Provider, Readiness, ReapOutcome, SandboxError, StopOutcome, VmLimits,
+};
+pub use host::{jail_refusal, Vendor};
+pub use plan::{
+    Artifact, Digest, InstanceId, Plan, PlanError, VsockPort, MAX_CPUS, MAX_MEMORY_MIB,
+    MIN_MEMORY_MIB,
+};

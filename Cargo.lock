@@ -1585,6 +1585,7 @@ dependencies = [
  "pohunek-package",
  "pohunek-platform",
  "pohunek-protocol",
+ "pohunek-sandbox",
  "pohunek-service-config",
  "pohunek-session-worker",
  "pohunek-shape-guard",
@@ -1813,6 +1814,22 @@ dependencies = [
  "time",
  "ts-rs",
  "zeroize",
+]
+
+[[package]]
+name = "pohunek-sandbox"
+version = "0.48.0"
+dependencies = [
+ "nix 0.29.0",
+ "pohunek-test-support",
+ "pohunek-worker-protocol",
+ "rustix",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2371,6 +2388,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "semver"

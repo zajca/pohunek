@@ -1583,6 +1583,8 @@ impl AttachBridgeError {
             ControlCode::ObservationLimitExceeded => "worker_observation_limit_exceeded",
             ControlCode::InputStalled => "session_input_stalled",
             ControlCode::LaunchCwdMissing => "session_cwd_missing",
+            ControlCode::SandboxUnavailable => "sandbox_unavailable",
+            ControlCode::SandboxNotApplied => "sandbox_not_applied",
         };
         Self {
             source: io::Error::other(error.message.clone()),

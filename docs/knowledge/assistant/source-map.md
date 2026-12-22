@@ -666,6 +666,7 @@ Agent runtime and profile resolution:
 
 - `crates/session-worker/`
 - `crates/worker-protocol/`
+- `crates/sandbox/` — the provider contract, machine plan and bubblewrap jail of sandboxed sessions.
 - `crates/daemon/src/agent/mod.rs`
 - `crates/daemon/src/agent/launch_env.rs` — the redacting launch environment carrier.
 - `crates/native-session/src/native_launch.rs`

@@ -2822,7 +2822,7 @@ async fn assert_private_hook_diagnostics(fixture: &Fixture, id: &str, pid: u64, 
         .root()
         .join("worker/runtime/pohunek/workers")
         .join(id)
-        .join("control.sock");
+        .join("h/hook.sock");
     let poisoned_reference = format!("{reference} {PROMPT}");
     let expires_at = (time::OffsetDateTime::now_utc() + time::Duration::seconds(30))
         .format(&time::format_description::well_known::Rfc3339)
