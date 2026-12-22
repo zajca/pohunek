@@ -1218,13 +1218,17 @@ impl SessionRegistry {
             search_path: search_path.to_os_string(),
             worker_file: inputs.worker_file,
         };
-        let command = resume_pty_command_from_launch(
+        let mut command = resume_pty_command_from_launch(
             &program,
             command_args(&binding.args, &inputs.root_args, &relaunch.definition),
             &launch,
             &session_ref,
             &opts,
         )?;
+        command.args.extend(
+            self.moved_resume_args(&id, &relaunch.definition, &binding.cwd)
+                .await,
+        );
         // Re-freeze the snapshot: a later resize re-persist keeps the launch-time
         // shape, and the profile revision and option choices the relaunch ran under.
         let snapshot = ResumeSnapshot {

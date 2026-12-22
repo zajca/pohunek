@@ -6,12 +6,13 @@
 
 // Rust guideline compliant 2026-06-26
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use protocol::{
     ErrorClass, HandoverCheckParams, HandoverOpenParams, HandoverOutcome, HandoverResolveParams,
-    HandoverResolveResult, HandoverSupersedeParams, HandoverSupersedeResult, HostRef,
-    MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry, ProtocolError, Request, Response,
+    HandoverResolveResult, HandoverStageParams, HandoverStageResult, HandoverSupersedeParams,
+    HandoverSupersedeResult, HostRef, MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry,
+    ProtocolError, Request, Response,
 };
 
 use super::util::{error_value, ok_value, parse_params};
@@ -63,7 +64,7 @@ pub(super) async fn handle_handover_check(request: &Request, state: &DaemonState
         let params = parse_params::<HandoverCheckParams>(request)?;
         admitted_move_source(state, &params.source_host_id).await?;
         let own = own_host_id(state)?;
-        let root = move_staging_root(state)?;
+        let root = state.sessions.move_root()?;
         state.sessions.preflight_incoming(&params, own, &root).await
     };
     respond(request, checked.await)
@@ -75,29 +76,13 @@ pub(super) async fn handle_handover_open(request: &Request, state: &DaemonState)
     let opened = async {
         let params = parse_params::<HandoverOpenParams>(request)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
-        let root = move_staging_root(state)?;
+        let root = state.sessions.move_root()?;
         state
             .sessions
             .open_incoming_part(&params, source, root)
             .await
     };
     respond(request, opened.await)
-}
-
-/// The directory of the move data of this daemon.
-pub(in crate::api) fn move_staging_root(state: &DaemonState) -> Result<PathBuf, ProtocolError> {
-    state
-        .move_staging_root
-        .as_deref()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            ProtocolError::new(
-                ErrorClass::Daemon,
-                "move_config_unavailable",
-                "this daemon has no directory for move data",
-                None,
-            )
-        })
 }
 
 /// Who is calling, when the live allow-list admits it.
@@ -113,6 +98,48 @@ pub(in crate::api) async fn admitted_move_source(
     let identity = admission::identify(state.discovery.registry(), address.ip()).await?;
     let list = blocking(config_dir(state)?, allow_list::load).await?;
     admission::admit_source(&list, source_host_id, &identity)
+}
+
+/// `handover.stage`: imports what a move sent. It needs the live allow-list.
+pub(super) async fn handle_handover_stage(request: &Request, state: &DaemonState) -> Response {
+    let staged = async {
+        let params = parse_params::<HandoverStageParams>(request)?;
+        let source = admitted_move_source(state, &params.source_host_id).await?;
+        let staged = state
+            .sessions
+            .stage_incoming_move(
+                params.session_id,
+                params.move_id,
+                params.manifest_digest,
+                source,
+            )
+            .await?;
+        Ok(HandoverStageResult {
+            branch: staged.branch,
+            renamed: staged.renamed,
+        })
+    };
+    respond(request, staged.await)
+}
+
+/// `handover.commit`: this host takes the session. It needs the live
+/// allow-list; a refusal here does not settle the move.
+pub(super) async fn handle_handover_commit(request: &Request, state: &DaemonState) -> Response {
+    let committed = async {
+        let params = parse_params::<HandoverStageParams>(request)?;
+        let source = admitted_move_source(state, &params.source_host_id).await?;
+        let outcome = state
+            .sessions
+            .commit_incoming_move(
+                params.session_id,
+                params.move_id,
+                params.manifest_digest,
+                source,
+            )
+            .await?;
+        Ok(HandoverResolveResult { outcome })
+    };
+    respond(request, committed.await)
 }
 
 /// `handover.resolve`: the durable answer of a move, revoking it when this host
@@ -131,19 +158,32 @@ pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonSta
             .sessions
             .resolve_incoming_move(&params.session_id, &params.move_id, params.epoch_to, source)
             .await?;
-        if outcome == Some(HandoverOutcome::Revoked) {
+        match outcome {
             // The answer is durable: the source gets it whatever becomes of
-            // the staged data, which expires if it stays.
-            let discarded = match move_staging_root(state) {
-                Ok(root) => state.sessions.discard_incoming(&params.move_id, root).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = discarded {
-                tracing::warn!(
-                    code = %error.code,
-                    "the staged data of a revoked move was not removed"
-                );
+            // the staged data, which a later start reverts if it stays.
+            Some(HandoverOutcome::Revoked) => {
+                if let Err(error) = state.sessions.discard_incoming(&params.move_id).await {
+                    tracing::warn!(
+                        code = %error.code,
+                        "the staged data of a revoked move was not removed"
+                    );
+                }
             }
+            // A commit whose answer was not durable may have left the session
+            // unregistered.
+            Some(HandoverOutcome::Committed) => {
+                if let Err(error) = state
+                    .sessions
+                    .finish_commit(&params.session_id, &params.move_id)
+                    .await
+                {
+                    tracing::warn!(
+                        code = %error.code,
+                        "a committed move was not brought to its start"
+                    );
+                }
+            }
+            None => {}
         }
         Ok(HandoverResolveResult { outcome })
     };

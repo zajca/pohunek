@@ -13,6 +13,8 @@ import type {
   HandoverOpenResult,
   HandoverResolveParams,
   HandoverResolveResult,
+  HandoverStageParams,
+  HandoverStageResult,
   HandoverSupersedeParams,
   HandoverSupersedeResult,
   HostCapabilities,
@@ -143,8 +145,10 @@ export interface Methods {
   "daemon.doctor": { params: null; output: DaemonDoctorResult };
   "daemon.health": { params: null; output: DaemonHealthResult };
   "handover.check": { params: HandoverCheckParams; output: HandoverCheckResult };
+  "handover.commit": { params: HandoverStageParams; output: HandoverResolveResult };
   "handover.open": { params: HandoverOpenParams; output: HandoverOpenResult };
   "handover.resolve": { params: HandoverResolveParams; output: HandoverResolveResult };
+  "handover.stage": { params: HandoverStageParams; output: HandoverStageResult };
   "handover.supersede": { params: HandoverSupersedeParams; output: HandoverSupersedeResult };
   "host.discover": { params: HostDiscoverParams; output: HostRecord[] };
   "host.governance.inspect": { params: null; output: HostGovernanceStatus };
@@ -223,8 +227,10 @@ export const METHOD_NAMES = [
   "daemon.doctor",
   "daemon.health",
   "handover.check",
+  "handover.commit",
   "handover.open",
   "handover.resolve",
+  "handover.stage",
   "handover.supersede",
   "host.discover",
   "host.governance.inspect",

@@ -131,6 +131,7 @@ impl Host {
         };
         let mut registry_config = SessionRegistryConfig {
             store_path: Some(config.path().join("metadata.jsonl")),
+            move_staging_root: Some(config.path().join("moves")),
             ..SessionRegistryConfig::default()
         };
         configure(&mut registry_config);
@@ -141,8 +142,7 @@ impl Host {
             registry,
             OverlaySource::Default,
         )
-        .with_move_config_dir(config.path().to_path_buf())
-        .with_move_staging_root(config.path().join("moves"));
+        .with_move_config_dir(config.path().to_path_buf());
         let remote = local
             .clone()
             .with_transport(ControlTransport::Remote)

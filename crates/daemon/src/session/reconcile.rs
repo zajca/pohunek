@@ -1806,6 +1806,12 @@ impl SessionRegistry {
                 self.compensate_abandoned_create(&id).await;
                 return false;
             }
+            // A session another host moved here that has not run yet.
+            if record.runtime.state == RuntimeState::Terminal && record.custody.is_some() {
+                return !self
+                    .insert_unavailable_record(record, RuntimeState::Terminal, "")
+                    .await;
+            }
             return !self
                 .insert_lost_record(record, "worker_unavailable", LossProof::Unproven, None)
                 .await;

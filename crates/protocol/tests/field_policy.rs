@@ -649,6 +649,8 @@ const ROWS: &[Row] = &[
     row!(HandoverResolveParams, Strict, PARAMS_STRICT),
     row!(HandoverResolveResult, Lenient, LENIENT_RESULT),
     row!(HandoverOpenParams, Strict, PARAMS_STRICT),
+    row!(HandoverStageParams, Strict, PARAMS_STRICT),
+    row!(HandoverStageResult, Lenient, LENIENT_RESULT),
     row!(HandoverOpenResult, Lenient, LENIENT_RESULT),
     row!(HandoverStreamReply, Lenient, LENIENT_RESULT),
     row!(HandoverSupersedeParams, Strict, PARAMS_STRICT),

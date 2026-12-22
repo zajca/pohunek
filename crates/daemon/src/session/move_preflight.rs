@@ -168,6 +168,7 @@ impl SessionRegistry {
         let limits = self.inner.config.move_limits;
         checked_move_ids(&params.session_id, &params.move_id, params.epoch_to)?;
         let mut findings = Findings::default();
+        self.expire_incoming_moves(Some(&params.session_id)).await;
         self.check_ownership(params, &mut findings).await?;
         let project = self.check_project(params, &mut findings).await;
         self.check_agent(params, &mut findings).await;
@@ -281,7 +282,15 @@ impl SessionRegistry {
         if params.requested_by != MoveRequestedBy::Owner || params.unattended {
             findings.block(
                 code,
-                "nobody can answer a folder trust question of this move",
+                if state == TrustState::NotTrusted {
+                    "nobody can answer the folder trust question of this move; trust the \
+                     repository's folder in the agent on this host, or move this session on \
+                     its own and answer after attaching"
+                } else {
+                    "nobody can answer a folder trust question of this move, and whether the \
+                     agent will ask is unknown; move this session on its own and answer after \
+                     attaching"
+                },
             );
         } else {
             findings.warn(
@@ -336,35 +345,42 @@ impl SessionRegistry {
         params: &HandoverCheckParams,
         findings: &mut Findings,
     ) -> Option<ProjectInfo> {
-        let wanted = repository::identity(&params.repository);
+        match self.project_of(&params.repository).await {
+            Ok(project) => Some(project),
+            Err((code, detail)) => {
+                findings.block(code, detail);
+                None
+            }
+        }
+    }
+
+    /// The one registered project of the repository `repository`, or the code
+    /// and text of why there is none.
+    pub(super) async fn project_of(
+        &self,
+        repository: &str,
+    ) -> Result<ProjectInfo, (&'static str, &'static str)> {
+        let wanted = repository::identity(repository);
         let Some(projects) = self.projects() else {
-            findings.block("project_not_registered", "this host registers no projects");
-            return None;
+            return Err(("project_not_registered", "this host registers no projects"));
         };
         let Ok(Ok(listed)) = tokio::task::spawn_blocking(move || projects.list(&[])).await else {
-            findings.block("projects_unreadable", "the project list cannot be read");
-            return None;
+            return Err(("projects_unreadable", "the project list cannot be read"));
         };
         let mut matching = listed.into_iter().filter(|project| {
             wanted.is_some()
                 && project.origin_url.as_deref().and_then(repository::identity) == wanted
         });
         match (matching.next(), matching.next()) {
-            (Some(project), None) => Some(project),
-            (None, _) => {
-                findings.block(
-                    "project_not_registered",
-                    "no registered project has this repository; run `pohunek project add` in a clone",
-                );
-                None
-            }
-            (Some(_), Some(_)) => {
-                findings.block(
-                    "project_ambiguous",
-                    "several registered projects have this repository; keep one",
-                );
-                None
-            }
+            (Some(project), None) => Ok(project),
+            (None, _) => Err((
+                "project_not_registered",
+                "no registered project has this repository; run `pohunek project add` in a clone",
+            )),
+            (Some(_), Some(_)) => Err((
+                "project_ambiguous",
+                "several registered projects have this repository; keep one",
+            )),
         }
     }
 
@@ -468,11 +484,18 @@ impl SessionRegistry {
             params.head.clone(),
             params.move_id.clone(),
         );
+        let kept = self.kept_worktree(&params.session_id).await.ok()?;
         let planned = tokio::task::spawn_blocking(move || {
             create_private(&root).ok()?;
             let context = crate::checkpoint::Context::new(path, limits);
             crate::checkpoint::planned_branch(
-                &context, &repo_path, &root, &branch, &head, &move_id, None,
+                &context,
+                &repo_path,
+                &root,
+                &branch,
+                &head,
+                &move_id,
+                kept.as_ref(),
             )
             .ok()
         })

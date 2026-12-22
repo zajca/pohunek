@@ -2620,6 +2620,14 @@ move above the `[move]` limits before the upload. The stream ids are apart from
 attach ids, and redeeming one checks the caller's overlay identity and the live
 list again. A part that stops arriving stays for a resume.
 
+`handover.stage` imports what arrived, and `handover.commit` writes the session,
+its worktree binding and the outcome in one rewrite of the store and then starts
+the agent once. Every change of an import is named in a journal in the move
+directory before it is made. A revoked move, also one a restart finds, is
+reverted from that journal; a committed one never is. A target revokes a move
+that got no answer for `[move] max_age_days`, durably before it reverts
+anything; a source never gives up on its own.
+
 `handover.resolve` and `handover.supersede` are also served, without a listing,
 to the peer the record of that move names, with equal `HostId` and overlay peer
 id: removing a host does not strand the moves already made with it.

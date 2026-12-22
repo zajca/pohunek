@@ -923,8 +923,10 @@ The daemon only reads the file. It takes the one value and keeps, logs and
 sends nothing else of it. An absent file, folder or key means not trusted
 (`folder_trust_missing`); a file that cannot be read or has another shape, and
 a package without the table, give `folder_trust_unknown`. The Claude Code and
-Codex packages declare it. Pi asks per worktree, so it declares none and a move
-that nobody can answer for is refused.
+Codex packages declare it. Pi asks per worktree, so it declares none: a move that
+nobody can answer for (a session moving itself, a closing lid, `--all`) is
+refused, and a move its owner waits for only warns. The way on for a Pi session
+is to move it on its own and answer the question after attaching.
 
 A key path is the list of object keys, as in `[transcripts] id_path`. The
 handler reads only files named after the session's reference, so no

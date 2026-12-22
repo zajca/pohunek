@@ -1005,7 +1005,11 @@ impl SessionRegistry {
         };
         // The rights are read once, before any runtime exists, so every record
         // of this launch carries the snapshot its entry will hold.
-        let launch_rights = self.profile_rights(&agent).await;
+        let mut launch_rights = self.profile_rights(&agent).await;
+        // Rights only narrow for a session that moved between hosts.
+        if let Some(held) = self.moved_rights(&id).await {
+            launch_rights = held.narrowed_by(&launch_rights);
+        }
         let mut preparing_record = SessionRecord {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             session_id: id.0.clone(),

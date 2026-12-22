@@ -245,6 +245,35 @@ pub struct HandoverOpenResult {
     pub complete: bool,
 }
 
+/// Parameters of `handover.stage` and `handover.commit`: the move whose parts
+/// all arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverStageParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct HandoverStageParams {
+    /// The move.
+    pub move_id: String,
+    /// The session it moves.
+    pub session_id: SessionId,
+    /// Stable id of the calling host.
+    pub source_host_id: String,
+    /// SHA-256 of the manifest the move sent.
+    pub manifest_digest: String,
+}
+
+/// Result of `handover.stage`: the content is imported and the commit may be
+/// sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverStageResult.ts"))]
+pub struct HandoverStageResult {
+    /// The branch the session gets on the target.
+    pub branch: String,
+    /// Whether that is a new name.
+    pub renamed: bool,
+}
+
 /// A line the target answers on a part stream: that it is ready, and then that
 /// the part arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

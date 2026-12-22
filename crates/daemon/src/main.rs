@@ -703,6 +703,7 @@ async fn run() -> Result<(), DaemonError> {
         observe_external_agents: env_bool(OBSERVE_EXTERNAL_AGENTS_ENV)?,
         worker_runtime_root: Some(paths.runtime_dir.join(WORKERS_SUBDIR)),
         worker_state_root: Some(paths.state_dir.join(WORKERS_SUBDIR)),
+        move_staging_root: Some(paths.state_dir.join("moves")),
         ..SessionRegistryConfig::default()
     };
     let (sessions, shutdown_plan, memory_runtime) =
@@ -785,8 +786,7 @@ async fn run() -> Result<(), DaemonError> {
     )
     .with_notifications(notifications.clone())
     .with_attention_coordinator(attention_coordinator.clone())
-    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR))
-    .with_move_staging_root(paths.state_dir.join("moves"));
+    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR));
     let package_commands = state.package_commands.clone();
     let shutdown_package_commands = package_commands.clone();
     tasks.add_step("package_commands", Stage::Driver, move || async move {
@@ -807,8 +807,7 @@ async fn run() -> Result<(), DaemonError> {
     .with_notifications(notifications.clone())
     .with_attention_coordinator(attention_coordinator.clone())
     .with_package_commands(package_commands.clone())
-    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR))
-    .with_move_staging_root(paths.state_dir.join("moves"));
+    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR));
     // Reconciliation and every required local listener are ready. A manual
     // foreground launch has no NOTIFY_SOCKET and this is a no-op.
     pohunek_daemon::notify::ready()?;

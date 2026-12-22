@@ -72,6 +72,7 @@ dir = "sessions"
 file_name = "{{reference}}.jsonl"
 folder = "claude-cwd-v1"
 id_path = ["id"]
+resume_cwd_args = ["--cd", "{{cwd}}"]
 login_check = ["auth", "status"]
 login_check_conclusive = true
 
@@ -108,17 +109,48 @@ path = ["projects", "{folder}", "trust_level"]
 trusted = "trusted"
 "#;
 
+/// A daemon whose files are below `root`.
+fn registry_over(
+    root: &std::path::Path,
+    host: RuntimeHost,
+    agents: PathBuf,
+    configure: impl FnOnce(&mut SessionRegistryConfig),
+) -> SessionRegistry {
+    let mut config = SessionRegistryConfig {
+        shell_command: hermetic_shell(),
+        store_path: Some(root.join("metadata.jsonl")),
+        worktree_root: Some(root.join("worktrees")),
+        agents_dir: Some(agents),
+        move_staging_root: Some(root.join("moves")),
+        ..SessionRegistryConfig::default()
+    };
+    let (runtime_root, state_root) = test_worker_roots(&config);
+    config.supervision = Some(crate::session::test_supervision(&runtime_root, &state_root));
+    config.worker_runtime_root = Some(runtime_root.clone());
+    config.worker_state_root = Some(state_root.clone());
+    configure(&mut config);
+    let launcher: Arc<dyn crate::runtime::WorkerLauncher> = Arc::new(
+        crate::runtime::InProcessWorkerLauncher::new(runtime_root, state_root),
+    );
+    SessionRegistry::new_with_runtimes_and_launcher(
+        config,
+        host,
+        launcher,
+        Arc::new(ReadableHost::new()),
+    )
+}
+
 /// A target host.
-struct Target {
-    registry: SessionRegistry,
-    root: PathBuf,
-    repo: PathBuf,
+pub(super) struct Target {
+    pub(super) registry: SessionRegistry,
+    pub(super) root: PathBuf,
+    pub(super) repo: PathBuf,
     /// The login check passes while this file exists.
     login: PathBuf,
 }
 
 impl Target {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         Self::configured(tag, JSON_TRUST, |_| {})
     }
 
@@ -137,11 +169,13 @@ impl Target {
             &program,
             &format!(
                 "#!/bin/sh\n\
+                 case \" $* \" in *' resume '*) echo \"$*\" >>'{resumed}'; exec sleep 600;; esac\n\
                  [ \"$1 $2\" = \"auth status\" ] || exit 1\n\
                  if [ -p '{hang}' ]; then exec 3>'{hang}'; printf x >&3; sleep 600 & wait; fi\n\
                  [ -e '{login}' ]\n",
                 hang = root.join("hang").display(),
-                login = login.display()
+                login = login.display(),
+                resumed = root.join("resumed").display()
             ),
         );
         let host = movable_host(&program, trust);
@@ -168,27 +202,7 @@ impl Target {
         )
         .expect("profile");
 
-        let mut config = SessionRegistryConfig {
-            shell_command: hermetic_shell(),
-            store_path: Some(root.join("metadata.jsonl")),
-            worktree_root: Some(root.join("worktrees")),
-            agents_dir: Some(agents),
-            ..SessionRegistryConfig::default()
-        };
-        let (runtime_root, state_root) = test_worker_roots(&config);
-        config.supervision = Some(crate::session::test_supervision(&runtime_root, &state_root));
-        config.worker_runtime_root = Some(runtime_root.clone());
-        config.worker_state_root = Some(state_root.clone());
-        configure(&mut config);
-        let launcher: Arc<dyn crate::runtime::WorkerLauncher> = Arc::new(
-            crate::runtime::InProcessWorkerLauncher::new(runtime_root, state_root),
-        );
-        let registry = SessionRegistry::new_with_runtimes_and_launcher(
-            config,
-            host,
-            launcher,
-            Arc::new(ReadableHost::new()),
-        );
+        let registry = registry_over(&root, host, agents, configure);
 
         let repo = root.join("clone");
         fs::create_dir(&repo).expect("repo dir");
@@ -211,6 +225,14 @@ impl Target {
             repo,
             login,
         }
+    }
+
+    /// Replaces the daemon with a new one over the same files, which settles
+    /// what the old one left, as a restart does.
+    pub(super) async fn restart(&mut self) {
+        let host = movable_host(&self.root.join("agent"), JSON_TRUST);
+        self.registry = registry_over(&self.root, host, self.root.join("agents"), |_| {});
+        self.registry.reconcile_workers().await.expect("reconcile");
     }
 
     /// The home directory agents of this host launch with: private to the test.

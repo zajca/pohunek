@@ -14,3 +14,6 @@
   preflight reads it and answers `folder_trust_missing` or `folder_trust_unknown`.
 - `handover.open` and a second connection carry a move's manifest and parts to the
   target, resumable after a cut.
+- `handover.stage` imports a received move and `handover.commit` makes the
+  target own the session and start it. A revoked or abandoned import is
+  reverted, also after a restart.

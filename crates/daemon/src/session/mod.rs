@@ -152,7 +152,9 @@ use conflict_stop::CommittedStop;
 mod create_request;
 mod custody;
 mod detector;
+mod move_import;
 mod move_preflight;
+mod move_record;
 mod move_stream;
 use detector::DetectionSnapshot;
 mod diff;
@@ -762,6 +764,8 @@ pub struct SessionRegistryConfig {
     pub move_limits: pohunek_service_config::MoveLimits,
     /// Longest run of the login check a move asks of the agent program.
     pub move_login_check_timeout: Duration,
+    /// Directory of the data of session moves; `None` stages nothing.
+    pub move_staging_root: Option<PathBuf>,
     /// Bound on how long [`SessionRegistry::shutdown`] waits for background
     /// tasks and in-flight store writes after cancelling them.
     /// The daemon reads it from `deadlines.registry_shutdown_ms` of
@@ -939,6 +943,7 @@ impl Default for SessionRegistryConfig {
             create_drain_timeout: pohunek_service_config::DEFAULT_CREATE_DRAIN,
             move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
             move_login_check_timeout: MOVE_LOGIN_CHECK_TIMEOUT,
+            move_staging_root: None,
             shutdown_timeout: pohunek_service_config::DEFAULT_REGISTRY_SHUTDOWN,
             #[cfg(feature = "test-util")]
             readiness_deadline_hold: None,

@@ -26,7 +26,7 @@ use super::{timestamp_now, SessionRegistry};
 use crate::checkpoint::{
     Area, ContentError, Manifest, PartWriter, Received, Staging, MAX_MANIFEST_BYTES,
 };
-use crate::store::{MoveOutcome, MoveRecord, MoveRequester, MoveRole, StoreMutation};
+use crate::store::{MoveRecord, MoveRequester, MoveRole, StoreMutation};
 
 /// Prefix of the stream ids of move parts, which tells their prelude from an
 /// attach.
@@ -162,7 +162,12 @@ async fn blocking<T: Send + 'static>(
 
 /// The manifest kept in `area`, which has the digest `sha256`.
 fn stored_manifest(area: &Area, sha256: &str) -> Result<Manifest, ContentError> {
-    let path = area.path().join(MANIFEST_PART);
+    stored_manifest_in(area.path(), sha256)
+}
+
+/// [`stored_manifest`] of the move directory `directory`.
+pub(super) fn stored_manifest_in(directory: &Path, sha256: &str) -> Result<Manifest, ContentError> {
+    let path = directory.join(MANIFEST_PART);
     let bytes = std::fs::read(path).map_err(ContentError::io("read the manifest"))?;
     Manifest::decode(&bytes, sha256)
 }
@@ -237,6 +242,7 @@ impl SessionRegistry {
                 "the part is above its limit",
             ));
         }
+        self.expire_incoming_moves(Some(&params.session_id)).await;
         let _guard = self.lock_lifecycle(&params.session_id).await;
         let record = self.incoming_record(params, &source, epoch_from).await?;
         if params.part == MANIFEST_PART
@@ -383,7 +389,7 @@ impl SessionRegistry {
     }
 
     /// Writes the record of an incoming move durably.
-    async fn write_incoming(&self, record: MoveRecord) -> Result<(), ProtocolError> {
+    pub(super) async fn write_incoming(&self, record: MoveRecord) -> Result<(), ProtocolError> {
         let _persist = self.inner.persist_lock.lock().await;
         let written = self
             .with_store(move |store| store.record_move(&record))
@@ -451,7 +457,10 @@ impl SessionRegistry {
 
     /// Stops the stream writing the move and waits until its writer is gone,
     /// then holds the writer's place.
-    async fn claim_writer(&self, move_id: &str) -> (CancellationToken, OwnedMutexGuard<()>) {
+    pub(super) async fn claim_writer(
+        &self,
+        move_id: &str,
+    ) -> (CancellationToken, OwnedMutexGuard<()>) {
         let cancel = CancellationToken::new();
         let writer = {
             let mut slots = self
@@ -529,9 +538,9 @@ impl SessionRegistry {
         let record = match record {
             Some(record) if record.outcome.is_none() => record,
             settled => {
-                // A committed move keeps its directory.
-                if settled.is_some_and(|record| record.outcome == Some(MoveOutcome::Revoked)) {
-                    self.remove_staged(&pending.move_id, root).await?;
+                // The bytes of a stream that outlived its move are dropped.
+                if let Some(record) = settled {
+                    self.discard_locked(&record, &root).await?;
                 }
                 return Err(move_revoked());
             }
@@ -573,37 +582,14 @@ impl SessionRegistry {
         self.write_incoming(record).await
     }
 
-    async fn remove_staged(&self, move_id: &str, root: PathBuf) -> Result<(), ProtocolError> {
-        let staging = self.staging(&root).map_err(|error| content_error(&error))?;
-        let move_id = move_id.to_owned();
-        blocking(move || staging.area(&move_id)?.remove()).await
-    }
-
-    /// Stops the stream of a move this host has revoked and removes what it
-    /// staged.
-    ///
-    /// # Errors
-    ///
-    /// Returns the staging error.
-    pub(crate) async fn discard_incoming(
-        &self,
-        move_id: &str,
-        root: PathBuf,
-    ) -> Result<(), ProtocolError> {
-        // Nothing was ever staged under an id that cannot name a directory.
-        if crate::checkpoint::validate_id(move_id, "move id").is_err() {
-            return Ok(());
-        }
-        let (_cancel, _slot) = self.claim_writer(move_id).await;
-        let removed = self.remove_staged(move_id, root).await;
-        // A later stream of the move is refused by its outcome, so the place is
-        // not needed again.
+    /// Drops the place of a settled move's writer: a later stream of the move
+    /// is refused by its outcome.
+    pub(super) fn forget_writer(&self, move_id: &str) {
         self.inner
             .move_streams
             .slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(move_id);
-        removed
     }
 }

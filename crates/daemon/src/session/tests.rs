@@ -68,6 +68,7 @@ mod custody;
 mod data_root_recovery;
 mod launch_input;
 mod lifecycle_queue;
+mod move_import;
 mod move_preflight;
 mod muse_hook;
 mod native_recovery;

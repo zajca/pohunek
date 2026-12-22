@@ -72,7 +72,7 @@ async fn open(state: &DaemonState, stream_id: &str) -> Result<OpenStream, Protoc
     if caller.overlay != pending.source.overlay || caller.peer_id != pending.source.peer_id {
         return Err(ProtocolError::move_peer_not_allowed("another_peer"));
     }
-    let root = handler::move_staging_root(state)?;
+    let root = state.sessions.move_root()?;
     state.sessions.begin_move_stream(pending, root).await
 }
 
@@ -155,7 +155,7 @@ where
     if let Some(code) = failure {
         return Err(stream_failure(code));
     }
-    let root = handler::move_staging_root(state)?;
+    let root = state.sessions.move_root()?;
     state.sessions.finish_move_part(&pending, root).await?;
     Ok(HandoverStreamReply {
         received: pending.size(),

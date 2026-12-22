@@ -345,6 +345,9 @@ pub fn spawn_session_retention(tasks: &DaemonShutdown, sessions: SessionRegistry
         move || shutdown.cancel(),
         async move {
             loop {
+                // Abandoned session moves end on the same tick, whether or not
+                // automatic retention is on.
+                sessions.expire_incoming_moves(None).await;
                 if sessions.retention_policy().enabled {
                     // The sweep runs in its own task so a panic anywhere in the
                     // removal chain arrives here as a `JoinError` instead of

@@ -84,6 +84,8 @@ export type { HandoverOpenResult } from "./HandoverOpenResult";
 export type { HandoverOutcome } from "./HandoverOutcome";
 export type { HandoverResolveParams } from "./HandoverResolveParams";
 export type { HandoverResolveResult } from "./HandoverResolveResult";
+export type { HandoverStageParams } from "./HandoverStageParams";
+export type { HandoverStageResult } from "./HandoverStageResult";
 export type { HandoverStreamReply } from "./HandoverStreamReply";
 export type { HandoverSupersedeParams } from "./HandoverSupersedeParams";
 export type { HandoverSupersedeResult } from "./HandoverSupersedeResult";

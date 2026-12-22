@@ -332,7 +332,7 @@ impl SessionRegistry {
 
     /// Persists `record`, and `custody` with it when it changes, then installs
     /// the custody on the registered entry and publishes the session.
-    async fn commit_move_step(
+    pub(super) async fn commit_move_step(
         &self,
         custody: Option<Custody>,
         record: &MoveRecord,
@@ -695,7 +695,7 @@ impl SessionRegistry {
 
     /// [`Self::resolve_incoming_move`] for a caller that holds the lifecycle
     /// lock.
-    async fn resolve_incoming_locked(
+    pub(super) async fn resolve_incoming_locked(
         &self,
         session_id: &SessionId,
         move_id: &str,
@@ -828,6 +828,7 @@ impl SessionRegistry {
         for record in &records {
             self.refresh_custody_view(record).await;
         }
+        self.expire_incoming_moves(None).await;
         for record in records {
             let move_id = record.move_id.clone();
             if let Err(error) = self.settle_move(record).await {
@@ -859,6 +860,10 @@ impl SessionRegistry {
 
     async fn settle_move(&self, record: MoveRecord) -> Result<(), ProtocolError> {
         let id = SessionId(record.session_id.clone());
+        if record.role == MoveRole::Target && record.outcome == Some(MoveOutcome::Revoked) {
+            // An import a restart interrupted is reverted.
+            return self.discard_incoming(&record.move_id).await;
+        }
         match (record.role, record.step) {
             (MoveRole::Source, MoveStep::Fenced | MoveStep::Captured | MoveStep::Staged) => {
                 self.rollback_source_move(&record.move_id, DAEMON_RESTARTED)
@@ -888,11 +893,7 @@ impl SessionRegistry {
             }
             (MoveRole::Source, MoveStep::RolledBack) => self.finish_rollback(&record.move_id).await,
             (MoveRole::Target, MoveStep::Committed) => {
-                let mut starting = record;
-                starting.step = MoveStep::Starting;
-                starting.updated_at = timestamp_now();
-                self.commit_move_step(None, &starting).await?;
-                self.resume(&id).await.map(drop)
+                self.finish_commit(&id, &record.move_id).await
             }
             (MoveRole::Target, MoveStep::Starting) => {
                 let mut lost = record;
