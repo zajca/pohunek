@@ -218,11 +218,9 @@ fn tracked_diff(
 /// it is skipped so the following entry stays aligned, even though only `??`
 /// (untracked) entries are collected here.
 fn untracked_files(worktree: &Path, git: &GitScope) -> Result<Vec<String>, ProtocolError> {
-    let output = git_output(
-        worktree,
-        git,
-        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
-    )?;
+    let mut args = vec!["status", "--porcelain=v1", "--untracked-files=all", "-z"];
+    args.extend(git.layer.status_options());
+    let output = git_output(worktree, git, &args)?;
     if !output.status.success() {
         return Err(session_diff_failed(&format!(
             "git status failed: {}",

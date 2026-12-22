@@ -74,6 +74,8 @@ impl RepoHookLayer {
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "submodule.recurse=false",
             ],
         }
     }
@@ -86,7 +88,23 @@ impl RepoHookLayer {
     pub(crate) fn diff_options(self) -> &'static [&'static str] {
         match self {
             Self::Run => &[],
-            Self::Skip => &["--no-textconv"],
+            // A `diff.submodule=diff` setting would otherwise run a diff
+            // inside the submodule.
+            Self::Skip => &[
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                "--submodule=short",
+            ],
+        }
+    }
+
+    /// The options a daemon `git status` of a session with this layer takes: a
+    /// skipped layer compares the recorded commit of each submodule and runs
+    /// no git inside it, where the submodule's configuration would apply.
+    pub(crate) fn status_options(self) -> &'static [&'static str] {
+        match self {
+            Self::Run => &[],
+            Self::Skip => &["--ignore-submodules=dirty"],
         }
     }
 }

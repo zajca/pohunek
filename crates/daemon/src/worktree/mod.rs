@@ -63,6 +63,7 @@ mod repo_hook_permission;
 mod repo_hooks;
 mod stderr_drain;
 mod stderr_tail;
+mod submodules;
 
 use fetch::{fetch_origin, FetchedBase};
 pub(crate) use fetch_ref::check_session_fetch_request;
@@ -1803,22 +1804,34 @@ fn worktree_unsaved_work(path: &Path, git: &GitScope) -> WorktreeWork {
         return WorktreeWork::Saved;
     }
     // Ignored files are excluded on purpose (see `WorktreeManager::unsaved_work`).
-    match git_capture(
-        path,
-        git,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    ) {
-        Ok(status) => {
-            if let Some((hold, detail)) = status_hold(&status) {
-                return WorktreeWork::Held { hold, detail };
+    let mut args = vec!["status", "--porcelain", "--untracked-files=normal"];
+    args.extend(git.layer.status_options());
+    let unknown = |message: String| WorktreeWork::Held {
+        hold: SessionRetentionHold::WorktreeUnknown,
+        detail: format!("git status failed in {}: {message}", path.display()),
+    };
+    let mut held = match git_capture(path, git, &args) {
+        Ok(status) => status_hold(&status),
+        Err(message) => return unknown(message),
+    };
+    // A skipped layer keeps git out of the submodules, so their work is read
+    // one by one; it outranks an untracked file of the superproject.
+    if git.layer == RepoHookLayer::Skip
+        && !matches!(held, Some((SessionRetentionHold::WorktreeUncommitted, _)))
+    {
+        match submodules::changes(path, git) {
+            Ok(Some(change)) => {
+                held = Some((
+                    SessionRetentionHold::WorktreeUncommitted,
+                    format!("uncommitted change in a submodule: {change}"),
+                ));
             }
+            Ok(None) => {}
+            Err(message) => return unknown(message),
         }
-        Err(message) => {
-            return WorktreeWork::Held {
-                hold: SessionRetentionHold::WorktreeUnknown,
-                detail: format!("git status failed in {}: {message}", path.display()),
-            }
-        }
+    }
+    if let Some((hold, detail)) = held {
+        return WorktreeWork::Held { hold, detail };
     }
     unpushed_hold(path, git)
 }
@@ -2693,10 +2706,20 @@ impl GitScope {
 /// or overflows returns its message: the command does not run with a driver
 /// or hook left on.
 pub(crate) fn git_command(repo: &Path, git: &GitScope) -> Result<Command, String> {
+    scoped_git_command(repo, git, false)
+}
+
+/// [`git_command`]; `own_git_dir` pins the repository to the `.git` entry of
+/// `repo`, so a submodule whose entry is broken fails instead of answering
+/// with the repository around it.
+fn scoped_git_command(repo: &Path, git: &GitScope, own_git_dir: bool) -> Result<Command, String> {
     let scoped = || -> Result<Command, String> {
         let mut cmd = crate::git::command(&git.search_path)?;
         cmd.args(git.layer.git_options());
         cmd.arg("-C").arg(repo);
+        if own_git_dir {
+            cmd.arg("--git-dir=.git");
+        }
         Ok(cmd)
     };
     let mut cmd = scoped()?;
