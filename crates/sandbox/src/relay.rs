@@ -5,6 +5,7 @@
 //! control messages and passes hook reports on. The supervisor learns from it
 //! only a fixed-size [`Status`].
 
+use crate::deadline::Deadlined;
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::os::fd::BorrowedFd;
@@ -267,30 +268,29 @@ fn forward_hooks(hooks: &UnixListener, socket: &Path) {
         }
         allowed -= 1;
         // A refused or failed report ends its connection and nothing else.
-        let _ = forward_hook(guest, socket);
+        let _ = forward_hook(&guest, socket);
     }
 }
 
 /// Passes one report on: a single line holding a JSON object, and the answer.
-fn forward_hook(mut guest: UnixStream, socket: &Path) -> io::Result<()> {
-    guest.set_read_timeout(Some(HOOK_DEADLINE))?;
-    guest.set_write_timeout(Some(HOOK_DEADLINE))?;
-    let report = bounded_line(&guest)?;
+fn forward_hook(guest: &UnixStream, socket: &Path) -> io::Result<()> {
+    let until = Instant::now() + HOOK_DEADLINE;
+    let mut guest = Deadlined::new(guest, until);
+    let report = bounded_line(&mut guest)?;
     let object =
         serde_json::from_slice::<serde_json::Value>(&report).is_ok_and(|value| value.is_object());
     if !object || !report.starts_with(b"{") {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no hook report"));
     }
-    let mut worker = UnixStream::connect(socket)?;
-    worker.set_read_timeout(Some(HOOK_DEADLINE))?;
-    worker.set_write_timeout(Some(HOOK_DEADLINE))?;
+    let worker = UnixStream::connect(socket)?;
+    let mut worker = Deadlined::new(&worker, until);
     worker.write_all(&report)?;
-    let answer = bounded_line(&worker)?;
+    let answer = bounded_line(&mut worker)?;
     guest.write_all(&answer)
 }
 
 /// Reads one line with its newline, of at most [`MAX_HOOK_BYTES`].
-fn bounded_line(from: &UnixStream) -> io::Result<Vec<u8>> {
+fn bounded_line(from: &mut impl Read) -> io::Result<Vec<u8>> {
     let limit = u64::try_from(MAX_HOOK_BYTES).unwrap_or(u64::MAX);
     let mut line = Vec::new();
     BufReader::new(from.take(limit)).read_until(b'\n', &mut line)?;

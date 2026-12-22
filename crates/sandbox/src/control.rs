@@ -39,7 +39,8 @@ impl Program {
     ///
     /// # Errors
     ///
-    /// Returns [`PlanError::NoProgram`] or [`PlanError::Path`].
+    /// Returns [`PlanError::NoProgram`], [`PlanError::Path`] or
+    /// [`PlanError::ProgramSize`].
     pub fn validate(&self) -> Result<(), PlanError> {
         if self.argv.is_empty() {
             return Err(PlanError::NoProgram);
@@ -49,11 +50,28 @@ impl Program {
             && cwd
                 .components()
                 .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-        if direct {
+        if !direct {
+            return Err(PlanError::Path(cwd.to_path_buf()));
+        }
+        if self.fits_the_start_message() {
             Ok(())
         } else {
-            Err(PlanError::Path(cwd.to_path_buf()))
+            Err(PlanError::ProgramSize(MAX_HOST_MESSAGE_BYTES))
         }
+    }
+
+    /// Whether the message that starts this program stays within what the
+    /// guest reads, with the longest form of its other fields.
+    fn fits_the_start_message(&self) -> bool {
+        let start = HostMessage::Start {
+            program: self.clone(),
+            size: Size {
+                rows: u16::MAX,
+                cols: u16::MAX,
+            },
+            network: false,
+        };
+        serde_json::to_vec(&start).is_ok_and(|message| message.len() <= MAX_HOST_MESSAGE_BYTES)
     }
 }
 

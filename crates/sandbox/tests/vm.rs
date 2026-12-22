@@ -486,6 +486,24 @@ fn a_guest_that_cannot_run_the_program_says_why() {
         "{shown:?} {error}"
     );
     assert!(!shown.contains("ran\r"), "{shown:?}");
+
+    // A program too large to be sent is refused before any machine starts.
+    let plan = host.plan("s-oversized");
+    let mut command = host.command(&plan, "echo ran");
+    for name in ["ONE", "TWO", "THREE"] {
+        command.env(name, "x".repeat(100 * 1024));
+    }
+    let disk = host.session_disk("s-oversized");
+    let before = digest(&std::fs::read(&disk).expect("read the new disk"));
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the supervisor");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(error.contains("more than"), "{error}");
+    let after = digest(&std::fs::read(&disk).expect("read the disk"));
+    assert_eq!(before, after, "the session disk was written");
 }
 
 /// The vendor and model of this computer's processor, as the kernel names them.

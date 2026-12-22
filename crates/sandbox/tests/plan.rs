@@ -123,4 +123,11 @@ fn a_program_is_checked_and_never_printed() {
         program(&["/bin/sh"], "relative").validate(),
         Err(PlanError::Path(_))
     ));
+    // What the guest could not be sent is refused like any other bad program.
+    let large = Program {
+        argv: vec!["/bin/true".into()],
+        env: vec![("LARGE".into(), "x".repeat(300 * 1024))],
+        cwd: "/".into(),
+    };
+    assert_eq!(large.validate(), Err(PlanError::ProgramSize(256 * 1024)));
 }

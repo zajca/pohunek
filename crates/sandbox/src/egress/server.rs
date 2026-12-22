@@ -1,14 +1,15 @@
 //! The serving loop of the egress process.
 
-use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Policy, Request, MAX_REQUEST_BYTES};
+use crate::deadline::Deadlined;
 
 /// Connections served at once; further ones are closed.
 const MAX_CONNECTIONS: usize = 128;
@@ -52,8 +53,7 @@ pub fn serve(policy: &Policy) -> io::Result<()> {
 }
 
 fn handle(policy: &Policy, mut guest: UnixStream) -> io::Result<()> {
-    guest.set_read_timeout(Some(REQUEST_DEADLINE))?;
-    let request = read_request(&guest)?;
+    let request = read_request(Deadlined::new(&guest, Instant::now() + REQUEST_DEADLINE))?;
     match request {
         Request::Resolve { name } => {
             let answer = if super::resolve(policy, &name).is_ok() {
@@ -76,7 +76,7 @@ fn handle(policy: &Policy, mut guest: UnixStream) -> io::Result<()> {
 
 /// One line of at most [`MAX_REQUEST_BYTES`], read byte for byte so that
 /// nothing of what follows it is consumed.
-fn read_request(guest: &UnixStream) -> io::Result<Request> {
+fn read_request(guest: impl Read) -> io::Result<Request> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "no request");
     let limit = u64::try_from(MAX_REQUEST_BYTES).unwrap_or(u64::MAX);
     let mut line = Vec::new();

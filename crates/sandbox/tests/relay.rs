@@ -6,6 +6,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use pohunek_sandbox::control::{send, GuestMessage, MAX_GUEST_MESSAGE_BYTES};
 use pohunek_sandbox::relay::{hand_over, Connections, Status, MAX_HOOK_BYTES};
@@ -157,6 +158,11 @@ fn only_a_bounded_json_object_reaches_the_hook_socket() {
         assert_eq!(ask(&hostile), b"", "{} bytes", hostile.len());
     }
 
+    assert!(
+        ends_while_trickled(&guest_port, Duration::from_secs(25)),
+        "a report sent byte by byte holds the hook slot past its deadline"
+    );
+
     // The next connection of the worker's socket is the well-formed report, so
     // none of the refused ones reached it.
     let answering = std::thread::spawn(move || {
@@ -166,12 +172,53 @@ fn only_a_bounded_json_object_reaches_the_hook_socket() {
             .read_line(&mut line)
             .expect("read the report");
         (&stream).write_all(b"{\"ok\":true}\n").expect("answer");
-        line
+        (line, worker)
     });
     assert_eq!(ask(b"{\"type\":\"identity_report\"}\n"), b"{\"ok\":true}\n");
-    assert_eq!(
-        answering.join().expect("worker"),
-        "{\"type\":\"identity_report\"}\n"
+    let (line, worker) = answering.join().expect("worker");
+    assert_eq!(line, "{\"type\":\"identity_report\"}\n");
+
+    // Reports beyond the burst and the rate end unanswered.
+    std::thread::spawn(move || {
+        for stream in worker.incoming() {
+            let stream = stream.expect("a report");
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).is_ok() {
+                let _ = (&stream).write_all(b"{\"ok\":true}\n");
+            }
+        }
+    });
+    let started = Instant::now();
+    let flood: u64 = 400;
+    let answered = (0..flood)
+        .filter(|_| !ask(b"{\"type\":\"identity_report\"}\n").is_empty())
+        .count();
+    let answered = u64::try_from(answered).expect("a count");
+    // The burst, and the rate for every second that began.
+    let most = 100 + 20 * (started.elapsed().as_secs() + 1);
+    assert!(
+        answered < flood && answered <= most,
+        "{answered} of {flood} answered, at most {most}"
     );
     relay.finish();
+}
+
+/// Whether the relay closes a connection that gets one byte at a time, within
+/// `patience`. The wait for an answer paces the bytes.
+fn ends_while_trickled(port: &std::path::Path, patience: Duration) -> bool {
+    let mut stream = UnixStream::connect(port).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("pace");
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline {
+        if stream.write_all(b"{").is_err() {
+            return true;
+        }
+        match stream.read(&mut [0; 1]) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            _ => return true,
+        }
+    }
+    false
 }

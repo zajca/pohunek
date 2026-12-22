@@ -3,6 +3,7 @@
 //!
 //! Of the guest it reads only the fixed-size processor report before the gate.
 
+use crate::deadline::Deadlined;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
@@ -329,18 +330,15 @@ fn pass_gate(
     seen: &mut Option<CpuReport>,
 ) -> Result<UnixStream, String> {
     let deadline = Instant::now() + GATE_DEADLINE;
-    let mut guest = accept(control, machine, deadline)?;
+    let guest = accept(control, machine, deadline)?;
     // The monitor runs, and its guest has not been let on yet.
     super::processes::record(directory, machine.id())
         .map_err(|error| format!("the monitor's processes could not be recorded: {error}"))?;
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or("the guest reported nothing in time")?;
     let failed = |error: io::Error| format!("the guest's processor report failed: {error}");
-    guest.set_read_timeout(Some(remaining)).map_err(failed)?;
-    judge(&mut guest, seen).map_err(failed)??;
+    judge(&mut Deadlined::new(&guest, deadline), seen).map_err(failed)??;
+    // The exchange is over; the session that follows has no deadline.
     guest.set_read_timeout(None).map_err(failed)?;
+    guest.set_write_timeout(None).map_err(failed)?;
     Ok(guest)
 }
 

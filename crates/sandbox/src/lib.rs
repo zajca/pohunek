@@ -12,6 +12,7 @@
 mod artifact;
 mod contract;
 pub mod control;
+mod deadline;
 pub mod egress;
 pub mod filter;
 pub mod firecracker;

@@ -287,6 +287,9 @@ pub enum PlanError {
     /// Nothing to run.
     #[error("the plan names no program")]
     NoProgram,
+    /// The program could not be sent to the guest.
+    #[error("the program and its environment encode to more than {0} bytes")]
+    ProgramSize(usize),
     /// The guest could not report or be stopped.
     #[error("the plan has no control port")]
     NoControlPort,
