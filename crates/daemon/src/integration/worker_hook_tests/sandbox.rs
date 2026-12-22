@@ -41,12 +41,15 @@ def send(path, message):
     return s
 
 confirm = arguments[arguments.index("--confirm") + 1]
+def tell(message):
+    # macOS names a peer only while its end is open, so wait for the worker to close.
+    send(confirm, message).recv(1)
 if mode == "silent":
     sys.exit(3)
 if mode == "refuses":
-    send(confirm, {"status": "not_applied", "reason": "the guest sees SVM"})
+    tell({"status": "not_applied", "reason": "the guest sees SVM"})
     time.sleep(30)
-send(confirm, {"status": "ready"})
+tell({"status": "ready"})
 
 def report(name, claim):
     claim = dict(claim, runtime_id=os.environ["POHUNEK_WORKER_INSTANCE_ID"],
