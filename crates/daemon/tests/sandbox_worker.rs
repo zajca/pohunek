@@ -386,11 +386,12 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
     let id = InstanceId::new(session).expect("instance id");
     assert_eq!(host.provider.reap(&id).expect("reap"), ReapOutcome::Gone);
 
-    println!("own template: {}", guest_report(&host, session).2);
+    println!("own template: {}", guest_report(&host, session).1);
 
-    // Intel's template leaves SVM visible on AMD, which makes it a template
-    // that does nothing there. AMD's clears the bit of both vendors, so no
-    // processor of another vendor has such a template.
+    // The template of the other vendor refuses the launch on both. Intel's
+    // leaves SVM visible on AMD, so the guest reports and is not let on. AMD's
+    // names CPUID leaf 0x8000000a, which Intel processors lack, so the monitor
+    // does not start and no guest reports.
     let record = host.provider.state_directory.join("setup.json");
     let applied = std::fs::read_to_string(&record).expect("setup record");
     let amd = applied.contains("\"vendor\":\"amd\"");
@@ -399,49 +400,51 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
     } else {
         applied.replace("\"vendor\":\"intel\"", "\"vendor\":\"amd\"")
     };
+    assert_ne!(applied, other);
     let session = "s-2929003";
     let launch = host.prepare(session);
     std::fs::write(&record, other).expect("replace the template");
     let (mut process, worker, _root) = host.worker(session).await;
     let request = initialize(&worker, session, "echo ran", launch).await;
-    let answer = worker.initialize(request).await;
-    let (vmx, svm, seen) = guest_report(&host, session);
-    println!("the other vendor's template: {seen}");
+    let refused = worker.initialize(request).await.expect_err("refused");
+    println!("the other vendor's template on {}: {refused}", processor());
+    assert!(
+        matches!(
+            &refused,
+            WorkerError::Rejected {
+                code: ControlCode::SandboxNotApplied,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert_ne!(exit_code(&worker).await, Some(0));
     if amd {
-        let refused = answer.expect_err("refused");
-        assert!(
-            matches!(
-                &refused,
-                WorkerError::Rejected {
-                    code: ControlCode::SandboxNotApplied,
-                    ..
-                }
-            ),
-            "{refused}"
-        );
+        let (svm, seen) = guest_report(&host, session);
+        println!("the other vendor's template: {seen}");
         assert!(svm, "{seen}");
-        assert_ne!(exit_code(&worker).await, Some(0));
     } else {
-        answer.expect("the template is effective here");
-        assert!(!vmx && !svm, "a guest that was let on: {seen}");
-        eprintln!(
-            "SKIPPED the refused launch of a_killed_worker_leaves_no_process_and_a_refused_launch_no_session \
-             on {}: its template that does nothing is Intel's on an AMD processor",
-            processor()
-        );
+        let reported = gate_record(&host, session)
+            .try_exists()
+            .expect("look for the gate record");
+        assert!(!reported, "a machine that did not start reported");
     }
     process.kill().await.expect("end the worker");
 }
 
-/// Whether the guest of `session` reported VMX and SVM, and the line that says
-/// so with the registers, from what the supervisor recorded.
-fn guest_report(host: &Host, session: &str) -> (bool, bool, String) {
-    let file = host
-        .provider
+/// Where the supervisor records what the guest of `session` reported.
+fn gate_record(host: &Host, session: &str) -> PathBuf {
+    host.provider
         .state_directory
         .join("instances")
         .join(session)
-        .join("gate.json");
+        .join("gate.json")
+}
+
+/// Whether the guest of `session` reported SVM, and the line that says what it
+/// reported with the registers, from what the supervisor recorded.
+fn guest_report(host: &Host, session: &str) -> (bool, String) {
+    let file = gate_record(host, session);
     let record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(file).expect("the gate record"))
             .expect("a JSON record");
@@ -455,7 +458,7 @@ fn guest_report(host: &Host, session: &str) -> (bool, bool, String) {
         u8::from(vmx),
         u8::from(svm)
     );
-    (vmx, svm, line)
+    (svm, line)
 }
 
 /// The vendor and model of this computer's processor, as the kernel names them.
