@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use protocol::{SessionRetentionHold, SessionWarningKind};
 
+use super::test_permission::allowing;
 use super::{
     admin_lock, git_command, lock_within, run_admin_command_within, share_within, worktree_add_new,
     worktree_prune,
@@ -176,39 +177,6 @@ fn bounded_command_drains_output_larger_than_pipe_buffer() {
 
     assert!(output.status.success());
     assert_eq!(output.stdout.len(), 200_000);
-}
-
-/// `req` for a project of its repository that allows the hook scripts the
-/// main checkout holds now.
-fn allowing(mgr: &WorktreeManager, mut req: WorktreeRequest) -> WorktreeRequest {
-    let allowed_hooks = pohunek_service_config::repo_hooks::scripts(&req.repo, &req.repo)
-        .into_iter()
-        .filter_map(|(event, script)| match script {
-            pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
-                Some(protocol::AllowedHook { event, sha256 })
-            }
-            _ => None,
-        })
-        .collect();
-    let repo = crate::worktree::canonical_or_original(&req.repo);
-    let record = crate::store::ProjectRecord {
-        git_common_dir: repo.join(".git"),
-        repo_root: repo,
-        custom_name: None,
-        origin_url: None,
-        default_base_branch: None,
-        is_bare: false,
-        source: protocol::ProjectSource::Manual,
-        added_at: "2026-01-01T00:00:00Z".to_owned(),
-        last_used_at: "2026-01-01T00:00:00Z".to_owned(),
-        allowed_hooks,
-        hooks_notice: None,
-    };
-    req.project_id = Some(record.id());
-    mgr.store
-        .record_project(&record)
-        .expect("record the permission");
-    req
 }
 
 fn request(session: &str, repo: &Path, branch: &str) -> WorktreeRequest {
@@ -1389,7 +1357,6 @@ fn fetched_commit_stays_referenced_until_the_worktree_is_created() {
         "pre-create",
         "#!/bin/sh\ngit for-each-ref --format='%(objectname)' refs/pohunek/fetch/ > \"$POHUNEK_REPO/pinned.txt\"\n",
     );
-
     let mgr = manager("pinned");
     let mut req = request("s-1", &downstream, "feat/x");
     req.base_branch = Some("stacked/base".to_owned());
@@ -1746,7 +1713,6 @@ fn a_branch_a_pre_create_hook_moves_off_the_base_is_reported_as_checked_out() {
     let mgr = manager("base-moved");
     let mut req = request("s-1", &repo, "feat/y");
     req.base_branch = Some("main".to_owned());
-
     let req = allowing(&mgr, req);
     let bound = mgr
         .bind(&req, &crate::runtime::SearchPath::process())
@@ -2379,7 +2345,6 @@ fn post_create_hook_runs_with_cleared_env_and_exact_allowlist() {
         )
         .expect("bind runs post-create hook");
     assert!(bound.warnings.is_empty(), "a passing hook warns nothing");
-
     let dump = fs::read_to_string(repo.join("hook-env.txt")).expect("hook wrote its env");
     let env = parse_env_dump(&dump);
 
@@ -2512,7 +2477,6 @@ fn remove_hooks_fire_on_cleanup_with_post_remove_in_repository() {
         &crate::runtime::SearchPath::process(),
     )
     .expect("bind");
-
     let mut warnings = Vec::new();
     let removed = mgr
         .cleanup_session("s-1", &crate::runtime::SearchPath::process(), &mut warnings)

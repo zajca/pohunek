@@ -7,6 +7,7 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use pohunek_service_config::repo_hooks::{self, Script};
@@ -142,10 +143,11 @@ fn off_notice(
     off.sort();
     off.dedup();
     let digest = (!off.is_empty()).then(|| {
-        let lines: String = off
-            .iter()
-            .map(|(event, identity)| format!("{} {identity}\n", event.as_str()))
-            .collect();
+        let mut lines = String::new();
+        for (event, identity) in &off {
+            // Writing to a `String` cannot fail.
+            let _ = writeln!(lines, "{} {identity}", event.as_str());
+        }
         repo_hooks::sha256_hex(lines.as_bytes())
     });
     if !projects.announce_hooks(&record, digest)? {

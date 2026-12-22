@@ -7217,7 +7217,6 @@ generation "$1"
         fixture
             .supervisor
             .script_job(id.clone(), present(ServiceState::Failed, None));
-
         Box::pin(fixture.registry.reconcile_workers())
             .await
             .expect("reconcile");

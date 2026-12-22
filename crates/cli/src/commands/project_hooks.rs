@@ -222,27 +222,24 @@ async fn list(
 ) -> Result<(), CliError> {
     let mut client = connect(host, paths).await?;
     let mut scripts = Vec::new();
-    match reference {
-        Some(reference) => {
-            let project = show(&mut client, reference).await?;
-            let directory = checkout_of(&project, checkout)?;
+    if let Some(reference) = reference {
+        let project = show(&mut client, reference).await?;
+        let directory = checkout_of(&project, checkout)?;
+        scripts.extend(
+            repo_hooks::scripts(&directory, &project.repo_root)
+                .into_iter()
+                .filter_map(|(event, script)| listed(&project, event, script)),
+        );
+    } else {
+        let projects = client
+            .call::<method::ProjectList>(ProjectListParams::default())
+            .await?;
+        for project in projects.iter().filter(|project| !project.is_bare) {
             scripts.extend(
-                repo_hooks::scripts(&directory, &project.repo_root)
+                repo_hooks::scripts(&project.repo_root, &project.repo_root)
                     .into_iter()
-                    .filter_map(|(event, script)| listed(&project, event, script)),
+                    .filter_map(|(event, script)| listed(project, event, script)),
             );
-        }
-        None => {
-            let projects = client
-                .call::<method::ProjectList>(ProjectListParams::default())
-                .await?;
-            for project in projects.iter().filter(|project| !project.is_bare) {
-                scripts.extend(
-                    repo_hooks::scripts(&project.repo_root, &project.repo_root)
-                        .into_iter()
-                        .filter_map(|(event, script)| listed(project, event, script)),
-                );
-            }
         }
     }
     if json {
@@ -284,11 +281,26 @@ fn escaped(bytes: &[u8]) -> String {
     text
 }
 
+/// A script that can be allowed, as `allow` shows and names it.
+#[derive(Debug)]
+struct Shown {
+    event: RepoHookKind,
+    path: PathBuf,
+    bytes: Vec<u8>,
+    sha256: String,
+}
+
 /// Every script as the owner reads it before allowing: path, digest and full
 /// text.
-fn review(scripts: &[(RepoHookKind, PathBuf, Vec<u8>, String)]) -> String {
+fn review(scripts: &[Shown]) -> String {
     let mut text = String::new();
-    for (event, path, bytes, sha256) in scripts {
+    for Shown {
+        event,
+        path,
+        bytes,
+        sha256,
+    } in scripts
+    {
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             text,
@@ -310,10 +322,7 @@ fn review(scripts: &[(RepoHookKind, PathBuf, Vec<u8>, String)]) -> String {
 /// # Errors
 ///
 /// Refuses when any script can never run, naming each with its reason.
-fn allowable(
-    directory: &Path,
-    repo_root: &Path,
-) -> Result<Vec<(RepoHookKind, PathBuf, Vec<u8>, String)>, CliError> {
+fn allowable(directory: &Path, repo_root: &Path) -> Result<Vec<Shown>, CliError> {
     let mut ready = Vec::new();
     let mut unusable = Vec::new();
     for (event, script) in repo_hooks::scripts(directory, repo_root) {
@@ -323,7 +332,12 @@ fn allowable(
                 path,
                 bytes,
                 sha256,
-            } => ready.push((event, path, bytes, sha256)),
+            } => ready.push(Shown {
+                event,
+                path,
+                bytes,
+                sha256,
+            }),
             Script::Unusable { path, reason } => unusable.push(format!(
                 "{} {reason}",
                 escaped(path.as_os_str().as_encoded_bytes())
@@ -384,7 +398,7 @@ async fn allow(
     }
     let hooks = scripts
         .into_iter()
-        .map(|(event, _path, _bytes, sha256)| AllowedHook { event, sha256 })
+        .map(|Shown { event, sha256, .. }| AllowedHook { event, sha256 })
         .collect();
     let info = client
         .call::<method::ProjectAllowHooks>(ProjectAllowHooksParams {

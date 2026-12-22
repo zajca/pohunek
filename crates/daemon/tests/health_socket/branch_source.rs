@@ -227,7 +227,7 @@ impl Rig {
     }
 
     async fn new_session(&mut self, params: SessionNewParams) -> Response {
-        super::allow_repo_hooks(&mut self.control, self.repo.cwd()).await;
+        allow_repo_hooks(&mut self.control, self.repo.cwd()).await;
         create_session_with_params(&mut self.control, params).await
     }
 
@@ -1319,4 +1319,31 @@ async fn a_reset_that_fails_with_no_ref_changed_reports_the_update_error() {
     rig.assert_no_backup_refs();
     rig.assert_nothing_left(true).await;
     rig.stop().await;
+}
+
+/// Registers `repo` as a project and allows the hook scripts its main checkout
+/// holds now, as the owner does before a session may run them.
+pub(super) async fn allow_repo_hooks(control: &mut Framed<UnixStream, LinesCodec>, repo: &Path) {
+    let request = Request::make(
+        "allow-hooks-add",
+        method::PROJECT_ADD,
+        serde_json::json!({ "path": repo }),
+    );
+    let project: protocol::ProjectInfo =
+        serde_json::from_value(ok_payload(exchange(control, &request).await)).expect("project");
+    let hooks: Vec<protocol::AllowedHook> = pohunek_service_config::repo_hooks::scripts(repo, repo)
+        .into_iter()
+        .filter_map(|(event, script)| match script {
+            pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
+                Some(protocol::AllowedHook { event, sha256 })
+            }
+            _ => None,
+        })
+        .collect();
+    let request = Request::make(
+        "allow-hooks",
+        method::PROJECT_ALLOW_HOOKS,
+        serde_json::json!({ "reference": project.id, "hooks": hooks }),
+    );
+    ok_payload(exchange(control, &request).await);
 }

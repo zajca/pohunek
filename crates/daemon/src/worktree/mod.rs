@@ -64,6 +64,8 @@ mod repo_hooks;
 mod stderr_drain;
 mod stderr_tail;
 mod submodules;
+#[cfg(test)]
+mod test_permission;
 
 use fetch::{fetch_origin, FetchedBase};
 pub(crate) use fetch_ref::check_session_fetch_request;

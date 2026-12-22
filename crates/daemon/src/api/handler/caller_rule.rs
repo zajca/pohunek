@@ -163,13 +163,12 @@ pub(super) async fn check_caller(
         .expect("deserialized request ids satisfy response validation"));
     }
     let reason = match &class {
-        CallerClass::Owner => None,
         CallerClass::OwnerShell(_) | CallerClass::Session(_)
             if rule == CallerRule::OwnerTerminal =>
         {
             Some("owner_terminal_only")
         }
-        CallerClass::OwnerShell(_) => None,
+        CallerClass::Owner | CallerClass::OwnerShell(_) => None,
         CallerClass::Session(_) if rule == CallerRule::OwnerOnly => Some("owner_only"),
         CallerClass::Session(caller) => match state.sessions.session_profile_rights(caller).await {
             None => Some("unknown_caller"),

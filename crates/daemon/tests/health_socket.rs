@@ -10795,30 +10795,3 @@ async fn session_wait_answers_a_pipelined_request_after_the_wait() {
     let _ = shutdown.send(());
     let _ = handle.await;
 }
-
-/// Registers `repo` as a project and allows the hook scripts its main checkout
-/// holds now, as the owner does before a session may run them.
-async fn allow_repo_hooks(control: &mut Framed<UnixStream, LinesCodec>, repo: &Path) {
-    let request = Request::make(
-        "allow-hooks-add",
-        method::PROJECT_ADD,
-        serde_json::json!({ "path": repo }),
-    );
-    let project: protocol::ProjectInfo =
-        serde_json::from_value(ok_payload(exchange(control, &request).await)).expect("project");
-    let hooks: Vec<protocol::AllowedHook> = pohunek_service_config::repo_hooks::scripts(repo, repo)
-        .into_iter()
-        .filter_map(|(event, script)| match script {
-            pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
-                Some(protocol::AllowedHook { event, sha256 })
-            }
-            _ => None,
-        })
-        .collect();
-    let request = Request::make(
-        "allow-hooks",
-        method::PROJECT_ALLOW_HOOKS,
-        serde_json::json!({ "reference": project.id, "hooks": hooks }),
-    );
-    ok_payload(exchange(control, &request).await);
-}

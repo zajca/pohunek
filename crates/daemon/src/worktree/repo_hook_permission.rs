@@ -43,12 +43,12 @@ pub(crate) enum Off {
 }
 
 impl fmt::Display for Off {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAllowed => formatter.write_str("is not allowed"),
-            Self::Unusable(reason) => reason.fmt(formatter),
-            Self::NoProject => formatter.write_str("belongs to no registered project"),
-            Self::StoreUnavailable => formatter.write_str("has no readable permission"),
+            Self::NotAllowed => f.write_str("is not allowed"),
+            Self::Unusable(reason) => reason.fmt(f),
+            Self::NoProject => f.write_str("belongs to no registered project"),
+            Self::StoreUnavailable => f.write_str("has no readable permission"),
         }
     }
 }

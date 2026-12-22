@@ -1127,6 +1127,10 @@ fn make_stat_dirty(files: &[PathBuf], round: u64) {
 /// its diff and not for its removal. Work inside the nested submodule still
 /// keeps the worktree.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one session's life: control, diff, held removal and removal in order"
+)]
 async fn a_switched_session_runs_no_program_a_submodule_configures() {
     let scene = Scene::start(Vec::new(), &[]).await;
     let sources = scene.harness.env.root().join("sources");

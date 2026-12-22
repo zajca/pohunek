@@ -689,18 +689,17 @@ async fn a_store_of_the_previous_schema_allows_no_script() {
     let store = find_store(&root);
     let text = fs::read_to_string(&store).expect("read the store");
     assert!(text.contains("\"schema_version\":25"));
-    let previous: String = text
-        .lines()
-        .map(|line| {
-            let mut record: Value = serde_json::from_str(line).expect("a store line");
-            record["schema_version"] = 24.into();
-            record
-                .as_object_mut()
-                .expect("an object")
-                .remove("hooks_notice");
-            format!("{record}\n")
-        })
-        .collect();
+    let mut previous = String::new();
+    for line in text.lines() {
+        let mut record: Value = serde_json::from_str(line).expect("a store line");
+        record["schema_version"] = 24.into();
+        record
+            .as_object_mut()
+            .expect("an object")
+            .remove("hooks_notice");
+        previous.push_str(&record.to_string());
+        previous.push('\n');
+    }
     fs::write(&store, previous).expect("write the previous schema");
     // The step the daemon binary runs before it builds its session registry.
     pohunek_daemon::store::Store::new(store)

@@ -66,15 +66,13 @@ pub enum Unusable {
 }
 
 impl fmt::Display for Unusable {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLarge => write!(formatter, "is larger than {MAX_SCRIPT_BYTES} bytes"),
-            Self::Nul => formatter.write_str("holds a NUL byte"),
-            Self::Option => {
-                formatter.write_str("starts with '-' or '+', which sh reads as an option")
-            }
-            Self::NotRegular => formatter.write_str("is not a regular file"),
-            Self::Unreadable(kind) => write!(formatter, "cannot be read ({kind})"),
+            Self::TooLarge => write!(f, "is larger than {MAX_SCRIPT_BYTES} bytes"),
+            Self::Nul => f.write_str("holds a NUL byte"),
+            Self::Option => f.write_str("starts with '-' or '+', which sh reads as an option"),
+            Self::NotRegular => f.write_str("is not a regular file"),
+            Self::Unreadable(kind) => write!(f, "cannot be read ({kind})"),
         }
     }
 }
@@ -142,16 +140,14 @@ fn read_at(path: PathBuf) -> Script {
     } else {
         None
     };
-    match reason {
-        Some(reason) => Script::Unusable { path, reason },
-        None => {
-            let sha256 = sha256_hex(&bytes);
-            Script::Ready {
-                path,
-                bytes,
-                sha256,
-            }
-        }
+    if let Some(reason) = reason {
+        return Script::Unusable { path, reason };
+    }
+    let sha256 = sha256_hex(&bytes);
+    Script::Ready {
+        path,
+        bytes,
+        sha256,
     }
 }
 
