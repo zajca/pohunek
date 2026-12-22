@@ -16,15 +16,26 @@ use crate::api::{handle_request, ControlTransport, DaemonState, HealthInfo, Over
 use crate::session::{SessionRegistry, SessionRegistryConfig};
 use crate::store::{MoveOutcome, MoveRecord, MoveRequester, MoveRole};
 
-pub(super) const CALLER: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7));
+pub(crate) const CALLER: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7));
 const OVERLAY: &str = "netbird";
 
 /// An overlay whose visible peers the scenario sets.
 #[derive(Debug)]
-pub(super) struct ScriptedOverlay {
+pub(crate) struct ScriptedOverlay {
     id: OverlayId,
-    pub(super) peers: Mutex<Vec<DiscoveredPeer>>,
+    pub(crate) peers: Mutex<Vec<DiscoveredPeer>>,
     unreadable: std::sync::atomic::AtomicBool,
+}
+
+impl ScriptedOverlay {
+    /// An overlay that lists `peers`.
+    pub(crate) fn listing(peers: Vec<DiscoveredPeer>) -> Self {
+        Self {
+            id: OverlayId::new(OVERLAY).expect("overlay id"),
+            peers: Mutex::new(peers),
+            unreadable: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
 }
 
 impl OverlayTransport for ScriptedOverlay {
@@ -69,7 +80,7 @@ impl OverlayTransport for ScriptedOverlay {
     }
 }
 
-pub(super) fn peer(peer_id: Option<&str>, address: IpAddr) -> DiscoveredPeer {
+pub(crate) fn peer(peer_id: Option<&str>, address: IpAddr) -> DiscoveredPeer {
     DiscoveredPeer {
         peer_id: peer_id.map(str::to_owned),
         display_name: Some("laptop".to_owned()),
@@ -79,28 +90,28 @@ pub(super) fn peer(peer_id: Option<&str>, address: IpAddr) -> DiscoveredPeer {
     }
 }
 
-pub(super) struct Host {
-    pub(super) overlay: Arc<ScriptedOverlay>,
+pub(crate) struct Host {
+    pub(crate) overlay: Arc<ScriptedOverlay>,
     local: DaemonState,
-    pub(super) remote: DaemonState,
-    pub(super) config: ConfigDir,
+    pub(crate) remote: DaemonState,
+    pub(crate) config: ConfigDir,
 }
 
 /// The configuration directory of a host, removed with the host that `owned`
 /// it.
-pub(super) struct ConfigDir {
+pub(crate) struct ConfigDir {
     path: std::path::PathBuf,
     owned: Option<tempfile::TempDir>,
 }
 
 impl ConfigDir {
-    pub(super) fn path(&self) -> &std::path::Path {
+    pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
     }
 }
 
 impl Host {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let config = pohunek_test_support::tempdir().expect("config dir");
         std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700))
             .expect("private config dir");
@@ -111,15 +122,11 @@ impl Host {
     }
 
     /// A daemon over the configuration directory `dir`, which the caller owns.
-    pub(super) fn at(
+    pub(crate) fn at(
         dir: &std::path::Path,
         configure: impl FnOnce(&mut SessionRegistryConfig),
     ) -> Self {
-        let overlay = Arc::new(ScriptedOverlay {
-            id: OverlayId::new(OVERLAY).expect("overlay id"),
-            peers: Mutex::new(vec![peer(Some("peer-a"), CALLER)]),
-            unreadable: std::sync::atomic::AtomicBool::new(false),
-        });
+        let overlay = Arc::new(ScriptedOverlay::listing(vec![peer(Some("peer-a"), CALLER)]));
         let transport: Arc<dyn OverlayTransport> = Arc::<ScriptedOverlay>::clone(&overlay);
         let registry = OverlayRegistry::new(vec![
             ConfiguredTransport::new(transport, 18_722).expect("configured overlay")
@@ -155,7 +162,7 @@ impl Host {
         }
     }
 
-    pub(super) fn write_list(&self, text: &str) {
+    pub(crate) fn write_list(&self, text: &str) {
         let path = self.config.path().join("move.toml");
         std::fs::write(&path, text).expect("write move.toml");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -163,7 +170,7 @@ impl Host {
     }
 }
 
-pub(super) async fn call(
+pub(crate) async fn call(
     state: &DaemonState,
     method: &str,
     params: Value,

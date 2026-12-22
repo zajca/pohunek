@@ -68,6 +68,7 @@
 
 use custody::CustodyUse;
 pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
+pub use move_source::UnsettledMove;
 pub(crate) use move_stream::{content_error, OpenStream, MOVE_STREAM_PREFIX};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -155,6 +156,7 @@ mod detector;
 mod move_import;
 mod move_preflight;
 mod move_record;
+mod move_source;
 mod move_stream;
 use detector::DetectionSnapshot;
 mod diff;
@@ -1072,6 +1074,8 @@ struct SessionRegistryInner {
     /// Sessions whose attached terminals may not type, because this host does
     /// not own them; read by the attach input path, which cannot await.
     input_fenced: std::sync::Mutex<HashSet<SessionId>>,
+    /// Signalled when a move record is written, for the settlement of moves.
+    move_written: tokio::sync::Notify,
     /// Detached create transactions, drained at daemon shutdown.
     creates: CreateTasks,
     /// Sessions whose launch is in flight and whose entry is not installed
@@ -3281,6 +3285,7 @@ impl SessionRegistry {
                 packages,
                 lifecycle_locks: SessionLocks::default(),
                 input_fenced: std::sync::Mutex::new(HashSet::new()),
+                move_written: tokio::sync::Notify::new(),
                 creates: CreateTasks::default(),
                 launching: std::sync::Mutex::new(HashMap::new()),
                 background: background::BackgroundTasks::default(),

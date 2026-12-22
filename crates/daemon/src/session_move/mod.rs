@@ -7,8 +7,10 @@
 
 pub mod admission;
 pub mod allow_list;
+pub(crate) mod peer;
 pub mod repository;
+pub mod settle;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

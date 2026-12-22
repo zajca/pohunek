@@ -372,6 +372,7 @@ impl SessionRegistry {
             })
         };
         drop(persist);
+        self.inner.move_written.notify_one();
         if let Some(info) = published {
             self.emit(protocol::event::SESSION_UPDATED, &info);
         }
@@ -651,6 +652,8 @@ impl SessionRegistry {
                 return Err(move_error(format!("move {move_id} is not releasing")));
             }
             let ours = custody_is_of(self.entry_custody(&id).await?.as_ref(), &record);
+            // The answer is the target's own: it knows how the move ended.
+            record.peer_acknowledged = true;
             if outcome == MoveOutcome::Revoked {
                 self.commit_rollback(record, "revoked_by_target").await?;
             } else {

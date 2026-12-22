@@ -795,6 +795,15 @@ async fn run() -> Result<(), DaemonError> {
     let server = ControlServer::bind_with_state(&paths.socket, state).await?;
     info!(socket = %server.socket_path().display(), "ready; serving control protocol");
 
+    // Reconciliation and every required local listener are ready. A manual
+    // foreground launch has no NOTIFY_SOCKET and this is a no-op.
+    pohunek_daemon::notify::ready()?;
+    // What earlier moves still owe their other host is asked for in the
+    // background; a daemon without overlays reaches none.
+    if !arguments.local_only {
+        pohunek_daemon::session_move::settle::spawn(&sessions, &registry, &governance, &tasks)?;
+    }
+
     // 9. Keep attempting to bind every configured overlay listener alongside
     //    the Unix socket. Providers may become ready after this daemon starts.
     let remote_state = DaemonState::new_with_discovery(
@@ -808,9 +817,6 @@ async fn run() -> Result<(), DaemonError> {
     .with_attention_coordinator(attention_coordinator.clone())
     .with_package_commands(package_commands.clone())
     .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR));
-    // Reconciliation and every required local listener are ready. A manual
-    // foreground launch has no NOTIFY_SOCKET and this is a no-op.
-    pohunek_daemon::notify::ready()?;
 
     // 10. Serve both transports under ONE shutdown signal. A small task awaits
     //     the OS signal once and cancels each server, including a remote
