@@ -43,7 +43,9 @@ use futures::FutureExt as _;
 use pohunek_worker_protocol::ControlCode;
 use tokio_util::sync::CancellationToken;
 
+use super::retirement::{retirement_timed_out, within_startup_retire_budget};
 use super::{Worker, WorkerError, WorkerLauncher};
+use crate::session::background::BackgroundTasks;
 use crate::store::RuntimeRecord;
 
 // Rust guideline compliant 2026-09-28
@@ -678,7 +680,9 @@ pub struct PreviousGeneration {
 #[derive(Debug, Clone, Copy)]
 pub struct Lifecycle<'a> {
     /// Native (or dev/test) supervisor.
-    pub supervisor: &'a dyn WorkerLauncher,
+    pub supervisor: &'a Arc<dyn WorkerLauncher>,
+    /// Tracks the retirements a startup pass may stop waiting for.
+    pub(crate) tasks: &'a BackgroundTasks,
     /// Supervision inputs.
     pub config: &'a SupervisionConfig,
     /// Root of the per-session worker sockets.
@@ -784,7 +788,7 @@ impl Lifecycle<'_> {
     ///
     /// Returns the supervisor error for any other failure.
     pub async fn retire(&self, generation: &Generation) -> Result<(), SupervisorError> {
-        match self.supervisor.retire(&generation.service_id()).await {
+        match self.retire_job(&generation.service_id()).await {
             Ok(()) | Err(SupervisorError::NotFound(_)) => Ok(()),
             Err(error) => Err(error),
         }
@@ -926,14 +930,15 @@ impl Lifecycle<'_> {
     /// # Errors
     ///
     /// Returns [`PreviousLive::Unavailable`] when the supervisor cannot
-    /// retire the job, and [`PreviousLive::Ambiguous`] when a worker process
-    /// still runs, or cannot be inspected, after the retirement.
+    /// retire the job or the startup retirement budget ran out before the
+    /// workers were proven gone, and [`PreviousLive::Ambiguous`] when a worker
+    /// process still runs, or cannot be inspected, after the retirement.
     pub async fn retire_for_removal(
         &self,
         generation: &Generation,
         workers: &[ProcessIdentity],
     ) -> Result<(), PreviousLive> {
-        let retired_job = match self.supervisor.retire(&generation.service_id()).await {
+        let retired_job = match self.retire_job(&generation.service_id()).await {
             Ok(()) => true,
             Err(SupervisorError::NotFound(_)) => false,
             Err(error) => {
@@ -948,14 +953,23 @@ impl Lifecycle<'_> {
             } else {
                 Duration::ZERO
             };
-        loop {
-            let proof = self.prove_processes_ended(generation, workers);
-            let now = Instant::now();
-            if proof.is_ok() || now >= give_up_at {
-                return proof;
+        within_startup_retire_budget(async {
+            loop {
+                let proof = self.prove_processes_ended(generation, workers);
+                let now = Instant::now();
+                if proof.is_ok() || now >= give_up_at {
+                    return proof;
+                }
+                tokio::time::sleep(SUPERVISION_POLL_INTERVAL.min(give_up_at - now)).await;
             }
-            tokio::time::sleep(SUPERVISION_POLL_INTERVAL.min(give_up_at - now)).await;
-        }
+        })
+        .await
+        .unwrap_or_else(|| {
+            Err(PreviousLive::Unavailable(supervision_unavailable(
+                generation,
+                &retirement_timed_out(),
+            )))
+        })
     }
 
     /// Proves that none of `workers` of `generation` is running.

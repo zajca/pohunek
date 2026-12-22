@@ -319,6 +319,7 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, ImDocument, Item, Table, TableLike};
 
 mod attach;
+mod daemon_bounds;
 mod error;
 mod inventory;
 mod memory;
@@ -330,6 +331,7 @@ use attach::RawAttach;
 #[doc(inline)]
 pub use attach::{AttachOwnershipPolicy, UnknownAttachOwnershipPolicy, DEFAULT_ATTACH_OWNERSHIP};
 #[doc(inline)]
+pub use daemon_bounds::{DAEMON_START_TIMEOUT, DEFAULT_WORKER_JOURNAL_MAX_AGE};
 pub use error::ConfigError;
 use inventory::{validate_inventory_probe, RawInventory};
 #[doc(inline)]
@@ -446,18 +448,6 @@ pub const DEFAULT_EVENT_RETENTION: EventRetention = EventRetention {
     max_files: 8,
     max_age: Duration::from_secs(14 * SECONDS_PER_DAY),
 };
-
-/// How long the journal directory of a session that no longer exists is kept
-/// before the daemon's startup collection may delete it, used when
-/// `[worker_journals]` names none.
-///
-/// The journals of a removed session are evidence for cleaning up its worker
-/// and for a replayed removal. Seven days is long enough for the owner to
-/// notice and investigate a failed removal or a crashed worker, and short
-/// enough that orphans of a busy host do not accumulate for weeks. Raising it
-/// keeps the evidence longer; lowering it frees the disk sooner but narrows the
-/// forensic window.
-pub const DEFAULT_WORKER_JOURNAL_MAX_AGE: Duration = Duration::from_secs(7 * SECONDS_PER_DAY);
 
 /// Notification timings used when `[notifications]` names none.
 ///

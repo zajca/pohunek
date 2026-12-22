@@ -19,6 +19,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::runtime::lifecycle::SessionLocks;
+
 /// How a tracked task ends when the registry shuts down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OnShutdown {
@@ -100,8 +102,10 @@ impl Drop for InFlight {
 
 /// Tracker, root cancellation token and quiescence state of one registry.
 #[derive(Debug)]
-pub(super) struct BackgroundTasks {
+pub(crate) struct BackgroundTasks {
     tracker: TaskTracker,
+    /// Serializes the retirements of one worker job.
+    retirement_locks: Arc<SessionLocks>,
     /// Serializes admission against closing the tracker.
     admission: Mutex<()>,
     /// Parent of every per-session token; cancelled when shutdown starts.
@@ -118,6 +122,7 @@ impl Default for BackgroundTasks {
     fn default() -> Self {
         Self {
             tracker: TaskTracker::new(),
+            retirement_locks: Arc::default(),
             admission: Mutex::new(()),
             root: CancellationToken::new(),
             quiesced: AtomicBool::new(false),
@@ -129,6 +134,21 @@ impl Default for BackgroundTasks {
 }
 
 impl BackgroundTasks {
+    /// The locks that serialize the retirements of one worker job.
+    pub(crate) fn retirement_locks(&self) -> &Arc<SessionLocks> {
+        &self.retirement_locks
+    }
+
+    /// Spawns a job retirement as a transaction: shutdown waits for it, so a
+    /// backend's teardown is not cut in half.
+    pub(crate) fn spawn_retirement<F>(&self, task: F) -> JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn("job_retirement", OnShutdown::Transaction, task)
+    }
+
     /// A token that shutdown cancels.
     pub(super) fn child_token(&self) -> CancellationToken {
         self.root.child_token()

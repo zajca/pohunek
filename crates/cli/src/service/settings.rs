@@ -79,11 +79,7 @@ pub const SWEEP_GRACE: Duration = Duration::from_secs(5);
 /// sockets and event logs exhausts; 8192 matches common Linux user defaults.
 pub const OPEN_FILES: u64 = 8_192;
 
-/// How long the service manager waits for the daemon to report readiness.
-///
-/// Startup reconciles every durable session before `READY=1`, which can take
-/// tens of seconds on a host with many sessions.
-pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
+pub use pohunek_service_config::DAEMON_START_TIMEOUT;
 
 /// How long `pohunek service` waits for the daemon to answer `daemon.health`.
 ///

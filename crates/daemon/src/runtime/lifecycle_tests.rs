@@ -117,6 +117,7 @@ pub(crate) struct ScriptedSupervisor {
     retire_ends: StdMutex<HashMap<ServiceId, u32>>,
     retire_ends_then_fails: StdMutex<HashMap<ServiceId, u32>>,
     retire_gate: StdMutex<Option<StartGate>>,
+    stuck: StdMutex<HashMap<ServiceId, (tokio::sync::watch::Sender<bool>, Duration)>>,
     evidence: StdMutex<HashMap<ServiceId, EvidenceScript>>,
     discovery_unavailable: std::sync::atomic::AtomicBool,
 }
@@ -201,6 +202,25 @@ impl ScriptedSupervisor {
     /// takes long does.
     pub(crate) fn hold_retire(&self, gate: StartGate) {
         *self.retire_gate.lock().expect("retire gate") = Some(gate);
+    }
+
+    /// Makes `id` a job whose process cannot be reaped: each `retire` waits
+    /// until [`Self::release_stuck`], and fails as timed out after
+    /// `settle_bound`, the way a backend gives up on a control group that
+    /// never empties.
+    pub(crate) fn script_stuck(&self, id: ServiceId, settle_bound: Duration) {
+        let (gone, _) = tokio::sync::watch::channel(false);
+        self.stuck
+            .lock()
+            .expect("stuck script")
+            .insert(id, (gone, settle_bound));
+    }
+
+    /// Lets the process of the stuck job `id` go away.
+    pub(crate) fn release_stuck(&self, id: &ServiceId) {
+        self.stuck.lock().expect("stuck script")[id]
+            .0
+            .send_replace(true);
     }
 
     pub(crate) fn hold_start(&self, gate: StartGate) {
@@ -422,6 +442,22 @@ impl Supervisor for ScriptedSupervisor {
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
+            let stuck = self
+                .stuck
+                .lock()
+                .expect("stuck script")
+                .get(id)
+                .map(|(gone, bound)| (gone.subscribe(), *bound));
+            if let Some((mut gone, bound)) = stuck {
+                if tokio::time::timeout(bound, gone.wait_for(|gone| *gone))
+                    .await
+                    .is_err()
+                {
+                    return Err(SupervisorError::Timeout {
+                        operation: "retire",
+                    });
+                }
+            }
             if self
                 .retire_unavailable
                 .lock()
@@ -582,7 +618,9 @@ impl Drop for Roots {
 /// One engine under test with its supervisor, roots, and deadlines.
 #[derive(Debug)]
 struct Harness {
-    supervisor: ScriptedSupervisor,
+    supervisor: Arc<ScriptedSupervisor>,
+    launcher: Arc<dyn WorkerLauncher>,
+    tasks: BackgroundTasks,
     config: SupervisionConfig,
     inspector: HostInspector,
     connect_deadline: Duration,
@@ -627,7 +665,10 @@ impl Harness {
         ))
         .with_environment_source(crate::test_support::thread_environment_source());
         config.worker_initialize = worker_initialize;
+        let supervisor = Arc::new(supervisor);
         Self {
+            launcher: Arc::clone(&supervisor) as Arc<dyn WorkerLauncher>,
+            tasks: BackgroundTasks::default(),
             supervisor,
             config,
             inspector: HostInspector::new(),
@@ -641,7 +682,8 @@ impl Harness {
 
     fn lifecycle(&self) -> Lifecycle<'_> {
         Lifecycle {
-            supervisor: &self.supervisor,
+            supervisor: &self.launcher,
+            tasks: &self.tasks,
             config: &self.config,
             runtime_root: &self.runtime_root,
             state_root: &self.state_root,
@@ -1175,7 +1217,7 @@ async fn abandon_reports_unavailable_when_the_job_cannot_be_retired() {
     }
 
     let harness = Harness::scripted(CONNECT, INITIALIZE);
-    let supervisor = Unretirable;
+    let supervisor: Arc<dyn WorkerLauncher> = Arc::new(Unretirable);
     let lifecycle = Lifecycle {
         supervisor: &supervisor,
         ..harness.lifecycle()
@@ -1935,9 +1977,13 @@ async fn a_subprocess_worker_that_exits_at_once_ends_the_wait_with_its_status_an
     .supervision(executable.clone())
     .with_environment_source(crate::test_support::thread_environment_source());
     let supervisor = ScriptedSupervisor::over(crate::runtime::SubprocessWorkerLauncher::new());
+    let supervisor = Arc::new(supervisor);
+    let launcher = Arc::clone(&supervisor) as Arc<dyn WorkerLauncher>;
+    let tasks = BackgroundTasks::default();
     let inspector = HostInspector::new();
     let lifecycle = Lifecycle {
-        supervisor: &supervisor,
+        supervisor: &launcher,
+        tasks: &tasks,
         config: &config,
         runtime_root: &runtime_root,
         state_root: &state_root,

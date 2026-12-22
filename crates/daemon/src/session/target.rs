@@ -665,7 +665,7 @@ impl SessionRegistry {
     pub(super) fn lifecycle(&self) -> Result<Lifecycle<'_>, ProtocolError> {
         let config = &self.inner.config;
         match (
-            self.inner.launcher.as_deref(),
+            self.inner.launcher.as_ref(),
             config.supervision.as_ref(),
             config.worker_runtime_root.as_deref(),
             config.worker_state_root.as_deref(),
@@ -673,6 +673,7 @@ impl SessionRegistry {
             (Some(supervisor), Some(supervision), Some(runtime_root), Some(state_root)) => {
                 Ok(Lifecycle {
                     supervisor,
+                    tasks: &self.inner.background,
                     config: supervision,
                     runtime_root,
                     state_root,
