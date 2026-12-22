@@ -86,7 +86,7 @@ pub use condition::{SessionCondition, SessionRecovery};
 #[doc(inline)]
 pub use custody::{
     CustodyState, HostRef, MoveStep, SessionCustody, SessionMoveParams, SessionMoveResult,
-    SessionTakeBackParams, SessionTakeBackResult,
+    SessionTakeBackParams, SessionTakeBackResult, MOVE_COMMIT_UNANSWERED,
 };
 #[doc(inline)]
 pub use decimal::{

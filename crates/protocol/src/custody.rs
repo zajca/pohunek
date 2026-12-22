@@ -124,6 +124,10 @@ pub struct SessionCustody {
     pub reason: Option<String>,
 }
 
+/// [`SessionCustody::reason`] of a releasing move whose commit got no answer:
+/// the source asks the target until it knows who owns the session.
+pub const MOVE_COMMIT_UNANSWERED: &str = "commit_unanswered";
+
 /// Parameters of `session.take_back`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

@@ -171,17 +171,32 @@ impl Driver {
         Ok(result)
     }
 
-    /// The `send` entry of the host `to`, read afresh.
+    /// The `send` entry of the host `to`, read afresh. `to` is its stable id,
+    /// its overlay identity or the name its overlay shows for it.
     async fn send_entry(&self, to: &str) -> Result<MoveSendEntry, ProtocolError> {
         let dir = Arc::clone(&self.config_dir);
         let list = tokio::task::spawn_blocking(move || allow_list::load(&dir))
             .await
             .map_err(|_joined| failed("move_config_invalid", "reading move.toml did not finish"))?
             .map_err(|error| failed("move_config_invalid", error.to_string()))?;
-        list.send
-            .into_iter()
-            .find(|entry| entry.peer.host_id == to)
-            .ok_or_else(|| ProtocolError::move_peer_not_allowed("not_listed"))
+        let mut named = Vec::new();
+        for entry in list.send {
+            let matches = entry.peer.host_id == to
+                || entry.peer.peer_id == to
+                || self
+                    .peers
+                    .name(&entry.peer.overlay, &entry.peer.peer_id)
+                    .await
+                    .is_some_and(|name| name.eq_ignore_ascii_case(to));
+            if matches {
+                named.push(entry);
+            }
+        }
+        match (named.pop(), named.is_empty()) {
+            (Some(entry), true) => Ok(entry),
+            (Some(_), false) => Err(ProtocolError::move_peer_not_allowed("ambiguous")),
+            (None, _) => Err(ProtocolError::move_peer_not_allowed("not_listed")),
+        }
     }
 
     async fn plan(
@@ -571,7 +586,8 @@ impl Driver {
             Err(error) if error.code == HALTED => Err(error),
             Err(error) => {
                 warn!(move_id, code = %error.code, "a commit got no answer; it is asked for again");
-                Ok(())
+                // Whoever watches the session learns that nothing is known yet.
+                self.sessions.note_unanswered_commit(move_id).await
             }
             Ok(()) => Ok(()),
         }

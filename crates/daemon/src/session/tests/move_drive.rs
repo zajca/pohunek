@@ -639,8 +639,12 @@ async fn a_commit_that_loses(lost: Lost, tag: &str) {
         .move_id
         .expect("a move");
     driving.sessions.wait_for_driver(&moved).await;
-    // Without an answer nobody runs the session here.
+    // Without an answer nobody runs the session here, and it says why.
     assert_eq!(record_of(&source, &moved).step, MoveStep::Releasing);
+    assert_eq!(
+        record_of(&source, &moved).reason.as_deref(),
+        Some(protocol::MOVE_COMMIT_UNANSWERED)
+    );
     assert!(!running(&source).await, "{lost:?}: runs while unsettled");
 
     let settler = Settler::new(

@@ -1049,6 +1049,34 @@ enum DaemonAction {
 
 #[derive(Debug, Subcommand)]
 enum SessionAction {
+    /// Move a session to another host. Inside a session or its worktree the
+    /// session need not be named.
+    #[command(hide = true)]
+    Move {
+        /// Host the session moves to, as `pohunek host list` names it.
+        #[arg(value_name = "HOST")]
+        to: String,
+        /// The session, when it is not the one of this directory.
+        session: Option<Target>,
+        /// Show what the move would meet and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// End the work the agent left running instead of refusing. That work
+        /// is not started again.
+        #[arg(long)]
+        end_background: bool,
+    },
+
+    /// Own a moved session again when its other host is gone.
+    #[command(hide = true)]
+    TakeBack {
+        /// Session target: `session-id` or `<host>/<session-id>`.
+        target: Target,
+        /// Accept without a question that the other copy may still run.
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Start a new session.
     New {
         /// Agent name to start: an installed runtime (the built-in `shell`, or a package runtime such as `codex`, `claude` or `hermes`) or a host
@@ -1801,6 +1829,7 @@ impl SessionAction {
             | SessionAction::Diff { json, .. } => *json,
             SessionAction::Retention { action } => action.wants_json(),
             SessionAction::Recovery(action) => action.wants_json(),
+            SessionAction::Move { .. } | SessionAction::TakeBack { .. } => false,
         }
     }
 }
@@ -2258,6 +2287,26 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         json,
                     )
                     .await?;
+                }
+                SessionAction::Move {
+                    to,
+                    session,
+                    dry_run,
+                    end_background,
+                } => {
+                    let host = effective_host(&global_host, session.as_ref());
+                    let args = commands::session_move::MoveArgs {
+                        to,
+                        session,
+                        dry_run,
+                        end_background,
+                    };
+                    exit = commands::session_move::run_move(&host, &paths, args).await?;
+                }
+                SessionAction::TakeBack { target, yes } => {
+                    let host = effective_host(&global_host, Some(&target));
+                    exit =
+                        commands::session_move::run_take_back(&host, &paths, &target, yes).await?;
                 }
                 SessionAction::Recovery(action) => {
                     if !action.run(&global_host, &paths).await? {
@@ -2914,7 +2963,12 @@ fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&
         | SessionAction::Metadata { target, .. }
         | SessionAction::Rename { target, .. }
         | SessionAction::Adopt { target, .. }
-        | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
+        | SessionAction::Diff { target, .. }
+        | SessionAction::TakeBack { target, .. } => vec![target_host(target, global)],
+        SessionAction::Move {
+            session: Some(session),
+            ..
+        } => vec![target_host(session, global)],
         SessionAction::Recovery(action) => action.hosts(global),
         SessionAction::Wait { target, .. } if !target.is_empty() => target
             .iter()

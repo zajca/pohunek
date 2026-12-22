@@ -115,6 +115,23 @@ impl SessionRegistry {
         self.stop_for_move(&id).await
     }
 
+    /// Records on a releasing move that its commit got no answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn note_unanswered_commit(&self, move_id: &str) -> Result<(), ProtocolError> {
+        let id = SessionId(self.load_move(move_id).await?.session_id);
+        let _guard = self.lock_lifecycle(&id).await;
+        let mut record = self.load_move(move_id).await?;
+        if record.step != MoveStep::Releasing {
+            return Ok(());
+        }
+        record.reason = Some(protocol::MOVE_COMMIT_UNANSWERED.to_owned());
+        record.updated_at = timestamp_now();
+        self.commit_move_step(None, &record).await
+    }
+
     /// Whether the move `move_id` was asked to end what the agent left
     /// running.
     ///
