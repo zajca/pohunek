@@ -220,3 +220,117 @@ async fn a_move_the_target_cannot_stage_returns_the_session_to_the_source() {
     );
     stop.cancel();
 }
+
+/// The conversation files of the session in `host`'s runtime store.
+fn live_conversations(host: &Target) -> usize {
+    fn walk(at: &Path, name: &str) -> usize {
+        let Ok(entries) = fs::read_dir(at) else {
+            return 0;
+        };
+        entries
+            .map(|entry| entry.expect("entry").path())
+            .map(|path| {
+                if path.is_dir() {
+                    walk(&path, name)
+                } else {
+                    usize::from(path.file_name().is_some_and(|file| file == name))
+                }
+            })
+            .sum()
+    }
+    walk(
+        &host.root.join("relocated-home"),
+        &format!("{REFERENCE}.jsonl"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
+    let source = Target::new("drive-back-source");
+    let target = Target::new("drive-back-target");
+    let stop = CancellationToken::new();
+    let (target_id, target_port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    source.registry.stop(&session()).await.expect("stop");
+    let outward = driver(&source, &target_id, target_port)
+        .move_session(session(), &target_id, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&source, &outward).await, MoveStep::Away);
+    wait_until("the conversation to be archived", || async {
+        record_of(&source, &outward).archived.then_some(())
+    })
+    .await;
+    assert_eq!(live_conversations(&source), 0);
+    assert_eq!(started(&target, &outward).await, MoveStep::Running);
+    target.registry.stop(&session()).await.expect("stop");
+
+    // And back: the source takes the session at the next epoch.
+    let (source_id, source_port) = serve(&source, &stop).await;
+    private(
+        &source.root.join("move.toml"),
+        &format!("[[receive]]\nhost_id = \"{target_id}\"\npeer = \"netbird:peer-a\"\n"),
+    );
+    let mut homeward = driver(&target, &source_id, source_port);
+    homeward.host_id.clone_from(&target_id);
+    let back = homeward
+        .move_session(session(), &source_id, false)
+        .await
+        .expect("move back")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&target, &back).await, MoveStep::Away);
+    assert_eq!(custody(&source), Some((CustodyState::Owner, 3)));
+    assert_eq!(started(&source, &back).await, MoveStep::Running);
+    assert_eq!(live_conversations(&source), 1);
+    // The first move still reads `away`: it no longer describes this copy.
+    source
+        .registry
+        .archive_sent_conversation(&outward)
+        .await
+        .expect("nothing to archive");
+    assert_eq!(live_conversations(&source), 1);
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_a_session_back_restores_its_conversation() {
+    let source = Target::new("drive-take-source");
+    let target = Target::new("drive-take-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    source.registry.stop(&session()).await.expect("stop");
+    let moved = driver(&source, &target_id, port)
+        .move_session(session(), &target_id, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    wait_until("the conversation to be archived", || async {
+        record_of(&source, &moved).archived.then_some(())
+    })
+    .await;
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+
+    source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            SOURCE,
+        )
+        .await
+        .expect("taken back");
+    assert_eq!(live_conversations(&source), 1);
+    assert!(!record_of(&source, &moved).archived);
+    assert_eq!(custody(&source), Some((CustodyState::Owner, 3)));
+}

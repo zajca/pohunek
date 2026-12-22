@@ -466,6 +466,7 @@ impl SessionRegistry {
             created_at: now.clone(),
             updated_at: now,
             peer_acknowledged: false,
+            archived: false,
         };
         self.commit_move_step(None, &record).await?;
         Ok(record)
@@ -681,6 +682,13 @@ impl SessionRegistry {
                 self.commit_move_step(custody, &record).await?;
             }
         }
+        if outcome == MoveOutcome::Committed {
+            // The answer stands whether or not the files could be moved: an
+            // import back waits for them, and a restart tries again.
+            if let Err(error) = self.archive_sent_conversation(move_id).await {
+                warn!(move_id, code = %error.code, "a sent conversation was not archived");
+            }
+        }
         self.finish_rollback(move_id).await
     }
 
@@ -747,6 +755,7 @@ impl SessionRegistry {
             created_at: now.clone(),
             updated_at: now.clone(),
             peer_acknowledged: false,
+            archived: false,
         };
         let resolved = {
             let _persist = self.inner.persist_lock.lock().await;
@@ -907,6 +916,9 @@ impl SessionRegistry {
                 }
                 self.rollback_source_move(&record.move_id, DAEMON_RESTARTED)
                     .await
+            }
+            (MoveRole::Source, MoveStep::Away) => {
+                self.archive_sent_conversation(&record.move_id).await
             }
             (MoveRole::Source, MoveStep::RolledBack) => self.finish_rollback(&record.move_id).await,
             (MoveRole::Target, MoveStep::Committed) => {

@@ -373,7 +373,20 @@ impl SessionRegistry {
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 peer_acknowledged: false,
+                archived: false,
             }),
+        }
+        // The conversation is back before the session can be resumed.
+        if let Some(record) = moves
+            .iter_mut()
+            .find(|record| record.move_id == move_id && record.role == MoveRole::Source)
+        {
+            if record.archived {
+                if !self.restore_archived_conversation(record).await? {
+                    record.reason = Some("conversation_expired".to_owned());
+                }
+                record.archived = false;
+            }
         }
         let claim = OwnerClaim {
             epoch,

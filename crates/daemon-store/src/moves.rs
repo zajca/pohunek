@@ -102,6 +102,10 @@ pub struct SentContent {
 
 /// The persisted record of one move on one host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a fact of the move that is persisted on its own"
+)]
 pub struct MoveRecord {
     /// On-disk record schema.
     pub schema_version: u32,
@@ -156,6 +160,9 @@ pub struct MoveRecord {
     /// Whether the other host acknowledged the outcome or the take-back notice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub peer_acknowledged: bool,
+    /// Whether the conversation the source sent left the runtime's store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 /// Result of [`Store::commit_move`].

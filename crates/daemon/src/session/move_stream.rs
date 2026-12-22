@@ -383,6 +383,7 @@ impl SessionRegistry {
             created_at: now.clone(),
             updated_at: now,
             peer_acknowledged: false,
+            archived: false,
         };
         self.write_incoming(record.clone()).await?;
         Ok(record)

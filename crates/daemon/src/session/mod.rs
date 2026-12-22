@@ -154,6 +154,7 @@ use conflict_stop::CommittedStop;
 mod create_request;
 mod custody;
 mod detector;
+mod move_archive;
 mod move_departure;
 mod move_import;
 mod move_preflight;

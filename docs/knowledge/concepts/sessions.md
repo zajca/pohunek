@@ -1533,6 +1533,11 @@ may call `session.take_back` on the local control socket when that host cannot
 answer; the other copy may run until it learns of it. No command moves a
 session yet.
 
+Once the other host owns a session, the daemon moves its conversation file and
+companion directory out of the agent's store into `archive-<move_id>` below the
+daemon's move data, so the agent cannot continue it here by hand.
+`session.take_back` puts them back before the session can be resumed.
+
 ## Retention
 
 A host that runs agents for weeks accumulates logical records for sessions that

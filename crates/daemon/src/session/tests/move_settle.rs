@@ -108,6 +108,7 @@ fn committed(session_id: &SessionId) -> MoveRecord {
         created_at: "2026-12-22T00:00:00Z".to_owned(),
         updated_at: "2026-12-22T00:00:00Z".to_owned(),
         peer_acknowledged: false,
+        archived: false,
     }
 }
 

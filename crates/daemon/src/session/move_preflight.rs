@@ -23,6 +23,7 @@ use protocol::{
 use tokio::sync::Semaphore;
 
 use super::custody::checked_move_ids;
+use super::move_archive::awaits_archive;
 use super::SessionRegistry;
 use crate::agent::host::{self, FolderLayout, TrustState};
 use crate::agent::profile::{OptionRequest, ResolvedAgent};
@@ -251,6 +252,25 @@ impl SessionRegistry {
         });
         if running {
             blockers.push(("move_running", "another move of the session is open here"));
+        }
+        // The move back installs the only copy of the conversation.
+        let custody = self
+            .inner
+            .sessions
+            .read()
+            .await
+            .get(session_id)
+            .and_then(|entry| entry.custody.as_deref().cloned());
+        let unarchived = self
+            .load_moves()
+            .await?
+            .iter()
+            .any(|record| awaits_archive(custody.as_ref(), record));
+        if unarchived {
+            blockers.push((
+                "archive_pending",
+                "this host has not put away the conversation it sent; restart its daemon",
+            ));
         }
         let sessions = self.inner.sessions.read().await;
         // Only a copy another host owns is replaced by a move back.

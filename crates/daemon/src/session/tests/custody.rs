@@ -70,6 +70,7 @@ async fn arrived(rig: &mut Rig, move_id: &str, from: &str, epoch: u64) {
         created_at: now.clone(),
         updated_at: now.clone(),
         peer_acknowledged: true,
+        archived: false,
     };
     let custody = Custody {
         epoch,
