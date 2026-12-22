@@ -321,7 +321,7 @@ redeem of a minted attach stream: the target must be a
 descendant of the caller's session along `spawned_by`, or, for `session.input`
 only, the caller session's parent while the parent's activity is not
 `blocked`. Any other target returns `runtime/session_right_denied`; the message
-ends in `reason=not_descendant`, `parent_blocked`, `owner_only`, `origin_mismatch`,
+ends in `reason=not_descendant`, `parent_blocked`, `owner_only`, `profile_limited`, `origin_mismatch`,
 `spawn_profile_not_allowed`, `unknown_caller` (a peer of
 another user, or one the kernel no longer attests) or `unattributed_caller` (no
 session root attributes the peer while a live session has no verified root). `session.new` from inside a
@@ -358,6 +358,38 @@ by the kernel peer of its local connection, refuses every report for an
 runtime, ordering, expiry, and provider rules. This is a narrow server-side confused-deputy guard
 inside the existing single-operator trust boundary, not per-session
 authentication or a broader mutation policy.
+
+Every method has one caller rule, and a method without one is not served. The
+rules are a guard rail within one operator's trust boundary, not a sandbox: a
+process that leaves the session tree has owner rights.
+
+| Rule | Methods | A caller inside a session's process tree |
+|---|---|---|
+| Read-only | every method that changes nothing | allowed |
+| Session target | the `session.*` lifecycle, input and attach methods listed above | the target rule above |
+| Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with `prune_worktrees` | reaches its own descendants only |
+| Spawn | `session.new` | parent attested, `spawn_profiles` applied |
+| Owner only | `session.adopt` and the profile-file package methods listed above | `owner_only` |
+| Host-mutating | the methods listed below | `profile_limited` when the session's profile limits its rights |
+| Open by design | `session.report_native_id`, `session.report_agent`, `session.release_agent`, `notification.create` | allowed, because session hooks run inside the tree |
+
+The host-mutating methods are `package.install`, `package.link`, `package.set_enabled`, `package.select`,
+`package.uninstall`, `plugin.index.apply`, `integration.install`,
+`integration.uninstall`, `command.run`, `project.add`, `project.rename`,
+`project.remove` and `assistant.materialize`. A session's profile limits its
+rights when its `[rights]` table sets `spawn_profiles` (an empty list included)
+or the daemon cannot read the profile. Such a session is refused with
+`reason=profile_limited`, a `dry_run` request included. A session whose profile
+sets no limit, the owner and the owner's shells (an `owner_equivalent` session
+among them) keep these methods; `unknown_caller` and `unattributed_caller`
+callers are refused.
+
+`worktree.remove` and `project.remove` with `prune_worktrees` delete a worktree
+for a session caller only when every session that holds it is the caller's own
+session or one of its descendants; a worktree of the caller's own live session
+stays `worktree_in_use`. A worktree of any other session, or of a session the
+daemon no longer holds, is refused with `reason=not_descendant`. A refused prune
+removes no worktree and keeps the project record.
 
 ### Response
 
@@ -452,11 +484,11 @@ All params and result type names below refer to structs exported by
 | `project.add` | `ProjectAddParams` | `ProjectInfo` | Registers a host-local git project path. An optional custom `name` is capped at `MAX_PROJECT_NAME_BYTES` (128) UTF-8 bytes; an over-cap name is refused with `bad_request` naming the cap, so one record cannot exceed the control line (#2580). |
 | `project.show` | `ProjectShowParams` | `ProjectShowResult` | Shows a project plus live worktree state. Each `ProjectWorktree` reports `owned` when pohunek created it; `owner_session_id` names the session it was created for and stays after that session stops; `session_id` names a live (non-terminal) session running in it. Each of the two ids is omitted, never `null`, when it does not apply: `owner_session_id` on a worktree pohunek does not own, `session_id` when no live session runs there. Clients older than `owner_session_id` ignore it. |
 | `project.rename` | `ProjectRenameParams` | `ProjectInfo` | Sets a custom display label, capped at `MAX_PROJECT_NAME_BYTES` (128) UTF-8 bytes; an over-cap name is refused with `bad_request` naming the cap and never echoed (#2580). |
-| `project.remove` | `ProjectRemoveParams` | `ProjectRemoveResult` | Removes a project record and optionally owned worktrees. |
+| `project.remove` | `ProjectRemoveParams` | `ProjectRemoveResult` | Removes a project record and optionally owned worktrees. A session caller is bound by the [caller rules](#envelopes): `profile_limited` under a limiting profile, and a prune reaches only its descendants' worktrees. |
 | `project.prompt` | `ProjectPromptParams` | `ProjectPromptResult` | Resolves a prompt template without rendering it. A `layer` a newer daemon defines reads as `unknown` on the Rust client and the CLI. |
 | `project.action` | `ProjectActionParams` | `ProjectActionResult` | Resolves one action recipe plus prompt content. A `provider` a newer daemon defines reads as `unknown` on the Rust client and the CLI, never as `none`, which stays the provider-less kind. |
 | `project.actions` | `ProjectActionsParams` | `ProjectActionsResult` | Lists available project actions after layer shadowing. The resolved list is hard-bounded at 3200 actions and the reply is checked against the control-line limit: above either bound the daemon answers `runtime/project_actions_too_large` instead of a frame the client refuses. Config names (action, template, prompt, agent, profile, …) are capped at 128 bytes; an over-cap name is refused with `runtime/invalid_name` and never echoed, so the error reply stays frameable. Compatibility: names longer than 128 bytes (up to the 250-byte file-name bound a profile file can have) were accepted before this change and stop loading after it — rename such files to a name of at most 128 bytes. |
-| `worktree.remove` | `WorktreeRemoveParams` | `WorktreeRemoveResult` | Removes one owned worktree binding, refusing live sessions unless forced by the method contract. |
+| `worktree.remove` | `WorktreeRemoveParams` | `WorktreeRemoveResult` | Removes one owned worktree binding, refusing live sessions unless forced by the method contract. A session caller reaches only its descendants' worktrees (`session_right_denied`, `reason=not_descendant`). |
 | `package.list` | `null` | `PackageListResult` | Local-only. Lists installed runtime packages in ascending digest order with the registry `generation` and per-package health. The registry holds at most `MAX_PACKAGES` (1024) packages (`crates/package/src/registry.rs`), and a `PackageInfo` record is text-free (digest, id and version bounds, enum fields), so a full registry's reply stays below one control line (`MAX_CONTROL_LINE_BYTES`, 1 MiB). See [Runtime Package Methods](#runtime-package-methods). An `origin`, `fault` or `selection_blocked.reason` a newer daemon defines reads as `unknown` on the Rust client and the CLI; an unknown origin keeps the official-downgrade guard of `plugin update` engaged, and an unknown block reason keeps the package marked as selection blocked. |
 | `package.inspect` | `PackageInspectParams` | `PackageInspectResult` | Local-only. Returns one installed package record and what its runtime descriptor declares. |
 | `package.setup_resolve` | `SetupResolveParams` | `SetupResolveResult` | Local-only and owner-only. Resolves one setup entry of the selected, enabled version to its verified program path and fixed arguments; the daemon never runs the program. See [Runtime Package Methods](#runtime-package-methods). |

@@ -548,6 +548,11 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/session/rights.rs` — session rights: caller classification
   by kernel peer (ancestry, worker-unit control group) and the descendant target
   rule behind `session_right_denied`.
+- `crates/daemon/src/api/handler/caller_rule.rs` — the caller rule of every
+  control method and the gate that applies it.
+- `crates/daemon/src/session/worktree_removal.rs` and
+  `crates/daemon/src/worktree/removal.rs` — `project.remove` and
+  `worktree.remove`, bound to the caller's own tree.
 - `crates/daemon/src/session/adopt.rs` — `session.adopt`: the owner-only parent
   change and the cascade registration that refuses it inside a `remove_tree`.
 - `crates/daemon/src/session/loss_group.rs` — the loss group a lost runtime

@@ -163,9 +163,16 @@ impl Scenario {
     /// waits until its agent runs.
     fn spawn(&self, profile: &str, name: &str, parent: Option<&str>) -> String {
         let cwd = self.host.env.cwd().display().to_string();
-        let args = [
-            "session", "new", "--agent", profile, "--cwd", &cwd, "--name", name, "--json",
+        self.spawn_at(profile, name, parent, &["--cwd", &cwd])
+    }
+
+    /// [`Self::spawn`] in the directory the `place` arguments of `session new`
+    /// name.
+    fn spawn_at(&self, profile: &str, name: &str, parent: Option<&str>, place: &[&str]) -> String {
+        let mut args = vec![
+            "session", "new", "--agent", profile, "--name", name, "--json",
         ];
+        args.extend_from_slice(place);
         let markers: Vec<(&str, &OsStr)> = parent
             .map(|id| {
                 vec![
@@ -1264,5 +1271,373 @@ fn minted_attach_stream_ids_are_unguessable() {
     }
     let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    scenario.finish();
+}
+
+/// Methods that change host state beyond one session: a session whose profile
+/// limits its rights is refused.
+const HOST_MUTATING_METHODS: &[&str] = &[
+    "package.install",
+    "package.link",
+    "package.set_enabled",
+    "package.select",
+    "package.uninstall",
+    "plugin.index.apply",
+    "integration.install",
+    "integration.uninstall",
+    "command.run",
+    "project.add",
+    "project.rename",
+    "project.remove",
+    "assistant.materialize",
+];
+
+/// Methods every session is refused, limited or not.
+const OWNER_ONLY_METHODS: &[&str] = &[
+    "session.adopt",
+    "package.bind_profile",
+    "package.create_profile",
+    "package.create_preset",
+    "package.remove_profile",
+    "package.setup_resolve",
+];
+
+/// Methods the caller's profile limits do not refuse: reads, methods bound to
+/// a target session or to the caller's own tree, `session.new` with its spawn
+/// list, and the reports of session hooks.
+const OTHER_METHODS: &[&str] = &[
+    "daemon.health",
+    "daemon.doctor",
+    "subscribe",
+    "session.new",
+    "session.list",
+    "session.inspect",
+    "session.stop",
+    "session.resume",
+    "session.remove",
+    "session.remove_accepting_unconfirmed",
+    "session.remove_tree",
+    "session.loss_groups",
+    "session.attach",
+    "session.claim_ownership",
+    "session.detach",
+    "session.resize",
+    "session.input",
+    "session.screen",
+    "session.detection",
+    "session.output",
+    "session.search",
+    "session.read",
+    "session.wait",
+    "session.wait_turn",
+    "session.report_native_id",
+    "session.report_agent",
+    "session.release_agent",
+    "session.set_metadata",
+    "session.rename",
+    "session.diff",
+    "session.retention.sweep",
+    "integration.status",
+    "integration.doctor",
+    "host.inspect",
+    "host.governance.inspect",
+    "host.discover",
+    "host.resolve",
+    "notification.create",
+    "notification.list",
+    "project.list",
+    "project.show",
+    "project.prompt",
+    "project.action",
+    "project.actions",
+    "project.candidates",
+    "worktree.remove",
+    "package.list",
+    "package.inspect",
+    "package.doctor",
+];
+
+/// Reads `<socket> <lines file>` and prints one reply line per request line,
+/// each over its own connection.
+const BATCH_DRIVER: &str = r#"
+import socket, sys
+
+socket_path, lines_path = sys.argv[1], sys.argv[2]
+with open(lines_path) as handle:
+    lines = handle.readlines()
+for line in lines:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(60)
+    sock.connect(socket_path)
+    sock.sendall(line.encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    sock.close()
+    sys.stdout.buffer.write(buf.split(b"\n")[0] + b"\n")
+"#;
+
+/// Sends one request per method from inside `session` and returns each error
+/// code and message, empty for a success.
+///
+/// The params are a bare number, which no method that changes anything
+/// accepts: a request the rights layer lets through ends in its params error.
+fn call_from_inside(
+    scenario: &Scenario,
+    session: &str,
+    methods: &[&str],
+) -> Vec<(String, String, String)> {
+    let driver = scenario.results.join("batch-driver.py");
+    fs::write(&driver, BATCH_DRIVER).expect("write the batch driver");
+    let number = scenario.next_result.get();
+    scenario.next_result.set(number + 1);
+    let requests: Vec<String> = methods
+        .iter()
+        .map(|method| {
+            serde_json::json!({
+                "v": version_range(),
+                "id": "rights-batch",
+                "method": method,
+                "params": 5,
+            })
+            .to_string()
+        })
+        .collect();
+    let lines_file = scenario.results.join(format!("{number}.lines"));
+    fs::write(&lines_file, requests.join("\n") + "\n").expect("write the requests");
+    let result = scenario.results.join(format!("{number}.txt"));
+    let command = format!(
+        "python3 {} {} {} >{} 2>&1; echo rc=$? >>{}",
+        driver.display(),
+        daemon_socket(scenario).display(),
+        lines_file.display(),
+        result.display(),
+        result.display()
+    );
+    scenario.send(session, &format!("run:{command}"));
+    let (code, output) = read_result(&result);
+    assert_eq!(code, 0, "the batch driver failed: {output}");
+    let replies: Vec<&str> = output.lines().collect();
+    assert_eq!(replies.len(), methods.len(), "{output}");
+    methods
+        .iter()
+        .zip(replies)
+        .map(|(method, reply)| {
+            let reply: Value = serde_json::from_str(reply)
+                .unwrap_or_else(|err| panic!("{method}: not JSON ({err}): {reply}"));
+            let text = |key: &str| reply["err"][key].as_str().unwrap_or_default().to_owned();
+            ((*method).to_owned(), text("code"), text("msg"))
+        })
+        .collect()
+}
+
+/// Every method of the protocol has a caller rule, and a session whose profile
+/// limits its rights is refused exactly the host-mutating and owner-only ones.
+#[test]
+fn a_limited_session_is_refused_every_host_mutating_method() {
+    let scenario = Scenario::start();
+    scenario.add_profile(
+        "rights-limited",
+        &format!("spawn_profiles = [\"{AGENT_PROFILE}\"]"),
+    );
+    let limited = scenario.spawn("rights-limited", "limited", None);
+    let methods: Vec<&str> = protocol::method::METHOD_SPECS
+        .iter()
+        .map(|spec| spec.name)
+        .collect();
+    for method in &methods {
+        let listed = [HOST_MUTATING_METHODS, OWNER_ONLY_METHODS, OTHER_METHODS]
+            .iter()
+            .filter(|list| list.contains(method))
+            .count();
+        assert_eq!(listed, 1, "{method} needs one expected caller rule here");
+    }
+
+    for (method, code, message) in call_from_inside(&scenario, &limited, &methods) {
+        // A method the daemon holds no caller rule for is not served.
+        assert_ne!(code, "method_not_found", "{method} has no caller rule");
+        let expected = if HOST_MUTATING_METHODS.contains(&method.as_str()) {
+            Some("reason=profile_limited")
+        } else if OWNER_ONLY_METHODS.contains(&method.as_str()) {
+            Some("reason=owner_only")
+        } else {
+            None
+        };
+        if let Some(reason) = expected {
+            assert_eq!(code, "session_right_denied", "{method}: {message}");
+            assert!(message.contains(reason), "{method}: {message}");
+        } else {
+            assert!(!message.contains("profile_limited"), "{method}: {message}");
+            assert!(!message.contains("owner_only"), "{method}: {message}");
+        }
+    }
+    let audit = scenario.refusals();
+    for method in HOST_MUTATING_METHODS {
+        assert!(
+            audit
+                .iter()
+                .any(|line| line.contains(method) && line.contains("profile_limited")),
+            "{method} has no audit line: {audit:?}"
+        );
+    }
+
+    // The CLI reports the same refusal and nothing changes on the host.
+    let repo = repository(&scenario);
+    let refused = scenario.inside(&limited, &format!("project add {repo} --json"));
+    assert_denied(&refused, "profile_limited");
+    let projects = scenario.host.ok(&["project", "list"]);
+    assert_eq!(projects.as_array().map(Vec::len), Some(0), "{projects}");
+    scenario.finish();
+}
+
+/// A session whose profile sets no limit, an owner-equivalent session and the
+/// owner keep the host-mutating methods.
+#[test]
+fn an_unlimited_session_keeps_the_host_mutating_methods() {
+    let scenario = Scenario::start();
+    scenario.add_profile(
+        "rights-manager",
+        &format!("owner_equivalent = true\nspawn_profiles = [\"{AGENT_PROFILE}\"]"),
+    );
+    let plain = scenario.spawn(AGENT_PROFILE, "plain", None);
+    let manager = scenario.spawn("rights-manager", "manager", None);
+    for session in [&plain, &manager] {
+        for (method, code, message) in call_from_inside(&scenario, session, HOST_MUTATING_METHODS) {
+            assert_ne!(code, "session_right_denied", "{method}: {message}");
+        }
+    }
+    let owner = owner_request(
+        &scenario,
+        &serde_json::json!({
+            "v": version_range(), "id": "rights-owner",
+            "method": "package.select", "params": 5,
+        })
+        .to_string(),
+    );
+    assert_ne!(owner["err"]["code"], "session_right_denied", "{owner}");
+
+    // The two changes onboarding applies from inside its session.
+    let repo = repository(&scenario);
+    let added = scenario.inside(
+        &plain,
+        &format!("project add {repo} --name onboarded --json"),
+    );
+    assert_eq!(added.0, 0, "{}", added.1);
+    let hooks = scenario.inside(
+        &plain,
+        &format!("integration install --agent claude --profile {AGENT_PROFILE} --json"),
+    );
+    assert_eq!(hooks.0, 0, "{}", hooks.1);
+    assert!(scenario.refusals().is_empty());
+    scenario.finish();
+}
+
+/// A repository in the scenario environment with one commit.
+fn repository(scenario: &Scenario) -> String {
+    let repo = scenario.host.env.root().join("tree-repo");
+    fs::create_dir_all(&repo).expect("create the repository directory");
+    for args in [
+        &["init", "--initial-branch=main"][..],
+        &["commit", "--allow-empty", "-m", "initial"][..],
+    ] {
+        let output = pohunek_test_support::git::command()
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    repo.display().to_string()
+}
+
+/// Creates a session on its own worktree of `repo` and returns its id and the
+/// worktree path.
+fn spawn_on_branch(
+    scenario: &Scenario,
+    repo: &str,
+    branch: &str,
+    parent: Option<&str>,
+) -> (String, String) {
+    let id = scenario.spawn_at(
+        AGENT_PROFILE,
+        branch,
+        parent,
+        &["--repo", repo, "--branch", branch],
+    );
+    let state = scenario.state(&id);
+    let path = state["worktree_path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{branch} has a worktree: {state}"))
+        .to_owned();
+    (id, path)
+}
+
+/// `worktree.remove` and a pruning `project.remove` from inside a session
+/// reach only the worktrees of that session's descendants.
+#[test]
+fn a_session_removes_only_the_worktrees_of_its_own_tree() {
+    let scenario = Scenario::start();
+    let repo = repository(&scenario);
+    let lead = scenario.spawn(AGENT_PROFILE, "lead", None);
+    let (child, child_tree) = spawn_on_branch(&scenario, &repo, "child", Some(&lead));
+    let (second, second_tree) = spawn_on_branch(&scenario, &repo, "second", Some(&lead));
+    let (other, other_tree) = spawn_on_branch(&scenario, &repo, "other", None);
+    for id in [&child, &second, &other] {
+        scenario.host.stop_session(id);
+    }
+    let remove = |path: &str| {
+        serde_json::json!({
+            "v": version_range(), "id": "rights-worktree",
+            "method": protocol::method::WORKTREE_REMOVE,
+            "params": {"path": path},
+        })
+        .to_string()
+    };
+
+    let reply = session_exchange(&scenario, &lead, &remove(&other_tree));
+    assert!(reply.contains("session_right_denied"), "{reply}");
+    assert!(reply.contains("reason=not_descendant"), "{reply}");
+    assert!(Path::new(&other_tree).exists(), "the worktree is kept");
+
+    // A prune that would reach one foreign worktree removes none.
+    let projects = scenario.host.ok(&["project", "list"]);
+    let project = projects[0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the repository is a project: {projects}"))
+        .to_owned();
+    let prune = format!("project rm {project} --prune-worktrees --json");
+    let refused = scenario.inside(&lead, &prune);
+    assert_denied(&refused, "not_descendant");
+    for tree in [&child_tree, &second_tree, &other_tree] {
+        assert!(Path::new(tree).exists(), "{tree} is kept");
+    }
+    let audit = scenario.refusals();
+    for method in ["worktree.remove", "project.remove"] {
+        assert!(
+            audit
+                .iter()
+                .any(|line| line.contains(method) && line.contains(&other)),
+            "{method} names the owning session: {audit:?}"
+        );
+    }
+
+    let reply = session_exchange(&scenario, &lead, &remove(&child_tree));
+    assert!(reply.contains("\"removed\":true"), "{reply}");
+    assert!(!Path::new(&child_tree).exists());
+
+    // The owner removes the foreign worktree; what is left is the lead's own
+    // tree, which the lead may prune.
+    let owner = owner_request(&scenario, &remove(&other_tree));
+    assert_eq!(owner["ok"]["removed"], true, "{owner}");
+    let pruned = scenario.inside(&lead, &prune);
+    assert_eq!(pruned.0, 0, "{}", pruned.1);
+    assert!(!Path::new(&second_tree).exists());
     scenario.finish();
 }

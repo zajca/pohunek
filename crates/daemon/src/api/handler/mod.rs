@@ -18,6 +18,7 @@
 mod assistant;
 #[cfg(test)]
 mod attention_isolation_tests;
+mod caller_rule;
 mod command;
 mod daemon;
 mod governance;
@@ -55,6 +56,7 @@ use crate::notifications::{AttentionCoordinator, NotificationService};
 use crate::package_command::PackageCommandService;
 use crate::session::rights::CallerClass;
 use crate::session::{ControlPeer, PeerStanding, SessionRegistry};
+use caller_rule::{caller_rule, check_caller, refuse, CallerRule};
 
 /// Static facts the daemon reports from `daemon.health`.
 ///
@@ -508,6 +510,15 @@ async fn handle_negotiated(
     state: &DaemonState,
     selected_version: protocol::ProtocolVersion,
 ) -> Response {
+    let Some(rule) = caller_rule(request.method()) else {
+        return Response::err(
+            selected_version,
+            request.id(),
+            ProtocolError::method_not_found(request.method()),
+        )
+        .expect("deserialized request ids satisfy response validation");
+    };
+
     if let Some(target) = mutation_target(request) {
         if state
             .sessions
@@ -527,7 +538,11 @@ async fn handle_negotiated(
         }
     }
 
-    if let Some(target) = rights_target(request, state).await {
+    let target = match rule {
+        CallerRule::SessionTarget => rights_target(request, state).await,
+        _ => None,
+    };
+    if let Some(target) = target {
         let class = caller_class(state).await;
         // Addressing the attach streams of the caller's own session is
         // legitimate: a session detaching its own attach client and a session
@@ -568,30 +583,8 @@ async fn handle_negotiated(
         }
     }
 
-    if owner_only_method(request.method()) {
-        let class = caller_class(state).await;
-        let reason = match class {
-            CallerClass::Owner | CallerClass::OwnerShell(_) => None,
-            CallerClass::Session(_) => Some("owner_only"),
-            CallerClass::Unknown => Some("unknown_caller"),
-            CallerClass::Unattributed => Some("unattributed_caller"),
-        };
-        if let Some(reason) = reason {
-            // Only a session id is read into the audit line; profile names
-            // stay out of it.
-            let target = request
-                .params()
-                .get("session_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            audit::record_rights_refusal(request, state, &class, target, reason);
-            return Response::err(
-                selected_version,
-                request.id(),
-                ProtocolError::session_right_denied(reason),
-            )
-            .expect("deserialized request ids satisfy response validation");
-        }
+    if let Err(refusal) = check_caller(rule, request, state, selected_version).await {
+        return refusal;
     }
 
     if request.method() == method::SESSION_RESUME {
@@ -754,12 +747,12 @@ async fn handle_negotiated(
         method::PROJECT_ADD => project::handle_project_add(request, &state.sessions).await,
         method::PROJECT_SHOW => project::handle_project_show(request, &state.sessions).await,
         method::PROJECT_RENAME => project::handle_project_rename(request, &state.sessions).await,
-        method::PROJECT_REMOVE => project::handle_project_remove(request, &state.sessions).await,
+        method::PROJECT_REMOVE => project::handle_project_remove(request, state).await,
         method::PROJECT_PROMPT => project::handle_project_prompt(request, &state.sessions).await,
         method::PROJECT_ACTION => project::handle_project_action(request, &state.sessions).await,
         method::PROJECT_ACTIONS => project::handle_project_actions(request, &state.sessions).await,
         method::PROJECT_CANDIDATES => project::handle_project_candidates(request, state).await,
-        method::WORKTREE_REMOVE => worktree::handle_worktree_remove(request, &state.sessions).await,
+        method::WORKTREE_REMOVE => worktree::handle_worktree_remove(request, state).await,
         other => Response::err(
             selected_version,
             request.id(),
@@ -803,19 +796,20 @@ async fn attested_spawn_origin(
                 (agent, state.sessions.session_profile_rights(shell).await)
             {
                 if rights.owner_equivalent && !rights.allows_spawn_as_owner(agent) {
-                    return Err(refuse_spawn(
+                    return Err(refuse(
                         request,
                         state,
                         &class,
+                        "",
                         "spawn_profile_not_allowed",
                     ));
                 }
             }
             return Ok(session::request_spawned_by(request));
         }
-        CallerClass::Unknown => return Err(refuse_spawn(request, state, &class, "unknown_caller")),
+        CallerClass::Unknown => return Err(refuse(request, state, &class, "", "unknown_caller")),
         CallerClass::Unattributed => {
-            return Err(refuse_spawn(request, state, &class, "unattributed_caller"))
+            return Err(refuse(request, state, &class, "", "unattributed_caller"))
         }
         CallerClass::Session(caller) => caller,
     };
@@ -835,10 +829,10 @@ async fn attested_spawn_origin(
         None => false,
     };
     if names_other_session || names_other_daemon {
-        return Err(refuse_spawn(request, state, &class, "origin_mismatch"));
+        return Err(refuse(request, state, &class, "", "origin_mismatch"));
     }
     let Some(rights) = state.sessions.session_profile_rights(caller).await else {
-        return Err(refuse_spawn(request, state, &class, "unknown_caller"));
+        return Err(refuse(request, state, &class, "", "unknown_caller"));
     };
     let agent = request
         .params()
@@ -847,10 +841,11 @@ async fn attested_spawn_origin(
     if let Some(agent) = agent {
         let target = state.sessions.profile_rights(agent).await;
         if !rights.allows_spawn(agent, &target) {
-            return Err(refuse_spawn(
+            return Err(refuse(
                 request,
                 state,
                 &class,
+                "",
                 "spawn_profile_not_allowed",
             ));
         }
@@ -880,19 +875,13 @@ async fn resume_profile_allowed(
         return Ok(());
     };
     let Some(rights) = state.sessions.session_profile_rights(caller).await else {
-        return Err(refuse_resume(
-            request,
-            state,
-            &class,
-            target,
-            "unknown_caller",
-        ));
+        return Err(refuse(request, state, &class, target, "unknown_caller"));
     };
     let target_rights = state.sessions.profile_rights(&agent).await;
     if rights.allows_spawn(&agent, &target_rights) {
         Ok(())
     } else {
-        Err(refuse_resume(
+        Err(refuse(
             request,
             state,
             &class,
@@ -900,42 +889,6 @@ async fn resume_profile_allowed(
             "spawn_profile_not_allowed",
         ))
     }
-}
-
-fn refuse_resume(
-    request: &Request,
-    state: &DaemonState,
-    class: &CallerClass,
-    target: &str,
-    reason: &'static str,
-) -> ProtocolError {
-    audit::record_rights_refusal(request, state, class, target, reason);
-    ProtocolError::session_right_denied(reason)
-}
-
-/// Audits a refused `session.new` and returns the error that answers it.
-fn refuse_spawn(
-    request: &Request,
-    state: &DaemonState,
-    class: &CallerClass,
-    reason: &'static str,
-) -> ProtocolError {
-    audit::record_rights_refusal(request, state, class, "", reason);
-    ProtocolError::session_right_denied(reason)
-}
-
-/// The methods only the owner may call: they change the parent link a
-/// session's rights follow, or the profile files its rights are read from.
-fn owner_only_method(name: &str) -> bool {
-    matches!(
-        name,
-        method::SESSION_ADOPT
-            | method::PACKAGE_BIND_PROFILE
-            | method::PACKAGE_CREATE_PROFILE
-            | method::PACKAGE_CREATE_PRESET
-            | method::PACKAGE_REMOVE_PROFILE
-            | method::PACKAGE_SETUP_RESOLVE
-    )
 }
 
 /// The session a request addresses for the rights check: every self-target

@@ -100,6 +100,10 @@ Removing a project record never deletes the main repository. The project remove
 command has a separate `--prune-worktrees` option for worktrees Pohunek created;
 it does not remove unrelated worktrees.
 
+Run inside a session, a prune and a single worktree removal reach only the
+worktrees of that session's own descendants
+([Session rights](agent-profiles.md#session-rights)).
+
 A pohunek-owned worktree is removed with `git worktree remove --force`, which
 deletes the checkout but leaves the branch and its commits in the repository.
 `pohunek session rm` does that unconditionally, since it is an explicit operator

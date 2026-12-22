@@ -104,6 +104,11 @@ impl ProfileRights {
         }
     }
 
+    /// Whether the profile takes rights away from its sessions.
+    pub(crate) const fn is_limited(&self) -> bool {
+        self.spawn_profiles.is_some()
+    }
+
     /// Whether an owner-equivalent session with these rights may launch the
     /// profile `name`: any profile unless a spawn list names the allowed ones.
     pub(crate) fn allows_spawn_as_owner(&self, name: &str) -> bool {

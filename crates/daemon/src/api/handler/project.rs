@@ -16,8 +16,9 @@ use protocol::{
     ProjectRemoveParams, ProjectRenameParams, ProjectShowParams, ProtocolError, Request, Response,
 };
 
+use super::caller_rule::{removal_error, tree_of};
 use super::util::{error_value, ok_value, parse_optional_params, parse_params};
-use super::{ControlTransport, DaemonState};
+use super::{caller_class, ControlTransport, DaemonState};
 use crate::project::candidates::{self, Inputs, OwnedSession};
 use crate::project::{LiveSession, ProjectConfigResolver, ProjectManager};
 use crate::session::SessionRegistry;
@@ -373,10 +374,8 @@ pub(super) async fn handle_project_rename(
 /// `project.remove`: forget a project record, optionally pruning pohunek-owned
 /// worktrees for it (`--prune-worktrees`); never touches the main checkout or
 /// unowned worktrees.
-pub(super) async fn handle_project_remove(
-    request: &Request,
-    sessions: &SessionRegistry,
-) -> Response {
+pub(super) async fn handle_project_remove(request: &Request, state: &DaemonState) -> Response {
+    let sessions = &state.sessions;
     let params = match parse_params::<ProjectRemoveParams>(request) {
         Ok(params) => params,
         Err(err) => return error_value(request, err),
@@ -394,11 +393,22 @@ pub(super) async fn handle_project_remove(
             ),
         );
     }
+    // Only a prune deletes worktrees, so only a prune is bound to the
+    // caller's tree.
+    let class = caller_class(state).await;
+    let tree = if params.prune_worktrees {
+        match tree_of(request, state, &class).await {
+            Ok(tree) => tree,
+            Err(err) => return error_value(request, err),
+        }
+    } else {
+        None
+    };
     match sessions
-        .remove_project(&params.reference, params.prune_worktrees)
+        .remove_project_for(&params.reference, params.prune_worktrees, tree)
         .await
     {
         Ok(result) => ok_value(request, &result),
-        Err(err) => error_value(request, err),
+        Err(err) => error_value(request, removal_error(request, state, &class, err)),
     }
 }

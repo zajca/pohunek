@@ -918,9 +918,9 @@ impl ProtocolError {
 
     /// The canonical `runtime/session_right_denied` error.
     ///
-    /// The caller runs inside a session's process tree and the request targets
-    /// a session its rights do not cover. `reason` is a stable machine-readable
-    /// code (`not_descendant`, `parent_blocked`, `owner_only`,
+    /// The caller runs inside a session's process tree and the request is one
+    /// its rights do not cover. `reason` is a stable machine-readable code
+    /// (`not_descendant`, `parent_blocked`, `owner_only`, `profile_limited`,
     /// `spawn_profile_not_allowed`, `origin_mismatch`, `unknown_caller` or
     /// `unattributed_caller`); the message carries nothing else of the request.
     #[must_use]
@@ -930,6 +930,8 @@ impl ProtocolError {
              retry once its worker reconnects, or restart the daemon job (`pohunek service status` \
              names it; `systemctl --user restart <job>` or `launchctl kickstart -k gui/$(id -u)/<label>`), which \
              reattaches every live worker"
+        } else if reason == "profile_limited" {
+            "ask the owner to run the request: this session's profile limits its rights"
         } else {
             "ask the owner to run the request, or act on a session this session spawned"
         };
