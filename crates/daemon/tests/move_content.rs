@@ -604,6 +604,7 @@ fn content_that_cannot_move_is_named() {
     std::fs::create_dir(&library).expect("dir");
     git(&library, &["init", "-q", "-b", "main"]);
     write(&library, "lib.txt", "lib\n");
+    write(&library, ".gitattributes", "*.txt filter=hostile\n");
     git(&library, &["add", "-A"]);
     git(&library, &["commit", "-q", "-m", "lib"]);
     git(
@@ -622,8 +623,29 @@ fn content_that_cannot_move_is_named() {
     let context = context();
     let area = hosts.staging("source");
 
+    // A filter the submodule's own configuration names never runs, although
+    // the superproject's configuration does not show it.
+    let marker = hosts.root.join("marker");
+    let program = hosts.root.join("filter.sh");
+    write(
+        &hosts.root,
+        "filter.sh",
+        &format!("#!/bin/sh\necho ran >>'{}'\ncat\n", marker.display()),
+    );
+    set_executable(&program);
+    git(
+        &hosts.worktree.join("lib"),
+        &[
+            "config",
+            "filter.hostile.clean",
+            program.to_str().expect("utf-8"),
+        ],
+    );
+    // A new file time makes git read the content again.
+    write(&hosts.worktree, "lib/lib.txt", "lib\n");
     let clean = inspect(&context, &hosts.worktree, area.path()).expect("a clean submodule moves");
     assert_eq!(clean.left_behind.submodules, vec!["lib".to_owned()]);
+    assert!(!marker.exists(), "a submodule filter ran");
 
     write(&hosts.worktree, "lib/lib.txt", "dirty\n");
     std::fs::create_dir(hosts.worktree.join("nested")).expect("dir");

@@ -36,7 +36,7 @@ const PART_PREFIX: &str = "conversation-";
 /// Longest header line parsed: a first record that carries instructions.
 const MAX_HEADER_BYTES: u64 = 4 * 1024 * 1024;
 /// Longest folder name Claude Code forms from a path without shortening it.
-const MAX_CLAUDE_FOLDER_UNITS: usize = 200;
+const MAX_SLUG_UNITS: usize = 200;
 /// Longest start time accepted from a header.
 const MAX_TIMESTAMP_BYTES: usize = 40;
 /// Length of `YYYY-MM-DDTHH:MM:SS`.
@@ -330,7 +330,7 @@ fn string_span(line: &[u8], keys: &[String]) -> Option<(std::ops::Range<usize>, 
 
 /// The folder Claude Code derives from `cwd`: every UTF-16 unit that is not an
 /// ASCII letter or digit becomes `-`.
-fn claude_folder(cwd: &str) -> Result<String, ContentError> {
+fn slug_folder(cwd: &str) -> Result<String, ContentError> {
     let folder: String = cwd
         .encode_utf16()
         .map(|unit| match u8::try_from(unit) {
@@ -338,7 +338,7 @@ fn claude_folder(cwd: &str) -> Result<String, ContentError> {
             _ => '-',
         })
         .collect();
-    if folder.len() > MAX_CLAUDE_FOLDER_UNITS {
+    if folder.len() > MAX_SLUG_UNITS {
         // Claude shortens such a name by a rule this handler does not mirror.
         return Err(refused("cwd_too_long", "the worktree path is too long"));
     }
@@ -388,7 +388,7 @@ fn target_path(
         None => None,
     };
     let folder = match transfer.folder() {
-        FolderLayout::ClaudeCwdV1 => PathBuf::from(claude_folder(cwd)?),
+        FolderLayout::CwdSlugV1 => PathBuf::from(slug_folder(cwd)?),
         FolderLayout::PiCwdV1 => PathBuf::from(pi_folder(cwd)),
         FolderLayout::DateV1 => {
             let time = time.as_deref().unwrap_or_default();
@@ -402,7 +402,7 @@ fn target_path(
     if let Some(time) = time {
         let time = match transfer.folder() {
             FolderLayout::DateV1 => time[..SECONDS_LENGTH].replace(':', "-"),
-            FolderLayout::ClaudeCwdV1 | FolderLayout::PiCwdV1 => time.replace([':', '.'], "-"),
+            FolderLayout::CwdSlugV1 | FolderLayout::PiCwdV1 => time.replace([':', '.'], "-"),
         };
         name = name.replace(TIMESTAMP_PLACEHOLDER, &time);
     }

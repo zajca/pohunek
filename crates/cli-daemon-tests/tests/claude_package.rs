@@ -797,8 +797,8 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     assert_eq!(agent_skill["dir"].as_str(), Some("skills"));
     assert_eq!(
         package["requires"].as_array().map(Vec::len),
-        Some(7),
-        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness, setup and launch-hook features"
+        Some(8),
+        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness, setup, launch-hook and transfer features"
     );
     package.remove("requires");
     // The package delivers the built-in's hooks per launch instead of

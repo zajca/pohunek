@@ -55,7 +55,7 @@ const MAX_TRANSFER_ARG_BYTES: usize = 64;
 pub enum FolderLayout {
     /// One directory below `dir` per working directory, every character that is
     /// not an ASCII letter or digit replaced by `-` (Claude Code).
-    ClaudeCwdV1,
+    CwdSlugV1,
     /// `YYYY/MM/DD` below `dir`, from the header's start time (Codex).
     DateV1,
     /// One directory below `dir` per working directory, `--<cwd>--` (Pi).
@@ -64,13 +64,13 @@ pub enum FolderLayout {
 
 impl FolderLayout {
     /// Every compiled layout.
-    pub const ALL: [Self; 3] = [Self::ClaudeCwdV1, Self::DateV1, Self::PiCwdV1];
+    pub const ALL: [Self; 3] = [Self::CwdSlugV1, Self::DateV1, Self::PiCwdV1];
 
     /// The id a descriptor names this layout by.
     #[must_use]
     pub fn id(self) -> &'static str {
         match self {
-            Self::ClaudeCwdV1 => "claude-cwd-v1",
+            Self::CwdSlugV1 => "claude-cwd-v1",
             Self::DateV1 => "date-v1",
             Self::PiCwdV1 => "pi-cwd-v1",
         }
@@ -80,7 +80,7 @@ impl FolderLayout {
     #[must_use]
     pub fn depth(self) -> usize {
         match self {
-            Self::ClaudeCwdV1 | Self::PiCwdV1 => 1,
+            Self::CwdSlugV1 | Self::PiCwdV1 => 1,
             Self::DateV1 => 3,
         }
     }

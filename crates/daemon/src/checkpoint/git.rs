@@ -28,8 +28,9 @@ const POLL_LIMIT: Duration = Duration::from_millis(20);
 
 /// Settings of every run: no background maintenance, no line-ending
 /// conversion, strict path checks and no transport except a local file.
-const SETTINGS: [&str; 9] = [
+const SETTINGS: [&str; 10] = [
     "gc.auto=0",
+    "submodule.recurse=false",
     "maintenance.auto=false",
     "core.autocrlf=false",
     "core.safecrlf=false",

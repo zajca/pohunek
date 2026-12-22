@@ -492,7 +492,12 @@ fn matches_lfs_pointer(
     Ok(actual == expected)
 }
 
-/// Whether the populated submodule at `path` differs from its recorded commit.
+/// Whether the populated submodule at `path` of `git`'s worktree differs from
+/// its recorded commit, nested submodules included.
+///
+/// Git never descends on its own: a run inside a submodule turns off only the
+/// programs the configuration seen from its directory names, so every level
+/// gets a run of its own.
 fn submodule_is_dirty(git: &Git<'_>, path: &[u8], recorded: &str) -> Result<bool, ContentError> {
     let directory = git.repo().join(OsStr::from_bytes(path));
     if !directory.join(".git").exists() {
@@ -500,8 +505,34 @@ fn submodule_is_dirty(git: &Git<'_>, path: &[u8], recorded: &str) -> Result<bool
     }
     let inside = Git::new(git.context(), &directory, git.scratch());
     let head = inside.probe(&["rev-parse", "-q", "--verify", "HEAD"])?;
-    let status = inside.run(&["status", "--porcelain", "--ignore-submodules=none"])?;
-    Ok(head.as_deref() != Some(recorded) || !status.is_empty())
+    if head.as_deref() != Some(recorded) {
+        return Ok(true);
+    }
+    let private = inside.with_index(copy_index(&inside)?);
+    if !private
+        .run(&["status", "--porcelain", "--ignore-submodules=all"])?
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    for (nested, entry) in read_index(&private, &mut Vec::new())? {
+        if entry.mode != GITLINK_MODE {
+            continue;
+        }
+        // Status hides a staged change of a nested commit too.
+        let committed = private.probe(&[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("HEAD:{}", String::from_utf8_lossy(&nested)),
+        ])?;
+        if committed.as_deref() != Some(&entry.oid)
+            || submodule_is_dirty(&private, &nested, &entry.oid)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The work tree entries: what is on disk for every tracked and untracked
@@ -667,6 +698,9 @@ fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
         "--no-ext-diff",
         "--no-textconv",
         "--no-renames",
+        // A run inside a submodule would use its filters; see
+        // `submodule_is_dirty`.
+        "--ignore-submodules=all",
         "--name-only",
         "--diff-filter=A",
         "-z",
