@@ -1,0 +1,238 @@
+//! `pohunek move allow-to` and `allow-from`: which hosts sessions may go to
+//! and come from.
+//!
+//! The person names a host as `pohunek host list` does. The list records the
+//! overlay's identity of that host together with the stable id its daemon
+//! reports.
+
+// Rust guideline compliant 2026-06-26
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use protocol::{
+    method, HostRecord, MoveAllowSourceParams, MoveAllowTargetParams, MovePeer, ProjectListParams,
+    SessionListParams,
+};
+
+use super::plugin::sanitize;
+use crate::client::{map_client_error, Client};
+use crate::error::CliError;
+use crate::paths::Paths;
+
+/// The `move` subcommands.
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum MoveAction {
+    /// Let sessions of a repository move to a host.
+    AllowTo {
+        /// Host, as `pohunek host list` names it.
+        #[arg(value_name = "HOST")]
+        to: String,
+        /// Repository as `host/owner/name` or its origin URL; the one of this
+        /// directory when absent. Repeatable.
+        #[arg(long = "project", value_name = "REPOSITORY")]
+        projects: Vec<String>,
+    },
+    /// Accept sessions a host moves here.
+    AllowFrom {
+        /// Host, as `pohunek host list` names it.
+        #[arg(value_name = "HOST")]
+        from: String,
+    },
+}
+
+impl MoveAction {
+    /// Carries out the command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] when a daemon or an overlay cannot be asked.
+    pub(crate) async fn run(self, paths: &Paths) -> Result<ExitCode, CliError> {
+        match self {
+            Self::AllowTo { to, projects } => run_allow_to(&to, paths, projects).await,
+            Self::AllowFrom { from } => run_allow_from(&from, paths).await,
+        }
+    }
+}
+
+/// The name this machine has on the overlay `overlay`, or on any when `None`.
+pub(crate) async fn own_name(overlay: Option<&str>) -> Option<String> {
+    let records = records(false).await.ok()?;
+    records
+        .into_iter()
+        .filter(|record| record.local)
+        .filter(|record| overlay.is_none_or(|overlay| record.overlay == overlay))
+        .find_map(|record| record.name)
+        .map(|name| sanitize(&name))
+}
+
+async fn records(refresh: bool) -> Result<Vec<HostRecord>, CliError> {
+    let cache = Paths::cache_dir_only()?;
+    super::host::fetch_records(&cache, refresh).await
+}
+
+/// The overlay and daemon identity of the host named `host`, or what to do
+/// when there is none.
+async fn pin(host: &str, paths: &Paths) -> Result<Result<MovePeer, String>, CliError> {
+    let mut named: Vec<HostRecord> = records(true)
+        .await?
+        .into_iter()
+        .filter(|record| !record.local)
+        .filter(|record| {
+            record
+                .name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(host))
+        })
+        .collect();
+    let (record, rest) = (named.pop(), named);
+    let Some(record) = record else {
+        return Ok(Err(format!(
+            "Nothing changed: no overlay lists a host named {host}. Moves go over an overlay.\n  \
+             see the names: pohunek host list"
+        )));
+    };
+    if !rest.is_empty() {
+        return Ok(Err(format!(
+            "Nothing changed: several overlay hosts are named {host}.\n  see them: pohunek host \
+             list"
+        )));
+    }
+    let Some(peer_id) = record.peer_id else {
+        return Ok(Err(format!(
+            "Nothing changed: the overlay gives no identity for {host}, so it cannot be \
+             recorded.\n  see why: pohunek doctor"
+        )));
+    };
+    let mut client = Client::connect(host, paths).await?.into_sdk();
+    let status = client
+        .call::<method::HostGovernanceInspect>(())
+        .await
+        .map_err(map_client_error)?;
+    Ok(Ok(MovePeer {
+        host_id: status.host_id().to_string(),
+        overlay: record.overlay,
+        peer_id,
+    }))
+}
+
+/// The origin of the repository the person stands in, as the daemon knows it.
+/// It may carry credentials, so it is handed to the daemon and never printed.
+async fn origin_here(client: &mut pohunek_client::Client) -> Result<Option<String>, CliError> {
+    let Ok(here) = std::env::current_dir() else {
+        return Ok(None);
+    };
+    let projects = client
+        .call::<method::ProjectList>(ProjectListParams::default())
+        .await
+        .map_err(map_client_error)?;
+    let sessions = client
+        .call::<method::SessionList>(SessionListParams::default())
+        .await
+        .map_err(map_client_error)?;
+    let worktree_of = sessions
+        .iter()
+        .find(|session| {
+            session
+                .worktree_path
+                .as_deref()
+                .is_some_and(|worktree| here.starts_with(worktree))
+        })
+        .and_then(|session| session.project_id.as_deref());
+    Ok(projects
+        .into_iter()
+        .find(|project| {
+            worktree_of == Some(project.id.as_str()) || holds(&project.repo_root, here.as_path())
+        })
+        .and_then(|project| project.origin_url))
+}
+
+fn holds(root: &Path, directory: &Path) -> bool {
+    directory.starts_with(root)
+}
+
+/// Lets sessions of `projects`, or of the repository here, move to `host`.
+async fn run_allow_to(
+    host: &str,
+    paths: &Paths,
+    projects: Vec<String>,
+) -> Result<ExitCode, CliError> {
+    let peer = match pin(host, paths).await? {
+        Ok(peer) => peer,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let mut client = Client::connect(crate::target::LOCAL_HOST, paths)
+        .await?
+        .into_sdk();
+    let mut added = projects;
+    if added.is_empty() {
+        let Some(origin) = origin_here(&mut client).await? else {
+            eprintln!(
+                "Nothing changed: which repository is meant cannot be told from this \
+                 directory.\n  name it: pohunek move allow-to {host} --project <host/owner/name>"
+            );
+            return Ok(ExitCode::FAILURE);
+        };
+        added.push(origin);
+    }
+    // The call replaces the entry, so what it holds is carried over.
+    let listed = client
+        .call::<method::MovePeers>(())
+        .await
+        .map_err(map_client_error)?;
+    let held = listed.send.into_iter().find(|entry| entry.peer == peer);
+    let mut all = held
+        .as_ref()
+        .map_or_else(Vec::new, |entry| entry.projects.clone());
+    all.extend(added);
+    let written = client
+        .call::<method::MoveAllowTarget>(MoveAllowTargetParams {
+            peer: peer.clone(),
+            projects: all,
+            session_may_move: held
+                .as_ref()
+                .map(|entry| entry.session_may_move)
+                .unwrap_or_default(),
+            on_lid_close: held.as_ref().is_some_and(|entry| entry.on_lid_close),
+        })
+        .await
+        .map_err(map_client_error)?;
+    let mut allowed: Vec<String> = written
+        .send
+        .into_iter()
+        .filter(|entry| entry.peer == peer)
+        .flat_map(|entry| entry.projects)
+        .map(|project| sanitize(&project))
+        .collect();
+    allowed.sort();
+    allowed.dedup();
+    println!("Sessions may move to {host} from: {}", allowed.join(", "));
+    let own = own_name(Some(&peer.overlay))
+        .await
+        .unwrap_or_else(|| "<this host>".to_owned());
+    println!("  once, on {host}: pohunek move allow-from {own}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Accepts sessions `host` moves here.
+async fn run_allow_from(host: &str, paths: &Paths) -> Result<ExitCode, CliError> {
+    let peer = match pin(host, paths).await? {
+        Ok(peer) => peer,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let mut client = Client::connect(crate::target::LOCAL_HOST, paths)
+        .await?
+        .into_sdk();
+    client
+        .call::<method::MoveAllowSource>(MoveAllowSourceParams { peer })
+        .await
+        .map_err(map_client_error)?;
+    println!("Sessions from {host} are accepted here.");
+    Ok(ExitCode::SUCCESS)
+}

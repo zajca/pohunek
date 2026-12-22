@@ -179,17 +179,20 @@ impl Driver {
             .await
             .map_err(|_joined| failed("move_config_invalid", "reading move.toml did not finish"))?
             .map_err(|error| failed("move_config_invalid", error.to_string()))?;
-        let mut named = Vec::new();
-        for entry in list.send {
-            let matches = entry.peer.host_id == to
-                || entry.peer.peer_id == to
-                || self
+        let (mut named, others): (Vec<_>, Vec<_>) = list
+            .send
+            .into_iter()
+            .partition(|entry| entry.peer.host_id == to || entry.peer.peer_id == to);
+        // An identity needs no overlay; a name does.
+        if named.is_empty() {
+            for entry in others {
+                let name = self
                     .peers
                     .name(&entry.peer.overlay, &entry.peer.peer_id)
-                    .await
-                    .is_some_and(|name| name.eq_ignore_ascii_case(to));
-            if matches {
-                named.push(entry);
+                    .await?;
+                if name.is_some_and(|name| name.eq_ignore_ascii_case(to)) {
+                    named.push(entry);
+                }
             }
         }
         match (named.pop(), named.is_empty()) {
@@ -243,6 +246,8 @@ impl Driver {
                 .peers
                 .name(&entry.peer.overlay, &entry.peer.peer_id)
                 .await
+                .ok()
+                .flatten()
                 .unwrap_or_else(|| entry.peer.host_id.clone()),
         };
         if !self.target_takes_moves(&peer).await? {

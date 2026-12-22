@@ -48,20 +48,41 @@ impl PeerLinks {
         }
     }
 
-    /// The name the overlay shows for the peer, when it lists one.
-    pub(crate) async fn name(&self, overlay: &str, peer_id: &str) -> Option<String> {
-        let entry = self
+    /// The name `pohunek host list` shows for the peer, when the overlay
+    /// lists it with one: its display name, else the first label of its FQDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns `move_peer_unreachable` when the overlay cannot be read.
+    pub(crate) async fn name(
+        &self,
+        overlay: &str,
+        peer_id: &str,
+    ) -> Result<Option<String>, ProtocolError> {
+        let Some(entry) = self
             .registry
             .entries()
             .iter()
-            .find(|entry| entry.transport().id().as_str() == overlay)?;
-        entry
+            .find(|entry| entry.transport().id().as_str() == overlay)
+        else {
+            return Ok(None);
+        };
+        let listed = entry
             .discover_peers()
             .await
-            .ok()?
+            .map_err(|_unread| unreachable("the peers of the overlay cannot be read"))?;
+        Ok(listed
             .into_iter()
             .find(|listed| listed.peer_id.as_deref() == Some(peer_id))
-            .and_then(|listed| listed.display_name)
+            .and_then(|listed| {
+                listed.display_name.or_else(|| {
+                    listed
+                        .fqdn
+                        .as_deref()
+                        .and_then(|fqdn| fqdn.split('.').next())
+                        .map(str::to_owned)
+                })
+            }))
     }
 
     /// Opens a connection to `peer` on which each call is answered within

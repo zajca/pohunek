@@ -12,8 +12,8 @@ use std::process::ExitCode;
 
 use pohunek_client::Subscription;
 use protocol::{
-    event, method, CustodyState, MoveFinding, MoveStep, ProtocolError, Request, SessionEvent,
-    SessionId, SessionInfo, SessionListParams, SessionMoveParams, SessionMoveResult,
+    event, method, CustodyState, Event, MoveFinding, MoveStep, ProtocolError, Request,
+    SessionEvent, SessionId, SessionInfo, SessionListParams, SessionMoveParams, SessionMoveResult,
     SessionTakeBackParams, MOVE_COMMIT_UNANSWERED,
 };
 use tokio::signal::unix::{signal, Signal, SignalKind};
@@ -23,7 +23,7 @@ use super::session::resolve_target_pinned;
 use crate::client::{map_client_error, Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::{is_local_host, Target};
+use crate::target::{effective_host, is_local_host, target_host, Target};
 
 /// Exit status of a move the person interrupted while watching it.
 const INTERRUPTED: u8 = 130;
@@ -31,15 +31,91 @@ const BACKGROUND_WORK: &str = "background_work";
 /// Set by the daemon in every session it starts.
 const SESSION_ID_ENV: &str = "POHUNEK_SESSION_ID";
 
+/// The `session` subcommands of a move.
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum MoveCommand {
+    /// Move a session to another host. Inside a session or its worktree the
+    /// session need not be named.
+    #[command(hide = true)]
+    Move {
+        /// Host the session moves to, as `pohunek host list` names it.
+        #[arg(value_name = "HOST")]
+        to: String,
+        /// The session, when it is not the one of this directory.
+        session: Option<Target>,
+        /// Show what the move would meet and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// End the work the agent left running instead of refusing. That work
+        /// is not started again.
+        #[arg(long)]
+        end_background: bool,
+    },
+
+    /// Own a moved session again when its other host is gone.
+    #[command(hide = true)]
+    TakeBack {
+        /// Session target: `session-id` or `<host>/<session-id>`.
+        target: Target,
+        /// Accept without a question that the other copy may still run.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl MoveCommand {
+    /// The hosts the command selects: the named session's, or the global
+    /// `--host`.
+    pub(crate) fn hosts<'a>(&'a self, global: &'a str) -> Vec<&'a str> {
+        match self {
+            Self::Move {
+                session: Some(target),
+                ..
+            }
+            | Self::TakeBack { target, .. } => vec![target_host(target, global)],
+            Self::Move { session: None, .. } => vec![global],
+        }
+    }
+
+    /// Carries out the command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] when a daemon cannot be asked.
+    pub(crate) async fn run(self, global: &str, paths: &Paths) -> Result<ExitCode, CliError> {
+        match self {
+            Self::Move {
+                to,
+                session,
+                dry_run,
+                end_background,
+            } => {
+                let host = effective_host(global, session.as_ref());
+                let args = MoveArgs {
+                    to,
+                    session,
+                    dry_run,
+                    end_background,
+                };
+                run_move(&host, paths, args).await
+            }
+            Self::TakeBack { target, yes } => {
+                let host = effective_host(global, Some(&target));
+                run_take_back(&host, paths, &target, yes).await
+            }
+        }
+    }
+}
+
 /// What `session move` was asked.
 #[derive(Debug)]
-pub(crate) struct MoveArgs {
+struct MoveArgs {
     /// Host the session moves to.
-    pub(crate) to: String,
+    to: String,
     /// The session; inferred when absent.
-    pub(crate) session: Option<Target>,
-    pub(crate) dry_run: bool,
-    pub(crate) end_background: bool,
+    session: Option<Target>,
+    dry_run: bool,
+    end_background: bool,
 }
 
 /// How a watched move stands.
@@ -104,11 +180,7 @@ impl Run<'_> {
 }
 
 /// Moves a session to another host and watches it arrive.
-pub(crate) async fn run_move(
-    host: &str,
-    paths: &Paths,
-    args: MoveArgs,
-) -> Result<ExitCode, CliError> {
+async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode, CliError> {
     let run = Run {
         host,
         paths,
@@ -128,7 +200,10 @@ pub(crate) async fn run_move(
     if moving_to(&session, &args.to) {
         println!("A move of {name} to {} is running; following it.", args.to);
         let watch = Watch::start(&run).await?;
-        return follow(&run, &mut client, watch, &id, !is_over(&session)).await;
+        // The move may have come to its end before the watch began.
+        let settled = end_of(&inspect(&mut client, &id).await?);
+        let live = !session.state.is_terminal();
+        return follow(&run, &mut client, watch, &id, live, settled).await;
     }
 
     let mut end_background = args.end_background;
@@ -170,7 +245,7 @@ pub(crate) async fn run_move(
     // Watched first, so no step of the move and no interrupt is missed.
     let watch = Watch::start(&run).await?;
     match ask(&mut client, &run, &id, false, end_background).await? {
-        Ok(_started) => follow(&run, &mut client, watch, &id, live).await,
+        Ok(_started) => follow(&run, &mut client, watch, &id, live, None).await,
         Err(refusal) => {
             eprintln!("{refusal}");
             Ok(ExitCode::FAILURE)
@@ -179,7 +254,7 @@ pub(crate) async fn run_move(
 }
 
 /// Takes back a session whose other host is gone.
-pub(crate) async fn run_take_back(
+async fn run_take_back(
     host: &str,
     paths: &Paths,
     target: &Target,
@@ -334,7 +409,7 @@ async fn ask(
         .await;
     match answered.map_err(map_client_error) {
         Ok(result) => Ok(Ok(result)),
-        Err(CliError::Protocol(error)) => match refusal(run, &error) {
+        Err(CliError::Protocol(error)) => match refusal(run, &error).await {
             Some(text) => Ok(Err(text)),
             None => Err(CliError::Protocol(error)),
         },
@@ -342,14 +417,19 @@ async fn ask(
     }
 }
 
-fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<String> {
+async fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<String> {
     let (to, pohunek) = (&run.args.to, run.pohunek());
     let text = match error.code.as_str() {
-        "move_peer_not_allowed" => format!(
-            "Not moved, nothing changed: {to} is not a move target yet.\n  here: {pohunek} move \
-             allow-to {to}\n  on {to}: pohunek move allow-from <this host>\n  then: {}",
-            run.again()
-        ),
+        "move_peer_not_allowed" => {
+            let own = super::move_hosts::own_name(None)
+                .await
+                .unwrap_or_else(|| "<this host>".to_owned());
+            format!(
+                "Not moved, nothing changed: {to} is not a move target yet.\n  here: {pohunek} \
+                 move allow-to {to}\n  on {to}: pohunek move allow-from {own}\n  then: {}",
+                run.again()
+            )
+        }
         "move_peer_unreachable" => format!(
             "Not moved, nothing changed: {to} does not answer.\n  check that it is on and runs \
              pohunek, then: {}",
@@ -448,10 +528,6 @@ fn moving_to(session: &SessionInfo, to: &str) -> bool {
     })
 }
 
-fn is_over(session: &SessionInfo) -> bool {
-    session.state.is_terminal()
-}
-
 /// How the move stands by `session`; `None` while it runs.
 fn end_of(session: &SessionInfo) -> Option<End> {
     let custody = session.custody.as_ref()?;
@@ -465,6 +541,23 @@ fn end_of(session: &SessionInfo) -> Option<End> {
         }
         _ => None,
     }
+}
+
+/// Whether events before `received` may have been lost, or enough time has
+/// passed to look.
+fn may_have_missed(received: &Event) -> bool {
+    matches!(
+        received.event(),
+        event::SUBSCRIPTION_LAGGED | event::HEARTBEAT
+    )
+}
+
+/// The session `id` as `received` reports it.
+fn updated(received: &Event, id: &SessionId) -> Option<SessionEvent> {
+    (received.event() == event::SESSION_UPDATED)
+        .then(|| serde_json::from_value::<SessionEvent>(received.payload().clone()).ok())
+        .flatten()
+        .filter(|updated| updated.session.id == *id)
 }
 
 /// The words for the step a move is at.
@@ -485,6 +578,7 @@ async fn follow(
     mut watch: Watch,
     id: &SessionId,
     live: bool,
+    settled: Option<End>,
 ) -> Result<ExitCode, CliError> {
     let mut shown = None;
     let mut show = |session: &SessionInfo| {
@@ -495,6 +589,9 @@ async fn follow(
         }
     };
     let end = loop {
+        if settled.is_some() {
+            break settled;
+        }
         let next = tokio::select! {
             _interrupted = watch.interrupt.recv() => {
                 println!(
@@ -511,15 +608,17 @@ async fn follow(
             // The daemon ended the stream; its record says where the move is.
             break end_of(&inspect(client, id).await?);
         };
-        if received.event() != event::SESSION_UPDATED {
+        // An event may have been dropped; the record still says where the
+        // move is.
+        if may_have_missed(&received) {
+            if let Some(end) = end_of(&inspect(client, id).await?) {
+                break Some(end);
+            }
             continue;
         }
-        let Ok(updated) = serde_json::from_value::<SessionEvent>(received.payload().clone()) else {
+        let Some(updated) = updated(&received, id) else {
             continue;
         };
-        if updated.session.id != *id {
-            continue;
-        }
         show(&updated.session);
         if end_of(&updated.session).is_some() {
             // An event can be older than the move; the record is not.
@@ -650,16 +749,12 @@ async fn started_on(run: &Run<'_>, id: &SessionId) -> Result<Option<MoveStep>, C
         return Ok(Some(step));
     }
     while let Some(received) = subscription.next_event().await? {
-        if received.event() != event::SESSION_UPDATED {
-            continue;
-        }
-        let Ok(updated) = serde_json::from_value::<SessionEvent>(received.payload().clone()) else {
-            continue;
-        };
-        if updated.session.id == *id {
-            if let Some(step) = settled(&updated.session) {
+        if may_have_missed(&received) {
+            if let Some(step) = settled(&inspect(&mut client, id).await?) {
                 return Ok(Some(step));
             }
+        } else if let Some(step) = updated(&received, id).and_then(|new| settled(&new.session)) {
+            return Ok(Some(step));
         }
     }
     Ok(settled(&inspect(&mut client, id).await?))

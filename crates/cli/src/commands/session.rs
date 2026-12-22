@@ -37,6 +37,7 @@ use serde::Serialize;
 use super::host_fanout;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
+use super::session_labels::{attach_ownership_label, custody_label};
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
 use crate::commands::request_with_params;
@@ -3144,22 +3145,6 @@ fn has_worktree_drift(info: &SessionInfo) -> bool {
         .is_some_and(|worktree_path| !info.cwd.starts_with(worktree_path))
 }
 
-/// The ownership row: the current owner's label and how many clients are
-/// attached to the session, as the daemon reported the view.
-fn attach_ownership_label(ownership: Option<&protocol::SessionAttachOwnership>) -> String {
-    let Some(ownership) = ownership else {
-        return "<none>".to_owned();
-    };
-    let clients = ownership.clients.len();
-    match ownership.owner.as_ref() {
-        Some(owner) => format!(
-            "{} ({clients} attached)",
-            owner.client_label.as_deref().unwrap_or("<unlabelled>")
-        ),
-        None => format!("none ({clients} attached)"),
-    }
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "one row per inspect field keeps the listing order readable"
@@ -3179,6 +3164,7 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         ("rows", info.rows.to_string()),
         ("state", state_label(info.state).to_owned()),
         ("condition", info.condition().as_str().to_owned()),
+        ("custody", custody_label(info)),
         (
             "attach_ownership",
             attach_ownership_label(info.attach_ownership.as_ref()),

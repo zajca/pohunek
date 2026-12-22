@@ -10,7 +10,7 @@ agent-facing operating guide for the same commands.
 Every command accepts `--host <name>` (default `local`), and nearly all of
 them `--json` for machine-readable output.
 
-The commands without `--json` are `attach`, `bridge`, `completions`, `daemon start`, `plugin run`, `prompt render` and `service lock`.
+The commands without `--json` are `attach`, `bridge`, `completions`, `daemon start`, `move allow-from`, `move allow-to`, `plugin run`, `prompt render`, `service lock`, `session move` and `session take-back`.
 
 Session targets are `<session-id>` or
 `<host>/<session-id>`. A discovered route uses
@@ -221,6 +221,18 @@ static peers. Errors and output keep the name you typed.
 | `pohunek bridge` | Forward this process's standard streams to the owner-only daemon socket of the machine it runs on. It is the remote half of an SSH host — the CLI runs `ssh -o BatchMode=yes <host> pohunek bridge` — so the daemon sees an ordinary local owner connection. Purely local: a remote `--host` is refused with `local_only_command`. Nothing is parsed or rewritten: one byte pipe carries the control protocol and an attach stream alike, and a missing or refused socket fails with the existing `daemon_unreachable`. |
 
 `--preflight-budget <SECONDS>` (1 to 300, default 20) sets the probe and reference-check budget of this release's upgrade preflight only. A rollback judges with the previous release's daemon, which does not take the flag, so the rollback's preflight always uses the default budget.
+
+### Moving a session between hosts
+
+A daemon does not offer moves yet: it answers `session_move_unsupported`, and the
+commands are not listed in help.
+
+| Command | What it does |
+|---|---|
+| `pohunek session move <host> [<session>] [--dry-run] [--end-background]` | Moves a session to `<host>`, named as `pohunek host list` names it. Without `<session>` it is the session the command runs inside, else the one whose worktree holds the current directory; none or several is a refusal that lists them. It asks nothing unless the agent left work running, which a move ends; without a terminal that work is a refusal that names `--end-background`. A refusal says what to do next and changes nothing. The command follows the move until the session runs on the target; Ctrl-C stops the watching, not the move. |
+| `pohunek session take-back <session> [--yes]` | Owns a moved session on this host again when the other host is gone. A copy there may keep running until that host is reached, and work done there is not included. |
+| `pohunek move allow-to <host> [--project <repository>]...` | Lets sessions of a repository, or of the one in this directory, move to `<host>`. Repositories already allowed stay. |
+| `pohunek move allow-from <host>` | Accepts sessions `<host>` moves here. Run it on the target once. |
 
 ### Working across hosts
 

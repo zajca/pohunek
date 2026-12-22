@@ -4,15 +4,14 @@
 # A file that cannot be split declares its raise instead:
 # `# raised: <workspace-relative path> <count> #<issue> <reason>`.
 # Regenerate with the ignored `regenerate_file_size_baseline` test.
-# raised: crates/daemon/src/session/mod.rs 11656 #1563 the registry holds the custody of each session, the limits of a move, the streams of incoming parts and the directory of the move data; #1563 the registry signals each written move record to the settlement; #1563 wires the source of a move and its switch
-# raised: crates/daemon/src/session/reconcile.rs 3477 #1563 the startup pass settles moves, stops the runtime of a copy that keeps no agent and keeps a moved session terminal; #2929 the connect error classification covers the refused sandbox launch
 # raised: crates/cli-daemon-tests/tests/claude_package.rs 6311 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 3.x as a different major than min and refuses it; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5540 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli/src/commands/session.rs 5036 #2917 the warning kind label gains the untested runtime version row; #1563 the session literal of a fixture carries custody
 # raised: crates/cli/src/service/engine_tests.rs 13441 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439; #1563 a session literal of a fixture carries custody
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
+# raised: crates/daemon/src/session/mod.rs 11656 #1563 the registry holds the custody of each session, the limits of a move, the streams of incoming parts and the directory of the move data; #1563 the registry signals each written move record to the settlement; #1563 wires the source of a move and its switch
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
+# raised: crates/daemon/src/session/reconcile.rs 3477 #1563 the startup pass settles moves, stops the runtime of a copy that keeps no agent and keeps a moved session terminal; #2929 the connect error classification covers the refused sandbox launch
 # raised: crates/daemon/src/session/reconcile/tests.rs 19256 #424 the prepared-recovery literal carries the lost snapshot; #1563 the session literals of the fixtures carry custody; #2929 three worker launch literals name the sandbox launch
 # raised: crates/daemon/src/session/tests.rs 34338 #2917 the revalidation test launches the boundary release untested and keeps the other-major refusal; #1563 declares the move scenario modules; #1563 declares the settlement scenario module; #1563 declares the driver scenario module; #1563 declares the post-create scenario module
 # raised: crates/daemon/tests/package_methods.rs 7087 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end
@@ -25,8 +24,8 @@ crates/cli-daemon-tests/tests/codex_package.rs 5540
 crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3824
-crates/cli/src/commands/session.rs 5036
-crates/cli/src/lib.rs 3139
+crates/cli/src/commands/session.rs 5022
+crates/cli/src/lib.rs 3068
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13441
 crates/cli/tests/session_process_api.rs 3759

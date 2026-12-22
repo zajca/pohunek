@@ -22,6 +22,7 @@ use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::fs::write_executable;
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use protocol::{ErrorClass, ProtocolError, Request, Response, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
@@ -34,6 +35,8 @@ const TARGET: &str = "mac-mini";
 struct Script {
     /// The answer to a plan.
     plan: Option<Result<Value, ProtocolError>>,
+    /// The answer to a plan that ends the work left running.
+    plan_ending_background: Option<Value>,
     /// The custody `session.inspect` reports before and after the move ran.
     before: Value,
     after: Value,
@@ -95,7 +98,11 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
             }
         }
         "session.move" => {
-            let plan = script.plan.clone().expect("a scripted plan")?;
+            let ending = request.params()["end_background"] == json!(true);
+            let plan = match &script.plan_ending_background {
+                Some(plan) if ending => plan.clone(),
+                _ => script.plan.clone().expect("a scripted plan")?,
+            };
             if request.params()["plan_only"] == json!(true) {
                 plan
             } else {
@@ -404,6 +411,33 @@ fn a_handover_nobody_answered_says_that_it_settles_by_itself() {
 }
 
 #[test]
+fn a_command_run_again_reports_a_move_that_already_waits_for_its_answer() {
+    let unknown = custody("releasing", "releasing", Some("commit_unanswered"));
+    let machines = Machines::new(
+        Script {
+            before: unknown.clone(),
+            after: unknown,
+            // Nothing more happens, so no event comes.
+            held: true,
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let (text, code) = screen(&machines.run());
+    assert_eq!(
+        text,
+        format!(
+            "A move of fix-login to mac-mini is running; following it.\n\
+             Not known yet whether mac-mini took the session: it did not answer.\n\
+             \x20 The session is paused here and settles by itself once mac-mini answers. \
+             Nothing to do.\n\
+             \x20 Only if mac-mini is gone for good: pohunek session take-back {SESSION}\n"
+        )
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
 fn an_interrupted_watch_leaves_the_move_running() {
     let machines = Machines::new(
         Script {
@@ -438,4 +472,72 @@ fn an_interrupted_watch_leaves_the_move_running() {
         )
     );
     assert_eq!(watching.wait().expect("the CLI ends").code(), Some(130));
+}
+
+#[test]
+fn work_left_running_is_ended_only_after_a_yes() {
+    let left = "shell command `npm run dev` is still running; wait for it, or end it with the \
+                move (it is not started again)";
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned(&[finding("background_work", left)], &[]))),
+            plan_ending_background: Some(planned(&[], &[])),
+            after: custody("away", "away", None),
+            events: steps(),
+            ..Script::default()
+        },
+        Script {
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let prepared = machines.command();
+    let mut command = CommandBuilder::new(prepared.get_program());
+    command.args(prepared.get_args());
+    command.env_clear();
+    for (name, value) in machines.here.command("true").get_envs() {
+        command.env(name, value.expect("a value"));
+    }
+    command.env("PATH", machines.here.root().join("bin"));
+    command.cwd(prepared.get_current_dir().expect("a directory"));
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a terminal");
+    let mut asked = pty.slave.spawn_command(command).expect("run the CLI");
+    drop(pty.slave);
+    let mut output = pty
+        .master
+        .try_clone_reader()
+        .expect("the terminal\x27s output");
+    let mut input = pty.master.take_writer().expect("the terminal\x27s input");
+    let mut seen = Vec::new();
+    let mut byte = [0_u8];
+    while !seen.ends_with(b"[y/N] ") {
+        assert_ne!(output.read(&mut byte).expect("output"), 0, "no question");
+        seen.push(byte[0]);
+    }
+    input.write_all(b"y\n").expect("answer");
+    // The terminal reports an error, not an end, once the CLI left.
+    while let Ok(1) = output.read(&mut byte) {
+        seen.push(byte[0]);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&seen).replace('\r', ""),
+        format!(
+            "Work left running would be lost:\n\
+             \x20 - {left}\n\
+             End it and move? [y/N] y\n\
+             Moving fix-login (claude) to mac-mini.\n\
+             \x20 stopping the agent\n\
+             \x20 sending\n\
+             \x20 handing over\n\
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
+        )
+    );
+    assert!(asked.wait().expect("the CLI ends").success());
 }

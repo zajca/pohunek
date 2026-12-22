@@ -691,3 +691,73 @@ async fn a_lost_answer_to_commit_leaves_the_session_on_the_target_alone() {
 async fn a_commit_that_never_arrives_returns_the_session_to_the_source_alone() {
     a_commit_that_loses(Lost::Request, "request").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_is_named_as_its_overlay_names_it() {
+    let source = Target::new("drive-named-source");
+    let target = Target::new("drive-named-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    idle(&source).await;
+    let driving = driver(&source, &target_id, port);
+    for name in ["Laptop", "peer-b", target_id.as_str()] {
+        let planned = driving
+            .move_session(session(), name, true, false)
+            .await
+            .expect("a plan");
+        assert!(
+            planned.blockers.is_empty(),
+            "{name}: {:?}",
+            planned.blockers
+        );
+    }
+    let unknown = driving
+        .move_session(session(), "desktop", true, false)
+        .await
+        .expect_err("no such target");
+    assert_eq!(unknown.code, "move_peer_not_allowed");
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_taken_back_while_its_handover_is_unanswered() {
+    let source = Target::new("drive-unanswered-source");
+    let target = Target::new("drive-unanswered-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    idle(&source).await;
+    let lossy_port = lossy(port, Lost::Request, &stop).await;
+    let driving = driver(&source, &target_id, lossy_port);
+    let moved = driving
+        .move_session(session(), &target_id, false, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+    assert_eq!(record_of(&source, &moved).step, MoveStep::Releasing);
+
+    // The target is gone: the person takes the session back.
+    source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            SOURCE,
+        )
+        .await
+        .expect("taken back");
+    assert_eq!(
+        custody(&source).map(|held| held.0),
+        Some(CustodyState::Owner)
+    );
+    assert_eq!(record_of(&source, &moved).step, MoveStep::TakenBack);
+    stop.cancel();
+}

@@ -237,6 +237,13 @@ enum Commands {
         json: bool,
     },
 
+    /// Which hosts sessions may move to and come from.
+    #[command(hide = true)]
+    Move {
+        #[command(subcommand)]
+        action: commands::move_hosts::MoveAction,
+    },
+
     /// Manage local PTY-backed sessions.
     Session {
         #[command(subcommand)]
@@ -305,7 +312,7 @@ enum Commands {
     /// List, watch, update, and configure durable agent notifications.
     Notifications {
         #[command(subcommand)]
-        action: NotificationsAction,
+        action: commands::notifications::NotificationsAction,
     },
 
     /// Render provider prompt templates locally.
@@ -535,76 +542,6 @@ enum HostGovernanceAction {
         /// Host name to inspect (an overlay peer name, or `local`).
         host: String,
         /// Emit machine-readable JSON instead of human text.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum NotificationsAction {
-    /// List attention notifications (`agent_blocked`, `approval_required`) on one
-    /// host or across reachable hosts.
-    ///
-    /// Turn ends are not notifications: wait for them with `pohunek session wait`.
-    List {
-        /// Include local plus all reachable hosts discovered by the local daemon.
-        #[arg(long, conflicts_with = "host")]
-        all_hosts: bool,
-        /// Alias for `--status unread`.
-        #[arg(long, conflicts_with = "status")]
-        unread: bool,
-        /// Filter by lifecycle status.
-        #[arg(long, value_parser = commands::notifications::parse_notification_status)]
-        status: Option<protocol::NotificationStatus>,
-        /// Filter by notification kind.
-        #[arg(long, value_parser = commands::notifications::parse_notification_kind)]
-        kind: Option<protocol::NotificationKind>,
-        /// Filter by severity.
-        #[arg(long, value_parser = commands::notifications::parse_notification_severity)]
-        severity: Option<protocol::NotificationSeverity>,
-        /// Filter by agent kind. Applied client-side.
-        #[arg(long, value_parser = commands::notifications::parse_agent_kind)]
-        agent: Option<protocol::RuntimeRef>,
-        /// Filter by notification producer provider.
-        #[arg(long)]
-        provider: Option<String>,
-        /// Filter by linked session id.
-        #[arg(long)]
-        session: Option<String>,
-        /// Maximum number of records to return.
-        #[arg(long)]
-        limit: Option<u32>,
-        /// Pagination cursor returned by a previous list call.
-        #[arg(long)]
-        cursor: Option<String>,
-        /// Emit machine-readable JSON instead of a table.
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Watch notification create/update/delete events.
-    ///
-    /// Filters apply client-side to each record in a create or update event.
-    /// While any filter is set, delete events are dropped: they carry only the
-    /// notification id, so they cannot be matched.
-    Watch {
-        /// Include local plus all reachable hosts discovered by the local daemon.
-        #[arg(long, conflicts_with = "host")]
-        all_hosts: bool,
-        /// Alias for `--status unread`.
-        #[arg(long, conflicts_with = "status")]
-        unread: bool,
-        /// Only records whose status in the event is this lifecycle status
-        /// (`deleted` is refused: deletions carry no record to match).
-        #[arg(long, value_parser = commands::notifications::parse_watch_status)]
-        status: Option<protocol::NotificationStatus>,
-        /// Only records of this notification kind.
-        #[arg(long, value_parser = commands::notifications::parse_notification_kind)]
-        kind: Option<protocol::NotificationKind>,
-        /// Only records linked to this session id.
-        #[arg(long)]
-        session: Option<String>,
-        /// Emit machine-readable JSON event lines instead of human text.
         #[arg(long)]
         json: bool,
     },
@@ -1049,33 +986,9 @@ enum DaemonAction {
 
 #[derive(Debug, Subcommand)]
 enum SessionAction {
-    /// Move a session to another host. Inside a session or its worktree the
-    /// session need not be named.
-    #[command(hide = true)]
-    Move {
-        /// Host the session moves to, as `pohunek host list` names it.
-        #[arg(value_name = "HOST")]
-        to: String,
-        /// The session, when it is not the one of this directory.
-        session: Option<Target>,
-        /// Show what the move would meet and change nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// End the work the agent left running instead of refusing. That work
-        /// is not started again.
-        #[arg(long)]
-        end_background: bool,
-    },
-
-    /// Own a moved session again when its other host is gone.
-    #[command(hide = true)]
-    TakeBack {
-        /// Session target: `session-id` or `<host>/<session-id>`.
-        target: Target,
-        /// Accept without a question that the other copy may still run.
-        #[arg(long)]
-        yes: bool,
-    },
+    /// Move a session to another host, or take it back.
+    #[command(flatten)]
+    Moving(commands::session_move::MoveCommand),
 
     /// Start a new session.
     New {
@@ -1654,7 +1567,8 @@ impl Commands {
             Commands::Attach { .. }
             | Commands::Bridge
             | Commands::Completions { .. }
-            | Commands::Daemon { .. } => false,
+            | Commands::Daemon { .. }
+            | Commands::Move { .. } => false,
         }
     }
 
@@ -1683,7 +1597,8 @@ impl Commands {
             | Commands::Integration { .. }
             | Commands::Setup { .. }
             | Commands::Prompt { .. }
-            | Commands::Assistant { .. } => false,
+            | Commands::Assistant { .. }
+            | Commands::Move { .. } => false,
         }
     }
 
@@ -1715,7 +1630,8 @@ impl Commands {
             | Commands::Host { .. }
             | Commands::Prompt { .. }
             | Commands::Project { .. }
-            | Commands::Assistant { .. } => false,
+            | Commands::Assistant { .. }
+            | Commands::Move { .. } => false,
         }
     }
 }
@@ -1784,28 +1700,6 @@ impl HostGovernanceAction {
     }
 }
 
-impl NotificationsAction {
-    fn wants_json(&self) -> bool {
-        match self {
-            NotificationsAction::List { json, .. } | NotificationsAction::Watch { json, .. } => {
-                *json
-            }
-        }
-    }
-
-    fn uses_all_hosts(&self) -> bool {
-        match self {
-            NotificationsAction::List { all_hosts, .. }
-            | NotificationsAction::Watch { all_hosts, .. } => *all_hosts,
-        }
-    }
-
-    /// Whether the command is a single-shot read.
-    fn uses_read_budget(&self) -> bool {
-        matches!(self, NotificationsAction::List { .. })
-    }
-}
-
 impl SessionAction {
     fn wants_json(&self) -> bool {
         match self {
@@ -1829,7 +1723,7 @@ impl SessionAction {
             | SessionAction::Diff { json, .. } => *json,
             SessionAction::Retention { action } => action.wants_json(),
             SessionAction::Recovery(action) => action.wants_json(),
-            SessionAction::Move { .. } | SessionAction::TakeBack { .. } => false,
+            SessionAction::Moving(_) => false,
         }
     }
 }
@@ -1943,6 +1837,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             commands::health::run(&host, &paths, json).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Move { action } => action.run(&Paths::resolve()?).await,
         Commands::Session { action } => {
             let paths = Paths::resolve()?;
             // A retention sweep can complete with a partial failure, which only a
@@ -2288,25 +2183,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     )
                     .await?;
                 }
-                SessionAction::Move {
-                    to,
-                    session,
-                    dry_run,
-                    end_background,
-                } => {
-                    let host = effective_host(&global_host, session.as_ref());
-                    let args = commands::session_move::MoveArgs {
-                        to,
-                        session,
-                        dry_run,
-                        end_background,
-                    };
-                    exit = commands::session_move::run_move(&host, &paths, args).await?;
-                }
-                SessionAction::TakeBack { target, yes } => {
-                    let host = effective_host(&global_host, Some(&target));
-                    exit =
-                        commands::session_move::run_take_back(&host, &paths, &target, yes).await?;
+                SessionAction::Moving(action) => {
+                    exit = action.run(&global_host, &paths).await?;
                 }
                 SessionAction::Recovery(action) => {
                     if !action.run(&global_host, &paths).await? {
@@ -2677,7 +2555,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let paths = Paths::resolve()?;
             let host = effective_host(&global_host, None);
             match action {
-                NotificationsAction::List {
+                commands::notifications::NotificationsAction::List {
                     all_hosts,
                     unread,
                     status,
@@ -2709,7 +2587,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     )
                     .await?;
                 }
-                NotificationsAction::Watch {
+                commands::notifications::NotificationsAction::Watch {
                     all_hosts,
                     unread,
                     status,
@@ -2942,7 +2820,8 @@ fn command_line_hosts(cli: &Cli) -> Vec<&str> {
         | Commands::Integration { .. }
         | Commands::Notifications { .. }
         | Commands::Project { .. }
-        | Commands::Assistant { .. } => vec![global],
+        | Commands::Assistant { .. }
+        | Commands::Move { .. } => vec![global],
     }
 }
 
@@ -2963,12 +2842,8 @@ fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&
         | SessionAction::Metadata { target, .. }
         | SessionAction::Rename { target, .. }
         | SessionAction::Adopt { target, .. }
-        | SessionAction::Diff { target, .. }
-        | SessionAction::TakeBack { target, .. } => vec![target_host(target, global)],
-        SessionAction::Move {
-            session: Some(session),
-            ..
-        } => vec![target_host(session, global)],
+        | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
+        SessionAction::Moving(action) => action.hosts(global),
         SessionAction::Recovery(action) => action.hosts(global),
         SessionAction::Wait { target, .. } if !target.is_empty() => target
             .iter()
