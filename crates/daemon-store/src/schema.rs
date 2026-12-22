@@ -150,6 +150,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         from: 24,
         apply: migrate_v24_to_v25,
     },
+    Migration {
+        from: 25,
+        apply: migrate_v25_to_v26,
+    },
 ];
 
 /// Schema the [`legacy_binding`] step upgrades from.
@@ -372,6 +376,13 @@ fn migrate_v23_to_v24(_record: &mut Map<String, Value>) {}
 /// A record written under schema 24 holds neither, so no script of it is
 /// allowed. The step changes nothing.
 fn migrate_v24_to_v25(_record: &mut Map<String, Value>) {}
+
+/// Schema 25 to 26: a session may record the sandbox it runs in, and a project
+/// may require one (#2933).
+///
+/// A record written under schema 25 holds neither: its session runs on the
+/// host and its project requires nothing. The step changes nothing.
+fn migrate_v25_to_v26(_record: &mut Map<String, Value>) {}
 
 /// Removes the fork keys from one native launch spec.
 #[expect(

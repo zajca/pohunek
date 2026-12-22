@@ -87,6 +87,7 @@ const SHAPE_SNAPSHOTS: &[(u32, &str)] = &[
     (23, include_str!("fixtures/shape/schema-23.txt")),
     (24, include_str!("fixtures/shape/schema-24.txt")),
     (25, include_str!("fixtures/shape/schema-25.txt")),
+    (26, include_str!("fixtures/shape/schema-26.txt")),
 ];
 
 /// A profile revision: 64 lowercase hex digits.
