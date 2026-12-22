@@ -114,6 +114,8 @@ import type {
   SessionSetMetadataParams,
   SessionSetMetadataResult,
   SessionStopResult,
+  SessionTakeBackParams,
+  SessionTakeBackResult,
   SessionWaitParams,
   SessionWaitResult,
   SessionWaitTurnParams,
@@ -189,6 +191,7 @@ export interface Methods {
   "session.search": { params: SessionSearchParams; output: SessionSearchResult };
   "session.set_metadata": { params: SessionSetMetadataParams; output: SessionSetMetadataResult };
   "session.stop": { params: SessionId; output: SessionStopResult };
+  "session.take_back": { params: SessionTakeBackParams; output: SessionTakeBackResult };
   "session.wait": { params: SessionWaitParams; output: SessionWaitResult };
   "session.wait_turn": { params: SessionWaitTurnParams; output: SessionWaitTurnResult };
   "subscribe": { params: null; output: JsonValue };
@@ -261,6 +264,7 @@ export const METHOD_NAMES = [
   "session.search",
   "session.set_metadata",
   "session.stop",
+  "session.take_back",
   "session.wait",
   "session.wait_turn",
   "subscribe",

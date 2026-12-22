@@ -816,6 +816,7 @@ fn session_minimal() -> SessionInfo {
         children: None,
         placement: None,
         output_force_closed: false,
+        custody: None,
         metadata: BTreeMap::new(),
         created_at: CREATED_AT.to_owned(),
         updated_at: UPDATED_AT.to_owned(),
@@ -937,6 +938,18 @@ fn session_full() -> SessionInfo {
         children: None,
         placement: None,
         output_force_closed: true,
+        custody: Some(Box::new(protocol::SessionCustody {
+            state: protocol::CustodyState::Away,
+            epoch: 2,
+            peer: Some(protocol::HostRef {
+                host_id: "h-1".to_owned(),
+                overlay: "netbird".to_owned(),
+                peer_id: "peer-1".to_owned(),
+                label: "desk".to_owned(),
+            }),
+            move_step: Some(protocol::MoveStep::Away),
+            reason: Some("committed".to_owned()),
+        })),
         metadata,
         spawned_by: Some(SpawnedBy {
             session_id: SessionId("s-spawner-fixture".to_owned()),

@@ -197,6 +197,10 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub holder: Option<PackageId>,
+    /// The host that owns the session, on `session_moved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub owner_host: Option<crate::HostRef>,
 }
 
 /// How a process ended abnormally: exactly one of the fields is set.
@@ -950,6 +954,52 @@ impl ProtocolError {
             ErrorClass::Runtime,
             "session_adopt_refused",
             format!("the session cannot be given that parent (reason={reason})"),
+            None,
+        )
+    }
+
+    /// The canonical `runtime/session_moving` error: a move of the session is
+    /// running or its outcome is unknown, so this host may neither start it nor
+    /// give it input.
+    #[must_use]
+    pub fn session_moving() -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_moving",
+            "the session is being moved to another host",
+            Some("wait for the move to finish, or take the session back".to_owned()),
+        )
+    }
+
+    /// The canonical `runtime/session_moved` error: another host owns the
+    /// session, or two hosts claim it and a person has to decide. `peer` is the
+    /// other host of the latest move, carried in the details.
+    #[must_use]
+    pub fn session_moved(peer: Option<&crate::HostRef>) -> Self {
+        let mut error = Self::new(
+            ErrorClass::Runtime,
+            "session_moved",
+            "the session is not owned by this host",
+            Some("run the command on the host that owns the session".to_owned()),
+        );
+        error.details = peer.map(|peer| {
+            Box::new(ErrorDetails {
+                owner_host: Some(peer.clone()),
+                ..ErrorDetails::default()
+            })
+        });
+        error
+    }
+
+    /// The canonical `runtime/session_take_back_refused` error.
+    ///
+    /// `reason` is `not_moved`, `move_running` or `unconfirmed`.
+    #[must_use]
+    pub fn session_take_back_refused(reason: &'static str) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_take_back_refused",
+            format!("the session cannot be taken back (reason={reason})"),
             None,
         )
     }

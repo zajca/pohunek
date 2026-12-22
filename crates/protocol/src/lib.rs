@@ -28,6 +28,7 @@ mod capabilities;
 mod command;
 pub mod compat;
 mod condition;
+mod custody;
 mod decimal;
 mod detection;
 mod discovery;
@@ -81,6 +82,10 @@ pub use capabilities::{
 pub use command::{CommandErrorKind, CommandRunParams, CommandRunResult};
 #[doc(inline)]
 pub use condition::{SessionCondition, SessionRecovery};
+#[doc(inline)]
+pub use custody::{
+    CustodyState, HostRef, MoveStep, SessionCustody, SessionTakeBackParams, SessionTakeBackResult,
+};
 #[doc(inline)]
 pub use decimal::{
     ActivityRevision, BackgroundRevision, DecimalWireError, OutputOffset, ProcessStartIdentity,

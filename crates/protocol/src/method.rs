@@ -38,9 +38,9 @@ use crate::{
     SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
     SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
     SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
-    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
-    SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
-    WorktreeRemoveParams, WorktreeRemoveResult,
+    SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams, SessionTakeBackResult,
+    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
+    SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -244,6 +244,15 @@ method_table!(
     SessionAdoptResult,
     "SessionAdoptParams",
     "SessionAdoptResult";
+
+    /// Return the ownership of a moved session to this host.
+    SessionTakeBack,
+    SESSION_TAKE_BACK,
+    "session.take_back",
+    SessionTakeBackParams,
+    SessionTakeBackResult,
+    "SessionTakeBackParams",
+    "SessionTakeBackResult";
 
     /// Create an attach stream for a session.
     SessionAttach,

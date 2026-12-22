@@ -1,0 +1,149 @@
+//! Ownership of a session across hosts.
+//!
+//! A session has one owning host. The ownership epoch grows by one at each
+//! commit of a move and at each take-back, and the custody state says what the
+//! host that holds a record may do with its copy.
+
+// Rust guideline compliant 2026-06-26
+
+use serde::{Deserialize, Serialize};
+
+use crate::{SessionId, SessionInfo};
+
+/// What a host may do with its copy of a session.
+///
+/// Only [`Self::Owner`] may start the session or give it input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "CustodyState.ts"))]
+pub enum CustodyState {
+    /// This host owns the session.
+    Owner,
+    /// A move is running and nothing that could start the target was sent.
+    Fenced,
+    /// A commit may have been sent; the outcome is unknown.
+    Releasing,
+    /// The target confirmed that it owns the session.
+    Away,
+    /// Another host holds a higher epoch; this copy is stopped.
+    Superseded,
+    /// Two hosts claim the same epoch; a person decides.
+    Conflict,
+    /// A state a newer daemon reports. It permits nothing.
+    #[serde(rename = "unknown", skip_deserializing)]
+    Unknown,
+}
+
+crate::tolerant_enum!(CustodyState);
+
+/// Persisted step of one move, on the source or on the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "MoveStep.ts"))]
+pub enum MoveStep {
+    /// Source: the owner is asked to approve.
+    Requested,
+    /// Source: waiting for the agent's turn to end.
+    Waiting,
+    /// Source: input is refused.
+    Fenced,
+    /// Source: the agent is being stopped.
+    Stopping,
+    /// Source: the data to send is fixed.
+    Captured,
+    /// Source and target: the target has verified the data.
+    Staged,
+    /// Source: the commit is being sent.
+    Releasing,
+    /// Source: the target owns the session.
+    Away,
+    /// Source: the move ended and this host still owns the session.
+    RolledBack,
+    /// Source: a person took the session back.
+    TakenBack,
+    /// Target: data is arriving.
+    Staging,
+    /// Target: this host owns the session.
+    Committed,
+    /// Target: the launch is under way.
+    Starting,
+    /// Target: the agent runs.
+    Running,
+    /// Target: the agent runs and its first screen asks something.
+    NeedsAttention,
+    /// Target: the agent did not start; this host owns the session.
+    StartFailed,
+    /// Target: this move will never commit here.
+    Revoked,
+    /// A step a newer daemon reports.
+    #[serde(rename = "unknown", skip_deserializing)]
+    Unknown,
+}
+
+crate::tolerant_enum!(MoveStep);
+
+/// A host taking part in a move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HostRef.ts"))]
+pub struct HostRef {
+    /// Stable id the host reports about itself.
+    pub host_id: String,
+    /// Overlay the host is reached over.
+    pub overlay: String,
+    /// The overlay's identity of the host.
+    pub peer_id: String,
+    /// Display name.
+    pub label: String,
+}
+
+/// Custody of a session as clients see it.
+///
+/// A session without this key is owned by the answering host and never moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionCustody.ts"))]
+pub struct SessionCustody {
+    /// What the answering host may do with its copy.
+    pub state: CustodyState,
+    /// Ownership epoch; of two hosts that report one session, the higher wins.
+    pub epoch: u64,
+    /// The other host of the latest move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub peer: Option<HostRef>,
+    /// Step of the latest move on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub move_step: Option<MoveStep>,
+    /// Why the latest move stands where it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<String>,
+}
+
+/// Parameters of `session.take_back`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionTakeBackParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct SessionTakeBackParams {
+    /// Session whose ownership returns to this host.
+    pub session_id: SessionId,
+    /// The caller accepts that the other copy may still run until it learns of
+    /// the take-back, and that work done there is not included.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub confirm: bool,
+}
+
+/// Result of `session.take_back`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionTakeBackResult.ts"))]
+pub struct SessionTakeBackResult {
+    /// The session as this host owns it.
+    pub session: SessionInfo,
+}

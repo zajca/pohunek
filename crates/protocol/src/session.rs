@@ -4089,6 +4089,11 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
     pub output_force_closed: bool,
+    /// Which host owns the session, when it was ever part of a move. Absent for
+    /// a session this host has owned since it was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub custody: Option<Box<crate::SessionCustody>>,
     /// Metadata set at creation or updated via `session.set_metadata`.
     /// Owner-controlled; must not contain secrets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -5126,6 +5131,7 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            custody: None,
             metadata: BTreeMap::new(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             updated_at: "2026-01-01T00:00:00Z".to_owned(),

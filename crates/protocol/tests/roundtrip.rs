@@ -148,6 +148,7 @@ fn running_shell_session(exit_code: Option<i32>) -> SessionInfo {
         children: None,
         placement: None,
         output_force_closed: false,
+        custody: None,
         metadata: BTreeMap::new(),
         created_at: "2026-06-17T10:00:00Z".to_owned(),
         updated_at: "2026-06-17T10:01:00Z".to_owned(),
@@ -6259,6 +6260,7 @@ fn error_details_appear_only_on_command_failed_and_stay_forward_compatible() {
             fetched_commit: None,
             source_ref: None,
             holder: None,
+            owner_host: None,
         }))
     );
 
