@@ -1,6 +1,7 @@
 //! Launch-target resolution (project / in-place / worktree) and PTY registration.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::Path;
 
 use pohunek_worker_protocol::{
     read_frame, DaemonId, Dimensions, FrameKind, Initialize, InitializeLimits, InputPolicy,
@@ -1003,6 +1004,7 @@ impl SessionRegistry {
             ended_at: None,
             exit_code: None,
             agent_options: snapshot.agent_options.clone(),
+            sandbox: None,
         };
         // The rights are read once, before any runtime exists, so every record
         // of this launch carries the snapshot its entry will hold.
@@ -1232,6 +1234,7 @@ impl SessionRegistry {
             ended_at: None,
             exit_code: None,
             agent_options: snapshot.agent_options.clone(),
+            sandbox: None,
         };
 
         let entry = SessionEntry {
@@ -1629,7 +1632,7 @@ impl SessionRegistry {
                 super::WorkerError::Rejected {
                     code: pohunek_worker_protocol::ControlCode::LaunchCwdMissing,
                     ..
-                } => super::launch_cwd_missing_error(
+                } => launch_cwd_missing_error(
                     &launch_cwd,
                     // The metadata store lives directly in the data directory.
                     self.inner
@@ -1683,6 +1686,31 @@ impl SessionRegistry {
             }),
         })
     }
+}
+
+/// The refusal of a launch whose working directory does not exist. The hint
+/// names the directory; the assistant working directory also names the
+/// command that creates it.
+fn launch_cwd_missing_error(cwd: &Path, assistant_workdir: Option<&Path>) -> ProtocolError {
+    let mut hint = format!(
+        "the working directory {} does not exist; nothing was started",
+        cwd.display()
+    );
+    // `Path` equality compares components, so a `.` or a repeated or trailing
+    // separator in the requested path still names the assistant directory. A
+    // `..` is not folded: after a missing or symlinked component it is not the
+    // lexical parent.
+    if assistant_workdir == Some(cwd) {
+        hint.push_str(
+            "; `pohunek assistant` creates it (run `pohunek assistant setup` first if the assistant is not installed)",
+        );
+    }
+    ProtocolError::new(
+        protocol::ErrorClass::Runtime,
+        "session_cwd_missing",
+        format!("working directory does not exist: {}", cwd.display()),
+        Some(hint),
+    )
 }
 
 struct StartedRuntime {

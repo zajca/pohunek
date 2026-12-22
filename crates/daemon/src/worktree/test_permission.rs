@@ -29,6 +29,7 @@ pub(super) fn allowing(mgr: &WorktreeManager, mut req: WorktreeRequest) -> Workt
         last_used_at: "2026-01-01T00:00:00Z".to_owned(),
         allowed_hooks,
         hooks_notice: None,
+        sandbox_required: false,
     };
     req.project_id = Some(record.id());
     mgr.store

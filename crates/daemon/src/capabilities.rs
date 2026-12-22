@@ -431,6 +431,7 @@ fn capability_snapshot(
         session_new_fetch_ref_supported: true,
         session_new_agent_options_supported: true,
         session_new_skip_repo_hooks_supported: true,
+        session_new_sandbox_supported: false,
         session_attention_isolation_supported: true,
         session_list_tree_filters_supported: true,
         session_retention_selector_supported: true,

@@ -193,6 +193,7 @@ pub(crate) mod remove_tree;
 mod resume;
 mod retention;
 pub(crate) mod rights;
+mod sandbox;
 mod settle;
 mod supervision;
 mod target;
@@ -3913,6 +3914,7 @@ impl SessionRegistry {
         // only in the launch carrier and never reach a record, hook or event.
         let secret_env = std::mem::take(&mut params.secret_env);
         validate_new_params(&params)?;
+        sandbox::admit(&params)?;
         let id = Self::allocate_session_id();
         // Claimed before agent resolution and the executable probe, so an exact
         // replay never fails because a profile changed or a binary went missing.
@@ -9697,6 +9699,7 @@ fn external_session_info(
         ended_at: None,
         exit_code: None,
         agent_options: std::collections::BTreeMap::new(),
+        sandbox: None,
     }
 }
 
@@ -9959,6 +9962,7 @@ fn create_intent_record(
         updated_at: created_at,
         ended_at: None,
         exit_code: None,
+        sandbox: None,
     };
     Ok(SessionRecord {
         schema_version: SESSION_RECORD_SCHEMA_VERSION,
@@ -11026,31 +11030,6 @@ pub(super) fn session_external_read_only(id: &SessionId) -> ProtocolError {
         Some(
             "start the agent through pohunek to attach, send input, resize, or stop it".to_owned(),
         ),
-    )
-}
-
-/// The refusal of a launch whose working directory does not exist. The hint
-/// names the directory; the assistant working directory also names the
-/// command that creates it.
-fn launch_cwd_missing_error(cwd: &Path, assistant_workdir: Option<&Path>) -> ProtocolError {
-    let mut hint = format!(
-        "the working directory {} does not exist; nothing was started",
-        cwd.display()
-    );
-    // `Path` equality compares components, so a `.` or a repeated or trailing
-    // separator in the requested path still names the assistant directory. A
-    // `..` is not folded: after a missing or symlinked component it is not the
-    // lexical parent.
-    if assistant_workdir == Some(cwd) {
-        hint.push_str(
-            "; `pohunek assistant` creates it (run `pohunek assistant setup` first if the assistant is not installed)",
-        );
-    }
-    ProtocolError::new(
-        ErrorClass::Runtime,
-        "session_cwd_missing",
-        format!("working directory does not exist: {}", cwd.display()),
-        Some(hint),
     )
 }
 

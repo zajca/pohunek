@@ -53,4 +53,9 @@ export type ProjectInfo = {
    * The repository hook scripts the owner allowed; absent when none.
    */
   allowed_hooks?: Array<AllowedHook>;
+  /**
+   * Whether the owner requires every session of the project to run in a
+   * sandbox. Omitted from the wire form when false.
+   */
+  sandbox_required?: boolean;
 };

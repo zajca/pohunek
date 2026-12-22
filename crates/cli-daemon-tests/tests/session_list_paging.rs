@@ -84,6 +84,7 @@ async fn start_sessions(
                 fetch_ref: None,
                 agent_options: BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("start a session");

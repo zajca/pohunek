@@ -1090,6 +1090,7 @@ mod tests {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         }
     }
 
@@ -1302,6 +1303,7 @@ mod tests {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create session");
@@ -1399,6 +1401,7 @@ mod tests {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create session");
@@ -1467,6 +1470,7 @@ mod tests {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create shell session");
@@ -1697,6 +1701,7 @@ mod tests {
                         fetch_ref: None,
                         agent_options: std::collections::BTreeMap::new(),
                         skip_repo_hooks: false,
+                        sandbox: false,
                     })
                     .await
             }

@@ -44,8 +44,10 @@ mod project;
 mod recovery;
 mod recovery_note;
 mod runtime_id;
+mod sandbox;
 mod secret_env;
 mod session;
+mod session_diff;
 mod session_tree;
 mod setup;
 mod store;
@@ -110,14 +112,16 @@ pub use error::{
     official_package_id, official_package_install_only_step, official_package_install_step,
     ErrorClass, ErrorDetails, InputNotSubmittedReason, ProcessExit, ProtocolError,
     AGENT_OPTION_CHOICE_MISSING_CODE, GIT_HOOKS_ENV_CONFLICT_CODE, HEARTBEAT_OUT_OF_RANGE_CODE,
-    HOOK_REQUIRED_NOT_ALLOWED_CODE, HOOK_REQUIRED_SKIPPED_CODE,
+    HOOK_REQUIRED_NOT_ALLOWED_CODE, HOOK_REQUIRED_SKIPPED_CODE, SANDBOX_AGENT_UNSUPPORTED_CODE,
+    SANDBOX_NOT_APPLIED_CODE, SANDBOX_REQUIRED_CODE, SANDBOX_UNAVAILABLE_CODE,
     SESSION_ATTENTION_ISOLATION_UNSUPPORTED_CODE, SESSION_LIST_TREE_FILTERS_UNSUPPORTED_CODE,
     SESSION_LOSS_GROUPS_UNSUPPORTED_CODE, SESSION_NEW_AGENT_OPTIONS_UNSUPPORTED_CODE,
     SESSION_NEW_CONTEXT_PIN_UNSUPPORTED_CODE, SESSION_NEW_FETCH_REF_UNSUPPORTED_CODE,
-    SESSION_NEW_REQUEST_ID_UNSUPPORTED_CODE, SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE,
-    SESSION_REMOVE_TREE_UNSUPPORTED_CODE, SESSION_REQUEST_CONFLICT_CODE,
-    SESSION_REQUEST_IN_PROGRESS_CODE, SESSION_RETENTION_SELECTOR_UNSUPPORTED_CODE,
-    SESSION_SEARCH_UNSUPPORTED_CODE, SUBSCRIBE_HEARTBEAT_UNSUPPORTED_CODE,
+    SESSION_NEW_REQUEST_ID_UNSUPPORTED_CODE, SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
+    SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE, SESSION_REMOVE_TREE_UNSUPPORTED_CODE,
+    SESSION_REQUEST_CONFLICT_CODE, SESSION_REQUEST_IN_PROGRESS_CODE,
+    SESSION_RETENTION_SELECTOR_UNSUPPORTED_CODE, SESSION_SEARCH_UNSUPPORTED_CODE,
+    SUBSCRIBE_HEARTBEAT_UNSUPPORTED_CODE,
 };
 #[doc(inline)]
 pub use governance::{
@@ -187,7 +191,6 @@ pub use package::{
     PackageSetEnabledParams, PackageTrust, PackageUninstallParams, PackageUninstallResult,
     PluginIndexApplyParams, PluginIndexApplyResult,
 };
-#[doc(inline)]
 pub use project::{
     ActionSummary, AllowedHook, CandidateLimit, CandidateSessions, CandidateSource,
     ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
@@ -215,6 +218,11 @@ pub use runtime_id::{
     ProfileDigest, RuntimeId, RuntimeIdError, RuntimeRef, MAX_AGENT_RUNTIME_ID_BYTES,
     MAX_COMMAND_NAME_BYTES, MAX_PACKAGE_ID_BYTES, MAX_PACKAGE_VERSION_BYTES,
 };
+pub use sandbox::{
+    SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SandboxResult,
+    SandboxSnapshotState, SandboxTaken, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
+    MAX_SANDBOX_TEXT_BYTES,
+};
 #[doc(inline)]
 pub use secret_env::{
     SessionSecretEnv, SessionSecretEnvError, SECRET_ENV_INVALID_CODE, SECRET_ENV_INVALID_MESSAGE,
@@ -230,28 +238,29 @@ pub use session::{
     RuntimeInventoryStatus, RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId,
     SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
     SessionBackground, SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams,
-    SessionDetachResult, SessionDiffParams, SessionDiffResult, SessionEvent, SessionId,
-    SessionInfo, SessionInitialInput, SessionInitialInputDrop, SessionInitialInputState,
-    SessionInputParams, SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
-    SessionNativeRecoveredEvent, SessionNewParams, SessionNewResult, SessionOutputGap,
-    SessionOutputParams, SessionOutputResult, SessionPlacement, SessionPlacementProcess,
-    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
-    SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
-    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
-    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
-    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
-    SessionResumeResult, SessionRetentionCandidate, SessionRetentionHold, SessionRetentionParams,
-    SessionRetentionPolicy, SessionRetentionReason, SessionRetentionResult, SessionRuntime,
-    SessionRuntimeIdentity, SessionScreenParams, SessionScreenResult, SessionSearchHit,
-    SessionSearchParams, SessionSearchResult, SessionSearchSkip, SessionSearchSkipReason,
-    SessionSetMetadataParams, SessionSetMetadataResult, SessionState, SessionStopResult,
-    SessionTreeKeepReason, SessionTreeOutcome, SessionTreeRemoval, SessionWaitParams,
-    SessionWaitReason, SessionWaitResult, SessionWarning, SessionWarningKind, SpawnedBy,
-    SubagentInfo, SubagentLifecycle, SubagentStateEvent, TerminalCursor, TerminalDimensions,
-    TerminalDimensionsError, UnconfirmedProcess, WorktreeSource, ATTENTION_CHILDREN_ISOLATE,
-    ATTENTION_CHILDREN_METADATA_KEY, MAX_CLIENT_REQUEST_ID_BYTES, MAX_RETENTION_SELECTOR_IDS,
-    MAX_SESSION_REMOVE_TREE_SESSIONS,
+    SessionDetachResult, SessionEvent, SessionId, SessionInfo, SessionInitialInput,
+    SessionInitialInputDrop, SessionInitialInputState, SessionInputParams, SessionInputResult,
+    SessionInputWait, SessionListFilter, SessionListParams, SessionNativeRecoveredEvent,
+    SessionNewParams, SessionNewResult, SessionOutputGap, SessionOutputParams, SessionOutputResult,
+    SessionPlacement, SessionPlacementProcess, SessionReadFormat, SessionReadParams,
+    SessionReadResult, SessionReadSource, SessionReleaseAgentParams, SessionReleaseAgentResult,
+    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
+    SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
+    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
+    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionCandidate,
+    SessionRetentionHold, SessionRetentionParams, SessionRetentionPolicy, SessionRetentionReason,
+    SessionRetentionResult, SessionRuntime, SessionRuntimeIdentity, SessionScreenParams,
+    SessionScreenResult, SessionSearchHit, SessionSearchParams, SessionSearchResult,
+    SessionSearchSkip, SessionSearchSkipReason, SessionSetMetadataParams, SessionSetMetadataResult,
+    SessionState, SessionStopResult, SessionTreeKeepReason, SessionTreeOutcome, SessionTreeRemoval,
+    SessionWaitParams, SessionWaitReason, SessionWaitResult, SessionWarning, SessionWarningKind,
+    SpawnedBy, SubagentInfo, SubagentLifecycle, SubagentStateEvent, TerminalCursor,
+    TerminalDimensions, TerminalDimensionsError, UnconfirmedProcess, WorktreeSource,
+    ATTENTION_CHILDREN_ISOLATE, ATTENTION_CHILDREN_METADATA_KEY, MAX_CLIENT_REQUEST_ID_BYTES,
+    MAX_RETENTION_SELECTOR_IDS, MAX_SESSION_REMOVE_TREE_SESSIONS,
 };
+#[doc(inline)]
+pub use session_diff::{SessionDiffParams, SessionDiffResult};
 #[doc(inline)]
 pub use session_tree::{SessionTree, TreeNode};
 #[doc(inline)]

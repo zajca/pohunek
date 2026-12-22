@@ -110,6 +110,7 @@ fn capabilities(runtimes: Vec<AgentRuntime>) -> HostCapabilities {
         session_new_skip_repo_hooks_supported: false,
         session_claim_ownership_supported: false,
         attach_default_ownership: None,
+        session_new_sandbox_supported: false,
     }
 }
 

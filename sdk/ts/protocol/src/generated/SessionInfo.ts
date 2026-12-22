@@ -15,6 +15,7 @@ import type { SessionId } from "./SessionId";
 import type { SessionInitialInput } from "./SessionInitialInput";
 import type { SessionPlacement } from "./SessionPlacement";
 import type { SessionRuntime } from "./SessionRuntime";
+import type { SessionSandbox } from "./SessionSandbox";
 import type { SessionState } from "./SessionState";
 import type { SessionWarning } from "./SessionWarning";
 import type { SpawnedBy } from "./SpawnedBy";
@@ -297,6 +298,13 @@ export type SessionInfo = {
    * restart keep it. Omitted from the wire form when false.
    */
   skip_repo_hooks?: boolean;
+  /**
+   * The sandbox the session runs in, for its whole life; absent for a
+   * session on the host. While it is present, [`Self::cwd`] is a path
+   * inside the machine. Boxed, because `SessionInfo` is held across many
+   * awaits and most sessions have none.
+   */
+  sandbox?: SessionSandbox;
   /**
    * Nearest flagged ancestor isolating this session's attention, set only
    * on `session.list` responses. `Some` names the ancestor carrying

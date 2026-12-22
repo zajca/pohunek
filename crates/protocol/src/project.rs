@@ -173,6 +173,11 @@ pub struct ProjectInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<AllowedHook>>"))]
     pub allowed_hooks: Vec<AllowedHook>,
+    /// Whether the owner requires every session of the project to run in a
+    /// sandbox. Omitted from the wire form when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub sandbox_required: bool,
 }
 
 /// Parameters for `project.list`.

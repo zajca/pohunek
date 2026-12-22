@@ -225,6 +225,7 @@ pub(super) fn params() -> SessionNewParams {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     }
 }
 
@@ -34307,7 +34308,6 @@ async fn managed_search_skips_a_worker_that_predates_output_search() {
     .await
     .expect("negotiate below the search version");
     assert_reconnect_transition_applied(&registry, &created.id, &identity, &previous).await;
-
     let search_params = protocol::SessionSearchParams::new(
         "needle".to_owned(),
         vec![created.id.clone()],

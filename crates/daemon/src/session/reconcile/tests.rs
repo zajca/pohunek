@@ -2263,6 +2263,7 @@ async fn replacement_registry_preserves_native_recovery_binding() {
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         attach_ownership: None,
+        sandbox: None,
     };
     let store_path = root.join("data/metadata.jsonl");
     let store = Store::new(store_path.clone());
@@ -2735,6 +2736,7 @@ async fn replacement_registry_allocates_a_new_ulid_session_id() {
             fetch_ref: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
         })
         .await
         .expect("create after daemon replacement");
@@ -3856,6 +3858,7 @@ fn identity_record() -> SessionRecord {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         },
         recovery: Some(ResumeBinding {
             spawned_by: None,
@@ -5455,6 +5458,7 @@ fn shell_params(cwd: &Path) -> SessionNewParams {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     }
 }
 
@@ -14143,6 +14147,7 @@ mod running_loss {
                     fetch_ref: None,
                     agent_options: std::collections::BTreeMap::new(),
                     skip_repo_hooks: false,
+                    sandbox: false,
                 })
                 .await
                 .expect("create a supervised session");
@@ -18607,7 +18612,6 @@ async fn the_upgrade_preflight_is_never_more_optimistic_than_reconciliation() {
             reconcile_live: true,
         },
     ];
-
     let mut staying = std::collections::BTreeSet::new();
     for (with_plan, case) in cases
         .into_iter()
@@ -19003,7 +19007,6 @@ async fn the_upgrade_preflight_is_never_more_optimistic_than_reconciliation() {
 async fn the_upgrade_preflight_fails_closed_when_identity_processes_cannot_be_inspected() {
     use super::upgrade_preflight::{run, PreflightInputs};
     use pohunek_service_config::preflight::Verdict;
-
     let root = temp_root();
     let runtime_root = root.join("runtime/workers");
     let session_id = DIFFERENTIAL_SESSION;
@@ -19061,13 +19064,11 @@ async fn the_upgrade_preflight_fails_closed_when_identity_processes_cannot_be_in
             .find(|session| session.session_id == session_id)
             .expect("the session is judged")
     };
-
     let readable = verdict(&RetryInspector::default());
     let unreadable_table = RetryInspector::default();
     unreadable_table.fail_descendants(true);
     let unreadable = verdict(&unreadable_table);
     task.abort();
-
     assert!(
         !readable.code.starts_with("identity_process_") && !readable.code.contains("child"),
         "{readable:?}"
@@ -19165,7 +19166,6 @@ async fn finishing_a_worker_task_ends_its_connection_handlers() {
     std::fs::remove_dir_all(session_directory).expect("remove the journal directory");
 
     task.finish().await;
-
     assert!(
         controller.acknowledge_terminal().await.is_err(),
         "a finished worker answers no request"

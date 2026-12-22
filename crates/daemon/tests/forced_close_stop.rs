@@ -457,6 +457,7 @@ impl Scenario {
                     fetch_ref: None,
                     agent_options: std::collections::BTreeMap::new(),
                     skip_repo_hooks: false,
+                    sandbox: false,
                 })
                 .await
                 .expect("create the session")

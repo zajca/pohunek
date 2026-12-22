@@ -492,6 +492,10 @@ pub struct ProjectRecord {
     /// Digest of the set of scripts the last "hooks are off" notice named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks_notice: Option<String>,
+    /// Whether the owner requires every session of the project to run in a
+    /// sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_required: bool,
 }
 
 impl ProjectRecord {

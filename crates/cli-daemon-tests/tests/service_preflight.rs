@@ -356,6 +356,7 @@ fn session_info() -> SessionInfo {
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         attach_ownership: None,
+        sandbox: None,
     }
 }
 

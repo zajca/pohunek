@@ -96,6 +96,7 @@ async fn create(registry: &SessionRegistry, env: &TestEnv, name: &str) -> Sessio
             fetch_ref: None,
             agent_options: BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
         })
         .await
         .expect("create the session");

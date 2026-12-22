@@ -50,6 +50,7 @@ export const ClientErrorCode = {
   SessionNewFetchRefUnsupported: "session_new_fetch_ref_unsupported",
   SessionNewAgentOptionsUnsupported: "session_new_agent_options_unsupported",
   SessionNewSkipRepoHooksUnsupported: "session_new_skip_repo_hooks_unsupported",
+  SessionNewSandboxUnsupported: "session_new_sandbox_unsupported",
   SessionAttentionIsolationUnsupported: "session_attention_isolation_unsupported",
   SessionListTreeFiltersUnsupported: "session_list_tree_filters_unsupported",
   SessionRetentionSelectorUnsupported: "session_retention_selector_unsupported",
@@ -85,6 +86,7 @@ export type ClientErrorKind =
   | "sessionNewFetchRefUnsupported"
   | "sessionNewAgentOptionsUnsupported"
   | "sessionNewSkipRepoHooksUnsupported"
+  | "sessionNewSandboxUnsupported"
   | "sessionAttentionIsolationUnsupported"
   | "sessionListTreeFiltersUnsupported"
   | "sessionRetentionSelectorUnsupported"
@@ -422,6 +424,25 @@ export class ClientError extends Error {
       protocolError(
         ClientErrorClass.Daemon,
         ClientErrorCode.SessionNewSkipRepoHooksUnsupported,
+        msg,
+        "upgrade the daemon, then retry",
+      ),
+    );
+  }
+
+  /**
+   * The daemon does not advertise `session_new_sandbox_supported`, so it would
+   * drop `sandbox` silently and start the agent on the host.
+   */
+  public static sessionNewSandboxUnsupported(host: string | undefined): ClientError {
+    const target = daemonTarget(host);
+    const msg = `${target} cannot run sandboxed sessions; nothing was sent`;
+    return new ClientError(
+      "sessionNewSandboxUnsupported",
+      msg,
+      protocolError(
+        ClientErrorClass.Daemon,
+        ClientErrorCode.SessionNewSandboxUnsupported,
         msg,
         "upgrade the daemon, then retry",
       ),

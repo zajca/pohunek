@@ -1589,6 +1589,7 @@ where
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
     exchange(
         framed,
@@ -3174,6 +3175,7 @@ where
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
     let created: protocol::SessionNewResult = call(
         framed,
@@ -6541,7 +6543,6 @@ async fn a_frozen_trusted_arg_is_withheld_from_an_untrusted_resume() {
         call(&mut local, method::SESSION_RESUME, json!(created)).await;
     let argv = printed_argv(&mut local, &resumed.session.id).await;
     assert!(!carries_trust_arg(&argv), "{argv:?}");
-
     let _: protocol::SessionStopResult =
         call(&mut local, method::SESSION_STOP, json!(resumed.session.id)).await;
     drop(local);
@@ -7016,7 +7017,6 @@ async fn a_runtime_without_trusted_args_records_the_launch_checkout_and_logs_not
         json!(dir)
     );
     assert_eq!(failure_lines(&log, &dir), 0);
-
     let _: protocol::SessionStopResult =
         call(&mut local, method::SESSION_STOP, json!(created)).await;
     drop(local);

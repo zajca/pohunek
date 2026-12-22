@@ -530,6 +530,7 @@ mod tests {
             session_new_skip_repo_hooks_supported: false,
             session_claim_ownership_supported: false,
             attach_default_ownership: None,
+            session_new_sandbox_supported: false,
         };
         let output = render_capabilities_human("host-b", &caps);
         assert!(output.contains("host host-b capabilities"));
@@ -609,6 +610,7 @@ mod tests {
             session_new_skip_repo_hooks_supported: false,
             session_claim_ownership_supported: false,
             attach_default_ownership: None,
+            session_new_sandbox_supported: false,
         };
         let output = render_capabilities_human("host-b", &caps);
         assert!(output

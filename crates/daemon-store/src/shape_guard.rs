@@ -43,8 +43,9 @@ use persisted_shape::{
 };
 use protocol::{
     AgentActivity, AllowedHook, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource,
-    ProjectSource, RepoHookKind, RuntimeState, SessionInfo, SessionState, SessionWarningKind,
-    StateSource, SubagentLifecycle,
+    ProjectSource, RepoHookKind, RuntimeState, SandboxAttestation, SandboxKind, SandboxNetwork,
+    SandboxProvider, SandboxResult, SandboxSnapshotState, SessionInfo, SessionSandbox,
+    SessionState, SessionWarningKind, StateSource, SubagentLifecycle,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -193,7 +194,8 @@ fn project_json() -> Value {
         "added_at": "2026-01-01T00:00:00Z",
         "last_used_at": "2026-01-01T00:00:01Z",
         "allowed_hooks": [{"event": "post-create", "sha256": "ab12"}],
-        "hooks_notice": "cd34"
+        "hooks_notice": "cd34",
+        "sandbox_required": true
     })
 }
 
@@ -333,7 +335,33 @@ fn session_json_with(recovery: &Value) -> Value {
     record["info"]["ended_at"] = json!("2026-01-01T00:00:01Z");
     record["info"]["agent_options"] = json!({"model": "sonnet"});
     record["info"]["skip_repo_hooks"] = json!(true);
+    record["info"]["sandbox"] = sandbox_json();
     record
+}
+
+/// A sandbox with every field set.
+fn sandbox_json() -> Value {
+    json!({
+        "provider": "firecracker",
+        "kind": "vm",
+        "network": "public",
+        "attestation": "channel",
+        "login": "openai",
+        "image": "ab12",
+        "base_commit": "cd34",
+        "branch": "sandbox/one",
+        "result": {
+            "commit": "ef56",
+            "snapshot_state": "failed",
+            "snapshot": "0a1b",
+            "snapshot_failure": "disk full",
+            "exported_at": "2026-01-01T00:00:00Z",
+            "left_out": ["dep/x"],
+            "left_out_omitted": 2
+        },
+        "fully_exported": true,
+        "taken": {"commit": "ef56", "snapshot": "0a1b"}
+    })
 }
 
 /// Fails to compile when a persisted struct gains, loses or renames a field.
@@ -411,10 +439,44 @@ fn assert_every_field_is_reviewed(
         last_used_at: _,
         allowed_hooks,
         hooks_notice: _,
+        sandbox_required: _,
     } = project;
     let _: &ProjectSource = source;
     for AllowedHook { event, sha256: _ } in allowed_hooks {
         let _: &RepoHookKind = event;
+    }
+    if let Some(SessionSandbox {
+        provider,
+        kind,
+        network,
+        attestation,
+        login: _,
+        image: _,
+        base_commit: _,
+        branch: _,
+        result,
+        fully_exported: _,
+        taken: _,
+    }) = session.info.sandbox.as_deref()
+    {
+        let _: (
+            &SandboxProvider,
+            &SandboxKind,
+            &SandboxNetwork,
+            &SandboxAttestation,
+        ) = (provider, kind, network, attestation);
+        if let Some(SandboxResult {
+            commit: _,
+            snapshot_state,
+            snapshot: _,
+            snapshot_failure: _,
+            exported_at: _,
+            left_out: _,
+            left_out_omitted: _,
+        }) = result
+        {
+            let _: &SandboxSnapshotState = snapshot_state;
+        }
     }
     let SessionRecord {
         schema_version: _,
@@ -528,6 +590,7 @@ fn assert_every_field_is_reviewed(
         metadata: _,
         spawned_by: _,
         skip_repo_hooks: _,
+        sandbox: _,
         attention_isolated_by: _,
         created_at: _,
         updated_at: _,
@@ -788,6 +851,26 @@ fn persisted_enums() -> Vec<EnumEntry> {
         ),
     );
     add(
+        own("session.info.sandbox.provider"),
+        unit_values!(SandboxProvider: Firecracker; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.kind"),
+        unit_values!(SandboxKind: Vm; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.network"),
+        unit_values!(SandboxNetwork: Public, List; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.result.snapshot_state"),
+        unit_values!(SandboxSnapshotState: Clean, Taken, Failed; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.attestation"),
+        unit_values!(SandboxAttestation: Channel; skip Unknown),
+    );
+    add(
         own("worktree.status"),
         unit_values!(WorktreeStatus: Active, Merged, Deleted),
     );
@@ -910,6 +993,17 @@ const ABSOLUTE_FREE: &[&str] = &[
     "session.info.agent",
     "session.info.agent_base",
     "session.info.cwd",
+    "session.info.sandbox.login",
+    "session.info.sandbox.image",
+    "session.info.sandbox.base_commit",
+    "session.info.sandbox.branch",
+    "session.info.sandbox.result.commit",
+    "session.info.sandbox.result.snapshot",
+    "session.info.sandbox.result.snapshot_failure",
+    "session.info.sandbox.result.exported_at",
+    "session.info.sandbox.result.left_out[]",
+    "session.info.sandbox.taken.commit",
+    "session.info.sandbox.taken.snapshot",
     "session.info.runtime.runtime_generation",
     "session.info.runtime.worker_id",
     "session.info.runtime.worker_instance_id",

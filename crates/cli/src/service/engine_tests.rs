@@ -900,6 +900,7 @@ fn session(id: &str, name: Option<&str>) -> SessionInfo {
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         attach_ownership: None,
+        sandbox: None,
     }
 }
 
@@ -13199,7 +13200,6 @@ async fn a_removed_unit_skips_masked_drop_ins_and_reads_a_spaced_environment_fil
     assert_eq!(job.value, MANAGER_PATH);
     unit.drop_ins_on_disk.clear();
     drop(keep);
-
     let dir = pohunek_test_support::tempdir().expect("scratch directory");
     let spaced = dir.path().join("service vars");
     std::fs::write(&spaced, "FOO=1\n").expect("environment file");

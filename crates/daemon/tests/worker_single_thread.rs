@@ -146,6 +146,7 @@ impl Fixture {
                     fetch_ref: None,
                     agent_options: BTreeMap::new(),
                     skip_repo_hooks: false,
+                    sandbox: false,
                 })
                 .await
                 .expect("create the session")

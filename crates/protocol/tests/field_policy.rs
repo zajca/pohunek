@@ -610,6 +610,7 @@ const ROWS: &[Row] = &[
     row!(SessionDetachParams, Lenient, LENIENT_PARAMS),
     row!(SessionDetachResult, Lenient, LENIENT_RESULT),
     row!(SessionDiffParams, Lenient, LENIENT_PARAMS),
+    row!(SandboxResult, Lenient, LENIENT_RESULT),
     row!(SessionDiffResult, Lenient, LENIENT_RESULT),
     row!(SessionEvent, Lenient, LENIENT_EVENT),
     row!(SessionInputParams, Lenient, LENIENT_PARAMS),

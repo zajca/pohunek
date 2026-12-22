@@ -2443,6 +2443,7 @@ fn new_params(args: &NewArgs) -> Result<SessionNewParams, CliError> {
         fetch_ref: args.fetch_ref.clone(),
         agent_options: args.agent_options.clone(),
         skip_repo_hooks: args.skip_repo_hooks,
+        sandbox: false,
     })
 }
 
@@ -2835,7 +2836,6 @@ fn render_list_table(sessions: &[(&SessionInfo, u32)]) -> String {
         .max()
         .unwrap_or(0)
         .max("ACTIVITY".len());
-
     let mut output = String::new();
     let _ = writeln!(
         output,
@@ -3270,7 +3270,6 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         .max()
         .unwrap_or(0)
         .max("FIELD".len());
-
     let mut output = String::new();
     let _ = writeln!(output, "{:<width$}  VALUE", "FIELD");
     for (field, value) in &rows {
@@ -3812,6 +3811,7 @@ mod tests {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         }
     }
 

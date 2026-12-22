@@ -11,6 +11,7 @@ mod overlay_config;
 mod paging;
 mod recover;
 mod resolution_notes;
+mod session_new_gate;
 mod ssh;
 mod transport;
 

@@ -146,6 +146,7 @@ impl ProjectManager {
                         last_used_at: now.clone(),
                         allowed_hooks: Vec::new(),
                         hooks_notice: None,
+                        sandbox_required: false,
                     },
                 };
                 // Explicit overrides win over the preserved/default values.
@@ -444,6 +445,7 @@ fn to_info(record: &ProjectRecord) -> ProjectInfo {
         added_at: record.added_at.clone(),
         last_used_at: record.last_used_at.clone(),
         allowed_hooks: record.allowed_hooks.clone(),
+        sandbox_required: record.sandbox_required,
     }
 }
 

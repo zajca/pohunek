@@ -77,6 +77,8 @@ struct FingerprintView<'a> {
     agent_options: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     skip_repo_hooks: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sandbox: bool,
 }
 
 /// The fingerprint of `params`, or `None` for a request without a key: the
@@ -116,6 +118,7 @@ pub(super) fn request_fingerprint(
         fetch_ref,
         agent_options,
         skip_repo_hooks,
+        sandbox,
     } = params;
     let mut secret_env_names: Vec<&str> = secret_env.names().collect();
     secret_env_names.sort_unstable();
@@ -138,6 +141,7 @@ pub(super) fn request_fingerprint(
         fetch_ref: fetch_ref.as_ref(),
         agent_options,
         skip_repo_hooks: *skip_repo_hooks,
+        sandbox: *sandbox,
     };
     let bytes = serde_json::to_vec(&view).map_err(|_error| {
         ProtocolError::bad_request("session.new: the parameters cannot be fingerprinted")

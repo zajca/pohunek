@@ -1245,6 +1245,7 @@ fn session_params_in(cwd: PathBuf) -> SessionNewParams {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     }
 }
 
@@ -1271,6 +1272,7 @@ fn session_params_for_agent(agent: &RuntimeRef, cwd: PathBuf) -> SessionNewParam
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     }
 }
 
@@ -1302,6 +1304,7 @@ fn session_params_for_worktree(
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     }
 }
 
@@ -10764,14 +10767,12 @@ async fn session_wait_answers_a_pipelined_request_after_the_wait() {
         spawn_server_with_config(&socket, "0.0.0", single_waiter_registry_config()).await;
     let mut control = connect(&socket).await;
     let session = create_session(&mut control, &socket).await;
-
     let mut held = hold_only_waiter_slot(&socket, &session.id, "held-wait", stop_wait_line).await;
     let pipelined = Request::make("pipelined-health", method::DAEMON_HEALTH, Value::Null);
     held.send(serde_json::to_string(&pipelined).expect("serialize health"))
         .await
         .expect("send the pipelined request");
     stop_session(&mut control, &session.id).await;
-
     let mut replies = Vec::new();
     for _ in 0..2 {
         let reply = wait::guard("a reply on the pipelined connection", held.next())
@@ -10791,7 +10792,6 @@ async fn session_wait_answers_a_pipelined_request_after_the_wait() {
     assert_eq!(wait["session"]["state"], "stopped");
     let health = ok_payload(replies.next().expect("the pipelined reply"));
     assert_eq!(health["status"], "ok");
-
     let _ = shutdown.send(());
     let _ = handle.await;
 }
