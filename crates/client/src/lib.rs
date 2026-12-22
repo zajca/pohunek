@@ -6,6 +6,7 @@ mod discovery;
 mod error;
 mod integration;
 mod local_socket;
+mod move_part;
 mod notifications;
 mod overlay_config;
 mod paging;

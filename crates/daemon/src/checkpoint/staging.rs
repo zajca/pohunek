@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use pohunek_platform::filesystem::TrustedDir;
 use pohunek_service_config::MoveLimits;
 
-use super::{hash_reader, validate_id, ContentError};
+use super::{hash_reader, sha256_hex, validate_id, ContentError, Manifest};
 
 /// Name of the bundle part.
 pub const BUNDLE_PART: &str = "bundle";
@@ -81,18 +81,58 @@ fn check_part_name(name: &str) -> Result<(), ContentError> {
 /// Total size of the regular files below `path`, links not followed, and the
 /// newest modification time.
 fn measure(path: &Path) -> std::io::Result<(u64, SystemTime)> {
-    let metadata = std::fs::symlink_metadata(path)?;
+    // Parts are renamed and scratch directories removed while this walks: what
+    // vanished holds nothing.
+    let gone = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => Ok((0, SystemTime::UNIX_EPOCH)),
+        _ => Err(error),
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return gone(error),
+    };
     let mut newest = metadata.modified()?;
     if !metadata.is_dir() {
         return Ok((metadata.len(), newest));
     }
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => return gone(error),
+    };
     let mut total = 0_u64;
-    for entry in std::fs::read_dir(path)? {
+    for entry in entries {
         let (size, modified) = measure(&entry?.path())?;
         total = total.saturating_add(size);
         newest = newest.max(modified);
     }
     Ok((total, newest))
+}
+
+/// Bytes the moves below the staging root `root` hold or have announced, the
+/// move `move_id` aside. An absent root holds none.
+pub(crate) fn claimed_elsewhere(root: &Path, move_id: &str) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut claimed = 0_u64;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == move_id {
+            continue;
+        }
+        let (held, _) = measure(&entry.path())?;
+        let announced = std::fs::read(entry.path().join("manifest"))
+            .ok()
+            .and_then(|bytes| {
+                let manifest = Manifest::decode(&bytes, &sha256_hex(&bytes)).ok()?;
+                Some(manifest.parts_size().saturating_add(bytes.len() as u64))
+            })
+            .unwrap_or(0);
+        claimed = claimed.saturating_add(held.max(announced));
+    }
+    Ok(claimed)
 }
 
 impl Staging {
@@ -125,6 +165,24 @@ impl Staging {
             staging: self.clone(),
             path,
         })
+    }
+
+    /// Refuses a move of `size` bytes that passes the limit of one move, or
+    /// leaves too little beside what the other moves hold or have announced.
+    ///
+    /// # Errors
+    ///
+    /// `limit_exceeded` or an I/O failure.
+    pub(crate) fn check_claim(&self, move_id: &str, size: u64) -> Result<(), ContentError> {
+        if size > self.limits.max_move_bytes {
+            return Err(over_limit("the move"));
+        }
+        let claimed = claimed_elsewhere(&self.root, move_id)
+            .map_err(ContentError::io("measure the staging area"))?;
+        if claimed.saturating_add(size) > self.limits.max_staging_bytes {
+            return Err(over_limit("the staging area"));
+        }
+        Ok(())
     }
 
     /// Removes every move directory that has not changed for the configured

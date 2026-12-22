@@ -12,3 +12,5 @@
   admitted peer daemons.
 - `[transfer.trust]` says where an agent records a trusted folder; the move
   preflight reads it and answers `folder_trust_missing` or `folder_trust_unknown`.
+- `handover.open` and a second connection carry a move's manifest and parts to the
+  target, resumable after a cut.

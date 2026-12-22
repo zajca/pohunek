@@ -9,4 +9,6 @@ pub mod admission;
 pub mod allow_list;
 pub mod repository;
 #[cfg(test)]
+mod stream_tests;
+#[cfg(test)]
 mod tests;

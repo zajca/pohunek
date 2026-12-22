@@ -283,6 +283,42 @@ impl Manifest {
         Ok((bytes, digest))
     }
 
+    /// The size and digest the manifest names for the part `name`.
+    #[must_use]
+    pub fn part(&self, name: &str) -> Option<(u64, &str)> {
+        if name == super::BUNDLE_PART {
+            return Some((self.code.bundle.size, &self.code.bundle.sha256));
+        }
+        self.conversation
+            .parts
+            .iter()
+            .enumerate()
+            .find(|(index, _)| super::conversation::part_name(*index) == name)
+            .map(|(_, part)| (part.size, part.sha256.as_str()))
+    }
+
+    /// Size of the largest part the manifest names.
+    #[must_use]
+    pub fn largest_part(&self) -> u64 {
+        self.conversation
+            .parts
+            .iter()
+            .fold(self.code.bundle.size, |largest, part| {
+                largest.max(part.size)
+            })
+    }
+
+    /// Bytes of every part the manifest names.
+    #[must_use]
+    pub fn parts_size(&self) -> u64 {
+        self.conversation
+            .parts
+            .iter()
+            .fold(self.code.bundle.size, |total, part| {
+                total.saturating_add(part.size)
+            })
+    }
+
     /// Reads `bytes` as the manifest whose digest is `sha256`.
     ///
     /// # Errors

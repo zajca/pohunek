@@ -6,12 +6,12 @@
 
 // Rust guideline compliant 2026-06-26
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use protocol::{
-    ErrorClass, HandoverCheckParams, HandoverResolveParams, HandoverResolveResult,
-    HandoverSupersedeParams, HandoverSupersedeResult, HostRef, MoveAllowSourceParams,
-    MoveAllowTargetParams, MoveSendEntry, ProtocolError, Request, Response,
+    ErrorClass, HandoverCheckParams, HandoverOpenParams, HandoverOutcome, HandoverResolveParams,
+    HandoverResolveResult, HandoverSupersedeParams, HandoverSupersedeResult, HostRef,
+    MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry, ProtocolError, Request, Response,
 };
 
 use super::util::{error_value, ok_value, parse_params};
@@ -61,23 +61,47 @@ pub(super) async fn handle_move_allow_source(request: &Request, state: &DaemonSt
 pub(super) async fn handle_handover_check(request: &Request, state: &DaemonState) -> Response {
     let checked = async {
         let params = parse_params::<HandoverCheckParams>(request)?;
-        admitted_source(state, &params.source_host_id).await?;
+        admitted_move_source(state, &params.source_host_id).await?;
         let own = own_host_id(state)?;
-        let root = state.move_staging_root.clone().ok_or_else(|| {
+        let root = move_staging_root(state)?;
+        state.sessions.preflight_incoming(&params, own, &root).await
+    };
+    respond(request, checked.await)
+}
+
+/// `handover.open`: one part a move is about to send. It needs the live
+/// allow-list, like the check.
+pub(super) async fn handle_handover_open(request: &Request, state: &DaemonState) -> Response {
+    let opened = async {
+        let params = parse_params::<HandoverOpenParams>(request)?;
+        let source = admitted_move_source(state, &params.source_host_id).await?;
+        let root = move_staging_root(state)?;
+        state
+            .sessions
+            .open_incoming_part(&params, source, root)
+            .await
+    };
+    respond(request, opened.await)
+}
+
+/// The directory of the move data of this daemon.
+pub(in crate::api) fn move_staging_root(state: &DaemonState) -> Result<PathBuf, ProtocolError> {
+    state
+        .move_staging_root
+        .as_deref()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
             ProtocolError::new(
                 ErrorClass::Daemon,
                 "move_config_unavailable",
                 "this daemon has no directory for move data",
                 None,
             )
-        })?;
-        state.sessions.preflight_incoming(&params, own, &root).await
-    };
-    respond(request, checked.await)
+        })
 }
 
 /// Who is calling, when the live allow-list admits it.
-async fn admitted_source(
+pub(in crate::api) async fn admitted_move_source(
     state: &DaemonState,
     source_host_id: &str,
 ) -> Result<HostRef, ProtocolError> {
@@ -107,6 +131,20 @@ pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonSta
             .sessions
             .resolve_incoming_move(&params.session_id, &params.move_id, params.epoch_to, source)
             .await?;
+        if outcome == Some(HandoverOutcome::Revoked) {
+            // The answer is durable: the source gets it whatever becomes of
+            // the staged data, which expires if it stays.
+            let discarded = match move_staging_root(state) {
+                Ok(root) => state.sessions.discard_incoming(&params.move_id, root).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = discarded {
+                tracing::warn!(
+                    code = %error.code,
+                    "the staged data of a revoked move was not removed"
+                );
+            }
+        }
         Ok(HandoverResolveResult { outcome })
     };
     respond(request, resolved.await)

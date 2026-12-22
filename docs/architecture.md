@@ -2613,6 +2613,13 @@ overlays must list. An overlay that cannot be read refuses the call. The
 allow-list is written on the local control socket only, because every overlay
 caller carries owner rights.
 
+A move's content travels on its own connections (`handover.open`), not in
+control lines. The target records the move before it stores a byte, takes the
+manifest first, and accepts only the parts the manifest names, so it refuses a
+move above the `[move]` limits before the upload. The stream ids are apart from
+attach ids, and redeeming one checks the caller's overlay identity and the live
+list again. A part that stops arriving stays for a resume.
+
 `handover.resolve` and `handover.supersede` are also served, without a listing,
 to the peer the record of that move names, with equal `HostId` and overlay peer
 id: removing a host does not strand the moves already made with it.

@@ -69,6 +69,7 @@ pub use snapshot::{
     inspect, release_refs, snapshot, target_haves, Inspection, Snapshot, SnapshotRequest, TreeState,
 };
 #[doc(inline)]
+pub(crate) use staging::claimed_elsewhere;
 pub use staging::{Area, PartWriter, Received, Staging, BUNDLE_PART};
 
 use std::fmt::Write as _;
@@ -163,14 +164,14 @@ impl ContentError {
         }
     }
 
-    fn refused(code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn refused(code: &'static str, detail: impl Into<String>) -> Self {
         Self::Refused {
             code,
             detail: detail.into(),
         }
     }
 
-    fn io(action: &'static str) -> impl FnOnce(std::io::Error) -> Self {
+    pub(crate) fn io(action: &'static str) -> impl FnOnce(std::io::Error) -> Self {
         move |source| Self::Io { action, source }
     }
 }
@@ -179,7 +180,7 @@ impl ContentError {
 const ID_LENGTH: std::ops::RangeInclusive<usize> = 8..=128;
 
 /// Whether `id` is safe as one path component and one git ref component.
-fn validate_id(id: &str, what: &'static str) -> Result<(), ContentError> {
+pub(crate) fn validate_id(id: &str, what: &'static str) -> Result<(), ContentError> {
     let plain = ID_LENGTH.contains(&id.len())
         && id
             .bytes()
@@ -205,7 +206,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 of `bytes` as lower-case hex.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 

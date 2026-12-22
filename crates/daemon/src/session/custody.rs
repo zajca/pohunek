@@ -155,7 +155,7 @@ fn move_error(message: impl Into<String>) -> ProtocolError {
 }
 
 /// Whether two references name the same host; the label is display only.
-fn same_host(left: &HostRef, right: &HostRef) -> bool {
+pub(super) fn same_host(left: &HostRef, right: &HostRef) -> bool {
     left.host_id == right.host_id && left.overlay == right.overlay && left.peer_id == right.peer_id
 }
 
@@ -773,7 +773,10 @@ impl SessionRegistry {
             }))
     }
 
-    async fn find_move(&self, move_id: &str) -> Result<Option<MoveRecord>, ProtocolError> {
+    pub(super) async fn find_move(
+        &self,
+        move_id: &str,
+    ) -> Result<Option<MoveRecord>, ProtocolError> {
         let move_id = move_id.to_owned();
         self.with_store(move |store| store.load_move(&move_id))
             .await

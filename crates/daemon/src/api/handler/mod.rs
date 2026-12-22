@@ -22,6 +22,7 @@ mod command;
 mod daemon;
 mod governance;
 mod handover;
+pub(super) use handover::{admitted_move_source, move_staging_root};
 mod host;
 mod integration;
 mod notification;
@@ -654,6 +655,7 @@ async fn handle_negotiated(
         method::MOVE_ALLOW_TARGET => handover::handle_move_allow_target(request, state).await,
         method::MOVE_ALLOW_SOURCE => handover::handle_move_allow_source(request, state).await,
         method::HANDOVER_CHECK => handover::handle_handover_check(request, state).await,
+        method::HANDOVER_OPEN => handover::handle_handover_open(request, state).await,
         method::HANDOVER_RESOLVE => handover::handle_handover_resolve(request, state).await,
         method::HANDOVER_SUPERSEDE => handover::handle_handover_supersede(request, state).await,
         method::SESSION_LIST => session::handle_session_list(request, &state.sessions).await,

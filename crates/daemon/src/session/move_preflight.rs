@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use protocol::{
     HandoverCheckParams, HandoverCheckResult, MoveFinding, MoveRequestedBy, MoveTargetLimits,
-    ProjectInfo, ProtocolError,
+    ProjectInfo, ProtocolError, SessionId,
 };
 use tokio::sync::Semaphore;
 
@@ -48,26 +48,6 @@ pub(crate) fn launch_args_digest(args: &[String]) -> String {
         let _ = write!(digest, "{byte:02x}");
     }
     digest
-}
-
-/// Bytes the files below `root` hold; an absent directory holds none.
-fn staged_bytes(root: &Path) -> std::io::Result<u64> {
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let mut total = 0_u64;
-    for entry in entries {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        total = total.saturating_add(if kind.is_dir() {
-            staged_bytes(&entry.path())?
-        } else {
-            entry.metadata()?.len()
-        });
-    }
-    Ok(total)
 }
 
 /// Bytes free on the file system that holds `path`, or its nearest existing
@@ -112,6 +92,7 @@ fn create_private(dir: &Path) -> std::io::Result<()> {
 
 /// Blocks a move the limits or the disk of this host cannot take.
 async fn check_space(
+    move_id: &str,
     size: u64,
     limits: pohunek_service_config::MoveLimits,
     staging_root: &Path,
@@ -123,10 +104,12 @@ async fn check_space(
             "the content is larger than this host accepts for one move ([move] in service.toml)",
         );
     }
-    let root = staging_root.to_path_buf();
-    let measured =
-        tokio::task::spawn_blocking(move || Some((staged_bytes(&root).ok()?, free_bytes(&root)?)))
-            .await;
+    let (root, move_id) = (staging_root.to_path_buf(), move_id.to_owned());
+    let measured = tokio::task::spawn_blocking(move || {
+        let used = crate::checkpoint::claimed_elsewhere(&root, &move_id).ok()?;
+        Some((used, free_bytes(&root)?))
+    })
+    .await;
     let Ok(Some((used, free))) = measured else {
         findings.block(
             "staging_unreadable",
@@ -188,7 +171,14 @@ impl SessionRegistry {
         self.check_ownership(params, &mut findings).await?;
         let project = self.check_project(params, &mut findings).await;
         self.check_agent(params, &mut findings).await;
-        check_space(params.size_bytes, limits, staging_root, &mut findings).await;
+        check_space(
+            &params.move_id,
+            params.size_bytes,
+            limits,
+            staging_root,
+            &mut findings,
+        )
+        .await;
         self.check_folder_trust(params, project.as_ref(), &mut findings)
             .await;
         let repo = project.map(|project| project.repo_root);
@@ -221,36 +211,54 @@ impl SessionRegistry {
         params: &HandoverCheckParams,
         findings: &mut Findings,
     ) -> Result<(), ProtocolError> {
-        let session_id = params.session_id.0.clone();
+        for (code, detail) in self
+            .incoming_blockers(&params.session_id, &params.move_id, params.epoch_to)
+            .await?
+        {
+            findings.block(code, detail);
+        }
+        Ok(())
+    }
+
+    /// Why this host cannot take `session_id` at `epoch_to` with the move
+    /// `move_id`: each reason's code and text.
+    pub(super) async fn incoming_blockers(
+        &self,
+        session_id: &SessionId,
+        move_id: &str,
+        epoch_to: u64,
+    ) -> Result<Vec<(&'static str, &'static str)>, ProtocolError> {
+        let mut blockers = Vec::new();
+        let id = session_id.0.clone();
         let owned = self
-            .with_store(move |store| store.highest_owned_epoch(&session_id))
+            .with_store(move |store| store.highest_owned_epoch(&id))
             .await?;
-        if params.epoch_to <= owned {
-            findings.block(
+        if epoch_to <= owned {
+            blockers.push((
                 "epoch_stale",
                 "this host knows the session at this epoch or a higher one",
-            );
+            ));
         }
         let running = self.load_moves().await?.into_iter().any(|record| {
-            record.session_id == params.session_id.0
-                && record.move_id != params.move_id
+            record.session_id == session_id.0
+                && record.move_id != move_id
                 && record.role == MoveRole::Target
                 && record.outcome.is_none()
         });
         if running {
-            findings.block("move_running", "another move of the session is open here");
+            blockers.push(("move_running", "another move of the session is open here"));
         }
         let sessions = self.inner.sessions.read().await;
         // Only a copy another host owns is replaced by a move back.
-        if sessions.get(&params.session_id).is_some_and(|entry| {
+        if sessions.get(session_id).is_some_and(|entry| {
             !matches!(
                 entry.custody.as_deref().map(|custody| custody.state),
                 Some(CustodyState::Away | CustodyState::Superseded)
             )
         }) {
-            findings.block("session_owned_here", "this host holds the session");
+            blockers.push(("session_owned_here", "this host holds the session"));
         }
-        Ok(())
+        Ok(blockers)
     }
 
     /// Whether the agent would ask about the session's worktree, which shares

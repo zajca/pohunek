@@ -68,6 +68,7 @@
 
 use custody::CustodyUse;
 pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
+pub(crate) use move_stream::{content_error, OpenStream, MOVE_STREAM_PREFIX};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -152,6 +153,7 @@ mod create_request;
 mod custody;
 mod detector;
 mod move_preflight;
+mod move_stream;
 use detector::DetectionSnapshot;
 mod diff;
 mod forward;
@@ -1036,6 +1038,8 @@ struct SessionRegistryInner {
     /// [`SessionRegistry::set_metadata`], so a metadata edit is never overwritten
     /// by a record built from an earlier snapshot.
     persist_lock: Mutex<()>,
+    /// The part streams of the moves this host receives.
+    move_streams: move_stream::MoveStreams,
     /// The roots of the `session.remove_tree` cascades in progress, with how
     /// many run on each. A
     /// `session.adopt` of a session inside one of those trees is refused, so
@@ -3259,6 +3263,7 @@ impl SessionRegistry {
                 produced_events,
                 store,
                 persist_lock: Mutex::new(()),
+                move_streams: move_stream::MoveStreams::default(),
                 removing_roots: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 resume_writes_blocked: AtomicBool::new(false),

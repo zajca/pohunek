@@ -47,7 +47,7 @@ const FILE_MODE: u32 = 0o600;
 const COPY_CHUNK: usize = 64 * 1024;
 
 /// The part name of the conversation part at `index`.
-fn part_name(index: usize) -> String {
+pub(super) fn part_name(index: usize) -> String {
     format!("{PART_PREFIX}{index}")
 }
 

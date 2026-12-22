@@ -190,6 +190,12 @@ pub(crate) fn record_attach_refusal(
     );
 }
 
+/// Writes the audit entry of a part stream of a move. The bytes are session
+/// content and are never logged.
+pub(crate) fn record_move_stream(caller: Caller, session: Option<&str>, error_code: Option<&str>) {
+    emit(caller, "handover.stream", session, error_code, (None, None));
+}
+
 /// Writes the audit entry of an attach stream redemption.
 ///
 /// Keys and answers typed on the stream are never logged; the one entry says

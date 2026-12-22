@@ -197,6 +197,67 @@ pub enum MoveRequestedBy {
     Lid,
 }
 
+/// Parameters of `handover.open`: one part a move is about to send. The part
+/// named `manifest` comes first; every other part is one it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverOpenParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct HandoverOpenParams {
+    /// The move.
+    pub move_id: String,
+    /// The session it moves.
+    pub session_id: SessionId,
+    /// Stable id of the calling host.
+    pub source_host_id: String,
+    /// Who asked for the move.
+    pub requested_by: MoveRequestedBy,
+    /// Ownership epoch the commit would establish.
+    pub epoch_to: u64,
+    /// `manifest`, `bundle` or `conversation-<index>`.
+    pub part: String,
+    /// Size of the whole part in bytes.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub size: u64,
+    /// SHA-256 of the whole part, lower-case hex.
+    pub sha256: String,
+    /// Send the part from its start, whatever is already there.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+/// Result of `handover.open`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverOpenResult.ts"))]
+pub struct HandoverOpenResult {
+    /// One-use id of the stream that carries the rest of the part; absent for a
+    /// part that is already complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+    /// Bytes of the part the target holds; the stream starts after them.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub received: u64,
+    /// SHA-256 of those bytes, for the source to compare before it resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Whether the part is complete and verified.
+    pub complete: bool,
+}
+
+/// A line the target answers on a part stream: that it is ready, and then that
+/// the part arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverStreamReply.ts"))]
+pub struct HandoverStreamReply {
+    /// Bytes of the part the target holds.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub received: u64,
+    /// Whether the part is complete and verified.
+    pub complete: bool,
+}
+
 /// Parameters of `handover.check`: what a move would bring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

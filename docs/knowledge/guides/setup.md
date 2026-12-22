@@ -220,8 +220,9 @@ The optional `[move]` table bounds what a session move stages under the
 daemon's state directory: `max_part_bytes = 1073741824` (one bundle or
 conversation file), `max_move_bytes = 4294967296` (one move),
 `max_staging_bytes = 17179869184` (all moves together), `max_age_days = 7`
-(`1..=365`, after which staged data expires) and `git_timeout_ms = 600000`
-(one git command of a move). A byte limit is `1048576..=1099511627776`, and
+(`1..=365`, after which staged data expires), `git_timeout_ms = 600000`
+(one git command of a move) and `stream_idle_timeout_ms = 30000`
+(`1000..=3600000`, silence that ends a part stream). A byte limit is `1048576..=1099511627776`, and
 each of the three is at least the one before it. The writer omits a key while
 it equals its default, so a previous release still reads the file.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how

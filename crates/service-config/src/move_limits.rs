@@ -8,6 +8,7 @@
 //! max_staging_bytes = 17179869184                  # all staged moves together
 //! max_age_days = 7                                 # staged data expires after this
 //! git_timeout_ms = 600000                          # one git command of a move
+//! stream_idle_timeout_ms = 30000                   # silence that ends a part stream
 //! ```
 
 // Rust guideline compliant 2026-12-22
@@ -27,6 +28,9 @@ const AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=365;
 /// Smallest and largest accepted `move.git_timeout_ms`.
 const GIT_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
 
+/// Smallest and largest accepted `move.stream_idle_timeout_ms`.
+const STREAM_IDLE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=3_600_000;
+
 /// Size, age and time limits of session moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoveLimits {
@@ -40,6 +44,8 @@ pub struct MoveLimits {
     pub max_age: Duration,
     /// Longest run of one git command of a move.
     pub git_timeout: Duration,
+    /// Longest silence of the stream that carries a part.
+    pub stream_idle_timeout: Duration,
 }
 
 /// The limits of a host whose `service.toml` names none: a part fits a large
@@ -50,6 +56,7 @@ pub const DEFAULT_MOVE_LIMITS: MoveLimits = MoveLimits {
     max_staging_bytes: 16 << 30,
     max_age: Duration::from_secs(7 * SECONDS_PER_DAY),
     git_timeout: Duration::from_mins(10),
+    stream_idle_timeout: Duration::from_secs(30),
 };
 
 /// The optional `[move]` table: a key is omitted while it equals its default.
@@ -71,6 +78,8 @@ pub(crate) struct RawMoveLimits {
         skip_serializing_if = "is_default_timeout"
     )]
     git_timeout_ms: u64,
+    #[serde(default = "default_idle", skip_serializing_if = "is_default_idle")]
+    stream_idle_timeout_ms: u64,
 }
 
 impl RawMoveLimits {
@@ -88,6 +97,7 @@ impl RawMoveLimits {
             max_staging_bytes: default_staging() + 1,
             max_age_days: default_age() + 1,
             git_timeout_ms: default_timeout() + 1,
+            stream_idle_timeout_ms: default_idle() + 1,
         }
     }
 
@@ -108,6 +118,11 @@ impl RawMoveLimits {
             ),
             ("move.max_age_days", self.max_age_days, AGE_DAYS),
             ("move.git_timeout_ms", self.git_timeout_ms, GIT_TIMEOUT_MS),
+            (
+                "move.stream_idle_timeout_ms",
+                self.stream_idle_timeout_ms,
+                STREAM_IDLE_TIMEOUT_MS,
+            ),
         ] {
             if !range.contains(&value) {
                 return Err(ConfigError::OutOfRange {
@@ -124,6 +139,7 @@ impl RawMoveLimits {
             max_staging_bytes: self.max_staging_bytes,
             max_age: Duration::from_secs(self.max_age_days * SECONDS_PER_DAY),
             git_timeout: Duration::from_millis(self.git_timeout_ms),
+            stream_idle_timeout: Duration::from_millis(self.stream_idle_timeout_ms),
         })
     }
 }
@@ -142,6 +158,7 @@ impl From<MoveLimits> for RawMoveLimits {
             max_staging_bytes: limits.max_staging_bytes,
             max_age_days: limits.max_age.as_secs() / SECONDS_PER_DAY,
             git_timeout_ms: millis(limits.git_timeout),
+            stream_idle_timeout_ms: millis(limits.stream_idle_timeout),
         }
     }
 }
@@ -160,6 +177,9 @@ fn default_age() -> u64 {
 }
 fn default_timeout() -> u64 {
     millis(DEFAULT_MOVE_LIMITS.git_timeout)
+}
+fn default_idle() -> u64 {
+    millis(DEFAULT_MOVE_LIMITS.stream_idle_timeout)
 }
 
 #[expect(
@@ -196,4 +216,11 @@ fn is_default_age(value: &u64) -> bool {
 )]
 fn is_default_timeout(value: &u64) -> bool {
     *value == default_timeout()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_idle(value: &u64) -> bool {
+    *value == default_idle()
 }

@@ -16,14 +16,14 @@ use crate::api::{handle_request, ControlTransport, DaemonState, HealthInfo, Over
 use crate::session::{SessionRegistry, SessionRegistryConfig};
 use crate::store::{MoveOutcome, MoveRecord, MoveRequester, MoveRole};
 
-const CALLER: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7));
+pub(super) const CALLER: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7));
 const OVERLAY: &str = "netbird";
 
 /// An overlay whose visible peers the scenario sets.
 #[derive(Debug)]
-struct ScriptedOverlay {
+pub(super) struct ScriptedOverlay {
     id: OverlayId,
-    peers: Mutex<Vec<DiscoveredPeer>>,
+    pub(super) peers: Mutex<Vec<DiscoveredPeer>>,
     unreadable: std::sync::atomic::AtomicBool,
 }
 
@@ -69,7 +69,7 @@ impl OverlayTransport for ScriptedOverlay {
     }
 }
 
-fn peer(peer_id: Option<&str>, address: IpAddr) -> DiscoveredPeer {
+pub(super) fn peer(peer_id: Option<&str>, address: IpAddr) -> DiscoveredPeer {
     DiscoveredPeer {
         peer_id: peer_id.map(str::to_owned),
         display_name: Some("laptop".to_owned()),
@@ -79,15 +79,42 @@ fn peer(peer_id: Option<&str>, address: IpAddr) -> DiscoveredPeer {
     }
 }
 
-struct Host {
-    overlay: Arc<ScriptedOverlay>,
+pub(super) struct Host {
+    pub(super) overlay: Arc<ScriptedOverlay>,
     local: DaemonState,
-    remote: DaemonState,
-    config: tempfile::TempDir,
+    pub(super) remote: DaemonState,
+    pub(super) config: ConfigDir,
+}
+
+/// The configuration directory of a host, removed with the host that `owned`
+/// it.
+pub(super) struct ConfigDir {
+    path: std::path::PathBuf,
+    owned: Option<tempfile::TempDir>,
+}
+
+impl ConfigDir {
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
 }
 
 impl Host {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        let config = pohunek_test_support::tempdir().expect("config dir");
+        std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private config dir");
+        let path = config.path().to_path_buf();
+        let mut host = Self::at(&path, |_| {});
+        host.config.owned = Some(config);
+        host
+    }
+
+    /// A daemon over the configuration directory `dir`, which the caller owns.
+    pub(super) fn at(
+        dir: &std::path::Path,
+        configure: impl FnOnce(&mut SessionRegistryConfig),
+    ) -> Self {
         let overlay = Arc::new(ScriptedOverlay {
             id: OverlayId::new(OVERLAY).expect("overlay id"),
             peers: Mutex::new(vec![peer(Some("peer-a"), CALLER)]),
@@ -98,15 +125,18 @@ impl Host {
             ConfiguredTransport::new(transport, 18_722).expect("configured overlay")
         ])
         .expect("registry");
-        let config = pohunek_test_support::tempdir().expect("config dir");
-        std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("private config dir");
+        let config = ConfigDir {
+            path: dir.to_path_buf(),
+            owned: None,
+        };
+        let mut registry_config = SessionRegistryConfig {
+            store_path: Some(config.path().join("metadata.jsonl")),
+            ..SessionRegistryConfig::default()
+        };
+        configure(&mut registry_config);
         let local = DaemonState::new(
             HealthInfo::new("test"),
-            SessionRegistry::new(SessionRegistryConfig {
-                store_path: Some(config.path().join("metadata.jsonl")),
-                ..SessionRegistryConfig::default()
-            }),
+            SessionRegistry::new(registry_config),
             Arc::new(crate::governance::HostGovernanceService::open_test()),
             registry,
             OverlaySource::Default,
@@ -125,7 +155,7 @@ impl Host {
         }
     }
 
-    fn write_list(&self, text: &str) {
+    pub(super) fn write_list(&self, text: &str) {
         let path = self.config.path().join("move.toml");
         std::fs::write(&path, text).expect("write move.toml");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -133,7 +163,11 @@ impl Host {
     }
 }
 
-async fn call(state: &DaemonState, method: &str, params: Value) -> Result<Value, String> {
+pub(super) async fn call(
+    state: &DaemonState,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let request = Request::new("r-1", method, params).expect("request");
     handle_request(&request, state)
         .await
