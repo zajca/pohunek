@@ -644,6 +644,85 @@ async fn a_bare_runtime_session_resumed_under_a_disabled_package_is_not_limited(
         .expect("stop the session");
 }
 
+/// A live session of the fixture's bare runtime whose stored record holds an
+/// empty spawn list, as a resume under a disabled package stored it in releases
+/// up to v0.48.0, adopted by a restarted daemon. `checkout` says whether the
+/// record keeps its launch checkout.
+async fn adopted_with_a_stored_closed_list(
+    tag: &str,
+    checkout: bool,
+) -> (Fixture, Package, std::fs::File, SessionId) {
+    let (fixture, package, dir, gate, store_path) = super::tests::session_fixture(tag).await;
+    let id = fixture
+        .registry
+        .create(super::tests::new_params(&dir))
+        .await
+        .expect("create")
+        .id;
+    let store = crate::store::Store::new(store_path);
+    let mut record = store
+        .load_sessions()
+        .expect("load the sessions")
+        .into_iter()
+        .find(|record| record.session_id == id.0)
+        .expect("the session is stored");
+    record.launch_rights = Some(crate::store::LaunchRights {
+        owner_equivalent: false,
+        spawn_profiles: Some(Vec::new()),
+    });
+    let recovery = record.recovery.as_mut().expect("a recovery binding");
+    assert!(recovery.profile_revision.is_none());
+    assert!(recovery.launch_checkout.is_some());
+    if !checkout {
+        recovery.launch_checkout = None;
+    }
+    store.record_session(&record).expect("rewrite the record");
+
+    let restarted = fixture.reopen_with_workers().await;
+    restarted
+        .registry
+        .reconcile_workers()
+        .await
+        .expect("startup reconciliation");
+    (restarted, package, gate, id)
+}
+
+/// The stored list of a bare launch limits nothing, whether the package is
+/// served or not.
+#[tokio::test]
+async fn a_stored_closed_list_does_not_limit_an_adopted_bare_runtime_session() {
+    let (fixture, package, _gate, id) =
+        adopted_with_a_stored_closed_list("rights-stored-closed", true).await;
+    set_enabled(&fixture, &package, false).await;
+    assert_passes_the_gate(&fixture, &id, protocol::method::PROJECT_ADD).await;
+    set_enabled(&fixture, &package, true).await;
+    assert_passes_the_gate(&fixture, &id, protocol::method::PROJECT_ADD).await;
+    assert_passes_the_gate(&fixture, &id, protocol::method::INTEGRATION_INSTALL).await;
+    fixture.registry.stop(&id).await.expect("stop the session");
+}
+
+/// A record without a launch checkout does not prove a bare launch, so its
+/// stored list holds.
+#[tokio::test]
+async fn a_stored_list_without_a_launch_checkout_keeps_its_limit() {
+    let (fixture, _package, _gate, id) =
+        adopted_with_a_stored_closed_list("rights-stored-no-checkout", false).await;
+    assert_limited(&fixture, &id).await;
+    fixture.registry.stop(&id).await.expect("stop the session");
+}
+
+/// A limiting profile file that appears under the runtime's name binds the bare
+/// session, whatever its stored list says.
+#[tokio::test]
+async fn a_profile_file_under_the_runtime_name_still_limits_a_bare_runtime_session() {
+    let (fixture, package, _gate, id) =
+        adopted_with_a_stored_closed_list("rights-stored-shadowed", true).await;
+    let text = package_profile_text(&package, std::path::Path::new("/bin/sh"));
+    fixture.write_profile(RUNTIME, &format!("{text}\n[rights]\nspawn_profiles = []\n"));
+    assert_limited(&fixture, &id).await;
+    fixture.registry.stop(&id).await.expect("stop the session");
+}
+
 /// The text of a profile over the fixture package's runtime.
 fn package_profile_text(package: &Package, script: &std::path::Path) -> String {
     format!(
