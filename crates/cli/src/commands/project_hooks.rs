@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use pohunek_service_config::repo_hooks::{self, Script};
 use protocol::{
-    method, AllowedHook, ErrorClass, HostInspectParams, ProjectAllowHooksParams, ProjectInfo,
-    ProjectListParams, ProjectRevokeHooksParams, ProjectShowParams, ProtocolError, RepoHookKind,
+    method, ErrorClass, HostInspectParams, ProjectAllowHooksParams, ProjectInfo, ProjectListParams,
+    ProjectRevokeHooksParams, ProjectShowParams, ProtocolError, RepoHookKind, RepoHookScript,
 };
 use serde::Serialize;
 
@@ -408,7 +408,7 @@ async fn allow(
     }
     let hooks = scripts
         .into_iter()
-        .map(|Shown { event, sha256, .. }| AllowedHook { event, sha256 })
+        .map(|Shown { event, sha256, .. }| RepoHookScript { event, sha256 })
         .collect();
     let info = client
         .call::<method::ProjectAllowHooks>(ProjectAllowHooksParams {

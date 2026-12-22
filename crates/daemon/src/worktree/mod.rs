@@ -57,6 +57,7 @@ use crate::time::now_rfc3339;
 mod fetch;
 mod fetch_ref;
 mod git_output;
+mod hook_review;
 mod remote;
 mod removal;
 mod repo_hook_permission;
@@ -70,10 +71,12 @@ mod test_permission;
 use fetch::{fetch_origin, FetchedBase};
 pub(crate) use fetch_ref::check_session_fetch_request;
 use fetch_ref::delete_session_fetched_ref;
+pub(crate) use hook_review::{
+    hook_places, LazyFetch, Object as RepositoryObject, RepositoryReader,
+};
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
-pub(crate) use repo_hook_permission::shell_word;
 use repo_hook_permission::RepoHook;
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{

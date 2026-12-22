@@ -573,7 +573,7 @@ const ROWS: &[Row] = &[
     row!(PluginIndexApplyResult, Lenient, LENIENT_RESULT),
     row!(PackageListResult, Lenient, LENIENT_RESULT),
     row!(PackageUninstallResult, Lenient, LENIENT_RESULT),
-    row!(AllowedHook, Lenient, LENIENT_RESULT),
+    row!(RepoHookScript, Lenient, LENIENT_RESULT),
     row!(ProjectActionParams, Lenient, LENIENT_PARAMS),
     row!(ProjectActionResult, Lenient, LENIENT_RESULT),
     row!(ProjectActionsParams, Lenient, LENIENT_PARAMS),

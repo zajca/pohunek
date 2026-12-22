@@ -1331,15 +1331,16 @@ pub(super) async fn allow_repo_hooks(control: &mut Framed<UnixStream, LinesCodec
     );
     let project: protocol::ProjectInfo =
         serde_json::from_value(ok_payload(exchange(control, &request).await)).expect("project");
-    let hooks: Vec<protocol::AllowedHook> = pohunek_service_config::repo_hooks::scripts(repo, repo)
-        .into_iter()
-        .filter_map(|(event, script)| match script {
-            pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
-                Some(protocol::AllowedHook { event, sha256 })
-            }
-            _ => None,
-        })
-        .collect();
+    let hooks: Vec<protocol::RepoHookScript> =
+        pohunek_service_config::repo_hooks::scripts(repo, repo)
+            .into_iter()
+            .filter_map(|(event, script)| match script {
+                pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
+                    Some(protocol::RepoHookScript { event, sha256 })
+                }
+                _ => None,
+            })
+            .collect();
     let request = Request::make(
         "allow-hooks",
         method::PROJECT_ALLOW_HOOKS,

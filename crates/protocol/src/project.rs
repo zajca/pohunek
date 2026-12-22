@@ -107,12 +107,12 @@ impl RepoHookKind {
     }
 }
 
-/// One repository hook script the owner allowed to run.
+/// One repository hook script the owner answered for: its event and content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "AllowedHook.ts"))]
-pub struct AllowedHook {
-    /// The event the script is allowed to run for.
+#[cfg_attr(feature = "ts", ts(export, export_to = "RepoHookScript.ts"))]
+pub struct RepoHookScript {
+    /// The event the script runs for.
     pub event: RepoHookKind,
     /// SHA-256 of the script's bytes, 64 lowercase hex digits.
     pub sha256: String,
@@ -126,7 +126,7 @@ pub struct ProjectAllowHooksParams {
     /// The `<id|label>` reference to resolve.
     pub reference: String,
     /// The scripts to add to the project's permission.
-    pub hooks: Vec<AllowedHook>,
+    pub hooks: Vec<RepoHookScript>,
 }
 
 /// Parameters for `project.revoke_hooks`.
@@ -171,8 +171,8 @@ pub struct ProjectInfo {
     pub last_used_at: String,
     /// The repository hook scripts the owner allowed; absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<AllowedHook>>"))]
-    pub allowed_hooks: Vec<AllowedHook>,
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<RepoHookScript>>"))]
+    pub allowed_hooks: Vec<RepoHookScript>,
 }
 
 /// Parameters for `project.list`.

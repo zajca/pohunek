@@ -3,11 +3,11 @@
 import type { RepoHookKind } from "./RepoHookKind";
 
 /**
- * One repository hook script the owner allowed to run.
+ * One repository hook script the owner answered for: its event and content.
  */
-export type AllowedHook = {
+export type RepoHookScript = {
   /**
-   * The event the script is allowed to run for.
+   * The event the script runs for.
    */
   event: RepoHookKind;
   /**

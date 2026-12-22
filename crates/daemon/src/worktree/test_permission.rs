@@ -11,7 +11,7 @@ pub(super) fn allowing(mgr: &WorktreeManager, mut req: WorktreeRequest) -> Workt
         .into_iter()
         .filter_map(|(event, script)| match script {
             pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
-                Some(protocol::AllowedHook { event, sha256 })
+                Some(protocol::RepoHookScript { event, sha256 })
             }
             _ => None,
         })
@@ -28,7 +28,8 @@ pub(super) fn allowing(mgr: &WorktreeManager, mut req: WorktreeRequest) -> Workt
         added_at: "2026-01-01T00:00:00Z".to_owned(),
         last_used_at: "2026-01-01T00:00:00Z".to_owned(),
         allowed_hooks,
-        hooks_notice: None,
+        declined_hooks: Vec::new(),
+        hooks_takeover: false,
     };
     req.project_id = Some(record.id());
     mgr.store

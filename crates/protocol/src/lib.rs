@@ -189,14 +189,13 @@ pub use package::{
 };
 #[doc(inline)]
 pub use project::{
-    ActionSummary, AllowedHook, CandidateLimit, CandidateSessions, CandidateSource,
-    ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
-    ProjectAddParams, ProjectAllowHooksParams, ProjectCandidate, ProjectCandidatesParams,
-    ProjectCandidatesResult, ProjectInfo, ProjectListFilter, ProjectListParams,
-    ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult,
-    ProjectRenameParams, ProjectRevokeHooksParams, ProjectShowParams, ProjectShowResult,
-    ProjectSource, ProjectWorktree, PromptLayer, ProviderKind, RepoHookKind, WorktreeRemoveParams,
-    WorktreeRemoveResult,
+    ActionSummary, CandidateLimit, CandidateSessions, CandidateSource, ProjectActionParams,
+    ProjectActionResult, ProjectActionsParams, ProjectActionsResult, ProjectAddParams,
+    ProjectAllowHooksParams, ProjectCandidate, ProjectCandidatesParams, ProjectCandidatesResult,
+    ProjectInfo, ProjectListFilter, ProjectListParams, ProjectPromptParams, ProjectPromptResult,
+    ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams, ProjectRevokeHooksParams,
+    ProjectShowParams, ProjectShowResult, ProjectSource, ProjectWorktree, PromptLayer,
+    ProviderKind, RepoHookKind, RepoHookScript, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 #[doc(inline)]
 pub use recovery::{

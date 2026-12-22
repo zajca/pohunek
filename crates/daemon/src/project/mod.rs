@@ -16,28 +16,41 @@ pub mod detect;
 
 pub mod candidates;
 pub(crate) mod config;
+mod hook_takeover;
 
 pub(crate) use config::ProjectConfigResolver;
+pub use hook_takeover::take_over_repo_hooks;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use protocol::{
-    AllowedHook, ErrorClass, ProjectInfo, ProjectListFilter, ProjectShowResult, ProjectSource,
-    ProjectWorktree, ProtocolError, MAX_PROJECT_NAME_BYTES,
+    ErrorClass, ProjectInfo, ProjectListFilter, ProjectShowResult, ProjectSource, ProjectWorktree,
+    ProtocolError, RepoHookScript, MAX_PROJECT_NAME_BYTES,
 };
 
 use crate::store::{ProjectRecord, ProjectResolution, Store, StoreMutation, WorktreeStatus};
 use crate::time::now_rfc3339;
 use crate::worktree::canonical_or_original;
 
-/// Scripts one project's permission holds at most. An older entry is dropped
-/// first: it lets the hooks of long-lived worktrees keep running across many
-/// script changes while the record stays small.
-const MAX_ALLOWED_HOOKS: usize = 64;
+/// Scripts one list of a project's answers holds at most. An older entry is
+/// dropped first: it lets the hooks of long-lived worktrees keep running across
+/// many script changes while the record stays small.
+const MAX_ANSWERED_HOOKS: usize = 64;
 
 use detect::DetectedProject;
+
+/// Adds `hooks` to a list of answers, newest last, and keeps the newest
+/// [`MAX_ANSWERED_HOOKS`].
+fn push_newest(list: &mut Vec<RepoHookScript>, hooks: impl IntoIterator<Item = RepoHookScript>) {
+    for hook in hooks {
+        list.retain(|kept| *kept != hook);
+        list.push(hook);
+    }
+    let excess = list.len().saturating_sub(MAX_ANSWERED_HOOKS);
+    list.drain(..excess);
+}
 
 /// Project store glue: resolve `<id|label>` references and upsert detected/added
 /// projects into the unified [`Store`].
@@ -145,7 +158,8 @@ impl ProjectManager {
                         added_at: now.clone(),
                         last_used_at: now.clone(),
                         allowed_hooks: Vec::new(),
-                        hooks_notice: None,
+                        declined_hooks: Vec::new(),
+                        hooks_takeover: false,
                     },
                 };
                 // Explicit overrides win over the preserved/default values.
@@ -163,30 +177,38 @@ impl ProjectManager {
         Ok(record)
     }
 
-    /// Adds `hooks` to the project's permission, newest last, and keeps the
-    /// newest [`MAX_ALLOWED_HOOKS`].
+    /// Adds `hooks` to the project's permission.
     pub fn allow_hooks(
         &self,
         reference: &str,
-        hooks: Vec<AllowedHook>,
+        hooks: Vec<RepoHookScript>,
     ) -> Result<ProjectInfo, ProtocolError> {
         self.update_record(reference, |record| {
-            for hook in hooks {
-                record.allowed_hooks.retain(|kept| *kept != hook);
-                record.allowed_hooks.push(hook);
-            }
-            let excess = record.allowed_hooks.len().saturating_sub(MAX_ALLOWED_HOOKS);
-            record.allowed_hooks.drain(..excess);
+            push_newest(&mut record.allowed_hooks, hooks);
         })
     }
 
     /// Clears the project's permission.
     pub fn revoke_hooks(&self, reference: &str) -> Result<ProjectInfo, ProtocolError> {
-        self.update_record(reference, |record| {
-            record.allowed_hooks.clear();
-            // The scripts that are off again are worth announcing again.
-            record.hooks_notice = None;
-        })
+        self.update_record(reference, |record| record.allowed_hooks.clear())
+    }
+
+    /// Writes the outcome of a project's takeover: `hooks`, oldest first, join
+    /// the permission and the marker is cleared, in one write. A record without
+    /// the marker is left alone.
+    pub(crate) fn finish_takeover(
+        &self,
+        git_common_dir: &Path,
+        hooks: Vec<RepoHookScript>,
+    ) -> io::Result<()> {
+        self.store
+            .mutate_project(git_common_dir, |existing| {
+                let mut record = existing.filter(|record| record.hooks_takeover)?;
+                push_newest(&mut record.allowed_hooks, hooks);
+                record.hooks_takeover = false;
+                Some(record)
+            })
+            .map(drop)
     }
 
     /// The record with exactly this derived id.
@@ -197,31 +219,6 @@ impl ProjectManager {
             .map_err(store_error)?
             .into_iter()
             .find(|project| project.id() == id))
-    }
-
-    /// Records `digest` as the set of off scripts last announced. `true` when
-    /// there is a set and it differs from the recorded one.
-    pub fn announce_hooks(
-        &self,
-        record: &ProjectRecord,
-        digest: Option<String>,
-    ) -> Result<bool, ProtocolError> {
-        if record.hooks_notice == digest {
-            return Ok(false);
-        }
-        let mut changed = false;
-        self.store
-            .mutate_project(&record.git_common_dir, |existing| {
-                let mut current = existing?;
-                if current.hooks_notice == digest {
-                    return None;
-                }
-                changed = digest.is_some();
-                current.hooks_notice = digest;
-                Some(current)
-            })
-            .map_err(store_error)?;
-        Ok(changed)
     }
 
     /// Edits the record `reference` names under the store's write lock.

@@ -366,12 +366,17 @@ fn migrate_v22_to_v23(_record: &mut Map<String, Value>) {}
 /// always did. The step changes nothing.
 fn migrate_v23_to_v24(_record: &mut Map<String, Value>) {}
 
-/// Schema 24 to 25: a project record may hold the owner's repository hook
-/// permission and the set of scripts its last notice announced.
+/// Schema 24 to 25: a project record holds the owner's answers on repository
+/// hook scripts (`allowed_hooks`, `declined_hooks`).
 ///
-/// A record written under schema 24 holds neither, so no script of it is
-/// allowed. The step changes nothing.
-fn migrate_v24_to_v25(_record: &mut Map<String, Value>) {}
+/// A record written under schema 24 holds neither. The step marks it with
+/// `hooks_takeover`, so the daemon takes over the scripts the project already
+/// uses before any hook can fire.
+fn migrate_v24_to_v25(record: &mut Map<String, Value>) {
+    if record.get("kind").and_then(Value::as_str) == Some("project") {
+        record.insert("hooks_takeover".to_owned(), Value::Bool(true));
+    }
+}
 
 /// Removes the fork keys from one native launch spec.
 #[expect(
@@ -887,7 +892,15 @@ mod tests {
             .collect();
         for (after, mut before) in raw_lines(&path).into_iter().zip(before) {
             before["schema_version"] = serde_json::json!(STORE_SCHEMA_VERSION);
-            assert_eq!(after, before, "only the version stamp changes");
+            // A project record of a schema without hook permissions awaits
+            // the takeover.
+            if before["kind"] == "project" {
+                before["hooks_takeover"] = true.into();
+            }
+            assert_eq!(
+                after, before,
+                "only the version stamp and the marker change"
+            );
         }
         let bindings = store.load_resume().expect("load after migration");
         assert!(

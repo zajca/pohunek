@@ -707,6 +707,9 @@ async fn run() -> Result<(), DaemonError> {
     };
     let (sessions, shutdown_plan, memory_runtime) =
         build_session_registry(config, &store_path, &paths, mode).await?;
+    // Before a worker is adopted or a request served, so no hook can fire
+    // ahead of the permission it needs.
+    pohunek_daemon::project::take_over_repo_hooks(&sessions).await;
     let tasks = DaemonShutdown::new(shutdown_plan);
     // Load the durable retention policy before anything can sweep: a corrupt or
     // unsafely-permissioned document must fail startup rather than silently
