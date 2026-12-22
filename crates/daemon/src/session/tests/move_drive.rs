@@ -520,3 +520,141 @@ async fn a_source_that_dies_after_sending_takes_the_session_back_from_the_target
 async fn a_source_that_dies_after_the_target_committed_stays_away() {
     a_source_that_dies_at(Halt::Committed, "committed").await;
 }
+
+/// What the network loses of a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The request never reaches the target.
+    Request,
+    /// The target commits and its answer never arrives.
+    Answer,
+}
+
+/// Relays the source's connections to `target`, losing `lost` of the commit.
+async fn lossy(target: u16, lost: Lost, stop: &CancellationToken) -> u16 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const COMMIT: &[u8] = b"\"handover.commit\"";
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((source, _address)) = accepted else {
+                break;
+            };
+            let Ok(target) = TcpStream::connect((Ipv4Addr::LOCALHOST, target)).await else {
+                continue;
+            };
+            let (mut from_source, mut to_source) = source.into_split();
+            let (mut from_target, mut to_target) = target.into_split();
+            let asked = Arc::new(AtomicBool::new(false));
+            let asking = Arc::clone(&asked);
+            tokio::spawn(async move {
+                let mut bytes = vec![0; 64 * 1024];
+                while let Ok(read @ 1..) = from_source.read(&mut bytes).await {
+                    if bytes[..read]
+                        .windows(COMMIT.len())
+                        .any(|part| part == COMMIT)
+                    {
+                        asking.store(true, Ordering::SeqCst);
+                        if lost == Lost::Request {
+                            break;
+                        }
+                    }
+                    if to_target.write_all(&bytes[..read]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut bytes = vec![0; 64 * 1024];
+                while let Ok(read @ 1..) = from_target.read(&mut bytes).await {
+                    if asked.load(Ordering::SeqCst)
+                        || to_source.write_all(&bytes[..read]).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Moves a live agent over a network that loses `lost` of the commit, and lets
+/// the source ask what became of it.
+async fn a_commit_that_loses(lost: Lost, tag: &str) {
+    let source = Target::new(&format!("lost-{tag}-source"));
+    let target = Target::new(&format!("lost-{tag}-target"));
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    idle(&source).await;
+    let lossy_port = lossy(port, lost, &stop).await;
+
+    let driving = driver(&source, &target_id, lossy_port);
+    let moved = driving
+        .move_session(session(), &target_id, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+    // Without an answer nobody runs the session here.
+    assert_eq!(record_of(&source, &moved).step, MoveStep::Releasing);
+    assert!(!running(&source).await, "{lost:?}: runs while unsettled");
+
+    let settler = Settler::new(
+        source.registry.clone(),
+        PeerLinks::new(overlays("peer-b", IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+        SOURCE.to_owned(),
+    );
+    wait_until("the move to settle", || async {
+        (!Box::pin(settler.pass()).await).then_some(())
+    })
+    .await;
+
+    match lost {
+        Lost::Answer => {
+            assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+            assert_eq!(started(&target, &moved).await, MoveStep::Running);
+            wait_for_file_contains(&target.root.join("resumed"), REFERENCE).await;
+            assert!(running(&target).await);
+            assert!(!running(&source).await, "two agents");
+            assert_eq!(launches(&source), 1);
+            assert_eq!(launches(&target), 1);
+            target.registry.stop(&session()).await.expect("stop");
+        }
+        Lost::Request => {
+            assert_eq!(ended(&source, &moved).await, MoveStep::RolledBack);
+            wait_until("the agent to run again", || async {
+                (launches(&source) == 2 && running(&source).await).then_some(())
+            })
+            .await;
+            assert_eq!(custody(&target), None);
+            assert_eq!(launches(&target), 0);
+            source.registry.stop(&session()).await.expect("stop");
+        }
+    }
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_commit_leaves_the_session_on_the_target_alone() {
+    a_commit_that_loses(Lost::Answer, "answer").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_never_arrives_returns_the_session_to_the_source_alone() {
+    a_commit_that_loses(Lost::Request, "request").await;
+}
