@@ -16,7 +16,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -25,6 +25,11 @@ use pohunek_test_support::fs::write_executable;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use protocol::{ErrorClass, ProtocolError, Request, Response, PROTOCOL_VERSION};
 use serde_json::{json, Value};
+
+use netbird_status::{FakeNetbird, NbPeer, NbStatus};
+
+#[path = "support/netbird_status.rs"]
+mod netbird_status;
 
 const SESSION: &str = "s-01K0MOVE0000000000000000AA";
 /// The name the person types for the target.
@@ -45,6 +50,27 @@ struct Script {
     /// Keeps the subscription open after the events.
     held: bool,
     inspected: AtomicUsize,
+    /// The `send` entry the list holds, and every write of the list.
+    held_entry: Value,
+    written: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+/// The stable id the daemon of the target reports.
+fn target_host_id() -> String {
+    format!("host_2{}", "A".repeat(42))
+}
+
+fn governance() -> Value {
+    let status = protocol::HostGovernanceStatus::new(
+        protocol::HostId::parse(&target_host_id()).expect("host id"),
+        None,
+        None,
+        None,
+        None,
+        protocol::ApprovalKeyReference::from_ed25519_verifying_key_bytes([7; 32]),
+    )
+    .expect("a governance status");
+    serde_json::to_value(status).expect("status")
 }
 
 fn custody(state: &str, step: &str, reason: Option<&str>) -> Value {
@@ -90,6 +116,20 @@ fn session(custody: &Value) -> Value {
 fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
     Ok(match request.method() {
         "session.list" => json!([session(&script.before)]),
+        "host.governance.inspect" => governance(),
+        "move.peers" => json!({"send": [script.held_entry], "receive": []}),
+        "move.allow_target" | "move.allow_source" => {
+            script
+                .written
+                .lock()
+                .expect("written")
+                .push((request.method().to_owned(), request.params().clone()));
+            if request.method() == "move.allow_target" {
+                json!({"send": [request.params()], "receive": []})
+            } else {
+                json!({"send": [], "receive": [request.params()["peer"]]})
+            }
+        }
         "session.inspect" => {
             if script.inspected.fetch_add(1, Ordering::SeqCst) == 0 {
                 session(&script.before)
@@ -540,4 +580,72 @@ fn work_left_running_is_ended_only_after_a_yes() {
         )
     );
     assert!(asked.wait().expect("the CLI ends").success());
+}
+
+#[test]
+fn a_host_is_paired_by_the_name_the_host_list_shows() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let peer = json!({"host_id": target_host_id(), "overlay": "netbird", "peer_id": "key-mac"});
+    let machines = Machines::new(
+        Script {
+            held_entry: json!({
+                "peer": peer,
+                "projects": ["github.com/acme/api"],
+                "session_may_move": "allow",
+                "on_lid_close": true,
+            }),
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let bin = machines.here.root().join("bin");
+    FakeNetbird::new(machines.here.root(), &bin).install(&NbStatus::new(
+        "127.0.0.1",
+        vec![NbPeer::new(TARGET, "key-mac", "127.0.0.2")],
+    ));
+    let run = |arguments: &[&str]| {
+        let output = machines
+            .here
+            .command(pohunek_test_support::bin_exe("pohunek"))
+            .args(arguments)
+            .env("PATH", &bin)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the CLI");
+        screen(&output)
+    };
+
+    let (text, code) = run(&[
+        "move",
+        "allow-to",
+        TARGET,
+        "--project",
+        "github.com/acme/app",
+    ]);
+    assert_eq!(
+        text,
+        "Sessions may move to mac-mini from: github.com/acme/api, github.com/acme/app\n\
+         \x20 once, on mac-mini: pohunek move allow-from nb-self\n"
+    );
+    assert_eq!(code, Some(0));
+    let (text, code) = run(&["move", "allow-from", TARGET]);
+    assert_eq!(text, "Sessions from mac-mini are accepted here.\n");
+    assert_eq!(code, Some(0));
+
+    let written = written.lock().expect("written");
+    assert_eq!(written.len(), 2, "{written:?}");
+    // What the entry already allowed stays.
+    assert_eq!(written[0].1["peer"], peer);
+    assert_eq!(written[0].1["session_may_move"], "allow");
+    assert_eq!(written[0].1["on_lid_close"], true);
+    assert_eq!(written[1].1["peer"], peer);
+
+    let (text, code) = run(&["move", "allow-from", "desktop"]);
+    assert_eq!(
+        text,
+        "Nothing changed: no overlay lists a host named desktop. Moves go over an overlay.\n\
+         \x20 see the names: pohunek host list\n"
+    );
+    assert_eq!(code, Some(1));
 }
