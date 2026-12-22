@@ -65,6 +65,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::INTEGRATION_STATUS
         | method::INTEGRATION_DOCTOR
         | method::HOST_INSPECT
+        | method::SANDBOX_STATUS
         | method::HOST_GOVERNANCE_INSPECT
         | method::HOST_DISCOVER
         | method::HOST_RESOLVE
@@ -97,7 +98,8 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_CREATE_PROFILE
         | method::PACKAGE_CREATE_PRESET
         | method::PACKAGE_REMOVE_PROFILE
-        | method::PACKAGE_SETUP_RESOLVE => CallerRule::OwnerOnly,
+        | method::PACKAGE_SETUP_RESOLVE
+        | method::SANDBOX_SETUP => CallerRule::OwnerOnly,
         method::PROJECT_ALLOW_HOOKS | method::PROJECT_REVOKE_HOOKS => CallerRule::OwnerTerminal,
         method::PACKAGE_INSTALL
         | method::PACKAGE_LINK

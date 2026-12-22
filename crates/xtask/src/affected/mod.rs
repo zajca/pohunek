@@ -576,6 +576,11 @@ const RULES: &[Rule] = &[
         "release channel read by the kit refusal scenario",
     ),
     rule(
+        Pattern::File("scripts/sandbox-vm.pin.toml"),
+        Effect::Packages(&["pohunek-daemon"]),
+        "pins of the sandbox files, embedded by the daemon's sandbox setup",
+    ),
+    rule(
         Pattern::File("compat/matrix.json"),
         Effect::Packages(&["xtask", "pohunek-cli-daemon-tests"]),
         "release compatibility matrix read by xtask's attestation scenarios and embedded in pohunek-cli-daemon-tests's consumer suite",

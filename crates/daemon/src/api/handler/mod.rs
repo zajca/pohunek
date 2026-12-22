@@ -28,6 +28,7 @@ mod notification;
 mod package;
 mod project;
 mod project_hooks;
+mod sandbox;
 mod session;
 #[cfg(test)]
 mod spawn_origin_tests;
@@ -723,6 +724,8 @@ async fn handle_negotiated(
         }
         method::PLUGIN_INDEX_APPLY => package::handle_plugin_index_apply(request, state).await,
         method::COMMAND_RUN => command::handle_command_run(request, state).await,
+        method::SANDBOX_STATUS => sandbox::handle_status(request, &state.sessions).await,
+        method::SANDBOX_SETUP => sandbox::handle_setup(request, &state.sessions).await,
         method::HOST_INSPECT => {
             host::handle_host_inspect(request, &state.health, &state.sessions).await
         }

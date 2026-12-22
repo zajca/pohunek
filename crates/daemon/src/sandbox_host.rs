@@ -1,0 +1,437 @@
+//! Whether this host can run sandboxed sessions, and the setup of its files.
+//!
+//! The daemon checks every file against the pins built into it and keeps it
+//! under its digest. What needs a jail runs in `pohunek-sandbox host`, a
+//! program of its own for each request.
+
+// Rust guideline compliant 2026-12-22
+
+mod pins;
+
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use pohunek_sandbox::firecracker::Images;
+use pohunek_sandbox::host_command::{Action, Reply, Request};
+use pohunek_sandbox::{initrd, Artifact, Digest};
+use protocol::{
+    ErrorClass, ProtocolError, SandboxDownload, SandboxFile, SandboxSetupState, SandboxStatus,
+    SANDBOX_UNAVAILABLE_CODE,
+};
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
+
+/// Longest one request of the provider may take. A setup boots the template
+/// check and hashes the root image.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(600);
+/// Read buffer of a file being installed.
+const COPY_BYTES: usize = 1024 * 1024;
+/// Directory of the installed files, under the sandbox directory.
+const IMAGES: &str = "images";
+/// The provider's state directory, under the sandbox directory.
+const STATE: &str = "state";
+/// The provider's record of its last setup, in its state directory.
+const SETUP_RECORD: &str = "setup.json";
+/// The guest's initial ramdisk, built from the installed guest helper.
+const INITRD: &str = "initrd";
+/// Name under which a file is written before its digest is known to be right.
+const PARTIAL_EXTENSION: &str = "partial";
+/// Owner-only modes of what is installed.
+const DIRECTORY_MODE: u32 = 0o700;
+const PROGRAM_MODE: u32 = 0o500;
+const DATA_MODE: u32 = 0o400;
+
+/// Where a daemon keeps and finds what sandboxed sessions need.
+#[derive(Debug, Clone)]
+pub struct SandboxHostConfig {
+    /// Owner-only directory of the installed files and the provider's state.
+    pub directory: PathBuf,
+    /// The statically linked `pohunek-sandbox`.
+    pub supervisor: PathBuf,
+    /// The statically linked `pohunek-sandbox-guest`.
+    pub guest: PathBuf,
+}
+
+/// The sandbox of one host.
+#[derive(Debug)]
+pub struct SandboxHost {
+    config: SandboxHostConfig,
+    downloads: Vec<SandboxDownload>,
+    /// One status or setup at a time: both may install and check files.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// The files of one setup, as the provider takes them.
+struct Files {
+    images: Images,
+    ramdisk: Vec<u8>,
+}
+
+impl SandboxHost {
+    /// The sandbox that keeps its files as `config` says.
+    #[must_use]
+    pub fn new(config: SandboxHostConfig) -> Self {
+        Self {
+            config,
+            downloads: pins::downloads(),
+            turn: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Where the host stands. A host that was set up and whose files or kernel
+    /// changed since is checked again here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the host cannot be asked.
+    pub async fn status(&self) -> Result<SandboxStatus, ProtocolError> {
+        let _turn = self.turn.lock().await;
+        let files = match self.files().await {
+            Ok(files) => files,
+            Err(status) => return Ok(status),
+        };
+        let missing = self.missing();
+        let checked_before = self.state_directory().join(SETUP_RECORD).is_file();
+        if missing.is_empty() && checked_before {
+            let probe = self.ask(&files.images, Action::Probe).await?;
+            if let Reply::Ready { version } = probe {
+                return Ok(ready(version));
+            }
+            return self.check(&files).await;
+        }
+        let preflight = Action::Preflight {
+            needed_bytes: needed_bytes(&missing),
+        };
+        match self.ask(&files.images, preflight).await? {
+            Reply::Done => Ok(SandboxStatus {
+                state: SandboxSetupState::NotSetUp,
+                what: Some("the sandbox is not set up".to_owned()),
+                remedy: Some("run `pohunek sandbox setup`".to_owned()),
+                version: None,
+                downloads: missing,
+            }),
+            reply => stopped(reply),
+        }
+    }
+
+    /// Installs the files `source` holds, checks the host and records it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error for a file that is absent from
+    /// `source` or is not the pinned one, or that cannot be installed.
+    pub async fn setup(&self, source: Option<&Path>) -> Result<SandboxStatus, ProtocolError> {
+        let _turn = self.turn.lock().await;
+        let files = match self.files().await {
+            Ok(files) => files,
+            Err(status) => return Ok(status),
+        };
+        let missing = self.missing();
+        let preflight = Action::Preflight {
+            needed_bytes: needed_bytes(&missing),
+        };
+        match self.ask(&files.images, preflight).await? {
+            Reply::Done => {}
+            reply => return stopped(reply),
+        }
+        if !missing.is_empty() {
+            let Some(source) = source.filter(|source| source.is_absolute()) else {
+                return Err(unavailable(
+                    "the setup names no directory with the files",
+                    "run `pohunek sandbox setup` on this host",
+                ));
+            };
+            let source = source.to_path_buf();
+            let images = self.config.directory.join(IMAGES);
+            let wanted: Vec<SandboxFile> = missing
+                .into_iter()
+                .flat_map(|download| download.files)
+                .collect();
+            blocking(move || {
+                for file in &wanted {
+                    install(&source.join(&file.name), &images, file)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        self.check(&files).await
+    }
+
+    /// Writes the ramdisk and runs the provider's setup over the installed
+    /// files.
+    async fn check(&self, files: &Files) -> Result<SandboxStatus, ProtocolError> {
+        let path = files.images.initrd.path.clone();
+        let ramdisk = files.ramdisk.clone();
+        blocking(move || {
+            if path.is_file() {
+                return Ok(());
+            }
+            write_checked(&path, DATA_MODE, |output| output.write_all(&ramdisk))
+        })
+        .await?;
+        match self.ask(&files.images, Action::Setup).await? {
+            Reply::Done => {}
+            reply => return stopped(reply),
+        }
+        match self.ask(&files.images, Action::Probe).await? {
+            Reply::Ready { version } => Ok(ready(version)),
+            reply => stopped(reply),
+        }
+    }
+
+    /// The files of this daemon, or the status of a host that lacks its sandbox
+    /// programs.
+    async fn files(&self) -> Result<Files, SandboxStatus> {
+        let absent = |program: &Path| SandboxStatus {
+            state: SandboxSetupState::Unavailable,
+            what: Some(format!("{} is not installed", program.display())),
+            remedy: Some("install a Pohunek release that ships the sandbox programs".to_owned()),
+            version: None,
+            downloads: Vec::new(),
+        };
+        if !self.config.supervisor.is_file() {
+            return Err(absent(&self.config.supervisor));
+        }
+        let guest = tokio::fs::read(&self.config.guest)
+            .await
+            .map_err(|_unread| absent(&self.config.guest))?;
+        let ramdisk = initrd::archive(&guest);
+        let digest = hexadecimal(&Sha256::digest(&ramdisk));
+        let images = self.config.directory.join(IMAGES);
+        let installed = |name: &str| {
+            let file = self
+                .downloads
+                .iter()
+                .flat_map(|download| &download.files)
+                .find(|file| file.name == name)
+                .expect("the pins name every installed file");
+            artifact(&images, name, &file.sha256)
+        };
+        Ok(Files {
+            images: Images {
+                monitor: installed(pins::MONITOR),
+                template_helper: installed(pins::HELPER),
+                kernel: installed(pins::KERNEL),
+                initrd: artifact(&images, INITRD, &digest),
+                root_disk: installed(pins::ROOT_DISK),
+            },
+            ramdisk,
+        })
+    }
+
+    /// The downloads of which some file is not installed.
+    fn missing(&self) -> Vec<SandboxDownload> {
+        let images = self.config.directory.join(IMAGES);
+        self.downloads
+            .iter()
+            .filter(|download| {
+                download
+                    .files
+                    .iter()
+                    .any(|file| !images.join(&file.sha256).join(&file.name).is_file())
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn state_directory(&self) -> PathBuf {
+        self.config.directory.join(STATE)
+    }
+
+    /// Runs one request in `pohunek-sandbox host`.
+    async fn ask(&self, images: &Images, action: Action) -> Result<Reply, ProtocolError> {
+        let request = Request {
+            state_directory: self.state_directory(),
+            images: images.clone(),
+            action,
+        };
+        let failed = |what: String| unavailable(&what, "run `pohunek sandbox setup` again");
+        create_private_directory(&self.config.directory)
+            .map_err(|error| failed(error.to_string()))?;
+        let input = serde_json::to_vec(&request).map_err(|error| failed(error.to_string()))?;
+        let exchange = async {
+            let mut child = tokio::process::Command::new(&self.config.supervisor)
+                .arg("host")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&input).await?;
+            }
+            child.wait_with_output().await
+        };
+        let output = tokio::time::timeout(REQUEST_DEADLINE, exchange)
+            .await
+            .map_err(|_elapsed| failed("pohunek-sandbox did not answer in time".to_owned()))?
+            .map_err(|error| failed(format!("pohunek-sandbox cannot run: {error}")))?;
+        serde_json::from_slice(&output.stdout).map_err(|_unread| {
+            failed(format!(
+                "pohunek-sandbox gave no answer ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        })
+    }
+}
+
+fn ready(version: String) -> SandboxStatus {
+    SandboxStatus {
+        state: SandboxSetupState::Ready,
+        what: None,
+        remedy: None,
+        version: Some(version),
+        downloads: Vec::new(),
+    }
+}
+
+/// The status of a host the provider cannot use, from its reply.
+fn stopped(reply: Reply) -> Result<SandboxStatus, ProtocolError> {
+    let (what, remedy) = match reply {
+        Reply::Unavailable { what, remedy } => (what, remedy),
+        Reply::NotApplied { reason } => (
+            reason,
+            "start sessions on this host without a sandbox".to_owned(),
+        ),
+        Reply::Failed { message } => (message, "run `pohunek sandbox setup` again".to_owned()),
+        other => {
+            return Err(unavailable(
+                &format!("pohunek-sandbox answered {other:?}"),
+                "install the daemon and pohunek-sandbox of one release",
+            ))
+        }
+    };
+    Ok(SandboxStatus {
+        state: SandboxSetupState::Unavailable,
+        what: Some(what),
+        remedy: Some(remedy),
+        version: None,
+        downloads: Vec::new(),
+    })
+}
+
+/// A `sandbox_unavailable` error with its one remedy.
+pub(crate) fn unavailable(what: &str, remedy: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_UNAVAILABLE_CODE,
+        what,
+        Some(remedy.to_owned()),
+    )
+}
+
+/// Room the downloads and the files unpacked from them take.
+fn needed_bytes(downloads: &[SandboxDownload]) -> u64 {
+    downloads
+        .iter()
+        .map(|download| download.bytes + download.files.iter().map(|file| file.bytes).sum::<u64>())
+        .sum()
+}
+
+fn artifact(images: &Path, name: &str, sha256: &str) -> Artifact {
+    Artifact {
+        path: images.join(sha256).join(name),
+        sha256: Digest::new(sha256).expect("a pinned or computed digest"),
+    }
+}
+
+async fn blocking(
+    work: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> Result<(), ProtocolError> {
+    let failed = |what: String| unavailable(&what, "run `pohunek sandbox setup` again");
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| failed(error.to_string()))?
+        .map_err(|error| failed(error.to_string()))
+}
+
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(DIRECTORY_MODE)
+        .create(path)
+}
+
+/// Copies `source` to its place under `images`, if it is the pinned file.
+fn install(source: &Path, images: &Path, file: &SandboxFile) -> io::Result<()> {
+    let target = images.join(&file.sha256).join(&file.name);
+    let mode = if file.name == pins::MONITOR || file.name == pins::HELPER {
+        PROGRAM_MODE
+    } else {
+        DATA_MODE
+    };
+    let mut input = File::open(source)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", source.display())))?;
+    write_checked(&target, mode, |output| {
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; COPY_BYTES];
+        let mut copied = 0_u64;
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            copied += read as u64;
+            // A file of another size is refused before it fills the disk.
+            if copied > file.bytes {
+                break;
+            }
+            hash.update(&buffer[..read]);
+            output.write_all(&buffer[..read])?;
+        }
+        if copied != file.bytes || hexadecimal(&hash.finalize()) != file.sha256 {
+            return Err(io::Error::other(format!(
+                "{} is not the released file: its size or SHA-256 differs",
+                source.display()
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// Puts at `path` what `write` produces, and nothing when it fails.
+fn write_checked(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("a file has no directory"))?;
+    create_private_directory(directory)?;
+    let partial = path.with_extension(PARTIAL_EXTENSION);
+    let produced = (|| {
+        let mut file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&partial)?;
+        write(&mut file)?;
+        file.set_permissions(Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        fs::rename(&partial, path)
+    })();
+    if produced.is_err() {
+        // Already failed; a leftover partial file is overwritten next time.
+        let _ = fs::remove_file(&partial);
+    }
+    produced
+}
+
+fn hexadecimal(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+    digest.iter().fold(String::new(), |mut text, byte| {
+        // Writing into a `String` cannot fail.
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}

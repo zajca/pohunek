@@ -47,6 +47,8 @@ pohunek-package = { workspace = true }
 pohunek-service-config = { workspace = true }
 pohunek-terminal = { workspace = true, default-features = false }
 pohunek-client = { workspace = true }
+# The plan and the requests of `pohunek-sandbox`; jails run in that program.
+pohunek-sandbox = { path = "../sandbox" }
 pohunek-worker-protocol = { workspace = true }
 # Reads the liveness facts of a worker journal an older release wrote, so
 # journal collection decodes it with the worker's own reader.
@@ -86,8 +88,6 @@ tempfile = { workspace = true }
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 [dev-dependencies]
-# The machine scenario of a sandboxed worker prepares a real instance.
-pohunek-sandbox = { path = "../sandbox" }
 # The daemon's own `test-util` seams for integration tests: the
 # readiness-deadline hold travels in `SessionRegistryConfig` because tests
 # reach the registry only through the server. A self dev-dependency edge,

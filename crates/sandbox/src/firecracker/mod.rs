@@ -53,13 +53,12 @@ const GIT_LOCATIONS: [&str; 3] = ["/usr/bin/git", "/bin/git", "/run/current-syst
 /// Processors and memory of the machine the setup check boots a template for.
 const CHECK_CPUS: u8 = 1;
 const CHECK_MEMORY_MIB: u32 = 512;
-/// What a launch writes into an instance directory, with the instance's
-/// description and lock.
+/// What a running instance needs in its directory, with its description and
+/// lock. The record of what the guest reported at the gate is kept.
 const RUN_DIRECTORIES: [&str; 2] = ["s", "resolver"];
-const RUN_FILES: [&str; 6] = [
+const RUN_FILES: [&str; 5] = [
     "config.json",
     "cpu.json",
-    "gate.json",
     "monitor.json",
     "lock",
     INSTANCE_RECORD,

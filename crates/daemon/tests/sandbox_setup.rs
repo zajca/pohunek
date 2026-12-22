@@ -1,0 +1,117 @@
+//! `sandbox.status` and `sandbox.setup` through a daemon's control socket.
+//!
+//! The setup with real files needs KVM and the `POHUNEK_SANDBOX_*` files of the
+//! machine scenarios, and says when it was skipped.
+
+// Rust guideline compliant 2026-12-22
+
+use std::path::{Path, PathBuf};
+
+use pohunek_daemon::sandbox_host::SandboxHostConfig;
+use protocol::{method, SandboxSetupState, SandboxStatus};
+use serde_json::json;
+
+use crate::package_methods::{call, connect_unix, refused, spawn_servers_over};
+
+fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostConfig {
+    SandboxHostConfig {
+        directory: directory.join("sandbox"),
+        supervisor,
+        guest,
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_without_the_sandbox_or_its_programs_installs_nothing() {
+    let servers = spawn_servers_over("sandbox-none", None).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+
+    let off: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    assert_eq!(off.state, SandboxSetupState::Off);
+    assert!(off.downloads.is_empty(), "{off:?}");
+    let refusal = refused(&mut local, method::SANDBOX_SETUP, json!({})).await;
+    assert_eq!(refusal.code, "sandbox_unavailable");
+
+    let absent = directory.path().join("pohunek-sandbox");
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), absent.clone(), absent.clone()));
+    let status: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    assert_eq!(status.state, SandboxSetupState::Unavailable);
+    let what = status.what.expect("what is missing");
+    assert!(what.contains(&absent.display().to_string()), "{what}");
+    assert!(status.remedy.is_some() && status.downloads.is_empty());
+    assert!(!directory.path().join("sandbox").exists());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
+    let files = [
+        std::env::var_os("POHUNEK_SANDBOX_KERNEL"),
+        std::env::var_os("POHUNEK_SANDBOX_ROOTFS"),
+        std::env::var_os("POHUNEK_SANDBOX_FIRECRACKER"),
+        std::env::var_os("POHUNEK_SANDBOX_CPU_HELPER"),
+        std::env::var_os("POHUNEK_SANDBOX_GUEST"),
+        std::env::var_os("POHUNEK_SANDBOX_SUPERVISOR"),
+    ]
+    .map(|value| value.map(PathBuf::from));
+    let [Some(kernel), Some(rootfs), Some(monitor), Some(helper), Some(guest), Some(supervisor)] =
+        files
+    else {
+        assert!(
+            std::env::var_os("POHUNEK_SANDBOX_E2E").is_none(),
+            "this host must run the machine scenarios, but its files are not named"
+        );
+        eprintln!("SKIPPED, needs KVM and the POHUNEK_SANDBOX_* files");
+        return;
+    };
+    let servers = spawn_servers_over("sandbox-setup", None).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor, guest));
+
+    let fresh: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    assert_eq!(fresh.state, SandboxSetupState::NotSetUp, "{fresh:?}");
+    assert_eq!(fresh.downloads.len(), 3, "{fresh:?}");
+
+    // What a client hands over: every file under the name the daemon gave it.
+    let source = directory.path().join("source");
+    std::fs::create_dir(&source).expect("create the source directory");
+    let given = [
+        ("firecracker", &monitor),
+        ("cpu-template-helper", &helper),
+        ("rootfs-x86_64.ext4", &rootfs),
+    ];
+    for (name, path) in given {
+        std::os::unix::fs::symlink(path, source.join(name)).expect("link a file");
+    }
+    let mut altered = std::fs::read(&kernel).expect("read the kernel");
+    altered[0] ^= 1;
+    std::fs::write(source.join("kernel-x86_64"), altered).expect("write an altered kernel");
+    let params = json!({ "source_directory": source });
+    let refusal = refused(&mut local, method::SANDBOX_SETUP, params.clone()).await;
+    assert_eq!(refusal.code, "sandbox_unavailable");
+    assert!(refusal.msg.contains("not the released file"), "{refusal:?}");
+    let still: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    assert_eq!(still.state, SandboxSetupState::NotSetUp);
+    let missing: Vec<_> = still
+        .downloads
+        .iter()
+        .flat_map(|download| &download.files)
+        .map(|file| file.name.as_str())
+        .collect();
+    assert!(missing.contains(&"kernel-x86_64"), "{missing:?}");
+
+    std::fs::copy(&kernel, source.join("kernel-x86_64")).expect("copy the kernel");
+    let ready: SandboxStatus = call(&mut local, method::SANDBOX_SETUP, params).await;
+    assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
+    assert!(ready.version.is_some(), "{ready:?}");
+    let again: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    assert_eq!(again.state, SandboxSetupState::Ready, "{again:?}");
+    let repeated: SandboxStatus = call(&mut local, method::SANDBOX_SETUP, json!({})).await;
+    assert_eq!(repeated.state, SandboxSetupState::Ready, "{repeated:?}");
+}

@@ -103,6 +103,8 @@ mod resize_after_restart;
 mod runtime_drop_wedged_blocking;
 #[path = "sandbox_refusal.rs"]
 mod sandbox_refusal;
+#[path = "sandbox_setup.rs"]
+mod sandbox_setup;
 #[path = "sandbox_worker.rs"]
 mod sandbox_worker;
 #[path = "service_config_start.rs"]

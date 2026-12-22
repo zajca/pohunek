@@ -45,6 +45,7 @@ mod recovery;
 mod recovery_note;
 mod runtime_id;
 mod sandbox;
+mod sandbox_setup;
 mod secret_env;
 mod session;
 mod session_diff;
@@ -191,6 +192,7 @@ pub use package::{
     PackageSetEnabledParams, PackageTrust, PackageUninstallParams, PackageUninstallResult,
     PluginIndexApplyParams, PluginIndexApplyResult,
 };
+#[doc(inline)]
 pub use project::{
     ActionSummary, AllowedHook, CandidateLimit, CandidateSessions, CandidateSource,
     ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
@@ -218,10 +220,16 @@ pub use runtime_id::{
     ProfileDigest, RuntimeId, RuntimeIdError, RuntimeRef, MAX_AGENT_RUNTIME_ID_BYTES,
     MAX_COMMAND_NAME_BYTES, MAX_PACKAGE_ID_BYTES, MAX_PACKAGE_VERSION_BYTES,
 };
+#[doc(inline)]
 pub use sandbox::{
     SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SandboxResult,
     SandboxSnapshotState, SandboxTaken, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
     MAX_SANDBOX_TEXT_BYTES,
+};
+#[doc(inline)]
+pub use sandbox_setup::{
+    SandboxDownload, SandboxFile, SandboxPacking, SandboxSetupParams, SandboxSetupState,
+    SandboxStatus,
 };
 #[doc(inline)]
 pub use secret_env::{

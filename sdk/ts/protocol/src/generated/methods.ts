@@ -67,6 +67,8 @@ import type {
   ProjectRevokeHooksParams,
   ProjectShowParams,
   ProjectShowResult,
+  SandboxSetupParams,
+  SandboxStatus,
   SessionAdoptParams,
   SessionAdoptResult,
   SessionAttachParams,
@@ -166,6 +168,8 @@ export interface Methods {
   "project.rename": { params: ProjectRenameParams; output: ProjectInfo };
   "project.revoke_hooks": { params: ProjectRevokeHooksParams; output: ProjectInfo };
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
+  "sandbox.setup": { params: SandboxSetupParams; output: SandboxStatus };
+  "sandbox.status": { params: null; output: SandboxStatus };
   "session.adopt": { params: SessionAdoptParams; output: SessionAdoptResult };
   "session.attach": { params: SessionAttachParams; output: SessionAttachResult };
   "session.claim_ownership": { params: SessionClaimOwnershipParams; output: SessionClaimOwnershipResult };
@@ -240,6 +244,8 @@ export const METHOD_NAMES = [
   "project.rename",
   "project.revoke_hooks",
   "project.show",
+  "sandbox.setup",
+  "sandbox.status",
   "session.adopt",
   "session.attach",
   "session.claim_ownership",

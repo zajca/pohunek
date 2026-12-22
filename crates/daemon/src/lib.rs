@@ -43,6 +43,7 @@ pub mod discovery;
 pub mod doctor;
 
 pub mod runtime;
+pub mod sandbox_host;
 pub mod session;
 pub mod shutdown;
 pub mod test_hooks;

@@ -960,15 +960,9 @@ struct SessionRegistryInner {
     /// The verdict read from the failed job of a session's worker whose `Lost`
     /// classification is not committed yet. Retiring the job destroys the
     /// service manager's copy, so a repeated classification takes it from here.
-    unrecorded_exits: std::sync::Mutex<
-        HashMap<
-            String,
-            (
-                pohunek_platform::supervisor::ServiceId,
-                protocol::RuntimeExit,
-            ),
-        >,
-    >,
+    unrecorded_exits: loss_group::UnrecordedExits,
+    /// Filled only by a test build: no release runs sandboxed sessions.
+    sandbox: sandbox::Slot,
     pending_attaches: Mutex<HashMap<String, PendingAttach>>,
     active_attaches: Mutex<HashMap<String, ActiveAttach>>,
     recent_attach_failures: Mutex<VecDeque<attach::RecentAttachFailure>>,
@@ -3211,6 +3205,7 @@ impl SessionRegistry {
                 sessions: RwLock::new(HashMap::new()),
                 runtime_inventory: Mutex::new(Vec::new()),
                 create_claims: std::sync::Mutex::new(HashMap::new()),
+                sandbox: sandbox::Slot::new(),
                 unpersisted_classifications: std::sync::Mutex::new(HashMap::new()),
                 loss_groups: loss_group::LossGroups::new(config.loss_group_window),
                 approval_notice_sink: std::sync::OnceLock::new(),

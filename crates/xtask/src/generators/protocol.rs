@@ -65,6 +65,14 @@ static METHODS: &[MethodDescriptor] = &[
         description: "Diagnose Codex and Claude hook installations, runtime, and socket path without mutation.",
     },
     MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_SETUP,
+        description: "Check and install the files of sandboxed sessions on the daemon's host.",
+    },
+    MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_STATUS,
+        description: "Report whether this host can run sandboxed sessions and what a setup needs.",
+    },
+    MethodDescriptor {
         wire_name: "notification.create",
         description: "Create or dedupe a durable host-local attention record; turn reports are accepted and not stored.",
     },

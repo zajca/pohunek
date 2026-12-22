@@ -26,21 +26,22 @@ use crate::{
     ProjectAddParams, ProjectAllowHooksParams, ProjectCandidatesParams, ProjectCandidatesResult,
     ProjectInfo, ProjectListParams, ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams,
     ProjectRemoveResult, ProjectRenameParams, ProjectRevokeHooksParams, ProjectShowParams,
-    ProjectShowResult, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
-    SessionAttachResult, SessionClaimOwnershipParams, SessionClaimOwnershipResult,
-    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
-    SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams,
-    SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult,
-    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
-    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
-    SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
-    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
-    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
-    SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams,
-    SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult,
-    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
-    SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    ProjectShowResult, SandboxSetupParams, SandboxStatus, SessionAdoptParams, SessionAdoptResult,
+    SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams,
+    SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams,
+    SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo,
+    SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams,
+    SessionLossGroupsResult, SessionNewParams, SessionNewResult, SessionOutputParams,
+    SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams,
+    SessionReleaseAgentResult, SessionRemoveResult, SessionRemoveTreeParams,
+    SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams,
+    SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
+    SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
+    SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
+    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
+    SessionStopResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
+    SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams,
+    WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -461,6 +462,24 @@ method_table!(
     IntegrationDoctorResult,
     "IntegrationDoctorParams",
     "IntegrationDoctorResult";
+
+    /// Whether this host can run sandboxed sessions, and what a setup needs.
+    SandboxStatusMethod,
+    SANDBOX_STATUS,
+    "sandbox.status",
+    (),
+    SandboxStatus,
+    "null",
+    "SandboxStatus";
+
+    /// Check and install the files of sandboxed sessions.
+    SandboxSetup,
+    SANDBOX_SETUP,
+    "sandbox.setup",
+    SandboxSetupParams,
+    SandboxStatus,
+    "SandboxSetupParams",
+    "SandboxStatus";
 
     /// Inspect live host capabilities.
     HostInspect,
