@@ -110,6 +110,8 @@ pub struct DaemonState {
     pub remote_peer: Option<SocketAddr>,
     /// Directory of the move allow-list; `None` serves no move method.
     pub(crate) move_config_dir: Option<Arc<std::path::Path>>,
+    /// Directory of the daemon's move data; `None` stages nothing.
+    pub(crate) move_staging_root: Option<Arc<std::path::Path>>,
     /// The rights class of this connection's caller, computed on the first
     /// rights-checked request and kept for the connection.
     pub(crate) rights_class: Arc<tokio::sync::OnceCell<CallerClass>>,
@@ -191,6 +193,7 @@ impl DaemonState {
             control_peer: None,
             remote_peer: None,
             move_config_dir: None,
+            move_staging_root: None,
             rights_class: Arc::default(),
             socket_unattested: false,
             package_commands,
@@ -216,6 +219,13 @@ impl DaemonState {
         self.remote_peer = None;
         self.rights_class = Arc::default();
         self.socket_unattested = false;
+        self
+    }
+
+    /// Stage move data below `dir`.
+    #[must_use]
+    pub fn with_move_staging_root(mut self, dir: std::path::PathBuf) -> Self {
+        self.move_staging_root = Some(dir.into());
         self
     }
 
@@ -643,6 +653,7 @@ async fn handle_negotiated(
         method::MOVE_PEERS => handover::handle_move_peers(request, state).await,
         method::MOVE_ALLOW_TARGET => handover::handle_move_allow_target(request, state).await,
         method::MOVE_ALLOW_SOURCE => handover::handle_move_allow_source(request, state).await,
+        method::HANDOVER_CHECK => handover::handle_handover_check(request, state).await,
         method::HANDOVER_RESOLVE => handover::handle_handover_resolve(request, state).await,
         method::HANDOVER_SUPERSEDE => handover::handle_handover_supersede(request, state).await,
         method::SESSION_LIST => session::handle_session_list(request, &state.sessions).await,

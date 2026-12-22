@@ -432,28 +432,51 @@ struct Chosen {
     renamed: bool,
 }
 
-fn choose_branch(git: &Git<'_>, request: &ImportRequest<'_>) -> Result<Chosen, ContentError> {
-    let code = request.code;
+/// The branch an import of `branch` at `head` would check out on this host, and
+/// whether that is a new name. A `head` the repository lacks counts as not
+/// descending from the local branch.
+///
+/// # Errors
+///
+/// An invalid branch name, a new name that exists already, or a git failure.
+pub fn planned_branch(
+    context: &Context,
+    repo: &Path,
+    scratch_parent: &Path,
+    branch: &str,
+    head: &str,
+    move_id: &str,
+) -> Result<(String, bool), ContentError> {
+    validate_id(move_id, "move id")?;
+    let scratch = Scratch::create(scratch_parent)?;
+    let git = Git::new(context, repo, scratch.path());
+    check_branch_name(&git, branch)?;
+    choose_branch(&git, branch, head, move_id).map(|chosen| (chosen.name, chosen.renamed))
+}
+
+fn choose_branch(
+    git: &Git<'_>,
+    branch: &str,
+    head: &str,
+    move_id: &str,
+) -> Result<Chosen, ContentError> {
     let wanted = |old| Chosen {
-        name: code.branch.clone(),
+        name: branch.to_owned(),
         old,
         renamed: false,
     };
-    let Some(tip) = branch_tip(git, &code.branch)? else {
+    let Some(tip) = branch_tip(git, branch)? else {
         return Ok(wanted(None));
     };
-    let ancestor = git
-        .probe(&["merge-base", "--is-ancestor", &tip, &code.head])?
-        .is_some();
-    if ancestor && !checked_out_branches(git)?.contains(&code.branch) {
+    let ancestor = matches!(
+        git.probe(&["merge-base", "--is-ancestor", &tip, head]),
+        Ok(Some(_))
+    );
+    if ancestor && !checked_out_branches(git)?.iter().any(|held| held == branch) {
         return Ok(wanted(Some(tip)));
     }
-    let skip = request.move_id.len().saturating_sub(SHORT_ID_LENGTH);
-    let name = format!(
-        "{}-moved-{}",
-        code.branch,
-        request.move_id[skip..].to_ascii_lowercase()
-    );
+    let skip = move_id.len().saturating_sub(SHORT_ID_LENGTH);
+    let name = format!("{}-moved-{}", branch, move_id[skip..].to_ascii_lowercase());
     if branch_tip(git, &name)?.is_some() {
         return Err(ContentError::refused(
             "branch_exists",
@@ -572,7 +595,12 @@ fn apply(
         });
     }
 
-    let chosen = choose_branch(git, request)?;
+    let chosen = choose_branch(
+        git,
+        &request.code.branch,
+        &request.code.head,
+        request.move_id,
+    )?;
     let path = (request.destination.new_worktree)(&chosen.name)
         .map_err(|message| ContentError::refused("unsafe_path", message))?;
     if path.symlink_metadata().is_ok() {

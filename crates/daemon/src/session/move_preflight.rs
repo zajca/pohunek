@@ -1,0 +1,585 @@
+//! `handover.check` on the target: everything that stands in the way of a move,
+//! found before the source stops anything.
+//!
+//! The check reads only. It writes no record, ref or staged data; the scratch
+//! directory it needs to list commits is removed with it. Every probe that
+//! fails becomes a finding, so one answer names them all.
+
+// Rust guideline compliant 2026-06-26
+
+use std::fmt::Write as _;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use protocol::CustodyState;
+use sha2::{Digest, Sha256};
+
+use protocol::{
+    HandoverCheckParams, HandoverCheckResult, MoveFinding, MoveRequestedBy, MoveTargetLimits,
+    ProtocolError,
+};
+use tokio::sync::Semaphore;
+
+use super::custody::checked_move_ids;
+use super::SessionRegistry;
+use crate::agent::host::{self, FolderLayout};
+use crate::agent::profile::{OptionRequest, ResolvedAgent};
+use crate::session_move::repository;
+use crate::store::MoveRole;
+
+/// Longest run of one login check.
+const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Login checks that run at once: a peer triggers them.
+static LOGIN_CHECKS: Semaphore = Semaphore::const_new(2);
+/// Claude keeps a conversation in a folder named after the worktree path, and a
+/// longer path is stored under a name this daemon cannot derive.
+const MAX_SLUG_PATH_UNITS: usize = 200;
+
+/// The digest of a profile's launch arguments, compared between the hosts.
+pub(crate) fn launch_args_digest(args: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for arg in args {
+        hasher.update(arg.len().to_le_bytes());
+        hasher.update(arg.as_bytes());
+    }
+    let mut digest = String::from("sha256:");
+    for byte in hasher.finalize() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}
+
+/// Bytes the files below `root` hold; an absent directory holds none.
+fn staged_bytes(root: &Path) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        total = total.saturating_add(if kind.is_dir() {
+            staged_bytes(&entry.path())?
+        } else {
+            entry.metadata()?.len()
+        });
+    }
+    Ok(total)
+}
+
+/// Bytes free on the file system that holds `path`, or its nearest existing
+/// ancestor.
+fn free_bytes(path: &Path) -> Option<u64> {
+    let existing = path.ancestors().find(|ancestor| ancestor.exists())?;
+    let stats = rustix::fs::statvfs(existing).ok()?;
+    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
+/// The login check a runtime package declares.
+#[derive(Clone, Copy)]
+struct LoginCheck<'a> {
+    args: &'a [String],
+    conclusive: bool,
+}
+
+/// Whether the check exits successfully in time. A check that hangs is killed
+/// with every process it started.
+async fn run_login_check(mut command: tokio::process::Command) -> bool {
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let group = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw);
+    let waited = tokio::time::timeout(LOGIN_CHECK_TIMEOUT, child.wait()).await;
+    if let Some(group) = group {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    matches!(waited, Ok(Ok(status)) if status.success())
+}
+
+/// Creates the directory of the move data, private to the owner.
+fn create_private(dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+/// Blocks a move the limits or the disk of this host cannot take.
+async fn check_space(
+    size: u64,
+    limits: pohunek_service_config::MoveLimits,
+    staging_root: &Path,
+    findings: &mut Findings,
+) {
+    if size > limits.max_move_bytes {
+        findings.block(
+            "move_too_large",
+            "the content is larger than this host accepts for one move ([move] in service.toml)",
+        );
+    }
+    let root = staging_root.to_path_buf();
+    let measured =
+        tokio::task::spawn_blocking(move || Some((staged_bytes(&root).ok()?, free_bytes(&root)?)))
+            .await;
+    let Ok(Some((used, free))) = measured else {
+        findings.block(
+            "staging_unreadable",
+            "the move data directory cannot be measured",
+        );
+        return;
+    };
+    if size > limits.max_staging_bytes.saturating_sub(used) {
+        findings.block(
+            "staging_full",
+            "staged moves leave too little of the staging limit",
+        );
+    }
+    if size > free {
+        findings.block("disk_full", "the disk has too little free space");
+    }
+}
+
+/// What the target knows about one move before it starts.
+#[derive(Debug, Default)]
+struct Findings {
+    blockers: Vec<MoveFinding>,
+    warnings: Vec<MoveFinding>,
+}
+
+impl Findings {
+    fn block(&mut self, code: &str, detail: impl Into<String>) {
+        self.blockers.push(MoveFinding {
+            code: code.to_owned(),
+            detail: detail.into(),
+        });
+    }
+
+    fn warn(&mut self, code: &str, detail: impl Into<String>) {
+        self.warnings.push(MoveFinding {
+            code: code.to_owned(),
+            detail: detail.into(),
+        });
+    }
+}
+
+impl SessionRegistry {
+    /// Lists what stands in the way of the move `params` describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error; a probe that fails is a finding instead.
+    ///
+    /// `staging_root` is the directory of the daemon's move data.
+    pub async fn preflight_incoming(
+        &self,
+        params: &HandoverCheckParams,
+        host_id: String,
+        staging_root: &Path,
+    ) -> Result<HandoverCheckResult, ProtocolError> {
+        let limits = self.inner.config.move_limits;
+        checked_move_ids(&params.session_id, &params.move_id, params.epoch_to)?;
+        let mut findings = Findings::default();
+        self.check_ownership(params, &mut findings).await?;
+        let repo = self.check_project(params, &mut findings).await;
+        self.check_agent(params, &mut findings).await;
+        check_space(params.size_bytes, limits, staging_root, &mut findings).await;
+        if params.requested_by != MoveRequestedBy::Owner || params.unattended {
+            findings.block(
+                "folder_trust_unknown",
+                "nobody can answer a folder trust question of this move",
+            );
+        } else {
+            findings.warn(
+                "folder_trust_unknown",
+                "the agent may ask to trust the folder; attach and answer",
+            );
+        }
+        let branch = match repo.as_deref() {
+            Some(repo) => {
+                self.predict_branch(params, repo, staging_root, &mut findings)
+                    .await
+            }
+            None => None,
+        };
+        let haves = match repo {
+            Some(repo) => self.commits_of(repo, staging_root, &mut findings).await,
+            None => Vec::new(),
+        };
+        Ok(HandoverCheckResult {
+            host_id,
+            blockers: findings.blockers,
+            warnings: findings.warnings,
+            limits: MoveTargetLimits {
+                max_part_bytes: limits.max_part_bytes,
+                max_move_bytes: limits.max_move_bytes,
+            },
+            haves,
+            branch,
+        })
+    }
+
+    async fn check_ownership(
+        &self,
+        params: &HandoverCheckParams,
+        findings: &mut Findings,
+    ) -> Result<(), ProtocolError> {
+        let session_id = params.session_id.0.clone();
+        let owned = self
+            .with_store(move |store| store.highest_owned_epoch(&session_id))
+            .await?;
+        if params.epoch_to <= owned {
+            findings.block(
+                "epoch_stale",
+                "this host knows the session at this epoch or a higher one",
+            );
+        }
+        let running = self.load_moves().await?.into_iter().any(|record| {
+            record.session_id == params.session_id.0
+                && record.move_id != params.move_id
+                && record.role == MoveRole::Target
+                && record.outcome.is_none()
+        });
+        if running {
+            findings.block("move_running", "another move of the session is open here");
+        }
+        let sessions = self.inner.sessions.read().await;
+        // Only a copy another host owns is replaced by a move back.
+        if sessions.get(&params.session_id).is_some_and(|entry| {
+            !matches!(
+                entry.custody.as_deref().map(|custody| custody.state),
+                Some(CustodyState::Away | CustodyState::Superseded)
+            )
+        }) {
+            findings.block("session_owned_here", "this host holds the session");
+        }
+        Ok(())
+    }
+
+    /// The registered repository of the move, when exactly one matches.
+    async fn check_project(
+        &self,
+        params: &HandoverCheckParams,
+        findings: &mut Findings,
+    ) -> Option<PathBuf> {
+        let wanted = repository::identity(&params.repository);
+        let Some(projects) = self.projects() else {
+            findings.block("project_not_registered", "this host registers no projects");
+            return None;
+        };
+        let Ok(Ok(listed)) = tokio::task::spawn_blocking(move || projects.list(&[])).await else {
+            findings.block("projects_unreadable", "the project list cannot be read");
+            return None;
+        };
+        let mut matching = listed.into_iter().filter(|project| {
+            wanted.is_some()
+                && project.origin_url.as_deref().and_then(repository::identity) == wanted
+        });
+        match (matching.next(), matching.next()) {
+            (Some(project), None) => Some(project.repo_root),
+            (None, _) => {
+                findings.block(
+                    "project_not_registered",
+                    "no registered project has this repository; run `pohunek project add` in a clone",
+                );
+                None
+            }
+            (Some(_), Some(_)) => {
+                findings.block(
+                    "project_ambiguous",
+                    "several registered projects have this repository; keep one",
+                );
+                None
+            }
+        }
+    }
+
+    /// The profile, package, program and login the session needs here.
+    async fn check_agent(&self, params: &HandoverCheckParams, findings: &mut Findings) {
+        let request = OptionRequest::Recorded(&params.agent_options);
+        let agent = match self
+            .inner
+            .profiles
+            .resolve_agent_with(&params.agent, request)
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                findings.block(
+                    "agent_unavailable",
+                    format!("the agent cannot be resolved here ({})", error.code),
+                );
+                return;
+            }
+        };
+        if agent.base != params.binding.runtime_id {
+            findings.block(
+                "profile_runtime_differs",
+                "the profile of this name runs another runtime here",
+            );
+            return;
+        }
+        if agent.definition.binding() != &params.binding {
+            findings.warn(
+                "package_differs",
+                "this host runs another version of the runtime package",
+            );
+        }
+        if self
+            .inner
+            .profiles
+            .runtimes()
+            .verify_launchable(&agent.definition)
+            .is_err()
+        {
+            findings.block("runtime_unavailable", "the runtime package cannot launch");
+        }
+        let profile_env = agent
+            .profile
+            .as_ref()
+            .map_or_else(Vec::new, |profile| profile.env.as_slice().to_vec());
+        if agent
+            .profile
+            .as_ref()
+            .is_some_and(|profile| !profile.secret_env.is_empty())
+        {
+            findings.block(
+                "profile_uses_secret_env",
+                "a moved session cannot supply the profile's secret variables",
+            );
+        }
+        let args = agent
+            .profile
+            .as_ref()
+            .map_or(&[][..], |profile| profile.args.as_slice());
+        if params
+            .launch_args_digest
+            .as_ref()
+            .is_some_and(|digest| *digest != launch_args_digest(args))
+        {
+            findings.warn(
+                "launch_arguments_differ",
+                "the profile here launches with other arguments",
+            );
+        }
+        let Some(transfer) = agent.definition.transfer() else {
+            findings.block(
+                "move_runtime_unsupported",
+                "the runtime package declares no [transfer] table",
+            );
+            return;
+        };
+        let login = LoginCheck {
+            args: transfer.login_check(),
+            conclusive: transfer.login_check_conclusive(),
+        };
+        self.check_program(params, &agent, &profile_env, login, findings)
+            .await;
+    }
+
+    /// The branch the session would get here, with the length of the worktree
+    /// path it gives.
+    async fn predict_branch(
+        &self,
+        params: &HandoverCheckParams,
+        repo: &Path,
+        staging_root: &Path,
+        findings: &mut Findings,
+    ) -> Option<String> {
+        let search_path = self.refreshed_search_path().await;
+        let path = search_path.as_os_str().map(std::ffi::OsStr::to_os_string);
+        let limits = self.inner.config.move_limits;
+        let (root, repo_path) = (staging_root.to_path_buf(), repo.to_path_buf());
+        let (branch, head, move_id) = (
+            params.branch.clone(),
+            params.head.clone(),
+            params.move_id.clone(),
+        );
+        let planned = tokio::task::spawn_blocking(move || {
+            create_private(&root).ok()?;
+            let context = crate::checkpoint::Context::new(path, limits);
+            crate::checkpoint::planned_branch(&context, &repo_path, &root, &branch, &head, &move_id)
+                .ok()
+        })
+        .await;
+        let Ok(Some((branch, renamed))) = planned else {
+            findings.block(
+                "branch_unusable",
+                "no branch can be made for the session in this repository",
+            );
+            return None;
+        };
+        if renamed {
+            findings.warn("branch_renamed", "the session gets a new branch name here");
+        }
+        self.check_path_length(params, repo, &branch, findings);
+        Some(branch)
+    }
+
+    /// A runtime whose conversation folder follows from the path takes only a
+    /// short one.
+    fn check_path_length(
+        &self,
+        params: &HandoverCheckParams,
+        repo: &Path,
+        branch: &str,
+        findings: &mut Findings,
+    ) {
+        let request = OptionRequest::Recorded(&params.agent_options);
+        let slug_folder = self
+            .inner
+            .profiles
+            .resolve_agent_with(&params.agent, request)
+            .is_ok_and(|agent| {
+                agent
+                    .definition
+                    .transfer()
+                    .is_some_and(|transfer| transfer.folder() == FolderLayout::CwdSlugV1)
+            });
+        let Some(worktrees) = self.inner.worktree.as_ref().filter(|_| slug_folder) else {
+            return;
+        };
+        match worktrees.worktree_path(&params.session_id.0, repo, branch) {
+            Ok(path) if path.to_string_lossy().encode_utf16().count() > MAX_SLUG_PATH_UNITS => {
+                findings.block(
+                    "cwd_too_long",
+                    "the worktree path would be too long for the conversation folder",
+                );
+            }
+            Ok(_) => {}
+            Err(_) => findings.block("branch_unusable", "the branch name gives no worktree path"),
+        }
+    }
+
+    async fn check_program(
+        &self,
+        params: &HandoverCheckParams,
+        agent: &ResolvedAgent,
+        profile_env: &[(String, String)],
+        login: LoginCheck<'_>,
+        findings: &mut Findings,
+    ) {
+        let search_path = self.refreshed_search_path().await;
+        let Ok(base) = self.launch_base_environment(&search_path) else {
+            findings.block(
+                "launch_environment_unavailable",
+                "this host cannot build a launch environment",
+            );
+            return;
+        };
+        let environment =
+            host::ProbeEnvironment::for_launch(&base, profile_env, search_path.as_os_str());
+        let program = agent.profile.as_ref().map_or_else(
+            || agent.definition.program().as_str().to_owned(),
+            |profile| profile.program.clone(),
+        );
+        let resolved = program.clone();
+        let launch_path = environment.search_path.clone();
+        let definition = std::sync::Arc::clone(&agent.definition);
+        let probed = tokio::task::spawn_blocking(move || {
+            host::validate_launch_runtime(&definition, host::Spawn::Program(&program), &environment)
+        })
+        .await;
+        let validated = match probed {
+            Ok(Ok(validated)) => validated,
+            Ok(Err(error)) => {
+                findings.block(&error.code, "the agent program cannot run here");
+                return;
+            }
+            Err(_) => {
+                findings.block("agent_probe_failed", "the agent program cannot be probed");
+                return;
+            }
+        };
+        if validated.is_none() {
+            findings.warn(
+                "program_not_probed",
+                "the runtime declares no probe of its program",
+            );
+        }
+        let Some(validated) = validated.or_else(|| {
+            crate::agent::ValidatedLaunchProgram::resolve(&resolved, launch_path.as_deref())
+        }) else {
+            findings.block(
+                "agent_binary_missing",
+                "the agent program is not installed here",
+            );
+            return;
+        };
+        let there = params
+            .program_version
+            .as_deref()
+            .and_then(package::version_probe::ProbeVersion::parse_prerelease);
+        match (validated.version(), there) {
+            (Some(here), Some(there)) if *here < there => findings.block(
+                "runtime_older",
+                "the agent program here is older than the source's",
+            ),
+            (Some(_), Some(_)) => {}
+            _ => findings.warn(
+                "version_not_compared",
+                "the versions of the agent program cannot be compared",
+            ),
+        }
+        if login.args.is_empty() {
+            findings.warn("login_not_checked", "whether a login exists is not checked");
+            return;
+        }
+        let mut command = tokio::process::Command::new(validated.as_path());
+        command
+            .args(login.args)
+            .env_clear()
+            .envs(base.iter())
+            .envs(profile_env.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        let passed = {
+            let _permit = LOGIN_CHECKS.acquire().await;
+            run_login_check(command).await
+        };
+        if passed {
+            return;
+        }
+        if login.conclusive {
+            findings.block("login_missing", "no login of the agent is visible here");
+        } else {
+            findings.warn("login_unconfirmed", "the login check of the agent failed");
+        }
+    }
+
+    /// The commits of `repo`, or none when they cannot be listed: the source
+    /// then sends more.
+    async fn commits_of(
+        &self,
+        repo: PathBuf,
+        staging_root: &Path,
+        findings: &mut Findings,
+    ) -> Vec<String> {
+        let search_path = self.refreshed_search_path().await;
+        let root = staging_root.to_path_buf();
+        let limits = self.inner.config.move_limits;
+        let path = search_path.as_os_str().map(std::ffi::OsStr::to_os_string);
+        let listed = tokio::task::spawn_blocking(move || {
+            let context = crate::checkpoint::Context::new(path, limits);
+            create_private(&root).ok()?;
+            crate::checkpoint::target_haves(&context, &repo, &root).ok()
+        })
+        .await;
+        let Ok(Some(haves)) = listed else {
+            findings.warn(
+                "commits_not_listed",
+                "the whole history of the branch will be sent",
+            );
+            return Vec::new();
+        };
+        haves
+    }
+}

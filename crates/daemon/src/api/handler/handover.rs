@@ -9,9 +9,9 @@
 use std::path::Path;
 
 use protocol::{
-    ErrorClass, HandoverResolveParams, HandoverResolveResult, HandoverSupersedeParams,
-    HandoverSupersedeResult, HostRef, MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry,
-    ProtocolError, Request, Response,
+    ErrorClass, HandoverCheckParams, HandoverResolveParams, HandoverResolveResult,
+    HandoverSupersedeParams, HandoverSupersedeResult, HostRef, MoveAllowSourceParams,
+    MoveAllowTargetParams, MoveSendEntry, ProtocolError, Request, Response,
 };
 
 use super::util::{error_value, ok_value, parse_params};
@@ -54,6 +54,41 @@ pub(super) async fn handle_move_allow_source(request: &Request, state: &DaemonSt
         blocking(dir, move |dir| allow_list::allow_source(dir, peer)).await
     };
     respond(request, written.await)
+}
+
+/// `handover.check`: what stands in the way of a move. It needs the live
+/// allow-list: a recorded peer gets no new move.
+pub(super) async fn handle_handover_check(request: &Request, state: &DaemonState) -> Response {
+    let checked = async {
+        let params = parse_params::<HandoverCheckParams>(request)?;
+        admitted_source(state, &params.source_host_id).await?;
+        let own = own_host_id(state)?;
+        let root = state.move_staging_root.clone().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "move_config_unavailable",
+                "this daemon has no directory for move data",
+                None,
+            )
+        })?;
+        state.sessions.preflight_incoming(&params, own, &root).await
+    };
+    respond(request, checked.await)
+}
+
+/// Who is calling, when the live allow-list admits it.
+async fn admitted_source(
+    state: &DaemonState,
+    source_host_id: &str,
+) -> Result<HostRef, ProtocolError> {
+    let (ControlTransport::Remote, Some(address)) = (state.transport, state.remote_peer) else {
+        return Err(ProtocolError::move_peer_not_allowed(
+            "not_an_overlay_caller",
+        ));
+    };
+    let identity = admission::identify(state.discovery.registry(), address.ip()).await?;
+    let list = blocking(config_dir(state)?, allow_list::load).await?;
+    admission::admit_source(&list, source_host_id, &identity)
 }
 
 /// `handover.resolve`: the durable answer of a move, revoking it when this host

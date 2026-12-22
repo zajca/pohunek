@@ -105,3 +105,4 @@ id_path = ["sessionId"]
 # Exit code only; the output is discarded. A pass means a login seems present,
 # not that the vendor accepts it: any API key passes.
 login_check = ["auth", "status"]
+login_check_conclusive = true

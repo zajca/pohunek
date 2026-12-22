@@ -899,6 +899,7 @@ login_check = ["auth", "status"]
 | `timestamp_path` | key path of the start time; required with `date-v1` or `{timestamp}` |
 | `resume_cwd_args` | arguments a resume appends, `{cwd}` replaced by the worktree |
 | `login_check` | arguments of a login check; only the exit code counts |
+| `login_check_conclusive` | a failed check proves there is no login; leave it out when a key or provider of the configuration can log in unseen |
 
 A key path is the list of object keys, as in `[transcripts] id_path`. The
 handler reads only files named after the session's reference, so no

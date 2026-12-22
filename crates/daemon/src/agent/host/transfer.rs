@@ -98,6 +98,7 @@ pub struct Transfer {
     timestamp_path: Option<HeadKeyPath>,
     resume_cwd_args: Vec<String>,
     login_check: Vec<String>,
+    login_check_conclusive: bool,
 }
 
 /// The raw `[transfer]` table.
@@ -118,6 +119,8 @@ pub(super) struct RawTransfer {
     resume_cwd_args: Vec<String>,
     #[serde(default)]
     login_check: Vec<String>,
+    #[serde(default)]
+    login_check_conclusive: bool,
 }
 
 fn field(field: &'static str, reason: &'static str) -> DefinitionError {
@@ -179,6 +182,12 @@ impl RawTransfer {
         }
         validate_args("transfer.resume_cwd_args", &self.resume_cwd_args)?;
         validate_args("transfer.login_check", &self.login_check)?;
+        if self.login_check_conclusive && self.login_check.is_empty() {
+            return Err(field(
+                "transfer.login_check_conclusive",
+                "needs a login_check",
+            ));
+        }
         Ok(Transfer {
             dir: self.dir.clone(),
             file_name: self.file_name.clone(),
@@ -189,6 +198,7 @@ impl RawTransfer {
             timestamp_path,
             resume_cwd_args: self.resume_cwd_args.clone(),
             login_check: self.login_check.clone(),
+            login_check_conclusive: self.login_check_conclusive,
         })
     }
 }
@@ -280,5 +290,12 @@ impl Transfer {
     #[must_use]
     pub fn login_check(&self) -> &[String] {
         &self.login_check
+    }
+
+    /// Whether a failed login check proves that no login exists. A check that
+    /// misses a key or a provider of the configuration proves nothing.
+    #[must_use]
+    pub fn login_check_conclusive(&self) -> bool {
+        self.login_check_conclusive
     }
 }

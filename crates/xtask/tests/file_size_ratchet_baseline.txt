@@ -9,11 +9,11 @@
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
 # raised: crates/cli/src/commands/session.rs 5036 #2917 the warning kind label gains the untested runtime version row
 # raised: crates/cli/src/service/engine_tests.rs 13441 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439
-# raised: crates/daemon/src/session/mod.rs 11809 #424 the resume path threads the note plan, the caller opt-out and the follow-up input, and the session record keeps the note live-only; #2809 removes the sequential stream id counter; #2917 the launch stamps one untested-version warning from the validated program range
+# raised: crates/daemon/src/session/mod.rs 11813 #424 the resume path threads the note plan, the caller opt-out and the follow-up input, and the session record keeps the note live-only; #2809 removes the sequential stream id counter; #2917 the launch stamps one untested-version warning from the validated program range
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3483 #423 the startup pass opens its loss group
 # raised: crates/daemon/src/session/reconcile/tests.rs 19253 #424 the prepared-recovery literal carries the lost snapshot
-# raised: crates/daemon/src/session/tests.rs 34333 #2917 the revalidation test launches the boundary release untested and keeps the other-major refusal
+# raised: crates/daemon/src/session/tests.rs 34334 #2917 the revalidation test launches the boundary release untested and keeps the other-major refusal
 # raised: crates/daemon/tests/package_methods.rs 7087 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end
 # raised: crates/protocol/src/session.rs 5436 #423 SessionRuntime, the wire type that records a loss, gains the two loss stamp fields; #424 SessionInfo gains the note state and the resume params gain the opt-out, and the state documents the answer of an unusable template; #2917 SessionWarningKind gains the runtime_version_untested variant
 # raised: crates/protocol/tests/roundtrip.rs 6953 #2917 the roundtrip fixture carries the untested warning kind
@@ -36,11 +36,11 @@ crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8607
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
-crates/daemon/src/session/mod.rs 11809
+crates/daemon/src/session/mod.rs 11813
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3483
 crates/daemon/src/session/reconcile/tests.rs 19253
-crates/daemon/src/session/tests.rs 34333
+crates/daemon/src/session/tests.rs 34334
 crates/daemon/src/worktree/tests.rs 3342
 crates/daemon/tests/ensure_runtimes.rs 7636
 crates/daemon/tests/health_socket.rs 10797

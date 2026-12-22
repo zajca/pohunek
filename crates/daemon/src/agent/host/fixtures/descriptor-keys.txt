@@ -276,3 +276,4 @@ runtime transfer.resume_cwd_args array optional transfer-v1
 runtime transfer.resume_cwd_args[] string - transfer-v1
 runtime transfer.login_check array optional transfer-v1
 runtime transfer.login_check[] string - transfer-v1
+runtime transfer.login_check_conclusive bool optional transfer-v1

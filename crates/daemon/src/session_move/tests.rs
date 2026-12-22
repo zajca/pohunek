@@ -111,7 +111,8 @@ impl Host {
             registry,
             OverlaySource::Default,
         )
-        .with_move_config_dir(config.path().to_path_buf());
+        .with_move_config_dir(config.path().to_path_buf())
+        .with_move_staging_root(config.path().join("moves"));
         let remote = local
             .clone()
             .with_transport(ControlTransport::Remote)
@@ -438,4 +439,163 @@ async fn the_allow_list_is_written_on_the_local_socket_only() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// A clone with `origin`, registered as a project of `host`.
+async fn register_clone(host: &Host, name: &str, origin: &str) -> std::path::PathBuf {
+    let repo = host.config.path().join(name);
+    std::fs::create_dir(&repo).expect("repository directory");
+    for args in [
+        &["init", "--quiet"][..],
+        &["remote", "add", "origin", origin],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    }
+    call(
+        &host.local,
+        method::PROJECT_ADD,
+        json!({"path": repo.to_string_lossy()}),
+    )
+    .await
+    .expect("register the project");
+    repo
+}
+
+fn check_params(requested_by: &str, size_bytes: u64) -> Value {
+    json!({
+        "move_id": "m-1",
+        "session_id": "s-moved",
+        "source_host_id": "host-a",
+        "requested_by": requested_by,
+        "epoch_to": 1,
+        "repository": "github.com/acme/app",
+        "branch": "topic",
+        "head": "0".repeat(40),
+        "agent": "no-such-profile",
+        "binding": {"runtime_id": "claude", "provenance": {
+            "kind": "package",
+            "package": {"id": "pohunek.runtime.claude", "version": "2.5.0"},
+            "package_digest": format!("sha256:{}", "0".repeat(64)),
+        }},
+        "size_bytes": size_bytes,
+    })
+}
+
+fn codes(answer: &Value, list: &str) -> Vec<String> {
+    answer[list]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|finding| finding["code"].as_str().expect("code").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_preflight_names_every_blocker_at_once_and_writes_nothing() {
+    let host = Host::new();
+    host.write_list(LISTED);
+
+    let answer = call(
+        &host.remote,
+        method::HANDOVER_CHECK,
+        check_params("session", u64::MAX / 2),
+    )
+    .await
+    .expect("check");
+
+    let blockers = codes(&answer, "blockers");
+    for expected in [
+        "project_not_registered",
+        "agent_unavailable",
+        "move_too_large",
+        "folder_trust_unknown",
+    ] {
+        assert!(blockers.iter().any(|code| code == expected), "{blockers:?}");
+    }
+    let store = crate::store::Store::new(host.config.path().join("metadata.jsonl"));
+    assert!(store.load_moves().expect("moves").is_empty());
+
+    // The owner can answer a trust question, so it only warns then.
+    let answer = call(
+        &host.remote,
+        method::HANDOVER_CHECK,
+        check_params("owner", 1),
+    )
+    .await
+    .expect("check");
+    assert!(codes(&answer, "warnings").contains(&"folder_trust_unknown".to_owned()));
+    assert!(!codes(&answer, "blockers").contains(&"folder_trust_unknown".to_owned()));
+}
+
+#[tokio::test]
+async fn a_preflight_matches_the_project_by_repository_identity_without_credentials() {
+    let host = Host::new();
+    host.write_list(LISTED);
+    let repo = register_clone(
+        &host,
+        "clone",
+        "https://someone:token-value@github.com/acme/app.git",
+    )
+    .await;
+
+    let answer = call(
+        &host.remote,
+        method::HANDOVER_CHECK,
+        check_params("owner", 1),
+    )
+    .await
+    .expect("check");
+    let text = answer.to_string();
+    assert!(
+        !codes(&answer, "blockers").contains(&"project_not_registered".to_owned()),
+        "{text}"
+    );
+    assert_eq!(answer["haves"].as_array().map(Vec::len), Some(1), "{text}");
+    assert!(!text.contains("token-value"), "{text}");
+    assert!(!text.contains(&*repo.to_string_lossy()), "no path: {text}");
+
+    register_clone(&host, "second", "git@github.com:acme/app.git").await;
+    let answer = call(
+        &host.remote,
+        method::HANDOVER_CHECK,
+        check_params("owner", 1),
+    )
+    .await
+    .expect("check");
+    assert!(codes(&answer, "blockers").contains(&"project_ambiguous".to_owned()));
+}
+
+#[tokio::test]
+async fn a_preflight_needs_the_live_list_even_from_a_recorded_peer() {
+    let host = Host::new();
+    let store = crate::store::Store::new(host.config.path().join("metadata.jsonl"));
+    store
+        .record_move(&incoming("m-1", None))
+        .expect("a staged move");
+
+    let refused = call(
+        &host.remote,
+        method::HANDOVER_CHECK,
+        check_params("owner", 1),
+    )
+    .await;
+
+    assert!(refused.unwrap_err().contains("reason=not_listed"));
 }

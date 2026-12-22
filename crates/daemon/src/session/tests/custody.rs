@@ -512,6 +512,13 @@ async fn a_take_back_over_a_chain_conflicts_everywhere_and_a_second_one_settles_
     }
     let running = c.registry.inspect(&c.session.id).await.expect("inspect");
     assert_eq!(running.state, SessionState::Running, "nothing is stopped");
+    // A does not know its own peer id; B stores the one it recorded.
+    let named = c
+        .durable_record()
+        .custody
+        .and_then(|custody| custody.peer)
+        .expect("the conflict names the other claimant");
+    assert_eq!(named.host_id, "h-a");
 
     // The owner settles it on C.
     c.registry
@@ -529,12 +536,140 @@ async fn a_take_back_over_a_chain_conflicts_everywhere_and_a_second_one_settles_
     assert_eq!(custody(&c), (CustodyState::Owner, 3));
     assert_eq!(custody(&b), (CustodyState::Superseded, 3));
     assert_eq!(custody(&a), (CustodyState::Superseded, 3));
+    let owner = b
+        .durable_record()
+        .custody
+        .and_then(|custody| custody.peer)
+        .expect("the superseded copy names the owner");
+    assert_eq!(
+        (owner.host_id.as_str(), owner.peer_id.as_str()),
+        ("h-c", "peer-c")
+    );
     let kept = c.registry.inspect(&c.session.id).await.expect("inspect");
     assert_eq!(kept.state, SessionState::Running);
 
     for rig in [&a, &b, &c] {
         rig.remove().await;
     }
+}
+
+#[tokio::test]
+async fn a_preflight_refuses_a_session_this_host_owns_but_not_one_that_left() {
+    let rig = resumable("custody-preflight").await;
+    let params = protocol::HandoverCheckParams {
+        move_id: "m-back".to_owned(),
+        session_id: rig.session.id.clone(),
+        source_host_id: "h-b".to_owned(),
+        requested_by: protocol::MoveRequestedBy::Owner,
+        epoch_to: 2,
+        repository: "github.com/acme/app".to_owned(),
+        branch: "topic".to_owned(),
+        head: "0".repeat(40),
+        agent_options: BTreeMap::new(),
+        launch_args_digest: None,
+        unattended: false,
+        agent: rig.session.agent.clone(),
+        binding: rig
+            .registry
+            .inner
+            .profiles
+            .resolve_agent(&rig.session.agent)
+            .expect("the session's agent")
+            .definition
+            .binding()
+            .clone(),
+        program_version: None,
+        size_bytes: 1,
+    };
+    let staging = rig.store_path().with_file_name("moves");
+    let blockers = |params: protocol::HandoverCheckParams| {
+        let registry = rig.registry.clone();
+        let staging = staging.clone();
+        async move {
+            registry
+                .preflight_incoming(&params, "h-a".to_owned(), &staging)
+                .await
+                .expect("check")
+                .blockers
+                .into_iter()
+                .map(|finding| finding.code)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let owned = blockers(params.clone()).await;
+    assert!(
+        owned.contains(&"session_owned_here".to_owned()),
+        "{owned:?}"
+    );
+    drive(&rig, "m-1", MoveStep::Fenced).await;
+    let fenced = blockers(params.clone()).await;
+    assert!(
+        fenced.contains(&"session_owned_here".to_owned()),
+        "{fenced:?}"
+    );
+    for step in [
+        MoveStep::Stopping,
+        MoveStep::Captured,
+        MoveStep::Staged,
+        MoveStep::Releasing,
+    ] {
+        rig.registry
+            .advance_source_move("m-1", step, SourceProgress::default())
+            .await
+            .expect("advance");
+        if step == MoveStep::Stopping {
+            rig.finish().await;
+        }
+    }
+    let releasing = blockers(params.clone()).await;
+    assert!(
+        releasing.contains(&"session_owned_here".to_owned()),
+        "{releasing:?}"
+    );
+    rig.registry
+        .resolve_source_move("m-1", MoveOutcome::Committed)
+        .await
+        .expect("the target committed");
+    let left = blockers(params.clone()).await;
+    assert!(!left.contains(&"session_owned_here".to_owned()), "{left:?}");
+    assert!(!left.contains(&"epoch_stale".to_owned()), "{left:?}");
+    let stale = blockers(protocol::HandoverCheckParams {
+        epoch_to: 1,
+        ..params
+    })
+    .await;
+    assert!(stale.contains(&"epoch_stale".to_owned()), "{stale:?}");
+    rig.remove().await;
+}
+
+#[tokio::test]
+async fn a_claim_stores_the_owner_identity_this_host_recorded_not_the_one_sent() {
+    let rig = resumable("custody-claim-identity").await;
+    let id = rig.session.id.clone();
+    drive(&rig, "m-1", MoveStep::Away).await;
+    // The sender of a take-back does not know its own peer id.
+    let sent = OwnerClaim {
+        epoch: 2,
+        owner: HostRef {
+            peer_id: String::new(),
+            label: "h-b".to_owned(),
+            ..host("b")
+        },
+    };
+
+    rig.registry
+        .supersede_from_peer(&id, "m-1", sent, host("b"), "h-a")
+        .await
+        .expect("the claim is applied");
+
+    let stored = rig
+        .durable_record()
+        .custody
+        .and_then(|custody| custody.peer)
+        .expect("an owner");
+    assert_eq!(stored, host("b"));
+    rig.remove().await;
 }
 
 #[tokio::test]

@@ -151,6 +151,7 @@ use conflict_stop::CommittedStop;
 mod create_request;
 mod custody;
 mod detector;
+mod move_preflight;
 use detector::DetectionSnapshot;
 mod diff;
 mod forward;
@@ -753,6 +754,8 @@ pub struct SessionRegistryConfig {
     /// still running at the deadline is recovered by startup reconciliation from
     /// its durable record.
     pub create_drain_timeout: Duration,
+    /// Limits of session moves (`[move]` in `service.toml`).
+    pub move_limits: pohunek_service_config::MoveLimits,
     /// Bound on how long [`SessionRegistry::shutdown`] waits for background
     /// tasks and in-flight store writes after cancelling them.
     /// The daemon reads it from `deadlines.registry_shutdown_ms` of
@@ -928,6 +931,7 @@ impl Default for SessionRegistryConfig {
             supervision: None,
             supervision_retry_initial: supervision::SUPERVISION_RETRY_INITIAL,
             create_drain_timeout: pohunek_service_config::DEFAULT_CREATE_DRAIN,
+            move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
             shutdown_timeout: pohunek_service_config::DEFAULT_REGISTRY_SHUTDOWN,
             #[cfg(feature = "test-util")]
             readiness_deadline_hold: None,

@@ -161,7 +161,7 @@ fn same_host(left: &HostRef, right: &HostRef) -> bool {
 
 /// Checks the ids a peer sends before they reach the store or a path, and
 /// returns the epoch before the move.
-fn checked_move_ids(
+pub(super) fn checked_move_ids(
     session_id: &SessionId,
     move_id: &str,
     epoch_to: u64,
@@ -287,7 +287,7 @@ impl SessionRegistry {
             .ok_or_else(|| move_error("a move needs a durable metadata store"))
     }
 
-    async fn with_store<T: Send + 'static>(
+    pub(super) async fn with_store<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Store) -> std::io::Result<T> + Send + 'static,
     ) -> Result<T, ProtocolError> {
@@ -314,7 +314,7 @@ impl SessionRegistry {
             .ok_or_else(|| move_error(format!("no move {move_id}")))
     }
 
-    async fn load_moves(&self) -> Result<Vec<MoveRecord>, ProtocolError> {
+    pub(super) async fn load_moves(&self) -> Result<Vec<MoveRecord>, ProtocolError> {
         self.with_store(Store::load_moves).await
     }
 

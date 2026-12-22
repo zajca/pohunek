@@ -75,6 +75,7 @@ fn changes_session(method: &str) -> bool {
             | method::SESSION_TAKE_BACK
             | method::MOVE_ALLOW_TARGET
             | method::MOVE_ALLOW_SOURCE
+            | method::HANDOVER_CHECK
             | method::HANDOVER_RESOLVE
             | method::HANDOVER_SUPERSEDE
             | method::SESSION_STOP

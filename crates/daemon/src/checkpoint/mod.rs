@@ -56,7 +56,9 @@ mod staging;
 #[doc(inline)]
 pub use conversation::{export_conversation, install_conversation, InstalledConversation};
 #[doc(inline)]
-pub use import::{import_code, CodeImport, Destination, ImportRequest, Imported, KeptWorktree};
+pub use import::{
+    import_code, planned_branch, CodeImport, Destination, ImportRequest, Imported, KeptWorktree,
+};
 #[doc(inline)]
 pub use manifest::{
     BundlePart, CodeSection, ConversationPart, ConversationSection, HostRef, LeftBehind, Manifest,
