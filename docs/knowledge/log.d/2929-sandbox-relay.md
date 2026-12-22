@@ -13,8 +13,8 @@ dropped.
 
 The guest listens at the program's `POHUNEK_WORKER_SOCKET_PATH`; the relay
 passes on one line holding a JSON object per connection, of at most 64 KiB and
-at a bounded rate, to the host's hook socket. The worker does not yet admit
-such a report for a sandboxed session.
+at a bounded rate, to the host's hook socket, where the worker admits it by
+the channel it came through.
 
 The provider reports `Missing` when a configured file is absent or the
 supervisor does not start on its own.

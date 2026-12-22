@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 /// Switch with which Ubuntu 23.10 and later restrict user namespaces to
 /// programs that an `AppArmor` profile allows.
 const APPARMOR_RESTRICTION: &str = "proc/sys/kernel/apparmor_restrict_unprivileged_userns";
-/// Release string of the running kernel.
 /// The profile the remedy names, which the CI scenario loads as it is.
 const APPARMOR_PROFILE: &str = include_str!("../apparmor/bwrap");
+/// Release string of the running kernel.
 const KERNEL_RELEASE: &str = "proc/sys/kernel/osrelease";
 
 /// A processor vendor that has a CPU template.
