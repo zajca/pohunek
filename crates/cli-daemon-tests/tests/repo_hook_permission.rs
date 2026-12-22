@@ -222,6 +222,24 @@ impl Scene {
         created["ok"].clone()
     }
 
+    /// `session new` of the toggling agent in a worktree of the repository
+    /// `repo`, on `branch` started from `main`.
+    async fn created_from(&self, repo: &str, branch: &str) -> Value {
+        self.ok(&[
+            "session",
+            "new",
+            "--agent",
+            "toggler",
+            "--repo",
+            repo,
+            "--branch",
+            branch,
+            "--base-branch",
+            "main",
+        ])
+        .await
+    }
+
     /// `session new` of the toggling agent in `directory` itself.
     async fn created_in(&self, directory: &Path) -> Value {
         let directory = path_str(directory).to_owned();
@@ -236,14 +254,18 @@ impl Scene {
             .to_owned()
     }
 
-    /// Stops and removes the session. Where the host has a `session-stop`
-    /// script, waits for it, so the event has fired when this returns.
-    async fn stop_and_remove(&self, id: &str) {
+    /// Stops the session. Where the host has a `session-stop` script, waits
+    /// for it, so the event has fired when this returns.
+    async fn stop(&self, id: &str) {
         let stops = self.host_count("session-stop");
         self.ok(&["session", "stop", id]).await;
         if self.harness.host_hooks_dir().join("session-stop").is_file() {
             self.wait_for_host("session-stop", stops, 1).await;
         }
+    }
+
+    async fn stop_and_remove(&self, id: &str) {
+        self.stop(id).await;
         self.ok(&["session", "rm", id]).await;
     }
 }
@@ -255,6 +277,21 @@ fn write_script(path: &Path, body: &str) {
 
 fn id_of(created: &Value) -> String {
     created["id"].as_str().expect("session id").to_owned()
+}
+
+/// The project and checkout of each `allow` command a notice names.
+fn allow_commands(detail: &str) -> Vec<(String, String)> {
+    detail
+        .split("pohunek project hooks allow ")
+        .skip(1)
+        .map(|command| {
+            let mut words = command.split(' ');
+            let project = words.next().expect("project id").to_owned();
+            assert_eq!(words.next(), Some("--checkout"), "{detail}");
+            let checkout = words.next().expect("a checkout").to_owned();
+            (project, checkout)
+        })
+        .collect()
 }
 
 /// The hook warnings of a `session new` answer, message then detail.
@@ -287,11 +324,24 @@ async fn scripts_of_every_event_run_only_once_allowed() {
     assert_eq!(scene.log("repo.log"), Vec::<String>::new());
 
     let project = scene.project_add().await;
-    scene.allow(&project).await;
+    let allowed = scene.allow(&project).await;
+    let mut names: Vec<&str> = allowed["allowed_hooks"]
+        .as_array()
+        .expect("the permission")
+        .iter()
+        .filter_map(|hook| hook["event"].as_str())
+        .collect();
+    names.sort_unstable();
+    let mut events = EVENTS;
+    events.sort_unstable();
+    assert_eq!(names, events);
     let on = scene.created_on("feature/on").await;
     let worktree = scene.worktree_of(&id_of(&on)).await;
     scene.wait_for_repo("agent-state", "v1").await;
-    scene.stop_and_remove(&id_of(&on)).await;
+    scene.stop(&id_of(&on)).await;
+    // The removal deletes the directory the repository script starts in.
+    scene.wait_for_repo("session-stop", "v1").await;
+    scene.ok(&["session", "rm", &id_of(&on)]).await;
     for event in EVENTS {
         scene.wait_for_repo(event, "v1").await;
     }
@@ -394,7 +444,8 @@ async fn the_permission_names_an_event_and_its_content() {
 
 /// Rows 6 and 23: a branch with other scripts leaves them off and the notice
 /// names its checkout; following the notice also allows the main checkout's
-/// `pre-create`, which the next create then runs.
+/// `pre-create`, which the next create then runs. A create from a linked
+/// worktree takes `pre-create` from it, and the notice names it too.
 #[tokio::test]
 async fn the_notice_names_the_command_that_allows_a_branch() {
     let scene = Scene::start(Vec::new(), &["pre-create", "post-create"]).await;
@@ -417,19 +468,44 @@ async fn the_notice_names_the_command_that_allows_a_branch() {
         message,
         "Repository hooks of this project are off: pre-create, post-create."
     );
-    let (_, command) = detail
-        .split_once("pohunek project hooks allow ")
-        .expect("the command");
-    let mut words = command.split(' ');
-    let project = words.next().expect("project id").to_owned();
-    assert_eq!(words.next(), Some("--checkout"), "{detail}");
-    assert_eq!(words.next(), Some(worktree.as_str()), "{detail}");
+    let commands = allow_commands(&detail);
+    assert_eq!(commands.len(), 1, "{detail}");
+    let (project, checkout) = commands[0].clone();
+    assert_eq!(checkout, worktree, "{detail}");
 
     scene.allow_from(&project, &worktree).await;
     scene.stop_and_remove(&id_of(&created)).await;
     let next = scene.created_on("third").await;
     assert_eq!(scene.ran("pre-create"), ["main"]);
     scene.stop_and_remove(&id_of(&next)).await;
+
+    let linked = scene.harness.env.root().join("linked");
+    let linked = path_str(&linked).to_owned();
+    scene.git(&["worktree", "add", "-q", "-b", "linked-source", &linked]);
+    write_script(
+        &Path::new(&linked).join(".pohunek/hooks/pre-create"),
+        &scene.script("pre-create", "linked"),
+    );
+
+    let from_linked = scene.created_from(&linked, "fourth").await;
+    assert_eq!(scene.ran("pre-create"), ["main"], "the linked one is off");
+    let new_worktree = scene.worktree_of(&id_of(&from_linked)).await;
+    let (_, detail) = notices(&from_linked).remove(0);
+    let commands = allow_commands(&detail);
+    let checkouts: Vec<&str> = commands.iter().map(|(_, dir)| dir.as_str()).collect();
+    assert_eq!(
+        checkouts,
+        [new_worktree.as_str(), linked.as_str()],
+        "{detail}"
+    );
+    for (project, checkout) in &commands {
+        scene.allow_from(project, checkout).await;
+    }
+    scene.stop_and_remove(&id_of(&from_linked)).await;
+    let allowed = scene.created_from(&linked, "fifth").await;
+    assert_eq!(scene.ran("pre-create"), ["main", "linked"]);
+    assert_eq!(notices(&allowed), Vec::new());
+    scene.stop_and_remove(&id_of(&allowed)).await;
     scene.harness.stop().await;
 }
 

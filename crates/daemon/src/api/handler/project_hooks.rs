@@ -20,6 +20,8 @@ use tracing::warn;
 use super::project::{require_projects, run_project_blocking};
 use super::util::{error_value, parse_params};
 use crate::session::SessionRegistry;
+use crate::store::ProjectRecord;
+use crate::worktree::shell_word;
 
 /// Length of a SHA-256 digest written as hex.
 const SHA256_HEX_LEN: usize = 64;
@@ -91,8 +93,15 @@ pub(super) async fn add_off_notice(sessions: &SessionRegistry, session: &mut Ses
     };
     let cwd = session.cwd.clone();
     let worktree = session.worktree_path.clone();
+    let repository = session.repo.clone();
     let notice = tokio::task::spawn_blocking(move || {
-        off_notice(&projects, &project_id, &cwd, worktree.as_deref())
+        off_notice(
+            &projects,
+            &project_id,
+            &cwd,
+            worktree.as_deref(),
+            repository.as_deref(),
+        )
     })
     .await;
     match notice {
@@ -107,41 +116,34 @@ fn off_notice(
     project_id: &str,
     cwd: &Path,
     worktree: Option<&Path>,
+    repository: Option<&Path>,
 ) -> Result<Option<SessionWarning>, ProtocolError> {
     let Some(record) = projects.find_by_id(project_id)? else {
         return Ok(None);
     };
-    // Session hooks are read from the session's directory and the create and
-    // remove hooks from its worktree.
+    // Session hooks are read from the session's directory, `post-create` and
+    // `pre-remove` from its worktree, and `pre-create` and `post-remove` from
+    // the repository the worktree was created from.
+    let repository = repository.unwrap_or(&record.repo_root);
+    let named = worktree.unwrap_or(cwd);
     let mut checkouts: Vec<PathBuf> = vec![cwd.to_path_buf()];
     checkouts.extend(
         worktree
             .filter(|worktree| *worktree != cwd)
             .map(Path::to_path_buf),
     );
-    let mut off: Vec<(RepoHookKind, String)> = Vec::new();
+    let mut scripts: Vec<(RepoHookKind, Script)> = Vec::new();
     for checkout in &checkouts {
-        for (event, script) in repo_hooks::scripts(checkout, &record.repo_root) {
-            let identity = match script {
-                Script::Absent => continue,
-                Script::Ready { sha256, .. } => {
-                    let allowed = record
-                        .allowed_hooks
-                        .iter()
-                        .any(|hook| hook.event == event && hook.sha256 == sha256);
-                    if allowed {
-                        continue;
-                    }
-                    sha256
-                }
-                // The reason, not the path: each worktree has its own path.
-                Script::Unusable { reason, .. } => reason.to_string(),
-            };
-            off.push((event, identity));
-        }
+        scripts.extend(
+            repo_hooks::scripts(checkout, checkout)
+                .into_iter()
+                .filter(|(event, _)| !repo_hooks::FROM_REPOSITORY.contains(event)),
+        );
     }
-    off.sort();
-    off.dedup();
+    scripts.extend(
+        repo_hooks::FROM_REPOSITORY.map(|event| (event, repo_hooks::read(repository, event))),
+    );
+    let off = off_scripts(&record, scripts);
     let digest = (!off.is_empty()).then(|| {
         let mut lines = String::new();
         for (event, identity) in &off {
@@ -155,7 +157,24 @@ fn off_notice(
     }
     let mut events: Vec<&str> = off.iter().map(|(event, _)| event.as_str()).collect();
     events.dedup();
-    let checkout = worktree.unwrap_or(cwd);
+    // What `allow --checkout <named>` covers.
+    let covered = off_scripts(&record, repo_hooks::scripts(named, &record.repo_root));
+    let mut checkouts_to_allow = Vec::new();
+    if off.iter().any(|script| covered.contains(script)) {
+        checkouts_to_allow.push(named);
+    }
+    if off.iter().any(|script| !covered.contains(script)) {
+        checkouts_to_allow.push(repository);
+    }
+    let commands: Vec<String> = checkouts_to_allow
+        .into_iter()
+        .map(|checkout| {
+            format!(
+                "pohunek project hooks allow {project_id} --checkout {}",
+                shell_word(&checkout.display().to_string())
+            )
+        })
+        .collect();
     Ok(Some(SessionWarning {
         kind: SessionWarningKind::Hook,
         message: format!(
@@ -163,20 +182,38 @@ fn off_notice(
             events.join(", ")
         ),
         detail: Some(format!(
-            "Review and allow them on this host, in a terminal outside pohunek sessions: \
-             pohunek project hooks allow {project_id} --checkout {}",
-            shell_word(checkout)
+            "Review and allow them on this host, in a terminal outside pohunek sessions: {}",
+            commands.join(" && ")
         )),
     }))
 }
 
-/// `path` as one word of a shell command line.
-fn shell_word(path: &Path) -> String {
-    let text = path.display().to_string();
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(&byte);
-    if !text.is_empty() && text.bytes().all(plain) {
-        text
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
+/// The scripts among `scripts` that do not run, each as its event and what
+/// identifies it, sorted and without repeats.
+fn off_scripts(
+    record: &ProjectRecord,
+    scripts: Vec<(RepoHookKind, Script)>,
+) -> Vec<(RepoHookKind, String)> {
+    let mut off = Vec::new();
+    for (event, script) in scripts {
+        let identity = match script {
+            Script::Absent => continue,
+            Script::Ready { sha256, .. } => {
+                let allowed = record
+                    .allowed_hooks
+                    .iter()
+                    .any(|hook| hook.event == event && hook.sha256 == sha256);
+                if allowed {
+                    continue;
+                }
+                sha256
+            }
+            // The reason, not the path: each worktree has its own path.
+            Script::Unusable { reason, .. } => reason.to_string(),
+        };
+        off.push((event, identity));
     }
+    off.sort();
+    off.dedup();
+    off
 }

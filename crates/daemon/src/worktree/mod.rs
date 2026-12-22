@@ -73,6 +73,7 @@ use fetch_ref::delete_session_fetched_ref;
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
+pub(crate) use repo_hook_permission::shell_word;
 use repo_hook_permission::RepoHook;
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{

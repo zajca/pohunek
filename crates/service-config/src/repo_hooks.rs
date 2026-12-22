@@ -91,9 +91,9 @@ pub fn read(checkout: &Path, event: RepoHookKind) -> Script {
     script
 }
 
-/// The events whose script the daemon looks up in the project's main checkout
-/// (`repo_root`), whichever checkout the work happens in.
-const FROM_REPO_ROOT: [RepoHookKind; 2] = [RepoHookKind::PreCreate, RepoHookKind::PostRemove];
+/// The events whose script the daemon looks up in the repository a worktree is
+/// created from, not in the worktree.
+pub const FROM_REPOSITORY: [RepoHookKind; 2] = [RepoHookKind::PreCreate, RepoHookKind::PostRemove];
 
 /// Every script that can fire for work in `checkout` of the project whose main
 /// checkout is `repo_root`: each event's script of `checkout`, and the
@@ -109,7 +109,7 @@ pub fn scripts(checkout: &Path, repo_root: &Path) -> Vec<(RepoHookKind, Script)>
             }
         };
         push(read(checkout, event));
-        if checkout != repo_root && FROM_REPO_ROOT.contains(&event) {
+        if checkout != repo_root && FROM_REPOSITORY.contains(&event) {
             push(read(repo_root, event));
         }
     }

@@ -198,13 +198,18 @@ the host outside every pohunek session. Host scripts need no permission.
   `sh -c`: `$0` is the script's path and `BASH_SOURCE` is empty.
 - An allowed script that runs other files of the checkout (`make`,
   `npm install`) runs them as they are.
+- `pre-create` and `post-remove` are read from the repository the worktree is
+  created from (`--repo`, else the project's main checkout), which may be a
+  linked worktree; the other events are read from the session's worktree or
+  directory. Allow such a script with `--checkout` of that repository.
 - A plain folder that belongs to no project cannot allow its scripts.
-- `session new` announces off scripts once per set, with the command to run.
-  A start from inside a session neither shows the notice nor uses it up.
+- `session new` announces off scripts, with each command to run, and again only
+  when the set of off scripts changes. A start from inside a session neither
+  shows the notice nor uses it up.
 - A required `post-create` whose script is off fails the create with
-  `hook_required_not_allowed` before any hook runs; the branch is kept, so
-  `git worktree add --detach <dir> <branch>` gives a checkout to read and allow
-  it from, and the create can be retried.
+  `hook_required_not_allowed` before any `post-create` script runs; the branch
+  is kept, so `git worktree add --detach <dir> <branch>` gives a checkout to
+  read and allow it from, and the create can be retried.
 - Git's own hooks, filters and textconv drivers do not depend on the
   permission.
 

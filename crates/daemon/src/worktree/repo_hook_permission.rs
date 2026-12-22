@@ -158,9 +158,10 @@ pub(super) fn required_not_allowed(
     let recover = match reason {
         Off::Unusable(_) => format!("fix {} on branch {branch}, then retry", script.display()),
         _ => format!(
-            "run `git worktree add --detach <dir> {branch}` in the repository, then \
+            "run `git worktree add --detach <dir> {}` in the repository, then \
              `pohunek project hooks allow {} --checkout <dir>` in a terminal outside pohunek \
              sessions, then retry",
+            shell_word(branch),
             project_id.unwrap_or("<project>")
         ),
     };
@@ -174,4 +175,23 @@ pub(super) fn required_not_allowed(
         ),
         Some(recover),
     )
+}
+
+/// `text` as one word of a shell command line, with the characters a terminal
+/// would act on written as escapes.
+pub(crate) fn shell_word(text: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(&byte);
+    if !text.is_empty() && text.bytes().all(plain) {
+        return text.to_owned();
+    }
+    let mut word = String::from("'");
+    for character in text.replace('\'', r"'\''").chars() {
+        if matches!(character, '"' | '\'' | '\\') {
+            word.push(character);
+        } else {
+            word.extend(character.escape_debug());
+        }
+    }
+    word.push('\'');
+    word
 }
