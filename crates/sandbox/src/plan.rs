@@ -15,9 +15,9 @@ pub const MAX_CPUS: u8 = 32;
 pub const MIN_MEMORY_MIB: u32 = 256;
 /// Most memory in MiB a machine is given.
 pub const MAX_MEMORY_MIB: u32 = 64 * 1024;
-/// Most read-only disks a machine is given: root, tools and seed, with room for
-/// further tool disks.
-const MAX_READ_ONLY_DISKS: usize = 8;
+/// Most read-only disks a machine is given: the root image, which is all the
+/// guest mounts.
+const MAX_READ_ONLY_DISKS: usize = 1;
 /// Longest instance id, well inside a file name.
 const MAX_INSTANCE_ID_BYTES: usize = 64;
 /// Length of a SHA-256 digest written in hexadecimal.
@@ -274,6 +274,9 @@ pub enum PlanError {
     /// A file the guest only reads is also the disk it writes.
     #[error("the session disk is also given read-only")]
     SharedDisk,
+    /// Nothing to run.
+    #[error("the plan names no program")]
+    NoProgram,
     /// The guest could not report or be stopped.
     #[error("the plan has no control port")]
     NoControlPort,

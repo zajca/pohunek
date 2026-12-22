@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 # Descriptor flags and the kill of a held jail.
 nix = { workspace = true, features = ["signal"] }
+# Terminal modes and sizes of the supervisor and the guest, without `unsafe`.
+rustix = { workspace = true, features = ["pty", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 # Digests of the files a launch uses.
@@ -24,9 +26,17 @@ tempfile.workspace = true
 # Exclusive file locks that prove a jailed process is gone.
 rustix = { workspace = true, features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# What the guest helper does as the first process of its machine.
+nix = { workspace = true, features = ["mount", "reboot", "socket"] }
+
 [[bin]]
 name = "pohunek-sandbox"
 path = "src/main.rs"
+
+[[bin]]
+name = "pohunek-sandbox-guest"
+path = "src/guest/main.rs"
 
 [[test]]
 name = "all"

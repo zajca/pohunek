@@ -1,5 +1,6 @@
 //! A plan that asks for something a sandbox never does is refused.
 
+use pohunek_sandbox::control::Program;
 use pohunek_sandbox::{Plan, PlanError, VsockPort};
 use serde_json::{json, Value};
 
@@ -65,7 +66,7 @@ fn a_plan_outside_its_rules_is_refused() {
         with("/session_disk", json!("/images/root.ext4")),
         with("/session_disk_mib", json!(0)),
         with("/read_only_disks", json!([])),
-        with("/read_only_disks", Value::Array(vec![root; 9])),
+        with("/read_only_disks", Value::Array(vec![root; 2])),
         with("/vsock", json!(["terminal"])),
         with("/vsock", json!(["control", "hooks", "hooks"])),
         with("/cpus", json!(0)),
@@ -89,11 +90,32 @@ fn a_plan_outside_its_rules_is_refused() {
             PlanError::SharedDisk,
             PlanError::DiskSize,
             PlanError::DiskCount(0),
-            PlanError::DiskCount(9),
+            PlanError::DiskCount(2),
             PlanError::NoControlPort,
             PlanError::RepeatedPort(VsockPort::Hooks),
             PlanError::Cpus(0),
             PlanError::Memory(16),
         ]
+    ));
+}
+
+#[test]
+fn a_program_is_checked_and_never_printed() {
+    let program = |argv: &[&str], cwd: &str| Program {
+        argv: argv.iter().map(|&part| part.to_owned()).collect(),
+        env: vec![("TOKEN".to_owned(), "synthetic-secret".to_owned())],
+        cwd: cwd.to_owned(),
+    };
+    let accepted = program(&["/bin/sh", "-c", "synthetic-argument"], "/work");
+    accepted.validate().expect("an absolute directory");
+    let shown = format!("{accepted:?}");
+    assert!(!shown.contains("synthetic"), "{shown}");
+    assert!(matches!(
+        program(&[], "/work").validate(),
+        Err(PlanError::NoProgram)
+    ));
+    assert!(matches!(
+        program(&["/bin/sh"], "relative").validate(),
+        Err(PlanError::Path(_))
     ));
 }

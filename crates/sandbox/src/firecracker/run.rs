@@ -1,7 +1,8 @@
 //! The supervisor: starts the machine of one instance, passes the launch gate
-//! and waits for the machine to end.
+//! and serves its session until the machine ends.
 //!
-//! Of the guest it reads the one fixed-size processor report and nothing else.
+//! Before the gate it reads the one fixed-size processor report of the guest.
+//! After it, only bounded control messages and terminal bytes.
 
 use std::fs::{self, File};
 use std::io;
@@ -12,11 +13,13 @@ use std::process::Child;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::session::{self, block_signals, RawTerminal};
 use super::{
     create_private_directory, jail_error, read_json, vmm, write_file, write_json, Instance,
     SetupRecord, INSTANCES, INSTANCE_RECORD, SETUP_RECORD,
 };
 use crate::artifact::{io_error, verify};
+use crate::control::Program;
 use crate::gate::judge;
 use crate::jail::{Access, Bubblewrap, JailKeeper, OpenedFile};
 use crate::{InstanceId, SandboxError, VsockPort};
@@ -32,7 +35,13 @@ const SOCKETS: &str = "s";
 const VSOCK: &str = "v";
 
 /// Runs the prepared instance `instance` of the state directory `state` until
-/// its machine ends.
+/// its machine ends, and returns the exit status of its program.
+///
+/// `program` is what the guest runs; it is kept in memory only.
+///
+/// The calling process's standard streams are the program's terminal, and it
+/// takes over `SIGWINCH`, `SIGTERM`, `SIGINT` and `SIGHUP`. Call it from the
+/// first thread, before any other exists.
 ///
 /// # Errors
 ///
@@ -40,7 +49,12 @@ const VSOCK: &str = "v";
 /// virtualization or reports nothing in time; the machine is then gone before
 /// it mounted a disk. Returns the other [`SandboxError`]s for a host that
 /// cannot run it.
-pub fn run(state: &Path, instance: &InstanceId) -> Result<(), SandboxError> {
+pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, SandboxError> {
+    program.validate()?;
+    block_signals().map_err(|source| io_error(state, source))?;
+    // Before the machine boots, so that nothing typed meanwhile is echoed or
+    // turned into a signal.
+    let _raw = RawTerminal::enter().map_err(|source| io_error(state, source))?;
     let directory = state.join(INSTANCES).join(instance.as_str());
     let prepared: Instance = read_json(&directory.join(INSTANCE_RECORD))?;
     let record: SetupRecord = read_json(&state.join(SETUP_RECORD))?;
@@ -68,7 +82,7 @@ pub fn run(state: &Path, instance: &InstanceId) -> Result<(), SandboxError> {
     };
 
     let sockets = directory.join(SOCKETS);
-    let control = listen(&sockets)?;
+    let [control, terminal] = listen(&sockets, [VsockPort::Control, VsockPort::Terminal])?;
     let config = directory.join("config.json");
     let template = directory.join("cpu.json");
     write_json(&config, &vmm::configuration(plan))?;
@@ -97,20 +111,27 @@ pub fn run(state: &Path, instance: &InstanceId) -> Result<(), SandboxError> {
         .spawn(command)
         .map_err(|source| io_error(bubblewrap.path(), source))?;
 
-    if let Err(reason) = pass_gate(&control, &mut machine) {
-        // The machine may have ended on its own; either way it is reaped here.
-        let _ = machine.kill();
-        let _ = machine.wait();
-        return Err(SandboxError::NotApplied { reason });
-    }
-    machine
-        .wait()
-        .map(drop)
+    let guest = match pass_gate(&control, &mut machine) {
+        Ok(guest) => guest,
+        Err(reason) => {
+            // The machine may have ended on its own; either way it is reaped
+            // here.
+            let _ = machine.kill();
+            let _ = machine.wait();
+            return Err(SandboxError::NotApplied { reason });
+        }
+    };
+    let connect_terminal =
+        |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
+    session::serve(guest, connect_terminal, &mut machine, program)
         .map_err(|source| io_error(&directory, source))
 }
 
-/// Replaces the socket directory and listens for the guest's control port.
-fn listen(sockets: &Path) -> Result<UnixListener, SandboxError> {
+/// Replaces the socket directory and listens for the guest's `ports`.
+fn listen<const PORTS: usize>(
+    sockets: &Path,
+    ports: [VsockPort; PORTS],
+) -> Result<[UnixListener; PORTS], SandboxError> {
     match fs::remove_dir_all(sockets) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             return Err(io_error(sockets, error))
@@ -121,21 +142,28 @@ fn listen(sockets: &Path) -> Result<UnixListener, SandboxError> {
     // Bound through the open directory, so a long state path does not exceed
     // the length limit of a socket address.
     let directory = File::open(sockets).map_err(|source| io_error(sockets, source))?;
-    let path = PathBuf::from(format!(
-        "/proc/self/fd/{}/{VSOCK}_{}",
-        directory.as_raw_fd(),
-        VsockPort::Control.number()
-    ));
-    let listener = UnixListener::bind(&path).map_err(|source| io_error(sockets, source))?;
-    listener
-        .set_nonblocking(true)
+    let listeners = ports
+        .iter()
+        .map(|port| {
+            let path = PathBuf::from(format!(
+                "/proc/self/fd/{}/{VSOCK}_{}",
+                directory.as_raw_fd(),
+                port.number()
+            ));
+            let listener = UnixListener::bind(&path)?;
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        })
+        .collect::<io::Result<Vec<_>>>()
         .map_err(|source| io_error(sockets, source))?;
-    Ok(listener)
+    listeners
+        .try_into()
+        .map_err(|_listeners| io_error(sockets, io::Error::other("a port has no listener")))
 }
 
-/// Waits for the guest's report and answers it, or says why the machine must
-/// stop.
-fn pass_gate(control: &UnixListener, machine: &mut Child) -> Result<(), String> {
+/// Waits for the guest's report and answers it. Returns the control connection,
+/// or why the machine must stop.
+fn pass_gate(control: &UnixListener, machine: &mut Child) -> Result<UnixStream, String> {
     let deadline = Instant::now() + GATE_DEADLINE;
     let mut guest = accept(control, machine, deadline)?;
     let remaining = deadline
@@ -143,9 +171,10 @@ fn pass_gate(control: &UnixListener, machine: &mut Child) -> Result<(), String> 
         .filter(|left| !left.is_zero())
         .ok_or("the guest reported nothing in time")?;
     let failed = |error: io::Error| format!("the guest's processor report failed: {error}");
-    guest.set_nonblocking(false).map_err(failed)?;
     guest.set_read_timeout(Some(remaining)).map_err(failed)?;
-    judge(&mut guest).map_err(failed)?
+    judge(&mut guest).map_err(failed)??;
+    guest.set_read_timeout(None).map_err(failed)?;
+    Ok(guest)
 }
 
 fn accept(
@@ -155,7 +184,12 @@ fn accept(
 ) -> Result<UnixStream, String> {
     loop {
         match control.accept() {
-            Ok((guest, _)) => return Ok(guest),
+            Ok((guest, _)) => {
+                guest
+                    .set_nonblocking(false)
+                    .map_err(|error| format!("the guest's connection failed: {error}"))?;
+                return Ok(guest);
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(format!("the control port failed: {error}")),
         }

@@ -5,6 +5,7 @@
 //! per instance.
 
 mod run;
+mod session;
 mod vmm;
 
 use std::fs::{self, DirBuilder, File};
@@ -346,6 +347,9 @@ impl Firecracker {
     }
 
     /// Returns the supervisor command of a prepared instance.
+    ///
+    /// The caller appends the program as `--cwd <directory> -- <arguments>`
+    /// and gives the supervisor the program's environment.
     ///
     /// # Errors
     ///
