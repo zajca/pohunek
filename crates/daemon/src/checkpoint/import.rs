@@ -11,15 +11,22 @@
 //!    moved.
 //!
 //! The worktree is written from the objects directly, without a checkout, so
-//! no filter, line-ending conversion or hook touches it. Each change is
-//! journaled; a failure part way and [`CodeImport::undo`] both revert it.
+//! no filter, line-ending conversion or hook touches it.
+//!
+//! Every change is named in a [`CodePlan`] before the first one is made, so a
+//! failure part way, [`CodeImport::undo`] and a daemon that restarts in the
+//! middle all revert the same way. Reverting tolerates a change that was never
+//! made or is reverted already.
 
 // Rust guideline compliant 2026-12-22
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use super::beneath::{components, Kind, Root};
 use super::git::Git;
@@ -31,7 +38,8 @@ use super::snapshot::{
 use super::staging::{Area, BUNDLE_PART};
 use super::{validate_id, ContentError, Context, Scratch};
 use crate::worktree::{
-    admin_lock, git_command, run_admin_command, share_within, GIT_COMMAND_TIMEOUT,
+    admin_lock, canonical_or_original, git_command, run_admin_command, share_within,
+    GIT_COMMAND_TIMEOUT,
 };
 
 /// Length of the id suffix of a renamed branch.
@@ -50,8 +58,8 @@ const EXECUTABLE_MODE_BITS: u32 = 0o777;
 pub struct KeptWorktree {
     /// Its path.
     pub path: PathBuf,
-    /// The fingerprint sent away.
-    pub sent: TreeState,
+    /// [`TreeState::digest`] of what was sent away.
+    pub sent_digest: String,
 }
 
 /// Where the content goes.
@@ -107,32 +115,137 @@ struct Entry {
 
 type Tree = BTreeMap<Vec<u8>, Entry>;
 
-/// One change, with what reverting it needs.
-#[derive(Debug)]
-enum Step {
-    MovedBranch {
-        name: String,
-        old: Option<String>,
-        new: String,
-    },
-    AddedWorktree(PathBuf),
-    CreatedFile(PathBuf, Vec<u8>),
-    CreatedDirectory(PathBuf, Vec<u8>),
-    RemovedFile(PathBuf, Vec<u8>, Entry),
-    ReadIndex {
-        worktree: PathBuf,
+/// Every change an import makes, as written down before the first one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodePlan {
+    repo: PathBuf,
+    move_id: String,
+    branch: BranchPlan,
+    worktree: WorktreePlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BranchPlan {
+    name: String,
+    old: Option<String>,
+    new: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PlannedEntry {
+    path: Vec<u8>,
+    mode: String,
+    oid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum WorktreePlan {
+    /// A worktree the import adds.
+    New { path: PathBuf },
+    /// The kept worktree, updated where it stands.
+    InPlace {
+        path: PathBuf,
         previous_tree: String,
-        intent_to_add: Vec<String>,
+        previous_intent_to_add: Vec<String>,
+        /// Files and links replaced or dropped, as they were.
+        removed: Vec<PlannedEntry>,
+        /// Submodule directories dropped.
+        removed_modules: Vec<Vec<u8>>,
+        /// Files and links written.
+        written: Vec<PlannedEntry>,
+        /// Directories the writes create.
+        directories: Vec<Vec<u8>>,
     },
 }
 
-/// The journal of an import. Dropping it keeps the import.
+impl CodePlan {
+    /// The worktree the import writes.
+    #[must_use]
+    pub fn worktree(&self) -> &Path {
+        match &self.worktree {
+            WorktreePlan::New { path } | WorktreePlan::InPlace { path, .. } => path,
+        }
+    }
+
+    /// Reverts whatever part of the plan was carried out.
+    ///
+    /// A branch or file that holds neither what was there before nor what the
+    /// import writes belongs to somebody else and stays.
+    ///
+    /// # Errors
+    ///
+    /// The first failure; the remaining changes are still reverted.
+    pub fn undo(&self, context: &Context, scratch_parent: &Path) -> Result<(), ContentError> {
+        let scratch = Scratch::create(scratch_parent)?;
+        let git = Git::new(context, &self.repo, scratch.path());
+        let results = [
+            self.undo_worktree(&git),
+            self.undo_branch(&git),
+            delete_move_ref(&git, &self.move_id),
+        ];
+        let mut first = Ok(());
+        for reverted in results {
+            if let Err(error) = &reverted {
+                tracing::warn!(%error, "reverting a move import failed");
+            }
+            first = first.and(reverted);
+        }
+        first
+    }
+
+    fn undo_branch(&self, git: &Git<'_>) -> Result<(), ContentError> {
+        let BranchPlan { name, old, new } = &self.branch;
+        let tip = branch_tip(git, name)?;
+        if tip == *old {
+            return Ok(());
+        }
+        if tip.as_deref() != Some(new) {
+            tracing::warn!(
+                branch = %name,
+                "a branch of a move import holds another commit; it stays"
+            );
+            return Ok(());
+        }
+        let reference = format!("refs/heads/{name}");
+        match old {
+            Some(old) => git.run(&["update-ref", &reference, old, new]),
+            None => git.run(&["update-ref", "-d", &reference, new]),
+        }
+        .map(drop)
+    }
+
+    fn undo_worktree(&self, git: &Git<'_>) -> Result<(), ContentError> {
+        match &self.worktree {
+            WorktreePlan::New { path } => remove_added_worktree(git, path),
+            WorktreePlan::InPlace {
+                path,
+                previous_tree,
+                previous_intent_to_add,
+                removed,
+                removed_modules,
+                written,
+                directories,
+            } => {
+                if !path.join(".git").exists() {
+                    return Ok(());
+                }
+                revert_files(git, path, removed, removed_modules, written, directories)?;
+                restore_index(
+                    &Git::new(git.context(), path, git.scratch()),
+                    previous_tree,
+                    previous_intent_to_add,
+                )
+            }
+        }
+    }
+}
+
+/// An import that was carried out. Dropping it keeps the import.
 #[derive(Debug)]
 pub struct CodeImport {
     context: Context,
-    repo: PathBuf,
     scratch_parent: PathBuf,
-    steps: Vec<Step>,
+    plan: CodePlan,
 }
 
 impl CodeImport {
@@ -140,53 +253,128 @@ impl CodeImport {
     ///
     /// # Errors
     ///
-    /// The first failure; the remaining steps are still attempted.
-    pub fn undo(mut self) -> Result<(), ContentError> {
-        let scratch = Scratch::create(&self.scratch_parent)?;
-        let git = Git::new(&self.context, &self.repo, scratch.path());
-        let mut first = Ok(());
-        while let Some(step) = self.steps.pop() {
-            let reverted = revert(&git, step);
-            if let Err(error) = &reverted {
-                tracing::warn!(%error, "reverting a move import step failed");
-            }
-            first = first.and(reverted);
-        }
-        first
+    /// See [`CodePlan::undo`].
+    pub fn undo(self) -> Result<(), ContentError> {
+        self.plan.undo(&self.context, &self.scratch_parent)
     }
 }
 
-fn revert(git: &Git<'_>, step: Step) -> Result<(), ContentError> {
-    match step {
-        Step::MovedBranch { name, old, new } => {
-            let reference = format!("refs/heads/{name}");
-            match old {
-                Some(old) => git.run(&["update-ref", &reference, &old, &new]),
-                None => git.run(&["update-ref", "-d", &reference, &new]),
+/// How a path of a kept worktree compares with an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Absent,
+    /// Exactly the entry.
+    Whole,
+    /// A file that holds only the start of the entry: a write was cut off.
+    Part,
+    Other,
+}
+
+fn compare(
+    git: &Git<'_>,
+    root: &Root,
+    worktree: &Path,
+    entry: &PlannedEntry,
+) -> Result<Found, ContentError> {
+    let kind = root.kind(&entry.path)?;
+    Ok(match kind {
+        None => Found::Absent,
+        Some(Kind::Link) if entry.mode == LINK_MODE => {
+            let relative = Path::new(std::ffi::OsStr::from_bytes(&entry.path));
+            let target = std::fs::read_link(worktree.join(relative))
+                .map_err(ContentError::io("read a link"))?;
+            if target.as_os_str().as_bytes() == blob(git, &entry.oid)?.as_slice() {
+                Found::Whole
+            } else {
+                Found::Other
             }
-            .map(drop)
         }
-        // The step is journaled before `worktree add`, which may have failed.
-        Step::AddedWorktree(path) if !path.join(".git").exists() => Ok(()),
-        Step::AddedWorktree(path) => remove_worktree(git, &path),
-        Step::CreatedFile(worktree, path) => Root::open(&worktree)?.remove_file(&path),
-        Step::CreatedDirectory(worktree, path) => {
-            Root::open(&worktree)?.remove_empty_directory(&path)
+        Some(Kind::File { executable }) if entry.mode != LINK_MODE => {
+            let mut content = Vec::new();
+            root.open_file(&entry.path)?
+                .take(git.context().limits.max_staging_bytes)
+                .read_to_end(&mut content)
+                .map_err(ContentError::io("read a kept file"))?;
+            let expected = blob(git, &entry.oid)?;
+            if content == expected && executable == (entry.mode == EXECUTABLE_MODE) {
+                Found::Whole
+            } else if content.len() < expected.len() && expected.starts_with(&content) {
+                Found::Part
+            } else {
+                Found::Other
+            }
         }
-        Step::RemovedFile(worktree, path, entry) => {
-            let tree = Tree::from([(path, entry)]);
-            write_entries(git, &worktree, &tree, &mut Vec::new())
+        Some(_) => Found::Other,
+    })
+}
+
+/// The content of a blob, whose size the staging limit already bounds.
+fn blob(git: &Git<'_>, oid: &str) -> Result<Vec<u8>, ContentError> {
+    let content = git.run_to_file(&["cat-file", "blob", oid], None)?;
+    std::fs::read(content).map_err(ContentError::io("read an object"))
+}
+
+/// Puts the files of a kept worktree back.
+fn revert_files(
+    git: &Git<'_>,
+    worktree: &Path,
+    removed: &[PlannedEntry],
+    removed_modules: &[Vec<u8>],
+    written: &[PlannedEntry],
+    directories: &[Vec<u8>],
+) -> Result<(), ContentError> {
+    let root = Root::open(worktree)?;
+    for entry in written {
+        // A replaced file that was never touched still holds the old entry.
+        let old = removed.iter().find(|old| old.path == entry.path);
+        if old
+            .map(|old| compare(git, &root, worktree, old))
+            .transpose()?
+            == Some(Found::Whole)
+        {
+            continue;
         }
-        Step::ReadIndex {
-            worktree,
-            previous_tree,
-            intent_to_add,
-        } => restore_index(
-            &Git::new(git.context(), &worktree, git.scratch()),
-            &previous_tree,
-            &intent_to_add,
-        ),
+        match compare(git, &root, worktree, entry)? {
+            Found::Whole | Found::Part => root.remove_file(&entry.path)?,
+            Found::Absent => {}
+            Found::Other => {
+                if root.kind(&entry.path)? != Some(Kind::Directory) {
+                    tracing::warn!("a file of a move import holds other content; it stays");
+                }
+            }
+        }
     }
+    let mut deepest: Vec<&Vec<u8>> = directories.iter().collect();
+    deepest.sort();
+    for directory in deepest.into_iter().rev() {
+        root.remove_empty_directory(directory)?;
+    }
+    let mut restored = Tree::new();
+    for entry in removed {
+        let restore = match compare(git, &root, worktree, entry)? {
+            Found::Absent => true,
+            Found::Part => {
+                root.remove_file(&entry.path)?;
+                true
+            }
+            Found::Whole | Found::Other => false,
+        };
+        if restore {
+            restored.insert(
+                entry.path.clone(),
+                Entry {
+                    mode: entry.mode.clone(),
+                    oid: entry.oid.clone(),
+                },
+            );
+        }
+    }
+    write_entries(git, worktree, &restored)?;
+    let mut created = Vec::new();
+    for module in removed_modules {
+        root.create_directory(module, &mut created)?;
+    }
+    Ok(())
 }
 
 fn worktree_command(
@@ -205,21 +393,57 @@ fn worktree_command(
     run_admin_command(git.repo(), &scope, command).map_err(failed)
 }
 
-fn remove_worktree(git: &Git<'_>, path: &Path) -> Result<(), ContentError> {
-    worktree_command(git, &["worktree", "remove", "--force"], path, &[])
+/// Removes the worktree an import added, or started to add, at `path`.
+fn remove_added_worktree(git: &Git<'_>, path: &Path) -> Result<(), ContentError> {
+    let listing = git.run(&["worktree", "list", "--porcelain", "-z"])?;
+    let resolved = canonical_or_original(path);
+    let registered = records(&listing)
+        .filter_map(|record| record.strip_prefix(b"worktree "))
+        .any(|listed| {
+            let listed = Path::new(std::ffi::OsStr::from_bytes(listed));
+            listed == path || listed == resolved
+        });
+    if registered {
+        // Forced twice: an add that was cut off leaves its entry locked.
+        return worktree_command(
+            git,
+            &["worktree", "remove", "--force", "--force"],
+            path,
+            &[],
+        );
+    }
+    // Without an entry only an empty directory is this import's.
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ContentError::io("remove an added worktree")(error)),
+    }
 }
 
 /// Restores the code of a move into `request.repo`.
 ///
 /// # Errors
 ///
-/// `missing_prerequisite`, `broken_bundle`, `invalid_manifest`,
-/// `unsafe_path`, `limit_exceeded`, `branch_exists` or `path_exists`, each
-/// with the repository as it was apart from unreferenced objects; a git or
-/// I/O failure after its changes are reverted.
+/// See [`import_code_journaled`].
 pub fn import_code(
     context: &Context,
     request: &ImportRequest<'_>,
+) -> Result<(Imported, CodeImport), ContentError> {
+    import_code_journaled(context, request, &mut |_plan| Ok(()))
+}
+
+/// [`import_code`] that hands the plan to `journal` before the first change.
+///
+/// # Errors
+///
+/// `missing_prerequisite`, `broken_bundle`, `invalid_manifest`,
+/// `unsafe_path`, `limit_exceeded`, `branch_exists` or `path_exists`, each
+/// with the repository as it was apart from unreferenced objects; the error of
+/// `journal`; a git or I/O failure after the changes are reverted.
+pub fn import_code_journaled(
+    context: &Context,
+    request: &ImportRequest<'_>,
+    journal: &mut dyn FnMut(&CodePlan) -> Result<(), ContentError>,
 ) -> Result<(Imported, CodeImport), ContentError> {
     validate_id(request.move_id, "move id")?;
     let scratch = Scratch::create(request.area.path())?;
@@ -229,18 +453,30 @@ pub fn import_code(
     let bundle = check_bundle(&git, request)?;
     fetch_bundle(&git, &bundle, request.move_id)?;
 
-    let mut journal = CodeImport {
-        context: context.clone(),
-        repo: request.repo.to_path_buf(),
-        scratch_parent: request.area.path().to_path_buf(),
-        steps: Vec::new(),
-    };
-    let applied = apply(&git, request, &mut journal);
-    let cleared = delete_move_ref(&git, request.move_id);
-    match applied.and_then(|imported| cleared.map(|()| imported)) {
-        Ok(imported) => Ok((imported, journal)),
+    let planned = plan(&git, request).and_then(|(plan, imported)| {
+        journal(&plan)?;
+        Ok((plan, imported))
+    });
+    let (plan, imported) = match planned {
+        Ok(planned) => planned,
         Err(error) => {
-            if let Err(undo) = journal.undo() {
+            if let Err(cleared) = delete_move_ref(&git, request.move_id) {
+                tracing::warn!(error = %cleared, "removing the ref of a refused import failed");
+            }
+            return Err(error);
+        }
+    };
+    let import = CodeImport {
+        context: context.clone(),
+        scratch_parent: request.area.path().to_path_buf(),
+        plan,
+    };
+    let applied =
+        apply(&git, request, &import.plan).and_then(|()| delete_move_ref(&git, request.move_id));
+    match applied {
+        Ok(()) => Ok((imported, import)),
+        Err(error) => {
+            if let Err(undo) = import.undo() {
                 tracing::warn!(error = %undo, "reverting a failed move import failed");
             }
             Err(error)
@@ -434,7 +670,8 @@ struct Chosen {
 
 /// The branch an import of `branch` at `head` would check out on this host, and
 /// whether that is a new name. A `head` the repository lacks counts as not
-/// descending from the local branch.
+/// descending from the local branch. A `kept` worktree that still holds the
+/// branch as it was sent away keeps the name.
 ///
 /// # Errors
 ///
@@ -446,12 +683,31 @@ pub fn planned_branch(
     branch: &str,
     head: &str,
     move_id: &str,
+    kept: Option<&KeptWorktree>,
 ) -> Result<(String, bool), ContentError> {
     validate_id(move_id, "move id")?;
     let scratch = Scratch::create(scratch_parent)?;
     let git = Git::new(context, repo, scratch.path());
     check_branch_name(&git, branch)?;
+    if let Some(kept) = kept {
+        if unchanged(&git, kept)?.is_some_and(|state| state.branch == branch) {
+            return Ok((branch.to_owned(), false));
+        }
+    }
     choose_branch(&git, branch, head, move_id).map(|chosen| (chosen.name, chosen.renamed))
+}
+
+/// The present state of the kept worktree, when it is still what was sent.
+fn unchanged(git: &Git<'_>, kept: &KeptWorktree) -> Result<Option<TreeState>, ContentError> {
+    if !kept.path.join(".git").exists() {
+        return Ok(None);
+    }
+    let now = match inspect(git.context(), &kept.path, git.scratch()) {
+        Ok(inspection) => inspection.state,
+        Err(ContentError::Blocked(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok((now.digest() == kept.sent_digest).then_some(now))
 }
 
 fn choose_branch(
@@ -490,39 +746,34 @@ fn choose_branch(
     })
 }
 
-/// Whether rule 1 applies: the kept worktree still holds the branch with the
-/// fingerprint sent away, and nothing the import creates is in its way.
+/// The state of the kept worktree when rule 1 applies: it still holds the
+/// branch as sent away, and nothing the import creates is in its way.
 fn kept_applies(
     git: &Git<'_>,
     request: &ImportRequest<'_>,
     worktree: &Tree,
-) -> Result<bool, ContentError> {
+) -> Result<Option<(PathBuf, TreeState, Tree)>, ContentError> {
     let Some(kept) = &request.destination.kept else {
-        return Ok(false);
+        return Ok(None);
     };
-    if kept.sent.branch != request.code.branch || !kept.path.join(".git").exists() {
-        return Ok(false);
-    }
-    let now = match inspect(git.context(), &kept.path, git.scratch()) {
-        Ok(inspection) => inspection.state,
-        Err(ContentError::Blocked(_)) => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(now) = unchanged(git, kept)? else {
+        return Ok(None);
     };
-    if now != kept.sent {
-        return Ok(false);
+    if now.branch != request.code.branch {
+        return Ok(None);
     }
-    let sent = read_tree_entries(git, &kept.sent.worktree_tree)?;
+    let sent = read_tree_entries(git, &now.worktree_tree)?;
     if !holds_what_it_replaces(git, &kept.path, &sent, worktree)? {
-        return Ok(false);
+        return Ok(None);
     }
     let root = Root::open(&kept.path)?;
     for path in worktree.keys().filter(|path| !sent.contains_key(*path)) {
         // An ignored file has the name of a moved one; it is never overwritten.
         if root.kind(path)?.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some((kept.path.clone(), now, sent)))
 }
 
 /// Whether every file the update would replace or remove holds exactly the
@@ -558,49 +809,38 @@ fn holds_what_it_replaces(
     Ok(true)
 }
 
-fn apply(
-    git: &Git<'_>,
-    request: &ImportRequest<'_>,
-    journal: &mut CodeImport,
-) -> Result<Imported, ContentError> {
+/// Chooses where the content goes and names every change, making none.
+fn plan(git: &Git<'_>, request: &ImportRequest<'_>) -> Result<(CodePlan, Imported), ContentError> {
     let code = request.code;
     check_chain(git, code)?;
     let index = read_tree_entries(git, &code.index_commit)?;
     let worktree = read_tree_entries(git, &code.worktree_commit)?;
     check_size(git, &index)?;
     check_size(git, &worktree)?;
+    let planned = |branch: BranchPlan, worktree: WorktreePlan| CodePlan {
+        repo: request.repo.to_path_buf(),
+        move_id: request.move_id.to_owned(),
+        branch,
+        worktree,
+    };
 
-    let in_place = kept_applies(git, request, &worktree)?;
-    if let Some(kept) = request.destination.kept.as_ref().filter(|_| in_place) {
-        let sent = read_tree_entries(git, &kept.sent.worktree_tree)?;
-        move_branch(
-            git,
-            journal,
-            &code.branch,
-            Some(&kept.sent.head),
-            &code.head,
-        )?;
-        update_worktree(git, journal, &kept.path, &sent, &worktree)?;
-        journal.steps.push(Step::ReadIndex {
-            worktree: kept.path.clone(),
-            previous_tree: kept.sent.index_tree.clone(),
-            intent_to_add: kept.sent.intent_to_add.clone(),
-        });
-        set_index(git, &kept.path, code)?;
-        return Ok(Imported {
+    if let Some((path, now, sent)) = kept_applies(git, request, &worktree)? {
+        let branch = BranchPlan {
+            name: code.branch.clone(),
+            old: Some(now.head.clone()),
+            new: code.head.clone(),
+        };
+        let imported = Imported {
             branch: code.branch.clone(),
-            worktree: kept.path.clone(),
+            worktree: path.clone(),
             in_place: true,
             renamed: false,
-        });
+        };
+        let update = plan_update(path, &now, &sent, &worktree)?;
+        return Ok((planned(branch, update), imported));
     }
 
-    let chosen = choose_branch(
-        git,
-        &request.code.branch,
-        &request.code.head,
-        request.move_id,
-    )?;
+    let chosen = choose_branch(git, &code.branch, &code.head, request.move_id)?;
     let path = (request.destination.new_worktree)(&chosen.name)
         .map_err(|message| ContentError::refused("unsafe_path", message))?;
     if path.symlink_metadata().is_ok() {
@@ -609,51 +849,125 @@ fn apply(
             "the new worktree path is taken",
         ));
     }
-    move_branch(
-        git,
-        journal,
-        &chosen.name,
-        chosen.old.as_deref(),
-        &code.head,
-    )?;
-    journal.steps.push(Step::AddedWorktree(path.clone()));
-    worktree_command(
-        git,
-        &["worktree", "add", "--no-checkout", "--end-of-options"],
-        &path,
-        &[&chosen.name],
-    )?;
-    write_entries(git, &path, &worktree, &mut Vec::new())?;
-    set_index(git, &path, code)?;
-    Ok(Imported {
+    let branch = BranchPlan {
+        name: chosen.name.clone(),
+        old: chosen.old,
+        new: code.head.clone(),
+    };
+    let imported = Imported {
         branch: chosen.name,
-        worktree: path,
+        worktree: path.clone(),
         in_place: false,
         renamed: chosen.renamed,
+    };
+    Ok((planned(branch, WorktreePlan::New { path }), imported))
+}
+
+/// The changes that turn the files of `from` in the kept worktree into those
+/// of `to`.
+fn plan_update(
+    path: PathBuf,
+    now: &TreeState,
+    from: &Tree,
+    to: &Tree,
+) -> Result<WorktreePlan, ContentError> {
+    let root = Root::open(&path)?;
+    let planned = |file: &Vec<u8>, entry: &Entry| PlannedEntry {
+        path: file.clone(),
+        mode: entry.mode.clone(),
+        oid: entry.oid.clone(),
+    };
+    let mut removed = Vec::new();
+    let mut removed_modules = Vec::new();
+    for (file, entry) in from {
+        if to.get(file) == Some(entry) {
+            continue;
+        }
+        if entry.mode == GITLINK_MODE {
+            removed_modules.push(file.clone());
+        } else if matches!(root.kind(file)?, Some(Kind::File { .. } | Kind::Link)) {
+            removed.push(planned(file, entry));
+        }
+    }
+    let mut written = Vec::new();
+    let mut directories = BTreeSet::new();
+    for (file, entry) in to {
+        if from.get(file) == Some(entry) {
+            continue;
+        }
+        let own = (entry.mode == GITLINK_MODE).then_some(file.as_slice());
+        if own.is_none() {
+            written.push(planned(file, entry));
+        }
+        for directory in own.into_iter().chain(parents(file)) {
+            if root.kind(directory)? != Some(Kind::Directory) {
+                directories.insert(directory.to_vec());
+            }
+        }
+    }
+    Ok(WorktreePlan::InPlace {
+        path,
+        previous_tree: now.index_tree.clone(),
+        previous_intent_to_add: now.intent_to_add.clone(),
+        removed,
+        removed_modules,
+        written,
+        directories: directories.into_iter().collect(),
     })
 }
 
-/// Points `branch` at `head`, only if it still is at `old`.
-fn move_branch(
-    git: &Git<'_>,
-    journal: &mut CodeImport,
-    branch: &str,
-    old: Option<&str>,
-    head: &str,
-) -> Result<(), ContentError> {
-    let zero = "0".repeat(head.len().max(SHA1_LENGTH));
+/// Carries out `plan`.
+fn apply(git: &Git<'_>, request: &ImportRequest<'_>, plan: &CodePlan) -> Result<(), ContentError> {
+    let code = request.code;
+    let BranchPlan { name, old, new } = &plan.branch;
+    let zero = "0".repeat(new.len().max(SHA1_LENGTH));
     git.run(&[
         "update-ref",
-        &format!("refs/heads/{branch}"),
-        head,
-        old.unwrap_or(&zero),
+        &format!("refs/heads/{name}"),
+        new,
+        old.as_deref().unwrap_or(&zero),
     ])?;
-    journal.steps.push(Step::MovedBranch {
-        name: branch.to_owned(),
-        old: old.map(str::to_owned),
-        new: head.to_owned(),
-    });
-    Ok(())
+    let worktree = read_tree_entries(git, &code.worktree_commit)?;
+    match &plan.worktree {
+        WorktreePlan::New { path } => {
+            worktree_command(
+                git,
+                &["worktree", "add", "--no-checkout", "--end-of-options"],
+                path,
+                &[name],
+            )?;
+            write_entries(git, path, &worktree)?;
+        }
+        WorktreePlan::InPlace {
+            path,
+            removed,
+            removed_modules,
+            written,
+            ..
+        } => {
+            let root = Root::open(path)?;
+            for module in removed_modules {
+                root.remove_empty_directory(module)?;
+            }
+            for entry in removed {
+                root.remove_file(&entry.path)?;
+                for parent in parents(&entry.path) {
+                    root.remove_empty_directory(parent)?;
+                }
+            }
+            // The submodule directories of the moved tree are not written
+            // entries of the plan; creating one that exists changes nothing.
+            let changed: Tree = worktree
+                .into_iter()
+                .filter(|(file, entry)| {
+                    entry.mode == GITLINK_MODE
+                        || written.iter().any(|planned| planned.path == *file)
+                })
+                .collect();
+            write_entries(git, path, &changed)?;
+        }
+    }
+    set_index(git, plan.worktree(), code)
 }
 
 /// The directories above `path`, deepest first.
@@ -665,51 +979,9 @@ fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(|(end, _)| &path[..end])
 }
 
-/// Turns the files of `from` in `worktree` into those of `to`.
-fn update_worktree(
-    git: &Git<'_>,
-    journal: &mut CodeImport,
-    worktree: &Path,
-    from: &Tree,
-    to: &Tree,
-) -> Result<(), ContentError> {
-    let root = Root::open(worktree)?;
-    for (path, entry) in from {
-        if to.get(path) == Some(entry) {
-            continue;
-        }
-        if entry.mode == GITLINK_MODE {
-            root.remove_empty_directory(path)?;
-            continue;
-        }
-        if matches!(root.kind(path)?, Some(Kind::File { .. } | Kind::Link)) {
-            journal.steps.push(Step::RemovedFile(
-                worktree.to_path_buf(),
-                path.clone(),
-                entry.clone(),
-            ));
-            root.remove_file(path)?;
-            for parent in parents(path) {
-                root.remove_empty_directory(parent)?;
-            }
-        }
-    }
-    let changed: Tree = to
-        .iter()
-        .filter(|(path, entry)| from.get(*path) != Some(*entry))
-        .map(|(path, entry)| (path.clone(), entry.clone()))
-        .collect();
-    write_entries(git, worktree, &changed, &mut journal.steps)
-}
-
 /// Creates the files, links and submodule directories of `tree` in
 /// `worktree`; nothing that exists is overwritten.
-fn write_entries(
-    git: &Git<'_>,
-    worktree: &Path,
-    tree: &Tree,
-    steps: &mut Vec<Step>,
-) -> Result<(), ContentError> {
+fn write_entries(git: &Git<'_>, worktree: &Path, tree: &Tree) -> Result<(), ContentError> {
     let root = Root::open(worktree)?;
     let asked: String = tree
         .values()
@@ -721,63 +993,45 @@ fn write_entries(
     let mut contents =
         BufReader::new(File::open(contents).map_err(ContentError::io("open the objects"))?);
     let broken = || ContentError::refused("broken_bundle", "an object is unreadable");
+    let mut created = Vec::new();
     for (path, entry) in tree {
-        let mut created = Vec::new();
-        let written = if entry.mode == GITLINK_MODE {
-            root.create_directory(path, &mut created)
+        if entry.mode == GITLINK_MODE {
+            root.create_directory(path, &mut created)?;
+            continue;
+        }
+        let mut header = String::new();
+        contents
+            .read_line(&mut header)
+            .map_err(ContentError::io("read an object"))?;
+        let size: u64 = header
+            .trim_end()
+            .rsplit(' ')
+            .next()
+            .and_then(|size| size.parse().ok())
+            .ok_or_else(broken)?;
+        let mut content = (&mut contents).take(size);
+        if entry.mode == LINK_MODE {
+            if size > MAX_LINK_BYTES {
+                return Err(broken());
+            }
+            let mut target = Vec::new();
+            content
+                .read_to_end(&mut target)
+                .map_err(ContentError::io("read an object"))?;
+            root.create_link(path, &target, &mut created)?;
         } else {
-            let mut header = String::new();
-            contents
-                .read_line(&mut header)
-                .map_err(ContentError::io("read an object"))?;
-            let size: u64 = header
-                .trim_end()
-                .rsplit(' ')
-                .next()
-                .and_then(|size| size.parse().ok())
-                .ok_or_else(broken)?;
-            let mut content = (&mut contents).take(size);
-            let written = if entry.mode == LINK_MODE {
-                if size > MAX_LINK_BYTES {
-                    return Err(broken());
-                }
-                let mut target = Vec::new();
-                content
-                    .read_to_end(&mut target)
-                    .map_err(ContentError::io("read an object"))?;
-                root.create_link(path, &target, &mut created)
-                    .map(|()| steps.push(Step::CreatedFile(worktree.to_path_buf(), path.clone())))
+            let mode = if entry.mode == EXECUTABLE_MODE {
+                EXECUTABLE_MODE_BITS
             } else {
-                let mode = if entry.mode == EXECUTABLE_MODE {
-                    EXECUTABLE_MODE_BITS
-                } else {
-                    PLAIN_MODE_BITS
-                };
-                root.create_file(path, mode, &mut created)
-                    .and_then(|mut file| {
-                        steps.push(Step::CreatedFile(worktree.to_path_buf(), path.clone()));
-                        std::io::copy(&mut content, &mut file)
-                            .map(drop)
-                            .map_err(ContentError::io("write a file"))
-                    })
+                PLAIN_MODE_BITS
             };
-            let mut newline = [0_u8; 1];
-            contents
-                .read_exact(&mut newline)
-                .map_err(ContentError::io("read an object"))?;
-            written
-        };
-        // Parents go below the file in the journal, so a revert removes the
-        // file first and then its directories, deepest first.
-        let at = steps
-            .len()
-            .saturating_sub(usize::from(written.is_ok() && entry.mode != GITLINK_MODE));
-        let directories: Vec<Step> = created
-            .into_iter()
-            .map(|directory| Step::CreatedDirectory(worktree.to_path_buf(), directory))
-            .collect();
-        steps.splice(at..at, directories);
-        written?;
+            let mut file = root.create_file(path, mode, &mut created)?;
+            std::io::copy(&mut content, &mut file).map_err(ContentError::io("write a file"))?;
+        }
+        let mut newline = [0_u8; 1];
+        contents
+            .read_exact(&mut newline)
+            .map_err(ContentError::io("read an object"))?;
     }
     Ok(())
 }

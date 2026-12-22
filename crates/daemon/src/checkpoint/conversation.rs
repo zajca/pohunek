@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::Value;
 
@@ -410,7 +411,7 @@ fn target_path(
 }
 
 /// The files and directories an install created. Dropping it keeps them.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledConversation {
     tree: PathBuf,
     /// The conversation file.
@@ -425,14 +426,17 @@ impl InstalledConversation {
     /// # Errors
     ///
     /// An I/O failure.
-    pub fn undo(self) -> Result<(), ContentError> {
+    pub fn undo(&self) -> Result<(), ContentError> {
+        if !self.tree.exists() {
+            return Ok(());
+        }
         let root = Root::open(&self.tree)?;
         for file in &self.files {
             root.remove_file(file)?;
         }
-        let mut directories = self.directories;
+        let mut directories: Vec<&Vec<u8>> = self.directories.iter().collect();
         directories.sort();
-        for directory in directories.iter().rev() {
+        for directory in directories.into_iter().rev() {
             root.remove_empty_directory(directory)?;
         }
         Ok(())
@@ -531,6 +535,25 @@ pub fn install_conversation(
     section: &ConversationSection,
     area: &Area,
 ) -> Result<InstalledConversation, ContentError> {
+    install_conversation_journaled(transfer, config_home, cwd, section, area, &mut |_plan| {
+        Ok(())
+    })
+}
+
+/// [`install_conversation`] that hands what it is about to create to
+/// `journal` before the first file.
+///
+/// # Errors
+///
+/// The [`install_conversation`] errors and the error of `journal`.
+pub fn install_conversation_journaled(
+    transfer: &Transfer,
+    config_home: &Path,
+    cwd: &Path,
+    section: &ConversationSection,
+    area: &Area,
+    journal: &mut dyn FnMut(&InstalledConversation) -> Result<(), ContentError>,
+) -> Result<InstalledConversation, ContentError> {
     let staged = check_parts(transfer, section, area)?;
     let cwd = std::fs::canonicalize(cwd).map_err(ContentError::io("resolve the worktree"))?;
     let cwd = cwd
@@ -558,14 +581,10 @@ pub fn install_conversation(
         ));
     }
 
-    let mut installed = InstalledConversation {
-        tree: tree.clone(),
-        file: tree.join(&relative),
-        files: Vec::new(),
-        directories: Vec::new(),
-    };
+    let installed = planned(&tree, &section.reference, &relative, section)?;
+    journal(&installed)?;
     let written = write_parts(
-        &mut installed,
+        &installed.tree,
         section,
         &staged,
         &relative,
@@ -583,27 +602,64 @@ pub fn install_conversation(
     }
 }
 
+/// The path of a part below the conversation tree.
+fn part_path(
+    relative: &Path,
+    reference: &str,
+    companion: Option<&str>,
+) -> Result<PathBuf, ContentError> {
+    Ok(match companion {
+        None => relative.to_path_buf(),
+        Some(companion) => {
+            check_companion_path(companion)?;
+            relative
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join(reference)
+                .join(companion)
+        }
+    })
+}
+
+/// Every file and directory an install creates below `tree`.
+fn planned(
+    tree: &Path,
+    reference: &str,
+    relative: &Path,
+    section: &ConversationSection,
+) -> Result<InstalledConversation, ContentError> {
+    let mut files = Vec::new();
+    let mut directories = std::collections::BTreeSet::new();
+    for part in &section.parts {
+        let path = part_path(relative, reference, part.path.as_deref())?;
+        for directory in path.ancestors().skip(1) {
+            if !directory.as_os_str().is_empty() && !tree.join(directory).is_dir() {
+                directories.insert(path_bytes(directory).to_vec());
+            }
+        }
+        files.push(path_bytes(&path).to_vec());
+    }
+    Ok(InstalledConversation {
+        tree: tree.to_path_buf(),
+        file: tree.join(relative),
+        files,
+        directories: directories.into_iter().collect(),
+    })
+}
+
 fn write_parts(
-    installed: &mut InstalledConversation,
+    tree: &Path,
     section: &ConversationSection,
     staged: &[PathBuf],
     relative: &Path,
     header: &[u8],
     skipped: usize,
 ) -> Result<(), ContentError> {
-    let root = Root::open(&installed.tree)?;
-    let folder = relative.parent().unwrap_or(Path::new(""));
+    let root = Root::open(tree)?;
+    let mut created = Vec::new();
     for (index, (part, source)) in section.parts.iter().zip(staged).enumerate() {
-        let path = match &part.path {
-            None => relative.to_path_buf(),
-            Some(companion) => {
-                check_companion_path(companion)?;
-                folder.join(&section.reference).join(companion)
-            }
-        };
-        let bytes = path_bytes(&path);
-        let mut target = root.create_file(bytes, FILE_MODE, &mut installed.directories)?;
-        installed.files.push(bytes.to_vec());
+        let path = part_path(relative, &section.reference, part.path.as_deref())?;
+        let mut target = root.create_file(path_bytes(&path), FILE_MODE, &mut created)?;
         let mut source = File::open(source).map_err(ContentError::io("open a staged part"))?;
         if index == 0 {
             std::io::copy(&mut (&source).take(skipped as u64), &mut std::io::sink())

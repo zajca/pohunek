@@ -69,6 +69,26 @@ pub struct TreeState {
     pub intent_to_add: Vec<String>,
 }
 
+impl TreeState {
+    /// The fingerprint in one value: two states are equal when their digests
+    /// are.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let fields = [
+            &self.branch,
+            &self.head,
+            &self.index_tree,
+            &self.worktree_tree,
+        ];
+        let mut bytes = Vec::new();
+        for field in fields.into_iter().chain(&self.intent_to_add) {
+            bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+        sha256_hex(&bytes)
+    }
+}
+
 /// What a scan of a worktree found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inspection {

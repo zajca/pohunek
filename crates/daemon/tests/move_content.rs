@@ -558,7 +558,7 @@ fn the_way_back_updates_the_kept_worktree_only_while_it_is_unchanged() {
     send_bundle(&back_out, &back_in, &returned.code);
     let kept = Some(KeptWorktree {
         path: hosts.worktree.clone(),
-        sent: taken.state,
+        sent_digest: taken.state.digest(),
     });
     let fresh = hosts.root.join("fresh");
     let before_files = files(&hosts.worktree);
@@ -583,6 +583,24 @@ fn the_way_back_updates_the_kept_worktree_only_while_it_is_unchanged() {
         "ignored content\n"
     );
     undo.undo().expect("undo");
+    assert_eq!(files(&hosts.worktree), before_files);
+    assert_eq!(status(&hosts.worktree), before_status);
+
+    // As a daemon that ended during the update leaves it: one file cut off in
+    // the middle, one not written yet, one still missing.
+    let (_, undo) = import(
+        &context,
+        &hosts.source,
+        &returned.code,
+        &back_in,
+        &fresh,
+        kept.clone(),
+        MOVE_BACK,
+    )
+    .expect("back again");
+    write(&hosts.worktree, "committed.txt", "changed");
+    std::fs::remove_file(hosts.worktree.join("untracked/other.txt")).expect("unwritten");
+    undo.undo().expect("undo a partial update");
     assert_eq!(files(&hosts.worktree), before_files);
     assert_eq!(status(&hosts.worktree), before_status);
 
@@ -1355,7 +1373,7 @@ fn large_file_content_of_a_kept_worktree_is_never_replaced_by_its_pointer() {
         &hosts.root.join("fresh"),
         Some(KeptWorktree {
             path: hosts.worktree.clone(),
-            sent: taken.state,
+            sent_digest: taken.state.digest(),
         }),
         MOVE_BACK,
     )

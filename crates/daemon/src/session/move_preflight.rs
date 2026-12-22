@@ -471,8 +471,10 @@ impl SessionRegistry {
         let planned = tokio::task::spawn_blocking(move || {
             create_private(&root).ok()?;
             let context = crate::checkpoint::Context::new(path, limits);
-            crate::checkpoint::planned_branch(&context, &repo_path, &root, &branch, &head, &move_id)
-                .ok()
+            crate::checkpoint::planned_branch(
+                &context, &repo_path, &root, &branch, &head, &move_id, None,
+            )
+            .ok()
         })
         .await;
         let Ok(Some((branch, renamed))) = planned else {

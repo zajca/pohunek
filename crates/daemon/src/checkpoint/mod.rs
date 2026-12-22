@@ -54,10 +54,14 @@ mod snapshot;
 mod staging;
 
 #[doc(inline)]
-pub use conversation::{export_conversation, install_conversation, InstalledConversation};
+pub use conversation::{
+    export_conversation, install_conversation, install_conversation_journaled,
+    InstalledConversation,
+};
 #[doc(inline)]
 pub use import::{
-    import_code, planned_branch, CodeImport, Destination, ImportRequest, Imported, KeptWorktree,
+    import_code, import_code_journaled, planned_branch, CodeImport, CodePlan, Destination,
+    ImportRequest, Imported, KeptWorktree,
 };
 #[doc(inline)]
 pub use manifest::{
