@@ -209,7 +209,7 @@ pub(crate) fn url_allowed(url: &Url) -> bool {
 }
 
 /// Parse `text` as a URL that [`url_allowed`] accepts.
-fn checked_url(text: &str) -> Result<Url, Error> {
+pub(crate) fn checked_url(text: &str) -> Result<Url, Error> {
     Url::parse(text)
         .ok()
         .filter(url_allowed)
@@ -235,7 +235,7 @@ fn redacted(text: &str) -> String {
 struct RefusedRedirect(String);
 
 /// Redirect policy that checks every hop before it is requested.
-fn redirect_policy() -> Policy {
+pub(crate) fn redirect_policy() -> Policy {
     Policy::custom(|attempt: Attempt<'_>| {
         if !url_allowed(attempt.url()) {
             let shown = redacted(attempt.url().as_str());

@@ -576,6 +576,21 @@ message lists the changes made (`Changes made: ...`); `--json` carries the same
 text in `msg`. The finished steps are kept, including the config files created
 so far. Run `pohunek setup` again to complete them. `--host` is ignored.
 
+### Sandbox setup
+
+```sh
+pohunek sandbox status [--json]
+pohunek sandbox setup [--json]
+```
+
+`sandbox status` says whether the computer that runs the sessions can run them
+in a sandbox, and otherwise what is missing and the one step that fixes it.
+`sandbox setup` downloads the released files the daemon names (about 232 MB),
+checks each against its SHA-256, hands them to the daemon and removes the
+downloads. It runs only on that computer: with a remote `--host` it refuses and
+names the command to run there. Both exit 0 only for a ready sandbox. No
+released daemon runs sandboxed sessions: it reports `off`.
+
 ### Shell completion
 
 Print a static script for manual loading, or install it in the shell's

@@ -28,6 +28,10 @@ libghostty = ["pohunek-terminal/libghostty", "pohunek-session-worker/libghostty"
 
 [dependencies]
 reqwest.workspace = true
+# Unpacking the sandbox downloads.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ruzstd = { workspace = true }
+tar = { version = "0.4", default-features = false }
 uuid.workspace = true
 semver = { workspace = true }
 # Staging directory of the files an install by package id downloads.
@@ -88,6 +92,3 @@ pohunek-test-support = { workspace = true, features = ["catalog"] }
 # this crate carries no dev-dependency on `pohunek-daemon`.
 # `plugin_catalog_install.rs` signs catalogs with a key generated in the test.
 ed25519-dalek = { workspace = true }
-# `release_upgrade.rs` reads the previous release's archive, whose frame the
-# current encoder does not reproduce, without the strict canonical reader.
-ruzstd = { workspace = true }

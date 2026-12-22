@@ -23,6 +23,7 @@ mod overlays;
 mod paths;
 mod process;
 mod project_action;
+use commands::host::{HostCommandAction, HostGovernanceAction};
 use project_action::ProjectAction;
 mod prompt;
 pub mod host_setup {
@@ -221,6 +222,14 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         action: commands::plugin::Action,
+    },
+
+    /// Check and set up sandboxed sessions on this computer.
+    // Hidden while no release runs sandboxed sessions.
+    #[command(hide = true)]
+    Sandbox {
+        #[command(subcommand)]
+        action: commands::sandbox::Action,
     },
 
     /// Query daemon health over the control socket.
@@ -492,51 +501,6 @@ enum HostAction {
     Command {
         #[command(subcommand)]
         action: HostCommandAction,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum HostCommandAction {
-    /// Run one command a package declared, once, and print its stdout.
-    ///
-    /// The program and its arguments are fixed by the package descriptor the
-    /// owner consented to at install; the call carries no argument, environment
-    /// variable, working directory or input. Exit statuses: 0 success; 40
-    /// daemon without package commands; 41 package not installed; 42 no version
-    /// selected; 43 package disabled; 44 command not declared; 45 command not
-    /// callable over the overlay; 46 busy; 47 program failed; 48 timed out; 49
-    /// output too large; 50 output not UTF-8; 51 unavailable; 1 any other
-    /// failure.
-    Run {
-        /// Host name to run on (an overlay peer name, or `local`).
-        host: String,
-        /// Package that declares the command, e.g. `acme.fleet-state`.
-        package: protocol::PackageId,
-        /// Command name from the package descriptor.
-        command: protocol::CommandName,
-        /// Wall-clock limit in milliseconds; the daemon lowers a larger value
-        /// to its maximum (60000). Defaults to that maximum.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        timeout_ms: Option<u32>,
-        /// Largest stdout in bytes; the daemon lowers a larger value to its
-        /// maximum. Defaults to that maximum.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        max_output_bytes: Option<u32>,
-        /// Emit the full reply, or the typed error with its details, as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum HostGovernanceAction {
-    /// Inspect safe governance state without changing enrollment or ownership.
-    Inspect {
-        /// Host name to inspect (an overlay peer name, or `local`).
-        host: String,
-        /// Emit machine-readable JSON instead of human text.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1612,6 +1576,7 @@ impl Commands {
             Commands::Integration { action } => action.wants_json(),
             Commands::Service { action } => action.wants_json(),
             Commands::Plugin { action } => action.wants_json(),
+            Commands::Sandbox { action } => action.wants_json(),
             Commands::Setup { action, json, .. } => {
                 action.as_ref().map_or(*json, SetupAction::wants_json)
             }
@@ -1651,6 +1616,7 @@ impl Commands {
             | Commands::Daemon { .. }
             | Commands::Service { .. }
             | Commands::Plugin { .. }
+            | Commands::Sandbox { .. }
             | Commands::Subscribe { .. }
             | Commands::Integration { .. }
             | Commands::Setup { .. }
@@ -1679,6 +1645,7 @@ impl Commands {
             | Commands::Daemon { .. }
             | Commands::Service { .. }
             | Commands::Plugin { .. }
+            | Commands::Sandbox { .. }
             | Commands::Health { .. }
             | Commands::Status { .. }
             | Commands::Subscribe { .. }
@@ -1907,6 +1874,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             // Package lifecycle is local-only; the global `--host` is checked,
             // not ignored.
             commands::plugin::run(action, &global_host).await
+        }
+        Commands::Sandbox { action } => {
+            let paths = Paths::resolve()?;
+            commands::sandbox::run(&effective_host(&global_host, None), &paths, action).await
         }
         Commands::Health { json } | Commands::Status { json } => {
             let paths = Paths::resolve()?;
@@ -2887,6 +2858,7 @@ fn command_line_hosts(cli: &Cli) -> Vec<&str> {
         Commands::Attach { target, .. } => vec![target_host(target, global)],
         Commands::Session { action } => session_action_hosts(action, global),
         Commands::Plugin { .. }
+        | Commands::Sandbox { .. }
         | Commands::Health { .. }
         | Commands::Status { .. }
         | Commands::Subscribe { .. }

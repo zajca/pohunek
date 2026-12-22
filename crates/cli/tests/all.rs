@@ -99,6 +99,8 @@ mod plugin_index_n2_install;
 mod prompt_link;
 #[path = "prompt_render.rs"]
 mod prompt_render;
+#[path = "sandbox_setup.rs"]
+mod sandbox_setup;
 #[path = "service_config_migration.rs"]
 mod service_config_migration;
 #[path = "service_launchd.rs"]

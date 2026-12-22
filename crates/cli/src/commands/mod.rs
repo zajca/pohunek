@@ -30,6 +30,7 @@ pub(crate) mod profile_fold;
 pub(crate) mod project;
 pub(crate) mod project_hooks;
 pub(crate) mod prompt;
+pub(crate) mod sandbox;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod session_detection;
