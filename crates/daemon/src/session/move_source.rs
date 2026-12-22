@@ -1,10 +1,12 @@
-//! What the source of a move still has to hear from its target.
+//! The source of a move: what its target still has to be asked, and which
+//! moves a driver of this daemon carries out.
 
 // Rust guideline compliant 2026-06-26
 
 use pohunek_service_config::MoveLimits;
 use protocol::{HostRef, MoveStep, ProtocolError, SessionId};
 
+use super::custody::custody_is_of;
 use super::{timestamp_now, SessionRegistry};
 use crate::store::MoveRole;
 
@@ -41,6 +43,9 @@ impl SessionRegistry {
             .into_iter()
             .filter(|record| record.role == MoveRole::Source)
             .filter_map(|record| {
+                if self.is_move_driven(&record.move_id) {
+                    return None;
+                }
                 let releasing = record.step == MoveStep::Releasing;
                 let given_up = record.step == MoveStep::RolledBack
                     && record.sent.is_some()
@@ -85,5 +90,68 @@ impl SessionRegistry {
     /// Resolves once a move record was written since the last call.
     pub async fn move_written(&self) {
         self.inner.move_written.notified().await;
+    }
+
+    /// Stops the agent of the move `move_id`, which stands at `stopping` and
+    /// still holds the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns `move_state_invalid` when the move no longer holds the session,
+    /// or the error of the stop.
+    pub(crate) async fn stop_source_move(&self, move_id: &str) -> Result<(), ProtocolError> {
+        let id = SessionId(self.load_move(move_id).await?.session_id);
+        let _guard = self.lock_lifecycle(&id).await;
+        let record = self.load_move(move_id).await?;
+        let custody = self.entry_custody(&id).await?;
+        if record.step != MoveStep::Stopping || !custody_is_of(custody.as_ref(), &record) {
+            return Err(ProtocolError::session_moving());
+        }
+        self.stop_for_move(&id).await
+    }
+
+    /// Marks the move `move_id` as carried out by a driver until the returned
+    /// value is dropped.
+    pub(crate) fn drive_move(&self, move_id: &str) -> DrivenMove {
+        self.driven().insert(move_id.to_owned());
+        DrivenMove {
+            registry: self.clone(),
+            move_id: move_id.to_owned(),
+        }
+    }
+
+    fn is_move_driven(&self, move_id: &str) -> bool {
+        self.driven().contains(move_id)
+    }
+
+    fn driven(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.inner
+            .moves_driven
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs the driver of a move as a task of the registry, which shutdown
+    /// aborts: every step it took is persisted.
+    pub(crate) fn spawn_move(
+        &self,
+        driver: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        drop(self.spawn_background("session_move", driver));
+    }
+}
+
+/// A move while its driver carries it out.
+#[derive(Debug)]
+pub(crate) struct DrivenMove {
+    registry: SessionRegistry,
+    move_id: String,
+}
+
+impl Drop for DrivenMove {
+    fn drop(&mut self) {
+        self.registry.driven().remove(&self.move_id);
+        // What the driver left unfinished is the settlement's.
+        self.registry.inner.move_written.notify_one();
     }
 }

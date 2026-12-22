@@ -135,6 +135,7 @@ async fn drive_to(rig: &Rig, move_id: &str, peer: &str, target: MoveStep) {
             peer: host(peer),
             requested_by: MoveRequester::Owner,
             awaits_approval: false,
+            request: None,
         })
         .await
         .expect("begin the move");

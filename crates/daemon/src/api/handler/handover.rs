@@ -12,7 +12,7 @@ use protocol::{
     ErrorClass, HandoverCheckParams, HandoverOpenParams, HandoverOutcome, HandoverResolveParams,
     HandoverResolveResult, HandoverStageParams, HandoverStageResult, HandoverSupersedeParams,
     HandoverSupersedeResult, HostRef, MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry,
-    ProtocolError, Request, Response,
+    ProtocolError, Request, Response, SessionMoveParams,
 };
 
 use super::util::{error_value, ok_value, parse_params};
@@ -20,6 +20,8 @@ use super::{ControlTransport, DaemonState};
 use crate::session::OwnerClaim;
 use crate::session_move::admission;
 use crate::session_move::allow_list::{self, AllowListError};
+use crate::session_move::drive::Driver;
+use crate::session_move::peer::PeerLinks;
 use crate::store::MoveRole;
 
 /// `move.peers`: the allow-list of this host.
@@ -55,6 +57,32 @@ pub(super) async fn handle_move_allow_source(request: &Request, state: &DaemonSt
         blocking(dir, move |dir| allow_list::allow_source(dir, peer)).await
     };
     respond(request, written.await)
+}
+
+/// `session.move`: plans a move and starts it. It is refused while this daemon
+/// does not offer moves.
+pub(super) async fn handle_session_move(request: &Request, state: &DaemonState) -> Response {
+    let moved = async {
+        let params = parse_params::<SessionMoveParams>(request)?;
+        if !state.sessions.session_move_enabled() {
+            return Err(ProtocolError::new(
+                ErrorClass::Daemon,
+                "session_move_unsupported",
+                "this daemon does not move sessions",
+                None,
+            ));
+        }
+        let driver = Driver {
+            sessions: state.sessions.clone(),
+            peers: PeerLinks::new(state.discovery.registry().clone()),
+            host_id: own_host_id(state)?,
+            config_dir: config_dir(state)?,
+        };
+        driver
+            .move_session(params.session_id, &params.to, params.plan_only)
+            .await
+    };
+    respond(request, moved.await)
 }
 
 /// `handover.check`: what stands in the way of a move. It needs the live

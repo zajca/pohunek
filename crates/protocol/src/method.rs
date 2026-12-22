@@ -34,17 +34,17 @@ use crate::{
     SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
     SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams,
     SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult,
-    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
-    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
-    SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
-    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
-    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
-    SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams,
-    SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult,
-    SessionTakeBackParams, SessionTakeBackResult, SessionWaitParams, SessionWaitResult,
-    SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
-    WorktreeRemoveParams, WorktreeRemoveResult,
+    SessionMoveParams, SessionMoveResult, SessionNewParams, SessionNewResult, SessionOutputParams,
+    SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams,
+    SessionReleaseAgentResult, SessionRemoveResult, SessionRemoveTreeParams,
+    SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams,
+    SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
+    SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
+    SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
+    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
+    SessionStopResult, SessionTakeBackParams, SessionTakeBackResult, SessionWaitParams,
+    SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams,
+    SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -248,6 +248,15 @@ method_table!(
     SessionAdoptResult,
     "SessionAdoptParams",
     "SessionAdoptResult";
+
+    /// Move a session to another host.
+    SessionMove,
+    SESSION_MOVE,
+    "session.move",
+    SessionMoveParams,
+    SessionMoveResult,
+    "SessionMoveParams",
+    "SessionMoveResult";
 
     /// Return the ownership of a moved session to this host.
     SessionTakeBack,

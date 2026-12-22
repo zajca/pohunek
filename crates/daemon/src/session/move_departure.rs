@@ -1,0 +1,578 @@
+//! What a session brings when it leaves this host: the facts the target judges,
+//! what stands in the way, and the checkpoint of the stopped agent.
+
+// Rust guideline compliant 2026-06-26
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use protocol::{
+    AgentActivity, BindingProvenance, HandoverHookScript, LaunchBinding, MoveFinding, SessionId,
+    SessionState,
+};
+
+use super::move_record::MovedRecord;
+use super::{is_terminal, timestamp_now, SessionRegistry};
+use crate::agent::profile::OptionRequest;
+use crate::checkpoint::{
+    export_conversation, inspect, locate_conversation, release_refs, sha256_hex, snapshot,
+    ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts, RuntimeSection,
+    SnapshotRequest, Staging, TreeState, BUNDLE_PART,
+};
+use crate::runtime::environment::effective_variable;
+use crate::session_move::repository;
+use crate::store::{MoveRole, ResumeBinding, SentContent, SessionRecord, WorktreeBinding};
+
+/// A session that could leave, as it stands.
+#[derive(Debug, Clone)]
+pub(crate) struct Departure {
+    pub(crate) session_id: SessionId,
+    /// Whether an agent runs, which the move stops.
+    pub(crate) live: bool,
+    pub(crate) record: SessionRecord,
+    pub(crate) recovery: ResumeBinding,
+    pub(crate) worktree: WorktreeBinding,
+    pub(crate) binding: LaunchBinding,
+    pub(crate) program_version: Option<String>,
+    pub(crate) repository: String,
+    pub(crate) state: TreeState,
+    /// The conversation id the agent reported; the file is named after it.
+    pub(crate) reference: String,
+    pub(crate) transfer: crate::agent::host::Transfer,
+    pub(crate) config_home: PathBuf,
+    /// Bytes of the conversation and its companion files.
+    pub(crate) conversation_bytes: u64,
+    pub(crate) hook_scripts: Vec<HandoverHookScript>,
+}
+
+/// One part to send: its name, size, digest and file.
+#[derive(Debug, Clone)]
+pub(crate) struct OutgoingPart {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+    pub(crate) path: PathBuf,
+}
+
+/// The checkpoint of a stopped session, staged on this host.
+#[derive(Debug, Clone)]
+pub(crate) struct Departing {
+    pub(crate) manifest_digest: String,
+    /// The manifest first.
+    pub(crate) parts: Vec<OutgoingPart>,
+    pub(crate) sent: SentContent,
+}
+
+fn finding(code: &str, detail: impl Into<String>) -> MoveFinding {
+    MoveFinding {
+        code: code.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+fn content_finding(error: &ContentError) -> MoveFinding {
+    finding(
+        error.refusal_code().unwrap_or("source_unreadable"),
+        "the session's content cannot be read for a move",
+    )
+}
+
+impl SessionRegistry {
+    /// Why the session must not be stopped now: what it does, and the sessions
+    /// tied to it on this host.
+    pub(crate) async fn busy_blockers(&self, id: &SessionId) -> Vec<MoveFinding> {
+        let sessions = self.inner.sessions.read().await;
+        let Some(entry) = sessions.get(id) else {
+            return vec![finding(
+                "session_not_found",
+                "this host has no such session",
+            )];
+        };
+        let mut blockers = Vec::new();
+        let info = &entry.info;
+        if !is_terminal(info.state) {
+            if info.state != SessionState::Running || info.activity != Some(AgentActivity::Idle) {
+                blockers.push(finding(
+                    "session_not_idle",
+                    "the agent is not idle; wait for the end of its turn",
+                ));
+            }
+            if info
+                .background
+                .as_ref()
+                .is_some_and(|background| !background.items.is_empty())
+            {
+                blockers.push(finding(
+                    "background_work",
+                    "work the agent left running would end; stop it first",
+                ));
+            }
+        }
+        let live_child = sessions.values().any(|other| {
+            !is_terminal(other.info.state)
+                && other
+                    .info
+                    .spawned_by
+                    .as_ref()
+                    .is_some_and(|parent| parent.session_id == *id)
+        });
+        if live_child {
+            blockers.push(finding("live_child", "a session it created still runs"));
+        }
+        let live_parent = info.spawned_by.as_ref().is_some_and(|parent| {
+            sessions
+                .get(&parent.session_id)
+                .is_some_and(|parent| !is_terminal(parent.info.state))
+        });
+        if live_parent {
+            blockers.push(finding(
+                "live_parent",
+                "the session that created it still runs",
+            ));
+        }
+        blockers
+    }
+
+    /// Reads what the session `id` would bring, or everything that stops it
+    /// from leaving. Nothing is changed.
+    pub(crate) async fn departure(&self, id: &SessionId) -> Result<Departure, Vec<MoveFinding>> {
+        let mut blockers = self.busy_blockers(id).await;
+        let unreadable = |code: &str| vec![finding(code, "the session cannot be read for a move")];
+        let (live, program_version) = {
+            let sessions = self.inner.sessions.read().await;
+            let entry = sessions
+                .get(id)
+                .ok_or_else(|| unreadable("session_not_found"))?;
+            if entry.info.external == Some(true) {
+                return Err(unreadable("external_session"));
+            }
+            (
+                !is_terminal(entry.info.state),
+                entry.runtime_version.as_ref().map(ToString::to_string),
+            )
+        };
+        let record = self
+            .load_durable_session_record(id)
+            .await
+            .map_err(|_unread| unreadable("session_store_failed"))?
+            .ok_or_else(|| unreadable("session_store_failed"))?;
+        let recovery = record
+            .recovery
+            .clone()
+            .ok_or_else(|| unreadable("move_runtime_unsupported"))?;
+        let owned = id.0.clone();
+        let worktree = self
+            .with_store(move |store| store.find_worktree_for_session(&owned))
+            .await
+            .map_err(|_unread| unreadable("session_store_failed"))?
+            .filter(|binding| binding.path == recovery.cwd)
+            .ok_or_else(|| {
+                vec![finding(
+                    "not_a_worktree_session",
+                    "only a session in a worktree of its own moves",
+                )]
+            })?;
+        blockers.extend(record_blockers(&record, &recovery));
+        let binding = recovery
+            .launch_binding
+            .binding()
+            .cloned()
+            .ok_or_else(|| unreadable("move_runtime_unsupported"))?;
+        let repository = self
+            .origin_identity(recovery.project_id.as_deref())
+            .await
+            .ok_or_else(|| {
+                vec![finding(
+                    "repository_without_origin",
+                    "the repository has no origin another host could match",
+                )]
+            })?;
+
+        let (transfer, config_home, relocated) =
+            self.departing_store(&recovery, &worktree.path).await?;
+        if relocated {
+            blockers.push(finding(
+                "relocated_session_store",
+                "the agent keeps the conversation where a move cannot read it",
+            ));
+        }
+        let reference = recovery
+            .native_session_id
+            .clone()
+            .or_else(|| {
+                recovery
+                    .native_session_path
+                    .as_deref()
+                    .and_then(|path| Path::new(path).file_stem()?.to_str().map(str::to_owned))
+            })
+            .ok_or_else(|| {
+                vec![finding(
+                    "missing_conversation",
+                    "the agent has reported no conversation to move",
+                )]
+            })?;
+        let (state, conversation_bytes, hook_scripts) = self
+            .inspect_content(id, &worktree.path, &transfer, &config_home, &reference)
+            .await
+            .map_err(|error| vec![content_finding(&error)])?;
+        if !blockers.is_empty() {
+            return Err(blockers);
+        }
+        Ok(Departure {
+            session_id: id.clone(),
+            live,
+            record,
+            recovery,
+            worktree,
+            binding,
+            program_version,
+            repository,
+            state,
+            reference,
+            transfer,
+            config_home,
+            conversation_bytes,
+            hook_scripts,
+        })
+    }
+
+    /// What the session's agent declares for a move, its config home, and
+    /// whether it keeps conversations elsewhere for this worktree.
+    async fn departing_store(
+        &self,
+        recovery: &ResumeBinding,
+        worktree: &Path,
+    ) -> Result<(crate::agent::host::Transfer, PathBuf, bool), Vec<MoveFinding>> {
+        let unreadable = |code: &str| vec![finding(code, "the session cannot be read for a move")];
+        let agent = self
+            .inner
+            .profiles
+            .resolve_agent_with(
+                &recovery.agent,
+                OptionRequest::Recorded(&recovery.agent_options),
+            )
+            .map_err(|_unknown| unreadable("agent_unavailable"))?;
+        let transfer = agent
+            .definition
+            .transfer()
+            .cloned()
+            .ok_or_else(|| unreadable("move_runtime_unsupported"))?;
+        let search_path = self.refreshed_search_path().await;
+        let base = self
+            .launch_base_environment(&search_path)
+            .map_err(|_unset| unreadable("config_home_unknown"))?;
+        let profile_env = agent
+            .profile
+            .as_ref()
+            .map_or(&[][..], |profile| profile.env.as_slice());
+        let config_home = agent
+            .definition
+            .config_home()
+            .ok_or_else(|| unreadable("move_runtime_unsupported"))?
+            .resolve(&|name| effective_variable(&base, profile_env, name))
+            .map_err(|_unset| unreadable("config_home_unknown"))?;
+        let relocated = self
+            .check_store_relocation(&agent, worktree, &search_path)
+            .await
+            .is_err();
+        Ok((transfer, config_home, relocated))
+    }
+
+    /// The repository identity of a registered project's origin.
+    async fn origin_identity(&self, project_id: Option<&str>) -> Option<String> {
+        let projects = self.projects()?;
+        let id = project_id?.to_owned();
+        let record = tokio::task::spawn_blocking(move || projects.find_by_id(&id))
+            .await
+            .ok()?
+            .ok()??;
+        repository::identity(record.origin_url.as_deref()?)
+    }
+
+    /// The worktree's state, the size of the conversation as it stands and the
+    /// repository hook scripts of the worktree.
+    async fn inspect_content(
+        &self,
+        id: &SessionId,
+        worktree: &Path,
+        transfer: &crate::agent::host::Transfer,
+        config_home: &Path,
+        reference: &str,
+    ) -> Result<(TreeState, u64, Vec<HandoverHookScript>), ContentError> {
+        let context = self.content_context().await;
+        let root = self.move_root().map_err(|_unset| {
+            ContentError::refused("source_unreadable", "no directory for move data")
+        })?;
+        let (worktree, transfer) = (worktree.to_path_buf(), transfer.clone());
+        let (config_home, reference) = (config_home.to_path_buf(), reference.to_owned());
+        // Its own area: a move of the session may be staging under its own id.
+        let area_id = format!("plan-{}-{}", id.0, ulid::Ulid::new());
+        tokio::task::spawn_blocking(move || {
+            let area = Staging::open(&root, context.limits)?.area(&area_id)?;
+            let read = inspect(&context, &worktree, area.path()).and_then(|inspection| {
+                let conversation = export_conversation(&transfer, &config_home, &reference, &area)?;
+                let bytes = conversation.parts.iter().map(|part| part.size).sum();
+                Ok((
+                    inspection.state,
+                    bytes,
+                    crate::worktree::worktree_scripts(&worktree),
+                ))
+            });
+            area.remove()?;
+            read
+        })
+        .await
+        .map_err(|_joined| ContentError::refused("source_unreadable", "the inspection failed"))?
+    }
+
+    /// Captures the stopped session of `departure` for the move `move_id`,
+    /// leaving out of the bundle what the target has.
+    ///
+    /// # Errors
+    ///
+    /// Returns the content refusal in wire form.
+    pub(crate) async fn capture_departure(
+        &self,
+        departure: &Departure,
+        move_id: &str,
+        epoch: u64,
+        source: ManifestHost,
+        haves: Vec<String>,
+    ) -> Result<Departing, protocol::ProtocolError> {
+        let context = self.content_context().await;
+        let root = self.move_root()?;
+        let (departure, move_id) = (departure.clone(), move_id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            capture(&context, &root, &departure, &move_id, epoch, source, &haves)
+        })
+        .await
+        .map_err(|_joined| {
+            super::move_stream::content_error(&ContentError::refused(
+                "source_unreadable",
+                "the capture failed",
+            ))
+        })?
+        .map_err(|error| super::move_stream::content_error(&error))
+    }
+
+    /// Removes what the capture of `move_id` left: the refs in the repository
+    /// and the staged parts.
+    pub(crate) async fn discard_departure(&self, move_id: &str, worktree: &Path) {
+        let context = self.content_context().await;
+        let Ok(root) = self.move_root() else {
+            return;
+        };
+        let (move_id, worktree) = (move_id.to_owned(), worktree.to_path_buf());
+        let removed = tokio::task::spawn_blocking(move || {
+            if !root.join(&move_id).exists() {
+                return Ok(());
+            }
+            let area = Staging::open(&root, context.limits)?.area(&move_id)?;
+            release_refs(&context, &worktree, area.path(), &move_id)?;
+            area.remove()
+        })
+        .await;
+        if !matches!(removed, Ok(Ok(()))) {
+            tracing::warn!("what a sent move captured was not removed");
+        }
+    }
+
+    async fn content_context(&self) -> Context {
+        Context {
+            search_path: self.refreshed_search_path().await,
+            limits: self.inner.config.move_limits,
+        }
+    }
+
+    /// Whether this daemon offers `session.move`.
+    pub(crate) fn session_move_enabled(&self) -> bool {
+        self.inner.config.session_move
+    }
+
+    /// The source moves of `id` that still run.
+    pub(crate) async fn has_outgoing_move(&self, id: &SessionId) -> bool {
+        self.load_moves().await.is_ok_and(|moves| {
+            moves.iter().any(|record| {
+                record.role == MoveRole::Source
+                    && record.session_id == id.0
+                    && record.outcome.is_none()
+            })
+        })
+    }
+}
+
+/// What the session's record alone says against a move.
+fn record_blockers(record: &SessionRecord, recovery: &ResumeBinding) -> Vec<MoveFinding> {
+    let mut blockers = Vec::new();
+    if record
+        .launch_rights
+        .as_ref()
+        .is_some_and(|rights| rights.owner_equivalent)
+    {
+        blockers.push(finding(
+            "owner_equivalent",
+            "a session with owner rights does not move",
+        ));
+    }
+    if recovery.context_pin.is_some() {
+        blockers.push(finding(
+            "context_package",
+            "a session that reads a context package does not move",
+        ));
+    }
+    blockers
+}
+
+fn capture(
+    context: &Context,
+    root: &Path,
+    departure: &Departure,
+    move_id: &str,
+    epoch: u64,
+    source: ManifestHost,
+    haves: &[String],
+) -> Result<Departing, ContentError> {
+    let area = Staging::open(root, context.limits)?.area(move_id)?;
+    let captured = snapshot(
+        context,
+        &SnapshotRequest {
+            worktree: &departure.worktree.path,
+            move_id,
+            target_has: haves,
+            area: &area,
+        },
+    )?;
+    let conversation = export_conversation(
+        &departure.transfer,
+        &departure.config_home,
+        &departure.reference,
+        &area,
+    )?;
+    let (conversation_path, companions) = locate_conversation(
+        &departure.transfer,
+        &departure.config_home,
+        &departure.reference,
+    )?;
+    let sent = SentContent {
+        tree_digest: captured.state.digest(),
+        conversation: conversation_path,
+        companions,
+    };
+
+    let bundle = &captured.code.bundle;
+    let mut parts = vec![OutgoingPart {
+        name: BUNDLE_PART.to_owned(),
+        size: bundle.size,
+        sha256: bundle.sha256.clone(),
+        path: area.part(BUNDLE_PART, bundle.size, &bundle.sha256)?,
+    }];
+    for (index, part) in conversation.parts.iter().enumerate() {
+        let name = format!("conversation-{index}");
+        parts.push(OutgoingPart {
+            path: area.part(&name, part.size, &part.sha256)?,
+            name,
+            size: part.size,
+            sha256: part.sha256.clone(),
+        });
+    }
+
+    let recovery = &departure.recovery;
+    let info = &departure.record.info;
+    let moved = MovedRecord {
+        name: recovery.name.clone(),
+        agent: recovery.agent.clone(),
+        agent_options: recovery.agent_options.clone(),
+        metadata: recovery.metadata.clone(),
+        spawned_by: recovery.spawned_by.clone(),
+        cols: recovery.cols,
+        rows: recovery.rows,
+        skip_repo_hooks: recovery.skip_repo_hooks,
+        launch_rights: departure.record.launch_rights.clone(),
+        base_branch: departure.worktree.base_branch.clone(),
+        created_at: info.created_at.clone(),
+    };
+    let Ok(serde_json::Value::Object(record)) = serde_json::to_value(moved) else {
+        return Err(ContentError::refused(
+            "invalid_manifest",
+            "the session record cannot be encoded",
+        ));
+    };
+    let (manifest, manifest_digest) = Manifest::new(ManifestParts {
+        checkpoint_id: move_id.to_owned(),
+        session_id: departure.session_id.0.clone(),
+        epoch,
+        source,
+        created_at: timestamp_now(),
+        record,
+        runtime: runtime_section(departure),
+        conversation,
+        repository: departure.repository.clone(),
+        code: captured.code,
+        left_behind: captured.left_behind,
+    })?
+    .encode()?;
+    let path = area.path().join("outgoing-manifest");
+    std::fs::write(&path, &manifest).map_err(ContentError::io("write the manifest"))?;
+    parts.insert(
+        0,
+        OutgoingPart {
+            name: super::move_stream::MANIFEST_PART.to_owned(),
+            size: manifest.len() as u64,
+            sha256: sha256_hex(&manifest),
+            path,
+        },
+    );
+    Ok(Departing {
+        manifest_digest,
+        parts,
+        sent,
+    })
+}
+
+/// The runtime the manifest names, from the binding the session was launched
+/// with.
+fn runtime_section(departure: &Departure) -> RuntimeSection {
+    let binding = &departure.binding;
+    let runtime_id = binding.runtime_id.as_str().to_owned();
+    let (package_id, package_version, package_digest) = match &binding.provenance {
+        BindingProvenance::Package {
+            package,
+            package_digest,
+        } => (
+            package.id.to_string(),
+            package.version.to_string(),
+            package_digest.to_string(),
+        ),
+        BindingProvenance::Builtin {
+            package,
+            descriptor_digest,
+        } => (
+            package
+                .as_ref()
+                .map_or_else(|| runtime_id.clone(), |package| package.id.to_string()),
+            package.as_ref().map_or_else(
+                || "builtin".to_owned(),
+                |package| package.version.to_string(),
+            ),
+            descriptor_digest.to_string(),
+        ),
+    };
+    RuntimeSection {
+        runtime_id,
+        package_id,
+        package_version,
+        package_digest,
+        program_version: departure.program_version.clone(),
+        args_digest: super::move_preflight::launch_args_digest(&departure.recovery.args),
+    }
+}
+
+/// The SHA-256 of the first `len` bytes of `path`, compared with what a target
+/// holds before a part is continued.
+pub(crate) fn prefix_digest(path: &Path, len: u64) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(len)
+        .read_to_end(&mut bytes)?;
+    Ok(sha256_hex(&bytes))
+}

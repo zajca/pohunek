@@ -220,7 +220,7 @@ impl SessionRegistry {
         })
     }
 
-    async fn move_context(&self) -> Context {
+    pub(super) async fn move_context(&self) -> Context {
         let search_path = self.refreshed_search_path().await;
         Context {
             search_path,

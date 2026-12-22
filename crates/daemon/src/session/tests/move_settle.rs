@@ -42,6 +42,7 @@ async fn releasing(tag: &str) -> Rig {
             peer: target_ref(),
             requested_by: MoveRequester::Owner,
             awaits_approval: false,
+            request: None,
         })
         .await
         .expect("begin the move");

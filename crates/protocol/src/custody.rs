@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{SessionId, SessionInfo};
+use crate::{MoveFinding, SessionId, SessionInfo};
 
 /// What a host may do with its copy of a session.
 ///
@@ -146,4 +146,36 @@ pub struct SessionTakeBackParams {
 pub struct SessionTakeBackResult {
     /// The session as this host owns it.
     pub session: SessionInfo,
+}
+
+/// Parameters of `session.move`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionMoveParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct SessionMoveParams {
+    /// Session to move.
+    pub session_id: SessionId,
+    /// Stable id of the target host, one the `send` list of `move.toml` names.
+    pub to: String,
+    /// Only report what a move would meet; nothing is changed.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub plan_only: bool,
+}
+
+/// Result of `session.move`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionMoveResult.ts"))]
+pub struct SessionMoveResult {
+    /// The move that started; absent for a plan. Its progress is the custody
+    /// of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub move_id: Option<String>,
+    /// Why the move cannot run; all of them.
+    pub blockers: Vec<MoveFinding>,
+    /// What will differ on the target.
+    pub warnings: Vec<MoveFinding>,
 }

@@ -97,6 +97,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         method::SESSION_RETENTION_SWEEP | method::WORKTREE_REMOVE => CallerRule::OwnTree,
         method::SESSION_NEW => CallerRule::SpawnAttested,
         method::SESSION_ADOPT
+        | method::SESSION_MOVE
         | method::SESSION_TAKE_BACK
         | method::MOVE_ALLOW_TARGET
         | method::MOVE_ALLOW_SOURCE

@@ -17,8 +17,8 @@ use protocol::{
     CustodyState, HandoverOpenParams, HandoverOutcome, HostRef, MoveRequestedBy, MoveStep,
 };
 
-const SESSION: &str = "s-01J00000000000000000001563";
-const REFERENCE: &str = "moved-conversation";
+pub(super) const SESSION: &str = "s-01J00000000000000000001563";
+pub(super) const REFERENCE: &str = "moved-conversation";
 /// A profile of the target whose config home is private to the test.
 const AGENT: &str = "relocated";
 
@@ -36,9 +36,9 @@ fn session() -> SessionId {
 }
 
 /// What a source sends for [`SESSION`].
-struct Checkpoint {
+pub(super) struct Checkpoint {
     manifest: Vec<u8>,
-    digest: String,
+    pub(super) digest: String,
     parts: Vec<(String, Vec<u8>)>,
 }
 
@@ -55,7 +55,7 @@ fn output(dir: &Path, args: &[&str]) -> String {
 
 /// A source worktree with a commit the target lacks and an untracked file, and
 /// its conversation, captured as the move `move_id` from `epoch`.
-fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint {
+pub(super) fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint {
     capture_with(target, move_id, epoch, |_| {}, |_| {})
 }
 
@@ -218,7 +218,7 @@ fn moves(target: &Target) -> PathBuf {
 }
 
 /// Sends every part of `checkpoint` as the move `move_id`.
-async fn send(target: &Target, move_id: &str, checkpoint: &Checkpoint) {
+pub(super) async fn send(target: &Target, move_id: &str, checkpoint: &Checkpoint) {
     send_at(target, move_id, checkpoint, 1).await;
 }
 
@@ -262,7 +262,7 @@ async fn send_at(target: &Target, move_id: &str, checkpoint: &Checkpoint, epoch_
     }
 }
 
-async fn stage(target: &Target, move_id: &str, digest: &str) -> Result<String, String> {
+pub(super) async fn stage(target: &Target, move_id: &str, digest: &str) -> Result<String, String> {
     target
         .registry
         .stage_incoming_move(
@@ -276,7 +276,7 @@ async fn stage(target: &Target, move_id: &str, digest: &str) -> Result<String, S
         .map_err(|error| format!("{}: {}", error.code, error.msg))
 }
 
-async fn commit(
+pub(super) async fn commit(
     target: &Target,
     move_id: &str,
     digest: &str,
@@ -309,7 +309,7 @@ async fn resolve(target: &Target, move_id: &str) -> Option<HandoverOutcome> {
     outcome
 }
 
-fn record_of(target: &Target, move_id: &str) -> MoveRecord {
+pub(super) fn record_of(target: &Target, move_id: &str) -> MoveRecord {
     Store::new(target.root.join("metadata.jsonl"))
         .load_move(move_id)
         .expect("store")
@@ -317,7 +317,7 @@ fn record_of(target: &Target, move_id: &str) -> MoveRecord {
 }
 
 /// Waits for the start of the committed move to settle.
-async fn started(target: &Target, move_id: &str) -> MoveStep {
+pub(super) async fn started(target: &Target, move_id: &str) -> MoveStep {
     loop {
         let step = record_of(target, move_id).step;
         if !matches!(step, MoveStep::Committed | MoveStep::Starting) {

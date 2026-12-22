@@ -68,6 +68,7 @@
 
 use custody::CustodyUse;
 pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
+pub(crate) use move_departure::{prefix_digest, Departing, Departure, OutgoingPart};
 pub use move_source::UnsettledMove;
 pub(crate) use move_stream::{content_error, OpenStream, MOVE_STREAM_PREFIX};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -153,8 +154,10 @@ use conflict_stop::CommittedStop;
 mod create_request;
 mod custody;
 mod detector;
+mod move_departure;
 mod move_import;
 mod move_preflight;
+pub(crate) use move_preflight::launch_args_digest;
 mod move_record;
 mod move_source;
 mod move_stream;
@@ -766,6 +769,8 @@ pub struct SessionRegistryConfig {
     pub create_drain_timeout: Duration,
     /// Limits of session moves (`[move]` in `service.toml`).
     pub move_limits: pohunek_service_config::MoveLimits,
+    /// Whether `session.move` is served. The daemon leaves it off.
+    pub session_move: bool,
     /// Longest run of the login check a move asks of the agent program.
     pub move_login_check_timeout: Duration,
     /// Directory of the data of session moves; `None` stages nothing.
@@ -946,6 +951,7 @@ impl Default for SessionRegistryConfig {
             supervision_retry_initial: supervision::SUPERVISION_RETRY_INITIAL,
             create_drain_timeout: pohunek_service_config::DEFAULT_CREATE_DRAIN,
             move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
+            session_move: false,
             move_login_check_timeout: MOVE_LOGIN_CHECK_TIMEOUT,
             move_staging_root: None,
             shutdown_timeout: pohunek_service_config::DEFAULT_REGISTRY_SHUTDOWN,
@@ -1076,6 +1082,9 @@ struct SessionRegistryInner {
     input_fenced: std::sync::Mutex<HashSet<SessionId>>,
     /// Signalled when a move record is written, for the settlement of moves.
     move_written: tokio::sync::Notify,
+    /// Source moves a driver of this daemon instance is carrying out; the
+    /// settlement leaves them to it.
+    moves_driven: std::sync::Mutex<HashSet<String>>,
     /// Detached create transactions, drained at daemon shutdown.
     creates: CreateTasks,
     /// Sessions whose launch is in flight and whose entry is not installed
@@ -3286,6 +3295,7 @@ impl SessionRegistry {
                 lifecycle_locks: SessionLocks::default(),
                 input_fenced: std::sync::Mutex::new(HashSet::new()),
                 move_written: tokio::sync::Notify::new(),
+                moves_driven: std::sync::Mutex::new(HashSet::new()),
                 creates: CreateTasks::default(),
                 launching: std::sync::Mutex::new(HashMap::new()),
                 background: background::BackgroundTasks::default(),

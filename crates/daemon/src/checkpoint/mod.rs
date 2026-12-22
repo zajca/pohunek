@@ -55,7 +55,7 @@ mod staging;
 
 #[doc(inline)]
 pub use conversation::{
-    export_conversation, install_conversation, install_conversation_journaled,
+    export_conversation, install_conversation, install_conversation_journaled, locate_conversation,
     InstalledConversation,
 };
 #[doc(inline)]

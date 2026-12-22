@@ -1,0 +1,468 @@
+//! Carries a session to another host, from this end.
+//!
+//! Every step is persisted before the action it names, and no lock is held
+//! across a call to the target. A move that fails before the commit may have
+//! been sent is rolled back and the agent resumed; from then on only the
+//! target's answer ends it, which the settlement asks for.
+
+// Rust guideline compliant 2026-06-26
+
+use std::io::SeekFrom;
+use std::path::Path;
+use std::sync::Arc;
+
+use pohunek_client::Client;
+use protocol::{
+    method, ErrorClass, HandoverCheckParams, HandoverCheckResult, HandoverOpenParams,
+    HandoverOutcome, HandoverStageParams, HostRef, LaunchBinding, MoveFinding, MoveRequestedBy,
+    MoveSendEntry, MoveStep, ProtocolError, SessionId, SessionMoveResult,
+};
+use tokio::io::AsyncSeekExt as _;
+use tracing::{info, warn};
+
+use super::allow_list;
+use super::peer::{call_error, PeerLinks};
+use crate::checkpoint::HostRef as ManifestHost;
+use crate::session::{
+    prefix_digest, Departing, Departure, OutgoingPart, SessionRegistry, SourceMoveRequest,
+    SourceProgress,
+};
+use crate::store::{
+    BackgroundPolicy, MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveWhen,
+};
+
+/// What this daemon drives a move with.
+#[derive(Debug, Clone)]
+pub(crate) struct Driver {
+    pub(crate) sessions: SessionRegistry,
+    pub(crate) peers: PeerLinks,
+    /// This host's stable id, which every call names.
+    pub(crate) host_id: String,
+    /// The directory of `move.toml`.
+    pub(crate) config_dir: Arc<Path>,
+}
+
+/// What a plan found: the facts to move, when nothing stands in the way.
+struct Plan {
+    findings: SessionMoveResult,
+    ready: Option<Ready>,
+}
+
+struct Ready {
+    departure: Departure,
+    peer: HostRef,
+    check: HandoverCheckResult,
+}
+
+fn finding(code: &str, detail: &str) -> MoveFinding {
+    MoveFinding {
+        code: code.to_owned(),
+        detail: detail.to_owned(),
+    }
+}
+
+fn failed(code: &'static str, message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(ErrorClass::Daemon, code, message, None)
+}
+
+impl Driver {
+    /// Plans the move of `id` to the host `to` and, unless `plan_only` or
+    /// something stands in the way, starts it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `move_blocked` naming every blocker of a move that was asked
+    /// for, `move_peer_not_allowed` for a host the `send` list lacks, or the
+    /// error of reaching it.
+    pub(crate) async fn move_session(
+        &self,
+        id: SessionId,
+        to: &str,
+        plan_only: bool,
+    ) -> Result<SessionMoveResult, ProtocolError> {
+        let move_id = ulid::Ulid::new().to_string();
+        let entry = self.send_entry(to).await?;
+        let plan = self.plan(&id, &move_id, &entry).await?;
+        let mut result = plan.findings;
+        if plan_only {
+            return Ok(result);
+        }
+        let Some(ready) = plan.ready else {
+            let reasons: Vec<String> = result
+                .blockers
+                .iter()
+                .map(|blocker| format!("{}: {}", blocker.code, blocker.detail))
+                .collect();
+            return Err(failed("move_blocked", reasons.join("; ")));
+        };
+        let driven = self.sessions.drive_move(&move_id);
+        self.sessions
+            .begin_source_move(SourceMoveRequest {
+                move_id: move_id.clone(),
+                session_id: id,
+                peer: ready.peer.clone(),
+                requested_by: MoveRequester::Owner,
+                awaits_approval: false,
+                request: Some(MoveRequest {
+                    when: MoveWhen::Idle,
+                    on_background: BackgroundPolicy::Refuse,
+                    deadline_at: None,
+                }),
+            })
+            .await?;
+        let carrier = self.clone();
+        let running = move_id.clone();
+        self.sessions.spawn_move(async move {
+            Box::pin(carrier.run(&running, ready)).await;
+            drop(driven);
+        });
+        result.move_id = Some(move_id);
+        Ok(result)
+    }
+
+    /// The `send` entry of the host `to`, read afresh.
+    async fn send_entry(&self, to: &str) -> Result<MoveSendEntry, ProtocolError> {
+        let dir = Arc::clone(&self.config_dir);
+        let list = tokio::task::spawn_blocking(move || allow_list::load(&dir))
+            .await
+            .map_err(|_joined| failed("move_config_invalid", "reading move.toml did not finish"))?
+            .map_err(|error| failed("move_config_invalid", error.to_string()))?;
+        list.send
+            .into_iter()
+            .find(|entry| entry.peer.host_id == to)
+            .ok_or_else(|| ProtocolError::move_peer_not_allowed("not_listed"))
+    }
+
+    async fn plan(
+        &self,
+        id: &SessionId,
+        move_id: &str,
+        entry: &MoveSendEntry,
+    ) -> Result<Plan, ProtocolError> {
+        let refused = |blockers: Vec<MoveFinding>| Plan {
+            findings: SessionMoveResult {
+                move_id: None,
+                blockers,
+                warnings: Vec::new(),
+            },
+            ready: None,
+        };
+        if self.sessions.has_outgoing_move(id).await {
+            return Ok(refused(vec![finding(
+                "move_running",
+                "a move of the session is running",
+            )]));
+        }
+        let departure = match self.sessions.departure(id).await {
+            Ok(departure) => departure,
+            Err(blockers) => return Ok(refused(blockers)),
+        };
+        let mut blockers = Vec::new();
+        if !entry.projects.contains(&departure.repository) {
+            blockers.push(finding(
+                "project_not_allowed",
+                "the send entry of the host does not list the repository",
+            ));
+        }
+        let peer = HostRef {
+            host_id: entry.peer.host_id.clone(),
+            overlay: entry.peer.overlay.clone(),
+            peer_id: entry.peer.peer_id.clone(),
+            label: entry.peer.host_id.clone(),
+        };
+        let check = self.check(&departure, move_id, &peer).await?;
+        if check.host_id != peer.host_id {
+            blockers.push(finding(
+                "peer_identity_differs",
+                "the host behind the listed peer reports another identity",
+            ));
+        }
+        blockers.extend(check.blockers.iter().cloned());
+        let warnings = check.warnings.clone();
+        let ready = blockers.is_empty().then_some(Ready {
+            departure,
+            peer,
+            check,
+        });
+        Ok(Plan {
+            findings: SessionMoveResult {
+                move_id: None,
+                blockers,
+                warnings,
+            },
+            ready,
+        })
+    }
+
+    async fn check(
+        &self,
+        departure: &Departure,
+        move_id: &str,
+        peer: &HostRef,
+    ) -> Result<HandoverCheckResult, ProtocolError> {
+        let limits = self.sessions.move_limits();
+        let mut target = self.peers.connect(peer, limits.git_timeout).await?;
+        let epoch = departure
+            .record
+            .custody
+            .as_ref()
+            .map_or(0, |custody| custody.epoch);
+        let recovery = &departure.recovery;
+        target
+            .call::<method::HandoverCheck>(HandoverCheckParams {
+                move_id: move_id.to_owned(),
+                session_id: departure.session_id.clone(),
+                source_host_id: self.host_id.clone(),
+                requested_by: MoveRequestedBy::Owner,
+                epoch_to: epoch.saturating_add(1),
+                repository: departure.repository.clone(),
+                branch: departure.state.branch.clone(),
+                head: departure.state.head.clone(),
+                agent: recovery.agent.clone(),
+                agent_options: recovery.agent_options.clone(),
+                launch_args_digest: Some(crate::session::launch_args_digest(&recovery.args)),
+                unattended: false,
+                binding: LaunchBinding::clone(&departure.binding),
+                program_version: departure.program_version.clone(),
+                size_bytes: departure.conversation_bytes,
+                skip_repo_hooks: recovery.skip_repo_hooks,
+                hook_scripts: departure.hook_scripts.clone(),
+            })
+            .await
+            .map_err(call_error)
+    }
+
+    /// Carries out the move `move_id` and ends it, however it goes.
+    async fn run(&self, move_id: &str, ready: Ready) {
+        let id = ready.departure.session_id.clone();
+        let worktree = ready.departure.worktree.path.clone();
+        match Box::pin(self.carry(move_id, ready)).await {
+            Ok(()) => info!(session_id = %id.0, move_id, "a move reached its commit"),
+            Err(error) => {
+                warn!(session_id = %id.0, move_id, code = %error.code, "a move failed");
+                // Refused once a commit may have been sent: the target's answer
+                // decides then.
+                if let Err(rollback) = self
+                    .sessions
+                    .rollback_source_move(move_id, &error.code)
+                    .await
+                {
+                    warn!(
+                        session_id = %id.0,
+                        move_id,
+                        code = %rollback.code,
+                        "a failed move was not rolled back"
+                    );
+                }
+            }
+        }
+        self.sessions.discard_departure(move_id, &worktree).await;
+    }
+
+    async fn carry(&self, move_id: &str, ready: Ready) -> Result<(), ProtocolError> {
+        let Ready {
+            departure,
+            peer,
+            check,
+        } = ready;
+        let id = departure.session_id.clone();
+        self.step(move_id, MoveStep::Fenced, SourceProgress::default())
+            .await?;
+        // A prompt accepted just before the fence cancels the move.
+        if let Some(blocker) = self.sessions.busy_blockers(&id).await.into_iter().next() {
+            return Err(failed("move_blocked", blocker.code));
+        }
+        let record = self
+            .step(
+                move_id,
+                MoveStep::Stopping,
+                SourceProgress {
+                    restart_on_rollback: Some(departure.live),
+                    ..SourceProgress::default()
+                },
+            )
+            .await?;
+        self.sessions.stop_source_move(move_id).await?;
+
+        let departing = self
+            .sessions
+            .capture_departure(
+                &departure,
+                move_id,
+                record.epoch_from,
+                // A daemon does not know its own peer id.
+                ManifestHost {
+                    host_id: self.host_id.clone(),
+                    overlay: peer.overlay.clone(),
+                    peer_id: self.host_id.clone(),
+                    label: self.host_id.clone(),
+                },
+                check.haves,
+            )
+            .await?;
+        let within = |size: u64, limit: u64| size <= limit;
+        let total: u64 = departing.parts.iter().map(|part| part.size).sum();
+        if !within(total, check.limits.max_move_bytes)
+            || departing
+                .parts
+                .iter()
+                .any(|part| !within(part.size, check.limits.max_part_bytes))
+        {
+            return Err(failed(
+                "limit_exceeded",
+                "the move is above the target's limits",
+            ));
+        }
+        self.step(
+            move_id,
+            MoveStep::Captured,
+            SourceProgress {
+                manifest_digest: Some(departing.manifest_digest.clone()),
+                sent: Some(departing.sent.clone()),
+                ..SourceProgress::default()
+            },
+        )
+        .await?;
+
+        self.send(move_id, &record, &peer, &departing).await?;
+        self.step(move_id, MoveStep::Staged, SourceProgress::default())
+            .await?;
+        // Durable before the commit leaves this host.
+        self.step(move_id, MoveStep::Releasing, SourceProgress::default())
+            .await?;
+        self.commit(move_id, &record, &peer, departing.manifest_digest)
+            .await;
+        Ok(())
+    }
+
+    async fn step(
+        &self,
+        move_id: &str,
+        step: MoveStep,
+        progress: SourceProgress,
+    ) -> Result<MoveRecord, ProtocolError> {
+        self.sessions
+            .advance_source_move(move_id, step, progress)
+            .await
+    }
+
+    /// Sends every part and has the target stage them.
+    async fn send(
+        &self,
+        move_id: &str,
+        record: &MoveRecord,
+        peer: &HostRef,
+        departing: &Departing,
+    ) -> Result<(), ProtocolError> {
+        let limits = self.sessions.move_limits();
+        let mut target = self.peers.connect(peer, limits.git_timeout).await?;
+        for part in &departing.parts {
+            self.send_part(&mut target, move_id, record, part).await?;
+        }
+        target
+            .call::<method::HandoverStage>(HandoverStageParams {
+                move_id: move_id.to_owned(),
+                session_id: SessionId(record.session_id.clone()),
+                source_host_id: self.host_id.clone(),
+                manifest_digest: departing.manifest_digest.clone(),
+            })
+            .await
+            .map_err(call_error)?;
+        Ok(())
+    }
+
+    /// Sends what the target misses of `part`, continuing what it holds when
+    /// that is the start of this part.
+    async fn send_part(
+        &self,
+        target: &mut Client,
+        move_id: &str,
+        record: &MoveRecord,
+        part: &OutgoingPart,
+    ) -> Result<(), ProtocolError> {
+        let unreadable = || failed("move_staging_failed", "a staged part cannot be read");
+        let open = |restart: bool| HandoverOpenParams {
+            move_id: move_id.to_owned(),
+            session_id: SessionId(record.session_id.clone()),
+            source_host_id: self.host_id.clone(),
+            requested_by: MoveRequestedBy::Owner,
+            epoch_to: record.epoch_to,
+            part: part.name.clone(),
+            size: part.size,
+            sha256: part.sha256.clone(),
+            restart,
+        };
+        let mut opened = target
+            .call::<method::HandoverOpen>(open(false))
+            .await
+            .map_err(call_error)?;
+        if !opened.complete && opened.received > 0 {
+            let held = prefix_digest(&part.path, opened.received).map_err(|_io| unreadable())?;
+            if opened.sha256.as_deref() != Some(held.as_str()) {
+                opened = target
+                    .call::<method::HandoverOpen>(open(true))
+                    .await
+                    .map_err(call_error)?;
+            }
+        }
+        if opened.complete {
+            return Ok(());
+        }
+        let stream_id = opened
+            .stream_id
+            .ok_or_else(|| failed("move_staging_failed", "the target gave no stream"))?;
+        let mut file = tokio::fs::File::open(&part.path)
+            .await
+            .map_err(|_io| unreadable())?;
+        file.seek(SeekFrom::Start(opened.received))
+            .await
+            .map_err(|_io| unreadable())?;
+        let answer = target
+            .attach_raw(&stream_id)
+            .await
+            .map_err(call_error)?
+            .send_move_part(&mut file)
+            .await
+            .map_err(call_error)?;
+        if answer.complete {
+            Ok(())
+        } else {
+            Err(failed("move_staging_failed", "a part did not arrive whole"))
+        }
+    }
+
+    /// Asks the target to take the session. Without its durable answer the move
+    /// stays releasing, and the settlement asks again.
+    async fn commit(
+        &self,
+        move_id: &str,
+        record: &MoveRecord,
+        peer: &HostRef,
+        manifest_digest: String,
+    ) {
+        let asked = async {
+            let limits = self.sessions.move_limits();
+            let mut target = self.peers.connect(peer, limits.git_timeout).await?;
+            let answer = target
+                .call::<method::HandoverCommit>(HandoverStageParams {
+                    move_id: move_id.to_owned(),
+                    session_id: SessionId(record.session_id.clone()),
+                    source_host_id: self.host_id.clone(),
+                    manifest_digest,
+                })
+                .await
+                .map_err(call_error)?;
+            if let Some(outcome) = answer.outcome {
+                let outcome = match outcome {
+                    HandoverOutcome::Committed => MoveOutcome::Committed,
+                    HandoverOutcome::Revoked => MoveOutcome::Revoked,
+                };
+                self.sessions.resolve_source_move(move_id, outcome).await?;
+            }
+            Ok::<_, ProtocolError>(())
+        };
+        if let Err(error) = asked.await {
+            warn!(move_id, code = %error.code, "a commit got no answer; it is asked for again");
+        }
+    }
+}

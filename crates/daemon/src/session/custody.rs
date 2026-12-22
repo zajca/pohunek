@@ -137,6 +137,8 @@ pub struct SourceMoveRequest {
     pub requested_by: MoveRequester,
     /// Whether the owner still has to approve it.
     pub awaits_approval: bool,
+    /// What was asked of the move.
+    pub request: Option<crate::store::MoveRequest>,
 }
 
 /// What a source learned while reaching a step.
@@ -148,6 +150,8 @@ pub struct SourceProgress {
     pub restart_on_rollback: Option<bool>,
     /// Why the move stands at this step.
     pub reason: Option<String>,
+    /// What the source sends, recorded before the first part.
+    pub sent: Option<crate::store::SentContent>,
 }
 
 fn move_error(message: impl Into<String>) -> ProtocolError {
@@ -188,7 +192,7 @@ fn not_durable_error(error: &str) -> ProtocolError {
 
 /// Whether custody is still what `record`'s current step left it. A claim of
 /// another host or a take-back changes it, and the move may no longer write it.
-fn custody_is_of(custody: Option<&Custody>, record: &MoveRecord) -> bool {
+pub(super) fn custody_is_of(custody: Option<&Custody>, record: &MoveRecord) -> bool {
     let own = |custody: &Custody| custody.move_id.as_deref() == Some(&record.move_id);
     match record.step {
         MoveStep::Requested | MoveStep::Waiting => match custody {
@@ -307,7 +311,7 @@ impl SessionRegistry {
             })
     }
 
-    async fn load_move(&self, move_id: &str) -> Result<MoveRecord, ProtocolError> {
+    pub(super) async fn load_move(&self, move_id: &str) -> Result<MoveRecord, ProtocolError> {
         let id = move_id.to_owned();
         self.with_store(move |store| store.load_move(&id))
             .await?
@@ -397,7 +401,10 @@ impl SessionRegistry {
     }
 
     /// The custody of the registered session `id`.
-    async fn entry_custody(&self, id: &SessionId) -> Result<Option<Custody>, ProtocolError> {
+    pub(super) async fn entry_custody(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<Custody>, ProtocolError> {
         let sessions = self.inner.sessions.read().await;
         let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
         Ok(entry.custody.as_deref().cloned())
@@ -452,7 +459,7 @@ impl SessionRegistry {
             outcome: None,
             restart_on_rollback: false,
             interrupted: false,
-            request: None,
+            request: request.request,
             sent: None,
             notice_epoch: None,
             notice_owner: None,
@@ -509,6 +516,9 @@ impl SessionRegistry {
             record.restart_on_rollback = restart;
         }
         record.reason = progress.reason;
+        if progress.sent.is_some() {
+            record.sent = progress.sent;
+        }
         let custody = match step {
             MoveStep::Requested | MoveStep::Waiting => None,
             MoveStep::Releasing => Some((CustodyState::Releasing, record.epoch_to)),
@@ -800,7 +810,7 @@ impl SessionRegistry {
         self.stop_for_move(id).await
     }
 
-    async fn stop_for_move(&self, id: &SessionId) -> Result<(), ProtocolError> {
+    pub(super) async fn stop_for_move(&self, id: &SessionId) -> Result<(), ProtocolError> {
         if self.stop_unavailable_runtime(id).await?.is_some() {
             return Ok(());
         }

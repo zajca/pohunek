@@ -85,7 +85,8 @@ pub use command::{CommandErrorKind, CommandRunParams, CommandRunResult};
 pub use condition::{SessionCondition, SessionRecovery};
 #[doc(inline)]
 pub use custody::{
-    CustodyState, HostRef, MoveStep, SessionCustody, SessionTakeBackParams, SessionTakeBackResult,
+    CustodyState, HostRef, MoveStep, SessionCustody, SessionMoveParams, SessionMoveResult,
+    SessionTakeBackParams, SessionTakeBackResult,
 };
 #[doc(inline)]
 pub use decimal::{

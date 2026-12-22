@@ -1303,6 +1303,7 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "package.create_preset",
     "package.remove_profile",
     "package.setup_resolve",
+    "session.move",
     "session.take_back",
     "move.allow_target",
     "move.allow_source",

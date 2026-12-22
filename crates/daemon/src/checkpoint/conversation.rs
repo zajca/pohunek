@@ -219,6 +219,36 @@ fn companion_files(
     Ok(())
 }
 
+/// Where the runtime's store holds the conversation `reference` below
+/// `config_home`: its file, and the directory of its companion files.
+///
+/// # Errors
+///
+/// `missing_conversation` or `ambiguous_conversation`.
+pub fn locate_conversation(
+    transfer: &Transfer,
+    config_home: &Path,
+    reference: &str,
+) -> Result<(PathBuf, Option<PathBuf>), ContentError> {
+    validate_id(reference, "native reference")?;
+    let tree = config_home.join(transfer.dir());
+    let missing = || refused("missing_conversation", "no file holds the reference");
+    if !tree.is_dir() {
+        return Err(missing());
+    }
+    let (files, directories) = copies(transfer, &tree, reference, false)?;
+    let [file] = files.as_slice() else {
+        return Err(if files.is_empty() {
+            missing()
+        } else {
+            refused("ambiguous_conversation", "several files hold the reference")
+        });
+    };
+    let beside = file.parent().unwrap_or(Path::new("")).join(reference);
+    let companions = directories.contains(&beside).then(|| tree.join(&beside));
+    Ok((tree.join(file), companions))
+}
+
 /// Copies the conversation `reference` below `config_home` into parts.
 ///
 /// The conversation file is taken up to its last complete line. Call it only
