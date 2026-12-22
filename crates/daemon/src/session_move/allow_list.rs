@@ -13,6 +13,8 @@ use pohunek_platform::filesystem::{LockKind, TrustedDir};
 use protocol::{MovePeer, MovePeersResult, MoveSendEntry, SessionMovePolicy};
 use serde::{Deserialize, Serialize};
 
+use super::repository;
+
 /// Name of the file below the configuration directory.
 pub const MOVE_CONFIG_FILE: &str = "move.toml";
 
@@ -144,8 +146,10 @@ fn update(
     let mut list = load(config_dir)?;
     change(&mut list);
     let text = render(&list)?;
-    // What is about to be written must load, so a bad entry never reaches disk.
-    parse(&text)?;
+    // What is about to be written must load, so a bad entry never reaches disk,
+    // and the answer is the list as it loads.
+    let list = parse(&text)?;
+    let text = render(&list)?;
     directory
         .replace_file(MOVE_CONFIG_FILE, TEMPORARY_FILE, text.as_bytes(), FILE_MODE)
         .map_err(|error| AllowListError::Access(error.to_string()))?;
@@ -172,12 +176,16 @@ fn parse(text: &str) -> Result<MovePeersResult, AllowListError> {
                 "a send entry is repeated".to_owned(),
             ));
         }
-        if entry.projects.iter().any(String::is_empty) {
-            return Err(AllowListError::Invalid("a project is empty".to_owned()));
-        }
+        // A project that names no repository identity would never match.
+        let projects = entry
+            .projects
+            .iter()
+            .map(|project| repository::identity(project))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| AllowListError::Invalid("a project names no repository".to_owned()))?;
         list.send.push(MoveSendEntry {
             peer,
-            projects: entry.projects,
+            projects,
             session_may_move: entry.session_may_move,
             on_lid_close: entry.on_lid_close,
         });

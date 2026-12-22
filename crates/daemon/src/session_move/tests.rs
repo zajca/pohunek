@@ -259,6 +259,43 @@ async fn an_unknown_move_is_revoked_for_its_source_and_no_other_host() {
 }
 
 #[tokio::test]
+async fn a_listed_project_is_a_repository_identity_without_credentials() {
+    let host = Host::new();
+    let target = |project: &str| {
+        json!({
+            "peer": {"host_id": "host-a", "overlay": OVERLAY, "peer_id": "peer-a"},
+            "projects": [project],
+        })
+    };
+
+    for remote in [
+        "https://someone:token-value@GitHub.com/acme/app.git",
+        "git@github.com:acme/app.git",
+        "ssh://git@github.com:22/acme/app/",
+        "github.com/acme/app",
+    ] {
+        let listed = call(&host.local, method::MOVE_ALLOW_TARGET, target(remote))
+            .await
+            .expect("allow the target");
+        assert_eq!(
+            listed["send"][0]["projects"],
+            json!(["github.com/acme/app"])
+        );
+        let written =
+            std::fs::read_to_string(host.config.path().join("move.toml")).expect("move.toml");
+        assert!(!written.contains("token-value"), "{written}");
+    }
+
+    for local in ["/srv/repos/app", "file:///srv/repos/app", "../app", "app"] {
+        let refused = call(&host.local, method::MOVE_ALLOW_TARGET, target(local)).await;
+        assert!(
+            refused.unwrap_err().starts_with("move_config_invalid"),
+            "{local}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_allow_list_is_written_on_the_local_socket_only() {
     let host = Host::new();
     let target = json!({
