@@ -372,9 +372,10 @@ process that leaves the session tree has owner rights.
 | Session target | the `session.*` lifecycle, input and attach methods listed above | the target rule above |
 | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with `prune_worktrees` | reaches its own descendants only |
 | Spawn | `session.new` | parent attested, `spawn_profiles` applied |
-| Owner only | `session.adopt` and the profile-file package methods listed above | `owner_only` |
+| Owner only | `session.adopt`, `session.take_back`, `move.allow_target`, `move.allow_source` and the profile-file package methods listed above | `owner_only` |
 | Owner terminal | `project.allow_hooks`, `project.revoke_hooks` | `owner_terminal_only`, also for an owner's shell; a remote connection gets `local_only_method` |
 | Host-mutating | the methods listed below | `profile_limited` when the session's profile limits its rights |
+| Peer | `handover.*` | the handler serves only a peer daemon over an overlay: `move_peer_not_allowed` |
 | Open by design | `session.report_native_id`, `session.report_agent`, `session.release_agent`, `notification.create` | allowed, because session hooks run inside the tree |
 
 The host-mutating methods are `package.install`, `package.link`, `package.set_enabled`, `package.select`,

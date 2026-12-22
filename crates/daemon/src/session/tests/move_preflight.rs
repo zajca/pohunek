@@ -158,6 +158,13 @@ impl Target {
         Self::configured(tag, JSON_TRUST, |_| {})
     }
 
+    /// A target whose `hooks.required` lists `post-create`.
+    pub(super) fn requiring_post_create(tag: &str) -> Self {
+        Self::configured(tag, JSON_TRUST, |config| {
+            config.hook_required = vec![RequiredHook::PostCreate];
+        })
+    }
+
     fn configured(
         tag: &str,
         trust: &str,
@@ -577,9 +584,7 @@ async fn a_move_the_staging_area_or_the_disk_cannot_take_is_blocked() {
 
 #[tokio::test]
 async fn hook_scripts_of_the_moved_worktree_follow_this_hosts_permission() {
-    let target = Target::configured("preflight-hooks", JSON_TRUST, |config| {
-        config.hook_required = vec![RequiredHook::PostCreate];
-    });
+    let target = Target::requiring_post_create("preflight-hooks");
     let moved = |sha256: &str| HandoverCheckParams {
         hook_scripts: vec![HandoverHookScript {
             event: RepoHookKind::PostCreate,

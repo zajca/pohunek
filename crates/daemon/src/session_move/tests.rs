@@ -532,6 +532,8 @@ fn check_params(requested_by: &str, size_bytes: u64) -> Value {
             "package_digest": format!("sha256:{}", "0".repeat(64)),
         }},
         "size_bytes": size_bytes,
+        "skip_repo_hooks": false,
+        "hook_scripts": [],
     })
 }
 

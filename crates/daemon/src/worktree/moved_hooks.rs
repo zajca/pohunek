@@ -23,6 +23,22 @@ pub(crate) struct MovedHooks {
     pub(crate) off: Vec<RepoHookKind>,
 }
 
+/// The repository hook scripts of the worktree `checkout`, as a move names them.
+/// Events looked up in the repository the worktree comes from are left out.
+pub(crate) fn worktree_scripts(checkout: &Path) -> Vec<HandoverHookScript> {
+    repo_hooks::scripts(checkout, checkout)
+        .into_iter()
+        .filter(|(event, _)| !repo_hooks::FROM_REPOSITORY.contains(event))
+        .map(|(event, script)| HandoverHookScript {
+            event,
+            sha256: match script {
+                Script::Ready { sha256, .. } => Some(sha256),
+                Script::Absent | Script::Unusable { .. } => None,
+            },
+        })
+        .collect()
+}
+
 impl WorktreeManager {
     /// Judges the worktree of a session that would move into `project`.
     ///

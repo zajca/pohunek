@@ -55,11 +55,22 @@ fn output(dir: &Path, args: &[&str]) -> String {
 
 /// A source worktree with a commit the target lacks and an untracked file, and
 /// its conversation, captured as the move `move_id` from `epoch`.
+fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint {
+    capture_with(target, move_id, epoch, |_| {}, |_| {})
+}
+
+/// [`capture`] with the source worktree and the travelled record adjusted.
 #[expect(
     clippy::too_many_lines,
     reason = "one checkpoint: the source worktree, its conversation and the manifest naming both"
 )]
-fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint {
+fn capture_with(
+    target: &Target,
+    move_id: &str,
+    epoch: u64,
+    prepare: impl FnOnce(&Path),
+    adjust: impl FnOnce(&mut MovedRecord),
+) -> Checkpoint {
     let source = target.root.join(format!("source-{move_id}"));
     let clone = source.join("clone");
     fs::create_dir_all(&source).expect("source dir");
@@ -92,6 +103,7 @@ fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint {
     git_in(&worktree, &["add", "committed.txt"]);
     git_in(&worktree, &["commit", "--quiet", "-m", "ahead"]);
     fs::write(worktree.join("untracked.txt"), "untracked\n").expect("write");
+    prepare(&worktree);
 
     let config_home = source.join("config-home");
     let folder = config_home.join("sessions/anywhere");
@@ -148,7 +160,7 @@ fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint {
         let path = area.part(&name, part.size, &part.sha256).expect("part");
         parts.push((name, fs::read(path).expect("read")));
     }
-    let record = MovedRecord {
+    let mut record = MovedRecord {
         name: Some("carried".to_owned()),
         agent: AGENT.to_owned(),
         agent_options: BTreeMap::new(),
@@ -161,6 +173,7 @@ fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint {
         base_branch: "main".to_owned(),
         created_at: "2026-12-22T00:00:00Z".to_owned(),
     };
+    adjust(&mut record);
     let serde_json::Value::Object(record) = serde_json::to_value(record).expect("record") else {
         panic!("a record is an object");
     };
@@ -782,4 +795,69 @@ async fn a_session_that_comes_back_to_a_changed_worktree_runs_in_a_new_one() {
     let info = target.registry.inspect(&session()).await.expect("session");
     assert_eq!(info.worktree_path.as_ref(), Some(&new));
     target.registry.stop(&session()).await.expect("stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_list_that_travelled_binds_under_a_bare_runtime_name() {
+    let target = Target::new("import-bare-rights");
+    // The source ran a limited profile named like the runtime; this host has
+    // only the runtime under that name.
+    let checkpoint = capture_with(
+        &target,
+        "move-0001",
+        0,
+        |_| {},
+        |record| {
+            "codex".clone_into(&mut record.agent);
+            record.launch_rights = Some(crate::store::LaunchRights {
+                owner_equivalent: false,
+                spawn_profiles: Some(vec!["worker".to_owned()]),
+            });
+        },
+    );
+    send(&target, "move-0001", &checkpoint).await;
+    stage(&target, "move-0001", &checkpoint.digest)
+        .await
+        .expect("stage");
+    commit(&target, "move-0001", &checkpoint.digest)
+        .await
+        .expect("commit");
+    assert_eq!(started(&target, "move-0001").await, MoveStep::Running);
+
+    let rights = target
+        .registry
+        .session_profile_rights(&session())
+        .await
+        .expect("rights");
+    assert_eq!(rights.spawn_profiles, Some(vec!["worker".to_owned()]));
+    target.registry.stop(&session()).await.expect("stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_hook_script_that_arrived_and_is_off_refuses_the_stage() {
+    let target = Target::requiring_post_create("import-required-hook");
+    let checkpoint = capture_with(
+        &target,
+        "move-0001",
+        0,
+        |worktree| {
+            let hooks = worktree.join(".pohunek/hooks");
+            fs::create_dir_all(&hooks).expect("hooks dir");
+            fs::write(hooks.join("post-create"), "#!/bin/sh\n").expect("write the hook");
+        },
+        |_| {},
+    );
+    send(&target, "move-0001", &checkpoint).await;
+
+    let refused = stage(&target, "move-0001", &checkpoint.digest)
+        .await
+        .expect_err("the required script is not allowed here");
+
+    assert_eq!(refused, "move_blocked: hook_required_not_allowed");
+    assert_eq!(bound_worktree(&target), None);
+    assert_eq!(
+        resolve(&target, "move-0001").await,
+        Some(HandoverOutcome::Revoked)
+    );
+    assert_nothing_imported(&target, "move-0001");
 }

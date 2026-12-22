@@ -476,6 +476,8 @@ impl SessionRegistry {
         .await?;
         self.check_relocated(&target.agent, &imported.worktree)
             .await?;
+        self.check_imported_hooks(&project.id, moved.skip_repo_hooks, &imported.worktree)
+            .await?;
         let prepared = self.prepared(
             record,
             &manifest,
@@ -491,6 +493,42 @@ impl SessionRegistry {
         };
         blocking(move || write_durable(&directory, PREPARED_FILE, &prepared)).await?;
         Ok(staged)
+    }
+
+    /// The required-hook rule over what actually arrived: the worktree or the
+    /// permission may have changed since `handover.check`.
+    async fn check_imported_hooks(
+        &self,
+        project_id: &str,
+        skips_repo_layer: bool,
+        worktree: &Path,
+    ) -> Result<(), ProtocolError> {
+        let (Some(manager), Some(projects)) = (self.inner.worktree.clone(), self.projects()) else {
+            return Err(refused(
+                "move_blocked",
+                "this host makes no session worktrees",
+            ));
+        };
+        let (id, worktree) = (project_id.to_owned(), worktree.to_path_buf());
+        let judged = tokio::task::spawn_blocking(move || {
+            let record = projects.find_by_id(&id)?;
+            Ok::<_, ProtocolError>(record.map(|record| {
+                let scripts = crate::worktree::worktree_scripts(&worktree);
+                manager.moved_hooks(&record, &record.repo_root, skips_repo_layer, &scripts)
+            }))
+        })
+        .await
+        .map_err(|_joined| refused("move_blocked", "the hook check failed"))??;
+        let Some(hooks) = judged else {
+            return Err(refused(
+                "move_blocked",
+                "the project is no longer registered",
+            ));
+        };
+        match hooks.refused {
+            Some(code) => Err(refused("move_blocked", code)),
+            None => Ok(()),
+        }
     }
 
     /// What this host launches the moved session with.

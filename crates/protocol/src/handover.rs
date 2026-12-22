@@ -337,12 +337,8 @@ pub struct HandoverCheckParams {
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub size_bytes: u64,
     /// The session skips the in-repo hook layer.
-    #[serde(default)]
-    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub skip_repo_hooks: bool,
     /// The repository hook scripts of the session's worktree.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<HandoverHookScript>>", optional))]
     pub hook_scripts: Vec<HandoverHookScript>,
 }
 

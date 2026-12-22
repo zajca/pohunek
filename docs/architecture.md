@@ -1041,7 +1041,7 @@ release-notes line for each one that changed.
 `metadata.jsonl` holds five record kinds: session, resume, worktree, project and move.
 Each line carries `schema_version`; a line without it is schema 1. The current
 value is `STORE_SCHEMA_VERSION` (`crates/service-config/src/lib.rs`, currently
-25), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
+26), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
 protocol field that reaches `info` is a persisted-shape change too.
 
 Startup order in `crates/daemon/src/main.rs`:
@@ -2912,9 +2912,10 @@ that remain are cheap, free-by-default, or inherited:
   | Session target | session lifecycle, input, resize, metadata and attach methods | descendants, plus input to the parent |
   | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
   | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
-  | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
+  | Owner only | `session.adopt`, `session.take_back`, `move.allow_target`, `move.allow_source`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
   | Owner terminal | `project.allow_hooks`, `project.revoke_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
   | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
+  | Peer | `handover.*` | refused as `move_peer_not_allowed` by the handler: only a peer daemon over an overlay is served |
   | Open by design | `session.report_*`, `session.release_agent`, `notification.create` | allowed |
 
   `Unknown` and `Unattributed` callers are refused by every rule that checks the

@@ -1303,12 +1303,22 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "package.create_preset",
     "package.remove_profile",
     "package.setup_resolve",
+    "session.take_back",
+    "move.allow_target",
+    "move.allow_source",
 ];
 
 /// Methods the caller's profile limits do not refuse: reads, methods bound to
 /// a target session or to the caller's own tree, `session.new` with its spawn
-/// list, and the reports of session hooks.
+/// list, the reports of session hooks and the calls of a peer daemon.
 const OTHER_METHODS: &[&str] = &[
+    "move.peers",
+    "handover.check",
+    "handover.open",
+    "handover.stage",
+    "handover.commit",
+    "handover.resolve",
+    "handover.supersede",
     "daemon.health",
     "daemon.doctor",
     "subscribe",

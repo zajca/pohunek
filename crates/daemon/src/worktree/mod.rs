@@ -58,6 +58,7 @@ mod fetch;
 mod fetch_ref;
 mod git_output;
 mod moved_hooks;
+pub(crate) use moved_hooks::worktree_scripts;
 mod remote;
 mod removal;
 mod repo_hook_permission;

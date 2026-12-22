@@ -73,9 +73,9 @@ export type HandoverCheckParams = {
   /**
    * The session skips the in-repo hook layer.
    */
-  skip_repo_hooks?: boolean;
+  skip_repo_hooks: boolean;
   /**
    * The repository hook scripts of the session's worktree.
    */
-  hook_scripts?: Array<HandoverHookScript>;
+  hook_scripts: Array<HandoverHookScript>;
 };
