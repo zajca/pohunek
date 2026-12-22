@@ -1308,17 +1308,17 @@ fn a_program_of_an_alternate_object_store_never_runs() {
 #[test]
 fn large_file_content_of_a_kept_worktree_is_never_replaced_by_its_pointer() {
     let hosts = Hosts::new();
-    let content = "the large content\n";
+    let large = "the large content\n";
     let pointer = format!(
         "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
-        sha(content.as_bytes()),
-        content.len()
+        sha(large.as_bytes()),
+        large.len()
     );
     write(&hosts.worktree, ".gitattributes", "*.bin filter=lfs\n");
     write(&hosts.worktree, "asset.bin", &pointer);
     git(&hosts.worktree, &["add", "-A"]);
     git(&hosts.worktree, &["commit", "-q", "-m", "large file"]);
-    write(&hosts.worktree, "asset.bin", content);
+    write(&hosts.worktree, "asset.bin", large);
     let context = context();
     let out = hosts.staging("source");
     let into = hosts.staging("target");
@@ -1364,6 +1364,6 @@ fn large_file_content_of_a_kept_worktree_is_never_replaced_by_its_pointer() {
     assert!(!imported.in_place, "{imported:?}");
     assert_eq!(
         std::fs::read_to_string(hosts.worktree.join("asset.bin")).expect("kept"),
-        content
+        large
     );
 }
