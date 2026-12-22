@@ -136,9 +136,10 @@ pub use governance::{
 };
 #[doc(inline)]
 pub use handover::{
-    HandoverOutcome, HandoverResolveParams, HandoverResolveResult, HandoverSupersedeParams,
-    HandoverSupersedeResult, MoveAllowSourceParams, MoveAllowTargetParams, MovePeer,
-    MovePeersResult, MoveSendEntry, SessionMovePolicy, SupersedeEffect,
+    HandoverCheckParams, HandoverCheckResult, HandoverOutcome, HandoverResolveParams,
+    HandoverResolveResult, HandoverSupersedeParams, HandoverSupersedeResult, MoveAllowSourceParams,
+    MoveAllowTargetParams, MoveFinding, MovePeer, MovePeersResult, MoveRequestedBy, MoveSendEntry,
+    MoveTargetLimits, SessionMovePolicy, SupersedeEffect,
 };
 #[doc(inline)]
 #[doc(inline)]

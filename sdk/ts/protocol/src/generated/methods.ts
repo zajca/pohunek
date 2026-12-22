@@ -7,6 +7,8 @@ import type {
   CommandRunResult,
   DaemonDoctorResult,
   DaemonHealthResult,
+  HandoverCheckParams,
+  HandoverCheckResult,
   HandoverResolveParams,
   HandoverResolveResult,
   HandoverSupersedeParams,
@@ -138,6 +140,7 @@ export interface Methods {
   "command.run": { params: CommandRunParams; output: CommandRunResult };
   "daemon.doctor": { params: null; output: DaemonDoctorResult };
   "daemon.health": { params: null; output: DaemonHealthResult };
+  "handover.check": { params: HandoverCheckParams; output: HandoverCheckResult };
   "handover.resolve": { params: HandoverResolveParams; output: HandoverResolveResult };
   "handover.supersede": { params: HandoverSupersedeParams; output: HandoverSupersedeResult };
   "host.discover": { params: HostDiscoverParams; output: HostRecord[] };
@@ -216,6 +219,7 @@ export const METHOD_NAMES = [
   "command.run",
   "daemon.doctor",
   "daemon.health",
+  "handover.check",
   "handover.resolve",
   "handover.supersede",
   "host.discover",

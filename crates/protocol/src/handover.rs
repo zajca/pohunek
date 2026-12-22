@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{HostRef, SessionId};
+use crate::{HostRef, LaunchBinding, SessionId};
 
 /// Another host as the allow-list pins it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,4 +181,115 @@ pub struct HandoverSupersedeResult {
     pub epoch: u64,
     /// The owner at that epoch.
     pub owner: HostRef,
+}
+
+/// Who asked for a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "MoveRequestedBy.ts"))]
+#[serde(rename_all = "snake_case")]
+pub enum MoveRequestedBy {
+    /// The owner, who can attach and answer a question the agent asks.
+    Owner,
+    /// The session itself.
+    Session,
+    /// A closing lid.
+    Lid,
+}
+
+/// Parameters of `handover.check`: what a move would bring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverCheckParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct HandoverCheckParams {
+    /// The move asked about.
+    pub move_id: String,
+    /// The session it would move.
+    pub session_id: SessionId,
+    /// Stable id of the calling host.
+    pub source_host_id: String,
+    /// Who asked for the move.
+    pub requested_by: MoveRequestedBy,
+    /// Ownership epoch the commit would establish.
+    pub epoch_to: u64,
+    /// Identity of the repository, `host/path`.
+    pub repository: String,
+    /// Branch of the session's worktree.
+    pub branch: String,
+    /// Commit the branch is at.
+    pub head: String,
+    /// Agent profile or runtime name the session runs.
+    pub agent: String,
+    /// Option choices the session was started with.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(
+        feature = "ts",
+        ts(optional, as = "Option<std::collections::BTreeMap<String, String>>")
+    )]
+    pub agent_options: std::collections::BTreeMap<String, String>,
+    /// SHA-256 of the launch arguments of the source's profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub launch_args_digest: Option<String>,
+    /// Nobody waits to attach to this move, also when the owner asked for it,
+    /// as when every session moves at once.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub unattended: bool,
+    /// Runtime package the session is bound to.
+    pub binding: LaunchBinding,
+    /// Release of the agent program, when it is probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub program_version: Option<String>,
+    /// Bytes the move would send.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub size_bytes: u64,
+}
+
+/// One thing a preflight found. A blocker with a code the reader does not
+/// know blocks all the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "MoveFinding.ts"))]
+pub struct MoveFinding {
+    /// Stable code.
+    pub code: String,
+    /// What to do about it, without paths or secrets.
+    pub detail: String,
+}
+
+/// Transfer limits of the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "MoveTargetLimits.ts"))]
+pub struct MoveTargetLimits {
+    /// Largest part.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub max_part_bytes: u64,
+    /// Most bytes one move stages.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub max_move_bytes: u64,
+}
+
+/// Result of `handover.check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverCheckResult.ts"))]
+pub struct HandoverCheckResult {
+    /// Stable id of the target, which the source compares with its list.
+    pub host_id: String,
+    /// Why the move cannot run; all of them.
+    pub blockers: Vec<MoveFinding>,
+    /// What will differ.
+    pub warnings: Vec<MoveFinding>,
+    /// The target's transfer limits.
+    pub limits: MoveTargetLimits,
+    /// Commits the target has, so the source can leave them out.
+    pub haves: Vec<String>,
+    /// Branch the session would be on here, when the repository is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub branch: Option<String>,
 }
