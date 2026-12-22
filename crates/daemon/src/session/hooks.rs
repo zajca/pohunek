@@ -146,6 +146,7 @@ impl SessionRegistry {
             .search_path
             .clone()
             .unwrap_or_else(|| self.search_path_snapshot());
+        let permissions = self.inner.store.clone();
         tokio::task::spawn_blocking(move || {
             let ctx = HookContext {
                 session_id: request.session_id,
@@ -158,6 +159,7 @@ impl SessionRegistry {
                 stop_reason: request.stop_reason,
                 activity: request.activity,
                 repo_layer: RepoHookLayer::of_session(request.skip_repo_hooks),
+                permissions,
                 search_path,
             };
             let mut warnings = Vec::new();

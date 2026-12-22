@@ -22,7 +22,8 @@ The assistant must:
 - Prefer structured `--json` inspection commands for state.
 - Verify changes before claiming they work.
 - Keep remote confirmation behavior intact.
-- Treat hooks as executable code requiring explicit review.
+- Treat hooks as executable code requiring explicit review. A repository's
+  hook script runs only when the owner allowed its content for the project.
 - Keep daemon-managed hook assets inside an explicit owner-private config-root
   trust anchor. Status must inspect each asset through one no-follow descriptor
   for type, effective-UID ownership, mode, and content, and must reject any
@@ -157,8 +158,14 @@ The assistant must:
   session under another parent (`session.adopt`; a session gets `owner_only`),
   and the package methods that write profile files are owner only too.
   A profile's `[rights]` table is the owner's lever: `spawn_profiles` limits what
-  a session launches, and `owner_equivalent = true` gives a manager profile the
+  a session launches and refuses it the methods that change the host (package,
+  integration, project, command and assistant-bundle changes,
+  `reason=profile_limited`), and `owner_equivalent = true` gives a manager profile the
   rights of the owner's shell.
+- A session's process tree removes only the worktrees of its own descendants:
+  `worktree.remove` and `project rm --prune-worktrees` refuse the rest
+  (`not_descendant`). Every method has a declared caller rule. These rules are a
+  guard rail within one operator's trust boundary, not a sandbox.
 - The Rust SDK inherits that origin from the calling process by default
   (`OriginSource::Environment`, which reads `POHUNEK_SESSION_ID` and
   `POHUNEK_DAEMON_ID`). `OriginSource::Omitted` makes a connection attach no

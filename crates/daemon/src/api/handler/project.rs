@@ -16,15 +16,16 @@ use protocol::{
     ProjectRemoveParams, ProjectRenameParams, ProjectShowParams, ProtocolError, Request, Response,
 };
 
+use super::caller_rule::{removal_error, tree_of};
 use super::util::{error_value, ok_value, parse_optional_params, parse_params};
-use super::{ControlTransport, DaemonState};
+use super::{caller_class, ControlTransport, DaemonState};
 use crate::project::candidates::{self, Inputs, OwnedSession};
 use crate::project::{LiveSession, ProjectConfigResolver, ProjectManager};
 use crate::session::SessionRegistry;
 
 /// Resolve the project manager, or a typed error response when the daemon has no
 /// metadata store configured (so projects are unavailable).
-fn require_projects(
+pub(super) fn require_projects(
     request: &Request,
     sessions: &SessionRegistry,
 ) -> Result<Arc<ProjectManager>, Response> {
@@ -42,7 +43,7 @@ fn require_projects(
 }
 
 /// Run a blocking project operation off the async runtime and build its response.
-async fn run_project_blocking<T, F>(request: &Request, op: F) -> Response
+pub(super) async fn run_project_blocking<T, F>(request: &Request, op: F) -> Response
 where
     T: serde::Serialize + Send + 'static,
     F: FnOnce() -> Result<T, ProtocolError> + Send + 'static,
@@ -373,10 +374,8 @@ pub(super) async fn handle_project_rename(
 /// `project.remove`: forget a project record, optionally pruning pohunek-owned
 /// worktrees for it (`--prune-worktrees`); never touches the main checkout or
 /// unowned worktrees.
-pub(super) async fn handle_project_remove(
-    request: &Request,
-    sessions: &SessionRegistry,
-) -> Response {
+pub(super) async fn handle_project_remove(request: &Request, state: &DaemonState) -> Response {
+    let sessions = &state.sessions;
     let params = match parse_params::<ProjectRemoveParams>(request) {
         Ok(params) => params,
         Err(err) => return error_value(request, err),
@@ -394,11 +393,22 @@ pub(super) async fn handle_project_remove(
             ),
         );
     }
+    // Only a prune deletes worktrees, so only a prune is bound to the
+    // caller's tree.
+    let class = caller_class(state).await;
+    let tree = if params.prune_worktrees {
+        match tree_of(request, state, &class).await {
+            Ok(tree) => tree,
+            Err(err) => return error_value(request, err),
+        }
+    } else {
+        None
+    };
     match sessions
-        .remove_project(&params.reference, params.prune_worktrees)
+        .remove_project_for(&params.reference, params.prune_worktrees, tree)
         .await
     {
         Ok(result) => ok_value(request, &result),
-        Err(err) => error_value(request, err),
+        Err(err) => error_value(request, removal_error(request, state, &class, err)),
     }
 }

@@ -1328,7 +1328,9 @@ and `runtime_supervision_unavailable` (`reconnecting`) while the service manager
 cannot be inspected. The last three kill nothing. A session is reported `lost`
 only after the service manager retired its ended job; while that retirement
 fails it stays `reconnecting` with `runtime_supervision_unavailable` and is
-retried. A removal interrupted by a daemon restart is finished by
+retried. The retirements of one daemon start share a 15 s budget, so that a
+job that cannot retire does not delay readiness; a retirement the budget does
+not cover counts as failed and the background retry finishes it. A removal interrupted by a daemon restart is finished by
 reconciliation through the same steps as `session rm` (retire the recorded
 generation and prove its workers gone, sweep its runtimes' marked processes,
 then delete worktrees, logs, the resume binding, and the record); until those

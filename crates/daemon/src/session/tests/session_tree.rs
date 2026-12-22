@@ -1634,3 +1634,145 @@ async fn remove_tree_keeps_a_child_resumed_during_the_hold_inspection() {
         "the resumed child is still live: {listed:?}"
     );
 }
+
+/// Callers the daemon cannot place are refused a host-mutating method and
+/// `worktree.remove`, and a session is refused the worktree of an owner the
+/// registry no longer holds, also one that was its own child.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the three caller classes act on one worktree through the handler boundary"
+)]
+#[tokio::test]
+async fn unplaced_callers_and_unregistered_owners_keep_a_worktree() {
+    use crate::api::{DaemonState, HealthInfo};
+    use protocol::{method, Request};
+
+    let store = super::temp_store_path("caller-rows");
+    let registry = crate::session::SessionRegistry::new_with_inspector(
+        crate::session::SessionRegistryConfig {
+            shell_command: crate::session::ShellCommand::new("/bin/sh", ["-c", "sleep 600"]),
+            worktree_root: Some(store.parent().expect("store parent").join("worktrees")),
+            store_path: Some(store),
+            ..crate::session::SessionRegistryConfig::default()
+        },
+        std::sync::Arc::new(crate::procwatch::HostInspector::new()),
+    );
+    let lead = live_session(&registry, None).await;
+    let caller = live_session(&registry, Some(&lead.id)).await;
+    let orphaned = registry
+        .create_outcome_spawned_by(
+            protocol::SessionNewParams {
+                cwd: None,
+                repo: Some(init_git_repo("caller-rows")),
+                branch: Some("feat/orphaned".to_owned()),
+                ..params()
+            },
+            Some(SpawnedBy {
+                session_id: caller.id.clone(),
+                daemon_id: "d-test".to_owned(),
+            }),
+        )
+        .await
+        .expect("create the child on a worktree")
+        .session;
+    let tree = orphaned.worktree_path.clone().expect("a worktree");
+    let project = orphaned.project_id.clone().expect("a project");
+    registry.stop(&orphaned.id).await.expect("stop the child");
+    // The binding stays while the registry drops its owner.
+    registry.inner.sessions.write().await.remove(&orphaned.id);
+
+    let state_for = |peer: Option<std::sync::Arc<crate::session::ControlPeer>>| {
+        DaemonState::new(
+            HealthInfo::new("test"),
+            registry.clone(),
+            std::sync::Arc::new(crate::governance::HostGovernanceService::open_test()),
+            crate::test_support::overlay_registry(),
+            crate::api::OverlaySource::Default,
+        )
+        .with_control_peer(peer)
+    };
+    let call = |state: DaemonState, method: &'static str, params: serde_json::Value| async move {
+        let request = Request::new("caller-rows", method, params).expect("valid request");
+        crate::api::handle_request(&request, &state)
+            .await
+            .into_result()
+    };
+    let remove = || serde_json::json!({ "path": tree });
+    let prune = || serde_json::json!({ "reference": project, "prune_worktrees": true });
+    let denied = |answer: Result<serde_json::Value, protocol::ProtocolError>, reason: &str| {
+        let error = answer.expect_err("refused");
+        assert_eq!(error.code.as_str(), "session_right_denied", "{error:?}");
+        assert!(error.msg.contains(reason), "{reason}: {error:?}");
+        assert!(tree.exists(), "the worktree is kept");
+    };
+    // A session caller: the owner of the worktree is in no tree.
+    let root = registry.inner.sessions.read().await[&caller.id]
+        .root_process
+        .expect("the caller has a root process");
+    let session = std::sync::Arc::new(crate::session::ControlPeer::for_test(root));
+    for (method, params) in [
+        (method::WORKTREE_REMOVE, remove()),
+        (method::PROJECT_REMOVE, prune()),
+    ] {
+        let peer = std::sync::Arc::clone(&session);
+        let answer = call(state_for(Some(peer)), method, params).await;
+        denied(answer, "not_descendant");
+    }
+
+    // An unattested connection.
+    for (method, params) in [
+        (method::PROJECT_ADD, serde_json::json!({})),
+        (method::WORKTREE_REMOVE, remove()),
+    ] {
+        let answer = call(state_for(None), method, params).await;
+        denied(answer, "unknown_caller");
+    }
+
+    // A process outside every tree while a live session has no verified root.
+    // The test runs the workers in its own process, so their recorded root is
+    // cleared for that process to be outside.
+    {
+        let mut sessions = registry.inner.sessions.write().await;
+        for entry in sessions.values_mut() {
+            entry.worker_root = None;
+        }
+        sessions.get_mut(&lead.id).expect("lead entry").root_process = None;
+    };
+    let identity = crate::procwatch::HostInspector::new()
+        .identity(std::process::id())
+        .expect("read the process")
+        .expect("the process runs");
+    let outside = std::sync::Arc::new(crate::session::ControlPeer::for_test(identity));
+    for (method, params) in [
+        (method::PROJECT_ADD, serde_json::json!({})),
+        (method::WORKTREE_REMOVE, remove()),
+        (
+            method::PROJECT_ALLOW_HOOKS,
+            serde_json::json!({"reference": "any", "hooks": []}),
+        ),
+        (
+            method::PROJECT_REVOKE_HOOKS,
+            serde_json::json!({"reference": "any"}),
+        ),
+    ] {
+        let peer = std::sync::Arc::clone(&outside);
+        let answer = call(state_for(Some(peer)), method, params).await;
+        denied(answer, "unattributed_caller");
+    }
+
+    // The control: the same removal from the owner goes through.
+    let owner = DaemonState::new(
+        HealthInfo::new("test"),
+        registry.clone(),
+        std::sync::Arc::new(crate::governance::HostGovernanceService::open_test()),
+        crate::test_support::overlay_registry(),
+        crate::api::OverlaySource::Default,
+    );
+    let answer = call(owner, method::WORKTREE_REMOVE, remove())
+        .await
+        .expect("the owner removes it");
+    assert_eq!(answer["removed"], true, "{answer}");
+    for id in [&caller.id, &lead.id] {
+        registry.stop(id).await.expect("stop the session");
+    }
+}

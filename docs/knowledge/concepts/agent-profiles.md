@@ -521,6 +521,15 @@ rights of its parent profile. `session.retention.sweep` from a session sweeps
 only its own subtree: a record outside it survives even when the policy
 selects it, and a named id outside it is not examined and not reported.
 
+A list also limits the session's rights on the host (a session launched from a
+bare runtime name has no profile and no list, also while its runtime's package
+is disabled): a session of a profile that
+sets `spawn_profiles` (or whose profile the daemon cannot read) is refused
+package, integration, project, command and assistant-bundle changes with
+`reason=profile_limited` (the method list is under "Caller rules" in the public
+API reference, `docs/public-api.md`). Without the key the session keeps them. An `owner_equivalent` session keeps them with or without a list. This is a
+guard rail within one operator's trust boundary, not a sandbox.
+
 The table is read from the profile file, never from a request, and an unknown
 key or an entry that is not a profile name is `invalid_profile`. A session
 holds the rights its profile had when it was launched or resumed, narrowed by

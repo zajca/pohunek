@@ -24,13 +24,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use protocol::{
-    ErrorClass, ProjectInfo, ProjectListFilter, ProjectShowResult, ProjectSource, ProjectWorktree,
-    ProtocolError, MAX_PROJECT_NAME_BYTES,
+    AllowedHook, ErrorClass, ProjectInfo, ProjectListFilter, ProjectShowResult, ProjectSource,
+    ProjectWorktree, ProtocolError, MAX_PROJECT_NAME_BYTES,
 };
 
 use crate::store::{ProjectRecord, ProjectResolution, Store, StoreMutation, WorktreeStatus};
 use crate::time::now_rfc3339;
 use crate::worktree::canonical_or_original;
+
+/// Scripts one project's permission holds at most. An older entry is dropped
+/// first: it lets the hooks of long-lived worktrees keep running across many
+/// script changes while the record stays small.
+const MAX_ALLOWED_HOOKS: usize = 64;
 
 use detect::DetectedProject;
 
@@ -139,6 +144,8 @@ impl ProjectManager {
                         },
                         added_at: now.clone(),
                         last_used_at: now.clone(),
+                        allowed_hooks: Vec::new(),
+                        hooks_notice: None,
                     },
                 };
                 // Explicit overrides win over the preserved/default values.
@@ -154,6 +161,87 @@ impl ProjectManager {
             .into_value()
             .expect("upsert closure always returns Some, so a record is written");
         Ok(record)
+    }
+
+    /// Adds `hooks` to the project's permission, newest last, and keeps the
+    /// newest [`MAX_ALLOWED_HOOKS`].
+    pub fn allow_hooks(
+        &self,
+        reference: &str,
+        hooks: Vec<AllowedHook>,
+    ) -> Result<ProjectInfo, ProtocolError> {
+        self.update_record(reference, |record| {
+            for hook in hooks {
+                record.allowed_hooks.retain(|kept| *kept != hook);
+                record.allowed_hooks.push(hook);
+            }
+            let excess = record.allowed_hooks.len().saturating_sub(MAX_ALLOWED_HOOKS);
+            record.allowed_hooks.drain(..excess);
+        })
+    }
+
+    /// Clears the project's permission.
+    pub fn revoke_hooks(&self, reference: &str) -> Result<ProjectInfo, ProtocolError> {
+        self.update_record(reference, |record| {
+            record.allowed_hooks.clear();
+            // The scripts that are off again are worth announcing again.
+            record.hooks_notice = None;
+        })
+    }
+
+    /// The record with exactly this derived id.
+    pub fn find_by_id(&self, id: &str) -> Result<Option<ProjectRecord>, ProtocolError> {
+        Ok(self
+            .store
+            .load_projects()
+            .map_err(store_error)?
+            .into_iter()
+            .find(|project| project.id() == id))
+    }
+
+    /// Records `digest` as the set of off scripts last announced. `true` when
+    /// there is a set and it differs from the recorded one.
+    pub fn announce_hooks(
+        &self,
+        record: &ProjectRecord,
+        digest: Option<String>,
+    ) -> Result<bool, ProtocolError> {
+        if record.hooks_notice == digest {
+            return Ok(false);
+        }
+        let mut changed = false;
+        self.store
+            .mutate_project(&record.git_common_dir, |existing| {
+                let mut current = existing?;
+                if current.hooks_notice == digest {
+                    return None;
+                }
+                changed = digest.is_some();
+                current.hooks_notice = digest;
+                Some(current)
+            })
+            .map_err(store_error)?;
+        Ok(changed)
+    }
+
+    /// Edits the record `reference` names under the store's write lock.
+    fn update_record(
+        &self,
+        reference: &str,
+        edit: impl FnOnce(&mut ProjectRecord),
+    ) -> Result<ProjectInfo, ProtocolError> {
+        let key = self.resolve(reference)?.git_common_dir;
+        self.store
+            .mutate_project(&key, |existing| {
+                existing.map(|mut record| {
+                    edit(&mut record);
+                    record
+                })
+            })
+            .map_err(store_error)?
+            .into_value()
+            .map(|record| to_info(&record))
+            .ok_or_else(|| project_not_found(reference))
     }
 
     /// Bump a project's `last_used_at` to now (a session started in it). Keyed by
@@ -355,6 +443,7 @@ fn to_info(record: &ProjectRecord) -> ProjectInfo {
         is_bare: record.is_bare,
         added_at: record.added_at.clone(),
         last_used_at: record.last_used_at.clone(),
+        allowed_hooks: record.allowed_hooks.clone(),
     }
 }
 

@@ -2462,7 +2462,17 @@ Durability tiers (honest about limits):
    live PTYs.
 3. **Daemon restart or crash:** the same worker, PTY, process group, child PID,
    and runtime ID continue. Existing public sockets close; clients reconnect
-   after the replacement daemon completes reconciliation.
+   after the replacement daemon completes reconciliation. Reconciliation runs
+   before readiness, so all the job retirements it makes, for stored records
+   and stale generations alike, share one 15 s budget that only time waited on
+   a retirement spends. A job that does not retire within it (a process stuck
+   in uninterruptible sleep holds a systemd retirement for the whole settle
+   bound) is a failed retirement: its session is held `reconnecting` with
+   `runtime_supervision_unavailable` and the background retry, which has no
+   budget, finishes it. Once the budget is spent no further retirement is
+   started during startup, so ended generations reconciled after it wait for
+   the retry too. Spending the budget stops only the waiting: a started
+   retirement runs to its end, and the next one for the same job waits for it.
 4. **Worker loss or host restart:** the PTY generation is gone. The logical
    record remains visible as a `failed` session with `runtime.state=lost`
    and no activity; recovery is explicit and creates a new worker, runtime ID,
@@ -2852,9 +2862,8 @@ that remain are cheap, free-by-default, or inherited:
   the stream's session; a denied detach returns the unknown-stream
   `detached: false` shape), the redeem of a minted attach stream (against its
   session, `session_right_denied`, token not consumed) and
-  `session.retention.sweep`. Read methods,
-  `session.new` and `session.adopt` have their own rules below; every other
-  non-session method is not checked.
+  `session.retention.sweep`. Every method has a caller rule (the method table
+  below); a method without one is not served.
 
   | Caller | Evidence | Class |
   |---|---|---|
@@ -2897,19 +2906,39 @@ that remain are cheap, free-by-default, or inherited:
   `launchctl kickstart -k gui/$(id -u)/<label>`), which reattaches every live
   worker.
 
+  | Method rule | Methods | `Session(X)` caller |
+  |---|---|---|
+  | Read-only | methods that change nothing | allowed |
+  | Session target | session lifecycle, input, resize, metadata and attach methods | descendants, plus input to the parent |
+  | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
+  | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
+  | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
+  | Owner terminal | `project.allow_hooks`, `project.revoke_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
+  | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
+  | Open by design | `session.report_*`, `session.release_agent`, `notification.create` | allowed |
+
+  `Unknown` and `Unattributed` callers are refused by every rule that checks the
+  caller; `Owner` and `OwnerShell` pass them all, except that `OwnerShell` does
+  not pass the owner-terminal rule. A session whose profile sets
+  no limit keeps the host-mutating methods. A worktree removal is refused as a
+  whole, before anything is deleted, when a session holding one of the affected
+  worktrees (as its owner or through its `worktree_path`) is neither X nor its descendant,
+  or the owner is no longer registered.
+
   A `Session(X)` caller may mutate a session only when it is a descendant of
   X along `spawned_by` (children, their children, so `session rm --with-children`
   of an own child works). The one other allowed target is X's own parent, for
   `session.input` only and not while the parent's activity is `blocked`.
   Everything else is refused with `runtime/session_right_denied`; its message
   carries `reason=not_descendant`, `parent_blocked`, `unknown_caller` or
-  `unattributed_caller`. The
+  `unattributed_caller` (the method rules add `owner_only`,
+  `owner_terminal_only` and `profile_limited`). The
   origin-session guard runs first and keeps `plugin_self_target_denied`; a
   `Session(X)` caller that targets X itself gets the same code even when the
   request carries no markers, and `session.attach` of X keeps
   `attach_self_feedback`. Every
-  refusal writes a refusal line next to the request line on the
-  `audit.session_change` target, with the
+  refusal writes a refusal line on the `audit.session_change` target, also for
+  a method that has no request line there, with the
   caller class and session, the peer pid and uid, the method, the target, the
   reason and the request id, and never the params, input bytes, names or
   metadata values. `pohunek doctor` reports the `session_rights` check with
@@ -2931,14 +2960,17 @@ that remain are cheap, free-by-default, or inherited:
   `session_adopt_refused`. The package methods that write profile files
   (`package.create_profile`, `package.create_preset`,
   `package.remove_profile`, `package.bind_profile`) are owner only in the same
-  way, and so is `package.setup_resolve`. A session holds the `[rights]` its profile had at launch or resume,
+  way, and so is `package.setup_resolve`. The repository hook permission
+  (`project.allow_hooks`, `project.revoke_hooks`) is stricter: only `Owner` on
+  the local socket changes it. A session holds the `[rights]` its profile had at launch or resume,
   narrowed by the file as it reads now, so an edit never widens a running
   session. An `owner_equivalent` profile keeps its own `spawn_profiles` list.
   `[rights]` is read from the owner-private profile file, never from a
   request. The manager profiles of the owner's own tooling
   set `owner_equivalent = true`; every other profile keeps the tree rule.
 
-  This is a guardrail, not a wall. A process of the same user that leaves the
+  This is a guardrail within one operator's trust boundary, not a wall and not
+  a sandbox. A process of the same user that leaves the
   session tree keeps owner rights, and so does one that reads the owner's
   environment (M1: the environment of a process is readable by same-user
   processes) or moves itself out of the tree (M2):
@@ -3117,7 +3149,7 @@ never `unreachable!()`.
 | `PackageFault`, `PackageSelectionBlockReason`, `PackageInstallStatus` | display | | done |
 | `CommandExposure` | safe | read as the widest exposure (`peers`) wherever it is shown for consent | [#1690](https://github.com/zajca/pohunek/issues/1690) |
 | `PackageFindingKind` | display | the finding is kept, so the doctor exit stays non-zero | done |
-| `NotificationSeverity`, `ProjectSource`, `ProviderKind`, `PromptLayer`, `ConceptType`, `QuarantineReason` | display | `ProviderKind::Unknown` is never the `none` kind; an unknown `ConceptType` decodes as unknown and the launch continues | done |
+| `NotificationSeverity`, `ProjectSource`, `ProviderKind`, `PromptLayer`, `ConceptType`, `QuarantineReason`, `RepoHookKind` | display | `ProviderKind::Unknown` is never the `none` kind; an unknown `ConceptType` decodes as unknown and the launch continues | done |
 | `NotificationStatus` | safe | never matches `--unread` or `--status` filters | done |
 | `NotificationKind` | safe | a record of an unknown kind is listed as `unknown` and never matches `--kind`; the daemon never emits `turn_completed`, `session_finished`, `error` or `system`, which only older records and clients carry | done |
 | `ConceptIntent` | drop | an unknown element is dropped from `intents` | done |

@@ -94,9 +94,9 @@ fn package_methods(digest: &PackageDigest) -> Vec<(&'static str, Value)> {
     ]
 }
 
-struct Servers {
-    addr: SocketAddr,
-    socket: PathBuf,
+pub(crate) struct Servers {
+    pub(crate) addr: SocketAddr,
+    pub(crate) socket: PathBuf,
     /// The metadata store, when the registry owns one.
     store: Option<PathBuf>,
     plugins: PathBuf,
@@ -114,7 +114,7 @@ struct Servers {
 }
 
 impl Servers {
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         let _ = self.shutdown.send(());
         self.task.await.expect("servers stop");
     }
@@ -139,7 +139,7 @@ fn write_data_store(root: &Path, content: &str) -> PathBuf {
     path
 }
 
-async fn spawn_servers_over(tag: &str, store_content: Option<&str>) -> Servers {
+pub(crate) async fn spawn_servers_over(tag: &str, store_content: Option<&str>) -> Servers {
     spawn_servers_trusting(tag, store_content, CatalogTrust::Absent).await
 }
 
@@ -274,7 +274,7 @@ async fn spawn_servers_configured(
     }
 }
 
-async fn connect_tcp(addr: SocketAddr) -> Framed<TcpStream, LinesCodec> {
+pub(crate) async fn connect_tcp(addr: SocketAddr) -> Framed<TcpStream, LinesCodec> {
     // The listener is bound before the server task starts, so the kernel queues
     // the connection until the accept loop runs.
     let stream = TcpStream::connect(addr)
@@ -283,7 +283,7 @@ async fn connect_tcp(addr: SocketAddr) -> Framed<TcpStream, LinesCodec> {
     Framed::new(stream, LinesCodec::new())
 }
 
-async fn connect_unix(socket: &Path) -> Framed<UnixStream, LinesCodec> {
+pub(crate) async fn connect_unix(socket: &Path) -> Framed<UnixStream, LinesCodec> {
     // The socket is bound before the server task starts, so the kernel queues
     // the connection until the accept loop runs.
     let stream = UnixStream::connect(socket)
@@ -308,7 +308,7 @@ where
 }
 
 /// The decoded result of a successful call.
-async fn call<S, T>(framed: &mut Framed<S, LinesCodec>, method: &str, params: Value) -> T
+pub(crate) async fn call<S, T>(framed: &mut Framed<S, LinesCodec>, method: &str, params: Value) -> T
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     T: serde::de::DeserializeOwned,
@@ -329,7 +329,7 @@ where
 }
 
 /// The error of a refused call.
-async fn refused<S>(
+pub(crate) async fn refused<S>(
     framed: &mut Framed<S, LinesCodec>,
     method: &str,
     params: Value,
@@ -5420,14 +5420,14 @@ const LOG_PROBE_EVENT: &str = "daemon_log.probe";
 /// directory, and the log of every thread reaches the active one, so a scenario
 /// selects its own records by a value only it produces: a checkout path, a
 /// session id, or a runtime id.
-struct DaemonLog {
+pub(crate) struct DaemonLog {
     // Ended before the directory is removed.
     _capture: pohunek_daemon::logging::CaptureGuard,
     dir: tempfile::TempDir,
 }
 
 impl DaemonLog {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let dir = pohunek_test_support::tempdir().expect("log directory");
         let capture = pohunek_daemon::logging::capture(&dir.path().join("daemon-logs"))
             .expect("daemon logging initializes");
@@ -5448,7 +5448,7 @@ impl DaemonLog {
         log
     }
 
-    fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.dir.path().join("daemon-logs")
     }
 

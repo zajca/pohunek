@@ -17,7 +17,8 @@ use protocol::{
     SessionWaitTurnParams,
 };
 
-use super::audit;
+use super::caller_rule::tree_of;
+use super::project_hooks;
 use super::util::{error_value, ok_value, ok_value_bounded, parse_optional_params, parse_params};
 use super::{ControlTransport, DaemonState};
 use crate::session::{
@@ -29,6 +30,7 @@ pub(super) async fn handle_session_new(
     request: &Request,
     sessions: &SessionRegistry,
     spawned_by: Option<protocol::SpawnedBy>,
+    caller: &CallerClass,
 ) -> Response {
     let params = match parse_params::<SessionNewParams>(request) {
         Ok(params) => params,
@@ -40,7 +42,12 @@ pub(super) async fn handle_session_new(
     // older daemon that silently ignored `input` (which returns no flag).
     let requested_input = params.input.is_some();
     match sessions.create_outcome_spawned_by(params, spawned_by).await {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
+            // A session's own start neither shows the notice nor uses it up,
+            // so the owner still sees it.
+            if !matches!(caller, CallerClass::Session(_)) {
+                project_hooks::add_off_notice(sessions, &mut outcome.session).await;
+            }
             let result = SessionNewResult {
                 session: outcome.session,
                 applied_input: requested_input.then_some(true),
@@ -339,24 +346,10 @@ pub(super) async fn handle_session_retention_sweep(
     // overlay, a `shell` runtime session no session spawned, and a session
     // whose profile sets `[rights] owner_equivalent`. A managed
     // session sweeps only its own strict subtree; callers the daemon cannot
-    // place are refused, with the same audit line the owner-only gate
-    // writes.
-    let subtree = match caller {
-        CallerClass::Owner | CallerClass::OwnerShell(_) => None,
-        CallerClass::Session(id) => Some(id),
-        CallerClass::Unknown | CallerClass::Unattributed => {
-            let reason = match caller {
-                CallerClass::Unknown => "unknown_caller",
-                _ => "unattributed_caller",
-            };
-            let target = request
-                .params()
-                .get("session_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            audit::record_rights_refusal(request, state, caller, target, reason);
-            return error_value(request, ProtocolError::session_right_denied(reason));
-        }
+    // place are refused.
+    let subtree = match tree_of(request, state, caller).await {
+        Ok(subtree) => subtree,
+        Err(err) => return error_value(request, err),
     };
     match state.sessions.sweep_retention_as(&params, subtree).await {
         Ok(result) => ok_value(request, &result),

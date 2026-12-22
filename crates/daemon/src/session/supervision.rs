@@ -2028,7 +2028,7 @@ async fn retire_stale_job(
     lifecycle: &Lifecycle<'_>,
     id: &ServiceId,
 ) -> Result<(), SupervisorError> {
-    match lifecycle.supervisor.retire(id).await {
+    match lifecycle.retire_job(id).await {
         Ok(()) | Err(SupervisorError::NotFound(_)) => {
             tracing::info!(service_id = %id, "retired an ended stale worker job");
             Ok(())

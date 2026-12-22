@@ -25,9 +25,16 @@ pub(super) struct Captured {
     pub cap_exceeded: bool,
 }
 
+/// Selects the NUL-terminated records of a stream that are retained.
+pub(super) type RecordFilter = fn(&[u8]) -> bool;
+
 struct Stream {
     pipe: Option<PipeReader>,
     bytes: Vec<u8>,
+    /// Retain only the matching records; `None` retains every byte.
+    keep: Option<RecordFilter>,
+    /// The record read so far, while `keep` is set.
+    pending: Vec<u8>,
     capped: bool,
 }
 
@@ -39,6 +46,8 @@ impl Stream {
             Self {
                 pipe: Some(reader),
                 bytes: Vec::new(),
+                keep: None,
+                pending: Vec::new(),
                 capped: false,
             },
             writer.into(),
@@ -53,16 +62,37 @@ impl Stream {
         match rustix::io::read(pipe, &mut chunk) {
             Ok(0) => {
                 self.pipe = None;
+                // A record without its terminator was cut.
+                self.capped |= !self.pending.is_empty();
             }
-            Ok(count) => {
-                let keep = count.min(GIT_OUTPUT_CAP_BYTES - self.bytes.len());
-                self.bytes.extend_from_slice(&chunk[..keep]);
-                self.capped |= keep < count;
-            }
+            Ok(count) => match self.keep {
+                None => self.retain(&chunk[..count]),
+                Some(keep) => {
+                    for part in chunk[..count].split_inclusive(|byte| *byte == 0) {
+                        self.pending.extend_from_slice(part);
+                        if part.ends_with(&[0]) {
+                            let record = std::mem::take(&mut self.pending);
+                            if keep(&record[..record.len() - 1]) {
+                                self.retain(&record);
+                            }
+                        } else if self.pending.len() > GIT_OUTPUT_CAP_BYTES {
+                            self.pending.clear();
+                            self.capped = true;
+                        }
+                    }
+                }
+            },
             Err(Errno::INTR | Errno::AGAIN) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    /// Appends `bytes` up to the cap.
+    fn retain(&mut self, bytes: &[u8]) {
+        let fits = bytes.len().min(GIT_OUTPUT_CAP_BYTES - self.bytes.len());
+        self.bytes.extend_from_slice(&bytes[..fits]);
+        self.capped |= fits < bytes.len();
     }
 }
 
@@ -76,19 +106,39 @@ pub(super) fn capture(
     capture_with_input(command, timeout, after_exit, None)
 }
 
+/// [`capture`] retaining only the NUL-terminated stdout records `keep` selects.
+pub(super) fn capture_records(
+    command: Command,
+    timeout: Duration,
+    keep: RecordFilter,
+) -> Result<Captured, String> {
+    run(command, timeout, || {}, None, Some(keep))
+}
+
 /// [`capture`] feeding `input` to the command's stdin before closing it.
 ///
 /// `input` must fit the pipe buffer (a few lines of ref updates): it is written
 /// before the output is drained, so a larger one could block on a command that
 /// is itself blocked writing.
 pub(super) fn capture_with_input(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     after_exit: impl FnOnce(),
     input: Option<&[u8]>,
 ) -> Result<Captured, String> {
-    let (stdout, stdout_writer) = Stream::new().map_err(|error| capture_error(&error))?;
+    run(command, timeout, after_exit, input, None)
+}
+
+fn run(
+    mut command: Command,
+    timeout: Duration,
+    after_exit: impl FnOnce(),
+    input: Option<&[u8]>,
+    keep: Option<RecordFilter>,
+) -> Result<Captured, String> {
+    let (mut stdout, stdout_writer) = Stream::new().map_err(|error| capture_error(&error))?;
     let (stderr, stderr_writer) = Stream::new().map_err(|error| capture_error(&error))?;
+    stdout.keep = keep;
     configure_process_group(&mut command);
     command.stdout(stdout_writer).stderr(stderr_writer);
     if input.is_some() {

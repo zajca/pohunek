@@ -8,6 +8,7 @@ use pohunek_worker_protocol::{
     StreamId, StreamMode, TransactionId, Version,
 };
 
+use super::rights::launched_bare;
 use super::settle::RescanSignal;
 use super::{
     build_pty_command, debug, detect_at, event, host, mpsc, plan_initial_input_delivery,
@@ -665,7 +666,7 @@ impl SessionRegistry {
     pub(super) fn lifecycle(&self) -> Result<Lifecycle<'_>, ProtocolError> {
         let config = &self.inner.config;
         match (
-            self.inner.launcher.as_deref(),
+            self.inner.launcher.as_ref(),
             config.supervision.as_ref(),
             config.worker_runtime_root.as_deref(),
             config.worker_state_root.as_deref(),
@@ -673,6 +674,7 @@ impl SessionRegistry {
             (Some(supervisor), Some(supervision), Some(runtime_root), Some(state_root)) => {
                 Ok(Lifecycle {
                     supervisor,
+                    tasks: &self.inner.background,
                     config: supervision,
                     runtime_root,
                     state_root,
@@ -1005,7 +1007,8 @@ impl SessionRegistry {
         };
         // The rights are read once, before any runtime exists, so every record
         // of this launch carries the snapshot its entry will hold.
-        let mut launch_rights = self.profile_rights(&agent).await;
+        let bare = launched_bare(&snapshot, &agent, &agent_base);
+        let mut launch_rights = self.profile_rights_of_launch(&agent, bare).await;
         // Rights only narrow for a session that moved between hosts.
         if let Some(held) = self.moved_rights(&id).await {
             launch_rights = held.narrowed_by(&launch_rights);

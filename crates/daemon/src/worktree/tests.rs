@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use protocol::{SessionRetentionHold, SessionWarningKind};
 
+use super::test_permission::allowing;
 use super::{
     admin_lock, git_command, lock_within, run_admin_command_within, share_within, worktree_add_new,
     worktree_prune,
@@ -1356,10 +1357,10 @@ fn fetched_commit_stays_referenced_until_the_worktree_is_created() {
         "pre-create",
         "#!/bin/sh\ngit for-each-ref --format='%(objectname)' refs/pohunek/fetch/ > \"$POHUNEK_REPO/pinned.txt\"\n",
     );
-
     let mgr = manager("pinned");
     let mut req = request("s-1", &downstream, "feat/x");
     req.base_branch = Some("stacked/base".to_owned());
+    let req = allowing(&mgr, req);
     let bound = mgr
         .bind(&req, &crate::runtime::SearchPath::process())
         .expect("bind");
@@ -1709,10 +1710,11 @@ fn a_branch_a_pre_create_hook_moves_off_the_base_is_reported_as_checked_out() {
     );
     git_in(&repo, &["branch", "feat/y", "main"]);
     let moved_to = git_stdout(&repo, &["rev-parse", "main~1"]);
+    let mgr = manager("base-moved");
     let mut req = request("s-1", &repo, "feat/y");
     req.base_branch = Some("main".to_owned());
-
-    let bound = manager("base-moved")
+    let req = allowing(&mgr, req);
+    let bound = mgr
         .bind(&req, &crate::runtime::SearchPath::process())
         .expect("bind the moved branch");
 
@@ -1836,7 +1838,7 @@ fn failing_setup_script_keeps_the_worktree_with_a_warning() {
 
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind keeps worktree despite setup failure");
@@ -1894,7 +1896,7 @@ fn failing_setup_script_warning_detail_excludes_script_stderr() {
 
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind keeps worktree");
@@ -1940,7 +1942,7 @@ fn hanging_setup_script_is_terminated_with_its_forked_children() {
     let started = Instant::now();
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind returns despite a hanging setup script");
@@ -2338,12 +2340,11 @@ fn post_create_hook_runs_with_cleared_env_and_exact_allowlist() {
     );
     let bound = mgr
         .bind(
-            &request("s-hook", &repo, "feat/x"),
+            &allowing(&mgr, request("s-hook", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind runs post-create hook");
     assert!(bound.warnings.is_empty(), "a passing hook warns nothing");
-
     let dump = fs::read_to_string(repo.join("hook-env.txt")).expect("hook wrote its env");
     let env = parse_env_dump(&dump);
 
@@ -2408,7 +2409,7 @@ fn post_create_hook_in_hooks_dir_shadows_legacy_setup() {
 
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind");
@@ -2434,13 +2435,13 @@ fn reused_worktree_fires_no_create_hook() {
         "#!/bin/sh\necho ran >> \"$POHUNEK_REPO/create-count\"\n",
     );
     mgr.bind(
-        &request("s-1", &repo, "feat/x"),
+        &allowing(&mgr, request("s-1", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("first bind");
     let again = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("reuse bind");
@@ -2472,11 +2473,10 @@ fn remove_hooks_fire_on_cleanup_with_post_remove_in_repository() {
         "#!/bin/sh\ntouch \"$POHUNEK_REPO/post-remove-ran\"\n",
     );
     mgr.bind(
-        &request("s-1", &repo, "feat/x"),
+        &allowing(&mgr, request("s-1", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("bind");
-
     let mut warnings = Vec::new();
     let removed = mgr
         .cleanup_session("s-1", &crate::runtime::SearchPath::process(), &mut warnings)
@@ -2562,7 +2562,7 @@ fn host_global_and_in_repo_post_create_run_host_global_first() {
     );
 
     mgr.bind(
-        &request("s-1", &repo, "feat/x"),
+        &allowing(&mgr, request("s-1", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("bind");
@@ -2587,7 +2587,7 @@ fn each_create_hook_logs_its_start_and_its_duration_and_outcome() {
     commit_hook(&repo, "post-create", "#!/bin/sh\nexit 3\n");
 
     mgr.bind(
-        &request("s-timed", &repo, "feat/x"),
+        &allowing(&mgr, request("s-timed", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("bind");

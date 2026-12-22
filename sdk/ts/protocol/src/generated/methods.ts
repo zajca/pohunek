@@ -67,6 +67,7 @@ import type {
   ProjectActionsParams,
   ProjectActionsResult,
   ProjectAddParams,
+  ProjectAllowHooksParams,
   ProjectCandidatesParams,
   ProjectCandidatesResult,
   ProjectInfo,
@@ -76,6 +77,7 @@ import type {
   ProjectRemoveParams,
   ProjectRemoveResult,
   ProjectRenameParams,
+  ProjectRevokeHooksParams,
   ProjectShowParams,
   ProjectShowResult,
   SessionAdoptParams,
@@ -180,11 +182,13 @@ export interface Methods {
   "project.action": { params: ProjectActionParams; output: ProjectActionResult };
   "project.actions": { params: ProjectActionsParams; output: ProjectActionsResult };
   "project.add": { params: ProjectAddParams; output: ProjectInfo };
+  "project.allow_hooks": { params: ProjectAllowHooksParams; output: ProjectInfo };
   "project.candidates": { params: ProjectCandidatesParams; output: ProjectCandidatesResult };
   "project.list": { params: ProjectListParams; output: ProjectInfo[] };
   "project.prompt": { params: ProjectPromptParams; output: ProjectPromptResult };
   "project.remove": { params: ProjectRemoveParams; output: ProjectRemoveResult };
   "project.rename": { params: ProjectRenameParams; output: ProjectInfo };
+  "project.revoke_hooks": { params: ProjectRevokeHooksParams; output: ProjectInfo };
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
   "session.adopt": { params: SessionAdoptParams; output: SessionAdoptResult };
   "session.attach": { params: SessionAttachParams; output: SessionAttachResult };
@@ -262,11 +266,13 @@ export const METHOD_NAMES = [
   "project.action",
   "project.actions",
   "project.add",
+  "project.allow_hooks",
   "project.candidates",
   "project.list",
   "project.prompt",
   "project.remove",
   "project.rename",
+  "project.revoke_hooks",
   "project.show",
   "session.adopt",
   "session.attach",

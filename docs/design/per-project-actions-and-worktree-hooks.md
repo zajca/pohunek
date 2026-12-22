@@ -38,8 +38,10 @@ C is **host-scoped** (a profile is the operator's own host config, never read fr
 repo). They differ in kind and failure mode: Part A is declarative config consumed by
 a caller (missing prompt = error); Part B is executed scripts (missing hook = skip);
 Part C is the trusted definition of *what agent a name resolves to* (missing profile
-name = error). All keep the existing **no-trust-gate** posture, bounded by the
-constraints in [Security & trust](#security--trust).
+name = error). Definitions keep the **no-trust-gate** posture, bounded by the
+constraints in [Security & trust](#security--trust). Repository hook scripts run
+only once the owner allows them
+([Worktrees](../knowledge/concepts/worktrees.md)).
 
 This is an **experimental project with no backward compatibility** — the changes here
 (notably the `agent` enum → free-string wire change) break wire and on-disk shapes
@@ -1023,8 +1025,8 @@ then three parallel tracks that don't share files: A1 → A2 → A3 (Part A) ∥
   `~/.config/pohunek/agents/`, which is **owner-only permission-gated** (skipped +
   warned otherwise) and never accepted over the wire or from a repo. The wire caller
   is already trusted (single operator behind the NetBird boundary).
-- **Arbitrary code execution via hooks (no trust gate).** Same posture as the existing
-  `.pohunek/setup`, broadened to more events. *Mitigations:* `.env_clear()` to an
+- **Arbitrary code execution via hooks.** A repository script runs only once the
+  owner allows its content. *Further mitigations:* `.env_clear()` to an
   allowlist (no inherited `GITHUB_TOKEN`/`ANTHROPIC_API_KEY`/`POHUNEK_SOCKET_PATH` —
   the biggest exfiltration vector), output discarded, timeout + process-group. The
   residual risk is arbitrary code running **as the daemon user** within the timeout; a
@@ -1049,11 +1051,12 @@ then three parallel tracks that don't share files: A1 → A2 → A3 (Part A) ∥
 
 ## Security & trust
 
-- **No trust gate (design decision).** The daemon honors in-repo `.pohunek/`
-  definitions and hooks **without prompting**, as `.pohunek/setup` does today. Single
+- **Definitions have no trust gate (design decision); hooks need permission.** The
+  daemon honors in-repo `.pohunek/` definitions without prompting and runs a
+  repository hook script only once the owner allows its content. Single
   operator + "I clone my own repos". **Residual risk, stated plainly:** cloning an
-  untrusted repo and starting a session on it runs that repo's hooks **as the daemon
-  user** on the daemon's host, and lets that repo's templates pick a built-in agent.
+  untrusted repo and starting a session on it lets that repo's templates pick a
+  built-in agent.
 - **In-repo definitions cannot set what the daemon execs beyond the A.5 safe subset.**
   No arbitrary `program`/`argv`/`env` from a repo; `agent` is a **name** resolving to a
   compiled base kind or a host-authored profile (Part C). `program`/`argv`/`env` live
@@ -1154,7 +1157,7 @@ RFC contains genuinely breaking changes; none of them carry a compat shim.
   (à la Kandev) are also out — a profile extends exactly one base kind.
 - Per-project **detection manifest** overrides from a repo (`detect/manifests/*.toml`);
   a *host* profile may override its manifest (C.3), a repo may not.
-- A trust/approval gate or hash-pinning for repo-supplied code.
+- A trust/approval gate for repo-supplied definitions (hook scripts have one).
 - New provider adapters; `provider` stays `linear_issue`/`github_pr`/`none`.
 - Storing definitions/profiles in the metadata store (only the resume snapshot rides
   there); a `worktree.*` RPC method.
@@ -1178,8 +1181,9 @@ RFC contains genuinely breaking changes; none of them carry a compat shim.
    Open question 3. Config format is **TOML** for definitions; prompts are `.tmpl`
    files with the documented `${var}` contract; all names are validated single
    segments (A.2.1).
-5. **No trust gate** — same posture as `.pohunek/setup`; bounded by the A.5 safe subset
-   (repo can't choose what binary/argv/env the daemon execs) and hook env-clear.
+5. **No trust gate for definitions** — bounded by the A.5 safe subset (repo can't
+   choose what binary/argv/env the daemon execs). Hook scripts run only once
+   allowed, with a cleared environment.
 6. **Prompt resolution is fail-closed:** in-repo prompt → host default → **error**
    (`prompt_not_found`); no silent fallback.
 7. **Hooks are react-only** (no veto in v1), reuse the env-cleared setup-script

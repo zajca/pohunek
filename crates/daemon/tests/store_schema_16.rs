@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 const SCHEMA_15: &str = include_str!("../../daemon-store/src/fixtures/schema-15/metadata.jsonl");
 const CURRENT_SCHEMA: &str =
-    include_str!("../../daemon-store/src/fixtures/schema-25/metadata.jsonl");
+    include_str!("../../daemon-store/src/fixtures/schema-26/metadata.jsonl");
 
 fn fixture_store(root: &std::path::Path, contents: &str) -> Store {
     let path = root.join("metadata.jsonl");

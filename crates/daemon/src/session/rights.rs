@@ -32,8 +32,10 @@ use protocol::{method, AgentActivity, ProtocolError, RuntimeRef, RuntimeState, S
 use tracing::warn;
 
 use super::native_attestation::{ControlPeer, PeerStanding};
+use super::resume::ResumeSnapshot;
 use super::{is_terminal, runtime_error, RecordedWorker, RuntimeHandle, SessionRegistry};
-use crate::agent::profile::rights::{rights_of, ProfileRights};
+use crate::agent::host::LaunchPin;
+use crate::agent::profile::rights::{rights_of, rights_of_bare_launch, ProfileRights};
 use crate::procwatch::{Pid, ProcessIdentity, ProcessInspector};
 use crate::store::DesiredState;
 use pohunek_platform::supervisor::Namespace;
@@ -187,6 +189,35 @@ impl Roots {
     }
 }
 
+/// Whether a session with this launch record runs a bare runtime, which has no
+/// profile and so no `[rights]` to lose.
+///
+/// The record holds it three ways together: no profile revision was frozen, a
+/// definition was pinned, and the agent name is the runtime id.
+pub(super) fn launched_bare(snapshot: &ResumeSnapshot, agent: &str, base: &RuntimeRef) -> bool {
+    snapshot.profile_revision.is_none()
+        && matches!(snapshot.launch_binding, LaunchPin::Pinned(_))
+        && agent == base.as_wire()
+}
+
+/// The part of the stored launch rights `held` that binds the session.
+///
+/// A spawn list stored for a session whose record proves a bare launch limits
+/// nothing: such a session has no profile to take a list from, and a record can
+/// hold a closed one taken while the runtime was not served. The proof needs
+/// the recorded checkout as well, because a record without it can be a profile
+/// session that froze no revision.
+fn binding_launch_rights(held: &ProfileRights, snapshot_proves_bare: bool) -> ProfileRights {
+    if snapshot_proves_bare {
+        ProfileRights {
+            spawn_profiles: None,
+            ..held.clone()
+        }
+    } else {
+        held.clone()
+    }
+}
+
 impl SessionRegistry {
     /// Places the peer of a local control connection in a rights class.
     ///
@@ -225,12 +256,25 @@ impl SessionRegistry {
     /// The rights of the live session `id`: those its profile held at launch,
     /// narrowed by the profile file as it reads now.
     ///
+    /// Every rights decision about a session goes through here, so stored
+    /// launch rights are judged in this one place.
+    ///
     /// `None` for a session the registry does not hold. A session whose record
     /// predates the recorded launch rights takes the file as it reads at its
     /// first use.
     pub(crate) async fn session_profile_rights(&self, id: &SessionId) -> Option<ProfileRights> {
-        let agent = self.session_agent(id).await?;
-        let live = self.profile_rights(&agent).await;
+        let (agent, bare, proven_bare) = {
+            let sessions = self.inner.sessions.read().await;
+            let entry = sessions.get(id)?;
+            let info = &entry.info;
+            let bare = launched_bare(&entry.snapshot, &info.agent, &info.agent_base);
+            (
+                info.agent.clone(),
+                bare,
+                bare && entry.snapshot.launch_checkout.is_some(),
+            )
+        };
+        let live = self.profile_rights_of_launch(&agent, bare).await;
         let (rights, first_use) = {
             let mut sessions = self.inner.sessions.write().await;
             let entry = sessions.get_mut(id)?;
@@ -238,7 +282,7 @@ impl SessionRegistry {
             let held = entry
                 .launch_rights
                 .get_or_insert_with(|| Box::new(live.clone()));
-            let rights = held.narrowed_by(&live);
+            let rights = binding_launch_rights(held, proven_bare).narrowed_by(&live);
             (
                 rights,
                 first_use && entry.desired_state == DesiredState::Running && !entry.stopping,
@@ -317,11 +361,23 @@ impl SessionRegistry {
     ///
     /// A profile the daemon cannot read grants nothing.
     pub(crate) async fn profile_rights(&self, agent: &str) -> ProfileRights {
+        self.profile_rights_of_launch(agent, false).await
+    }
+
+    /// [`Self::profile_rights`] for the session launched as `agent`; `bare`
+    /// says it was launched from a runtime name and no profile.
+    pub(super) async fn profile_rights_of_launch(&self, agent: &str, bare: bool) -> ProfileRights {
         let profiles = self.inner.profiles.clone();
         let agent = agent.to_owned();
         self.inner
             .background
-            .spawn_blocking("profile_rights", move || rights_of(&profiles, &agent))
+            .spawn_blocking("profile_rights", move || {
+                if bare {
+                    rights_of_bare_launch(&profiles, &agent)
+                } else {
+                    rights_of(&profiles, &agent)
+                }
+            })
             .await
             .unwrap_or_else(|_join_error| ProfileRights::closed())
     }
