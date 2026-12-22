@@ -102,3 +102,10 @@ resume_cwd_args = ["--cd", "{cwd}"]
 # key or a custom provider exits 1 too, so a failed check alone is no reason
 # to refuse such a profile.
 login_check = ["login", "status"]
+
+# Where Codex records that a folder is trusted, keyed by the main checkout of a
+# repository; its linked worktrees share the answer. Read only.
+[transfer.trust]
+file = "config.toml"
+path = ["projects", "{folder}", "trust_level"]
+trusted = "trusted"

@@ -18,14 +18,15 @@ use sha2::{Digest, Sha256};
 
 use protocol::{
     HandoverCheckParams, HandoverCheckResult, MoveFinding, MoveRequestedBy, MoveTargetLimits,
-    ProtocolError,
+    ProjectInfo, ProtocolError,
 };
 use tokio::sync::Semaphore;
 
 use super::custody::checked_move_ids;
 use super::SessionRegistry;
-use crate::agent::host::{self, FolderLayout};
+use crate::agent::host::{self, FolderLayout, TrustState};
 use crate::agent::profile::{OptionRequest, ResolvedAgent};
+use crate::runtime::environment::effective_variable;
 use crate::session_move::repository;
 use crate::store::MoveRole;
 
@@ -187,20 +188,12 @@ impl SessionRegistry {
         checked_move_ids(&params.session_id, &params.move_id, params.epoch_to)?;
         let mut findings = Findings::default();
         self.check_ownership(params, &mut findings).await?;
-        let repo = self.check_project(params, &mut findings).await;
+        let project = self.check_project(params, &mut findings).await;
         self.check_agent(params, &mut findings).await;
         check_space(params.size_bytes, limits, staging_root, &mut findings).await;
-        if params.requested_by != MoveRequestedBy::Owner || params.unattended {
-            findings.block(
-                "folder_trust_unknown",
-                "nobody can answer a folder trust question of this move",
-            );
-        } else {
-            findings.warn(
-                "folder_trust_unknown",
-                "the agent may ask to trust the folder; attach and answer",
-            );
-        }
+        self.check_folder_trust(params, project.as_ref(), &mut findings)
+            .await;
+        let repo = project.map(|project| project.repo_root);
         let branch = match repo.as_deref() {
             Some(repo) => {
                 self.predict_branch(params, repo, staging_root, &mut findings)
@@ -262,12 +255,81 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Whether the agent would ask about the session's worktree, which shares
+    /// the answer of the repository's main checkout.
+    async fn check_folder_trust(
+        &self,
+        params: &HandoverCheckParams,
+        project: Option<&ProjectInfo>,
+        findings: &mut Findings,
+    ) {
+        let state = match project.filter(|project| !project.is_bare) {
+            Some(project) => self.folder_trust(params, &project.repo_root).await,
+            None => TrustState::Unknown,
+        };
+        let code = match state {
+            TrustState::Trusted => return,
+            TrustState::NotTrusted => "folder_trust_missing",
+            TrustState::Unknown => "folder_trust_unknown",
+        };
+        if params.requested_by != MoveRequestedBy::Owner || params.unattended {
+            findings.block(
+                code,
+                "nobody can answer a folder trust question of this move",
+            );
+        } else {
+            findings.warn(
+                code,
+                "the agent may ask to trust the folder; attach and answer",
+            );
+        }
+    }
+
+    /// What the configuration the agent would launch with says about `folder`.
+    async fn folder_trust(&self, params: &HandoverCheckParams, folder: &Path) -> TrustState {
+        let request = OptionRequest::Recorded(&params.agent_options);
+        let Ok(agent) = self
+            .inner
+            .profiles
+            .resolve_agent_with(&params.agent, request)
+        else {
+            return TrustState::Unknown;
+        };
+        let definition = &agent.definition;
+        let (Some(trust), Some(home)) = (
+            definition
+                .transfer()
+                .and_then(|transfer| transfer.trust().cloned()),
+            definition.config_home(),
+        ) else {
+            return TrustState::Unknown;
+        };
+        let search_path = self.refreshed_search_path().await;
+        let Ok(base) = self.launch_base_environment(&search_path) else {
+            return TrustState::Unknown;
+        };
+        let profile_env = agent
+            .profile
+            .as_ref()
+            .map_or(&[][..], |profile| profile.env.as_slice());
+        let Some(file) = trust.locate(home, &|name| effective_variable(&base, profile_env, name))
+        else {
+            return TrustState::Unknown;
+        };
+        let Some(folder) = folder.to_str().map(str::to_owned) else {
+            return TrustState::Unknown;
+        };
+        tokio::task::spawn_blocking(move || trust.read(&file, &folder))
+            .await
+            .unwrap_or(TrustState::Unknown)
+    }
+
     /// The registered repository of the move, when exactly one matches.
     async fn check_project(
         &self,
         params: &HandoverCheckParams,
         findings: &mut Findings,
-    ) -> Option<PathBuf> {
+    ) -> Option<ProjectInfo> {
         let wanted = repository::identity(&params.repository);
         let Some(projects) = self.projects() else {
             findings.block("project_not_registered", "this host registers no projects");
@@ -282,7 +344,7 @@ impl SessionRegistry {
                 && project.origin_url.as_deref().and_then(repository::identity) == wanted
         });
         match (matching.next(), matching.next()) {
-            (Some(project), None) => Some(project.repo_root),
+            (Some(project), None) => Some(project),
             (None, _) => {
                 findings.block(
                     "project_not_registered",

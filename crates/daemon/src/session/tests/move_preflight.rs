@@ -25,7 +25,7 @@ impl RuntimeSource for Source {
 }
 
 /// The built-in shell and a runtime a session can move to, run by `program`.
-fn movable_host(program: &std::path::Path) -> RuntimeHost {
+fn movable_host(program: &std::path::Path, trust: &str) -> RuntimeHost {
     let document = format!(
         r#"schema = 1
 id = "pohunek.runtime.codex"
@@ -74,7 +74,8 @@ folder = "claude-cwd-v1"
 id_path = ["id"]
 login_check = ["auth", "status"]
 login_check_conclusive = true
-"#,
+
+{trust}"#,
         program = program.display().to_string(),
     );
     let definition = RuntimeDefinition::from_toml(
@@ -92,6 +93,21 @@ login_check_conclusive = true
     RuntimeHost::new(RuntimeRegistry::from_sources(&[&builtin, &source]).expect("runtime host"))
 }
 
+/// Trust recorded as JSON, beside the config home unless that is relocated.
+const JSON_TRUST: &str = r#"[transfer.trust]
+file = "trust.json"
+default_file = ".agent-trust.json"
+path = ["projects", "{folder}", "trusted"]
+trusted = true
+"#;
+
+/// Trust recorded as TOML in the config home.
+const TOML_TRUST: &str = r#"[transfer.trust]
+file = "config.toml"
+path = ["projects", "{folder}", "trust_level"]
+trusted = "trusted"
+"#;
+
 /// A target host.
 struct Target {
     registry: SessionRegistry,
@@ -103,6 +119,14 @@ struct Target {
 
 impl Target {
     fn new(tag: &str) -> Self {
+        Self::configured(tag, JSON_TRUST, |_| {})
+    }
+
+    fn configured(
+        tag: &str,
+        trust: &str,
+        configure: impl FnOnce(&mut SessionRegistryConfig),
+    ) -> Self {
         let root = temp_dir(tag);
         let login = root.join("logged-in");
         fs::write(&login, "").expect("login marker");
@@ -114,7 +138,7 @@ impl Target {
                 login.display()
             ),
         );
-        let host = movable_host(&program);
+        let host = movable_host(&program, trust);
 
         let agents = root.join("agents");
         fs::create_dir_all(&agents).expect("agents dir");
@@ -124,6 +148,16 @@ impl Target {
                 "base = \"codex\"\npackage = \"pohunek.runtime.codex\"\ndigest = \"{}\"\n\
                  secret_env = [\"EXAMPLE_TOKEN\"]\n",
                 crate::agent::host::fixture::PACKAGE_DIGEST,
+            ),
+        )
+        .expect("profile");
+        fs::write(
+            agents.join("relocated.toml"),
+            format!(
+                "base = \"codex\"\npackage = \"pohunek.runtime.codex\"\ndigest = \"{}\"\n\
+                 [env]\nCODEX_HOME = \"{}\"\n",
+                crate::agent::host::fixture::PACKAGE_DIGEST,
+                root.join("relocated-home").display(),
             ),
         )
         .expect("profile");
@@ -139,6 +173,7 @@ impl Target {
         config.supervision = Some(crate::session::test_supervision(&runtime_root, &state_root));
         config.worker_runtime_root = Some(runtime_root.clone());
         config.worker_state_root = Some(state_root.clone());
+        configure(&mut config);
         let launcher: Arc<dyn crate::runtime::WorkerLauncher> = Arc::new(
             crate::runtime::InProcessWorkerLauncher::new(runtime_root, state_root),
         );
@@ -170,6 +205,24 @@ impl Target {
             repo,
             login,
         }
+    }
+
+    /// The home directory agents of this host launch with: private to the test.
+    fn user_home(&self) -> PathBuf {
+        let search_path = self.registry.search_path_snapshot();
+        let base = self
+            .registry
+            .launch_base_environment(&search_path)
+            .expect("launch environment");
+        PathBuf::from(base.get("HOME").expect("HOME"))
+    }
+
+    /// The clone as the trust record names it.
+    fn main_checkout(&self) -> String {
+        fs::canonicalize(&self.repo)
+            .expect("canonical clone")
+            .display()
+            .to_string()
     }
 
     fn params(&self) -> HandoverCheckParams {
@@ -234,7 +287,7 @@ async fn a_host_that_can_take_the_session_has_no_blocker() {
     assert_eq!(ready.branch.as_deref(), Some("topic"));
     assert_eq!(ready.haves.len(), 1);
     assert!(
-        warnings(&ready).contains(&"folder_trust_unknown"),
+        warnings(&ready).contains(&"folder_trust_missing"),
         "{ready:?}"
     );
     assert!(
@@ -300,4 +353,117 @@ async fn the_branch_and_the_path_the_session_would_get_are_checked() {
         })
         .await;
     assert!(blockers(&long).contains(&"cwd_too_long"), "{long:?}");
+}
+
+/// The trust findings of a move nobody can answer for.
+async fn trust_blockers(target: &Target, agent: &str) -> Vec<String> {
+    let answer = target
+        .check(HandoverCheckParams {
+            unattended: true,
+            agent: agent.to_owned(),
+            ..target.params()
+        })
+        .await;
+    blockers(&answer)
+        .into_iter()
+        .filter(|code| code.starts_with("folder_trust"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn json_trust(folder: &str) -> String {
+    serde_json::json!({ "projects": { folder: { "trusted": true } } }).to_string()
+}
+
+#[tokio::test]
+async fn folder_trust_is_read_for_the_main_checkout_only() {
+    let target = Target::new("preflight-trust");
+    let record = target.user_home().join(".agent-trust.json");
+    assert_eq!(
+        trust_blockers(&target, "codex").await,
+        ["folder_trust_missing"]
+    );
+
+    let parent = target.root.display().to_string();
+    fs::write(&record, json_trust(&parent)).expect("trust the parent");
+    assert_eq!(
+        trust_blockers(&target, "codex").await,
+        ["folder_trust_missing"]
+    );
+
+    fs::write(&record, json_trust(&target.main_checkout())).expect("trust the checkout");
+    assert_eq!(trust_blockers(&target, "codex").await, Vec::<String>::new());
+
+    // A relocated config home has its own record.
+    assert_eq!(
+        trust_blockers(&target, "relocated").await,
+        ["folder_trust_missing"]
+    );
+    let relocated = target.root.join("relocated-home");
+    fs::create_dir_all(&relocated).expect("relocated home");
+    fs::write(
+        relocated.join("trust.json"),
+        json_trust(&target.main_checkout()),
+    )
+    .expect("trust in the relocated home");
+    assert_eq!(
+        trust_blockers(&target, "relocated").await,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_trust_record_is_unknown_and_stays_on_this_host() {
+    let target = Target::new("preflight-trust-broken");
+    let record = target.user_home().join(".agent-trust.json");
+    let checkout = target.main_checkout();
+    for broken in [
+        "{\"token\": \"MARKER-SECRET\", \"projects\": ".to_owned(),
+        serde_json::json!({ "projects": "MARKER-SECRET" }).to_string(),
+        serde_json::json!({ "projects": { checkout.clone(): { "trusted": "MARKER-SECRET" } } })
+            .to_string(),
+        format!("{} MARKER-SECRET", json_trust(&checkout)),
+    ] {
+        fs::write(&record, &broken).expect("broken record");
+        let answer = target.check(target.params()).await;
+        assert!(
+            warnings(&answer).contains(&"folder_trust_unknown"),
+            "{broken}: {answer:?}"
+        );
+        assert!(
+            !format!("{answer:?}").contains("MARKER-SECRET"),
+            "{answer:?}"
+        );
+    }
+    fs::remove_file(&record).expect("remove the record");
+    fs::create_dir(&record).expect("a directory in its place");
+    assert_eq!(
+        trust_blockers(&target, "codex").await,
+        ["folder_trust_unknown"]
+    );
+}
+
+#[tokio::test]
+async fn folder_trust_recorded_in_toml_is_read() {
+    let target = Target::configured("preflight-trust-toml", TOML_TRUST, |_| {});
+    let home = target.user_home().join(".codex");
+    fs::create_dir_all(&home).expect("config home");
+    let record = |level: &str| {
+        fs::write(
+            home.join("config.toml"),
+            format!(
+                "model = \"m\"\n[projects.'{}']\ntrust_level = \"{level}\"\n",
+                target.main_checkout()
+            ),
+        )
+        .expect("config");
+    };
+
+    record("untrusted");
+    assert_eq!(
+        trust_blockers(&target, "codex").await,
+        ["folder_trust_missing"]
+    );
+    record("trusted");
+    assert_eq!(trust_blockers(&target, "codex").await, Vec::<String>::new());
 }

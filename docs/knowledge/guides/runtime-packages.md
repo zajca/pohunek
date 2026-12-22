@@ -901,6 +901,31 @@ login_check = ["auth", "status"]
 | `login_check` | arguments of a login check; only the exit code counts |
 | `login_check_conclusive` | a failed check proves there is no login; leave it out when a key or provider of the configuration can log in unseen |
 
+An agent that asks about an unknown folder is declared in `[transfer.trust]`,
+so a move can tell whether it would ask:
+
+```toml
+[transfer.trust]
+file = ".claude.json"
+default_file = ".claude.json"
+path = ["projects", "{folder}", "hasTrustDialogAccepted"]
+trusted = true
+```
+
+| Key | Meaning |
+|---|---|
+| `file` | a `.json` or `.toml` file below the config home |
+| `default_file` | optional file below the user's home that applies while the config home variable is unset or empty |
+| `path` | keys down to the recorded value, holding `{folder}` once; the daemon asks for the main checkout of the repository |
+| `trusted` | the value that means trusted, a boolean or a text |
+
+The daemon only reads the file. It takes the one value and keeps, logs and
+sends nothing else of it. An absent file, folder or key means not trusted
+(`folder_trust_missing`); a file that cannot be read or has another shape, and
+a package without the table, give `folder_trust_unknown`. The Claude Code and
+Codex packages declare it. Pi asks per worktree, so it declares none and a move
+that nobody can answer for is refused.
+
 A key path is the list of object keys, as in `[transcripts] id_path`. The
 handler reads only files named after the session's reference, so no
 declaration can select a login file. An install is refused while the target

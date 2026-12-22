@@ -19,6 +19,7 @@ mod descriptor_keys;
 mod features;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod folder_trust;
 mod handle;
 mod launch;
 mod launch_env;
@@ -51,6 +52,7 @@ pub use definition::{
     SUPPORTED_SCHEMA,
 };
 pub(crate) use features::runtime_feature_ids;
+pub use folder_trust::{FolderTrust, TrustState, FOLDER_PLACEHOLDER};
 pub use handle::{PackageReport, ReloadError, RuntimeHost};
 #[cfg(test)]
 pub(crate) use launch::check_pin;

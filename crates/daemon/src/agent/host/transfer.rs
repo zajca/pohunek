@@ -17,15 +17,20 @@
 //! login_check = ["auth", "status"]
 //! ```
 //!
+//! An optional `[transfer.trust]` table says where the agent records a trusted
+//! folder ([`super::folder_trust`]).
+//!
 //! The handler and the folder layout are closed sets compiled into core; a
 //! package supplies data only. The declaration cannot name a file outside one
 //! conversation: `file_name` must be a `.jsonl` name holding `{reference}`,
 //! `dir` must lie strictly below the config home, and the only companion is the
-//! directory named after the reference. No key names a login file.
+//! directory named after the reference. No key names a login file to move, and
+//! the trust declaration is read, never moved.
 
 // Rust guideline compliant 2026-12-22
 
 use super::definition::DefinitionError;
+use super::folder_trust::{FolderTrust, RawFolderTrust};
 use super::transcripts::{HeadKeyPath, MAX_TRANSCRIPT_DIR_BYTES, MAX_TRANSCRIPT_DIR_COMPONENTS};
 use crate::agent::is_plain_relative_path;
 
@@ -99,6 +104,7 @@ pub struct Transfer {
     resume_cwd_args: Vec<String>,
     login_check: Vec<String>,
     login_check_conclusive: bool,
+    trust: Option<FolderTrust>,
 }
 
 /// The raw `[transfer]` table.
@@ -121,6 +127,7 @@ pub(super) struct RawTransfer {
     login_check: Vec<String>,
     #[serde(default)]
     login_check_conclusive: bool,
+    trust: Option<RawFolderTrust>,
 }
 
 fn field(field: &'static str, reason: &'static str) -> DefinitionError {
@@ -188,6 +195,11 @@ impl RawTransfer {
                 "needs a login_check",
             ));
         }
+        let trust = self
+            .trust
+            .as_ref()
+            .map(RawFolderTrust::validated)
+            .transpose()?;
         Ok(Transfer {
             dir: self.dir.clone(),
             file_name: self.file_name.clone(),
@@ -199,6 +211,7 @@ impl RawTransfer {
             resume_cwd_args: self.resume_cwd_args.clone(),
             login_check: self.login_check.clone(),
             login_check_conclusive: self.login_check_conclusive,
+            trust,
         })
     }
 }
@@ -297,5 +310,11 @@ impl Transfer {
     #[must_use]
     pub fn login_check_conclusive(&self) -> bool {
         self.login_check_conclusive
+    }
+
+    /// Where the agent records a trusted folder, when the package says.
+    #[must_use]
+    pub fn trust(&self) -> Option<&FolderTrust> {
+        self.trust.as_ref()
     }
 }

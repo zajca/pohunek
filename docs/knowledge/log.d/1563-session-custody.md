@@ -10,3 +10,5 @@
 - `move.peers`, `move.allow_target`, `move.allow_source` manage the move
   allow-list `move.toml`; `handover.resolve` and `handover.supersede` answer
   admitted peer daemons.
+- `[transfer.trust]` says where an agent records a trusted folder; the move
+  preflight reads it and answers `folder_trust_missing` or `folder_trust_unknown`.

@@ -277,3 +277,9 @@ runtime transfer.resume_cwd_args[] string - transfer-v1
 runtime transfer.login_check array optional transfer-v1
 runtime transfer.login_check[] string - transfer-v1
 runtime transfer.login_check_conclusive bool optional transfer-v1
+runtime transfer.trust table optional transfer-v1
+runtime transfer.trust.file string required transfer-v1
+runtime transfer.trust.default_file string optional transfer-v1
+runtime transfer.trust.path array required transfer-v1
+runtime transfer.trust.path[] string - transfer-v1
+runtime transfer.trust.trusted any required transfer-v1

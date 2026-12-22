@@ -106,3 +106,12 @@ id_path = ["sessionId"]
 # not that the vendor accepts it: any API key passes.
 login_check = ["auth", "status"]
 login_check_conclusive = true
+
+# Where Claude records that a folder is trusted, keyed by the main checkout of a
+# repository; its linked worktrees share the answer. The file lies in the config
+# home, or beside `.claude` while the variable is unset. Read only.
+[transfer.trust]
+file = ".claude.json"
+default_file = ".claude.json"
+path = ["projects", "{folder}", "hasTrustDialogAccepted"]
+trusted = true
