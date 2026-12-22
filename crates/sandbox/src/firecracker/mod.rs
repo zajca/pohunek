@@ -10,6 +10,7 @@ mod run;
 mod session;
 mod vmm;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -47,6 +48,8 @@ const MKE2FS_LOCATIONS: [&str; 4] = [
     "/usr/bin/mke2fs",
     "/run/current-system/sw/bin/mke2fs",
 ];
+/// Where distributions install Git, which imports what a guest committed.
+const GIT_LOCATIONS: [&str; 3] = ["/usr/bin/git", "/bin/git", "/run/current-system/sw/bin/git"];
 /// Processors and memory of the machine the setup check boots a template for.
 const CHECK_CPUS: u8 = 1;
 const CHECK_MEMORY_MIB: u32 = 512;
@@ -97,10 +100,15 @@ pub struct Firecracker {
 struct SetupRecord {
     vendor: Vendor,
     kernel_release: String,
-    monitor: Stamp,
-    kernel: Stamp,
-    initrd: Stamp,
-    root_disk: Stamp,
+    /// One stamp per digest setup has checked, so a session prepared with
+    /// earlier files still launches without hashing them again.
+    stamps: BTreeMap<String, Stamp>,
+}
+
+impl SetupRecord {
+    fn stamp(&self, artifact: &Artifact) -> Option<&Stamp> {
+        self.stamps.get(artifact.sha256.as_str())
+    }
 }
 
 /// What the supervisor needs to run one instance.
@@ -135,6 +143,42 @@ impl Firecracker {
     /// The host without the setup record: platform, processor, KVM and a jail
     /// that runs the monitor.
     fn check_machine(&self) -> Result<(Vendor, Bubblewrap, String), SandboxError> {
+        let (vendor, bubblewrap) = Self::check_processor()?;
+        let version = self.monitor_version(&bubblewrap)?;
+        self.check_supervisor(&bubblewrap)?;
+        Ok((vendor, bubblewrap, version))
+    }
+
+    /// What can be told of the host before any file is installed, with
+    /// `needed_bytes` of room for the files under the state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Unavailable`] with what is missing.
+    pub fn preflight(&self, needed_bytes: u64) -> Result<(), SandboxError> {
+        let (_vendor, bubblewrap) = Self::check_processor()?;
+        self.check_supervisor(&bubblewrap)?;
+        installed(&MKE2FS_LOCATIONS, "mke2fs", "Install e2fsprogs")?;
+        installed(&GIT_LOCATIONS, "git", "Install git")?;
+        let free = free_bytes(&self.state_directory)
+            .map_err(|source| io_error(&self.state_directory, source))?;
+        if free < needed_bytes {
+            const MIB: u64 = 1024 * 1024;
+            return Err(SandboxError::Unavailable {
+                what: format!(
+                    "{} has {} MiB free and the sandbox files take {} MiB",
+                    self.state_directory.display(),
+                    free / MIB,
+                    needed_bytes.div_ceil(MIB)
+                ),
+                remedy: "Free the space and run the setup again".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Platform, processor, KVM and bubblewrap.
+    fn check_processor() -> Result<(Vendor, Bubblewrap), SandboxError> {
         let unavailable = |what: &str, remedy: &str| SandboxError::Unavailable {
             what: what.to_owned(),
             remedy: remedy.to_owned(),
@@ -165,9 +209,7 @@ impl Firecracker {
             JailError::Missing => unavailable("bubblewrap is not installed", "Install bubblewrap"),
             other => unavailable(&other.to_string(), "Install bubblewrap 0.9 or newer"),
         })?;
-        let version = self.monitor_version(&bubblewrap)?;
-        self.check_supervisor(&bubblewrap)?;
-        Ok((vendor, bubblewrap, version))
+        Ok((vendor, bubblewrap))
     }
 
     /// Runs the supervisor alone in a jail, as the relay runs.
@@ -186,9 +228,15 @@ impl Firecracker {
             .map(drop)
             .map_err(|error| match error {
                 RunError::Jail(error) => jail_error(&error),
-                RunError::Run(error) => unavailable(format!(
-                    "{shown} does not start on its own, as a static program does: {error}"
-                )),
+                // Only the start of the program inside the jail says that it
+                // needs files the jail lacks.
+                RunError::Run(error) if error.to_string().contains("execvp") => unavailable(
+                    format!("{shown} does not start on its own, as a static program does: {error}"),
+                ),
+                RunError::Run(error) => {
+                    let (what, remedy) = jail_refusal(Path::new(HOST_ROOT), &error.to_string());
+                    SandboxError::Unavailable { what, remedy }
+                }
             })
     }
 
@@ -238,11 +286,16 @@ impl Firecracker {
                 "the host kernel or processor changed since the setup",
             ));
         }
-        for (artifact, stamp) in [
-            (&self.images.kernel, &record.kernel),
-            (&self.images.initrd, &record.initrd),
-            (&self.images.root_disk, &record.root_disk),
+        for artifact in [
+            &self.images.monitor,
+            &self.images.kernel,
+            &self.images.initrd,
+            &self.images.root_disk,
         ] {
+            // The template check of the setup holds for the files it ran with.
+            let stamp = record
+                .stamp(artifact)
+                .ok_or_else(|| not_set_up("the sandbox files changed since the setup"))?;
             verify(artifact, Some(stamp))?;
         }
         Ok((bubblewrap, version))
@@ -278,15 +331,20 @@ impl Firecracker {
         )?;
         let release = kernel_release(Path::new(HOST_ROOT))
             .map_err(|error| io_error(Path::new(HOST_ROOT), error))?;
+        let record = self.state_directory.join(SETUP_RECORD);
+        // An unreadable record only costs hashing the earlier files again.
+        let mut stamps = read_json::<SetupRecord>(&record)
+            .map(|earlier| earlier.stamps)
+            .unwrap_or_default();
+        for stamp in [monitor, kernel, initrd, root_disk] {
+            stamps.insert(stamp.sha256().as_str().to_owned(), stamp);
+        }
         write_json(
-            &self.state_directory.join(SETUP_RECORD),
+            &record,
             &SetupRecord {
                 vendor,
                 kernel_release: release,
-                monitor,
-                kernel,
-                initrd,
-                root_disk,
+                stamps,
             },
         )
     }
@@ -352,7 +410,9 @@ impl Firecracker {
 
     /// Creates the instance directory and the session disk of `plan`.
     ///
-    /// Repeating the call with the same plan changes nothing.
+    /// Repeating the call with the same plan changes nothing. A stopped
+    /// instance also takes another monitor, kernel and guest helper, as they
+    /// change with the programs installed on the host; its disks stay.
     ///
     /// # Errors
     ///
@@ -369,9 +429,16 @@ impl Firecracker {
             monitor: self.images.monitor.clone(),
         };
         let record = directory.join(INSTANCE_RECORD);
+        // Held while the description of a stopped instance is replaced.
+        let mut claim = None;
         if record.exists() {
             let existing: Instance = read_json(&record)?;
-            if existing.plan != instance.plan {
+            let with_new_programs = Plan {
+                kernel: plan.kernel.clone(),
+                initrd: plan.initrd.clone(),
+                ..existing.plan.clone()
+            };
+            if with_new_programs != instance.plan {
                 return Err(io_error(
                     &record,
                     io::Error::new(
@@ -380,9 +447,16 @@ impl Firecracker {
                     ),
                 ));
             }
+            if existing != instance {
+                claim = Some(
+                    instance::claim(&directory).map_err(|source| io_error(&directory, source))?,
+                );
+            }
         }
         create_session_disk(&plan.session_disk, plan.session_disk_mib)?;
-        write_json(&record, &instance)
+        write_json(&record, &instance)?;
+        drop(claim);
+        Ok(())
     }
 
     /// Returns the supervisor command of a prepared instance.
@@ -539,19 +613,34 @@ fn jail_error(error: &JailError) -> SandboxError {
     }
 }
 
+/// Requires one of the places a distribution installs `program` to hold it.
+fn installed(locations: &[&str], program: &str, remedy: &str) -> Result<PathBuf, SandboxError> {
+    locations
+        .iter()
+        .map(PathBuf::from)
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| SandboxError::Unavailable {
+            what: format!("{program} is not installed"),
+            remedy: remedy.to_owned(),
+        })
+}
+
+/// Bytes this user can still write where `path` is or would be created.
+fn free_bytes(path: &Path) -> io::Result<u64> {
+    let existing = path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let stat = rustix::fs::statvfs(existing)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
 /// Creates a blank ext4 disk of `mib` MiB unless the path already holds one.
 fn create_session_disk(path: &Path, mib: u32) -> Result<(), SandboxError> {
     if path.exists() {
         return Ok(());
     }
-    let formatter = MKE2FS_LOCATIONS
-        .iter()
-        .map(Path::new)
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| SandboxError::Unavailable {
-            what: "mke2fs is not installed".to_owned(),
-            remedy: "Install e2fsprogs".to_owned(),
-        })?;
+    let formatter = installed(&MKE2FS_LOCATIONS, "mke2fs", "Install e2fsprogs")?;
     // Formatted under another name, so a disk at `path` is always complete.
     let staged = path.with_extension("new");
     let failed = |source| io_error(&staged, source);

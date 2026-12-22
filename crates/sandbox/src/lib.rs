@@ -19,6 +19,7 @@ pub mod firecracker;
 pub mod gate;
 mod handoff;
 mod host;
+pub mod host_command;
 pub mod initrd;
 pub mod jail;
 mod plan;

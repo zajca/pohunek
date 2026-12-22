@@ -24,6 +24,7 @@ use nix::unistd::Pid;
 use pohunek_sandbox::control::Program;
 use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::{run, Firecracker, Images, Session};
+use pohunek_sandbox::host_command::{Action, Reply, Request};
 use pohunek_sandbox::{
     initrd, Artifact, InstanceId, Plan, Readiness, ReapOutcome, SandboxError, StopOutcome, Vendor,
     VsockPort,
@@ -992,6 +993,90 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
         .map(|entry| directory.join(entry.expect("an entry").file_name()))
         .collect();
     assert_eq!(left, [plan.session_disk], "only the disk stays");
+}
+
+/// What the daemon asks `pohunek-sandbox host`, from a host without files to a
+/// reaped instance.
+#[test]
+fn the_host_command_checks_sets_up_prepares_and_reaps() {
+    let Some((directory, provider)) = Host::unprepared(None) else {
+        return;
+    };
+    let ask = |images: &Images, action: Action| -> Reply {
+        let request = Request {
+            state_directory: provider.state_directory.clone(),
+            images: images.clone(),
+            action,
+        };
+        let mut child = Command::new(&provider.supervisor)
+            .arg("host")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the host command");
+        let input = serde_json::to_vec(&request).expect("encode the request");
+        child
+            .stdin
+            .take()
+            .expect("its input")
+            .write_all(&input)
+            .expect("send the request");
+        let output = child.wait_with_output().expect("the host command ends");
+        assert!(output.status.success(), "{}", output.status);
+        serde_json::from_slice(&output.stdout).expect("decode the reply")
+    };
+    let images = &provider.images;
+    let unavailable = |reply: Reply, expected: &str| {
+        let Reply::Unavailable { what, .. } = &reply else {
+            panic!("{reply:?}");
+        };
+        assert!(what.contains(expected), "{what}");
+    };
+
+    let preflight = |needed_bytes| ask(images, Action::Preflight { needed_bytes });
+    assert_eq!(preflight(1), Reply::Done);
+    unavailable(preflight(u64::MAX), "MiB free");
+    unavailable(ask(images, Action::Probe), "not set up");
+    assert_eq!(ask(images, Action::Setup), Reply::Done);
+    let ready = ask(images, Action::Probe);
+    assert!(matches!(ready, Reply::Ready { .. }), "{ready:?}");
+
+    let host = Host {
+        directory,
+        provider: provider.clone(),
+    };
+    let plan = host.plan("s-01HOSTCOMMAND");
+    let prepare = |images: &Images, plan: &Plan| {
+        let plan = Box::new(plan.clone());
+        ask(images, Action::Prepare { plan })
+    };
+    assert_eq!(prepare(images, &plan), Reply::Done);
+    assert!(plan.session_disk.is_file(), "the session disk is created");
+
+    // A newer guest helper, as an upgrade of the programs installs one.
+    let mut newer = images.clone();
+    let mut ramdisk = std::fs::read(&images.initrd.path).expect("read the initrd");
+    ramdisk.extend_from_slice(&[0; 4]);
+    let path = host.directory.path().join("initrd-newer");
+    std::fs::write(&path, ramdisk).expect("write the newer initrd");
+    newer.initrd = artifact(path);
+    unavailable(ask(&newer, Action::Probe), "changed since the setup");
+    assert_eq!(ask(&newer, Action::Setup), Reply::Done);
+    let moved = Plan {
+        initrd: newer.initrd.clone(),
+        ..plan.clone()
+    };
+    assert_eq!(prepare(&newer, &moved), Reply::Done);
+    let resized = Plan { cpus: 2, ..moved };
+    let refused = prepare(&newer, &resized);
+    assert!(
+        matches!(&refused, Reply::Failed { message } if message.contains("another plan")),
+        "{refused:?}"
+    );
+
+    let instance = plan.instance.clone();
+    assert_eq!(ask(&newer, Action::Reap { instance }), Reply::Gone);
+    assert!(plan.session_disk.is_file(), "the session disk stays");
 }
 
 /// Run on its own by the CI job of an `AppArmor` host, before the profile the

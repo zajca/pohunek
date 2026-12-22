@@ -1,6 +1,7 @@
 //! `pohunek-sandbox`: the host processes of a sandboxed session.
 //!
 //! `relay` is its jailed reader of the guest.
+//! `host` answers one request of the daemon about this host.
 //! `run` is the supervisor the worker starts in its terminal. It never starts
 //! a session's agent on the host. The arguments after `--` and the supervisor's
 //! own environment are what the guest runs, so neither is written anywhere.
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
     let parsed = match arguments.next() {
         Some(role) if role == "run" => parse_run(arguments),
         Some(role) if role == "relay" => return relay(arguments),
+        Some(role) if role == "host" => return host(),
         Some(role) if role == "egress" => return egress(arguments),
         // Lets the provider see that this program starts in a jail that holds
         // nothing else.
@@ -39,6 +41,13 @@ fn main() -> ExitCode {
     };
     match pohunek_sandbox::firecracker::run(&state, &instance, session) {
         Ok(status) => ExitCode::from(status),
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn host() -> ExitCode {
+    match pohunek_sandbox::host_command::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }
 }

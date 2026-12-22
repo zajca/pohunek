@@ -233,16 +233,13 @@ fn checked_files(
     record: &SetupRecord,
 ) -> Result<(Arc<OpenedFile>, vmm::MachineFiles), SandboxError> {
     let plan = &prepared.plan;
-    let (monitor, _) = verify(&prepared.monitor, Some(&record.monitor))?;
-    let (kernel, _) = verify(&plan.kernel, Some(&record.kernel))?;
-    let (initrd, _) = verify(&plan.initrd, Some(&record.initrd))?;
+    let (monitor, _) = verify(&prepared.monitor, record.stamp(&prepared.monitor))?;
+    let (kernel, _) = verify(&plan.kernel, record.stamp(&plan.kernel))?;
+    let (initrd, _) = verify(&plan.initrd, record.stamp(&plan.initrd))?;
     let read_only_disks = plan
         .read_only_disks
         .iter()
-        .map(|disk| {
-            let stamp = (disk.sha256 == *record.root_disk.sha256()).then_some(&record.root_disk);
-            verify(disk, stamp).map(|(file, _)| file)
-        })
+        .map(|disk| verify(disk, record.stamp(disk)).map(|(file, _)| file))
         .collect::<Result<Vec<_>, _>>()?;
     let session_disk = OpenedFile::open(&plan.session_disk)
         .map_err(|source| io_error(&plan.session_disk, source))?;
