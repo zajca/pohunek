@@ -82,6 +82,21 @@ enum Held<'a> {
     Removed,
 }
 
+/// `claim` with the owner named as this host reaches it: a sender does not
+/// know its own peer id, so the recorded reference of the caller or of another
+/// peer of the session replaces the one it sent.
+fn with_recorded_owner(claim: OwnerClaim, caller: &HostRef, moves: &[MoveRecord]) -> OwnerClaim {
+    let owner = std::iter::once(caller)
+        .chain(moves.iter().map(|record| &record.peer))
+        .find(|peer| peer.host_id == claim.owner.host_id && !peer.peer_id.is_empty())
+        .cloned()
+        .unwrap_or(claim.owner);
+    OwnerClaim {
+        epoch: claim.epoch,
+        owner,
+    }
+}
+
 /// The highest epoch and owner this host knows of a session.
 ///
 /// A registered session says it in its custody; a removed one in its move
@@ -218,6 +233,7 @@ impl SessionRegistry {
         {
             return Err(not_durable_error("the move is not revoked yet"));
         }
+        let claim = with_recorded_owner(claim, &source, &moves);
         self.apply_claim_locked(session_id, claim, Some(&source), &own)
             .await
     }
@@ -263,6 +279,8 @@ impl SessionRegistry {
         let own = own_host(own_host_id, &notice.peer.overlay);
         let id = &notice.session_id;
         let _guard = self.lock_lifecycle(id).await;
+        let moves = self.session_moves(id).await?;
+        let answer = with_recorded_owner(answer, &notice.peer, &moves);
         self.apply_claim_locked(id, answer, Some(&notice.peer), &own)
             .await?;
         let Some(mut record) = self.find_move(&notice.move_id).await? else {
