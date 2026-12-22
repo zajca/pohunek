@@ -1549,6 +1549,8 @@ impl SessionRegistry {
         runtime_generation: protocol::RuntimeGeneration,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<StartedRuntime, ProtocolError> {
+        // Every launch passes here.
+        self.refuse_sandboxed_launch(id).await?;
         let worker_id = worker.worker_id().await;
         let dimensions = Dimensions::new(command.cols, command.rows)
             .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;

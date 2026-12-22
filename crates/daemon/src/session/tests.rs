@@ -20191,7 +20191,7 @@ fn temp_resumable_agents_dir(tag: &str) -> PathBuf {
 /// agents: dropping it releases every waiting agent. Each run appends its argv
 /// to `marker`.
 #[cfg(unix)]
-fn temp_agent_that_exits_then_resumes(
+pub(super) fn temp_agent_that_exits_then_resumes(
     tag: &str,
     marker: &std::path::Path,
     reference: &str,
@@ -20413,7 +20413,7 @@ async fn wait_for_hermes_native_reference(
     .await;
 }
 
-fn resumable_params() -> SessionNewParams {
+pub(super) fn resumable_params() -> SessionNewParams {
     SessionNewParams {
         name: None,
         agent: "resumable".to_owned(),
@@ -27145,7 +27145,7 @@ async fn failed_commit_stop_and_retire_keep_the_session_reconnecting() {
     let _ = fs::remove_dir_all(&root);
 }
 
-async fn terminal_resumable_session(
+pub(super) async fn terminal_resumable_session(
     registry: &SessionRegistry,
     exit_gate: &mut fs::File,
     claude_home: &std::path::Path,
