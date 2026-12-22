@@ -28,6 +28,7 @@ use pohunek_sandbox::{
     initrd, Artifact, InstanceId, Plan, Readiness, ReapOutcome, SandboxError, StopOutcome, Vendor,
     VsockPort,
 };
+use rustix::fs::{flock, FlockOperation};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
 use tempfile::TempDir;
@@ -813,6 +814,26 @@ fn an_instance_runs_once_and_is_stopped_or_reaped_from_outside() {
         return;
     };
     let (plan, mut session, processes) = running(&host, "s-once");
+    // The record that is waited for names the monitor itself.
+    let record = host
+        .provider
+        .state_directory
+        .join("instances")
+        .join("s-once")
+        .join("monitor.json");
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record).expect("monitor record")).expect("JSON");
+    assert!(
+        recorded
+            .as_array()
+            .expect("a list")
+            .iter()
+            .any(
+                |process| std::fs::read_to_string(format!("/proc/{}/comm", process["pid"]))
+                    .is_ok_and(|name| name == "firecracker\n")
+            ),
+        "{recorded}"
+    );
 
     let second = host
         .command(&plan, "echo ran")
@@ -852,6 +873,83 @@ fn an_instance_runs_once_and_is_stopped_or_reaped_from_outside() {
     let never = InstanceId::new("s-never").expect("instance id");
     assert_eq!(
         host.provider.reap(&never).expect("reap the unknown"),
+        ReapOutcome::Gone
+    );
+    what_cannot_be_ended_is_uncertain(&host);
+}
+
+/// A lock that names a process which is not the supervisor, and a recorded
+/// monitor that does not end: nothing is signalled, the answer is uncertain,
+/// and no second machine starts.
+fn what_cannot_be_ended_is_uncertain(host: &Host) {
+    let plan = host.plan("s-uncertain");
+    host.provider.prepare(&plan).expect("prepare");
+    let directory = host
+        .provider
+        .state_directory
+        .join("instances")
+        .join("s-uncertain");
+    let mut other = Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .expect("start an unrelated process");
+
+    // As a jail that outlives its supervisor holds it, with the supervisor's
+    // number now another process's.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(directory.join("lock"))
+        .expect("open the lock");
+    flock(&lock, FlockOperation::NonBlockingLockExclusive).expect("hold the lock");
+    (&lock)
+        .write_all(format!("{} 1", other.id()).as_bytes())
+        .expect("name a process");
+    let outcome = host
+        .provider
+        .stop(&plan.instance, Duration::from_secs(1))
+        .expect("stop");
+    assert!(
+        matches!(outcome, StopOutcome::Uncertain { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        other.try_wait().expect("look at the process").is_none(),
+        "a process that is not the supervisor was signalled"
+    );
+    drop(lock);
+
+    // The lock is free, but a process recorded for the machine still runs.
+    let status = std::fs::read_to_string(format!("/proc/{}/stat", other.id())).expect("status");
+    let start = status
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .expect("start time");
+    std::fs::write(
+        directory.join("monitor.json"),
+        format!("[{{\"pid\":{},\"start\":{start}}}]", other.id()),
+    )
+    .expect("record the process");
+    let outcome = host.provider.reap(&plan.instance).expect("reap");
+    assert!(
+        matches!(outcome, ReapOutcome::Uncertain { .. }),
+        "{outcome:?}"
+    );
+    let second = host
+        .command(&plan, "echo ran")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run a supervisor");
+    let error = String::from_utf8_lossy(&second.stderr);
+    assert!(error.contains("has not ended"), "{error}");
+    assert!(second.stdout.is_empty(), "no second machine ran");
+
+    other.kill().expect("end the process");
+    other.wait().expect("collect it");
+    assert_eq!(
+        host.provider.reap(&plan.instance).expect("reap"),
         ReapOutcome::Gone
     );
 }

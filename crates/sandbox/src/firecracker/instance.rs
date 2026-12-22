@@ -1,8 +1,9 @@
 //! Whether an instance runs, and how it is ended.
 //!
 //! A supervisor holds an exclusive lock on its instance and gives the same open
-//! file to every jail it starts, so the lock is free only when all of them are
-//! gone. The lock file names the supervisor.
+//! file to every jail it starts. A free lock shows that their first processes
+//! are gone, and the record of the monitor's processes that the machine is. The
+//! lock file names the supervisor by its number and start time.
 
 use std::fs::File;
 use std::io::{self, Seek as _, SeekFrom, Write as _};
@@ -14,10 +15,16 @@ use std::time::Duration;
 use rustix::fs::{flock, FlockOperation};
 use rustix::process::getpid;
 
+use super::processes::{self, Identity};
 use super::FILE_MODE;
 
 /// The lock file, in the instance directory.
 const LOCK: &str = "lock";
+/// How long the processes of a killed supervisor, or of an earlier launch, have
+/// to be gone.
+const KILL_PATIENCE: Duration = Duration::from_secs(10);
+/// Why an instance may still run although nothing holds its lock.
+const MONITOR_RUNS: &str = "a process of the instance's machine has not ended";
 
 /// What ending an instance established.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,9 +67,17 @@ pub(super) fn claim(directory: &Path) -> io::Result<Arc<File>> {
             "the instance already runs",
         ));
     }
+    // Two machines must never write one session disk.
+    if !processes::wait(directory, KILL_PATIENCE)? {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, MONITOR_RUNS));
+    }
+    let supervisor = u32::try_from(getpid().as_raw_nonzero().get())
+        .ok()
+        .and_then(Identity::of)
+        .ok_or_else(|| io::Error::other("this process has no status in /proc"))?;
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
-    write!(file, "{}", getpid().as_raw_nonzero())?;
+    write!(file, "{} {}", supervisor.pid, supervisor.start)?;
     Ok(Arc::new(file))
 }
 
@@ -73,6 +88,15 @@ pub(super) fn claim(directory: &Path) -> io::Result<Arc<File>> {
 ///
 /// Returns the error of the lock file or of signalling.
 pub(super) fn end(directory: &Path, grace: Option<Duration>) -> io::Result<End> {
+    let ended = end_supervisor(directory, grace)?;
+    if ended == End::Gone && !processes::wait(directory, KILL_PATIENCE)? {
+        return Ok(End::Uncertain(MONITOR_RUNS.to_owned()));
+    }
+    Ok(ended)
+}
+
+/// Ends the supervisor and the jails that hold the lock.
+fn end_supervisor(directory: &Path, grace: Option<Duration>) -> io::Result<End> {
     let mut file = match open(directory) {
         Ok(file) => file,
         // An instance that never existed has nothing left.
@@ -95,17 +119,18 @@ mod holder {
 
     use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 
-    use super::{free, End};
+    use super::{free, End, Identity, KILL_PATIENCE};
 
     /// Pause between two looks at the lock.
     const POLL: Duration = Duration::from_millis(5);
-    /// How long the processes of a killed supervisor have to be gone.
-    const KILL_PATIENCE: Duration = Duration::from_secs(10);
 
     pub(super) fn end(file: &mut File, grace: Option<Duration>) -> io::Result<End> {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        let Some(supervisor) = text.trim().parse().ok().and_then(Pid::from_raw) else {
+        let mut words = text.split_whitespace();
+        let number = words.next().and_then(|word| word.parse::<i32>().ok());
+        let started = words.next().and_then(|word| word.parse::<u64>().ok());
+        let (Some(supervisor), Some(started)) = (number.and_then(Pid::from_raw), started) else {
             return Ok(End::Uncertain("the lock names no supervisor".to_owned()));
         };
         // A handle names one process for good, unlike its number.
@@ -114,9 +139,14 @@ mod holder {
             Err(rustix::io::Errno::SRCH) => return wait(file, KILL_PATIENCE),
             Err(error) => return Err(error.into()),
         };
-        // Still held, so the number read above named the holder when it was opened.
-        if free(file)? {
-            return Ok(End::Gone);
+        // The jails hold the lock too, so it may be held although the
+        // supervisor is gone and its number is another process's. Only the
+        // process that started at the recorded time is signalled.
+        let named = u32::try_from(supervisor.as_raw_nonzero().get())
+            .ok()
+            .and_then(Identity::of);
+        if named.map(|named| named.start) != Some(started) {
+            return wait(file, KILL_PATIENCE);
         }
         let signal = |signal| match pidfd_send_signal(&handle, signal) {
             Err(rustix::io::Errno::SRCH) | Ok(()) => Ok(()),

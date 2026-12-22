@@ -172,7 +172,7 @@ fn run_session(
         .map_err(|source| io_error(bubblewrap.path(), source))?;
 
     let mut report = None;
-    let passed = pass_gate(&control, &mut machine, &mut report);
+    let passed = pass_gate(&directory, &control, &mut machine, &mut report);
     if let Err(error) = record_report(&directory, report) {
         let _ = machine.kill();
         let _ = machine.wait();
@@ -323,12 +323,16 @@ fn record_report(directory: &Path, report: Option<CpuReport>) -> Result<(), Sand
 /// Waits for the guest's report and answers it. Returns the control connection,
 /// or why the machine must stop.
 fn pass_gate(
+    directory: &Path,
     control: &UnixListener,
     machine: &mut Child,
     seen: &mut Option<CpuReport>,
 ) -> Result<UnixStream, String> {
     let deadline = Instant::now() + GATE_DEADLINE;
     let mut guest = accept(control, machine, deadline)?;
+    // The monitor runs, and its guest has not been let on yet.
+    super::processes::record(directory, machine.id())
+        .map_err(|error| format!("the monitor's processes could not be recorded: {error}"))?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())

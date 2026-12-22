@@ -5,6 +5,7 @@
 //! per instance.
 
 mod instance;
+mod processes;
 mod run;
 mod session;
 mod vmm;
@@ -546,6 +547,10 @@ fn create_private_directory(path: &Path) -> Result<(), SandboxError> {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(io_error(path, error)),
         _ => Ok(()),
     }
+}
+
+fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
+    write_file(path, content).map_err(io::Error::other)
 }
 
 fn write_file(path: &Path, content: &[u8]) -> Result<(), SandboxError> {
