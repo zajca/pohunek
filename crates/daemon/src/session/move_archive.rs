@@ -8,6 +8,7 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,29 @@ impl SessionRegistry {
             sent.conversation.try_exists()
         })
         .await
+    }
+
+    /// The moves whose conversation is still put away here.
+    pub(super) async fn moves_with_an_archive(&self) -> BTreeSet<String> {
+        let Ok(root) = self.move_root() else {
+            return BTreeSet::new();
+        };
+        tokio::task::spawn_blocking(move || {
+            std::fs::read_dir(root).map_or_else(
+                |_unread| BTreeSet::new(),
+                |entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| {
+                            let name = entry.file_name().into_string().ok()?;
+                            name.strip_prefix(ARCHIVE_PREFIX).map(str::to_owned)
+                        })
+                        .collect()
+                },
+            )
+        })
+        .await
+        .unwrap_or_default()
     }
 
     fn archive_directory(&self, move_id: &str) -> Result<PathBuf, ProtocolError> {

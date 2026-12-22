@@ -185,3 +185,85 @@ async fn a_releasing_move_waits_for_the_target_and_follows_its_answer() {
     assert!(!settler.pass().await, "nothing is asked again");
     stop.cancel();
 }
+
+/// A move this host took in, of the session `session_id`, committed and long
+/// settled.
+fn settled(move_id: &str, session_id: &str) -> MoveRecord {
+    let mut record = committed(&SessionId(session_id.to_owned()));
+    record.move_id = move_id.to_owned();
+    "2026-01-01T00:00:00Z".clone_into(&mut record.updated_at);
+    record
+}
+
+fn revoked(move_id: &str, session_id: &str) -> MoveRecord {
+    let mut record = settled(move_id, session_id);
+    record.step = MoveStep::Revoked;
+    record.outcome = Some(MoveOutcome::Revoked);
+    record
+}
+
+fn recorded(store: &Store) -> Vec<String> {
+    let mut ids: Vec<String> = store
+        .load_moves()
+        .expect("moves")
+        .into_iter()
+        .map(|record| record.move_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn an_old_move_is_forgotten_only_once_no_host_will_ask_about_it() {
+    let rig = releasing("forget").await;
+    let target = Host::new();
+    Store::new(target.config.path().join("metadata.jsonl"))
+        .record_move(&committed(&rig.session.id))
+        .expect("the target committed");
+    let stop = CancellationToken::new();
+    let port = serve(&target, &stop).await;
+    let settler = Settler::new(rig.registry.clone(), links_to(port), SOURCE.to_owned());
+    assert!(!settler.pass().await);
+    stop.cancel();
+
+    let store = Store::new(rig.store_path());
+    // The move custody names, acknowledged and long past.
+    let mut named = store.load_move("m-1").expect("moves").expect("the move");
+    "2026-01-01T00:00:00Z".clone_into(&mut named.updated_at);
+    store.record_move(&named).expect("back-dated");
+    let mut unheard = settled("m-unheard", "s-gone");
+    unheard.peer_acknowledged = false;
+    let mut heard = settled("m-heard", "s-gone");
+    heard.peer_acknowledged = true;
+    let mut starting = heard.clone();
+    starting.move_id = "m-starting".to_owned();
+    starting.step = MoveStep::Starting;
+    let mut noticed = revoked("m-notice", "s-gone");
+    noticed.notice_epoch = Some(3);
+    let mut young = revoked("m-young", "s-gone");
+    young.updated_at = timestamp_now();
+    for record in [
+        &unheard,
+        &heard,
+        &starting,
+        &noticed,
+        &young,
+        &revoked("m-old", "s-gone"),
+    ] {
+        store.record_move(record).expect("recorded");
+    }
+
+    rig.registry.prune_move_records().await;
+    assert_eq!(
+        recorded(&store),
+        ["m-1", "m-notice", "m-starting", "m-unheard", "m-young"]
+    );
+    // Over the count, only what answers alike without its record goes early.
+    store
+        .prune_moves(|_| false, 1, &std::collections::BTreeSet::new())
+        .expect("pruned");
+    assert_eq!(
+        recorded(&store),
+        ["m-1", "m-notice", "m-starting", "m-unheard"]
+    );
+}

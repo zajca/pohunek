@@ -9,6 +9,7 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 
@@ -510,6 +511,69 @@ impl Store {
         })
     }
 
+    /// Forgets, in one rewrite, the settled move records nothing needs any
+    /// more, and returns their ids.
+    ///
+    /// A record goes once it is settled, the other host of the move is known to
+    /// hold its outcome and `aged` says its last change is old enough. While
+    /// more than `max_records` remain, the oldest of those whose loss changes
+    /// no later answer go too, whatever their age: a revocation and an
+    /// acknowledged rollback. Never gone: the move custody names, the latest
+    /// move with each peer of a session that exists, a move with a notice still
+    /// to deliver, and a move `keep` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store read or write error.
+    pub fn prune_moves(
+        &self,
+        aged: impl Fn(&str) -> bool,
+        max_records: usize,
+        keep: &BTreeSet<String>,
+    ) -> io::Result<StoreMutation<Vec<String>>> {
+        let _guard = self.lock_writes();
+        let snapshot = self.snapshot()?;
+        let prunable = prunable_moves(&snapshot.records, keep);
+        let mut gone: BTreeSet<String> = prunable
+            .iter()
+            .filter(|record| aged(&record.updated_at))
+            .map(|record| record.move_id.clone())
+            .collect();
+        let mut over = (snapshot.records.moves.len() - gone.len()).saturating_sub(max_records);
+        let mut early: Vec<&MoveRecord> = prunable
+            .iter()
+            .copied()
+            .filter(|record| !gone.contains(&record.move_id) && same_answer_without(record))
+            .collect();
+        early.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
+        for record in early {
+            if over == 0 {
+                break;
+            }
+            gone.insert(record.move_id.clone());
+            over -= 1;
+        }
+        // A line nothing can read may hold what protects a record.
+        for record in &prunable {
+            if gone.contains(&record.move_id)
+                && (refuse_unreadable(&snapshot, &record.move_id).is_err()
+                    || refuse_unreadable(&snapshot, &record.session_id).is_err())
+            {
+                gone.remove(&record.move_id);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(StoreMutation::Synced(Vec::new()));
+        }
+        let mut records = snapshot.records.clone();
+        records
+            .moves
+            .retain(|entry| !gone.contains(&entry.record.move_id));
+        Ok(self
+            .write_entries(records, &snapshot)?
+            .with_value(gone.into_iter().collect()))
+    }
+
     /// Rewrites the store as it is, so a settled answer is durable before it is
     /// given: the write that settled it may not have reached the disk.
     fn resync(&self, snapshot: &Snapshot) -> io::Result<bool> {
@@ -567,6 +631,90 @@ fn highest_epoch(records: &Records, session_id: &str) -> u64 {
 
 /// Fails when a line no loader accepts may be a record about `id`: what it says
 /// is unknown, so it never counts as absent.
+/// The records [`Store::prune_moves`] may forget once they are old.
+fn prunable_moves<'a>(records: &'a Records, keep: &BTreeSet<String>) -> Vec<&'a MoveRecord> {
+    let named: BTreeSet<&str> = records
+        .sessions
+        .iter()
+        .filter_map(|entry| entry.record.custody.as_ref())
+        .filter_map(|custody| custody.move_id.as_deref())
+        .collect();
+    let existing: BTreeSet<&str> = records
+        .sessions
+        .iter()
+        .map(|entry| entry.record.session_id.as_str())
+        .collect();
+    let mut latest: BTreeMap<(&str, &str), &MoveRecord> = BTreeMap::new();
+    for entry in &records.moves {
+        let record: &MoveRecord = &entry.record;
+        if !existing.contains(record.session_id.as_str()) {
+            continue;
+        }
+        let kept = latest
+            .entry((record.session_id.as_str(), record.peer.host_id.as_str()))
+            .or_insert(record);
+        if (record.epoch_to, &record.updated_at) > (kept.epoch_to, &kept.updated_at) {
+            *kept = record;
+        }
+    }
+    let latest: BTreeSet<&str> = latest
+        .values()
+        .map(|record| record.move_id.as_str())
+        .collect();
+    records
+        .moves
+        .iter()
+        .map(|entry| &*entry.record)
+        .filter(|record| {
+            let id = record.move_id.as_str();
+            is_forgettable(record)
+                && !named.contains(id)
+                && !latest.contains(id)
+                && !keep.contains(id)
+        })
+        .collect()
+}
+
+/// Whether the move is over on this host and the other one is known to hold
+/// its outcome, or would get the same answer without the record.
+fn is_forgettable(record: &MoveRecord) -> bool {
+    if record.notice_epoch.is_some() && !record.peer_acknowledged {
+        return false;
+    }
+    match record.role {
+        MoveRole::Source => match record.step {
+            MoveStep::Away => record.peer_acknowledged,
+            MoveStep::RolledBack => record.peer_acknowledged || record.sent.is_none(),
+            MoveStep::TakenBack => true,
+            _ => false,
+        },
+        MoveRole::Target => match record.outcome {
+            // A target asked about a move it does not know revokes it.
+            Some(MoveOutcome::Revoked) => true,
+            // Forgotten before its source knows of the commit, this move
+            // would be answered as revoked and run on both hosts.
+            Some(MoveOutcome::Committed) => {
+                record.peer_acknowledged
+                    && record.notice_epoch.is_none()
+                    && matches!(
+                        record.step,
+                        MoveStep::Running | MoveStep::NeedsAttention | MoveStep::StartFailed
+                    )
+            }
+            None => false,
+        },
+    }
+}
+
+/// Whether every later question about the move is answered alike with and
+/// without the record, so it may go before it is old.
+fn same_answer_without(record: &MoveRecord) -> bool {
+    match record.role {
+        MoveRole::Source => record.step == MoveStep::RolledBack,
+        MoveRole::Target => record.outcome == Some(MoveOutcome::Revoked),
+    }
+}
+
 fn refuse_unreadable(snapshot: &Snapshot, id: &str) -> io::Result<()> {
     let unreadable = snapshot.rejected.iter().any(|line| {
         line.text.contains(id)

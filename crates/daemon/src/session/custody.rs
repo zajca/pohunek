@@ -855,6 +855,7 @@ impl SessionRegistry {
         }
         self.sweep_plan_areas().await;
         self.expire_incoming_moves(None).await;
+        self.prune_move_records().await;
         for record in records {
             let move_id = record.move_id.clone();
             let settled = self.settle_move(record).await;

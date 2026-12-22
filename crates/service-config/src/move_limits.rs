@@ -11,6 +11,8 @@
 //! stream_idle_timeout_ms = 30000                   # silence that ends a part stream
 //! retry_initial_ms = 5000                          # first wait before a peer is asked again
 //! retry_max_ms = 300000                            # longest wait between two asks
+//! record_max_age_days = 90                         # a settled move is recorded this long
+//! max_records = 1000                               # move records kept at most
 //! ```
 
 // Rust guideline compliant 2026-12-22
@@ -27,6 +29,10 @@ const MAX_MOVE_LIMIT_BYTES: u64 = 1 << 40;
 const MIN_MOVE_LIMIT_BYTES: u64 = 1 << 20;
 /// Smallest and largest accepted `move.max_age_days`.
 const AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=365;
+/// Smallest and largest accepted `move.record_max_age_days`.
+const RECORD_AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=3650;
+/// Smallest and largest accepted `move.max_records`.
+const RECORDS: std::ops::RangeInclusive<u64> = 10..=100_000;
 /// Smallest and largest accepted `move.git_timeout_ms`.
 const GIT_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
 
@@ -54,6 +60,10 @@ pub struct MoveLimits {
     pub retry_initial: Duration,
     /// Longest wait between two asks; the wait doubles up to it.
     pub retry_max: Duration,
+    /// Age after which a settled move is no longer recorded.
+    pub record_max_age: Duration,
+    /// Move records above which the oldest harmless ones are forgotten early.
+    pub max_records: u64,
 }
 
 /// The limits of a host whose `service.toml` names none: a part fits a large
@@ -67,6 +77,8 @@ pub const DEFAULT_MOVE_LIMITS: MoveLimits = MoveLimits {
     stream_idle_timeout: Duration::from_secs(30),
     retry_initial: Duration::from_secs(5),
     retry_max: Duration::from_mins(5),
+    record_max_age: Duration::from_secs(90 * SECONDS_PER_DAY),
+    max_records: 1000,
 };
 
 /// The optional `[move]` table: a key is omitted while it equals its default.
@@ -100,6 +112,16 @@ pub(crate) struct RawMoveLimits {
         skip_serializing_if = "is_default_retry_max"
     )]
     retry_max_ms: u64,
+    #[serde(
+        default = "default_record_age",
+        skip_serializing_if = "is_default_record_age"
+    )]
+    record_max_age_days: u64,
+    #[serde(
+        default = "default_records",
+        skip_serializing_if = "is_default_records"
+    )]
+    max_records: u64,
 }
 
 impl RawMoveLimits {
@@ -120,6 +142,8 @@ impl RawMoveLimits {
             stream_idle_timeout_ms: default_idle() + 1,
             retry_initial_ms: default_retry_initial() + 1,
             retry_max_ms: default_retry_max() + 1,
+            record_max_age_days: default_record_age() + 1,
+            max_records: default_records() + 1,
         }
     }
 
@@ -151,6 +175,12 @@ impl RawMoveLimits {
                 self.retry_max_ms,
                 self.retry_initial_ms..=*RETRY_MS.end(),
             ),
+            (
+                "move.record_max_age_days",
+                self.record_max_age_days,
+                RECORD_AGE_DAYS,
+            ),
+            ("move.max_records", self.max_records, RECORDS),
         ] {
             if !range.contains(&value) {
                 return Err(ConfigError::OutOfRange {
@@ -170,6 +200,8 @@ impl RawMoveLimits {
             stream_idle_timeout: Duration::from_millis(self.stream_idle_timeout_ms),
             retry_initial: Duration::from_millis(self.retry_initial_ms),
             retry_max: Duration::from_millis(self.retry_max_ms),
+            record_max_age: Duration::from_secs(self.record_max_age_days * SECONDS_PER_DAY),
+            max_records: self.max_records,
         })
     }
 }
@@ -191,6 +223,8 @@ impl From<MoveLimits> for RawMoveLimits {
             stream_idle_timeout_ms: millis(limits.stream_idle_timeout),
             retry_initial_ms: millis(limits.retry_initial),
             retry_max_ms: millis(limits.retry_max),
+            record_max_age_days: limits.record_max_age.as_secs() / SECONDS_PER_DAY,
+            max_records: limits.max_records,
         }
     }
 }
@@ -219,6 +253,12 @@ fn default_retry_initial() -> u64 {
 }
 fn default_retry_max() -> u64 {
     millis(DEFAULT_MOVE_LIMITS.retry_max)
+}
+fn default_record_age() -> u64 {
+    DEFAULT_MOVE_LIMITS.record_max_age.as_secs() / SECONDS_PER_DAY
+}
+fn default_records() -> u64 {
+    DEFAULT_MOVE_LIMITS.max_records
 }
 
 #[expect(
@@ -276,4 +316,18 @@ fn is_default_retry_initial(value: &u64) -> bool {
 )]
 fn is_default_retry_max(value: &u64) -> bool {
     *value == default_retry_max()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_record_age(value: &u64) -> bool {
+    *value == default_record_age()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_records(value: &u64) -> bool {
+    *value == default_records()
 }

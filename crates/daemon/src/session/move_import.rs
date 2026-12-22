@@ -47,8 +47,8 @@ use crate::checkpoint::{
 use crate::runtime::environment::effective_variable;
 use crate::store::{
     CommitRefusal, CommitResult, Custody, DesiredState, LaunchCheckout, MoveOutcome, MoveRecord,
-    MoveRole, PostCreate, ResumeBinding, RuntimeRecord, SessionRecord, StoredInputRules,
-    WorktreeBinding, WorktreeStatus, STORE_SCHEMA_VERSION,
+    MoveRole, PostCreate, ResumeBinding, RuntimeRecord, SessionRecord, StoreMutation,
+    StoredInputRules, WorktreeBinding, WorktreeStatus, STORE_SCHEMA_VERSION,
 };
 use crate::worktree::latest_incoming;
 
@@ -1111,6 +1111,37 @@ impl SessionRegistry {
         record.reason = reason;
         record.updated_at = timestamp_now();
         self.commit_move_step(None, &record).await
+    }
+
+    /// Forgets the move records that are old or too many, and that no host
+    /// will ask about. A record whose conversation is still put away stays.
+    pub(crate) async fn prune_move_records(&self) {
+        if self.inner.store.is_none() {
+            return;
+        }
+        let limits = self.inner.config.move_limits;
+        let held = self.moves_with_an_archive().await;
+        let aged = move |updated_at: &str| {
+            OffsetDateTime::parse(updated_at, &Rfc3339)
+                .is_ok_and(|changed| OffsetDateTime::now_utc() - changed > limits.record_max_age)
+        };
+        let max = usize::try_from(limits.max_records).unwrap_or(usize::MAX);
+        let _persist = self.inner.persist_lock.lock().await;
+        match self
+            .with_store(move |store| store.prune_moves(aged, max, &held))
+            .await
+        {
+            Ok(StoreMutation::Synced(gone)) if gone.is_empty() => {}
+            Ok(StoreMutation::Synced(gone)) => {
+                tracing::info!(count = gone.len(), "settled move records were forgotten");
+            }
+            Ok(StoreMutation::CommittedDurabilityUncertain { error, .. }) => {
+                tracing::warn!(%error, "forgetting move records may not be on disk yet");
+            }
+            Err(error) => {
+                tracing::warn!(code = %error.code, "settled move records were not forgotten");
+            }
+        }
     }
 
     /// Revokes every incoming move that got no answer for the age limit of

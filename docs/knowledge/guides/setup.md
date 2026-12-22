@@ -229,7 +229,10 @@ conversation file), `max_move_bytes = 4294967296` (one move),
 `retry_max_ms = 300000` (`100..=86400000`, the waits between asking the other
 host of a move for an answer it owes, doubling from the first to the second) and
 `stream_idle_timeout_ms = 30000` (`1000..=3600000`, silence that ends a part
-stream). A byte limit is `1048576..=1099511627776`, and
+stream), `record_max_age_days = 90` (`1..=3650`, how long a settled move stays
+recorded once the other host is known to hold its outcome; an unacknowledged one
+is never forgotten) and `max_records = 1000` (`10..=100000`; above it the oldest
+revoked and rolled back moves are forgotten early). A byte limit is `1048576..=1099511627776`, and
 each of the three is at least the one before it. The writer omits a key while
 it equals its default, so a previous release still reads the file.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how
