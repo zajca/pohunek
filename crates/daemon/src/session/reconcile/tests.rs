@@ -5495,8 +5495,7 @@ mod supervision {
     use time::format_description::well_known::Rfc3339;
     use time::OffsetDateTime;
 
-    /// Bound on the parked hook of the hook scenario; the scenario kills
-    /// the hook long before it, so only a hung test ever reaches it.
+    /// Bound on the parked hook scenario's hook; only a hung test reaches it.
     const HOOK_RUN_BOUND: Duration = Duration::from_secs(60);
 
     /// Sweep grace of the fixtures; short so a `SIGKILL` fallback stays fast.
@@ -5506,6 +5505,7 @@ mod supervision {
     const FIXTURE_TMP_ROOT: &str = "cache/session-tmp";
     use super::hermetic_shell;
     use pohunek_test_support::wait::{guard, HANG_GUARD};
+    mod startup_retire;
 
     struct Fixture {
         root: crate::test_support::ScopedDir,

@@ -12,6 +12,7 @@ pub(crate) mod environment;
 mod launcher;
 pub mod lifecycle;
 pub mod manager_path;
+pub(crate) mod retirement;
 
 pub use client::{
     DataStream, DimensionUpdate, ExchangeDeadlines, ExchangeOrder, ExchangePhase, SentAt,

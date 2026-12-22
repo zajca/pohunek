@@ -142,7 +142,7 @@ use reconcile::LossClassification;
 mod agent_label;
 mod attach;
 pub(crate) mod attention_isolation;
-mod background;
+pub(crate) mod background;
 mod claim;
 mod conflict_stop;
 use conflict_stop::CommittedStop;
