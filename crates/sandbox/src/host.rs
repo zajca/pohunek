@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 /// programs that an `AppArmor` profile allows.
 const APPARMOR_RESTRICTION: &str = "proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 /// Release string of the running kernel.
+/// The profile the remedy names, which the CI scenario loads as it is.
+const APPARMOR_PROFILE: &str = include_str!("../apparmor/bwrap");
 const KERNEL_RELEASE: &str = "proc/sys/kernel/osrelease";
 
 /// A processor vendor that has a CPU template.
@@ -86,11 +88,10 @@ pub fn jail_refusal(root: &Path, failure: &str) -> (String, String) {
                  (kernel.apparmor_restrict_unprivileged_userns=1) and bubblewrap could not make \
                  a jail: {failure}"
             ),
-            "Allow bubblewrap alone: save \
-             'abi <abi/4.0>,\ninclude <tunables/global>\n\
-             profile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' \
-             as /etc/apparmor.d/bwrap and run: sudo apparmor_parser -r /etc/apparmor.d/bwrap"
-                .to_owned(),
+            format!(
+                "Allow bubblewrap alone: save '{APPARMOR_PROFILE}' as /etc/apparmor.d/bwrap \
+                 and run: sudo apparmor_parser -r /etc/apparmor.d/bwrap"
+            ),
         )
     } else {
         (

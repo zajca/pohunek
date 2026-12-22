@@ -27,7 +27,7 @@ inputs:
     default: restore
   item:
     description: >-
-      Restore phase: `mold`, `zig`, `uv`, `nextest`, `systemd-oomd`, or
+      Restore phase: `mold`, `zig`, `uv`, `sandbox-vm`, `nextest`, `systemd-oomd`, or
       `npm:<project dir>` (e.g. `npm:compat/pi/npm`).
     required: false
     default: ""
@@ -108,7 +108,7 @@ runs:
         esac
 
     # The one place a key is built. Each item's key holds exactly the pins
-    # that select its bytes: mold/zig/uv version and sha, the nextest
+    # that select its bytes: mold/zig/uv/sandbox-vm version and sha, the nextest
     # version, the runner image for the systemd-oomd .deb set (the set must
     # match the image's systemd), and the lock hash, Node major and scripts
     # mode of an npm tree. The runner image and the Node major are read in
@@ -127,7 +127,7 @@ runs:
         fail() { echo "::error::pinned-cache: $*" >&2; exit 1; }
         stash_root="${RUNNER_TEMP:?}/pinned-cache"
         case "$ITEM" in
-          mold|zig|uv)
+          mold|zig|uv|sandbox-vm)
             [ -n "$VERSION" ] && [ -n "$SHA256" ] || fail "item $ITEM needs inputs 'version' and 'sha256'"
             slug="$ITEM"
             pins="${VERSION}-${SHA256}"

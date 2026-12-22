@@ -66,6 +66,23 @@ impl Host {
 
     /// Like [`Host::set_up`], with `ramdisk` in place of the helper's.
     fn set_up_with(ramdisk: Option<&[u8]>) -> Option<Self> {
+        let (directory, provider) = Self::unprepared(ramdisk)?;
+        let missing = provider.probe();
+        assert!(
+            matches!(&missing, Readiness::Missing { what, .. } if what.contains("not set up")),
+            "{missing:?}"
+        );
+        provider.setup().expect("setup checks the CPU template");
+        let ready = provider.probe();
+        assert!(matches!(ready, Readiness::Ready { .. }), "{ready:?}");
+        Some(Self {
+            directory,
+            provider,
+        })
+    }
+
+    /// The provider before its setup, and the directory of its files.
+    fn unprepared(ramdisk: Option<&[u8]>) -> Option<(TempDir, Firecracker)> {
         let (Some(monitor), Some(helper), Some(kernel), Some(rootfs), Some(guest), Some(binary)) = (
             std::env::var_os(MONITOR),
             std::env::var_os(HELPER),
@@ -100,18 +117,7 @@ impl Host {
                 root_disk: artifact(rootfs.into()),
             },
         };
-        let missing = provider.probe();
-        assert!(
-            matches!(&missing, Readiness::Missing { what, .. } if what.contains("not set up")),
-            "{missing:?}"
-        );
-        provider.setup().expect("setup checks the CPU template");
-        let ready = provider.probe();
-        assert!(matches!(ready, Readiness::Ready { .. }), "{ready:?}");
-        Some(Self {
-            directory,
-            provider,
-        })
+        Some((directory, provider))
     }
 
     fn session_disk(&self, instance: &str) -> PathBuf {
@@ -481,16 +487,31 @@ fn a_guest_that_cannot_run_the_program_says_why() {
     assert!(!shown.contains("ran\r"), "{shown:?}");
 }
 
+/// The vendor and model of this computer's processor, as the kernel names them.
+fn processor() -> String {
+    let info = std::fs::read_to_string("/proc/cpuinfo").expect("read the processor");
+    ["vendor_id", "model name"]
+        .map(|key| {
+            info.lines()
+                .find(|line| line.starts_with(key))
+                .and_then(|line| line.split_once(':'))
+                .map_or("an unnamed processor", |(_, value)| value.trim())
+        })
+        .join(" ")
+}
+
 #[test]
 fn a_launch_without_an_effective_cpu_template_ends_before_the_session_disk_is_mounted() {
     // Intel's template leaves SVM visible on AMD, which makes it a template
     // that does nothing there.
     if Vendor::of_this_processor() != Some(Vendor::Amd) {
-        assert!(
-            std::env::var_os(REQUIRE).is_none(),
-            "this host must run every machine scenario, and this one needs AMD"
+        // No processor setting of this scenario applies elsewhere, so it is not
+        // a failure of a required run.
+        eprintln!(
+            "SKIPPED a_launch_without_an_effective_cpu_template on {}: its template that does \
+             nothing is Intel's on an AMD processor",
+            processor()
         );
-        eprintln!("SKIPPED, needs an AMD processor to run with another vendor's template");
         return;
     }
     let Some(host) = Host::set_up() else {
@@ -832,5 +853,31 @@ fn an_instance_runs_once_and_is_stopped_or_reaped_from_outside() {
     assert_eq!(
         host.provider.reap(&never).expect("reap the unknown"),
         ReapOutcome::Gone
+    );
+}
+
+/// Run on its own by the CI job of an `AppArmor` host, before the profile the
+/// remedy names is loaded.
+#[test]
+#[ignore = "needs a host that AppArmor keeps from making user namespaces, and no profile for bubblewrap"]
+fn a_host_that_apparmor_restricts_is_missing_with_the_step_that_fixes_it() {
+    let restriction =
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .expect("this host has the AppArmor restriction switch");
+    assert_eq!(restriction.trim(), "1", "the restriction is off here");
+    let (_directory, provider) = Host::unprepared(None).expect("the host files are named");
+    let state = provider.probe();
+    let Readiness::Missing { what, remedy } = &state else {
+        panic!("the provider must not be ready: {state:?}");
+    };
+    println!("what: {what}\nremedy: {remedy}");
+    assert!(
+        what.contains("apparmor_restrict_unprivileged_userns=1"),
+        "{what}"
+    );
+    assert!(
+        remedy.contains(include_str!("../apparmor/bwrap"))
+            && remedy.contains("apparmor_parser -r /etc/apparmor.d/bwrap"),
+        "{remedy}"
     );
 }

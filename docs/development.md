@@ -382,6 +382,15 @@ The jobs form one graph:
   `tests (heavy N/3, PTY + Hermes)` jobs run one part each.
 - Every remaining test, lint, doc and package job runs beside them, and
   `test selection verdict` aggregates the run.
+- `sandbox VM scenarios` boots the sandbox's machines on an `ubuntu-24.04`
+  runner with KVM. A pull request runs it when its diff selects the
+  `sandbox_vm` paths filter; pushes, schedules and dispatches always run it. It
+  boots the files `scripts/sandbox-vm.pin.toml` pins, uses the distribution's
+  bubblewrap, first requires the provider to report the image's `AppArmor`
+  restriction, then loads `crates/sandbox/apparmor/bwrap` and runs every
+  scenario with `POHUNEK_SANDBOX_E2E=1`, so a scenario that cannot run fails.
+  The runner's bubblewrap binds by path only; the way that binds an opened file
+  is not run there.
 
 A narrowed pull request therefore starts two test-selection jobs (`test
 selection` and the verdict) and no separate coverage-check job: the check lives

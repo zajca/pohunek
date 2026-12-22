@@ -9,7 +9,6 @@
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
 # raised: crates/cli/src/commands/session.rs 5035 #2917 the warning kind label gains the untested runtime version row
 # raised: crates/cli/src/service/engine_tests.rs 13440 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439
-# raised: crates/daemon/src/integration/worker_hook_tests.rs 8571 #2929 the fixture literal names the sandbox launch and the sandbox scenarios are a module of their own
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3456 #2929 the connect error classification covers the refused sandbox launch
@@ -18,7 +17,6 @@
 # raised: crates/daemon/tests/package_methods.rs 7087 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end
 # raised: crates/protocol/src/session.rs 5430 #423 SessionRuntime, the wire type that records a loss, gains the two loss stamp fields; #424 SessionInfo gains the note state and the resume params gain the opt-out, and the state documents the answer of an unusable template; #2917 SessionWarningKind gains the runtime_version_untested variant
 # raised: crates/protocol/tests/roundtrip.rs 6951 #2917 the roundtrip fixture carries the untested warning kind
-# raised: crates/session-worker/src/server.rs 11201 #2929 the initialize path calls the sandbox module, which holds the logic
 crates/cli-daemon-tests/tests/claude_package.rs 6306
 crates/cli-daemon-tests/tests/codex_package.rs 5535
 crates/cli-daemon-tests/tests/hermes_package.rs 3947
