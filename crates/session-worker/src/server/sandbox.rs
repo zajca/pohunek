@@ -11,7 +11,7 @@ use pohunek_worker_protocol::{
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 
 use super::{control_error_message, Shared};
 use crate::journal::{Attestation, SandboxRecord};
@@ -141,6 +141,9 @@ pub(super) fn record(initialize: &Initialize) -> Option<SandboxRecord> {
 /// Where one supervisor confirms its launch; removed when dropped.
 pub(super) struct Confirmations {
     listener: UnixListener,
+    /// The same socket, asked directly: what is queued is returned even before
+    /// the runtime has noticed it.
+    queued: std::os::unix::net::UnixListener,
     pub(super) path: PathBuf,
 }
 
@@ -164,9 +167,18 @@ pub(super) fn listen(control_socket: &Path) -> Result<Confirmations, ControlErro
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
         _ => {}
     }
-    let listener = UnixListener::bind(&path).map_err(failed)?;
+    let queued = std::os::unix::net::UnixListener::bind(&path).map_err(failed)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(failed)?;
-    Ok(Confirmations { listener, path })
+    queued.set_nonblocking(true).map_err(failed)?;
+    let listener = queued
+        .try_clone()
+        .and_then(UnixListener::from_std)
+        .map_err(failed)?;
+    Ok(Confirmations {
+        listener,
+        queued,
+        path,
+    })
 }
 
 fn refusal(code: ControlCode, message: &str) -> ControlError {
@@ -181,14 +193,19 @@ pub(super) async fn confirm(
     pty: &PtyOwner,
 ) -> Result<(), ControlError> {
     let supervisor = pty.identity().pid;
-    let outcome = tokio::time::timeout(CONFIRM_DEADLINE, hear(&confirmations.listener, supervisor))
-        .await
-        .unwrap_or_else(|_elapsed| {
-            Err(refusal(
-                ControlCode::SandboxUnavailable,
-                "the sandbox did not confirm its launch in time",
-            ))
-        });
+    let outcome = tokio::time::timeout(
+        CONFIRM_DEADLINE,
+        hear(&confirmations, supervisor, || {
+            super::process_start(supervisor).is_ok()
+        }),
+    )
+    .await
+    .unwrap_or_else(|_elapsed| {
+        Err(refusal(
+            ControlCode::SandboxUnavailable,
+            "the sandbox did not confirm its launch in time",
+        ))
+    });
     let _ = shared.sandbox_outcome.set(outcome.clone());
     if outcome.is_err() {
         let (grace, kill_reap) = {
@@ -202,52 +219,75 @@ pub(super) async fn confirm(
 }
 
 /// The supervisor's confirmation. Only its own process is heard.
-async fn hear(listener: &UnixListener, supervisor: u32) -> Result<(), ControlError> {
-    let ended = || {
-        refusal(
-            ControlCode::SandboxUnavailable,
-            "the sandbox supervisor ended without confirming its launch",
-        )
-    };
-    loop {
-        let accepted = tokio::time::timeout(CHILD_POLL, listener.accept()).await;
-        let stream = match accepted {
-            Ok(Ok((stream, _))) => stream,
-            Ok(Err(_)) => return Err(ended()),
-            Err(_elapsed) => {
-                if super::process_start(supervisor).is_err() {
-                    return Err(ended());
+///
+/// A supervisor may say why it failed and end at once, so what is queued is
+/// read before its end is reported.
+async fn hear(
+    confirmations: &Confirmations,
+    supervisor: u32,
+    runs: impl Fn() -> bool,
+) -> Result<(), ControlError> {
+    while runs() {
+        match tokio::time::timeout(CHILD_POLL, confirmations.listener.accept()).await {
+            Ok(Ok((stream, _))) => {
+                if let Some(outcome) = answer(stream, supervisor).await {
+                    return outcome;
                 }
-                continue;
             }
-        };
-        let own = stream
-            .peer_cred()
-            .ok()
-            .and_then(|credentials| credentials.pid())
-            .and_then(|pid| u32::try_from(pid).ok())
-            == Some(supervisor);
-        if !own {
-            continue;
+            Ok(Err(_)) => return Err(ended()),
+            Err(_elapsed) => {}
         }
-        let limit = u64::try_from(MAX_SANDBOX_CONFIRMATION_BYTES).unwrap_or(u64::MAX);
-        let mut line = String::new();
-        BufReader::new(stream.take(limit))
-            .read_line(&mut line)
-            .await
-            .map_err(|_unread| ended())?;
-        return match serde_json::from_str(&line) {
-            Ok(SandboxConfirmation::Ready) => Ok(()),
-            Ok(SandboxConfirmation::Unavailable { what, remedy }) => Err(refusal(
-                ControlCode::SandboxUnavailable,
-                &format!("{what}. {remedy}"),
-            )),
-            Ok(SandboxConfirmation::NotApplied { reason }) => {
-                Err(refusal(ControlCode::SandboxNotApplied, &reason))
-            }
-            Err(_malformed) => Err(ended()),
-        };
     }
+    while let Ok((stream, _)) = confirmations.queued.accept() {
+        let stream = stream
+            .set_nonblocking(true)
+            .and_then(|()| UnixStream::from_std(stream))
+            .map_err(|_unusable| ended())?;
+        if let Some(outcome) = answer(stream, supervisor).await {
+            return outcome;
+        }
+    }
+    Err(ended())
+}
+
+fn ended() -> ControlError {
+    refusal(
+        ControlCode::SandboxUnavailable,
+        "the sandbox supervisor ended without confirming its launch",
+    )
+}
+
+/// What the connection says, or `None` when it is not the supervisor's.
+async fn answer(stream: UnixStream, supervisor: u32) -> Option<Result<(), ControlError>> {
+    let own = stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid())
+        .and_then(|pid| u32::try_from(pid).ok())
+        == Some(supervisor);
+    if !own {
+        return None;
+    }
+    let limit = u64::try_from(MAX_SANDBOX_CONFIRMATION_BYTES).unwrap_or(u64::MAX);
+    let mut line = String::new();
+    if BufReader::new(stream.take(limit))
+        .read_line(&mut line)
+        .await
+        .is_err()
+    {
+        return Some(Err(ended()));
+    }
+    Some(match serde_json::from_str(&line) {
+        Ok(SandboxConfirmation::Ready) => Ok(()),
+        Ok(SandboxConfirmation::Unavailable { what, remedy }) => Err(refusal(
+            ControlCode::SandboxUnavailable,
+            &format!("{what}. {remedy}"),
+        )),
+        Ok(SandboxConfirmation::NotApplied { reason }) => {
+            Err(refusal(ControlCode::SandboxNotApplied, &reason))
+        }
+        Err(_malformed) => Err(ended()),
+    })
 }
 
 /// What a repeated initialize of a started worker answers: the outcome of the
@@ -263,4 +303,44 @@ pub(super) fn earlier_outcome(shared: &Shared) -> Result<(), ControlError> {
             true,
         ))
     })
+}
+
+// The peer of a closed connection still has its process id on Linux only, and
+// only there does a sandbox run.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_reason_of_a_supervisor_that_already_ended_is_still_heard() {
+        let directory = pohunek_test_support::tempdir().expect("private directory");
+        let confirmations = listen(&directory.path().join("c.sock")).expect("listen");
+        let say = || {
+            let mut stream =
+                std::os::unix::net::UnixStream::connect(&confirmations.path).expect("connect");
+            let mut line = serde_json::to_vec(&SandboxConfirmation::Unavailable {
+                what: "the disk is full".to_owned(),
+                remedy: "Free space".to_owned(),
+            })
+            .expect("encode");
+            line.push(b'\n');
+            stream.write_all(&line).expect("send");
+        };
+        let this_process = std::process::id();
+
+        // Queued and closed before anyone listens for it, by a process that is
+        // said to have ended.
+        say();
+        let heard = hear(&confirmations, this_process, || false).await;
+        let message = heard.expect_err("a refusal").message;
+        assert!(message.contains("the disk is full"), "{message}");
+
+        // Another process than the supervisor is still not heard.
+        say();
+        let heard = hear(&confirmations, this_process + 1, || false).await;
+        let message = heard.expect_err("a refusal").message;
+        assert!(message.contains("without confirming"), "{message}");
+    }
 }

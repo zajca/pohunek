@@ -5,7 +5,7 @@ the supervisor role `run`. Setup checks the SHA-256 of every host file and that
 KVM applies the CPU template of the processor vendor; a launch compares each
 file's stamp. The supervisor lets the guest go on only after its report shows
 neither SVM nor VMX. Nothing starts a sandboxed session yet. The Intel template
-has not run on an Intel processor.
+has run on an Intel processor in CI, where the guest reported neither bit.
 
 A file the launch opened and checked reaches the jail bound by its descriptor
 (bubblewrap with `--ro-bind-fd`), and otherwise bound by its path under
