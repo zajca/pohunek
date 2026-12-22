@@ -187,13 +187,47 @@ ends the call with the outcome-unknown error while the daemon rolls back: check
 
 A repository's hook scripts (`.pohunek/hooks/<event>` and the legacy
 `.pohunek/setup`, which counts as `post-create`) run only once the owner allows
-them for the project: `pohunek project hooks allow <project>`, in a terminal on
-the host outside every pohunek session. Host scripts need no permission.
+their content for the project. Host scripts need no answer.
 
-- The permission names each script by event and SHA-256 of its content, so a
-  changed, new or moved script is off until allowed again. `allow` adds to the
-  permission; `revoke` clears it. `project rm` drops it.
-- The decision is taken when the hook fires, so it also reaches running
+### The question
+
+`session new`, `session resume` and `pohunek assistant` in a terminal on the
+host, outside every pohunek session, show the new and changed scripts and take
+one key: `y` runs them, `n` starts without them, `v` shows what was cut, Ctrl-C
+cancels with nothing started. Enter and other keys do nothing. After two minutes
+without a key the start goes on as one without a terminal. One answer covers
+every script shown, also those this session cannot fire. A `no` is kept until
+the content changes. Where the host requires `post-create` and the start would
+run it, the question says so, and `n` starts nothing and keeps no answer. The first ten lines of a script are shown, each cut at 200 characters.
+
+The daemon asks before the start makes anything: no hook has run and no branch,
+checkout or session exists. A script that exists only once checked out (rewritten
+by a filter or line-end conversion, a link out of the tree, written by
+`pre-create`) is asked about after the checkout, which is then removed; a new
+branch of that start stays.
+
+### Starts that cannot ask
+
+Without a terminal, with `--json`, with `--host`, from inside a session or from
+an owner's shell, and on `session recover`, the start goes on without the
+unanswered scripts and carries a `hook` warning: `Repository scripts are off
+until you allow them: <events>.`, with the command that answers. The attach
+menu shows that line in its dialog. A script changed under a running session is
+skipped with a log line; a removal whose `pre-remove` or `post-remove` is off
+succeeds and warns.
+
+### One command
+
+`pohunek project hooks <project> [--checkout DIR | --commit REV]` shows every
+script with its state. In a terminal it asks (`y` allows all shown, `n` turns
+them off, Ctrl-C keeps the answers); without one it only shows; `--yes` allows.
+`project rm` drops the answers.
+
+### Rules
+
+- An answer names each script by event and SHA-256 of its content, so a
+  changed, new or moved script is unanswered.
+- The decision is taken again when the hook fires, so it also reaches running
   sessions. The daemon reads the script once and runs those bytes with
   `sh -c`: `$0` is the script's path and `BASH_SOURCE` is empty.
 - An allowed script that runs other files of the checkout (`make`,
@@ -202,20 +236,26 @@ the host outside every pohunek session. Host scripts need no permission.
   created from (`--repo`, else the project's main checkout), which may be a
   linked worktree; the other events are read from the session's worktree or
   directory. Allow such a script with `--checkout` of that repository.
-- A plain folder that belongs to no project cannot allow its scripts.
-- `session new` announces off scripts, with each command to run, and again only
-  when the set of off scripts changes. A start from inside a session neither
-  shows the notice nor uses it up.
-- A required `post-create` whose script is off fails the create with
-  `hook_required_not_allowed` before any `post-create` script runs; the branch
-  is kept, so `git worktree add --detach <dir> <branch>` gives a checkout to
-  read and allow it from, and the create can be retried.
-- Git's own hooks, filters and textconv drivers do not depend on the
-  permission.
+- Scripts in a folder without a git repository, larger than 64 KiB, containing
+  a NUL byte or starting with `-` or `+` never run. Use a host script, or `git
+  init` for a plain folder.
+- A required `post-create` that may not run fails the create with
+  `hook_required_not_allowed` before any `post-create` script runs; the message
+  names `pohunek project hooks <project> --commit <commit>`.
+- Git's own hooks, filters and textconv drivers do not depend on the answers.
+
+### Upgrade
+
+At the first start of a daemon over an older store, the scripts in use are
+allowed without a question: the last 64 script changes in the history of the
+base branches, every worktree and session directory, and the main checkout.
+Versions only on an unmerged branch without a checkout and sessions started with
+`--no-repo-hooks` are left out. The daemon serves no client until this ended;
+it takes at most 20 seconds.
 
 A checkout carries its own hook layer, so a pull-request head started with
-`--base-branch refs/pull/<n>/head` runs those of them whose content the
-project's permission already names. `pohunek
+`--base-branch refs/pull/<n>/head` runs those of them whose content is already
+allowed. `pohunek
 session new --no-repo-hooks` (`skip_repo_hooks` on `session.new`) runs none of
 the repository layer, neither `.pohunek/hooks/<event>` nor the legacy
 `.pohunek/setup`, for any event of that session and for its whole life:
