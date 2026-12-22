@@ -71,11 +71,15 @@ use tracing::warn;
 
 use pohunek_native_session::{NativeReferenceProvenance, NativeSessionLaunch, SessionRefKind};
 
+mod custody;
 mod dry_run;
 mod launch_pin;
 mod legacy_binding;
 #[cfg(test)]
 mod lib_tests;
+mod moves;
+#[cfg(test)]
+mod moves_tests;
 mod profile_revision;
 mod project_id;
 mod rejected;
@@ -86,9 +90,13 @@ mod shape_guard;
 #[cfg(test)]
 mod legacy_binding_tests;
 
+pub use custody::Custody;
 pub use dry_run::{DryRun, DryRunState};
 pub use launch_pin::LaunchPin;
 pub use legacy_binding::RecoveryOutcome;
+pub use moves::{
+    CommitRefusal, CommitResult, MoveOutcome, MoveRecord, MoveRequester, MoveRole, ResolveResult,
+};
 pub use profile_revision::{ProfileRevision, PROFILE_REVISION_BYTES};
 pub use project_id::project_id;
 pub use schema::{
@@ -806,6 +814,12 @@ pub struct SessionRecord {
     /// a session recorded before schema 22.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_process: Option<WorkerProcess>,
+    /// Which host owns the session. Absent for a session this host has owned
+    /// since it was created. Only [`Store::record_custody`],
+    /// [`Store::replace_custody`] and [`Store::commit_move`] change it; every other write keeps what the store
+    /// holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<Box<Custody>>,
 }
 
 /// A process by id and start identity within one boot, so a recycled id never
@@ -874,6 +888,7 @@ enum Record {
     Resume(Box<ResumeBinding>),
     Worktree(WorktreeBinding),
     Project(ProjectRecord),
+    Move(Box<MoveRecord>),
 }
 
 type StoreRecords = (
@@ -881,6 +896,7 @@ type StoreRecords = (
     Vec<WorktreeBinding>,
     Vec<ProjectRecord>,
     Vec<SessionRecord>,
+    Vec<MoveRecord>,
 );
 
 enum MetadataWriteOutcome {
@@ -982,15 +998,17 @@ struct Records {
     worktrees: Vec<Entry<WorktreeBinding>>,
     projects: Vec<Entry<ProjectRecord>>,
     sessions: Vec<Entry<SessionRecord>>,
+    moves: Vec<Entry<MoveRecord>>,
 }
 
 impl Records {
-    fn from_store_records((resume, worktrees, projects, sessions): StoreRecords) -> Self {
+    fn from_store_records((resume, worktrees, projects, sessions, moves): StoreRecords) -> Self {
         Self {
             resume: resume.into_iter().map(Entry::new).collect(),
             worktrees: worktrees.into_iter().map(Entry::new).collect(),
             projects: projects.into_iter().map(Entry::new).collect(),
             sessions: sessions.into_iter().map(Entry::new).collect(),
+            moves: moves.into_iter().map(Entry::new).collect(),
         }
     }
 }
@@ -1039,7 +1057,7 @@ pub struct Store {
     /// warns once per process rather than on every read.
     warned_rejected: Mutex<std::collections::HashSet<String>>,
     #[cfg(any(test, feature = "test-util"))]
-    fail_parent_sync_after_rename: std::sync::atomic::AtomicBool,
+    fail_parent_sync_after_rename: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-util"))]
     fail_before_rename_countdown: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-util"))]
@@ -1058,7 +1076,7 @@ impl Store {
             memo: Mutex::new(None),
             warned_rejected: Mutex::new(std::collections::HashSet::new()),
             #[cfg(any(test, feature = "test-util"))]
-            fail_parent_sync_after_rename: std::sync::atomic::AtomicBool::new(false),
+            fail_parent_sync_after_rename: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-util"))]
             fail_before_rename_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-util"))]
@@ -1077,8 +1095,14 @@ impl Store {
 
     #[cfg(any(test, feature = "test-util"))]
     pub fn fail_next_parent_sync_after_rename(&self) {
+        self.fail_parent_sync_after_renames(1);
+    }
+
+    /// Reports the next `count` committed rewrites as not surely on disk.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_parent_sync_after_renames(&self, count: usize) {
         self.fail_parent_sync_after_rename
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+            .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1210,12 +1234,13 @@ impl Store {
             if stale_runtime_snapshot(&existing.record, record) {
                 return Ok(SessionWriteOutcome::StaleRuntime);
             }
-            let mut replacement = record.clone();
+            let mut replacement = stored_form(record);
             preserve_newer_native_identity(&existing.record, &mut replacement);
             keep_initial_input_settled(&existing.record, &mut replacement);
+            keep_custody(&existing.record, &mut replacement);
             existing.replace(replacement);
         } else {
-            records.sessions.push(Entry::new(record.clone()));
+            records.sessions.push(Entry::new(stored_form(record)));
         }
         drop_resume_of_terminal_session(&mut records.resume, record);
         match self.write_entries(records, &snapshot)? {
@@ -1266,9 +1291,10 @@ impl Store {
         if *existing.record != *expected {
             return Ok(SessionWriteOutcome::StaleSnapshot);
         }
-        let mut replacement = record.clone();
+        let mut replacement = stored_form(record);
         preserve_newer_native_identity(&existing.record, &mut replacement);
         keep_initial_input_settled(&existing.record, &mut replacement);
+        keep_custody(&existing.record, &mut replacement);
         existing.replace(replacement);
         drop_resume_of_terminal_session(&mut records.resume, record);
         match self.write_entries(records, &snapshot)? {
@@ -1957,6 +1983,9 @@ impl Store {
             sessions: emit_kind(&mut body, records.sessions, |record| {
                 Record::Session(Box::new(record))
             })?,
+            moves: emit_kind(&mut body, records.moves, |record| {
+                Record::Move(Box::new(record))
+            })?,
         };
         for text in rejected {
             body.push_str(text);
@@ -1982,8 +2011,9 @@ impl Store {
             &mut records.resume,
             |binding| Record::Resume(Box::new(binding)),
             |stored| {
-                let (mut resume, worktrees, projects, sessions) = stored;
-                (worktrees.is_empty()
+                let (mut resume, worktrees, projects, sessions, moves) = stored;
+                (moves.is_empty()
+                    && worktrees.is_empty()
                     && projects.is_empty()
                     && sessions.is_empty()
                     && resume.len() == 1)
@@ -1994,8 +2024,9 @@ impl Store {
             &mut records.worktrees,
             Record::Worktree,
             |stored| {
-                let (resume, mut worktrees, projects, sessions) = stored;
-                (resume.is_empty()
+                let (resume, mut worktrees, projects, sessions, moves) = stored;
+                (moves.is_empty()
+                    && resume.is_empty()
                     && projects.is_empty()
                     && sessions.is_empty()
                     && worktrees.len() == 1)
@@ -2006,8 +2037,9 @@ impl Store {
             &mut records.projects,
             Record::Project,
             |stored| {
-                let (resume, worktrees, mut projects, sessions) = stored;
-                (resume.is_empty()
+                let (resume, worktrees, mut projects, sessions, moves) = stored;
+                (moves.is_empty()
+                    && resume.is_empty()
                     && worktrees.is_empty()
                     && sessions.is_empty()
                     && projects.len() == 1)
@@ -2018,12 +2050,26 @@ impl Store {
             &mut records.sessions,
             |record| Record::Session(Box::new(record)),
             |stored| {
-                let (resume, worktrees, projects, mut sessions) = stored;
-                (resume.is_empty()
+                let (resume, worktrees, projects, mut sessions, moves) = stored;
+                (moves.is_empty()
+                    && resume.is_empty()
                     && worktrees.is_empty()
                     && projects.is_empty()
                     && sessions.len() == 1)
                     .then(|| sessions.remove(0))
+            },
+        ) && settle(
+            &self.path,
+            &mut records.moves,
+            |record| Record::Move(Box::new(record)),
+            |stored| {
+                let (resume, worktrees, projects, sessions, mut moves) = stored;
+                (resume.is_empty()
+                    && worktrees.is_empty()
+                    && projects.is_empty()
+                    && sessions.is_empty()
+                    && moves.len() == 1)
+                    .then(|| moves.remove(0))
             },
         );
         let snapshot = settled.then(|| {
@@ -2088,7 +2134,12 @@ impl Store {
         #[cfg(any(test, feature = "test-util"))]
         if self
             .fail_parent_sync_after_rename
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
         {
             return Ok(MetadataWriteOutcome::CommittedDurabilityUncertain(
                 io::Error::other("injected parent directory sync failure"),
@@ -2144,6 +2195,22 @@ fn fs_error_to_io(error: FsError) -> io::Error {
         _ => error.io_kind().unwrap_or(io::ErrorKind::Other),
     };
     io::Error::new(kind, error)
+}
+
+/// Keeps the stored custody through a general record write: a writer that built
+/// its record from an older snapshot must not undo a fence or lower the epoch.
+fn keep_custody(existing: &SessionRecord, replacement: &mut SessionRecord) {
+    if existing.custody.is_some() {
+        replacement.custody.clone_from(&existing.custody);
+    }
+}
+
+/// The form of a record the store writes: `info.custody` is published from the
+/// record's custody and never stored.
+fn stored_form(record: &SessionRecord) -> SessionRecord {
+    let mut record = record.clone();
+    record.info.custody = None;
+    record
 }
 
 /// Drops a pending-initial-input marker that `replacement` would re-add.
@@ -2401,6 +2468,7 @@ fn partition_lines(lines: Vec<schema::ParsedLine<'_>>) -> (StoreRecords, Vec<Rej
     let mut resume = Vec::new();
     let mut worktrees = Vec::new();
     let mut projects = Vec::new();
+    let mut moves = Vec::new();
     let mut sessions = Vec::new();
     let mut rejected = Vec::new();
     for line in lines {
@@ -2440,6 +2508,10 @@ fn partition_lines(lines: Vec<schema::ParsedLine<'_>>) -> (StoreRecords, Vec<Rej
                 worktrees.push(binding);
                 continue;
             }
+            Ok(Record::Move(record)) => {
+                moves.push(*record);
+                continue;
+            }
             Ok(Record::Project(record)) => {
                 projects.push(record);
                 continue;
@@ -2458,7 +2530,7 @@ fn partition_lines(lines: Vec<schema::ParsedLine<'_>>) -> (StoreRecords, Vec<Rej
             decodable,
         });
     }
-    ((resume, worktrees, projects, sessions), rejected)
+    ((resume, worktrees, projects, sessions, moves), rejected)
 }
 
 /// [`partition_lines`] that warns for every skipped line.
@@ -2526,7 +2598,7 @@ fn record_pin(record: &Record) -> Vec<protocol::PackageDigest> {
     match record {
         Record::Session(record) => record.recovery.as_ref().map(pins).unwrap_or_default(),
         Record::Resume(binding) => pins(binding),
-        Record::Worktree(_) | Record::Project(_) => Vec::new(),
+        Record::Worktree(_) | Record::Project(_) | Record::Move(_) => Vec::new(),
     }
 }
 

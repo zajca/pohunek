@@ -42,17 +42,19 @@ use persisted_shape::{
     string_values, unit_values, EnumEntry, Leaves, SnapshotGuard,
 };
 use protocol::{
-    AgentActivity, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource, ProjectSource,
-    RuntimeState, SessionInfo, SessionState, SessionWarningKind, StateSource, SubagentLifecycle,
+    AgentActivity, BackgroundKind, BackgroundStatus, BindingProvenance, CustodyState, CwdSource,
+    HostRef, MoveStep, ProjectSource, RuntimeState, SessionInfo, SessionState, SessionWarningKind,
+    StateSource, SubagentLifecycle,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::schema::{MIGRATIONS, STORE_SCHEMA_VERSION};
 use super::{
-    ActiveAgentOrigin, CreateRequest, DesiredState, LaunchRights, NativeIdentityOrdering,
-    ProjectRecord, Record, ResumeBinding, RuntimeRecord, SessionRecord, SessionTransaction,
-    StoredInputRules, TransactionKind, WorkerProcess, WorktreeBinding, WorktreeStatus,
+    ActiveAgentOrigin, CreateRequest, Custody, DesiredState, LaunchRights, MoveOutcome, MoveRecord,
+    MoveRequester, MoveRole, NativeIdentityOrdering, ProjectRecord, Record, ResumeBinding,
+    RuntimeRecord, SessionRecord, SessionTransaction, StoredInputRules, TransactionKind,
+    WorkerProcess, WorktreeBinding, WorktreeStatus,
 };
 use pohunek_native_session::{
     ExistenceCheckKind, NameMatch, NativeArg, NativeReferenceProvenance, SessionRefKind,
@@ -84,6 +86,7 @@ const SHAPE_SNAPSHOTS: &[(u32, &str)] = &[
     (22, include_str!("fixtures/shape/schema-22.txt")),
     (23, include_str!("fixtures/shape/schema-23.txt")),
     (24, include_str!("fixtures/shape/schema-24.txt")),
+    (25, include_str!("fixtures/shape/schema-25.txt")),
 ];
 
 /// A profile revision: 64 lowercase hex digits.
@@ -322,7 +325,11 @@ fn session_json_with(recovery: &Value) -> Value {
         "active_agent_origin": "reported",
         "create_request": {"id": "req-1", "fingerprint": "v1:0123456789abcdef"},
         "launch_rights": {"owner_equivalent": true, "spawn_profiles": ["worker"]},
-        "worker_process": {"pid": 4242, "start_identity": 987_654_321, "boot_identity": "boot-a"}
+        "worker_process": {"pid": 4242, "start_identity": 987_654_321, "boot_identity": "boot-a"},
+        "custody": {
+            "epoch": 3, "state": "releasing", "move_id": "m-1",
+            "peer": host_json(), "since": "2026-01-01T00:00:01Z"
+        }
     });
     record["info"]["background"] = background_json();
     record["info"]["output_force_closed"] = json!(true);
@@ -330,6 +337,68 @@ fn session_json_with(recovery: &Value) -> Value {
     record["info"]["agent_options"] = json!({"model": "sonnet"});
     record["info"]["skip_repo_hooks"] = json!(true);
     record
+}
+
+fn host_json() -> Value {
+    json!({"host_id": "h-1", "overlay": "netbird", "peer_id": "peer-1", "label": "desk"})
+}
+
+fn move_json() -> Value {
+    json!({
+        "move_id": "m-1",
+        "session_id": "s-1",
+        "role": "source",
+        "epoch_from": 2,
+        "epoch_to": 3,
+        "peer": host_json(),
+        "step": "releasing",
+        "manifest_digest": DIGEST,
+        "reason": "peer unreachable",
+        "requested_by": "owner",
+        "outcome": "committed",
+        "restart_on_rollback": true,
+        "notice_epoch": 4,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:01Z",
+        "peer_acknowledged": true,
+        "schema_version": STORE_SCHEMA_VERSION
+    })
+}
+
+#[expect(
+    clippy::unneeded_field_pattern,
+    reason = "naming every field with `_` is what makes a field change a compile error"
+)]
+fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
+    let MoveRecord {
+        schema_version: _,
+        move_id: _,
+        session_id: _,
+        role,
+        epoch_from: _,
+        epoch_to: _,
+        peer,
+        step,
+        manifest_digest: _,
+        reason: _,
+        requested_by,
+        outcome,
+        restart_on_rollback: _,
+        notice_epoch: _,
+        created_at: _,
+        updated_at: _,
+        peer_acknowledged: _,
+    } = record;
+    let _: &MoveRole = role;
+    let _: &MoveStep = step;
+    let _: &MoveRequester = requested_by;
+    let _: &Option<MoveOutcome> = outcome;
+    let HostRef {
+        host_id: _,
+        overlay: _,
+        peer_id: _,
+        label: _,
+    } = peer;
 }
 
 /// Fails to compile when a persisted struct gains, loses or renames a field.
@@ -420,7 +489,18 @@ fn assert_every_field_is_reviewed(
         create_request,
         launch_rights,
         worker_process,
+        custody,
     } = session;
+    if let Some(custody) = custody {
+        let Custody {
+            epoch: _,
+            state,
+            move_id: _,
+            peer: _,
+            since: _,
+        } = &**custody;
+        let _: &CustodyState = state;
+    }
     let _: &DesiredState = desired_state;
     let _: &Option<ActiveAgentOrigin> = active_agent_origin;
     if let Some(LaunchRights {
@@ -516,6 +596,8 @@ fn assert_every_field_is_reviewed(
         children: _,
         placement: _,
         output_force_closed: _,
+        // Never stored: the daemon publishes it from the record's custody.
+        custody: _,
         metadata: _,
         spawned_by: _,
         skip_repo_hooks: _,
@@ -676,6 +758,9 @@ fn record_kind_values() -> Vec<String> {
         Record::Resume(..) => Record::Resume(Box::new(resume())),
         Record::Worktree(..) => Record::Worktree(worktree()),
         Record::Project(..) => Record::Project(project()),
+        Record::Move(..) => Record::Move(Box::new(
+            serde_json::from_value::<MoveRecord>(move_json()).expect("move")
+        )),
     )
 }
 
@@ -820,6 +905,27 @@ fn persisted_enums() -> Vec<EnumEntry> {
         under(RESUME_ROOTS, "native_reference_provenance"),
         unit_values!(NativeReferenceProvenance: Reported, Assigned),
     );
+    let custody_state = unit_values!(
+        CustodyState: Owner, Fenced, Releasing, Away, Superseded, Conflict; skip Unknown
+    );
+    add(own("session.custody.state"), custody_state);
+    add(own("move.role"), unit_values!(MoveRole: Source, Target));
+    add(
+        own("move.step"),
+        unit_values!(
+            MoveStep: Requested, Waiting, Fenced, Stopping, Captured, Staged, Releasing, Away,
+            RolledBack, TakenBack, Staging, Committed, Starting, Running, NeedsAttention,
+            StartFailed, Revoked; skip Unknown
+        ),
+    );
+    add(
+        own("move.requested_by"),
+        unit_values!(MoveRequester: Owner, Session, Lid),
+    );
+    add(
+        own("move.outcome"),
+        unit_values!(MoveOutcome: Committed, Revoked),
+    );
     registry
 }
 
@@ -947,6 +1053,22 @@ const ABSOLUTE_FREE: &[&str] = &[
     "session.runtime.generation",
     "session.runtime.executable",
     "session.runtime.reason",
+    "session.custody.move_id",
+    "session.custody.since",
+    "session.custody.peer.host_id",
+    "session.custody.peer.overlay",
+    "session.custody.peer.peer_id",
+    "session.custody.peer.label",
+    "move.move_id",
+    "move.session_id",
+    "move.peer.host_id",
+    "move.peer.overlay",
+    "move.peer.peer_id",
+    "move.peer.label",
+    "move.manifest_digest",
+    "move.reason",
+    "move.created_at",
+    "move.updated_at",
 ];
 
 /// String-valued leaves that are not a closed enum: ids, paths, timestamps,
@@ -1023,6 +1145,10 @@ fn sampled_shape() -> (BTreeSet<String>, Leaves) {
     label("worktree", paths, found);
     let (project, paths, found) = typed::<ProjectRecord>(&project_json(), Record::Project);
     label("project", paths, found);
+    let (moved, paths, found) =
+        typed::<MoveRecord>(&move_json(), |record| Record::Move(Box::new(record)));
+    label("move", paths, found);
+    assert_every_move_field_is_reviewed(&moved);
     let wrap = |record| Record::Session(Box::new(record));
     let (session, session_paths, mut session_leaves) =
         typed::<SessionRecord>(&session_json(), wrap);

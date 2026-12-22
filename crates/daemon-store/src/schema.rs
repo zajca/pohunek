@@ -146,6 +146,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         from: 23,
         apply: migrate_v23_to_v24,
     },
+    Migration {
+        from: 24,
+        apply: migrate_v24_to_v25,
+    },
 ];
 
 /// Schema the [`legacy_binding`] step upgrades from.
@@ -361,6 +365,13 @@ fn migrate_v22_to_v23(_record: &mut Map<String, Value>) {}
 /// A warning recorded under schema 23 never carries the kind; it reads as it
 /// always did. The step changes nothing.
 fn migrate_v23_to_v24(_record: &mut Map<String, Value>) {}
+
+/// Schema 24 to 25: a session record may carry `custody`, and the store may hold
+/// `move` records (#1563).
+///
+/// Every session of schema 24 is owned by this host, which is how an absent
+/// custody reads. The step changes nothing.
+fn migrate_v24_to_v25(_record: &mut Map<String, Value>) {}
 
 /// Removes the fork keys from one native launch spec.
 #[expect(

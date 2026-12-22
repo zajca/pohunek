@@ -103,7 +103,7 @@ impl Store {
         // nothing: startup keeps a session's embedded recovery when its
         // separate projection is skipped.
         for (index, line) in lines.into_iter().enumerate() {
-            let ((resume, _worktrees, _projects, sessions), rejected) =
+            let ((resume, _worktrees, _projects, sessions, _moves), rejected) =
                 partition_lines_logged(vec![line]);
             if rejected.is_empty() {
                 if let Some(Some((session_id, outcome))) = assessed.get(index) {
