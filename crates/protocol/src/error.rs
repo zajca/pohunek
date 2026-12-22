@@ -1004,6 +1004,20 @@ impl ProtocolError {
         )
     }
 
+    /// The canonical `daemon/move_peer_not_allowed` error: the caller or the
+    /// named host is not admitted for session moves. `reason` names which
+    /// check failed and never repeats a value the caller sent.
+    /// Code is stable: `move_peer_not_allowed`.
+    #[must_use]
+    pub fn move_peer_not_allowed(reason: &'static str) -> Self {
+        Self::new(
+            ErrorClass::Daemon,
+            "move_peer_not_allowed",
+            format!("the host is not admitted for session moves (reason={reason})"),
+            None,
+        )
+    }
+
     /// The canonical `daemon/method_not_found` error for an unknown method.
     #[must_use]
     pub fn method_not_found(method: &str) -> Self {

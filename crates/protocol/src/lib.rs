@@ -36,6 +36,7 @@ mod doctor;
 mod envelope;
 mod error;
 mod governance;
+mod handover;
 mod integration;
 mod limits;
 pub mod method;
@@ -132,6 +133,12 @@ pub use governance::{
     ProposalNonce, QuarantineReason, RelayId, ShareSuspensionIntent, SignedTransferOutcome, TeamId,
     TransferCoordinates, TransferOutcomeCandidate, TransferOutcomeError, TransferOutcomeId,
     TransferProposal,
+};
+#[doc(inline)]
+pub use handover::{
+    HandoverOutcome, HandoverResolveParams, HandoverResolveResult, HandoverSupersedeParams,
+    HandoverSupersedeResult, MoveAllowSourceParams, MoveAllowTargetParams, MovePeer,
+    MovePeersResult, MoveSendEntry, SessionMovePolicy, SupersedeEffect,
 };
 #[doc(inline)]
 #[doc(inline)]

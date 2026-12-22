@@ -10,37 +10,39 @@ use serde::Serialize;
 
 use crate::{
     AssistantMaterializeParams, AssistantMaterializeResult, CommandRunParams, CommandRunResult,
-    DaemonDoctorResult, DaemonHealthResult, HostCapabilities, HostDiscoverParams,
+    DaemonDoctorResult, DaemonHealthResult, HandoverResolveParams, HandoverResolveResult,
+    HandoverSupersedeParams, HandoverSupersedeResult, HostCapabilities, HostDiscoverParams,
     HostGovernanceStatus, HostRecord, HostResolution, HostResolveParams, IntegrationDoctorParams,
     IntegrationDoctorResult, IntegrationInstallParams, IntegrationInstallResult,
     IntegrationStatusParams, IntegrationStatusResult, IntegrationUninstallParams,
-    IntegrationUninstallResult, NotificationCreateParams, NotificationCreateResult,
-    NotificationListParams, NotificationListResult, PackageBindProfileParams,
-    PackageBindProfileResult, PackageChangeResult, PackageCreatePresetParams,
-    PackageCreateProfileParams, PackageCreateProfileResult, PackageDoctorParams,
-    PackageDoctorResult, PackageInspectParams, PackageInspectResult, PackageInstallParams,
-    PackageInstallResult, PackageLinkParams, PackageListResult, PackageRemoveProfileParams,
-    PackageRemoveProfileResult, PackageSelectParams, PackageSetEnabledParams,
-    PackageUninstallParams, PackageUninstallResult, PluginIndexApplyParams, PluginIndexApplyResult,
-    ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
-    ProjectAddParams, ProjectCandidatesParams, ProjectCandidatesResult, ProjectInfo,
-    ProjectListParams, ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams,
-    ProjectRemoveResult, ProjectRenameParams, ProjectShowParams, ProjectShowResult,
-    SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
-    SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
-    SessionDetachResult, SessionDetectionParams, SessionDetectionResult, SessionDiffParams,
-    SessionDiffResult, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
-    SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult, SessionNewParams,
-    SessionNewResult, SessionOutputParams, SessionOutputResult, SessionReadParams,
-    SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
-    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
-    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
-    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
-    SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
-    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
-    SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams, SessionTakeBackResult,
-    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
-    SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    IntegrationUninstallResult, MoveAllowSourceParams, MoveAllowTargetParams, MovePeersResult,
+    NotificationCreateParams, NotificationCreateResult, NotificationListParams,
+    NotificationListResult, PackageBindProfileParams, PackageBindProfileResult,
+    PackageChangeResult, PackageCreatePresetParams, PackageCreateProfileParams,
+    PackageCreateProfileResult, PackageDoctorParams, PackageDoctorResult, PackageInspectParams,
+    PackageInspectResult, PackageInstallParams, PackageInstallResult, PackageLinkParams,
+    PackageListResult, PackageRemoveProfileParams, PackageRemoveProfileResult, PackageSelectParams,
+    PackageSetEnabledParams, PackageUninstallParams, PackageUninstallResult,
+    PluginIndexApplyParams, PluginIndexApplyResult, ProjectActionParams, ProjectActionResult,
+    ProjectActionsParams, ProjectActionsResult, ProjectAddParams, ProjectCandidatesParams,
+    ProjectCandidatesResult, ProjectInfo, ProjectListParams, ProjectPromptParams,
+    ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams,
+    ProjectShowParams, ProjectShowResult, SessionAdoptParams, SessionAdoptResult,
+    SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams,
+    SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams,
+    SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo,
+    SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams,
+    SessionLossGroupsResult, SessionNewParams, SessionNewResult, SessionOutputParams,
+    SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams,
+    SessionReleaseAgentResult, SessionRemoveResult, SessionRemoveTreeParams,
+    SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams,
+    SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
+    SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
+    SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
+    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
+    SessionStopResult, SessionTakeBackParams, SessionTakeBackResult, SessionWaitParams,
+    SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams,
+    SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -253,6 +255,51 @@ method_table!(
     SessionTakeBackResult,
     "SessionTakeBackParams",
     "SessionTakeBackResult";
+
+    /// Read which hosts sessions may move to and are accepted from.
+    MovePeers,
+    MOVE_PEERS,
+    "move.peers",
+    (),
+    MovePeersResult,
+    "null",
+    "MovePeersResult";
+
+    /// Admit a host as a move target, owner only and local only.
+    MoveAllowTarget,
+    MOVE_ALLOW_TARGET,
+    "move.allow_target",
+    MoveAllowTargetParams,
+    MovePeersResult,
+    "MoveAllowTargetParams",
+    "MovePeersResult";
+
+    /// Admit a host as a move source, owner only and local only.
+    MoveAllowSource,
+    MOVE_ALLOW_SOURCE,
+    "move.allow_source",
+    MoveAllowSourceParams,
+    MovePeersResult,
+    "MoveAllowSourceParams",
+    "MovePeersResult";
+
+    /// Ask the target of a move for its durable answer, peer daemons only.
+    HandoverResolve,
+    HANDOVER_RESOLVE,
+    "handover.resolve",
+    HandoverResolveParams,
+    HandoverResolveResult,
+    "HandoverResolveParams",
+    "HandoverResolveResult";
+
+    /// Tell a host that the caller took a moved session back, peer daemons only.
+    HandoverSupersede,
+    HANDOVER_SUPERSEDE,
+    "handover.supersede",
+    HandoverSupersedeParams,
+    HandoverSupersedeResult,
+    "HandoverSupersedeParams",
+    "HandoverSupersedeResult";
 
     /// Create an attach stream for a session.
     SessionAttach,

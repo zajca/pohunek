@@ -7,6 +7,10 @@ import type {
   CommandRunResult,
   DaemonDoctorResult,
   DaemonHealthResult,
+  HandoverResolveParams,
+  HandoverResolveResult,
+  HandoverSupersedeParams,
+  HandoverSupersedeResult,
   HostCapabilities,
   HostDiscoverParams,
   HostGovernanceStatus,
@@ -23,6 +27,9 @@ import type {
   IntegrationUninstallParams,
   IntegrationUninstallResult,
   JsonValue,
+  MoveAllowSourceParams,
+  MoveAllowTargetParams,
+  MovePeersResult,
   NotificationCreateParams,
   NotificationCreateResult,
   NotificationListParams,
@@ -131,6 +138,8 @@ export interface Methods {
   "command.run": { params: CommandRunParams; output: CommandRunResult };
   "daemon.doctor": { params: null; output: DaemonDoctorResult };
   "daemon.health": { params: null; output: DaemonHealthResult };
+  "handover.resolve": { params: HandoverResolveParams; output: HandoverResolveResult };
+  "handover.supersede": { params: HandoverSupersedeParams; output: HandoverSupersedeResult };
   "host.discover": { params: HostDiscoverParams; output: HostRecord[] };
   "host.governance.inspect": { params: null; output: HostGovernanceStatus };
   "host.inspect": { params: HostInspectParams | null; output: HostCapabilities };
@@ -139,6 +148,9 @@ export interface Methods {
   "integration.install": { params: IntegrationInstallParams; output: IntegrationInstallResult };
   "integration.status": { params: IntegrationStatusParams; output: IntegrationStatusResult };
   "integration.uninstall": { params: IntegrationUninstallParams; output: IntegrationUninstallResult };
+  "move.allow_source": { params: MoveAllowSourceParams; output: MovePeersResult };
+  "move.allow_target": { params: MoveAllowTargetParams; output: MovePeersResult };
+  "move.peers": { params: null; output: MovePeersResult };
   "notification.create": { params: NotificationCreateParams; output: NotificationCreateResult };
   "notification.list": { params: NotificationListParams; output: NotificationListResult };
   "package.bind_profile": { params: PackageBindProfileParams; output: PackageBindProfileResult };
@@ -204,6 +216,8 @@ export const METHOD_NAMES = [
   "command.run",
   "daemon.doctor",
   "daemon.health",
+  "handover.resolve",
+  "handover.supersede",
   "host.discover",
   "host.governance.inspect",
   "host.inspect",
@@ -212,6 +226,9 @@ export const METHOD_NAMES = [
   "integration.install",
   "integration.status",
   "integration.uninstall",
+  "move.allow_source",
+  "move.allow_target",
+  "move.peers",
   "notification.create",
   "notification.list",
   "package.bind_profile",
