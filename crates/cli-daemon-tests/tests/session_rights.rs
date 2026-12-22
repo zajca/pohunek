@@ -258,7 +258,7 @@ impl Scenario {
     /// The distinct audit lines of refused requests the daemon logged so far.
     fn refusals(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        collect_lines(self.host.env.root(), &mut lines);
+        collect_lines(self.host.env.root(), REFUSAL_LINE, &mut lines);
         lines.sort_unstable();
         lines.dedup();
         lines
@@ -294,7 +294,7 @@ fn read_result(path: &Path) -> (i32, String) {
 }
 
 /// Lines holding [`REFUSAL_LINE`] in the regular files below `dir`.
-fn collect_lines(dir: &Path, lines: &mut Vec<String>) {
+fn collect_lines(dir: &Path, needle: &str, lines: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -304,12 +304,12 @@ fn collect_lines(dir: &Path, lines: &mut Vec<String>) {
             continue;
         };
         if kind.is_dir() {
-            collect_lines(&path, lines);
+            collect_lines(&path, needle, lines);
         } else if kind.is_file() {
             if let Ok(text) = fs::read_to_string(&path) {
                 lines.extend(
                     text.lines()
-                        .filter(|l| l.contains(REFUSAL_LINE))
+                        .filter(|l| l.contains(needle))
                         .map(str::to_owned),
                 );
             }
@@ -1294,6 +1294,7 @@ const HOST_MUTATING_METHODS: &[&str] = &[
 ];
 
 /// Methods every session is refused, limited or not.
+const OWNER_TERMINAL_METHODS: &[&str] = &["project.allow_hooks", "project.revoke_hooks"];
 const OWNER_ONLY_METHODS: &[&str] = &[
     "session.adopt",
     "package.bind_profile",
@@ -1450,10 +1451,15 @@ fn a_limited_session_is_refused_every_host_mutating_method() {
         .map(|spec| spec.name)
         .collect();
     for method in &methods {
-        let listed = [HOST_MUTATING_METHODS, OWNER_ONLY_METHODS, OTHER_METHODS]
-            .iter()
-            .filter(|list| list.contains(method))
-            .count();
+        let listed = [
+            HOST_MUTATING_METHODS,
+            OWNER_TERMINAL_METHODS,
+            OWNER_ONLY_METHODS,
+            OTHER_METHODS,
+        ]
+        .iter()
+        .filter(|list| list.contains(method))
+        .count();
         assert_eq!(listed, 1, "{method} needs one expected caller rule here");
     }
 
@@ -1462,6 +1468,8 @@ fn a_limited_session_is_refused_every_host_mutating_method() {
         assert_ne!(code, "method_not_found", "{method} has no caller rule");
         let expected = if HOST_MUTATING_METHODS.contains(&method.as_str()) {
             Some("reason=profile_limited")
+        } else if OWNER_TERMINAL_METHODS.contains(&method.as_str()) {
+            Some("reason=owner_terminal_only")
         } else if OWNER_ONLY_METHODS.contains(&method.as_str()) {
             Some("reason=owner_only")
         } else {
@@ -1491,6 +1499,102 @@ fn a_limited_session_is_refused_every_host_mutating_method() {
     assert_denied(&refused, "profile_limited");
     let projects = scenario.host.ok(&["project", "list"]);
     assert_eq!(projects.as_array().map(Vec::len), Some(0), "{projects}");
+    scenario.finish();
+}
+
+/// No session, limited or not and owner's shell included, gives or clears the
+/// repository hook permission; the record stays and every refusal is audited. A
+/// create by a session neither shows the hook notice nor uses it up.
+#[test]
+fn only_the_owner_outside_every_session_changes_the_hook_permission() {
+    let scenario = Scenario::start();
+    scenario.add_profile(
+        "rights-manager",
+        &format!("owner_equivalent = true\nspawn_profiles = [\"{AGENT_PROFILE}\"]"),
+    );
+    let plain = scenario.spawn(AGENT_PROFILE, "plain", None);
+    let manager = scenario.spawn("rights-manager", "manager", None);
+    let shell = scenario.spawn(SHELL_PROFILE, "shell", None);
+
+    let repo = repository(&scenario);
+    let hooks = Path::new(&repo).join(".pohunek/hooks");
+    fs::create_dir_all(&hooks).expect("create the hook directory");
+    fs::write(hooks.join("session-start"), "#!/bin/sh\ntrue\n").expect("write the hook");
+    let project = scenario.host.ok(&["project", "add", &repo])["id"]
+        .as_str()
+        .expect("project id")
+        .to_owned();
+
+    let by_session = scenario.inside(
+        &plain,
+        &format!("session new --agent {AGENT_PROFILE} --cwd {repo} --json"),
+    );
+    assert_eq!(by_session.0, 0, "{}", by_session.1);
+    assert!(
+        !by_session.1.contains("Repository hooks"),
+        "{}",
+        by_session.1
+    );
+    let by_owner = scenario
+        .host
+        .ok(&["session", "new", "--agent", AGENT_PROFILE, "--cwd", &repo]);
+    assert!(
+        by_owner
+            .to_string()
+            .contains("Repository hooks of this project are off"),
+        "{by_owner}"
+    );
+
+    // A folder outside every project logs why its script stays off.
+    let folder = scenario.host.env.root().join("plain-folder");
+    fs::create_dir_all(folder.join(".pohunek/hooks")).expect("create the folder");
+    fs::write(folder.join(".pohunek/hooks/session-start"), "true\n").expect("write the hook");
+    scenario.host.ok(&[
+        "session",
+        "new",
+        "--agent",
+        AGENT_PROFILE,
+        "--cwd",
+        &folder.display().to_string(),
+    ]);
+    poll_until("the daemon logs the script that is off", || {
+        let mut lines = Vec::new();
+        collect_lines(
+            scenario.host.env.root(),
+            "repository hook is off",
+            &mut lines,
+        );
+        lines
+            .iter()
+            .any(|line| line.contains("plain-folder"))
+            .then_some(())
+    });
+
+    scenario
+        .host
+        .ok(&["project", "hooks", "allow", &project, "--yes"]);
+    let allowed = || scenario.host.ok(&["project", "show", &project])["project"].clone();
+    let before = allowed()["allowed_hooks"].clone();
+    assert_eq!(before.as_array().map(Vec::len), Some(1), "{before}");
+    for session in [&plain, &manager, &shell] {
+        for command in [
+            format!("project hooks allow {project} --yes --json"),
+            format!("project hooks revoke {project} --json"),
+        ] {
+            let refused = scenario.inside(session, &command);
+            assert_denied(&refused, "owner_terminal_only");
+        }
+        assert_eq!(allowed()["allowed_hooks"], before);
+    }
+    let audit = scenario.refusals();
+    for method in OWNER_TERMINAL_METHODS {
+        assert!(
+            audit
+                .iter()
+                .any(|line| line.contains(method) && line.contains("owner_terminal_only")),
+            "{method} has no audit line: {audit:?}"
+        );
+    }
     scenario.finish();
 }
 

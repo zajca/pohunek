@@ -28,6 +28,7 @@ pub(crate) mod plugin_run;
 pub(crate) mod profile_bind;
 pub(crate) mod profile_fold;
 pub(crate) mod project;
+pub(crate) mod project_hooks;
 pub(crate) mod prompt;
 pub(crate) mod service;
 pub(crate) mod session;
