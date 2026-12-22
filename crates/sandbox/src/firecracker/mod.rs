@@ -53,16 +53,11 @@ const GIT_LOCATIONS: [&str; 3] = ["/usr/bin/git", "/bin/git", "/run/current-syst
 /// Processors and memory of the machine the setup check boots a template for.
 const CHECK_CPUS: u8 = 1;
 const CHECK_MEMORY_MIB: u32 = 512;
-/// What a running instance needs in its directory, with its description and
-/// lock. The record of what the guest reported at the gate is kept.
+/// What a running instance needs in its directory, with its description. The
+/// record of what the guest reported at the gate is kept, and so is the lock
+/// file: another file under its name would be another lock.
 const RUN_DIRECTORIES: [&str; 2] = ["s", "resolver"];
-const RUN_FILES: [&str; 5] = [
-    "config.json",
-    "cpu.json",
-    "monitor.json",
-    "lock",
-    INSTANCE_RECORD,
-];
+const RUN_FILES: [&str; 4] = ["config.json", "cpu.json", "monitor.json", INSTANCE_RECORD];
 /// The host's file system root.
 const HOST_ROOT: &str = "/";
 
@@ -518,10 +513,19 @@ impl Firecracker {
         let ended =
             instance::end(&directory, None).map_err(|source| io_error(&directory, source))?;
         Ok(match ended {
-            instance::End::Gone => {
-                remove_run_files(&directory).map_err(|source| io_error(&directory, source))?;
-                ReapOutcome::Gone
-            }
+            // An instance that was never prepared has nothing to remove.
+            instance::End::Gone if !directory.exists() => ReapOutcome::Gone,
+            instance::End::Gone => match instance::hold(&directory)
+                .map_err(|source| io_error(&directory, source))?
+            {
+                Some(_held) => {
+                    remove_run_files(&directory).map_err(|source| io_error(&directory, source))?;
+                    ReapOutcome::Gone
+                }
+                None => ReapOutcome::Uncertain {
+                    reason: "the instance was started again".to_owned(),
+                },
+            },
             instance::End::Uncertain(reason) => ReapOutcome::Uncertain { reason },
         })
     }

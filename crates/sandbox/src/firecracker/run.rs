@@ -132,6 +132,8 @@ fn run_session(
     let claim =
         super::instance::claim(&directory).map_err(|source| io_error(&directory, source))?;
 
+    forget_gate_record(&directory)?;
+
     let (monitor, files) = checked_files(&prepared, &record)?;
 
     let sockets = directory.join(SOCKETS);
@@ -225,6 +227,15 @@ fn run_session(
         |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
     session::serve(guest, connect_terminal, &mut machine, program, stop_grace)
         .map_err(|source| io_error(&directory, source))
+}
+
+/// Removes what the guest of an earlier launch reported, so the record is of
+/// this launch or absent.
+fn forget_gate_record(directory: &Path) -> Result<(), SandboxError> {
+    match fs::remove_file(directory.join(GATE_RECORD)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io_error(directory, error)),
+        _ => Ok(()),
+    }
 }
 
 /// Opens and checks the monitor and every file of the instance's machine.

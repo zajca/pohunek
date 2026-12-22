@@ -81,6 +81,17 @@ pub(super) fn claim(directory: &Path) -> io::Result<Arc<File>> {
     Ok(Arc::new(file))
 }
 
+/// Takes an ended instance, so that none starts while the caller holds the
+/// returned file. `None` when it runs.
+///
+/// # Errors
+///
+/// Returns the error of the lock file.
+pub(super) fn hold(directory: &Path) -> io::Result<Option<File>> {
+    let file = open(directory)?;
+    Ok(free(&file)?.then_some(file))
+}
+
 /// Ends the instance in `directory`: asks its supervisor to stop when a `grace`
 /// is given, and kills it otherwise or after the grace.
 ///

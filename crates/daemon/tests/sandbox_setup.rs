@@ -11,7 +11,7 @@ use pohunek_daemon::sandbox_host::SandboxHostConfig;
 use protocol::{method, SandboxSetupState, SandboxStatus};
 use serde_json::json;
 
-use crate::package_methods::{call, connect_unix, refused, spawn_servers_over};
+use crate::package_methods::{call, connect_tcp, connect_unix, refused, spawn_servers_over};
 
 fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostConfig {
     SandboxHostConfig {
@@ -93,6 +93,9 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     altered[0] ^= 1;
     std::fs::write(source.join("kernel-x86_64"), altered).expect("write an altered kernel");
     let params = json!({ "source_directory": source });
+    let mut remote = connect_tcp(servers.addr).await;
+    let refusal = refused(&mut remote, method::SANDBOX_SETUP, params.clone()).await;
+    assert_eq!(refusal.code, "local_only_method");
     let refusal = refused(&mut local, method::SANDBOX_SETUP, params.clone()).await;
     assert_eq!(refusal.code, "sandbox_unavailable");
     assert!(refusal.msg.contains("not the released file"), "{refusal:?}");
@@ -114,4 +117,27 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     assert_eq!(again.state, SandboxSetupState::Ready, "{again:?}");
     let repeated: SandboxStatus = call(&mut local, method::SANDBOX_SETUP, json!({})).await;
     assert_eq!(repeated.state, SandboxSetupState::Ready, "{repeated:?}");
+
+    // A damaged file is asked for again, and replaced.
+    let installed = std::fs::read_dir(directory.path().join("sandbox/images"))
+        .expect("the installed files")
+        .map(|entry| entry.expect("an entry").path().join("kernel-x86_64"))
+        .find(|path| path.is_file())
+        .expect("the installed kernel");
+    let mut damaged = std::fs::read(&installed).expect("read the installed kernel");
+    damaged[0] ^= 1;
+    std::fs::remove_file(&installed).expect("remove it");
+    std::fs::write(&installed, damaged).expect("damage it");
+    let broken: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    assert_eq!(broken.state, SandboxSetupState::NotSetUp, "{broken:?}");
+    let again: Vec<_> = broken
+        .downloads
+        .iter()
+        .flat_map(|download| &download.files)
+        .map(|file| file.name.as_str())
+        .collect();
+    assert_eq!(again, ["kernel-x86_64"]);
+    let params = json!({ "source_directory": source });
+    let repaired: SandboxStatus = call(&mut local, method::SANDBOX_SETUP, params).await;
+    assert_eq!(repaired.state, SandboxSetupState::Ready, "{repaired:?}");
 }

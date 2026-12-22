@@ -988,11 +988,16 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
         host.provider.reap(&plan.instance).expect("reap"),
         ReapOutcome::Gone
     );
-    let left: Vec<_> = std::fs::read_dir(&directory)
+    let mut left: Vec<_> = std::fs::read_dir(&directory)
         .expect("the directory of the session disk")
         .map(|entry| directory.join(entry.expect("an entry").file_name()))
         .collect();
-    assert_eq!(left, [plan.session_disk], "only the disk stays");
+    left.sort();
+    assert_eq!(
+        left,
+        [directory.join("lock"), plan.session_disk],
+        "the disk and its lock stay"
+    );
 }
 
 /// What the daemon asks `pohunek-sandbox host`, from a host without files to a

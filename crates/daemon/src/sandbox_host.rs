@@ -34,8 +34,6 @@ const COPY_BYTES: usize = 1024 * 1024;
 const IMAGES: &str = "images";
 /// The provider's state directory, under the sandbox directory.
 const STATE: &str = "state";
-/// The provider's record of its last setup, in its state directory.
-const SETUP_RECORD: &str = "setup.json";
 /// The guest's initial ramdisk, built from the installed guest helper.
 const INITRD: &str = "initrd";
 /// Name under which a file is written before its digest is known to be right.
@@ -82,8 +80,8 @@ impl SandboxHost {
         }
     }
 
-    /// Where the host stands. A host that was set up and whose files or kernel
-    /// changed since is checked again here.
+    /// Where the host stands. Nothing is installed or recorded here: every
+    /// caller may ask.
     ///
     /// # Errors
     ///
@@ -94,28 +92,36 @@ impl SandboxHost {
             Ok(files) => files,
             Err(status) => return Ok(status),
         };
-        let missing = self.missing();
-        let checked_before = self.state_directory().join(SETUP_RECORD).is_file();
-        if missing.is_empty() && checked_before {
-            let probe = self.ask(&files.images, Action::Probe).await?;
-            if let Reply::Ready { version } = probe {
-                return Ok(ready(version));
+        let mut missing = self.absent();
+        let mut found = None;
+        if missing.is_empty() {
+            match self.ask(&files.images, Action::Probe).await? {
+                Reply::Ready { version } => return Ok(ready(version)),
+                // A damaged file has to be fetched again.
+                reply => {
+                    found = Some(reply);
+                    missing = self.broken().await?;
+                }
             }
-            return self.check(&files).await;
         }
         let preflight = Action::Preflight {
             needed_bytes: needed_bytes(&missing),
         };
         match self.ask(&files.images, preflight).await? {
-            Reply::Done => Ok(SandboxStatus {
-                state: SandboxSetupState::NotSetUp,
-                what: Some("the sandbox is not set up".to_owned()),
-                remedy: Some("run `pohunek sandbox setup`".to_owned()),
-                version: None,
-                downloads: missing,
-            }),
-            reply => stopped(reply),
+            Reply::Done => {}
+            reply => return stopped(reply),
         }
+        let what = match found {
+            Some(Reply::Unavailable { what, .. }) => what,
+            _ => "the sandbox is not set up".to_owned(),
+        };
+        Ok(SandboxStatus {
+            state: SandboxSetupState::NotSetUp,
+            what: Some(what),
+            remedy: Some("run `pohunek sandbox setup`".to_owned()),
+            version: None,
+            downloads: missing,
+        })
     }
 
     /// Installs the files `source` holds, checks the host and records it.
@@ -130,7 +136,7 @@ impl SandboxHost {
             Ok(files) => files,
             Err(status) => return Ok(status),
         };
-        let missing = self.missing();
+        let missing = self.broken().await?;
         let preflight = Action::Preflight {
             needed_bytes: needed_bytes(&missing),
         };
@@ -153,7 +159,10 @@ impl SandboxHost {
                 .collect();
             blocking(move || {
                 for file in &wanted {
-                    install(&source.join(&file.name), &images, file)?;
+                    // A download brings all its files; an installed one stays.
+                    if !is_released(&images.join(&file.sha256).join(&file.name), file)? {
+                        install(&source.join(&file.name), &images, file)?;
+                    }
                 }
                 Ok(())
             })
@@ -168,7 +177,7 @@ impl SandboxHost {
         let path = files.images.initrd.path.clone();
         let ramdisk = files.ramdisk.clone();
         blocking(move || {
-            if path.is_file() {
+            if fs::read(&path).is_ok_and(|content| content == ramdisk) {
                 return Ok(());
             }
             write_checked(&path, DATA_MODE, |output| output.write_all(&ramdisk))
@@ -187,6 +196,15 @@ impl SandboxHost {
     /// The files of this daemon, or the status of a host that lacks its sandbox
     /// programs.
     async fn files(&self) -> Result<Files, SandboxStatus> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(SandboxStatus {
+                state: SandboxSetupState::Unavailable,
+                what: Some("sandboxes run on Linux x86_64 only".to_owned()),
+                remedy: Some("start the session without a sandbox".to_owned()),
+                version: None,
+                downloads: Vec::new(),
+            });
+        }
         let absent = |program: &Path| SandboxStatus {
             state: SandboxSetupState::Unavailable,
             what: Some(format!("{} is not installed", program.display())),
@@ -224,8 +242,8 @@ impl SandboxHost {
         })
     }
 
-    /// The downloads of which some file is not installed.
-    fn missing(&self) -> Vec<SandboxDownload> {
+    /// The downloads of which some file is not there.
+    fn absent(&self) -> Vec<SandboxDownload> {
         let images = self.config.directory.join(IMAGES);
         self.downloads
             .iter()
@@ -237,6 +255,29 @@ impl SandboxHost {
             })
             .cloned()
             .collect()
+    }
+
+    /// The downloads of which some file is not there with its pinned content.
+    /// Reads every installed file.
+    async fn broken(&self) -> Result<Vec<SandboxDownload>, ProtocolError> {
+        let images = self.config.directory.join(IMAGES);
+        let downloads = self.downloads.clone();
+        let failed = |what: String| unavailable(&what, "run `pohunek sandbox setup` again");
+        tokio::task::spawn_blocking(move || {
+            let mut broken = Vec::new();
+            for download in downloads {
+                for file in &download.files {
+                    if !is_released(&images.join(&file.sha256).join(&file.name), file)? {
+                        broken.push(download);
+                        break;
+                    }
+                }
+            }
+            Ok::<_, io::Error>(broken)
+        })
+        .await
+        .map_err(|error| failed(error.to_string()))?
+        .map_err(|error| failed(error.to_string()))
     }
 
     fn state_directory(&self) -> PathBuf {
@@ -251,8 +292,6 @@ impl SandboxHost {
             action,
         };
         let failed = |what: String| unavailable(&what, "run `pohunek sandbox setup` again");
-        create_private_directory(&self.config.directory)
-            .map_err(|error| failed(error.to_string()))?;
         let input = serde_json::to_vec(&request).map_err(|error| failed(error.to_string()))?;
         let exchange = async {
             let mut child = tokio::process::Command::new(&self.config.supervisor)
@@ -328,12 +367,37 @@ pub(crate) fn unavailable(what: &str, remedy: &str) -> ProtocolError {
     )
 }
 
-/// Room the downloads and the files unpacked from them take.
+/// Room a setup takes: every download, and its files twice, as the client
+/// unpacks them before the daemon installs its own copy.
 fn needed_bytes(downloads: &[SandboxDownload]) -> u64 {
     downloads
         .iter()
-        .map(|download| download.bytes + download.files.iter().map(|file| file.bytes).sum::<u64>())
+        .map(|download| {
+            download.bytes + 2 * download.files.iter().map(|file| file.bytes).sum::<u64>()
+        })
         .sum()
+}
+
+/// Whether `path` holds the pinned content of `file`.
+fn is_released(path: &Path, file: &SandboxFile) -> io::Result<bool> {
+    let mut input = match File::open(path) {
+        Ok(input) => input,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if input.metadata()?.len() != file.bytes {
+        return Ok(false);
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; COPY_BYTES];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(hexadecimal(&hash.finalize()) == file.sha256)
 }
 
 fn artifact(images: &Path, name: &str, sha256: &str) -> Artifact {

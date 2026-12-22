@@ -4,9 +4,14 @@
 
 use std::path::PathBuf;
 
-use protocol::{Request, Response, SandboxSetupParams, SandboxSetupState, SandboxStatus};
+use protocol::{
+    ErrorClass, ProtocolError, Request, Response, SandboxSetupParams, SandboxSetupState,
+    SandboxStatus,
+};
 
+use super::integration::PROFILE_LOCAL_ONLY_CODE;
 use super::util::{error_value, ok_value, parse_params};
+use super::{ControlTransport, DaemonState};
 use crate::sandbox_host::unavailable;
 use crate::session::SessionRegistry;
 
@@ -31,7 +36,21 @@ pub(super) async fn handle_status(request: &Request, sessions: &SessionRegistry)
 }
 
 /// `sandbox.setup`: installs the files and checks the host.
-pub(super) async fn handle_setup(request: &Request, sessions: &SessionRegistry) -> Response {
+pub(super) async fn handle_setup(request: &Request, state: &DaemonState) -> Response {
+    // The directory it names is read on this host, and only its own user sets
+    // it up.
+    if state.transport == ControlTransport::Remote {
+        return error_value(
+            request,
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                PROFILE_LOCAL_ONLY_CODE,
+                "the sandbox is set up on the local control socket only",
+                Some("run `pohunek sandbox setup` on the daemon's host".to_owned()),
+            ),
+        );
+    }
+    let sessions = &state.sessions;
     let params = match parse_params::<SandboxSetupParams>(request) {
         Ok(params) => params,
         Err(error) => return error_value(request, error),
