@@ -1,0 +1,9 @@
+## Unreleased (2026-12-22, session custody, #1563)
+
+- A session record can carry `custody`: the ownership epoch and whether this host
+  may start it or give it input. A session being moved, or owned by another host,
+  refuses resume, input, attach, `session adopt` and tree removal with
+  `session_moving` or `session_moved` ([Sessions](concepts/sessions.md#custody)).
+- New method `session.take_back` (local control socket, owner only) returns a
+  moved session to this host. No CLI command and no move exist yet.
+- Store schema 25 adds `custody` and the `move` record kind.

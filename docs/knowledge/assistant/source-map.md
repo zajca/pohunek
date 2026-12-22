@@ -550,6 +550,11 @@ Daemon, sessions, integrations, and project state:
   rule behind `session_right_denied`.
 - `crates/daemon/src/session/adopt.rs` — `session.adopt`: the owner-only parent
   change and the cascade registration that refuses it inside a `remove_tree`.
+- `crates/daemon/src/session/custody.rs` — which host owns a session: the guard
+  behind `session_moving` and `session_moved`, the persisted source steps of a
+  move, their startup rules and `session.take_back`.
+- `crates/daemon-store/src/moves.rs` — the `move` record kind and the store
+  writes that decide ownership.
 - `crates/daemon/src/session/loss_group.rs` — the loss group a lost runtime
   joins: the startup pass, the live window and the first-classification stamp.
 - `crates/daemon/src/session/recovery_preflight.rs` — the pre-launch checks of a
