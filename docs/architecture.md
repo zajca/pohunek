@@ -2613,6 +2613,17 @@ overlays must list. An overlay that cannot be read refuses the call. The
 allow-list is written on the local control socket only, because every overlay
 caller carries owner rights.
 
+`handover.resolve` and `handover.supersede` are also served, without a listing,
+to the peer the record of that move names, with equal `HostId` and overlay peer
+id: removing a host does not strand the moves already made with it.
+
+An ownership claim (an epoch and its owner, compared by `HostId`) travels hop
+by hop between hosts that moved the session to each other. A claim that changes
+what a host knows leaves a durable notice for every other recorded peer of the
+session, in both directions; one that changes nothing is not forwarded, which
+ends loops. While a host of the chain is unreachable, the hosts behind it do
+not learn of the claim.
+
 ### Session custody
 
 A session has one owning host. A record may carry `custody`: an ownership

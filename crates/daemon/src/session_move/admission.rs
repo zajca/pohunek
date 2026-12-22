@@ -42,7 +42,10 @@ pub async fn identify(
         // An unread overlay could list the address too.
         let peers = transport.discover_peers().await.map_err(|error| {
             tracing::warn!(overlay = %transport.id(), error = %error, "the peers of an overlay cannot be read");
-            ProtocolError::move_peer_not_allowed("overlay_unavailable")
+            ProtocolError::move_peer_not_allowed(&format!(
+                "overlay_unavailable overlay={}",
+                transport.id()
+            ))
         })?;
         found.extend(
             peers

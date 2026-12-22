@@ -1,7 +1,8 @@
 //! `move.*`, the owner's allow-list, and `handover.*`, what a peer daemon asks.
 //!
-//! Every peer method passes [`admitted_source`]: it is served on an overlay
-//! connection only, to a host the `receive` list admits.
+//! Every peer method passes [`move_peer`]: it is served on an overlay
+//! connection only, to the peer a move records or a host the `receive` list
+//! admits.
 
 // Rust guideline compliant 2026-06-26
 
@@ -15,8 +16,10 @@ use protocol::{
 
 use super::util::{error_value, ok_value, parse_params};
 use super::{ControlTransport, DaemonState};
+use crate::session::OwnerClaim;
 use crate::session_move::admission;
 use crate::session_move::allow_list::{self, AllowListError};
+use crate::store::MoveRole;
 
 /// `move.peers`: the allow-list of this host.
 pub(super) async fn handle_move_peers(request: &Request, state: &DaemonState) -> Response {
@@ -58,7 +61,13 @@ pub(super) async fn handle_move_allow_source(request: &Request, state: &DaemonSt
 pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonState) -> Response {
     let resolved = async {
         let params = parse_params::<HandoverResolveParams>(request)?;
-        let source = admitted_source(state, &params.source_host_id).await?;
+        let source = move_peer(
+            state,
+            &params.move_id,
+            &params.source_host_id,
+            Some(MoveRole::Target),
+        )
+        .await?;
         let outcome = state
             .sessions
             .resolve_incoming_move(&params.session_id, &params.move_id, params.epoch_to, source)
@@ -68,34 +77,77 @@ pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonSta
     respond(request, resolved.await)
 }
 
-/// `handover.supersede`: the caller took a moved session back.
+/// `handover.supersede`: a claim of who owns a session.
 pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonState) -> Response {
     let superseded = async {
         let params = parse_params::<HandoverSupersedeParams>(request)?;
-        let source = admitted_source(state, &params.source_host_id).await?;
-        let effect = state
+        let source = move_peer(state, &params.move_id, &params.source_host_id, None).await?;
+        let own = own_host_id(state)?;
+        let claim = OwnerClaim {
+            epoch: params.epoch,
+            owner: params.owner,
+        };
+        let answer = state
             .sessions
-            .supersede_from_peer(&params.session_id, &params.move_id, params.epoch, source)
+            .supersede_from_peer(&params.session_id, &params.move_id, claim, source, &own)
             .await?;
-        Ok(HandoverSupersedeResult { effect })
+        Ok(HandoverSupersedeResult {
+            effect: answer.effect,
+            epoch: answer.known.epoch,
+            owner: answer.known.owner,
+        })
     };
     respond(request, superseded.await)
 }
 
-/// Who is calling, when the allow-list admits it.
-async fn admitted_source(
+/// Who is calling about the move `move_id`: the peer its record names, or a
+/// host the allow-list admits.
+///
+/// A recorded peer needs no listing, so removing a host does not strand the
+/// moves already made with it.
+async fn move_peer(
     state: &DaemonState,
+    move_id: &str,
     source_host_id: &str,
+    role: Option<MoveRole>,
 ) -> Result<HostRef, ProtocolError> {
     let (ControlTransport::Remote, Some(address)) = (state.transport, state.remote_peer) else {
         return Err(ProtocolError::move_peer_not_allowed(
             "not_an_overlay_caller",
         ));
     };
-    let dir = config_dir(state)?;
     let identity = admission::identify(state.discovery.registry(), address.ip()).await?;
+    let recorded = state
+        .sessions
+        .recorded_peer(
+            move_id,
+            source_host_id,
+            &identity.overlay,
+            &identity.peer_id,
+            role,
+        )
+        .await?;
+    if let Some(peer) = recorded {
+        return Ok(peer);
+    }
+    let dir = config_dir(state)?;
     let list = blocking(dir, allow_list::load).await?;
     admission::admit_source(&list, source_host_id, &identity)
+}
+
+fn own_host_id(state: &DaemonState) -> Result<String, ProtocolError> {
+    state
+        .governance
+        .host_id()
+        .map(|id| id.to_string())
+        .map_err(|error| {
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "move_host_identity_unavailable",
+                format!("this host's identity cannot be read: {error}"),
+                None,
+            )
+        })
 }
 
 fn config_dir(state: &DaemonState) -> Result<std::sync::Arc<Path>, ProtocolError> {

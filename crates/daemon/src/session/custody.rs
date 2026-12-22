@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use protocol::{
     CustodyState, HandoverOutcome, HostRef, MoveStep, ProtocolError, RuntimeState, SessionCustody,
-    SessionId, SessionInfo, SessionTakeBackParams, SessionTakeBackResult, SupersedeEffect,
+    SessionId, SessionInfo,
 };
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::{
     is_terminal, runtime_error, session_not_found, timestamp_now, DesiredState, SessionEntry,
@@ -26,6 +26,10 @@ use crate::store::{
     Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole, ResolveResult, SessionRecord, Store,
     StoreMutation,
 };
+
+mod claims;
+
+pub use claims::{ClaimAnswer, OwnerClaim, PendingNotice};
 
 /// Reason recorded on a move this daemon ended because it restarted.
 const DAEMON_RESTARTED: &str = "daemon_restarted";
@@ -144,17 +148,6 @@ pub struct SourceProgress {
     pub restart_on_rollback: Option<bool>,
     /// Why the move stands at this step.
     pub reason: Option<String>,
-}
-
-/// What an ownership claim of another host did to this host's copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClaimEffect {
-    /// The claim is older than, or agrees with, what this host knows.
-    Unchanged,
-    /// The other host holds a higher epoch: this copy was stopped.
-    Superseded,
-    /// Both claim one epoch: a person decides, nothing was stopped.
-    Conflict,
 }
 
 fn move_error(message: impl Into<String>) -> ProtocolError {
@@ -458,6 +451,7 @@ impl SessionRegistry {
             outcome: None,
             restart_on_rollback: false,
             notice_epoch: None,
+            notice_owner: None,
             created_at: now.clone(),
             updated_at: now,
             peer_acknowledged: false,
@@ -674,159 +668,6 @@ impl SessionRegistry {
         self.finish_rollback(move_id).await
     }
 
-    /// `session.take_back`: a person returns ownership to this host when the
-    /// other host cannot answer. The other copy is told once it is reachable.
-    ///
-    /// # Errors
-    ///
-    /// Returns `session_take_back_refused` without confirmation, for a session
-    /// that was not moved and for a move that can still be cancelled;
-    /// `session_not_found`; or the store error.
-    pub async fn take_back(
-        &self,
-        params: &SessionTakeBackParams,
-    ) -> Result<SessionTakeBackResult, ProtocolError> {
-        if !params.confirm {
-            return Err(ProtocolError::session_take_back_refused("unconfirmed"));
-        }
-        let id = &params.session_id;
-        self.ensure_not_external(id).await?;
-        let _guard = self.lock_lifecycle(id).await;
-        let Some(custody) = self.entry_custody(id).await? else {
-            return Err(ProtocolError::session_take_back_refused("not_moved"));
-        };
-        match custody.state {
-            CustodyState::Releasing
-            | CustodyState::Away
-            | CustodyState::Superseded
-            | CustodyState::Conflict => {}
-            CustodyState::Fenced => {
-                return Err(ProtocolError::session_take_back_refused("move_running"));
-            }
-            _ => return Err(ProtocolError::session_take_back_refused("not_moved")),
-        }
-        let session_id = id.0.clone();
-        let owned = self
-            .with_store(move |store| store.highest_owned_epoch(&session_id))
-            .await?;
-        let epoch = custody.epoch.max(owned).saturating_add(1);
-        let (Some(move_id), Some(peer)) = (custody.move_id.clone(), custody.peer.clone()) else {
-            return Err(move_error(format!(
-                "session {} names no move and no other host",
-                id.0
-            )));
-        };
-        let now = timestamp_now();
-        let stored = {
-            let move_id = move_id.clone();
-            self.with_store(move |store| store.load_move(&move_id))
-                .await?
-        };
-        let mut record = stored.unwrap_or_else(|| MoveRecord {
-            schema_version: crate::store::STORE_SCHEMA_VERSION,
-            move_id: move_id.clone(),
-            session_id: id.0.clone(),
-            role: MoveRole::Source,
-            epoch_from: custody.epoch,
-            epoch_to: custody.epoch,
-            peer: peer.clone(),
-            step: MoveStep::TakenBack,
-            manifest_digest: None,
-            reason: None,
-            requested_by: MoveRequester::Owner,
-            outcome: None,
-            restart_on_rollback: false,
-            notice_epoch: None,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-            peer_acknowledged: false,
-        });
-        record.step = MoveStep::TakenBack;
-        record.peer = peer.clone();
-        record.notice_epoch = Some(epoch);
-        record.peer_acknowledged = false;
-        record.restart_on_rollback = false;
-        record.updated_at.clone_from(&now);
-        let custody = Custody {
-            epoch,
-            state: CustodyState::Owner,
-            move_id: Some(move_id),
-            peer: Some(peer),
-            since: now,
-        };
-        self.commit_move_step(Some(custody), &record).await?;
-        info!(
-            session_id = %id.0,
-            session.epoch = epoch,
-            "session taken back; the other host is told when it is reachable"
-        );
-        Ok(SessionTakeBackResult {
-            session: self.inspect(id).await?,
-        })
-    }
-
-    /// Applies another host's claim that `owner` owns the session at `epoch`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `session_not_found`, the store error, or the error of stopping a
-    /// superseded copy (custody is already persisted then).
-    pub async fn apply_owner_claim(
-        &self,
-        id: &SessionId,
-        epoch: u64,
-        owner: HostRef,
-    ) -> Result<ClaimEffect, ProtocolError> {
-        let _guard = self.lock_lifecycle(id).await;
-        self.apply_owner_claim_locked(id, epoch, owner).await
-    }
-
-    /// [`Self::apply_owner_claim`] for a caller that holds the lifecycle lock.
-    async fn apply_owner_claim_locked(
-        &self,
-        id: &SessionId,
-        epoch: u64,
-        owner: HostRef,
-    ) -> Result<ClaimEffect, ProtocolError> {
-        let custody = self.entry_custody(id).await?;
-        let local_epoch = custody.as_ref().map_or(0, |custody| custody.epoch);
-        // The host this record names as the owner; `None` is this host.
-        let local_owner = custody
-            .as_ref()
-            .filter(|custody| !matches!(custody.state, CustodyState::Owner | CustodyState::Fenced))
-            .and_then(|custody| custody.peer.as_ref());
-        let agrees = local_owner.is_some_and(|peer| peer.host_id == owner.host_id);
-        // A claim this copy already follows is applied again: the earlier one
-        // may not have reached the disk or stopped the runtime.
-        let followed = custody
-            .as_ref()
-            .filter(|_| epoch == local_epoch && agrees)
-            .map(|custody| custody.state);
-        let (state, effect) = match followed {
-            Some(CustodyState::Superseded) => (CustodyState::Superseded, ClaimEffect::Superseded),
-            Some(CustodyState::Conflict) => (CustodyState::Conflict, ClaimEffect::Conflict),
-            _ if epoch < local_epoch || (epoch == local_epoch && agrees) => {
-                return Ok(ClaimEffect::Unchanged);
-            }
-            _ if epoch > local_epoch => (CustodyState::Superseded, ClaimEffect::Superseded),
-            _ => (CustodyState::Conflict, ClaimEffect::Conflict),
-        };
-        let now = timestamp_now();
-        let custody = Custody {
-            epoch,
-            state,
-            move_id: custody.and_then(|custody| custody.move_id),
-            peer: Some(owner),
-            since: now,
-        };
-        let durable = self.commit_custody(id, custody).await;
-        // The copy is stopped even when the record may not be on disk.
-        if effect == ClaimEffect::Superseded {
-            self.stop_forbidden_runtime(id).await?;
-        }
-        durable.map(|()| effect)
-    }
-
     /// The durable answer of the move `move_id` for its source `source`,
     /// revoking a move this host has not committed, also one it has never
     /// heard of. `None` when the answer could not be made durable.
@@ -883,6 +724,7 @@ impl SessionRegistry {
             outcome: None,
             restart_on_rollback: false,
             notice_epoch: None,
+            notice_owner: None,
             created_at: now.clone(),
             updated_at: now.clone(),
             peer_acknowledged: false,
@@ -899,112 +741,35 @@ impl SessionRegistry {
         })
     }
 
-    /// Applies the take-back notice of `source` to this host's copy.
-    ///
-    /// Only a host that is the other end of a recorded move of the session may
-    /// send it. A move of the caller that this host has not committed is
-    /// revoked first, so it cannot commit after the notice.
+    /// The other end of the move `move_id`, when its record names the caller
+    /// by both `host_id` and overlay peer id, and this host has the `role` in
+    /// it (either role for `None`). Such a caller is admitted for this move
+    /// without the allow-list.
     ///
     /// # Errors
     ///
-    /// Returns `bad_request`, `move_peer_not_allowed`, the store error,
-    /// `session_store_failed` while the outcome is not surely on disk, or the
-    /// error of stopping the superseded copy.
-    pub async fn supersede_from_peer(
+    /// Returns the store error.
+    pub async fn recorded_peer(
         &self,
-        session_id: &SessionId,
         move_id: &str,
-        epoch: u64,
-        source: HostRef,
-    ) -> Result<SupersedeEffect, ProtocolError> {
-        let epoch_from = checked_move_ids(session_id, move_id, epoch)?;
-        // One lock over the check, the revocation and the claim: a commit of
-        // the move cannot land between them.
-        let _guard = self.lock_lifecycle(session_id).await;
-        let moves = self.load_moves().await?;
-        let recorded = moves
-            .iter()
-            .any(|record| record.session_id == session_id.0 && same_host(&record.peer, &source));
-        if !recorded {
-            return if self.entry_custody(session_id).await.is_ok() {
-                Err(ProtocolError::move_peer_not_allowed(
-                    "no_move_with_this_host",
-                ))
-            } else {
-                Ok(SupersedeEffect::Unchanged)
-            };
-        }
-        // Also a move already settled is resolved, which makes its answer
-        // durable.
-        let sent_from_here = moves
-            .iter()
-            .any(|record| record.move_id == move_id && record.role == MoveRole::Source);
-        if !sent_from_here
-            && self
-                .resolve_incoming_locked(session_id, move_id, epoch_from, epoch, source.clone())
-                .await?
-                .is_none()
-        {
-            return Err(not_durable_error("the move is not revoked yet"));
-        }
-        if self.entry_custody(session_id).await.is_err() {
-            return Ok(SupersedeEffect::Unchanged);
-        }
-        Ok(
-            match self
-                .apply_owner_claim_locked(session_id, epoch, source)
-                .await?
-            {
-                ClaimEffect::Unchanged => SupersedeEffect::Unchanged,
-                ClaimEffect::Superseded => SupersedeEffect::Superseded,
-                ClaimEffect::Conflict => SupersedeEffect::Conflict,
-            },
-        )
+        host_id: &str,
+        overlay: &str,
+        peer_id: &str,
+        role: Option<MoveRole>,
+    ) -> Result<Option<HostRef>, ProtocolError> {
+        Ok(self
+            .find_move(move_id)
+            .await?
+            .filter(|record| role.is_none_or(|role| record.role == role))
+            .map(|record| record.peer)
+            .filter(|peer| {
+                peer.host_id == host_id && peer.overlay == overlay && peer.peer_id == peer_id
+            }))
     }
 
     async fn find_move(&self, move_id: &str) -> Result<Option<MoveRecord>, ProtocolError> {
         let move_id = move_id.to_owned();
         self.with_store(move |store| store.load_move(&move_id))
-            .await
-    }
-
-    /// Persists a custody change that no move step goes with.
-    async fn commit_custody(&self, id: &SessionId, custody: Custody) -> Result<(), ProtocolError> {
-        let persist = self.inner.persist_lock.lock().await;
-        let mut written = self.write_custody(id, &custody).await?;
-        if matches!(written, StoreMutation::CommittedDurabilityUncertain { .. }) {
-            // A second rewrite reaches the disk after a transient sync failure.
-            written = self.write_custody(id, &custody).await?;
-        }
-        let not_durable = match written {
-            StoreMutation::CommittedDurabilityUncertain { error, .. } => Some(error),
-            StoreMutation::Synced(_) => None,
-        };
-        let published = {
-            let mut sessions = self.inner.sessions.write().await;
-            sessions.get_mut(id).map(|entry| {
-                self.set_entry_custody(entry, Some(custody), None);
-                entry.published_info()
-            })
-        };
-        drop(persist);
-        if let Some(info) = published {
-            self.emit(protocol::event::SESSION_UPDATED, &info);
-        }
-        match not_durable {
-            None => Ok(()),
-            Some(error) => Err(not_durable_error(&error)),
-        }
-    }
-
-    async fn write_custody(
-        &self,
-        id: &SessionId,
-        custody: &Custody,
-    ) -> Result<StoreMutation<bool>, ProtocolError> {
-        let session_id = id.0.clone();
-        let custody = custody.clone();
-        self.with_store(move |store| store.replace_custody(&session_id, &custody))
             .await
     }
 

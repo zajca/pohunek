@@ -4,8 +4,8 @@
 
 use super::native_recovery::Rig;
 use super::*;
-use crate::session::{ClaimEffect, SourceMoveRequest, SourceProgress};
-use crate::store::{DesiredState, MoveOutcome, MoveRequester};
+use crate::session::{ClaimAnswer, OwnerClaim, SourceMoveRequest, SourceProgress};
+use crate::store::{Custody, DesiredState, MoveOutcome, MoveRecord, MoveRequester, MoveRole};
 use protocol::{
     CustodyState, HostRef, MoveStep, SessionAdoptParams, SessionInputParams, SessionTakeBackParams,
     SupersedeEffect,
@@ -22,6 +22,93 @@ fn host(name: &str) -> HostRef {
     }
 }
 
+fn owned_by(epoch: u64, name: &str) -> OwnerClaim {
+    OwnerClaim {
+        epoch,
+        owner: host(name),
+    }
+}
+
+/// A claim that `owner` owns the session at `epoch`, sent by `from` over the
+/// move `m-1` to the host `h-a`.
+async fn claim(rig: &Rig, epoch: u64, owner: &str, from: &str) -> ClaimAnswer {
+    rig.registry
+        .supersede_from_peer(
+            &rig.session.id,
+            "m-1",
+            owned_by(epoch, owner),
+            host(from),
+            "h-a",
+        )
+        .await
+        .expect("the claim is applied")
+}
+
+/// Gives the session of `rig` the copy a committed move from `from` leaves on
+/// its target, at `epoch`.
+async fn arrived(rig: &mut Rig, move_id: &str, from: &str, epoch: u64) {
+    let now = "2026-12-22T00:00:00Z".to_owned();
+    let record = MoveRecord {
+        schema_version: crate::store::STORE_SCHEMA_VERSION,
+        move_id: move_id.to_owned(),
+        session_id: rig.session.id.0.clone(),
+        role: MoveRole::Target,
+        epoch_from: epoch - 1,
+        epoch_to: epoch,
+        peer: host(from),
+        step: MoveStep::Running,
+        manifest_digest: None,
+        reason: None,
+        requested_by: MoveRequester::Owner,
+        outcome: Some(MoveOutcome::Committed),
+        restart_on_rollback: false,
+        notice_epoch: None,
+        notice_owner: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        peer_acknowledged: true,
+    };
+    let custody = Custody {
+        epoch,
+        state: CustodyState::Owner,
+        move_id: Some(move_id.to_owned()),
+        peer: Some(host(from)),
+        since: now,
+    };
+    crate::store::Store::new(rig.store_path())
+        .record_ownership(&rig.session.id.0, Some(&custody), &[record])
+        .expect("write the arrived copy");
+    rig.restart().await;
+}
+
+/// Delivers what `from` still has to tell `to`, as the source driver will.
+async fn deliver(from: (&Rig, &str), to: (&Rig, &str)) {
+    let (sender, sender_name) = from;
+    let (receiver, receiver_name) = to;
+    let notices = sender.registry.pending_notices().await.expect("notices");
+    for notice in notices
+        .into_iter()
+        .filter(|notice| notice.peer.host_id == format!("h-{receiver_name}"))
+    {
+        let answer = receiver
+            .registry
+            .supersede_from_peer(
+                &receiver.session.id,
+                &notice.move_id,
+                notice.claim.clone(),
+                host(sender_name),
+                &format!("h-{receiver_name}"),
+            )
+            .await
+            .expect("the peer applies the claim");
+        sender
+            .registry
+            .apply_notice_answer(&notice, answer.known, &format!("h-{sender_name}"))
+            .await
+            .expect("the sender applies the answer");
+    }
+}
+
 /// A running, resumable session.
 async fn resumable(tag: &str) -> Rig {
     let rig = Rig::new(tag, true).await;
@@ -33,12 +120,16 @@ async fn resumable(tag: &str) -> Rig {
 /// Drives a move of the rig's session to `target` as the source driver will:
 /// every step is durable before the action it names.
 async fn drive(rig: &Rig, move_id: &str, target: MoveStep) {
+    drive_to(rig, move_id, "b", target).await;
+}
+
+async fn drive_to(rig: &Rig, move_id: &str, peer: &str, target: MoveStep) {
     let registry = &rig.registry;
     registry
         .begin_source_move(SourceMoveRequest {
             move_id: move_id.to_owned(),
             session_id: rig.session.id.clone(),
-            peer: host("b"),
+            peer: host(peer),
             requested_by: MoveRequester::Owner,
             awaits_approval: false,
         })
@@ -228,20 +319,26 @@ async fn take_back_raises_the_epoch_and_every_later_record_keeps_it() {
     assert_eq!(
         code(
             rig.registry
-                .take_back(&SessionTakeBackParams {
-                    session_id: id.clone(),
-                    confirm: false,
-                })
+                .take_back(
+                    &SessionTakeBackParams {
+                        session_id: id.clone(),
+                        confirm: false,
+                    },
+                    "h-a"
+                )
                 .await
         ),
         "session_take_back_refused"
     );
     let taken = rig
         .registry
-        .take_back(&SessionTakeBackParams {
-            session_id: id.clone(),
-            confirm: true,
-        })
+        .take_back(
+            &SessionTakeBackParams {
+                session_id: id.clone(),
+                confirm: true,
+            },
+            "h-a",
+        )
         .await
         .expect("take the session back");
     assert_eq!(taken.session.custody.map(|custody| custody.epoch), Some(2));
@@ -287,11 +384,8 @@ async fn take_back_raises_the_epoch_and_every_later_record_keeps_it() {
     rig.registry.resume(&id).await.expect("resume again");
     let launches = rig.launch_count();
     assert_eq!(
-        rig.registry
-            .apply_owner_claim(&id, 2, host("c"))
-            .await
-            .expect("claim"),
-        ClaimEffect::Conflict
+        claim(&rig, 2, "c", "b").await.effect,
+        SupersedeEffect::Conflict
     );
     assert_eq!(custody(&rig), (CustodyState::Conflict, 2));
     let running = rig.registry.inspect(&id).await.expect("inspect");
@@ -300,11 +394,8 @@ async fn take_back_raises_the_epoch_and_every_later_record_keeps_it() {
 
     // A higher epoch stops the copy and keeps it.
     assert_eq!(
-        rig.registry
-            .apply_owner_claim(&id, 3, host("c"))
-            .await
-            .expect("claim"),
-        ClaimEffect::Superseded
+        claim(&rig, 3, "c", "b").await.effect,
+        SupersedeEffect::Superseded
     );
     assert_eq!(custody(&rig), (CustodyState::Superseded, 3));
     let stopped = rig.registry.inspect(&id).await.expect("inspect");
@@ -322,7 +413,7 @@ async fn only_the_host_of_a_recorded_move_can_supersede_a_session() {
     assert_eq!(
         code(
             rig.registry
-                .supersede_from_peer(&id, "m-1", 7, host("c"))
+                .supersede_from_peer(&id, "m-1", owned_by(7, "c"), host("c"), "h-a")
                 .await
         ),
         "move_peer_not_allowed"
@@ -331,9 +422,10 @@ async fn only_the_host_of_a_recorded_move_can_supersede_a_session() {
 
     assert_eq!(
         rig.registry
-            .supersede_from_peer(&id, "m-1", 2, host("b"))
+            .supersede_from_peer(&id, "m-1", owned_by(2, "b"), host("b"), "h-a")
             .await
-            .expect("the recorded host took the session back"),
+            .expect("the recorded host took the session back")
+            .effect,
         SupersedeEffect::Superseded
     );
     assert_eq!(custody(&rig), (CustodyState::Superseded, 2));
@@ -346,10 +438,13 @@ async fn a_supersede_notice_is_answered_only_once_it_is_durable() {
     let id = rig.session.id.clone();
     drive(&rig, "m-1", MoveStep::Away).await;
     rig.registry
-        .take_back(&SessionTakeBackParams {
-            session_id: id.clone(),
-            confirm: true,
-        })
+        .take_back(
+            &SessionTakeBackParams {
+                session_id: id.clone(),
+                confirm: true,
+            },
+            "h-a",
+        )
         .await
         .expect("take the session back");
     rig.registry.resume(&id).await.expect("run it here");
@@ -363,7 +458,7 @@ async fn a_supersede_notice_is_answered_only_once_it_is_durable() {
     assert_eq!(
         code(
             rig.registry
-                .supersede_from_peer(&id, "m-1", 3, host("b"))
+                .supersede_from_peer(&id, "m-1", owned_by(3, "b"), host("b"), "h-a")
                 .await
         ),
         "session_store_failed"
@@ -373,13 +468,73 @@ async fn a_supersede_notice_is_answered_only_once_it_is_durable() {
 
     assert_eq!(
         rig.registry
-            .supersede_from_peer(&id, "m-1", 3, host("b"))
+            .supersede_from_peer(&id, "m-1", owned_by(3, "b"), host("b"), "h-a")
             .await
-            .expect("the repeated notice"),
+            .expect("the repeated notice")
+            .effect,
         SupersedeEffect::Superseded
     );
     assert_eq!(custody(&rig), (CustodyState::Superseded, 3));
     rig.remove().await;
+}
+
+#[tokio::test]
+async fn a_take_back_over_a_chain_conflicts_everywhere_and_a_second_one_settles_it() {
+    let a = resumable("claims-a").await;
+    let mut b = resumable("claims-b").await;
+    let mut c = resumable("claims-c").await;
+    drive(&a, "m-ab", MoveStep::Away).await;
+    arrived(&mut b, "m-ab", "a", 1).await;
+    drive_to(&b, "m-bc", "c", MoveStep::Away).await;
+    arrived(&mut c, "m-bc", "b", 2).await;
+
+    // A takes the session back while B cannot be reached.
+    a.registry
+        .take_back(
+            &SessionTakeBackParams {
+                session_id: a.session.id.clone(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back on A");
+    assert_eq!(custody(&a), (CustodyState::Owner, 2));
+    assert_eq!(custody(&c), (CustodyState::Owner, 2), "C does not know yet");
+
+    // B returns.
+    deliver((&a, "a"), (&b, "b")).await;
+    deliver((&b, "b"), (&c, "c")).await;
+    for (name, rig) in [("a", &a), ("b", &b), ("c", &c)] {
+        assert_eq!(custody(rig), (CustodyState::Conflict, 2), "{name}");
+        let left = rig.registry.pending_notices().await.expect("notices");
+        assert!(left.is_empty(), "{name}: {left:?}");
+    }
+    let running = c.registry.inspect(&c.session.id).await.expect("inspect");
+    assert_eq!(running.state, SessionState::Running, "nothing is stopped");
+
+    // The owner settles it on C.
+    c.registry
+        .take_back(
+            &SessionTakeBackParams {
+                session_id: c.session.id.clone(),
+                confirm: true,
+            },
+            "h-c",
+        )
+        .await
+        .expect("take back on C");
+    deliver((&c, "c"), (&b, "b")).await;
+    deliver((&b, "b"), (&a, "a")).await;
+    assert_eq!(custody(&c), (CustodyState::Owner, 3));
+    assert_eq!(custody(&b), (CustodyState::Superseded, 3));
+    assert_eq!(custody(&a), (CustodyState::Superseded, 3));
+    let kept = c.registry.inspect(&c.session.id).await.expect("inspect");
+    assert_eq!(kept.state, SessionState::Running);
+
+    for rig in [&a, &b, &c] {
+        rig.remove().await;
+    }
 }
 
 #[tokio::test]
@@ -504,10 +659,7 @@ async fn a_move_overtaken_by_a_higher_claim_writes_neither_custody_nor_agent() {
     let rig = resumable("custody-overtaken").await;
     drive(&rig, "m-1", MoveStep::Releasing).await;
     let launches = rig.launch_count();
-    rig.registry
-        .apply_owner_claim(&rig.session.id, 3, host("c"))
-        .await
-        .expect("claim");
+    claim(&rig, 3, "c", "b").await;
     rig.registry
         .resolve_source_move("m-1", MoveOutcome::Revoked)
         .await

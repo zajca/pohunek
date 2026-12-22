@@ -9,11 +9,12 @@ use overlay::{
     BindAddrError, ConfiguredTransport, DiscoveredPeer, ExternalIdentity, OverlayError,
     OverlayFuture, OverlayId, OverlayRegistry, OverlayTransport, ResolvedPeer,
 };
-use protocol::{method, Request};
+use protocol::{method, HostRef, MoveStep, Request};
 use serde_json::{json, Value};
 
 use crate::api::{handle_request, ControlTransport, DaemonState, HealthInfo, OverlaySource};
 use crate::session::{SessionRegistry, SessionRegistryConfig};
+use crate::store::{MoveOutcome, MoveRecord, MoveRequester, MoveRole};
 
 const CALLER: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7));
 const OVERLAY: &str = "netbird";
@@ -23,6 +24,7 @@ const OVERLAY: &str = "netbird";
 struct ScriptedOverlay {
     id: OverlayId,
     peers: Mutex<Vec<DiscoveredPeer>>,
+    unreadable: std::sync::atomic::AtomicBool,
 }
 
 impl OverlayTransport for ScriptedOverlay {
@@ -55,7 +57,15 @@ impl OverlayTransport for ScriptedOverlay {
 
     fn discover_peers(&self) -> OverlayFuture<'_, Vec<DiscoveredPeer>> {
         let peers = self.peers.lock().expect("peer list").clone();
-        Box::pin(async move { Ok(peers) })
+        let listed = if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(OverlayError::HostUnknown {
+                host: String::new(),
+                overlay: self.id.clone(),
+            })
+        } else {
+            Ok(peers)
+        };
+        Box::pin(async move { listed })
     }
 }
 
@@ -81,6 +91,7 @@ impl Host {
         let overlay = Arc::new(ScriptedOverlay {
             id: OverlayId::new(OVERLAY).expect("overlay id"),
             peers: Mutex::new(vec![peer(Some("peer-a"), CALLER)]),
+            unreadable: std::sync::atomic::AtomicBool::new(false),
         });
         let transport: Arc<dyn OverlayTransport> = Arc::<ScriptedOverlay>::clone(&overlay);
         let registry = OverlayRegistry::new(vec![
@@ -136,6 +147,93 @@ fn resolve_params(host_id: &str) -> Value {
         "source_host_id": host_id,
         "epoch_to": 1,
     })
+}
+
+/// A move this host is the target of, sent by `host-a` behind `peer-a`.
+fn incoming(move_id: &str, outcome: Option<MoveOutcome>) -> MoveRecord {
+    MoveRecord {
+        schema_version: crate::store::STORE_SCHEMA_VERSION,
+        move_id: move_id.to_owned(),
+        session_id: "s-moved".to_owned(),
+        role: MoveRole::Target,
+        epoch_from: 0,
+        epoch_to: 1,
+        peer: HostRef {
+            host_id: "host-a".to_owned(),
+            overlay: OVERLAY.to_owned(),
+            peer_id: "peer-a".to_owned(),
+            label: "laptop".to_owned(),
+        },
+        step: MoveStep::Staged,
+        manifest_digest: None,
+        reason: None,
+        requested_by: MoveRequester::Owner,
+        outcome,
+        restart_on_rollback: false,
+        notice_epoch: None,
+        notice_owner: None,
+        created_at: "2026-12-22T00:00:00Z".to_owned(),
+        updated_at: "2026-12-22T00:00:00Z".to_owned(),
+        peer_acknowledged: false,
+    }
+}
+
+#[tokio::test]
+async fn a_removed_peer_still_settles_the_moves_it_made_and_nothing_else() {
+    let host = Host::new();
+    let store = crate::store::Store::new(host.config.path().join("metadata.jsonl"));
+    store
+        .record_move(&incoming("m-done", Some(MoveOutcome::Committed)))
+        .expect("a committed move");
+    store
+        .record_move(&incoming("m-open", None))
+        .expect("a staged move");
+    // The owner removed every peer, without a restart.
+    host.write_list("");
+
+    let resolve = |move_id: &str| {
+        json!({
+            "move_id": move_id,
+            "session_id": "s-moved",
+            "source_host_id": "host-a",
+            "epoch_to": 1,
+        })
+    };
+    for (move_id, outcome) in [("m-done", "committed"), ("m-open", "revoked")] {
+        let answer = call(&host.remote, method::HANDOVER_RESOLVE, resolve(move_id))
+            .await
+            .expect("the recorded source is answered");
+        assert_eq!(answer, json!({"outcome": outcome}), "{move_id}");
+    }
+
+    let refused = call(&host.remote, method::HANDOVER_RESOLVE, resolve("m-unseen")).await;
+    assert!(refused.unwrap_err().contains("reason=not_listed"));
+    assert!(store.load_move("m-unseen").expect("moves").is_none());
+
+    // Another peer cannot use the recorded move.
+    *host.overlay.peers.lock().expect("peers") = vec![peer(Some("peer-b"), CALLER)];
+    let refused = call(&host.remote, method::HANDOVER_RESOLVE, resolve("m-done")).await;
+    assert!(refused.unwrap_err().contains("reason=not_listed"));
+}
+
+#[tokio::test]
+async fn an_overlay_that_cannot_be_read_refuses_and_is_named() {
+    let host = Host::new();
+    host.write_list(LISTED);
+    host.overlay
+        .unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = call(
+        &host.remote,
+        method::HANDOVER_RESOLVE,
+        resolve_params("host-a"),
+    )
+    .await;
+    let message = refused.unwrap_err();
+    assert!(
+        message.contains("reason=overlay_unavailable overlay=netbird"),
+        "{message}"
+    );
 }
 
 const LISTED: &str = "[[receive]]\nhost_id = \"host-a\"\npeer = \"netbird:peer-a\"\n";
@@ -251,11 +349,12 @@ async fn an_unknown_move_is_revoked_for_its_source_and_no_other_host() {
             "session_id": "s-moved",
             "source_host_id": "host-b",
             "epoch": 9,
+            "owner": {"host_id": "host-b", "overlay": OVERLAY, "peer_id": "", "label": "b"},
         }),
     )
     .await
     .expect("supersede");
-    assert_eq!(answer, json!({"effect": "unchanged"}));
+    assert_eq!(answer["effect"], "unchanged");
 }
 
 #[tokio::test]

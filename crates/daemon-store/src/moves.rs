@@ -86,6 +86,9 @@ pub struct MoveRecord {
     /// The epoch a take-back gave this host, to tell the other host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_epoch: Option<u64>,
+    /// The host that owns the session at `notice_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_owner: Option<HostRef>,
     /// When the record was created (RFC 3339).
     pub created_at: String,
     /// When the record last changed (RFC 3339).
@@ -252,6 +255,39 @@ impl Store {
             return Ok(StoreMutation::Synced(false));
         };
         entry.edit().custody = Some(Box::new(custody.clone()));
+        Ok(self.write_entries(records, &snapshot)?.with_value(true))
+    }
+
+    /// Writes what a host knows about the ownership of one session in one
+    /// rewrite: the custody of its record, when given and the record exists,
+    /// and the move records that carry notices.
+    ///
+    /// A move record whose settled outcome would change is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store read or write error.
+    pub fn record_ownership(
+        &self,
+        session_id: &str,
+        custody: Option<&Custody>,
+        moves: &[MoveRecord],
+    ) -> io::Result<StoreMutation<bool>> {
+        let _guard = self.lock_writes();
+        let snapshot = self.snapshot()?;
+        let mut records = snapshot.records.clone();
+        if let Some(custody) = custody {
+            if let Some(entry) = records
+                .sessions
+                .iter_mut()
+                .find(|entry| entry.record.session_id == session_id)
+            {
+                entry.edit().custody = Some(Box::new(custody.clone()));
+            }
+        }
+        for record in moves {
+            upsert_move(&mut records, record);
+        }
         Ok(self.write_entries(records, &snapshot)?.with_value(true))
     }
 

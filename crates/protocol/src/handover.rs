@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::SessionId;
+use crate::{HostRef, SessionId};
 
 /// Another host as the allow-list pins it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,23 +136,26 @@ pub struct HandoverResolveResult {
     pub outcome: Option<HandoverOutcome>,
 }
 
-/// Parameters of `handover.supersede`.
+/// Parameters of `handover.supersede`: a claim that `owner` owns the session
+/// at `epoch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "HandoverSupersedeParams.ts"))]
 #[serde(deny_unknown_fields)]
 pub struct HandoverSupersedeParams {
-    /// The move the caller took back.
+    /// The move that connects the caller with the receiver.
     pub move_id: String,
-    /// The session the caller owns again.
+    /// The session the claim is about.
     pub session_id: SessionId,
     /// Stable id of the calling host.
     pub source_host_id: String,
-    /// Ownership epoch of the caller.
+    /// Ownership epoch claimed.
     pub epoch: u64,
+    /// The host that owns the session at that epoch; compared by `host_id`.
+    pub owner: HostRef,
 }
 
-/// What a supersede notice did to the receiver's copy.
+/// What a claim did to the receiver's copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "SupersedeEffect.ts"))]
@@ -171,6 +174,11 @@ pub enum SupersedeEffect {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "HandoverSupersedeResult.ts"))]
 pub struct HandoverSupersedeResult {
-    /// What the notice did.
+    /// What the claim did.
     pub effect: SupersedeEffect,
+    /// The highest epoch the receiver knows; the caller applies it by the
+    /// same rules.
+    pub epoch: u64,
+    /// The owner at that epoch.
+    pub owner: HostRef,
 }

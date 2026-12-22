@@ -67,7 +67,7 @@
 //! change.
 
 use custody::CustodyUse;
-pub use custody::{ClaimEffect, SourceMoveRequest, SourceProgress};
+pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};

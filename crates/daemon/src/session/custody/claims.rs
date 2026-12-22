@@ -1,0 +1,552 @@
+//! Ownership claims between the hosts of a session.
+//!
+//! A claim is an epoch and the host that owns the session at it. Claims travel
+//! hop by hop between hosts that moved the session to each other: a claim that
+//! changes what a host knows leaves a durable notice for every other recorded
+//! peer, and one that changes nothing is not forwarded. A host that is
+//! unreachable holds back the hosts behind it.
+//!
+//! Against the highest epoch a host knows:
+//!
+//! | Claim | Effect |
+//! |---|---|
+//! | higher epoch | this copy is stopped and marked superseded |
+//! | same epoch, same owner | nothing |
+//! | same epoch, another owner | conflict, nothing is stopped |
+//! | lower epoch | nothing |
+
+// Rust guideline compliant 2026-06-26
+
+use protocol::{
+    CustodyState, HostRef, MoveStep, ProtocolError, SessionId, SessionTakeBackParams,
+    SessionTakeBackResult, SupersedeEffect,
+};
+use tracing::{info, warn};
+
+use super::{move_error, not_durable_error, same_host};
+use crate::session::{timestamp_now, SessionRegistry};
+use crate::store::{
+    Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole, Store, StoreMutation,
+};
+
+/// Who owns a session and since which epoch, as one host says it.
+///
+/// Owners are compared by `host_id` only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerClaim {
+    /// Ownership epoch.
+    pub epoch: u64,
+    /// The host that owns the session at it.
+    pub owner: HostRef,
+}
+
+/// What a claim did here, and what this host knows after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimAnswer {
+    /// What happened to this host's copy.
+    pub effect: SupersedeEffect,
+    /// The highest epoch and owner this host knows, for the caller to apply.
+    pub known: OwnerClaim,
+}
+
+/// A claim another host has not acknowledged yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNotice {
+    /// The host to tell.
+    pub peer: HostRef,
+    /// The move that connects this host with it.
+    pub move_id: String,
+    /// The session.
+    pub session_id: SessionId,
+    /// What to tell it.
+    pub claim: OwnerClaim,
+}
+
+/// This host, as a claim names it. The overlay is the one the peer is reached
+/// over; a daemon does not know its own peer id.
+fn own_host(host_id: &str, overlay: &str) -> HostRef {
+    HostRef {
+        host_id: host_id.to_owned(),
+        overlay: overlay.to_owned(),
+        peer_id: String::new(),
+        label: host_id.to_owned(),
+    }
+}
+
+/// What a claim finds here.
+#[derive(Clone, Copy)]
+enum Held<'a> {
+    /// The session has a record, with this custody.
+    Registered(Option<&'a Custody>),
+    /// Only move records remain.
+    Removed,
+}
+
+/// The highest epoch and owner this host knows of a session.
+///
+/// A registered session says it in its custody; a removed one in its move
+/// records.
+fn known_claim(held: Held<'_>, moves: &[MoveRecord], own: &HostRef) -> OwnerClaim {
+    let mine = |epoch| OwnerClaim {
+        epoch,
+        owner: own.clone(),
+    };
+    if let Held::Registered(custody) = held {
+        return custody.map_or_else(
+            || mine(0),
+            |custody| match (custody.state, &custody.peer) {
+                (CustodyState::Owner | CustodyState::Fenced, _) | (_, None) => mine(custody.epoch),
+                (_, Some(peer)) => OwnerClaim {
+                    epoch: custody.epoch,
+                    owner: peer.clone(),
+                },
+            },
+        );
+    }
+    let committed = moves
+        .iter()
+        .filter(|record| record.outcome == Some(MoveOutcome::Committed))
+        .map(|record| OwnerClaim {
+            epoch: record.epoch_to,
+            owner: match record.role {
+                MoveRole::Source => record.peer.clone(),
+                MoveRole::Target => own.clone(),
+            },
+        });
+    let noticed = moves.iter().filter_map(|record| {
+        record.notice_epoch.map(|epoch| OwnerClaim {
+            epoch,
+            owner: record.notice_owner.clone().unwrap_or_else(|| own.clone()),
+        })
+    });
+    committed
+        .chain(noticed)
+        .max_by_key(|claim| claim.epoch)
+        .unwrap_or_else(|| mine(0))
+}
+
+/// The records that carry a notice of `claim` to every recorded peer except
+/// `from`: the latest move with each peer.
+fn notices(
+    moves: &[MoveRecord],
+    claim: &OwnerClaim,
+    from: Option<&HostRef>,
+    own: &HostRef,
+) -> Vec<MoveRecord> {
+    let mut latest: Vec<&MoveRecord> = Vec::new();
+    for record in moves {
+        let peer = &record.peer.host_id;
+        if *peer == own.host_id || from.is_some_and(|from| from.host_id == *peer) {
+            continue;
+        }
+        match latest.iter_mut().find(|kept| kept.peer.host_id == *peer) {
+            Some(kept) => {
+                if (record.epoch_to, &record.updated_at) > (kept.epoch_to, &kept.updated_at) {
+                    *kept = record;
+                }
+            }
+            None => latest.push(record),
+        }
+    }
+    let now = timestamp_now();
+    latest
+        .into_iter()
+        .map(|record| {
+            let mut record = record.clone();
+            record.notice_epoch = Some(claim.epoch);
+            record.notice_owner = Some(claim.owner.clone());
+            record.peer_acknowledged = false;
+            record.updated_at.clone_from(&now);
+            record
+        })
+        .collect()
+}
+
+impl SessionRegistry {
+    /// Applies the claim the peer `source` sent over the move `move_id`.
+    ///
+    /// Only a host that is the other end of a recorded move of the session may
+    /// send one. A move of the caller that this host has not committed is
+    /// revoked first, so it cannot commit after the claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns `bad_request`, `move_peer_not_allowed`, the store error,
+    /// `session_store_failed` while the outcome is not surely on disk, or the
+    /// error of stopping the superseded copy.
+    pub async fn supersede_from_peer(
+        &self,
+        session_id: &SessionId,
+        move_id: &str,
+        claim: OwnerClaim,
+        source: HostRef,
+        own_host_id: &str,
+    ) -> Result<ClaimAnswer, ProtocolError> {
+        let epoch_from = super::checked_move_ids(session_id, move_id, claim.epoch)?;
+        let own = own_host(own_host_id, &source.overlay);
+        // One lock over the check, the revocation and the claim: a commit of
+        // the move cannot land between them.
+        let _guard = self.lock_lifecycle(session_id).await;
+        let moves = self.session_moves(session_id).await?;
+        if !moves.iter().any(|record| same_host(&record.peer, &source)) {
+            if self.entry_custody(session_id).await.is_ok() {
+                return Err(ProtocolError::move_peer_not_allowed(
+                    "no_move_with_this_host",
+                ));
+            }
+            return Ok(ClaimAnswer {
+                effect: SupersedeEffect::Unchanged,
+                known: known_claim(Held::Removed, &moves, &own),
+            });
+        }
+        // Also a move already settled is resolved, which makes its answer
+        // durable.
+        let sent_from_here = moves
+            .iter()
+            .any(|record| record.move_id == move_id && record.role == MoveRole::Source);
+        if !sent_from_here
+            && self
+                .resolve_incoming_locked(
+                    session_id,
+                    move_id,
+                    epoch_from,
+                    claim.epoch,
+                    source.clone(),
+                )
+                .await?
+                .is_none()
+        {
+            return Err(not_durable_error("the move is not revoked yet"));
+        }
+        self.apply_claim_locked(session_id, claim, Some(&source), &own)
+            .await
+    }
+
+    /// The claims this host still has to deliver.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub async fn pending_notices(&self) -> Result<Vec<PendingNotice>, ProtocolError> {
+        Ok(self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| !record.peer_acknowledged)
+            .filter_map(|record| {
+                Some(PendingNotice {
+                    claim: OwnerClaim {
+                        epoch: record.notice_epoch?,
+                        owner: record.notice_owner?,
+                    },
+                    peer: record.peer,
+                    move_id: record.move_id,
+                    session_id: SessionId(record.session_id),
+                })
+            })
+            .collect())
+    }
+
+    /// Applies what the peer of `notice` answered to it, and marks the notice
+    /// delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error, `session_store_failed`, or the error of
+    /// stopping a superseded copy; the notice stays pending then.
+    pub async fn apply_notice_answer(
+        &self,
+        notice: &PendingNotice,
+        answer: OwnerClaim,
+        own_host_id: &str,
+    ) -> Result<(), ProtocolError> {
+        let own = own_host(own_host_id, &notice.peer.overlay);
+        let id = &notice.session_id;
+        let _guard = self.lock_lifecycle(id).await;
+        self.apply_claim_locked(id, answer, Some(&notice.peer), &own)
+            .await?;
+        let Some(mut record) = self.find_move(&notice.move_id).await? else {
+            return Ok(());
+        };
+        // A newer claim to the same peer stays pending.
+        if record.notice_epoch != Some(notice.claim.epoch)
+            || record.notice_owner.as_ref() != Some(&notice.claim.owner)
+        {
+            return Ok(());
+        }
+        record.peer_acknowledged = true;
+        record.updated_at = timestamp_now();
+        self.write_claim(id, None, std::slice::from_ref(&record))
+            .await
+    }
+
+    /// Returns the ownership of a moved session to this host without an answer
+    /// from the other one, at the highest epoch this host knows plus one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `session_take_back_refused` without the confirmation or when the
+    /// session is not one another host may own, `session_not_found`,
+    /// `session_external_read_only`, or the store error.
+    pub async fn take_back(
+        &self,
+        params: &SessionTakeBackParams,
+        own_host_id: &str,
+    ) -> Result<SessionTakeBackResult, ProtocolError> {
+        if !params.confirm {
+            return Err(ProtocolError::session_take_back_refused("unconfirmed"));
+        }
+        let id = &params.session_id;
+        self.ensure_not_external(id).await?;
+        let guard = self.lock_lifecycle(id).await;
+        let Some(custody) = self.entry_custody(id).await? else {
+            return Err(ProtocolError::session_take_back_refused("not_moved"));
+        };
+        match custody.state {
+            CustodyState::Releasing
+            | CustodyState::Away
+            | CustodyState::Superseded
+            | CustodyState::Conflict => {}
+            CustodyState::Fenced => {
+                return Err(ProtocolError::session_take_back_refused("move_running"));
+            }
+            _ => return Err(ProtocolError::session_take_back_refused("not_moved")),
+        }
+        let session_id = id.0.clone();
+        let owned = self
+            .with_store(move |store| store.highest_owned_epoch(&session_id))
+            .await?;
+        let epoch = custody.epoch.max(owned).saturating_add(1);
+        let (Some(move_id), Some(peer)) = (custody.move_id.clone(), custody.peer.clone()) else {
+            return Err(move_error(format!(
+                "session {} names no move and no other host",
+                id.0
+            )));
+        };
+        let own = own_host(own_host_id, &peer.overlay);
+        let now = timestamp_now();
+        let mut moves = self.session_moves(id).await?;
+        match moves.iter_mut().find(|record| record.move_id == move_id) {
+            // The move this host sent ends here.
+            Some(record) if record.role == MoveRole::Source => {
+                record.step = MoveStep::TakenBack;
+                record.restart_on_rollback = false;
+            }
+            Some(_) => {}
+            None => moves.push(MoveRecord {
+                schema_version: crate::store::STORE_SCHEMA_VERSION,
+                move_id: move_id.clone(),
+                session_id: id.0.clone(),
+                role: MoveRole::Source,
+                epoch_from: custody.epoch,
+                epoch_to: custody.epoch,
+                peer: peer.clone(),
+                step: MoveStep::TakenBack,
+                manifest_digest: None,
+                reason: None,
+                requested_by: MoveRequester::Owner,
+                outcome: None,
+                restart_on_rollback: false,
+                notice_epoch: None,
+                notice_owner: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                peer_acknowledged: false,
+            }),
+        }
+        let claim = OwnerClaim {
+            epoch,
+            owner: own.clone(),
+        };
+        let records = notices(&moves, &claim, None, &own);
+        let custody = Custody {
+            epoch,
+            state: CustodyState::Owner,
+            move_id: Some(move_id),
+            peer: Some(peer),
+            since: now,
+        };
+        self.write_claim(id, Some(&custody), &records).await?;
+        drop(guard);
+        info!(
+            session_id = %id.0,
+            session.epoch = epoch,
+            "session taken back; the other hosts are told when they are reachable"
+        );
+        Ok(SessionTakeBackResult {
+            session: self.inspect(id).await?,
+        })
+    }
+
+    /// Applies `claim`, which came from `from`, to what this host knows. The
+    /// caller holds the lifecycle lock.
+    async fn apply_claim_locked(
+        &self,
+        id: &SessionId,
+        claim: OwnerClaim,
+        from: Option<&HostRef>,
+        own: &HostRef,
+    ) -> Result<ClaimAnswer, ProtocolError> {
+        // `None` when the session has no record here.
+        let registered = self.entry_custody(id).await.ok();
+        let moves = self.session_moves(id).await?;
+        let held = registered
+            .as_ref()
+            .map_or(Held::Removed, |custody| Held::Registered(custody.as_ref()));
+        let known = known_claim(held, &moves, own);
+        let claims_another = claim.owner.host_id != known.owner.host_id;
+        let newer = claim.epoch > known.epoch || (claim.epoch == known.epoch && claims_another);
+
+        let Some(custody) = registered else {
+            let (effect, known) = (SupersedeEffect::Unchanged, known.clone());
+            if !newer {
+                return Ok(ClaimAnswer { effect, known });
+            }
+            let records = notices(&moves, &claim, from, own);
+            self.write_claim(id, None, &records).await?;
+            let known = if claim.epoch > known.epoch {
+                claim
+            } else {
+                known
+            };
+            return Ok(ClaimAnswer { effect, known });
+        };
+
+        let state = custody
+            .as_ref()
+            .map_or(CustodyState::Owner, |custody| custody.state);
+        let changed = |state, peer: HostRef| Custody {
+            epoch: claim.epoch,
+            state,
+            move_id: custody.as_ref().and_then(|custody| custody.move_id.clone()),
+            peer: Some(peer),
+            since: timestamp_now(),
+        };
+        let next = if claim.epoch > known.epoch {
+            // Nobody else may hand this host ownership it does not know of.
+            let state = if claim.owner.host_id == own.host_id {
+                CustodyState::Conflict
+            } else {
+                CustodyState::Superseded
+            };
+            Some(changed(state, claim.owner.clone()))
+        } else if claim.epoch == known.epoch && claims_another && state != CustodyState::Conflict {
+            // The custody names the claimant that is not this host.
+            let other = if known.owner.host_id == own.host_id {
+                claim.owner.clone()
+            } else {
+                known.owner.clone()
+            };
+            Some(changed(CustodyState::Conflict, other))
+        } else {
+            None
+        };
+
+        let records = next
+            .as_ref()
+            .map(|_| notices(&moves, &claim, from, own))
+            .unwrap_or_default();
+        // A claim already applied is written again: the earlier write may not
+        // have reached the disk, and its stop may have failed.
+        let again = next.is_none()
+            && matches!(state, CustodyState::Superseded | CustodyState::Conflict)
+            && claim.epoch == known.epoch;
+        let write = next
+            .clone()
+            .or_else(|| again.then(|| custody.clone()).flatten());
+        let current = next.or(custody);
+        let effect = match (&write, current.as_ref().map(|custody| custody.state)) {
+            (Some(_), Some(CustodyState::Superseded)) => SupersedeEffect::Superseded,
+            (Some(_), Some(CustodyState::Conflict)) => SupersedeEffect::Conflict,
+            _ => SupersedeEffect::Unchanged,
+        };
+        let durable = match &write {
+            Some(custody) => self.write_claim(id, Some(custody), &records).await,
+            None => Ok(()),
+        };
+        // The copy is stopped even when the record may not be on disk.
+        if effect == SupersedeEffect::Superseded {
+            self.stop_forbidden_runtime(id).await?;
+        }
+        durable?;
+
+        let known = match current.as_ref() {
+            Some(custody) if custody.state == CustodyState::Conflict => OwnerClaim {
+                epoch: custody.epoch,
+                // The claimant the caller does not name.
+                owner: custody
+                    .peer
+                    .clone()
+                    .filter(|peer| peer.host_id != claim.owner.host_id)
+                    .unwrap_or_else(|| own.clone()),
+            },
+            current => known_claim(Held::Registered(current), &moves, own),
+        };
+        Ok(ClaimAnswer { effect, known })
+    }
+
+    async fn session_moves(&self, id: &SessionId) -> Result<Vec<MoveRecord>, ProtocolError> {
+        let mut moves = self.load_moves().await?;
+        moves.retain(|record| record.session_id == id.0);
+        Ok(moves)
+    }
+
+    /// Writes custody and notices in one rewrite, then installs the custody on
+    /// the registered entry.
+    async fn write_claim(
+        &self,
+        id: &SessionId,
+        custody: Option<&Custody>,
+        records: &[MoveRecord],
+    ) -> Result<(), ProtocolError> {
+        let persist = self.inner.persist_lock.lock().await;
+        let mut written = self.write_ownership(id, custody, records).await?;
+        if matches!(written, StoreMutation::CommittedDurabilityUncertain { .. }) {
+            // A second rewrite reaches the disk after a transient sync failure.
+            written = self.write_ownership(id, custody, records).await?;
+        }
+        let not_durable = match written {
+            StoreMutation::CommittedDurabilityUncertain { error, .. } => Some(error),
+            StoreMutation::Synced(_) => None,
+        };
+        let published = match custody {
+            Some(custody) => {
+                let named = records
+                    .iter()
+                    .find(|record| custody.move_id.as_deref() == Some(&record.move_id));
+                let mut sessions = self.inner.sessions.write().await;
+                sessions.get_mut(id).map(|entry| {
+                    self.set_entry_custody(entry, Some(custody.clone()), named);
+                    entry.published_info()
+                })
+            }
+            None => None,
+        };
+        drop(persist);
+        if let Some(info) = published {
+            self.emit(protocol::event::SESSION_UPDATED, &info);
+        }
+        match not_durable {
+            None => Ok(()),
+            Some(error) => {
+                warn!(session_id = %id.0, error = %error, "an ownership claim may not be on disk");
+                Err(not_durable_error(&error))
+            }
+        }
+    }
+
+    async fn write_ownership(
+        &self,
+        id: &SessionId,
+        custody: Option<&Custody>,
+        records: &[MoveRecord],
+    ) -> Result<StoreMutation<bool>, ProtocolError> {
+        let session_id = id.0.clone();
+        let custody = custody.cloned();
+        let records = records.to_vec();
+        self.with_store(move |store: &Store| {
+            store.record_ownership(&session_id, custody.as_ref(), &records)
+        })
+        .await
+    }
+}

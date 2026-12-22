@@ -98,7 +98,21 @@ pub(super) async fn handle_session_take_back(request: &Request, state: &DaemonSt
         Ok(params) => params,
         Err(err) => return error_value(request, err),
     };
-    match state.sessions.take_back(&params).await {
+    let own_host_id = match state.governance.host_id() {
+        Ok(id) => id.to_string(),
+        Err(error) => {
+            return error_value(
+                request,
+                ProtocolError::new(
+                    ErrorClass::Daemon,
+                    "move_host_identity_unavailable",
+                    format!("this host's identity cannot be read: {error}"),
+                    None,
+                ),
+            )
+        }
+    };
+    match state.sessions.take_back(&params, &own_host_id).await {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

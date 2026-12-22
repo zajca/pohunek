@@ -5,6 +5,11 @@ move.epoch_to
 move.manifest_digest
 move.move_id
 move.notice_epoch
+move.notice_owner
+move.notice_owner.host_id
+move.notice_owner.label
+move.notice_owner.overlay
+move.notice_owner.peer_id
 move.outcome
 move.outcome=committed
 move.outcome=revoked

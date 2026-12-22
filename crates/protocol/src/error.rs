@@ -1009,7 +1009,7 @@ impl ProtocolError {
     /// check failed and never repeats a value the caller sent.
     /// Code is stable: `move_peer_not_allowed`.
     #[must_use]
-    pub fn move_peer_not_allowed(reason: &'static str) -> Self {
+    pub fn move_peer_not_allowed(reason: &str) -> Self {
         Self::new(
             ErrorClass::Daemon,
             "move_peer_not_allowed",
