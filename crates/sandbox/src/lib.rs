@@ -12,9 +12,11 @@
 mod artifact;
 mod contract;
 pub mod control;
+pub mod egress;
 pub mod filter;
 pub mod firecracker;
 pub mod gate;
+mod handoff;
 mod host;
 pub mod initrd;
 pub mod jail;

@@ -14,6 +14,7 @@ fn plan() -> Value {
         "read_only_disks": [artifact("root.ext4")],
         "session_disk": "/instances/s-01EXAMPLE/session.ext4",
         "session_disk_mib": 1024,
+        "network": null,
         "vsock": ["control", "terminal", "hooks"],
         "cpus": 2,
         "memory_mib": 2048,
@@ -70,6 +71,7 @@ fn a_plan_outside_its_rules_is_refused() {
         with("/vsock", json!(["terminal"])),
         with("/vsock", json!(["control", "hooks"])),
         with("/vsock", json!(["control", "terminal", "hooks", "hooks"])),
+        with("/vsock", json!(["control", "terminal", "net"])),
         with("/cpus", json!(0)),
         with("/memory_mib", json!(16)),
     ];
@@ -95,6 +97,7 @@ fn a_plan_outside_its_rules_is_refused() {
             PlanError::NoControlPort,
             PlanError::NoTerminalPort,
             PlanError::RepeatedPort(VsockPort::Hooks),
+            PlanError::NetworkPort,
             PlanError::Cpus(0),
             PlanError::Memory(16),
         ]

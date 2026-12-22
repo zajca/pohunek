@@ -27,8 +27,10 @@ tempfile.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The socket filter of the egress process.
+seccompiler.workspace = true
 # What the guest helper does as the first process of its machine.
-nix = { workspace = true, features = ["mount", "reboot", "socket"] }
+nix = { workspace = true, features = ["mount", "net", "reboot", "socket"] }
 
 [[bin]]
 name = "pohunek-sandbox"

@@ -89,6 +89,8 @@ pub enum HostMessage {
         program: Program,
         /// The terminal's size.
         size: Size,
+        /// Whether the guest sets up its network.
+        network: bool,
     },
     /// The terminal changed size.
     Resize {

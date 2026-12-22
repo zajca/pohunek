@@ -92,6 +92,8 @@ pohunek-worker-protocol = { path = "crates/worker-protocol" }
 async-io = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Applies a hand-written system call filter without `unsafe` in the caller.
+seccompiler = "0.5"
 serde-saphyr = "2"
 httparse = "1.10"
 sha2 = "0.10"

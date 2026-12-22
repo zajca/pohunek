@@ -6,20 +6,14 @@
 //! only a fixed-size [`Status`].
 
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, IoSlice, IoSliceMut, Read, Write};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::io::{self, BufRead as _, BufReader, Read, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-
-use rustix::net::{
-    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
-};
 
 use crate::control::{receive, GuestMessage, MAX_GUEST_MESSAGE_BYTES};
 use crate::filter::TerminalFilter;
@@ -41,9 +35,8 @@ const DRAIN_STALL: Duration = Duration::from_secs(5);
 const DRAIN_POLL: Duration = Duration::from_millis(5);
 /// Copy buffer of the terminal.
 const TERMINAL_BUFFER_BYTES: usize = 16 * 1024;
-/// Descriptors of a hand-over with and without a hook listener.
+/// Descriptors of a hand-over without a hook listener.
 const BASE_DESCRIPTORS: usize = 3;
-const ALL_DESCRIPTORS: usize = 4;
 
 /// The relay inside its jail.
 const PROGRAM: &str = "/pohunek-sandbox";
@@ -157,43 +150,7 @@ pub fn hand_over(relay: &UnixStream, connections: &Connections<'_>) -> io::Resul
         connections.status,
     ];
     descriptors.extend(connections.hooks);
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(ALL_DESCRIPTORS))];
-    let mut ancillary = SendAncillaryBuffer::new(&mut space);
-    if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors)) {
-        return Err(io::Error::other("no room for the relay's descriptors"));
-    }
-    sendmsg(
-        relay,
-        &[IoSlice::new(b"r")],
-        &mut ancillary,
-        SendFlags::empty(),
-    )?;
-    Ok(())
-}
-
-fn take_over(supervisor: impl AsFd) -> io::Result<Vec<OwnedFd>> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(ALL_DESCRIPTORS))];
-    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-    let mut byte = [0];
-    recvmsg(
-        supervisor,
-        &mut [IoSliceMut::new(&mut byte)],
-        &mut ancillary,
-        RecvFlags::empty(),
-    )?;
-    let descriptors: Vec<OwnedFd> = ancillary
-        .drain()
-        .filter_map(|message| match message {
-            RecvAncillaryMessage::ScmRights(descriptors) => Some(descriptors),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    if (BASE_DESCRIPTORS..=ALL_DESCRIPTORS).contains(&descriptors.len()) {
-        Ok(descriptors)
-    } else {
-        Err(io::Error::other("the supervisor handed over no session"))
-    }
+    crate::handoff::send(relay, &descriptors)
 }
 
 /// Serves one session: takes its connections from standard input, writes the
@@ -205,7 +162,7 @@ fn take_over(supervisor: impl AsFd) -> io::Result<Vec<OwnedFd>> {
 ///
 /// Returns the error of the hand-over or of a standard stream.
 pub fn serve(hook_socket: Option<PathBuf>) -> io::Result<()> {
-    let mut connections = take_over(io::stdin())?.into_iter();
+    let mut connections = crate::handoff::receive(io::stdin(), BASE_DESCRIPTORS)?.into_iter();
     let missing = || io::Error::other("a connection is missing");
     let mut control = UnixStream::from(connections.next().ok_or_else(missing)?);
     let terminal = UnixStream::from(connections.next().ok_or_else(missing)?);

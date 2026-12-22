@@ -9,6 +9,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::egress::Policy;
+
 /// Most virtual processors a machine is given.
 pub const MAX_CPUS: u8 = 32;
 /// Least memory in MiB with which the guest boots and runs a shell.
@@ -185,6 +187,8 @@ pub struct Plan {
     pub session_disk: PathBuf,
     /// Size in MiB with which the session disk is created.
     pub session_disk_mib: u32,
+    /// What the guest reaches on the network; without it there is none.
+    pub network: Option<Policy>,
     /// Ports the guest reaches.
     pub vsock: Vec<VsockPort>,
     /// Virtual processors.
@@ -227,6 +231,9 @@ impl Plan {
         }
         if !self.vsock.contains(&VsockPort::Terminal) {
             return Err(PlanError::NoTerminalPort);
+        }
+        if self.network.is_some() != self.vsock.contains(&VsockPort::Net) {
+            return Err(PlanError::NetworkPort);
         }
         for (index, port) in self.vsock.iter().enumerate() {
             if self.vsock[..index].contains(port) {
@@ -286,6 +293,9 @@ pub enum PlanError {
     /// The program would have no terminal.
     #[error("the plan has no terminal port")]
     NoTerminalPort,
+    /// A network policy without its port, or the other way round.
+    #[error("the plan needs both a network policy and the net port, or neither")]
+    NetworkPort,
     /// A port is listed twice.
     #[error("port {0:?} is listed twice")]
     RepeatedPort(VsockPort),

@@ -13,13 +13,16 @@
 
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpStream;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use pohunek_sandbox::control::Program;
+use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::{run, Firecracker, Images};
 use pohunek_sandbox::{
     initrd, Artifact, InstanceId, Plan, Readiness, SandboxError, Vendor, VsockPort,
@@ -29,6 +32,7 @@ use rustix::termios::{tcsetwinsize, Winsize};
 use tempfile::TempDir;
 
 use crate::files::digest;
+use crate::netns::{ip, run_inside, Peer};
 
 const MONITOR: &str = "POHUNEK_SANDBOX_FIRECRACKER";
 const HELPER: &str = "POHUNEK_SANDBOX_CPU_HELPER";
@@ -125,6 +129,7 @@ impl Host {
             read_only_disks: vec![self.provider.images.root_disk.clone()],
             session_disk: self.session_disk(instance),
             session_disk_mib: 256,
+            network: None,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,
             memory_mib: 512,
@@ -503,4 +508,137 @@ fn a_launch_without_an_effective_cpu_template_ends_before_the_session_disk_is_mo
     assert_eq!(before, after, "the session disk was written");
     // Held until here, so the files of the host live as long as the machine.
     drop(host.directory);
+}
+
+#[test]
+fn a_guest_reaches_a_public_server_by_name_and_nothing_private() {
+    if std::env::var_os(GUEST).is_none() {
+        // `Host::set_up` reports what is missing, or fails a required run.
+        let _ = Host::set_up();
+        return;
+    }
+    run_inside(module_path!(), "network_child", &[]);
+}
+
+/// Answers the address of `pohunek.test` and "no such name" for the rest.
+const NAME_SERVER: &str = "import socket, struct
+server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+server.bind(('45.0.0.9', 53))
+print('listening', flush=True)
+while True:
+    query, sender = server.recvfrom(512)
+    end = query.index(0, 12) + 5
+    name, kind = query[12:end - 4], query[end - 4:end - 2]
+    known = name.lower() == b'\\x07pohunek\\x04test\\x00'
+    answer = known and kind == b'\\x00\\x01'
+    flags = b'\\x81\\x80' if known else b'\\x81\\x83'
+    reply = query[:2] + flags + query[4:6] + struct.pack('>HHH', int(answer), 0, 0) + query[12:end]
+    if answer:
+        reply += b'\\xc0\\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes([45, 0, 0, 9])
+    server.sendto(reply, sender)
+";
+/// How long the peer's web server may take to listen.
+const SERVER_DEADLINE: Duration = Duration::from_secs(10);
+
+#[test]
+#[ignore = "runs inside namespaces made by the scenario above"]
+fn network_child() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    // The "internet" is another namespace at the end of a virtual cable: a
+    // gateway with a public server behind it, and a private address.
+    ip("link set lo up");
+    let peer = Peer::new();
+    ip(&format!(
+        "link add wan0 type veth peer name peer0 netns {}",
+        peer.pid()
+    ));
+    ip("addr add 10.99.0.2/24 dev wan0");
+    ip("link set wan0 up");
+    ip("route add default via 10.99.0.1 dev wan0");
+    for arguments in [
+        "link set lo up",
+        "addr add 10.99.0.1/24 dev peer0",
+        "addr add 45.0.0.9/32 dev lo",
+        "addr add 10.0.0.1/32 dev lo",
+        "link set peer0 up",
+    ] {
+        let status = peer
+            .command("ip")
+            .args(arguments.split_whitespace())
+            .status()
+            .expect("run ip in the peer");
+        assert!(status.success(), "{arguments}");
+    }
+    let served = host.directory.path().join("www");
+    std::fs::create_dir(&served).expect("create the served directory");
+    std::fs::write(served.join("file"), "served-through-egress\n").expect("write");
+    let web = peer
+        .command("python3")
+        .args(["-I", "-m", "http.server", "80", "--directory"])
+        .arg(&served)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the server");
+    let deadline = Instant::now() + SERVER_DEADLINE;
+    while TcpStream::connect("10.0.0.1:80").is_err() && TcpStream::connect("45.0.0.9:80").is_err() {
+        assert!(Instant::now() < deadline, "the server does not listen");
+        std::thread::yield_now();
+    }
+    // The name exists only here: the resolver file of these namespaces names a
+    // server behind the gateway.
+    let mut names = peer
+        .command("python3")
+        .args(["-I", "-c", NAME_SERVER])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the name server");
+    let mut listening = String::new();
+    BufReader::new(names.stdout.take().expect("piped output"))
+        .read_line(&mut listening)
+        .expect("the name server listens");
+    let resolver = host.directory.path().join("resolv.conf");
+    std::fs::write(&resolver, "nameserver 45.0.0.9\n").expect("write the resolver file");
+    let target = std::fs::canonicalize("/etc/resolv.conf").expect("the resolver file");
+    let bound = Command::new("mount")
+        .arg("--bind")
+        .arg(&resolver)
+        .arg(target)
+        .status()
+        .expect("run mount");
+    assert!(bound.success(), "bind the resolver file");
+
+    let plan = Plan {
+        network: Some(Policy {
+            ports: vec![80],
+            names: None,
+        }),
+        vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Net],
+        ..host.plan("s-network")
+    };
+    let script = "curl -sS -m 20 http://pohunek.test/file; \
+        curl -sS -m 20 http://45.0.0.9/file; \
+        curl -sS -m 20 http://10.0.0.1/file || echo private-refused; \
+        curl -sS -m 20 http://no-such.invalid/ || echo name-unknown";
+    let mut session = host.start(&plan, script, 24, 200);
+    let (code, output) = session.exit_code();
+    for mut process in [web, names] {
+        process.kill().expect("stop a server");
+        process.wait().expect("reap a server");
+    }
+
+    assert_eq!(code, Some(0), "{output}");
+    // Once by name and once by the literal address.
+    assert_eq!(
+        output.matches("served-through-egress").count(),
+        2,
+        "{output}"
+    );
+    assert!(output.contains("private-refused"), "{output}");
+    assert!(
+        output.contains("name-unknown") && output.contains("Could not resolve host"),
+        "{output}"
+    );
 }

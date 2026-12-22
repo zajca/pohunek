@@ -75,10 +75,15 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     let started = receive(&mut control, MAX_HOST_MESSAGE_BYTES)?;
-    let HostMessage::Start { program, size } = started else {
+    let HostMessage::Start {
+        program,
+        size,
+        network,
+    } = started
+    else {
         return Err(io::Error::other("the host sent no program to run"));
     };
-    let outcome = serve(&mut control, &program, size);
+    let outcome = serve(&mut control, &program, size, network);
     let message = match outcome {
         Ok((status, output_bytes)) => GuestMessage::Exited {
             status,
@@ -173,7 +178,7 @@ fn enter_root() -> io::Result<()> {
 }
 
 /// Connects a stream to the host port `port`.
-fn dial(port: VsockPort) -> io::Result<File> {
+pub(crate) fn dial(port: VsockPort) -> io::Result<File> {
     let stream: OwnedFd = socket(
         AddressFamily::Vsock,
         SockType::Stream,
@@ -186,12 +191,20 @@ fn dial(port: VsockPort) -> io::Result<File> {
 
 /// Runs `program` on a new terminal and returns its exit status and the bytes
 /// of terminal output sent to the host.
-fn serve(control: &mut File, program: &Program, size: Size) -> io::Result<(u8, u64)> {
+fn serve(
+    control: &mut File,
+    program: &Program,
+    size: Size,
+    network: bool,
+) -> io::Result<(u8, u64)> {
     // Connected first: the host waits for it before it reads why a later step
     // failed. The socket stays usable in the new root.
     let mut to_host = dial(VsockPort::Terminal)?;
     let mut from_host = to_host.try_clone()?;
     enter_root()?;
+    if network {
+        crate::network::start(dial)?;
+    }
     if let Some((_, path)) = program
         .env
         .iter()

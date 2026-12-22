@@ -19,10 +19,11 @@ use super::{
 };
 use crate::artifact::{io_error, verify};
 use crate::control::Program;
+use crate::egress;
 use crate::gate::judge;
-use crate::jail::{Access, Bubblewrap, JailKeeper, OpenedFile};
+use crate::jail::{Access, Bubblewrap, JailCommand, JailKeeper, OpenedFile};
 use crate::relay;
-use crate::{InstanceId, SandboxError, VsockPort};
+use crate::{InstanceId, Plan, SandboxError, VsockPort};
 
 /// How long a guest may take from the start of its machine to its processor
 /// report. A guest boots in under a second; this ends one that hangs.
@@ -143,8 +144,10 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
     )?
     .command(&bubblewrap)
     .map_err(|error| jail_error(&error))?;
+    let egress = egress_of(plan, &bubblewrap, &sockets)?;
     let guest = session::Guest {
         control: guest,
+        egress,
         hooks: hooks.filter(|_| hook_socket.is_some()),
         relay,
         keeper: &keeper,
@@ -153,6 +156,22 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
         |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
     session::serve(guest, connect_terminal, &mut machine, program)
         .map_err(|source| io_error(&directory, source))
+}
+
+/// The jail and guest port of the session's egress, when it has a network.
+fn egress_of(
+    plan: &Plan,
+    bubblewrap: &Bubblewrap,
+    sockets: &Path,
+) -> Result<Option<(JailCommand, UnixListener)>, SandboxError> {
+    let Some(policy) = &plan.network else {
+        return Ok(None);
+    };
+    let program = std::env::current_exe().map_err(|source| io_error(sockets, source))?;
+    let command = egress::jail(&program, policy)?
+        .command(bubblewrap)
+        .map_err(|error| jail_error(&error))?;
+    Ok(Some((command, listen_on(sockets, VsockPort::Net)?)))
 }
 
 /// Replaces the socket directory and listens for the guest's `ports`.

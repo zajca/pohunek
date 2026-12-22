@@ -290,6 +290,7 @@ impl Firecracker {
             read_only_disks: Vec::new(),
             session_disk: self.images.root_disk.path.clone(),
             session_disk_mib: 1,
+            network: None,
             vsock: vec![crate::VsockPort::Control, crate::VsockPort::Terminal],
             cpus: CHECK_CPUS,
             memory_mib: CHECK_MEMORY_MIB,

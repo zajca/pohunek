@@ -17,6 +17,7 @@ use nix::sys::signal::{SigSet, Signal};
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 
 use crate::control::{send, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
+use crate::egress;
 use crate::jail::{JailCommand, JailKeeper};
 use crate::relay::{hand_over, Connections, Status};
 
@@ -127,6 +128,9 @@ pub(super) struct Guest<'a> {
     pub(super) control: UnixStream,
     /// Listener of the guest's hook reports, when the session takes them.
     pub(super) hooks: Option<UnixListener>,
+    /// The jailed egress and the guest port it serves, when the session has a
+    /// network.
+    pub(super) egress: Option<(JailCommand, UnixListener)>,
     /// The jailed relay, ready to start.
     pub(super) relay: JailCommand,
     /// Starts the relay's jail.
@@ -150,17 +154,24 @@ pub(super) fn serve(
     let Guest {
         mut control,
         hooks,
+        egress,
         mut relay,
         keeper,
     } = guest;
     // A guest that stops reading must not keep a stop from its deadline.
     control.set_write_timeout(Some(STOP_GRACE))?;
 
+    // Started after the gate, and before the guest is told to use it.
+    let network = egress.is_some();
+    let egress = egress
+        .map(|(command, listener)| start_egress(keeper, command, &listener))
+        .transpose()?;
     send(
         &mut control,
         &HostMessage::Start {
             program,
             size: size(),
+            network,
         },
         MAX_HOST_MESSAGE_BYTES,
     )?;
@@ -200,7 +211,24 @@ pub(super) fn serve(
     end(machine, POWER_OFF_DEADLINE)?;
     // The machine is gone, so the relay reaches the end of the output.
     end(&mut relay, RELAY_DEADLINE)?;
+    if let Some(mut egress) = egress {
+        egress.kill()?;
+        egress.wait()?;
+    }
     exit
+}
+
+/// Starts the egress jail and hands it the guest port's listener.
+fn start_egress(
+    keeper: &JailKeeper,
+    mut command: JailCommand,
+    listener: &UnixListener,
+) -> io::Result<Child> {
+    let (handover, stdin) = UnixStream::pair()?;
+    command.stdin(Stdio::from(OwnedFd::from(stdin)));
+    let egress = keeper.spawn(command)?;
+    egress::hand_over(&handover, listener)?;
+    Ok(egress)
 }
 
 fn watch_signals(events: Sender<Event>) {

@@ -25,6 +25,7 @@ fn main() -> ExitCode {
     let parsed = match arguments.next() {
         Some(role) if role == "run" => parse_run(arguments),
         Some(role) if role == "relay" => return relay(arguments),
+        Some(role) if role == "egress" => return egress(arguments),
         // Lets the provider see that this program starts in a jail that holds
         // nothing else.
         Some(role) if role == "check" => return ExitCode::SUCCESS,
@@ -46,6 +47,22 @@ fn relay(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
         _ => return fail(USAGE),
     };
     match pohunek_sandbox::relay::serve(hook_socket) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn egress(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let policy = match (arguments.next(), arguments.next()) {
+        (Some(name), Some(policy)) if name == "--policy" => policy
+            .to_str()
+            .and_then(|policy| serde_json::from_str(policy).ok()),
+        _ => None,
+    };
+    let Some(policy) = policy else {
+        return fail(USAGE);
+    };
+    match pohunek_sandbox::egress::serve(&policy) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }
