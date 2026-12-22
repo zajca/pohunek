@@ -46,6 +46,9 @@ session: work in guided mode and do not set `onboard.state`.
 - Read-only checks and proposals run in both modes without asking.
 - A command that fails is a finding: report its error code and stop that item.
   Never retry it with other flags to get around a refusal.
+- A session whose profile sets `[rights] spawn_profiles` gets
+  `session_right_denied` (`reason=profile_limited`) for `project add` and
+  `integration install`: report those commands for the user to run.
 - Under Codex, a pohunek command needs the user's approval to run outside the
   sandbox, and a connection failure inside the sandbox is not a finding (see
   [Codex](#codex)).

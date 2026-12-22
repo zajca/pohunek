@@ -2800,9 +2800,8 @@ that remain are cheap, free-by-default, or inherited:
   the stream's session; a denied detach returns the unknown-stream
   `detached: false` shape), the redeem of a minted attach stream (against its
   session, `session_right_denied`, token not consumed) and
-  `session.retention.sweep`. Read methods,
-  `session.new` and `session.adopt` have their own rules below; every other
-  non-session method is not checked.
+  `session.retention.sweep`. Every method has a caller rule (the method table
+  below); a method without one is not served.
 
   | Caller | Evidence | Class |
   |---|---|---|
@@ -2845,19 +2844,37 @@ that remain are cheap, free-by-default, or inherited:
   `launchctl kickstart -k gui/$(id -u)/<label>`), which reattaches every live
   worker.
 
+  | Method rule | Methods | `Session(X)` caller |
+  |---|---|---|
+  | Read-only | methods that change nothing | allowed |
+  | Session target | session lifecycle, input, resize, metadata and attach methods | descendants, plus input to the parent |
+  | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
+  | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
+  | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
+  | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
+  | Open by design | `session.report_*`, `session.release_agent`, `notification.create` | allowed |
+
+  `Unknown` and `Unattributed` callers are refused by every rule that checks the
+  caller; `Owner` and `OwnerShell` pass them all. A session whose profile sets
+  no limit keeps the host-mutating methods. A worktree removal is refused as a
+  whole, before anything is deleted, when a session holding one of the affected
+  worktrees (as its owner or through its `worktree_path`) is neither X nor its descendant,
+  or the owner is no longer registered.
+
   A `Session(X)` caller may mutate a session only when it is a descendant of
   X along `spawned_by` (children, their children, so `session rm --with-children`
   of an own child works). The one other allowed target is X's own parent, for
   `session.input` only and not while the parent's activity is `blocked`.
   Everything else is refused with `runtime/session_right_denied`; its message
   carries `reason=not_descendant`, `parent_blocked`, `unknown_caller` or
-  `unattributed_caller`. The
+  `unattributed_caller` (the method rules add `owner_only` and
+  `profile_limited`). The
   origin-session guard runs first and keeps `plugin_self_target_denied`; a
   `Session(X)` caller that targets X itself gets the same code even when the
   request carries no markers, and `session.attach` of X keeps
   `attach_self_feedback`. Every
-  refusal writes a refusal line next to the request line on the
-  `audit.session_change` target, with the
+  refusal writes a refusal line on the `audit.session_change` target, also for
+  a method that has no request line there, with the
   caller class and session, the peer pid and uid, the method, the target, the
   reason and the request id, and never the params, input bytes, names or
   metadata values. `pohunek doctor` reports the `session_rights` check with
@@ -2886,7 +2903,8 @@ that remain are cheap, free-by-default, or inherited:
   request. The manager profiles of the owner's own tooling
   set `owner_equivalent = true`; every other profile keeps the tree rule.
 
-  This is a guardrail, not a wall. A process of the same user that leaves the
+  This is a guardrail within one operator's trust boundary, not a wall and not
+  a sandbox. A process of the same user that leaves the
   session tree keeps owner rights, and so does one that reads the owner's
   environment (M1: the environment of a process is readable by same-user
   processes) or moves itself out of the tree (M2):

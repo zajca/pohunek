@@ -56,6 +56,7 @@ mod fetch;
 mod fetch_ref;
 mod git_output;
 mod remote;
+mod removal;
 mod repo_hooks;
 mod stderr_drain;
 mod stderr_tail;
@@ -65,6 +66,7 @@ pub(crate) use fetch_ref::check_session_fetch_request;
 use fetch_ref::delete_session_fetched_ref;
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
+pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{
     git_config_count, git_hooks_env_conflict, git_hooks_off_pairs, host_hook_scripts, RepoHookLayer,
@@ -219,6 +221,9 @@ pub struct ProjectPrune {
     pub removed: usize,
     /// Canonical paths of owned worktrees skipped (a live session was using them).
     pub skipped: Vec<PathBuf>,
+    /// The session outside the caller's limit that made the prune remove
+    /// nothing.
+    pub outside: Option<String>,
 }
 
 /// How many owned worktrees a cleanup actually deleted.
@@ -961,117 +966,6 @@ impl WorktreeManager {
             }
         }
         WorktreeWork::Saved
-    }
-
-    /// Remove the worktrees pohunek created for `project_id` (`project rm
-    /// --prune-worktrees`), **skipping** any whose canonical path is in `skip`
-    /// (a worktree with a live session — left in place so the session keeps its
-    /// checkout), then drop the dropped worktrees' bindings. Same ownership rule
-    /// as [`Self::cleanup_session`]: only paths recorded in a binding are touched,
-    /// so the main checkout and any worktree pohunek did not create are never
-    /// removed. Returns the count removed and the canonical paths skipped.
-    ///
-    /// Best-effort by design — a `git worktree remove` failure is logged and the
-    /// binding is still dropped so a half-removed tree does not wedge the prune.
-    ///
-    /// # Errors
-    ///
-    /// Only the binding-store read/write can fail with a [`ProtocolError`]; git
-    /// failures are non-fatal.
-    pub(crate) fn cleanup_project(
-        &self,
-        project_id: &str,
-        skip: &std::collections::HashSet<PathBuf>,
-        search_path: &crate::runtime::SearchPath,
-        warnings: &mut Vec<SessionWarning>,
-    ) -> Result<ProjectPrune, ProtocolError> {
-        let bindings = self
-            .store
-            .load_worktrees()
-            .map_err(|err| store_error("read worktree binding store", &err))?;
-        let mut prune = ProjectPrune::default();
-        let mut removed_sessions = Vec::new();
-        for binding in bindings
-            .into_iter()
-            .filter(|binding| binding.project_id.as_deref() == Some(project_id))
-        {
-            let canonical = canonical_or_original(&binding.path);
-            if skip.contains(&canonical) {
-                // A live session is using this worktree; leave it and its binding —
-                // and fire NO remove hook for it (the `continue` is before the seams).
-                prune.skipped.push(canonical);
-                continue;
-            }
-            // See `cleanup_session`: the differing `warn!` (project_id field + its
-            // own message) stays verbatim at this call site; the shared hook
-            // bracketing + `worktree_remove` live in `cleanup_one_worktree`.
-            // `project rm` reports the bindings it pruned, and a remove failure is
-            // already logged by the closure below.
-            let _removed = self.cleanup_one_worktree(&binding, search_path, warnings, |message| {
-                warn!(
-                    project_id = %project_id,
-                    path = %binding.path.display(),
-                    error = %message,
-                    "git worktree remove failed during project prune; dropping binding anyway"
-                );
-            });
-            // A session binds at most one worktree, so dropping by session id drops
-            // exactly this binding and never a skipped (live) one.
-            removed_sessions.push(binding.session_id);
-            prune.removed += 1;
-        }
-        for session_id in &removed_sessions {
-            self.store
-                .remove_worktree_session(session_id)
-                .map(StoreMutation::into_value)
-                .map_err(|err| store_error("drop worktree bindings", &err))?;
-        }
-        Ok(prune)
-    }
-
-    /// Remove a single pohunek-owned worktree identified by its path, dropping
-    /// its binding. The binding is the ownership proof: a path with no matching
-    /// binding is an external (or already-removed) worktree, reported as
-    /// `Ok(false)` so the caller can fail closed. Caller is responsible for
-    /// refusing a worktree a live session still uses (this layer has no view of
-    /// the session map).
-    ///
-    /// # Errors
-    ///
-    /// Only the binding-store read/write can fail with a [`ProtocolError`]; git
-    /// failures are non-fatal (the binding is dropped regardless, matching
-    /// [`Self::cleanup_project`]).
-    pub(crate) fn remove_one(
-        &self,
-        path: &Path,
-        search_path: &crate::runtime::SearchPath,
-        warnings: &mut Vec<SessionWarning>,
-    ) -> Result<bool, ProtocolError> {
-        let target = canonical_or_original(path);
-        let bindings = self
-            .store
-            .load_worktrees()
-            .map_err(|err| store_error("read worktree binding store", &err))?;
-        let Some(binding) = bindings
-            .into_iter()
-            .find(|binding| canonical_or_original(&binding.path) == target)
-        else {
-            return Ok(false);
-        };
-        // A remove failure is logged by the closure and the binding is dropped
-        // regardless, so `Ok(true)` keeps meaning "this path was owned".
-        let _removed = self.cleanup_one_worktree(&binding, search_path, warnings, |message| {
-            warn!(
-                path = %binding.path.display(),
-                error = %message,
-                "git worktree remove failed during worktree remove; dropping binding anyway"
-            );
-        });
-        self.store
-            .remove_worktree_session(&binding.session_id)
-            .map(StoreMutation::into_value)
-            .map_err(|err| store_error("drop worktree binding", &err))?;
-        Ok(true)
     }
 
     /// Run the per-binding cleanup body shared by [`Self::cleanup_session`] and

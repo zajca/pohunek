@@ -157,8 +157,14 @@ The assistant must:
   session under another parent (`session.adopt`; a session gets `owner_only`),
   and the package methods that write profile files are owner only too.
   A profile's `[rights]` table is the owner's lever: `spawn_profiles` limits what
-  a session launches, and `owner_equivalent = true` gives a manager profile the
+  a session launches and refuses it the methods that change the host (package,
+  integration, project, command and assistant-bundle changes,
+  `reason=profile_limited`), and `owner_equivalent = true` gives a manager profile the
   rights of the owner's shell.
+- A session's process tree removes only the worktrees of its own descendants:
+  `worktree.remove` and `project rm --prune-worktrees` refuse the rest
+  (`not_descendant`). Every method has a declared caller rule. These rules are a
+  guard rail within one operator's trust boundary, not a sandbox.
 - The Rust SDK inherits that origin from the calling process by default
   (`OriginSource::Environment`, which reads `POHUNEK_SESSION_ID` and
   `POHUNEK_DAEMON_ID`). `OriginSource::Omitted` makes a connection attach no
