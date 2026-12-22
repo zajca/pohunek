@@ -48,6 +48,22 @@ impl PeerLinks {
         }
     }
 
+    /// The name the overlay shows for the peer, when it lists one.
+    pub(crate) async fn name(&self, overlay: &str, peer_id: &str) -> Option<String> {
+        let entry = self
+            .registry
+            .entries()
+            .iter()
+            .find(|entry| entry.transport().id().as_str() == overlay)?;
+        entry
+            .discover_peers()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|listed| listed.peer_id.as_deref() == Some(peer_id))
+            .and_then(|listed| listed.display_name)
+    }
+
     /// Opens a connection to `peer` on which each call is answered within
     /// `budget`.
     ///

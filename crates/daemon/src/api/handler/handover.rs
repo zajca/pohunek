@@ -81,7 +81,12 @@ pub(super) async fn handle_session_move(request: &Request, state: &DaemonState) 
             halt: None,
         };
         driver
-            .move_session(params.session_id, &params.to, params.plan_only)
+            .move_session(
+                params.session_id,
+                &params.to,
+                params.plan_only,
+                params.end_background,
+            )
             .await
     };
     respond(request, moved.await)

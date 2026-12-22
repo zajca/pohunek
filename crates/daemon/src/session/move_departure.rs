@@ -8,8 +8,8 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use protocol::{
-    AgentActivity, BindingProvenance, HandoverHookScript, LaunchBinding, MoveFinding, SessionId,
-    SessionState,
+    AgentActivity, BackgroundItem, BackgroundKind, BindingProvenance, HandoverHookScript,
+    LaunchBinding, MoveFinding, SessionId, SessionState,
 };
 
 use super::move_record::MovedRecord;
@@ -26,6 +26,8 @@ use crate::store::{MoveRole, ResumeBinding, SentContent, SessionRecord, Worktree
 
 /// Starts the name of the area planning reads a session in.
 const PLAN_AREA_PREFIX: &str = "plan-";
+
+const UNREADABLE_RECORD: &str = "the session's record cannot be read; run `pohunek doctor`";
 
 /// A session that could leave, as it stands.
 #[derive(Debug, Clone)]
@@ -71,48 +73,100 @@ fn finding(code: &str, detail: impl Into<String>) -> MoveFinding {
     MoveFinding {
         code: code.to_owned(),
         detail: detail.into(),
+        on_target: false,
     }
 }
 
 fn content_finding(error: &ContentError) -> MoveFinding {
+    let code = error.refusal_code().unwrap_or("source_unreadable");
+    let detail = match code {
+        "missing_conversation" => {
+            "the agent has saved no conversation yet; send it a message, wait for the answer, \
+             then run this again"
+        }
+        "ambiguous_conversation" => {
+            "several files hold this conversation; keep one in the agent's store"
+        }
+        "unsafe_path" => {
+            "a link or special file stands where a plain file must be; replace it, then run this \
+             again"
+        }
+        "limit_exceeded" => {
+            "the content is above the move limits; raise them under [move] in service.toml"
+        }
+        "broken_conversation" => {
+            "the conversation file is damaged; resume the session here and let the agent answer \
+             once"
+        }
+        _ => "the session's content cannot be read; run `pohunek doctor`",
+    };
+    finding(code, detail)
+}
+
+/// What the person is told about one task the agent left running. The label is
+/// what the session list already shows, and never reaches a log.
+fn background_finding(item: &BackgroundItem) -> MoveFinding {
+    let kind = match item.kind {
+        BackgroundKind::Subagent => "subagent",
+        BackgroundKind::Workflow => "workflow",
+        BackgroundKind::Shell => "shell command",
+        BackgroundKind::Monitor => "watch",
+        BackgroundKind::McpTask => "MCP task",
+        BackgroundKind::Teammate => "teammate",
+        _ => "background task",
+    };
+    let name = item
+        .label
+        .as_deref()
+        .map_or_else(String::new, |label| format!(" `{label}`"));
     finding(
-        error.refusal_code().unwrap_or("source_unreadable"),
-        "the session's content cannot be read for a move",
+        "background_work",
+        format!(
+            "{kind}{name} is still running; wait for it, or end it with the move (it is not \
+             started again)"
+        ),
     )
 }
 
 impl SessionRegistry {
     /// Why the session must not be stopped now: what it does, and the sessions
     /// tied to it on this host.
-    pub(crate) async fn busy_blockers(&self, id: &SessionId) -> Vec<MoveFinding> {
+    pub(crate) async fn busy_blockers(
+        &self,
+        id: &SessionId,
+        end_background: bool,
+    ) -> Vec<MoveFinding> {
         let sessions = self.inner.sessions.read().await;
         let Some(entry) = sessions.get(id) else {
             return vec![finding(
                 "session_not_found",
-                "this host has no such session",
+                "there is no such session here; see `pohunek session list`",
             )];
         };
         let mut blockers = Vec::new();
         let info = &entry.info;
         if !is_terminal(info.state) {
             if info.state != SessionState::Running || info.activity != Some(AgentActivity::Idle) {
-                blockers.push(finding(
-                    "session_not_idle",
-                    "the agent is not idle; wait for the end of its turn",
-                ));
+                let next = match info.activity {
+                    Some(AgentActivity::Blocked) => {
+                        "the agent is waiting for your answer; attach and answer, then run this \
+                         again"
+                    }
+                    Some(AgentActivity::Working) => {
+                        "the agent is working; wait for the end of its turn, then run this again"
+                    }
+                    _ => {
+                        "what the agent is doing is not known yet; wait for it to show as idle, \
+                         then run this again"
+                    }
+                };
+                blockers.push(finding("session_not_idle", next));
             }
-            if info
-                .background
-                .as_ref()
-                .is_some_and(|background| !background.items.is_empty())
-            {
-                blockers.push(finding(
-                    "background_work",
-                    "work the agent left running would end; stop it first",
-                ));
+            if let Some(background) = info.background.as_ref().filter(|_| !end_background) {
+                blockers.extend(background.items.iter().map(background_finding));
             }
         }
-        let live_child = sessions.values().any(|other| {
+        let children = sessions.iter().filter(|(_, other)| {
             !is_terminal(other.info.state)
                 && other
                     .info
@@ -120,18 +174,27 @@ impl SessionRegistry {
                     .as_ref()
                     .is_some_and(|parent| parent.session_id == *id)
         });
-        if live_child {
-            blockers.push(finding("live_child", "a session it created still runs"));
+        for (child, _) in children {
+            blockers.push(finding(
+                "live_child",
+                format!(
+                    "a session it created still runs; stop it first: pohunek session stop {}",
+                    child.0
+                ),
+            ));
         }
-        let live_parent = info.spawned_by.as_ref().is_some_and(|parent| {
+        let live_parent = info.spawned_by.as_ref().filter(|parent| {
             sessions
                 .get(&parent.session_id)
                 .is_some_and(|parent| !is_terminal(parent.info.state))
         });
-        if live_parent {
+        if let Some(parent) = live_parent {
             blockers.push(finding(
                 "live_parent",
-                "the session that created it still runs",
+                format!(
+                    "the session that created it still runs; move it after {} ends",
+                    parent.session_id.0
+                ),
             ));
         }
         blockers
@@ -139,31 +202,14 @@ impl SessionRegistry {
 
     /// Reads what the session `id` would bring, or everything that stops it
     /// from leaving. Nothing is changed.
-    pub(crate) async fn departure(&self, id: &SessionId) -> Result<Departure, Vec<MoveFinding>> {
-        let mut blockers = self.busy_blockers(id).await;
-        let unreadable = |code: &str| vec![finding(code, "the session cannot be read for a move")];
-        let (live, program_version) = {
-            let sessions = self.inner.sessions.read().await;
-            let entry = sessions
-                .get(id)
-                .ok_or_else(|| unreadable("session_not_found"))?;
-            if entry.info.external == Some(true) {
-                return Err(unreadable("external_session"));
-            }
-            (
-                !is_terminal(entry.info.state),
-                entry.runtime_version.as_ref().map(ToString::to_string),
-            )
-        };
-        let record = self
-            .load_durable_session_record(id)
-            .await
-            .map_err(|_unread| unreadable("session_store_failed"))?
-            .ok_or_else(|| unreadable("session_store_failed"))?;
-        let recovery = record
-            .recovery
-            .clone()
-            .ok_or_else(|| unreadable("move_runtime_unsupported"))?;
+    pub(crate) async fn departure(
+        &self,
+        id: &SessionId,
+        end_background: bool,
+    ) -> Result<Departure, Vec<MoveFinding>> {
+        let mut blockers = self.busy_blockers(id, end_background).await;
+        let unreadable = |code: &str| vec![finding(code, UNREADABLE_RECORD)];
+        let (live, program_version, record, recovery) = self.departing_record(id).await?;
         let owned = id.0.clone();
         let worktree = self
             .with_store(move |store| store.find_worktree_for_session(&owned))
@@ -173,7 +219,7 @@ impl SessionRegistry {
             .ok_or_else(|| {
                 vec![finding(
                     "not_a_worktree_session",
-                    "only a session in a worktree of its own moves",
+                    "only a session in its own worktree moves; start a new session there with --branch",
                 )]
             })?;
         blockers.extend(record_blockers(&record, &recovery));
@@ -188,7 +234,7 @@ impl SessionRegistry {
             .ok_or_else(|| {
                 vec![finding(
                     "repository_without_origin",
-                    "the repository has no origin another host could match",
+                    "the repository has no origin remote; add one, then run this again",
                 )]
             })?;
 
@@ -197,13 +243,15 @@ impl SessionRegistry {
         if relocated {
             blockers.push(finding(
                 "relocated_session_store",
-                "the agent keeps the conversation where a move cannot read it",
+                "the profile keeps conversations outside the agent's store; remove that setting, or \
+                 start a new session there",
             ));
         }
         let reference = conversation_reference(&recovery).ok_or_else(|| {
             vec![finding(
                 "missing_conversation",
-                "the agent has reported no conversation to move",
+                "the agent has reported no conversation yet; send it a message, wait for the answer, \
+                 then run this again",
             )]
         })?;
         let (state, conversation_bytes, hook_scripts) = self
@@ -229,6 +277,43 @@ impl SessionRegistry {
             conversation_bytes,
             hook_scripts,
         })
+    }
+
+    /// Whether the session `id` runs, the version of its program and what its
+    /// record keeps for a resume.
+    async fn departing_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<(bool, Option<String>, SessionRecord, ResumeBinding), Vec<MoveFinding>> {
+        let unreadable = |code: &str| vec![finding(code, UNREADABLE_RECORD)];
+        let (live, program_version) = {
+            let sessions = self.inner.sessions.read().await;
+            let entry = sessions
+                .get(id)
+                .ok_or_else(|| unreadable("session_not_found"))?;
+            if entry.info.external == Some(true) {
+                return Err(vec![finding(
+                    "external_session",
+                    "a session pohunek did not start does not move; start a new one there",
+                )]);
+            }
+            (
+                !is_terminal(entry.info.state),
+                entry.runtime_version.as_ref().map(ToString::to_string),
+            )
+        };
+        let record = self
+            .load_durable_session_record(id)
+            .await
+            .map_err(|_unread| unreadable("session_store_failed"))?
+            .ok_or_else(|| unreadable("session_store_failed"))?;
+        let recovery = record.recovery.clone().ok_or_else(|| {
+            vec![finding(
+                "move_runtime_unsupported",
+                "this agent cannot be resumed elsewhere; start a new session there",
+            )]
+        })?;
+        Ok((live, program_version, record, recovery))
     }
 
     /// What the session's agent declares for a move, its config home, and
@@ -492,13 +577,13 @@ fn record_blockers(record: &SessionRecord, recovery: &ResumeBinding) -> Vec<Move
     {
         blockers.push(finding(
             "owner_equivalent",
-            "a session with owner rights does not move",
+            "a session with owner rights does not move; start a new session there",
         ));
     }
     if recovery.context_pin.is_some() {
         blockers.push(finding(
             "context_package",
-            "a session that reads a context package does not move",
+            "a session with a context package does not move; start a new session there with it",
         ));
     }
     blockers

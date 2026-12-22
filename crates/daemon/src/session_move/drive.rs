@@ -74,11 +74,19 @@ struct Ready {
     check: HandoverCheckResult,
 }
 
-fn finding(code: &str, detail: &str) -> MoveFinding {
+fn finding(code: &str, detail: impl Into<String>) -> MoveFinding {
     MoveFinding {
         code: code.to_owned(),
-        detail: detail.to_owned(),
+        detail: detail.into(),
+        on_target: false,
     }
+}
+
+fn on_target(found: &[MoveFinding]) -> impl Iterator<Item = MoveFinding> + '_ {
+    found.iter().cloned().map(|finding| MoveFinding {
+        on_target: true,
+        ..finding
+    })
 }
 
 fn failed(code: &'static str, message: impl Into<String>) -> ProtocolError {
@@ -117,10 +125,11 @@ impl Driver {
         id: SessionId,
         to: &str,
         plan_only: bool,
+        end_background: bool,
     ) -> Result<SessionMoveResult, ProtocolError> {
         let move_id = ulid::Ulid::new().to_string();
         let entry = self.send_entry(to).await?;
-        let plan = self.plan(&id, &move_id, &entry).await?;
+        let plan = self.plan(&id, &move_id, &entry, end_background).await?;
         let mut result = plan.findings;
         if plan_only {
             return Ok(result);
@@ -143,7 +152,11 @@ impl Driver {
                 awaits_approval: false,
                 request: Some(MoveRequest {
                     when: MoveWhen::Idle,
-                    on_background: BackgroundPolicy::Refuse,
+                    on_background: if end_background {
+                        BackgroundPolicy::End
+                    } else {
+                        BackgroundPolicy::Refuse
+                    },
                     deadline_at: None,
                 }),
             })
@@ -176,6 +189,7 @@ impl Driver {
         id: &SessionId,
         move_id: &str,
         entry: &MoveSendEntry,
+        end_background: bool,
     ) -> Result<Plan, ProtocolError> {
         let refused = |blockers: Vec<MoveFinding>| Plan {
             findings: SessionMoveResult {
@@ -188,10 +202,10 @@ impl Driver {
         if self.sessions.has_outgoing_move(id).await {
             return Ok(refused(vec![finding(
                 "move_running",
-                "a move of the session is running",
+                "a move of the session is running; watch it with `pohunek session inspect`",
             )]));
         }
-        let departure = match self.sessions.departure(id).await {
+        let departure = match self.sessions.departure(id, end_background).await {
             Ok(departure) => departure,
             Err(blockers) => return Ok(refused(blockers)),
         };
@@ -199,30 +213,38 @@ impl Driver {
         if !entry.projects.contains(&departure.repository) {
             blockers.push(finding(
                 "project_not_allowed",
-                "the send entry of the host does not list the repository",
+                format!(
+                    "sessions of {repository} may not move there yet; run: pohunek move allow-to \
+                     <host> --project {repository}",
+                    repository = departure.repository
+                ),
             ));
         }
         let peer = HostRef {
             host_id: entry.peer.host_id.clone(),
             overlay: entry.peer.overlay.clone(),
             peer_id: entry.peer.peer_id.clone(),
-            label: entry.peer.host_id.clone(),
+            label: self
+                .peers
+                .name(&entry.peer.overlay, &entry.peer.peer_id)
+                .await
+                .unwrap_or_else(|| entry.peer.host_id.clone()),
         };
         if !self.target_takes_moves(&peer).await? {
             return Ok(refused(vec![finding(
                 "move_unsupported_on_target",
-                "the daemon of the host does not take moved sessions",
+                "pohunek there does not take moved sessions; update it, then run this again",
             )]));
         }
         let check = self.check(&departure, move_id, &peer).await?;
         if check.host_id != peer.host_id {
             blockers.push(finding(
                 "peer_identity_differs",
-                "the host behind the listed peer reports another identity",
+                "the listed peer is now another host; pair it again with `pohunek move allow-to`",
             ));
         }
-        blockers.extend(check.blockers.iter().cloned());
-        let warnings = check.warnings.clone();
+        blockers.extend(on_target(&check.blockers));
+        let warnings = on_target(&check.warnings).collect();
         let ready = blockers.is_empty().then_some(Ready {
             departure,
             peer,
@@ -324,9 +346,22 @@ impl Driver {
         self.step(move_id, MoveStep::Fenced, SourceProgress::default())
             .await?;
         self.reach(Halt::Fenced)?;
-        // A prompt accepted just before the fence cancels the move.
-        if let Some(blocker) = self.sessions.busy_blockers(&id).await.into_iter().next() {
-            return Err(failed("move_blocked", blocker.code));
+        // A prompt accepted just before the fence cancels the move. The reason
+        // the session keeps is what stood in the way.
+        let end_background = self.sessions.ends_background(move_id).await?;
+        if let Some(blocker) = self
+            .sessions
+            .busy_blockers(&id, end_background)
+            .await
+            .into_iter()
+            .next()
+        {
+            return Err(ProtocolError::new(
+                ErrorClass::Daemon,
+                blocker.code,
+                blocker.detail,
+                None,
+            ));
         }
         let record = self
             .step(

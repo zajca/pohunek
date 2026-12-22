@@ -8,7 +8,7 @@ use protocol::{HostRef, MoveStep, ProtocolError, SessionId};
 
 use super::custody::custody_is_of;
 use super::{timestamp_now, SessionRegistry};
-use crate::store::MoveRole;
+use crate::store::{BackgroundPolicy, MoveRole};
 
 /// A source move whose target has not answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +113,20 @@ impl SessionRegistry {
             return Err(ProtocolError::session_moving());
         }
         self.stop_for_move(&id).await
+    }
+
+    /// Whether the move `move_id` was asked to end what the agent left
+    /// running.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn ends_background(&self, move_id: &str) -> Result<bool, ProtocolError> {
+        Ok(self
+            .load_move(move_id)
+            .await?
+            .request
+            .is_some_and(|request| request.on_background == BackgroundPolicy::End))
     }
 
     /// Marks the move `move_id` as carried out by a driver until the returned

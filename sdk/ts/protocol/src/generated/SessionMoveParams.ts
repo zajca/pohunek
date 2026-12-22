@@ -18,4 +18,9 @@ export type SessionMoveParams = {
    * Only report what a move would meet; nothing is changed.
    */
   plan_only?: boolean;
+  /**
+   * Move although the agent left work running; that work ends with the
+   * stop and is not started again.
+   */
+  end_background?: boolean;
 };

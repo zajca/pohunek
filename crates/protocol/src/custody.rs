@@ -162,6 +162,11 @@ pub struct SessionMoveParams {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub plan_only: bool,
+    /// Move although the agent left work running; that work ends with the
+    /// stop and is not started again.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub end_background: bool,
 }
 
 /// Result of `session.move`.

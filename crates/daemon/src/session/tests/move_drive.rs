@@ -136,12 +136,12 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
 
     // A running agent that is not idle is left alone.
     let planned = driver
-        .move_session(session(), &host_id, true)
+        .move_session(session(), &host_id, true, false)
         .await
         .expect("plan");
     assert_eq!(codes(&planned), ["session_not_idle"]);
     let refused = driver
-        .move_session(session(), &host_id, false)
+        .move_session(session(), &host_id, false, false)
         .await
         .expect_err("refused");
     assert_eq!(refused.code, "move_blocked");
@@ -149,7 +149,7 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
 
     source.registry.stop(&session()).await.expect("stop");
     let planned = driver
-        .move_session(session(), &host_id, true)
+        .move_session(session(), &host_id, true, false)
         .await
         .expect("plan");
     assert_eq!(codes(&planned), [] as [&str; 0]);
@@ -157,7 +157,7 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
     assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
 
     let moved = driver
-        .move_session(session(), &host_id, false)
+        .move_session(session(), &host_id, false, false)
         .await
         .expect("move");
     let move_id = moved.move_id.expect("a move");
@@ -196,7 +196,7 @@ async fn a_move_the_target_cannot_stage_returns_the_session_to_the_source() {
     let driver = driver(&source, &host_id, port);
 
     let moved = driver
-        .move_session(session(), &host_id, false)
+        .move_session(session(), &host_id, false, false)
         .await
         .expect("move");
     let move_id = moved.move_id.expect("a move");
@@ -254,7 +254,7 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let outward = driver(&source, &target_id, target_port)
-        .move_session(session(), &target_id, false)
+        .move_session(session(), &target_id, false, false)
         .await
         .expect("move")
         .move_id
@@ -277,7 +277,7 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
     let mut homeward = driver(&target, &source_id, source_port);
     homeward.host_id.clone_from(&target_id);
     let back = homeward
-        .move_session(session(), &source_id, false)
+        .move_session(session(), &source_id, false, false)
         .await
         .expect("move back")
         .move_id
@@ -306,7 +306,7 @@ async fn taking_a_session_back_restores_its_conversation() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false)
+        .move_session(session(), &target_id, false, false)
         .await
         .expect("move")
         .move_id
@@ -349,6 +349,26 @@ async fn idle(host: &Target) {
         .activity = Some(protocol::AgentActivity::Idle);
 }
 
+/// Says the agent of `host` left the shell command `label` running.
+async fn left_running(host: &Target, label: &str) {
+    let background = serde_json::from_value(serde_json::json!({
+        "revision": "1",
+        "observed_at_ms": 1,
+        "items": [{ "id": "task-1", "kind": "shell", "status": "running", "label": label,
+                   "first_seen_ms": 1, "last_seen_ms": 1 }],
+    }))
+    .expect("background work");
+    host.registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&session())
+        .expect("a session")
+        .info
+        .background = Some(background);
+}
+
 fn launches(host: &Target) -> usize {
     fs::read_to_string(host.root.join("resumed")).map_or(0, |runs| runs.lines().count())
 }
@@ -372,9 +392,19 @@ async fn a_live_idle_agent_is_stopped_and_starts_on_the_target() {
     with_session(&source).await;
     wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
     idle(&source).await;
+    left_running(&source, "npm run dev").await;
+
+    // Work left running is named, and only the request to end it moves.
+    let refused = driver(&source, &target_id, port)
+        .move_session(session(), &target_id, true, false)
+        .await
+        .expect("a plan");
+    assert_eq!(codes(&refused), ["background_work"]);
+    assert!(refused.blockers[0].detail.contains("npm run dev"));
+    assert!(running(&source).await, "a plan stops nothing");
 
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false)
+        .move_session(session(), &target_id, false, true)
         .await
         .expect("move")
         .move_id
@@ -403,7 +433,7 @@ async fn a_failed_move_of_a_live_agent_resumes_it_once() {
     idle(&source).await;
 
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false)
+        .move_session(session(), &target_id, false, false)
         .await
         .expect("move")
         .move_id
@@ -433,7 +463,7 @@ async fn a_source_that_dies_at(halt: Halt, tag: &str) {
     let mut dying = driver(&source, &target_id, port);
     dying.halt = Some(halt);
     let moved = dying
-        .move_session(session(), &target_id, false)
+        .move_session(session(), &target_id, false, false)
         .await
         .expect("move")
         .move_id
@@ -532,7 +562,6 @@ enum Lost {
 
 /// Relays the source's connections to `target`, losing `lost` of the commit.
 async fn lossy(target: u16, lost: Lost, stop: &CancellationToken) -> u16 {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -604,7 +633,7 @@ async fn a_commit_that_loses(lost: Lost, tag: &str) {
 
     let driving = driver(&source, &target_id, lossy_port);
     let moved = driving
-        .move_session(session(), &target_id, false)
+        .move_session(session(), &target_id, false, false)
         .await
         .expect("move")
         .move_id

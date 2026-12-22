@@ -10,7 +10,13 @@ export type MoveFinding = {
    */
   code: string;
   /**
-   * What to do about it, without paths or secrets.
+   * One line of what is wrong and what to do about it, without paths or
+   * secrets.
    */
   detail: string;
+  /**
+   * Whether the other host of the move found it, so the text is about that
+   * host.
+   */
+  on_target?: boolean;
 };

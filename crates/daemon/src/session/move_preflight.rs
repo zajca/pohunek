@@ -102,7 +102,8 @@ async fn check_space(
     if size > limits.max_move_bytes {
         findings.block(
             "move_too_large",
-            "the content is larger than this host accepts for one move ([move] in service.toml)",
+            "the content is larger than one move may be; raise max_move_bytes under [move] in \
+             its service.toml",
         );
     }
     let (root, move_id) = (staging_root.to_path_buf(), move_id.to_owned());
@@ -114,18 +115,22 @@ async fn check_space(
     let Ok(Some((used, free))) = measured else {
         findings.block(
             "staging_unreadable",
-            "the move data directory cannot be measured",
+            "the move data directory cannot be measured; run `pohunek doctor` there",
         );
         return;
     };
     if size > limits.max_staging_bytes.saturating_sub(used) {
         findings.block(
             "staging_full",
-            "staged moves leave too little of the staging limit",
+            "the staging limit is used up; raise max_staging_bytes under [move] in its \
+             service.toml",
         );
     }
     if size > free {
-        findings.block("disk_full", "the disk has too little free space");
+        findings.block(
+            "disk_full",
+            "the disk is too full; free space there, then run this again",
+        );
     }
 }
 
@@ -141,6 +146,7 @@ impl Findings {
         self.blockers.push(MoveFinding {
             code: code.to_owned(),
             detail: detail.into(),
+            on_target: false,
         });
     }
 
@@ -148,6 +154,7 @@ impl Findings {
         self.warnings.push(MoveFinding {
             code: code.to_owned(),
             detail: detail.into(),
+            on_target: false,
         });
     }
 }
@@ -241,7 +248,8 @@ impl SessionRegistry {
         if epoch_to <= owned {
             blockers.push((
                 "epoch_stale",
-                "this host knows the session at this epoch or a higher one",
+                "a newer copy of the session is recorded there; look at it with `pohunek session \
+                 inspect` on that host",
             ));
         }
         let running = self.load_moves().await?.into_iter().any(|record| {
@@ -251,7 +259,10 @@ impl SessionRegistry {
                 && record.outcome.is_none()
         });
         if running {
-            blockers.push(("move_running", "another move of the session is open here"));
+            blockers.push((
+                "move_running",
+                "another move of the session is open there; wait for it to end",
+            ));
         }
         // The move back installs the only copy of the conversation.
         let custody = self
@@ -269,7 +280,8 @@ impl SessionRegistry {
         if unarchived {
             blockers.push((
                 "archive_pending",
-                "this host has not put away the conversation it sent; restart its daemon",
+                "the conversation it sent is not put away yet; restart its daemon, then run this \
+                 again",
             ));
         }
         let sessions = self.inner.sessions.read().await;
@@ -280,7 +292,10 @@ impl SessionRegistry {
                 Some(CustodyState::Away | CustodyState::Superseded)
             )
         }) {
-            blockers.push(("session_owned_here", "this host holds the session"));
+            blockers.push((
+                "session_owned_here",
+                "that host already holds the session; use it there",
+            ));
         }
         Ok(blockers)
     }
@@ -304,7 +319,10 @@ impl SessionRegistry {
         })
         .await;
         let Ok(Some(hooks)) = judged else {
-            findings.block("projects_unreadable", "the project record cannot be read");
+            findings.block(
+                "projects_unreadable",
+                "the project record cannot be read; run `pohunek doctor` there",
+            );
             return;
         };
         if let Some(code) = hooks.refused {
@@ -432,10 +450,16 @@ impl SessionRegistry {
     ) -> Result<ProjectInfo, (&'static str, &'static str)> {
         let wanted = repository::identity(repository);
         let Some(projects) = self.projects() else {
-            return Err(("project_not_registered", "this host registers no projects"));
+            return Err((
+                "project_not_registered",
+                "that host registers no projects; run `pohunek project add` in a clone there",
+            ));
         };
         let Ok(Ok(listed)) = tokio::task::spawn_blocking(move || projects.list(&[])).await else {
-            return Err(("projects_unreadable", "the project list cannot be read"));
+            return Err((
+                "projects_unreadable",
+                "the project list cannot be read; run `pohunek doctor` there",
+            ));
         };
         let mut matching = listed.into_iter().filter(|project| {
             wanted.is_some()
@@ -445,11 +469,11 @@ impl SessionRegistry {
             (Some(project), None) => Ok(project),
             (None, _) => Err((
                 "project_not_registered",
-                "no registered project has this repository; run `pohunek project add` in a clone",
+                "the repository is not registered there; run `pohunek project add` in a clone",
             )),
             (Some(_), Some(_)) => Err((
                 "project_ambiguous",
-                "several registered projects have this repository; keep one",
+                "several projects there have this repository; keep one (`pohunek project forget`)",
             )),
         }
     }
@@ -466,7 +490,11 @@ impl SessionRegistry {
             Err(error) => {
                 findings.block(
                     "agent_unavailable",
-                    format!("the agent cannot be resolved here ({})", error.code),
+                    format!(
+                        "the agent `{}` cannot be used there ({}); add the profile or install its \
+                         runtime package",
+                        params.agent, error.code
+                    ),
                 );
                 return;
             }
@@ -474,7 +502,7 @@ impl SessionRegistry {
         if agent.base != params.binding.runtime_id {
             findings.block(
                 "profile_runtime_differs",
-                "the profile of this name runs another runtime here",
+                "the profile of this name runs another runtime there; make the two profiles agree",
             );
             return;
         }
@@ -491,7 +519,10 @@ impl SessionRegistry {
             .verify_launchable(&agent.definition)
             .is_err()
         {
-            findings.block("runtime_unavailable", "the runtime package cannot launch");
+            findings.block(
+                "runtime_unavailable",
+                "the runtime package cannot launch; reinstall it with `pohunek plugin` there",
+            );
         }
         let profile_env = agent
             .profile
@@ -504,7 +535,8 @@ impl SessionRegistry {
         {
             findings.block(
                 "profile_uses_secret_env",
-                "a moved session cannot supply the profile's secret variables",
+                "the profile there needs secret variables, which a move cannot supply; use a \
+                 profile without secret_env",
             );
         }
         let args = agent
@@ -524,7 +556,7 @@ impl SessionRegistry {
         let Some(transfer) = agent.definition.transfer() else {
             findings.block(
                 "move_runtime_unsupported",
-                "the runtime package declares no [transfer] table",
+                "the agent's runtime cannot be moved; start a new session there instead",
             );
             return;
         };
@@ -573,7 +605,7 @@ impl SessionRegistry {
         let Ok(Some((branch, renamed))) = planned else {
             findings.block(
                 "branch_unusable",
-                "no branch can be made for the session in this repository",
+                "no branch can be made for the session there; look at the branches of the clone",
             );
             return None;
         };
@@ -611,11 +643,15 @@ impl SessionRegistry {
             Ok(path) if path.to_string_lossy().encode_utf16().count() > MAX_SLUG_PATH_UNITS => {
                 findings.block(
                     "cwd_too_long",
-                    "the worktree path would be too long for the conversation folder",
+                    "the worktree path there would be too long; use a shorter branch name or \
+                     repository path",
                 );
             }
             Ok(_) => {}
-            Err(_) => findings.block("branch_unusable", "the branch name gives no worktree path"),
+            Err(_) => findings.block(
+                "branch_unusable",
+                "the branch name gives no worktree path there; rename the branch",
+            ),
         }
     }
 
@@ -631,7 +667,7 @@ impl SessionRegistry {
         let Ok(base) = self.launch_base_environment(&search_path) else {
             findings.block(
                 "launch_environment_unavailable",
-                "this host cannot build a launch environment",
+                "no launch environment can be built; run `pohunek doctor` there",
             );
             return;
         };
@@ -651,11 +687,17 @@ impl SessionRegistry {
         let validated = match probed {
             Ok(Ok(validated)) => validated,
             Ok(Err(error)) => {
-                findings.block(&error.code, "the agent program cannot run here");
+                findings.block(
+                    &error.code,
+                    "the agent program cannot run there; run `pohunek doctor` there",
+                );
                 return;
             }
             Err(_) => {
-                findings.block("agent_probe_failed", "the agent program cannot be probed");
+                findings.block(
+                    "agent_probe_failed",
+                    "the agent program cannot be probed; run `pohunek doctor` there",
+                );
                 return;
             }
         };
@@ -670,7 +712,7 @@ impl SessionRegistry {
         }) else {
             findings.block(
                 "agent_binary_missing",
-                "the agent program is not installed here",
+                "the agent program is not installed there; install it, then run this again",
             );
             return;
         };
@@ -681,7 +723,7 @@ impl SessionRegistry {
         match (validated.version(), there) {
             (Some(here), Some(there)) if *here < there => findings.block(
                 "runtime_older",
-                "the agent program here is older than the source's",
+                "the agent program there is older than this one; update it there",
             ),
             (Some(_), Some(_)) => {}
             _ => findings.warn(
@@ -712,7 +754,10 @@ impl SessionRegistry {
             return;
         }
         if login.conclusive {
-            findings.block("login_missing", "no login of the agent is visible here");
+            findings.block(
+                "login_missing",
+                "the agent is not logged in there; log in on that host, then run this again",
+            );
         } else {
             findings.warn("login_unconfirmed", "the login check of the agent failed");
         }

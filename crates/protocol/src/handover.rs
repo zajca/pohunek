@@ -365,8 +365,14 @@ pub struct HandoverHookScript {
 pub struct MoveFinding {
     /// Stable code.
     pub code: String,
-    /// What to do about it, without paths or secrets.
+    /// One line of what is wrong and what to do about it, without paths or
+    /// secrets.
     pub detail: String,
+    /// Whether the other host of the move found it, so the text is about that
+    /// host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub on_target: bool,
 }
 
 /// Transfer limits of the target.
