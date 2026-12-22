@@ -495,7 +495,7 @@ async fn the_client_sender_delivers_a_part_and_resumes_a_cut_one() {
             pohunek_client::attach_raw_tcp_addr("target", address, &stream_id)
                 .await
                 .expect("connect")
-                .send_move_part(&mut content)
+                .send_move_part(&mut content, std::time::Duration::from_secs(30))
                 .await
                 .expect("sent")
         }
