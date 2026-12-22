@@ -8,10 +8,23 @@
 use std::path::{Path, PathBuf};
 
 use pohunek_daemon::sandbox_host::SandboxHostConfig;
-use protocol::{method, SandboxSetupState, SandboxStatus};
+use protocol::{method, DaemonDoctorResult, DoctorStatus, SandboxSetupState, SandboxStatus};
 use serde_json::json;
+use tokio::net::UnixStream;
+use tokio_util::codec::{Framed, LinesCodec};
 
 use crate::package_methods::{call, connect_tcp, connect_unix, refused, spawn_servers_over};
+
+/// The outcome of the `sandbox` check of `daemon.doctor`, when it has one.
+async fn doctor_sandbox(local: &mut Framed<UnixStream, LinesCodec>) -> Option<DoctorStatus> {
+    let result: DaemonDoctorResult = call(local, method::DAEMON_DOCTOR, json!(null)).await;
+    result
+        .report
+        .checks
+        .into_iter()
+        .find(|check| check.name == "sandbox")
+        .map(|check| check.status)
+}
 
 fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostConfig {
     SandboxHostConfig {
@@ -78,6 +91,8 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     assert_eq!(fresh.state, SandboxSetupState::NotSetUp, "{fresh:?}");
     assert_eq!(fresh.downloads.len(), 3, "{fresh:?}");
 
+    assert_eq!(doctor_sandbox(&mut local).await, None, "never set up");
+
     // What a client hands over: every file under the name the daemon gave it.
     let source = directory.path().join("source");
     std::fs::create_dir(&source).expect("create the source directory");
@@ -118,6 +133,8 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     let repeated: SandboxStatus = call(&mut local, method::SANDBOX_SETUP, json!({})).await;
     assert_eq!(repeated.state, SandboxSetupState::Ready, "{repeated:?}");
 
+    assert_eq!(doctor_sandbox(&mut local).await, Some(DoctorStatus::Ok));
+
     // A damaged file is asked for again, and replaced.
     let installed = std::fs::read_dir(directory.path().join("sandbox/images"))
         .expect("the installed files")
@@ -137,6 +154,7 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
         .map(|file| file.name.as_str())
         .collect();
     assert_eq!(again, ["kernel-x86_64"]);
+    assert_eq!(doctor_sandbox(&mut local).await, Some(DoctorStatus::Warn));
     let params = json!({ "source_directory": source });
     let repaired: SandboxStatus = call(&mut local, method::SANDBOX_SETUP, params).await;
     assert_eq!(repaired.state, SandboxSetupState::Ready, "{repaired:?}");

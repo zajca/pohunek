@@ -19,8 +19,8 @@ use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply, Request};
 use pohunek_sandbox::{initrd, Artifact, Digest};
 use protocol::{
-    ErrorClass, ProtocolError, SandboxDownload, SandboxFile, SandboxSetupState, SandboxStatus,
-    SANDBOX_UNAVAILABLE_CODE,
+    DoctorCheck, DoctorStatus, ErrorClass, ProtocolError, SandboxDownload, SandboxFile,
+    SandboxSetupState, SandboxStatus, SANDBOX_UNAVAILABLE_CODE,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -36,6 +36,8 @@ const IMAGES: &str = "images";
 const STATE: &str = "state";
 /// The guest's initial ramdisk, built from the installed guest helper.
 const INITRD: &str = "initrd";
+/// The provider's record of its last setup, in its state directory.
+const SETUP_RECORD: &str = "setup.json";
 /// Name under which a file is written before its digest is known to be right.
 const PARTIAL_EXTENSION: &str = "partial";
 /// Owner-only modes of what is installed.
@@ -122,6 +124,24 @@ impl SandboxHost {
             version: None,
             downloads: missing,
         })
+    }
+
+    /// The `daemon.doctor` check of a host that was set up, or `None` for one
+    /// that never was. Its text names no path.
+    pub(crate) async fn doctor_check(&self) -> Option<DoctorCheck> {
+        if !self.state_directory().join(SETUP_RECORD).is_file() {
+            return None;
+        }
+        let (status, detail) = match self.status().await {
+            Ok(status) if status.state == SandboxSetupState::Ready => {
+                (DoctorStatus::Ok, "sandboxed sessions can start")
+            }
+            _ => (
+                DoctorStatus::Warn,
+                "the sandbox was set up and is not ready; run `pohunek sandbox status`",
+            ),
+        };
+        Some(DoctorCheck::new("sandbox", status, detail))
     }
 
     /// Installs the files `source` holds, checks the host and records it.
