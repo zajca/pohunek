@@ -8,6 +8,7 @@ use pohunek_worker_protocol::{
     StreamId, StreamMode, TransactionId, Version,
 };
 
+use super::rights::launched_bare;
 use super::settle::RescanSignal;
 use super::{
     build_pty_command, debug, detect_at, event, host, mpsc, plan_initial_input_delivery,
@@ -1005,7 +1006,8 @@ impl SessionRegistry {
         };
         // The rights are read once, before any runtime exists, so every record
         // of this launch carries the snapshot its entry will hold.
-        let launch_rights = self.profile_rights(&agent).await;
+        let bare = launched_bare(&snapshot, &agent, &agent_base);
+        let launch_rights = self.profile_rights_of_launch(&agent, bare).await;
         let mut preparing_record = SessionRecord {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             session_id: id.0.clone(),

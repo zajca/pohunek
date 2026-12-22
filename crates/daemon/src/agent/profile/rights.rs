@@ -135,13 +135,25 @@ impl ProfileRights {
 /// A bare runtime name has no file and no table. A profile file the daemon
 /// cannot read or parse grants nothing.
 pub(crate) fn rights_of(registry: &ProfileRegistry, name: &str) -> ProfileRights {
-    rights_at(registry, name, 0)
+    rights_at(registry, name, 0, false)
+}
+
+/// [`rights_of`] for a session launched from the bare runtime `name`: without a
+/// file it has no limit, whether or not the runtime is still served. A file
+/// that appears under the name counts as for any other session.
+pub(crate) fn rights_of_bare_launch(registry: &ProfileRegistry, name: &str) -> ProfileRights {
+    rights_at(registry, name, 0, true)
 }
 
 /// Most preset links [`rights_of`] follows to a full profile.
 const MAX_PRESET_DEPTH: u8 = 4;
 
-fn rights_at(registry: &ProfileRegistry, name: &str, depth: u8) -> ProfileRights {
+fn rights_at(
+    registry: &ProfileRegistry,
+    name: &str,
+    depth: u8,
+    bare_launch: bool,
+) -> ProfileRights {
     let Some(dir) = registry.dir.as_deref() else {
         return ProfileRights::unrestricted();
     };
@@ -157,7 +169,7 @@ fn rights_at(registry: &ProfileRegistry, name: &str, depth: u8) -> ProfileRights
         let is_runtime = name
             .parse::<protocol::RuntimeId>()
             .is_ok_and(|id| registry.runtimes().resolve_id(&id).is_ok());
-        return if absent && is_runtime {
+        return if absent && (bare_launch || is_runtime) {
             ProfileRights::unrestricted()
         } else {
             ProfileRights::closed()
@@ -174,7 +186,7 @@ fn rights_at(registry: &ProfileRegistry, name: &str, depth: u8) -> ProfileRights
         },
         // A preset launches its parent, so it has the parent's rights.
         Ok(preset::RawFile::Preset(raw)) if depth < MAX_PRESET_DEPTH => {
-            rights_at(registry, raw.parent(), depth + 1)
+            rights_at(registry, raw.parent(), depth + 1, false)
         }
         Ok(preset::RawFile::Preset(_)) => ProfileRights::closed(),
         Err(_error) => ProfileRights::closed(),

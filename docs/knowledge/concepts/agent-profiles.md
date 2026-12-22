@@ -521,7 +521,9 @@ rights of its parent profile. `session.retention.sweep` from a session sweeps
 only its own subtree: a record outside it survives even when the policy
 selects it, and a named id outside it is not examined and not reported.
 
-A list also limits the session's rights on the host: a session of a profile that
+A list also limits the session's rights on the host (a session launched from a
+bare runtime name has no profile and no list, also while its runtime's package
+is disabled): a session of a profile that
 sets `spawn_profiles` (or whose profile the daemon cannot read) is refused
 package, integration, project, command and assistant-bundle changes with
 `reason=profile_limited` (the method list is under "Caller rules" in the public

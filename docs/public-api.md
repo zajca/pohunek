@@ -343,8 +343,8 @@ hold keeps its own `session_not_found`. Callers outside every session tree, in a
 `shell` runtime session that no session spawned, and remote overlay connections keep owner rights; a shell a session spawned has the rights of its own tree. A
 process that leaves the tree keeps owner rights too; see the Security Model of
 the architecture document. Each refusal writes a refusal line (caller class and
-session, peer pid and uid, method, target, reason, request id; never params)
-next to the request line.
+session, peer pid and uid, method, target, reason, request id; never params),
+also for a method that has no request line.
 No protocol version changes. The lifecycle reports
 `session.report_agent`, `session.release_agent`, and `session.report_native_id`
 are explicitly allowed because hooks must report their own session; the public
@@ -358,6 +358,8 @@ by the kernel peer of its local connection, refuses every report for an
 runtime, ordering, expiry, and provider rules. This is a narrow server-side confused-deputy guard
 inside the existing single-operator trust boundary, not per-session
 authentication or a broader mutation policy.
+
+### Caller rules
 
 Every method has one caller rule, and a method without one is not served. The
 rules are a guard rail within one operator's trust boundary, not a sandbox: a
@@ -379,7 +381,9 @@ The host-mutating methods are `package.install`, `package.link`, `package.set_en
 `project.remove` and `assistant.materialize`. A session's profile limits its
 rights when its `[rights]` table sets `spawn_profiles` (an empty list included)
 or the daemon cannot read the profile. Such a session is refused with
-`reason=profile_limited`, a `dry_run` request included. A session whose profile
+`reason=profile_limited`, a `dry_run` request included. A session launched from
+a bare runtime name has no profile, so it is not limited, also while the
+package of its runtime is disabled. A session whose profile
 sets no limit, the owner and the owner's shells (an `owner_equivalent` session
 among them) keep these methods; `unknown_caller` and `unattributed_caller`
 callers are refused.
@@ -484,7 +488,7 @@ All params and result type names below refer to structs exported by
 | `project.add` | `ProjectAddParams` | `ProjectInfo` | Registers a host-local git project path. An optional custom `name` is capped at `MAX_PROJECT_NAME_BYTES` (128) UTF-8 bytes; an over-cap name is refused with `bad_request` naming the cap, so one record cannot exceed the control line (#2580). |
 | `project.show` | `ProjectShowParams` | `ProjectShowResult` | Shows a project plus live worktree state. Each `ProjectWorktree` reports `owned` when pohunek created it; `owner_session_id` names the session it was created for and stays after that session stops; `session_id` names a live (non-terminal) session running in it. Each of the two ids is omitted, never `null`, when it does not apply: `owner_session_id` on a worktree pohunek does not own, `session_id` when no live session runs there. Clients older than `owner_session_id` ignore it. |
 | `project.rename` | `ProjectRenameParams` | `ProjectInfo` | Sets a custom display label, capped at `MAX_PROJECT_NAME_BYTES` (128) UTF-8 bytes; an over-cap name is refused with `bad_request` naming the cap and never echoed (#2580). |
-| `project.remove` | `ProjectRemoveParams` | `ProjectRemoveResult` | Removes a project record and optionally owned worktrees. A session caller is bound by the [caller rules](#envelopes): `profile_limited` under a limiting profile, and a prune reaches only its descendants' worktrees. |
+| `project.remove` | `ProjectRemoveParams` | `ProjectRemoveResult` | Removes a project record and optionally owned worktrees. A session caller is bound by the [caller rules](#caller-rules): `profile_limited` under a limiting profile, and a prune reaches only its descendants' worktrees. |
 | `project.prompt` | `ProjectPromptParams` | `ProjectPromptResult` | Resolves a prompt template without rendering it. A `layer` a newer daemon defines reads as `unknown` on the Rust client and the CLI. |
 | `project.action` | `ProjectActionParams` | `ProjectActionResult` | Resolves one action recipe plus prompt content. A `provider` a newer daemon defines reads as `unknown` on the Rust client and the CLI, never as `none`, which stays the provider-less kind. |
 | `project.actions` | `ProjectActionsParams` | `ProjectActionsResult` | Lists available project actions after layer shadowing. The resolved list is hard-bounded at 3200 actions and the reply is checked against the control-line limit: above either bound the daemon answers `runtime/project_actions_too_large` instead of a frame the client refuses. Config names (action, template, prompt, agent, profile, …) are capped at 128 bytes; an over-cap name is refused with `runtime/invalid_name` and never echoed, so the error reply stays frameable. Compatibility: names longer than 128 bytes (up to the 250-byte file-name bound a profile file can have) were accepted before this change and stop loading after it — rename such files to a name of at most 128 bytes. |

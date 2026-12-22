@@ -12,7 +12,7 @@
 
 use protocol::SessionId;
 
-use super::test_fixture::Fixture;
+use super::test_fixture::{Fixture, Package, RUNTIME};
 use crate::procwatch::{HostInspector, ProcessIdentity, ProcessInspector as _};
 use crate::session::rights::CallerClass;
 use crate::session::tests::{params, temp_dir, temp_store_path};
@@ -467,6 +467,229 @@ async fn a_whole_record_write_built_before_the_first_use_snapshot_cannot_erase_i
     restarted
         .registry
         .stop(&id)
+        .await
+        .expect("stop the session");
+}
+
+/// Answers one request sent by the PTY root of the session `id`.
+async fn call_from(
+    fixture: &Fixture,
+    id: &SessionId,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, protocol::ProtocolError> {
+    let (root, _worker_root) = roots_of(fixture, id).await;
+    let peer = ControlPeer::for_test(root.expect("the session has a PTY root"));
+    let (class, _keep) = fixture.registry.classify_caller(&peer).await;
+    assert_eq!(class, CallerClass::Session(id.clone()));
+    let state = crate::api::DaemonState::new(
+        crate::api::HealthInfo::new("test"),
+        fixture.registry.clone(),
+        std::sync::Arc::new(crate::governance::HostGovernanceService::open_test()),
+        crate::test_support::overlay_registry(),
+        crate::api::OverlaySource::Default,
+    )
+    .with_control_peer(Some(std::sync::Arc::new(peer)));
+    let request = protocol::Request::new("rights", method, params).expect("valid request");
+    crate::api::handle_request(&request, &state)
+        .await
+        .into_result()
+}
+
+async fn set_enabled(fixture: &Fixture, package: &Package, enabled: bool) {
+    fixture
+        .registry
+        .packages()
+        .package_set_enabled(protocol::PackageSetEnabledParams {
+            digest: package.digest.clone(),
+            enabled,
+        })
+        .await
+        .expect("change the enabled state");
+}
+
+/// Asserts the rights gate lets `method` through: parameters no method accepts
+/// end in the method's own error.
+async fn assert_passes_the_gate(fixture: &Fixture, id: &SessionId, method: &str) {
+    let answer = call_from(fixture, id, method, serde_json::json!(5)).await;
+    let error = answer.expect_err("the parameters are not an object");
+    assert_ne!(error.code, "session_right_denied", "{method}: {error:?}");
+}
+
+async fn assert_limited(fixture: &Fixture, id: &SessionId) {
+    let answer = call_from(
+        fixture,
+        id,
+        protocol::method::PROJECT_ADD,
+        serde_json::json!(5),
+    )
+    .await;
+    let error = answer.expect_err("refused");
+    assert_eq!(error.code, "session_right_denied", "{error:?}");
+    assert!(error.msg.contains("reason=profile_limited"), "{error:?}");
+}
+
+/// Asserts a session of a bare runtime keeps the host-mutating methods and may
+/// spawn, and enables its disabled package again from inside itself.
+async fn assert_bare_session_unlimited(fixture: &Fixture, id: &SessionId, package: &Package) {
+    for method in [
+        protocol::method::PROJECT_ADD,
+        protocol::method::INTEGRATION_INSTALL,
+    ] {
+        assert_passes_the_gate(fixture, id, method).await;
+    }
+    let child = call_from(
+        fixture,
+        id,
+        protocol::method::SESSION_NEW,
+        serde_json::json!({ "agent": "shell", "cwd": temp_dir("rights-child"), "cols": 80, "rows": 24 }),
+    )
+    .await
+    .expect("the session spawns");
+    let child = child["session"]["id"]
+        .as_str()
+        .or_else(|| child["id"].as_str())
+        .expect("a session id");
+    fixture
+        .registry
+        .stop(&SessionId(child.to_owned()))
+        .await
+        .expect("stop the child");
+    call_from(
+        fixture,
+        id,
+        protocol::method::PACKAGE_SET_ENABLED,
+        serde_json::json!({ "digest": package.digest, "enabled": true }),
+    )
+    .await
+    .expect("the session enables the package again");
+}
+
+/// A bare runtime has no profile, so disabling its package, which blocks fresh
+/// launches, limits no running session. The package stays installed while the
+/// session holds it.
+#[tokio::test]
+async fn a_bare_runtime_session_is_not_limited_by_disabling_its_package() {
+    let (fixture, package, dir, _gate, _store) =
+        super::tests::session_fixture("rights-bare-disabled").await;
+    let created = fixture
+        .registry
+        .create(super::tests::new_params(&dir))
+        .await
+        .expect("create");
+    set_enabled(&fixture, &package, false).await;
+    assert_eq!(
+        fixture
+            .registry
+            .packages()
+            .package_uninstall(protocol::PackageUninstallParams {
+                digest: package.digest.clone(),
+                remove_modified: false,
+            })
+            .await
+            .expect_err("the running session holds the package"),
+        protocol::PackageErrorKind::Referenced
+    );
+
+    assert_bare_session_unlimited(&fixture, &created.id, &package).await;
+    fixture
+        .registry
+        .stop(&created.id)
+        .await
+        .expect("stop the session");
+}
+
+/// A resume of a bare runtime session while its package is disabled records no
+/// limit, so none outlives the disabling.
+#[tokio::test]
+async fn a_bare_runtime_session_resumed_under_a_disabled_package_is_not_limited() {
+    let (fixture, package, dir, mut gate, store_path) =
+        super::tests::session_fixture("rights-bare-resumed").await;
+    let created = fixture
+        .registry
+        .create(super::tests::new_params(&dir))
+        .await
+        .expect("create");
+    std::io::Write::write_all(&mut gate, b"go\n").expect("release the exit gate");
+    fixture
+        .registry
+        .wait_for_exit(&created.id, pohunek_test_support::wait::HANG_GUARD)
+        .await
+        .expect("the session exits");
+    set_enabled(&fixture, &package, false).await;
+    fixture
+        .registry
+        .resume(&created.id)
+        .await
+        .expect("a resume runs the pinned definition");
+    assert_eq!(
+        stored_launch_rights(&store_path, &created.id).map(|held| held.spawn_profiles),
+        Some(None)
+    );
+
+    assert_bare_session_unlimited(&fixture, &created.id, &package).await;
+    assert_eq!(
+        fixture
+            .registry
+            .session_profile_rights(&created.id)
+            .await
+            .expect("the session is held")
+            .spawn_profiles,
+        None
+    );
+    fixture
+        .registry
+        .stop(&created.id)
+        .await
+        .expect("stop the session");
+}
+
+/// The text of a profile over the fixture package's runtime.
+fn package_profile_text(package: &Package, script: &std::path::Path) -> String {
+    format!(
+        "base = \"{RUNTIME}\"\npackage = \"{}\"\ndigest = \"{}\"\nprogram = \"{}\"\nargs = []\n",
+        super::test_fixture::PACKAGE,
+        package.digest,
+        script.display()
+    )
+}
+
+/// A session of a profile that limits it stays limited once the file is gone.
+#[tokio::test]
+async fn a_limited_profile_session_stays_limited_after_its_file_is_deleted() {
+    let (fixture, package, dir, _gate, _store) =
+        super::tests::session_fixture("rights-deleted-limited").await;
+    let text = package_profile_text(&package, &dir.join("pi-like"));
+    let path = fixture.write_profile(PROFILE, &format!("{text}\n[rights]\nspawn_profiles = []\n"));
+    let id = create(&fixture).await;
+    std::fs::remove_file(path).expect("delete the profile");
+
+    assert_limited(&fixture, &id).await;
+    fixture.registry.stop(&id).await.expect("stop the session");
+}
+
+/// A profile named like its runtime is a profile, not a bare runtime: with its
+/// file deleted and its package disabled, nothing says what it allows.
+#[tokio::test]
+async fn a_deleted_profile_named_like_its_runtime_closes_once_the_runtime_is_not_served() {
+    let (fixture, package, dir, _gate, _store) =
+        super::tests::session_fixture("rights-deleted-shadow").await;
+    let path = fixture.write_profile(
+        RUNTIME,
+        &package_profile_text(&package, &dir.join("pi-like")),
+    );
+    let created = fixture
+        .registry
+        .create(super::tests::new_params(&dir))
+        .await
+        .expect("a session of the profile");
+    std::fs::remove_file(path).expect("delete the profile");
+    set_enabled(&fixture, &package, false).await;
+
+    assert_limited(&fixture, &created.id).await;
+    fixture
+        .registry
+        .stop(&created.id)
         .await
         .expect("stop the session");
 }
