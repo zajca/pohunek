@@ -35,6 +35,10 @@ async fn the_hook_permission_is_changed_on_the_local_socket_only() {
             json!({ "reference": "p", "hooks": [] }),
         ),
         (method::PROJECT_REVOKE_HOOKS, json!({ "reference": "p" })),
+        (
+            method::PROJECT_ANSWER_HOOKS,
+            json!({ "reference": "p", "hooks": [], "allow": true }),
+        ),
     ] {
         assert_eq!(
             refusal(&mut remote, name, params.clone()).await,

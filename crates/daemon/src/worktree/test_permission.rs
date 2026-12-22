@@ -32,6 +32,7 @@ pub(super) fn allowing(mgr: &WorktreeManager, mut req: WorktreeRequest) -> Workt
         hooks_takeover: false,
     };
     req.project_id = Some(record.id());
+    req.ask_repo_hooks = false;
     mgr.store
         .record_project(&record)
         .expect("record the permission");

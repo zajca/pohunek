@@ -35,7 +35,6 @@ pub(crate) enum LazyFetch {
     /// A missing object reads as absent; nothing goes to the network.
     Never,
     /// Git fetches it, as it would for a checkout.
-    #[expect(dead_code, reason = "the start gate reads with it")]
     Allow,
 }
 
@@ -135,6 +134,29 @@ impl RepositoryReader {
             objects.extend(parse_checks(&output, batch.len())?);
         }
         Ok(objects)
+    }
+
+    /// The hook script of every event `revision` holds, each with the path it
+    /// was read from. `post-create` is the legacy setup script when the hook
+    /// directory has none.
+    pub(crate) fn commit_scripts(
+        &self,
+        revision: &str,
+    ) -> Result<Vec<(RepoHookKind, String, Script)>, String> {
+        let places: Vec<(RepoHookKind, String)> = hook_places().collect();
+        let named: Vec<(String, String)> = places
+            .iter()
+            .map(|(_, path)| (revision.to_owned(), path.clone()))
+            .collect();
+        let scripts = self.scripts(&named)?;
+        let mut found: Vec<(RepoHookKind, String, Script)> = Vec::new();
+        for ((event, path), script) in places.into_iter().zip(scripts) {
+            let taken = found.iter().any(|(kept, _, _)| *kept == event);
+            if script != Script::Absent && !taken {
+                found.push((event, path, script));
+            }
+        }
+        Ok(found)
     }
 
     /// The script each of `places` holds, in order; a place is a revision and a

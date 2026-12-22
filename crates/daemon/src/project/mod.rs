@@ -26,13 +26,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use protocol::{
-    ErrorClass, ProjectInfo, ProjectListFilter, ProjectShowResult, ProjectSource, ProjectWorktree,
-    ProtocolError, RepoHookScript, MAX_PROJECT_NAME_BYTES,
+    ErrorClass, HookReview, ProjectHookScriptsParams, ProjectInfo, ProjectListFilter,
+    ProjectShowResult, ProjectSource, ProjectWorktree, ProtocolError, RepoHookKind, RepoHookScript,
+    MAX_PROJECT_NAME_BYTES,
 };
 
 use crate::store::{ProjectRecord, ProjectResolution, Store, StoreMutation, WorktreeStatus};
 use crate::time::now_rfc3339;
-use crate::worktree::canonical_or_original;
+use crate::worktree::{canonical_or_original, commit_candidates, file_candidates, Gate};
 
 /// Scripts one list of a project's answers holds at most. An older entry is
 /// dropped first: it lets the hooks of long-lived worktrees keep running across
@@ -191,6 +192,75 @@ impl ProjectManager {
     /// Clears the project's permission.
     pub fn revoke_hooks(&self, reference: &str) -> Result<ProjectInfo, ProtocolError> {
         self.update_record(reference, |record| record.allowed_hooks.clear())
+    }
+
+    /// Records the owner's answer on `hooks`: an allowed script leaves the
+    /// declined ones and the other way round. A declined script of a required
+    /// `post-create` is not kept, so the next start asks again.
+    pub fn answer_hooks(
+        &self,
+        reference: &str,
+        hooks: Vec<RepoHookScript>,
+        allow: bool,
+        requires_post_create: bool,
+    ) -> Result<ProjectInfo, ProtocolError> {
+        self.update_record(reference, |record| {
+            let (taken, other) = if allow {
+                (&mut record.allowed_hooks, &mut record.declined_hooks)
+            } else {
+                (&mut record.declined_hooks, &mut record.allowed_hooks)
+            };
+            other.retain(|kept| !hooks.contains(kept));
+            push_newest(
+                taken,
+                hooks.into_iter().filter(|hook| {
+                    allow || !(requires_post_create && hook.event == RepoHookKind::PostCreate)
+                }),
+            );
+        })
+    }
+
+    /// The hook scripts of the directory or commit `params` names, the main
+    /// checkout by default, each with the answer on record.
+    pub(crate) fn hook_scripts(
+        &self,
+        params: &ProjectHookScriptsParams,
+        requires_post_create: bool,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<HookReview, ProtocolError> {
+        let project = self.resolve(&params.reference)?;
+        let candidates = match (&params.commit, &params.checkout) {
+            (Some(revision), None) => commit_candidates(&project.repo_root, revision, search_path)
+                .map_err(|reason| {
+                    hooks_unreadable(format!("cannot read the commit {revision:?}: {reason}"))
+                })?,
+            (None, checkout) => {
+                if checkout.is_none() && project.is_bare {
+                    return Err(hooks_unreadable(
+                        "a bare repository has no main checkout; name a checkout or a commit"
+                            .to_owned(),
+                    ));
+                }
+                let directory = checkout.as_deref().unwrap_or(&project.repo_root);
+                if !directory.is_dir() {
+                    return Err(hooks_unreadable(format!(
+                        "{} is not a directory",
+                        directory.display()
+                    )));
+                }
+                file_candidates(directory, &project.repo_root)
+            }
+            (Some(_), Some(_)) => {
+                return Err(ProtocolError::bad_request(
+                    "project.hook_scripts takes a checkout or a commit, not both",
+                ));
+            }
+        };
+        let gate = Gate {
+            project: &project,
+            requires_post_create,
+        };
+        Ok(gate.review(candidates))
     }
 
     /// Writes the outcome of a project's takeover: `hooks`, oldest first, join
@@ -521,6 +591,16 @@ fn short_branch(refname: &str) -> String {
         .strip_prefix("refs/heads/")
         .unwrap_or(refname)
         .to_owned()
+}
+
+/// The hook scripts a `project.hook_scripts` request names cannot be read.
+fn hooks_unreadable(message: String) -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Runtime,
+        "hooks_checkout_unreadable",
+        message,
+        Some("pass a checkout or a commit of the project".to_owned()),
+    )
 }
 
 /// Map a project-store I/O failure to a typed runtime error.

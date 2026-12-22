@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::{
     AssistantMaterializeParams, AssistantMaterializeResult, CommandRunParams, CommandRunResult,
-    DaemonDoctorResult, DaemonHealthResult, HostCapabilities, HostDiscoverParams,
+    DaemonDoctorResult, DaemonHealthResult, HookReview, HostCapabilities, HostDiscoverParams,
     HostGovernanceStatus, HostRecord, HostResolution, HostResolveParams, IntegrationDoctorParams,
     IntegrationDoctorResult, IntegrationInstallParams, IntegrationInstallResult,
     IntegrationStatusParams, IntegrationStatusResult, IntegrationUninstallParams,
@@ -23,24 +23,25 @@ use crate::{
     PackageRemoveProfileResult, PackageSelectParams, PackageSetEnabledParams,
     PackageUninstallParams, PackageUninstallResult, PluginIndexApplyParams, PluginIndexApplyResult,
     ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
-    ProjectAddParams, ProjectAllowHooksParams, ProjectCandidatesParams, ProjectCandidatesResult,
-    ProjectInfo, ProjectListParams, ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams,
-    ProjectRemoveResult, ProjectRenameParams, ProjectRevokeHooksParams, ProjectShowParams,
-    ProjectShowResult, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
-    SessionAttachResult, SessionClaimOwnershipParams, SessionClaimOwnershipResult,
-    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
-    SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams,
-    SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult,
-    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
-    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
-    SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
-    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
-    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
-    SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams,
-    SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult,
-    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
-    SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    ProjectAddParams, ProjectAllowHooksParams, ProjectAnswerHooksParams, ProjectCandidatesParams,
+    ProjectCandidatesResult, ProjectHookScriptsParams, ProjectInfo, ProjectListParams,
+    ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult,
+    ProjectRenameParams, ProjectRevokeHooksParams, ProjectShowParams, ProjectShowResult,
+    SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
+    SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
+    SessionDetachResult, SessionDetectionParams, SessionDetectionResult, SessionDiffParams,
+    SessionDiffResult, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
+    SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult, SessionNewParams,
+    SessionNewResult, SessionOutputParams, SessionOutputResult, SessionReadParams,
+    SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
+    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
+    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
+    SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
+    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
+    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
+    SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
+    WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -569,6 +570,24 @@ method_table!(
     ProjectRemoveResult,
     "ProjectRemoveParams",
     "ProjectRemoveResult";
+
+    /// Read the repository hook scripts of a project with the answer on each.
+    ProjectHookScripts,
+    PROJECT_HOOK_SCRIPTS,
+    "project.hook_scripts",
+    ProjectHookScriptsParams,
+    HookReview,
+    "ProjectHookScriptsParams",
+    "HookReview";
+
+    /// Record the owner's answer on repository hook scripts.
+    ProjectAnswerHooks,
+    PROJECT_ANSWER_HOOKS,
+    "project.answer_hooks",
+    ProjectAnswerHooksParams,
+    ProjectInfo,
+    "ProjectAnswerHooksParams",
+    "ProjectInfo";
 
     /// Add repository hook scripts to a project's permission.
     ProjectAllowHooks,

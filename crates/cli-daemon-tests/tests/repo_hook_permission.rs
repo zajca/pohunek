@@ -279,10 +279,10 @@ fn id_of(created: &Value) -> String {
     created["id"].as_str().expect("session id").to_owned()
 }
 
-/// The project and checkout of each `allow` command a notice names.
-fn allow_commands(detail: &str) -> Vec<(String, String)> {
+/// The project and checkout of each command a line names.
+fn answer_commands(detail: &str) -> Vec<(String, String)> {
     detail
-        .split("pohunek project hooks allow ")
+        .split("pohunek project hooks ")
         .skip(1)
         .map(|command| {
             let mut words = command.split(' ');
@@ -442,12 +442,12 @@ async fn the_permission_names_an_event_and_its_content() {
     scene.harness.stop().await;
 }
 
-/// Rows 6 and 23: a branch with other scripts leaves them off and the notice
-/// names its checkout; following the notice also allows the main checkout's
+/// A start that is not asked leaves a branch's scripts off, and its line names
+/// the checkout to answer for; answering there also covers the main checkout's
 /// `pre-create`, which the next create then runs. A create from a linked
-/// worktree takes `pre-create` from it, and the notice names it too.
+/// worktree takes `pre-create` from it, and the line names it too.
 #[tokio::test]
-async fn the_notice_names_the_command_that_allows_a_branch() {
+async fn a_start_that_is_not_asked_names_the_command_for_a_branch() {
     let scene = Scene::start(Vec::new(), &["pre-create", "post-create"]).await;
     let scripts = |tag: &str| {
         ["pre-create", "post-create"]
@@ -466,9 +466,9 @@ async fn the_notice_names_the_command_that_allows_a_branch() {
     let (message, detail) = notices(&created).remove(0);
     assert_eq!(
         message,
-        "Repository hooks of this project are off: pre-create, post-create."
+        "Repository scripts are off until you allow them: pre-create, post-create."
     );
-    let commands = allow_commands(&detail);
+    let commands = answer_commands(&detail);
     assert_eq!(commands.len(), 1, "{detail}");
     let (project, checkout) = commands[0].clone();
     assert_eq!(checkout, worktree, "{detail}");
@@ -491,7 +491,7 @@ async fn the_notice_names_the_command_that_allows_a_branch() {
     assert_eq!(scene.ran("pre-create"), ["main"], "the linked one is off");
     let new_worktree = scene.worktree_of(&id_of(&from_linked)).await;
     let (_, detail) = notices(&from_linked).remove(0);
-    let commands = allow_commands(&detail);
+    let commands = answer_commands(&detail);
     let checkouts: Vec<&str> = commands.iter().map(|(_, dir)| dir.as_str()).collect();
     assert_eq!(
         checkouts,
@@ -534,10 +534,11 @@ async fn an_earlier_allowed_version_stays_allowed() {
     scene.harness.stop().await;
 }
 
-/// Rows 12 and 14: the notice shows once, returns when the set of off scripts
-/// changes, and never shows for a session that skips the repository layer.
+/// The line comes with every start until the scripts are answered, gives the
+/// reason of a script that can never run, and never shows for a session that
+/// skips the repository layer.
 #[tokio::test]
-async fn the_notice_returns_only_when_the_off_set_changes() {
+async fn every_start_says_which_scripts_are_off_until_they_are_answered() {
     let scene = Scene::start(Vec::new(), &["post-create"]).await;
     let script = |tag: &str| {
         [(
@@ -550,12 +551,10 @@ async fn the_notice_returns_only_when_the_off_set_changes() {
     let first = scene.created_on("feature/a").await;
     assert_eq!(notices(&first).len(), 1, "{first}");
     let second = scene.created_on("feature/b").await;
-    assert_eq!(notices(&second), Vec::new());
+    assert_eq!(notices(&second).len(), 1, "{second}");
     scene.commit(&script("v2"), "changed");
     let third = scene.created_on("feature/c").await;
     assert_eq!(notices(&third).len(), 1, "{third}");
-    // A script that can never run is announced once, whichever worktree
-    // holds it.
     scene.commit(
         &[(
             ".pohunek/hooks/post-create".to_owned(),
@@ -564,12 +563,14 @@ async fn the_notice_returns_only_when_the_off_set_changes() {
         "cannot run",
     );
     let unusable = scene.created_on("feature/unusable").await;
-    assert_eq!(notices(&unusable).len(), 1, "{unusable}");
-    let again = scene.created_on("feature/unusable-again").await;
-    assert_eq!(notices(&again), Vec::new());
-    for created in [&unusable, &again] {
-        scene.ok(&["session", "rm", &id_of(created)]).await;
-    }
+    let (message, detail) = notices(&unusable).remove(0);
+    assert!(
+        message.starts_with("Repository scripts that cannot run: .pohunek/hooks/post-create")
+            && message.contains("starts with '-' or '+'"),
+        "{message}"
+    );
+    assert_eq!(detail, "", "no command answers it");
+    scene.ok(&["session", "rm", &id_of(&unusable)]).await;
     scene.commit(&script("v2"), "runs again");
 
     let project = scene.project_add().await;
@@ -584,9 +585,9 @@ async fn the_notice_returns_only_when_the_off_set_changes() {
     scene.harness.stop().await;
 }
 
-/// Row 15: a required `post-create` that is not allowed fails the create,
-/// with and without a host script, keeping only the branch; the hint's steps
-/// make the retry succeed.
+/// A required `post-create` that is not allowed fails a create that is not
+/// asked, with and without a host script, before anything is made; after an
+/// answer the retry succeeds.
 #[tokio::test]
 async fn a_required_script_that_is_not_allowed_fails_the_create() {
     for host_events in [&[][..], &["post-create"][..]] {
@@ -606,15 +607,17 @@ async fn a_required_script_that_is_not_allowed_fails_the_create() {
         assert_eq!(scene.log("host.log"), Vec::<String>::new(), "host script");
         assert_eq!(scene.log("repo.log"), Vec::<String>::new());
         assert_eq!(scene.git(&["worktree", "list"]).lines().count(), 1);
-        scene.git(&["rev-parse", "--verify", "refs/heads/feature/required"]);
+        assert_eq!(scene.git(&["branch", "--list", "feature/required"]), "");
+        assert_eq!(scene.git(&["for-each-ref", "refs/pohunek"]), "");
 
         let project = scene.project_add().await;
         let recover = refused["err"]["recover"].as_str().expect("a hint");
-        assert!(recover.contains(&project), "{recover}");
-        let second = scene.harness.env.root().join("review-checkout");
-        let second = path_str(&second).to_owned();
-        scene.git(&["worktree", "add", "--detach", &second, "feature/required"]);
-        scene.allow_from(&project, &second).await;
+        let head = scene.git(&["rev-parse", "HEAD"]);
+        assert!(
+            recover.contains(&format!("pohunek project hooks {project} --commit {head}")),
+            "{recover}"
+        );
+        scene.allow(&project).await;
         let retried = scene.created_on("feature/required").await;
         assert_eq!(scene.ran("post-create"), ["v1"]);
         scene.ok(&["session", "rm", &id_of(&retried)]).await;
@@ -743,10 +746,10 @@ async fn git_hooks_and_filters_do_not_depend_on_the_permission() {
     scene.harness.stop().await;
 }
 
-/// Row 17: a daemon over a schema-24 store adopts the running session and
-/// runs none of its repository scripts.
+/// A daemon over a schema-24 store adopts the running session, whose
+/// repository scripts keep running without a question, as does a new session.
 #[tokio::test]
-async fn a_store_of_the_previous_schema_allows_no_script() {
+async fn scripts_in_use_keep_running_after_the_upgrade() {
     let scene = Scene::start(Vec::new(), &["agent-state", "session-stop"]).await;
     scene.init_repo(&[(
         ".pohunek/hooks/agent-state".to_owned(),
@@ -769,10 +772,6 @@ async fn a_store_of_the_previous_schema_allows_no_script() {
     for line in text.lines() {
         let mut record: Value = serde_json::from_str(line).expect("a store line");
         record["schema_version"] = 24.into();
-        record
-            .as_object_mut()
-            .expect("an object")
-            .remove("hooks_notice");
         previous.push_str(&record.to_string());
         previous.push('\n');
     }
@@ -793,9 +792,93 @@ async fn a_store_of_the_previous_schema_allows_no_script() {
         .as_str()
         .expect("project id")
         .to_owned();
-    assert_eq!(scene.allowed(&project).await, 0);
+    assert_eq!(scene.allowed(&project).await, 1);
+    scene.wait_for_repo("agent-state", "v1").await;
+    let next = scene.created_on("feature/after").await;
+    assert_eq!(notices(&next), Vec::new());
+    scene.stop_and_remove(&id_of(&next)).await;
     scene.stop_and_remove(&id).await;
-    assert_eq!(scene.ran("agent-state"), Vec::<String>::new());
+    scene.harness.stop().await;
+}
+
+/// The raw answer of one control request.
+async fn rpc(scene: &Scene, method: &str, params: Value) -> Result<Value, protocol::ProtocolError> {
+    let mut client = pohunek_client::Client::connect_local(scene.harness.socket())
+        .await
+        .expect("connect to the daemon");
+    let request = protocol::Request::new("hook-question", method, params).expect("a request");
+    match client.request(&request).await {
+        Ok(value) => Ok(value),
+        Err(pohunek_client::ClientError::Protocol(error)) => Err(error),
+        Err(error) => panic!("{method}: {error}"),
+    }
+}
+
+/// A start that asks is refused before any hook, branch, checkout, ref or
+/// session exists, with the scripts it asks about; after the answer the same
+/// request, request key included, creates one session that runs them.
+#[tokio::test]
+async fn a_start_that_asks_leaves_nothing_behind_and_its_retry_creates_one_session() {
+    let scene = Scene::start(Vec::new(), &["pre-create", "post-create"]).await;
+    let scripts = ["pre-create", "post-create"]
+        .map(|event| (format!(".pohunek/hooks/{event}"), scene.script(event, "v1")));
+    scene.init_repo(&scripts);
+    let request = serde_json::json!({
+        "agent": "toggler",
+        "repo": scene.repo,
+        "branch": "feature/asked",
+        "cols": 80,
+        "rows": 24,
+        "client_request_id": "asked-once",
+        "ask_repo_hooks": true,
+    });
+
+    let refused = rpc(&scene, "session.new", request.clone())
+        .await
+        .expect_err("a question");
+    assert_eq!(refused.code, "hook_answer_needed", "{refused:?}");
+    let review = refused
+        .details
+        .and_then(|details| details.hook_review)
+        .expect("the scripts");
+    let asked: Vec<&str> = review
+        .scripts
+        .iter()
+        .map(|script| script.event.as_str())
+        .collect();
+    assert_eq!(asked, ["pre-create", "post-create"]);
+    assert_eq!(scene.log("host.log"), Vec::<String>::new());
+    assert_eq!(scene.log("repo.log"), Vec::<String>::new());
+    assert_eq!(scene.git(&["worktree", "list"]).lines().count(), 1);
+    assert_eq!(scene.git(&["branch", "--list", "feature/asked"]), "");
+    assert_eq!(scene.git(&["for-each-ref", "refs/pohunek"]), "");
+    let sessions = scene.ok(&["session", "list"]).await;
+    assert_eq!(sessions.as_array().map(Vec::len), Some(0), "{sessions}");
+
+    let hooks: Vec<Value> = review
+        .scripts
+        .iter()
+        .map(|script| serde_json::json!({"event": script.event, "sha256": script.sha256}))
+        .collect();
+    let answer = serde_json::json!({
+        "reference": review.project_id,
+        "hooks": hooks,
+        "allow": true,
+    });
+    rpc(&scene, "project.answer_hooks", answer)
+        .await
+        .expect("record the answer");
+    let created = rpc(&scene, "session.new", request.clone())
+        .await
+        .expect("the retry");
+    assert_eq!(scene.ran("pre-create"), ["v1"]);
+    assert_eq!(scene.ran("post-create"), ["v1"]);
+    let replayed = rpc(&scene, "session.new", request)
+        .await
+        .expect("a replay of the key");
+    assert_eq!(replayed["id"], created["id"]);
+    let sessions = scene.ok(&["session", "list"]).await;
+    assert_eq!(sessions.as_array().map(Vec::len), Some(1), "{sessions}");
     scene.harness.stop().await;
 }
 

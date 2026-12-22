@@ -1294,7 +1294,11 @@ const HOST_MUTATING_METHODS: &[&str] = &[
 ];
 
 /// Methods only the owner calls, from a terminal outside every session.
-const OWNER_TERMINAL_METHODS: &[&str] = &["project.allow_hooks", "project.revoke_hooks"];
+const OWNER_TERMINAL_METHODS: &[&str] = &[
+    "project.allow_hooks",
+    "project.answer_hooks",
+    "project.revoke_hooks",
+];
 /// Methods every session is refused, limited or not.
 const OWNER_ONLY_METHODS: &[&str] = &[
     "session.adopt",
@@ -1303,6 +1307,7 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "package.create_preset",
     "package.remove_profile",
     "package.setup_resolve",
+    "project.hook_scripts",
 ];
 
 /// Methods the caller's profile limits do not refuse: reads, methods bound to
@@ -1505,7 +1510,7 @@ fn a_limited_session_is_refused_every_host_mutating_method() {
 
 /// No session, limited or not and owner's shell included, gives or clears the
 /// repository hook permission; the record stays and every refusal is audited. A
-/// create by a session neither shows the hook notice nor uses it up.
+/// create by a session and one by the owner both say which scripts are off.
 #[test]
 fn only_the_owner_outside_every_session_changes_the_hook_permission() {
     let scenario = Scenario::start();
@@ -1530,21 +1535,13 @@ fn only_the_owner_outside_every_session_changes_the_hook_permission() {
         &plain,
         &format!("session new --agent {AGENT_PROFILE} --cwd {repo} --json"),
     );
+    let line = "Repository scripts are off until you allow them: session-start.";
     assert_eq!(by_session.0, 0, "{}", by_session.1);
-    assert!(
-        !by_session.1.contains("Repository hooks"),
-        "{}",
-        by_session.1
-    );
+    assert!(by_session.1.contains(line), "{}", by_session.1);
     let by_owner = scenario
         .host
         .ok(&["session", "new", "--agent", AGENT_PROFILE, "--cwd", &repo]);
-    assert!(
-        by_owner
-            .to_string()
-            .contains("Repository hooks of this project are off"),
-        "{by_owner}"
-    );
+    assert!(by_owner.to_string().contains(line), "{by_owner}");
 
     // A folder outside every project logs why its script stays off.
     let folder = scenario.host.env.root().join("plain-folder");
@@ -1588,7 +1585,7 @@ fn only_the_owner_outside_every_session_changes_the_hook_permission() {
         assert_eq!(allowed()["allowed_hooks"], before);
     }
     let audit = scenario.refusals();
-    for method in OWNER_TERMINAL_METHODS {
+    for method in ["project.allow_hooks", "project.revoke_hooks"] {
         assert!(
             audit
                 .iter()

@@ -457,6 +457,9 @@ impl Harness {
                 .expect("open the daemon event log");
         }
         let log_owner = registry.clone();
+        // Before a worker is adopted or a request served, as the daemon binary
+        // does.
+        pohunek_daemon::project::take_over_repo_hooks(&registry).await;
         if reconcile {
             Box::pin(registry.reconcile_workers())
                 .await

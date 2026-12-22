@@ -57,6 +57,7 @@ use crate::time::now_rfc3339;
 mod fetch;
 mod fetch_ref;
 mod git_output;
+mod hook_gate;
 mod hook_review;
 mod remote;
 mod removal;
@@ -71,6 +72,10 @@ mod test_permission;
 use fetch::{fetch_origin, FetchedBase};
 pub(crate) use fetch_ref::check_session_fetch_request;
 use fetch_ref::delete_session_fetched_ref;
+pub(crate) use hook_gate::{
+    check_directory, commit_candidates, file_candidates, Gate, IN_PLACE_EVENTS,
+    RESUMED_WORKTREE_EVENTS,
+};
 pub(crate) use hook_review::{
     hook_places, LazyFetch, Object as RepositoryObject, RepositoryReader,
 };
@@ -154,6 +159,8 @@ pub struct WorktreeRequest {
     /// Whether the session skips the in-repo hook layer; recorded on the
     /// binding so every remove hook of the worktree skips it too.
     pub skip_repo_hooks: bool,
+    /// Whether the caller can ask the owner about a script without an answer.
+    pub ask_repo_hooks: bool,
 }
 
 /// Result of a successful [`WorktreeManager::bind`].
@@ -577,6 +584,17 @@ impl WorktreeManager {
             Some(fetch) => Some(fetch_ref::fetch_session_temp(&repository, git, fetch)?),
             None => None,
         };
+        let gate = self.create_gate(req);
+        if let Some(gate) = &gate {
+            let revision = match &remote {
+                Some(plan) => plan.source(&req.branch).commit,
+                None if matches!(branch_exists(&repository, git, &req.branch), Ok(true)) => {
+                    format!("refs/heads/{}", req.branch)
+                }
+                None => start_point.clone(),
+            };
+            gate.before_checkout(&repository, &revision, git)?;
+        }
         // Pre-create hook: fires only on the fresh-create path (the reuse / recreate
         // / foreign-conflict branches above all returned before here). The worktree
         // does not exist yet, so it runs IN THE REPOSITORY — `POHUNEK_BASE_BRANCH`
@@ -687,6 +705,9 @@ impl WorktreeManager {
                 None => err,
             }
         })?;
+        if let Some(gate) = &gate {
+            gate.after_checkout(&path, &repository, &mut warnings)?;
+        }
         // Post-create hook (replaces the legacy `.pohunek/setup` script, which it
         // still falls back to): runs IN the freshly created worktree.
         if let Some(failure) = self.run_worktree_hook(
@@ -2155,6 +2176,10 @@ fn run_hook_layers(
             });
         }
     }
+    warnings.extend(
+        repo_hook_permission::removal_off_detail(event, &repo_hook)
+            .map(|detail| hook_warning(event, detail)),
+    );
     // Host-global layer first (composed, not overridden).
     if let Some(host_script) = host_hook_script(config_dir, event) {
         let outcome = match host_git_hooks_off(ctx.repo_layer, &ctx.search_path, cwd, &env) {
