@@ -131,11 +131,17 @@ impl Target {
         let login = root.join("logged-in");
         fs::write(&login, "").expect("login marker");
         let program = root.join("agent");
+        // While the `hang` pipe exists, the check reports in on it and then
+        // never ends; the pipe stays open as long as any of its processes live.
         write_executable(
             &program,
             &format!(
-                "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && [ -e '{}' ]\n",
-                login.display()
+                "#!/bin/sh\n\
+                 [ \"$1 $2\" = \"auth status\" ] || exit 1\n\
+                 if [ -p '{hang}' ]; then exec 3>'{hang}'; printf x >&3; sleep 600 & wait; fi\n\
+                 [ -e '{login}' ]\n",
+                hang = root.join("hang").display(),
+                login = login.display()
             ),
         );
         let host = movable_host(&program, trust);
@@ -466,4 +472,73 @@ async fn folder_trust_recorded_in_toml_is_read() {
     );
     record("trusted");
     assert_eq!(trust_blockers(&target, "codex").await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_hanging_login_check_is_killed_with_every_process_it_started() {
+    let target = Target::configured("preflight-login-hang", JSON_TRUST, |config| {
+        config.move_login_check_timeout = Duration::from_secs(2);
+    });
+    let pipe = target.root.join("hang");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &pipe,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .expect("pipe");
+    // Opened without blocking before the check, so the check never waits for a
+    // reader.
+    let reader = rustix::fs::open(
+        &pipe,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("open the pipe");
+
+    let answer = target.check(target.params()).await;
+
+    assert_eq!(blockers(&answer), ["login_missing"], "{answer:?}");
+    rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::empty()).expect("block on reads");
+    // The end of the pipe arrives only when the check and its child are gone.
+    let said = tokio::task::spawn_blocking(move || {
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut fs::File::from(reader), &mut said).map(|_| said)
+    })
+    .await
+    .expect("reader")
+    .expect("read the pipe");
+    assert_eq!(said, "x");
+}
+
+#[tokio::test]
+async fn a_move_the_staging_area_or_the_disk_cannot_take_is_blocked() {
+    let staging = Target::configured("preflight-staging", JSON_TRUST, |config| {
+        config.move_limits.max_staging_bytes = 1_000;
+    });
+    let moves = staging.root.join("moves/m-other");
+    fs::create_dir_all(&moves).expect("staged move");
+    fs::File::create(moves.join("part"))
+        .and_then(|part| part.set_len(999))
+        .expect("staged part");
+    let full = staging
+        .check(HandoverCheckParams {
+            size_bytes: 2,
+            ..staging.params()
+        })
+        .await;
+    assert_eq!(blockers(&full), ["staging_full"], "{full:?}");
+
+    let disk = Target::configured("preflight-disk", JSON_TRUST, |config| {
+        config.move_limits.max_move_bytes = u64::MAX;
+        config.move_limits.max_staging_bytes = u64::MAX;
+    });
+    let huge = disk
+        .check(HandoverCheckParams {
+            size_bytes: u64::MAX / 2,
+            ..disk.params()
+        })
+        .await;
+    assert_eq!(blockers(&huge), ["disk_full"], "{huge:?}");
 }

@@ -295,6 +295,8 @@ const ACTIVITY_EVIDENCE_RETENTION: Duration =
 /// apart; a daemon an agent prewarmed lives far longer than one interval, and
 /// the stop runs the check once more.
 const DEFAULT_PLACEMENT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest run of the login check a move asks of the agent program.
+const MOVE_LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest cadence a worker accepts for its placement escape check.
 const MAX_PLACEMENT_CHECK_INTERVAL: Duration = Duration::from_hours(1);
 /// Final runtime retention while no daemon is present.
@@ -756,6 +758,8 @@ pub struct SessionRegistryConfig {
     pub create_drain_timeout: Duration,
     /// Limits of session moves (`[move]` in `service.toml`).
     pub move_limits: pohunek_service_config::MoveLimits,
+    /// Longest run of the login check a move asks of the agent program.
+    pub move_login_check_timeout: Duration,
     /// Bound on how long [`SessionRegistry::shutdown`] waits for background
     /// tasks and in-flight store writes after cancelling them.
     /// The daemon reads it from `deadlines.registry_shutdown_ms` of
@@ -932,6 +936,7 @@ impl Default for SessionRegistryConfig {
             supervision_retry_initial: supervision::SUPERVISION_RETRY_INITIAL,
             create_drain_timeout: pohunek_service_config::DEFAULT_CREATE_DRAIN,
             move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
+            move_login_check_timeout: MOVE_LOGIN_CHECK_TIMEOUT,
             shutdown_timeout: pohunek_service_config::DEFAULT_REGISTRY_SHUTDOWN,
             #[cfg(feature = "test-util")]
             readiness_deadline_hold: None,

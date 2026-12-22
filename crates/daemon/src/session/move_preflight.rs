@@ -30,8 +30,6 @@ use crate::runtime::environment::effective_variable;
 use crate::session_move::repository;
 use crate::store::MoveRole;
 
-/// Longest run of one login check.
-const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// Login checks that run at once: a peer triggers them.
 static LOGIN_CHECKS: Semaphore = Semaphore::const_new(2);
 /// Claude keeps a conversation in a folder named after the worktree path, and a
@@ -89,7 +87,7 @@ struct LoginCheck<'a> {
 
 /// Whether the check exits successfully in time. A check that hangs is killed
 /// with every process it started.
-async fn run_login_check(mut command: tokio::process::Command) -> bool {
+async fn run_login_check(mut command: tokio::process::Command, limit: Duration) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };
@@ -97,7 +95,7 @@ async fn run_login_check(mut command: tokio::process::Command) -> bool {
         .id()
         .and_then(|pid| i32::try_from(pid).ok())
         .and_then(rustix::process::Pid::from_raw);
-    let waited = tokio::time::timeout(LOGIN_CHECK_TIMEOUT, child.wait()).await;
+    let waited = tokio::time::timeout(limit, child.wait()).await;
     if let Some(group) = group {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
@@ -605,7 +603,7 @@ impl SessionRegistry {
             .kill_on_drop(true);
         let passed = {
             let _permit = LOGIN_CHECKS.acquire().await;
-            run_login_check(command).await
+            run_login_check(command, self.inner.config.move_login_check_timeout).await
         };
         if passed {
             return;
